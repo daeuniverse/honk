@@ -274,6 +274,203 @@ async fn file_mode_has_export_but_no_import_or_revisions() {
     fixture.shutdown().await;
 }
 
+const EXPORT: &str = "/api/v1/x-honk/config/export";
+
+async fn download_export(request: reqwest::RequestBuilder, filename: &str) -> (String, String) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    headers(&response);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()["content-disposition"],
+        format!("attachment; filename=\"{filename}\"")
+    );
+    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        etag,
+        format!("\"{}\"", crate::configuration::digest(&bytes))
+    );
+    (String::from_utf8(bytes.into()).unwrap(), etag)
+}
+
+#[tokio::test]
+async fn archive_restores_effective_secrets_and_portable_matches_default() {
+    const OLD: &str = "superseded-fixture-listener";
+    const NODE: &str = "socks5://user:ordinary-node-password@127.0.0.1:1080";
+    for db in [false, true] {
+        let setup = |_: &Path, files: &mut HashMap<&'static str, String>| {
+            let auth = files.get_mut("auth.dae").unwrap();
+            *auth = auth.replace(
+                &format!("secret: '{SECRET}'"),
+                &format!("secret: '{OLD}'\n secret: '{SECRET}'"),
+            );
+            auth.push_str(&format!(
+                "experimental {{ clash_api {{ secret: '{CLASH}' }} }}\n"
+            ));
+            let included = files.get_mut("editable.dae").unwrap();
+            included.push_str(&format!("node {{ sample: '{NODE}' }}\n"));
+            if !db {
+                included.push_str(&format!("# previous {OLD}\n"));
+            }
+        };
+        let fixture = if db {
+            Fixture::new_db_custom(Access::Admin, setup).await
+        } else {
+            Fixture::new_custom(Access::Metadata, false, setup).await
+        };
+        let (filename, included) = if db {
+            ("honk-r1.dae", "etc/editable.dae")
+        } else {
+            ("honk.dae", "editable.dae")
+        };
+        std::fs::write(fixture.path(included), "# unaccepted external edit\n").unwrap();
+        let get = |suffix: &str| fixture.request(Method::GET, &format!("{EXPORT}{suffix}"));
+        let (portable, portable_tag) = download_export(get("?kind=portable"), filename).await;
+        let (default, default_tag) = download_export(get(""), filename).await;
+        assert!(default == portable);
+        assert_eq!(default_tag, portable_tag);
+        assert!(portable.starts_with("# listener secrets omitted\n") && portable.contains(NODE));
+        assert!(
+            [SECRET, CLASH, OLD]
+                .iter()
+                .all(|secret| !portable.contains(secret))
+        );
+        if !db {
+            assert!(portable.contains("# previous <redacted>"));
+        }
+
+        let held = if db {
+            Some(hold_database(&fixture).await)
+        } else {
+            None
+        };
+        let (archive, archive_tag) = download_export(get("?kind=archive"), filename).await;
+        if let Some((release, thread)) = held {
+            release.send(()).unwrap();
+            assert!(thread.join().unwrap());
+        }
+        assert_ne!(archive_tag, portable_tag);
+        assert!(!archive.starts_with("# listener secrets omitted\n"));
+        assert!(!archive.contains("include {") && !archive.contains("unaccepted external edit"));
+        assert_eq!(archive.contains(OLD), !db);
+        if !db {
+            assert!(archive.contains(&format!("# previous {OLD}")));
+        }
+        let restored = honk_config::parser::parse_dae_config(&archive).unwrap();
+        assert!(restored.experimental.native_api.secret == SECRET);
+        assert!(restored.experimental.clash_api.secret == CLASH);
+        assert_eq!(
+            restored.nodes[0].id,
+            honk_config::node::Node::from_share_link(NODE).unwrap().id
+        );
+        for query in [
+            "?kind=",
+            "?kind=full",
+            "?kind=archive&kind=portable",
+            "?extra=1",
+        ] {
+            error(
+                get(query).send().await.unwrap(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            )
+            .await;
+        }
+        let unsigned = fixture
+            .client
+            .get(format!("http://{}{EXPORT}?kind=archive", fixture.addr));
+        error(
+            unsigned.send().await.unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+        fixture.shutdown().await;
+    }
+
+    let fixture = Fixture::new(Access::Anonymous, false).await;
+    let get = |suffix: &str| fixture.request(Method::GET, &format!("{EXPORT}{suffix}"));
+    let archive = download_export(get("?kind=archive"), "honk.dae").await;
+    assert!(archive == download_export(get(""), "honk.dae").await);
+    assert!(!archive.0.contains("secret:"));
+    let restored = honk_config::parser::parse_dae_config(&archive.0).unwrap();
+    assert!(
+        restored.experimental.native_api.secret.is_empty()
+            && restored.experimental.clash_api.secret.is_empty()
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn archive_requires_credentials_for_effective_and_shadowed_listener_secrets() {
+    let path = format!("{EXPORT}?kind=archive");
+    for fields in ["secret: 'active-key'", "secret: 'old-key'\n secret: ''"] {
+        let fixture = Fixture::new_custom(Access::Anonymous, false, |_, files| {
+            files.get_mut("auth.dae").unwrap().push_str(&format!(
+                "experimental {{ clash_api {{\n {fields}\n }} }}\n"
+            ));
+        })
+        .await;
+        let refused = error(
+            fixture.request(Method::GET, &path).send().await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+        )
+        .await;
+        assert!(
+            !refused.to_string().contains("old-key") && !refused.to_string().contains("active-key")
+        );
+        fixture.shutdown().await;
+    }
+
+    for clash in [None, Some(CLASH)] {
+        let fixture = Fixture::new_db_custom(Access::Anonymous, |_, files| {
+            let auth = files.get_mut("auth.dae").unwrap();
+            *auth = auth.replace(
+                "allow_anonymous_loopback: true",
+                "password_auth: true\n config_write: true",
+            );
+            if let Some(key) = clash {
+                auth.push_str(&format!(
+                    "experimental {{ clash_api {{ secret: '{key}' }} }}\n"
+                ));
+            }
+        })
+        .await;
+        let setup = fixture
+            .request(Method::POST, "/api/v1/auth/setup")
+            .timeout(Duration::from_secs(30))
+            .json(&json!({"username":"archive-admin","password":"archive-fixture-password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(setup.status(), StatusCode::CREATED);
+        let session: Value = setup.json().await.unwrap();
+        let get = |path: &str| {
+            fixture
+                .request(Method::GET, path)
+                .bearer_auth(session["token"].as_str().unwrap())
+        };
+        let (archive, tag) = download_export(get(&path), "honk-r1.dae").await;
+        let restored = honk_config::parser::parse_dae_config(&archive).unwrap();
+        assert!(
+            restored.experimental.native_api.password_auth
+                && restored.experimental.native_api.secret.is_empty()
+        );
+        assert!(restored.experimental.clash_api.secret == clash.unwrap_or_default());
+        if clash.is_none() {
+            assert!(!archive.contains("secret:"));
+            let default = download_export(get(EXPORT), "honk-r1.dae").await;
+            assert!(default == (archive, tag));
+        }
+        fixture.shutdown().await;
+    }
+}
+
 #[tokio::test]
 async fn revision_rename_and_content_preserve_head_and_secrets() {
     const LIST: &str = "/api/v1/x-honk/config/revisions";
@@ -557,6 +754,13 @@ async fn import_export_and_activate_record_revisions() {
         honk_config::parser::parse_dae_config(&body).unwrap(),
         expected
     );
+    let (archive, _) = download_export(
+        fixture.request(Method::GET, &format!("{EXPORT}?kind=archive")),
+        "honk-r2.dae",
+    )
+    .await;
+    let archived = honk_config::parser::parse_dae_config(&archive).unwrap();
+    assert!(archived == stored.config);
 
     let terminal = operation(
         &fixture,

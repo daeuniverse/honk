@@ -6777,6 +6777,38 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/export:
+    get:
+      operationId: exportHonkConfig
+      summary: Download the accepted configuration as one inlined dae file
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema: {type: string, enum: [portable, archive], default: portable}
+          description: Portable strips listener secret declarations and masks copies. Archive preserves accepted file sources or restores the effective listener secrets stored with the configuration database. An archive containing listener secrets requires an authenticated administrator.
+      responses:
+        '200':
+          description: UTF-8 dae configuration with a strong SHA-256 ETag over the response body
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+            ETag: {$ref: '#/components/headers/ETag'}
+            Content-Disposition:
+              required: true
+              schema: {type: string, pattern: '^attachment; filename="honk(-r[0-9]+)?\.dae"$'}
+          content:
+            text/plain:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/config/revisions:
     get:
       operationId: listHonkRevisions

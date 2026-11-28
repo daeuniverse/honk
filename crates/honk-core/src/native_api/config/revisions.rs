@@ -1,7 +1,9 @@
 //! Export, import and the revision list of the configuration db.
 
 use axum::http::{HeaderValue, header};
-use honk_config::parser::source_edit::{inline_sources, strip_listener_secrets};
+use honk_config::parser::source_edit::{
+    inline_sources, restore_listener_secrets, strip_listener_secrets, visit_listener_secret_values,
+};
 
 use super::*;
 
@@ -16,7 +18,12 @@ pub(in crate::native_api) async fn export(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    parse_query(uri, &[], id)?;
+    let query = parse_query(uri, &["kind"], id)?;
+    let archive = match query.get("kind").map(String::as_str) {
+        None | Some("portable") => false,
+        Some("archive") => true,
+        Some(_) => return Err(super::super::invalid_query(id)),
+    };
     let config = state.config.read().await;
     let service = &state.observation.configuration;
     let accepted = service.sources.accepted.read().clone().ok_or_else(|| {
@@ -27,26 +34,10 @@ pub(in crate::native_api) async fn export(
             id,
         )
     })?;
-    let mut omitted = matches!(*service.store.read(), Some(SourceStore::Db(_)))
-        && !(config.experimental.native_api.secret.is_empty()
-            && config.experimental.clash_api.secret.is_empty());
-    let mut sources = accepted.update.sources.clone();
-    for source in &mut sources {
-        let stripped = strip_listener_secrets(&source.content).map_err(|_| unavailable())?;
-        omitted |= stripped != source.content.as_ref();
-        source.content = Arc::from(stripped);
-    }
-    let inlined = inline_sources(&sources).map_err(|_| unavailable())?;
-    let (inlined, _) = service
-        .secrets(Some(&accepted))
-        .as_ref()
-        .clone()
-        .with_config(&config)
-        .mask(&inlined);
-    let body = if omitted {
-        format!("# listener secrets omitted\n{inlined}")
+    let body = if archive {
+        archive_body(service, &accepted.update.sources)?
     } else {
-        inlined
+        portable_body(service, &accepted, &config)?
     };
     let store = service.store_value();
     let filename = match store["revision"].as_i64() {
@@ -71,6 +62,61 @@ pub(in crate::native_api) async fn export(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
+}
+
+fn portable_body(
+    service: &ConfigService,
+    accepted: &Accepted,
+    config: &Config,
+) -> Result<String, ApiError> {
+    let mut omitted = matches!(*service.store.read(), Some(SourceStore::Db(_)))
+        && !(config.experimental.native_api.secret.is_empty()
+            && config.experimental.clash_api.secret.is_empty());
+    let mut sources = accepted.update.sources.clone();
+    for source in &mut sources {
+        let stripped = strip_listener_secrets(&source.content).map_err(|_| unavailable())?;
+        omitted |= stripped != source.content.as_ref();
+        source.content = Arc::from(stripped);
+    }
+    let inlined = inline_sources(&sources).map_err(|_| unavailable())?;
+    let (inlined, _) = service
+        .secrets(Some(accepted))
+        .as_ref()
+        .clone()
+        .with_config(config)
+        .mask(&inlined);
+    Ok(if omitted {
+        format!("# listener secrets omitted\n{inlined}")
+    } else {
+        inlined
+    })
+}
+
+fn archive_body(service: &ConfigService, sources: &[SourceSnapshot]) -> Result<String, ApiError> {
+    let stored = match &*service.store.read() {
+        Some(SourceStore::Db(db)) => Some(db.listener_secrets()),
+        _ => None,
+    }
+    .filter(|keys| !keys.native_api.is_empty() || !keys.clash_api.is_empty());
+
+    if !service.settings.credentialed() {
+        // An anonymous listener can have a Clash key or superseded declarations in file sources.
+        let mut contains_secret = stored.is_some() || !service.clash_secret.is_empty();
+        for source in sources.iter().filter(|source| source.contains_api_secret) {
+            visit_listener_secret_values(source, |value| contains_secret |= !value.is_empty())
+                .map_err(|_| unavailable())?;
+        }
+        if contains_secret {
+            return Err(denied());
+        }
+    }
+
+    let inlined = inline_sources(sources).map_err(|_| unavailable())?;
+    match stored {
+        Some(keys) => restore_listener_secrets(&inlined, &keys.native_api, &keys.clash_api)
+            .map_err(|_| unavailable()),
+        None => Ok(inlined),
+    }
 }
 
 fn metadata(row: &crate::native_api::store::db::RevisionInfo, secrets: &ListenerSecrets) -> Value {
