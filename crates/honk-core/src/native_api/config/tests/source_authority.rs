@@ -591,6 +591,7 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
         proxy: "leaf".into(),
         routed_outbound: Some("group/name@host".into()),
         native_flow_id: Some(flow.id().into()),
+        rule_traffic: None,
         rule: String::new(),
         rule_payload: String::new(),
         chains: vec![],

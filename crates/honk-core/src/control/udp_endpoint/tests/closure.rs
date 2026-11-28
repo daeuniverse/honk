@@ -22,6 +22,8 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
         routed_outbound: None,
         #[cfg(feature = "native-api")]
         native_flow_id: None,
+        #[cfg(feature = "native-api")]
+        rule_traffic: None,
         rule: String::new(),
         rule_payload: String::new(),
         chains: Vec::new(),

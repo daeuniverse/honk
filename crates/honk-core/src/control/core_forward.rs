@@ -347,7 +347,9 @@ impl RoutingAuthority {
             group_manager: self.0.group_manager.read().clone(),
             runtime: self.0.runtime_registry.read().clone(),
             #[cfg(feature = "native-api")]
-            native,
+            generation: routing_generation,
+            #[cfg(feature = "native-api")]
+            catalog: native.map(|(_, catalog)| catalog),
         }
     }
 }

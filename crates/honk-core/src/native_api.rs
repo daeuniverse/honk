@@ -57,6 +57,16 @@ use crate::observe::timestamp;
 use crate::stats::StatsManager;
 use types::*;
 
+/// Keeps connection tracking and per-rule accounting active for this consumer.
+#[must_use = "keep the guard for as long as connections should be tracked"]
+pub struct ConnectionTrackingGuard(Arc<ConnectionTracker>);
+
+impl Drop for ConnectionTrackingGuard {
+    fn drop(&mut self) {
+        self.0.disable_native();
+    }
+}
+
 /// Process-owned handles; constructing a router never starts observers or I/O.
 pub struct NativeState {
     settings: NativeApiConfig,
@@ -242,6 +252,12 @@ impl NativeState {
             sample: parking_lot::RwLock::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
+    }
+
+    /// Enable tracking without starting an HTTP listener. Each caller owns an independent guard.
+    pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
+        self.tracker.enable_native();
+        ConnectionTrackingGuard(Arc::clone(&self.tracker))
     }
 
     /// Sample visible traffic for an embedded runtime that drives its own timer.

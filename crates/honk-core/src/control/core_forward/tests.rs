@@ -273,7 +273,7 @@ async fn endpoint_handoff_retains_matched_rule_and_native_generation() {
     );
     assert!(snapshot.final_before_sniff());
     #[cfg(feature = "native-api")]
-    let captured = snapshot.native.as_ref().unwrap().0;
+    let captured = snapshot.native().unwrap().0;
     *plane.router.write().await = crate::routing::Router::new(&[], "block").unwrap();
     plane.diagnostics.write().generation += 1;
     assert_eq!(

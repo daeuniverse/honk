@@ -26,12 +26,18 @@ pub(super) fn connection_chains(
     selection_chain
 }
 
-#[derive(Debug, Default)]
+#[cfg(feature = "native-api")]
+pub(super) const UNATTRIBUTED_RULE: u32 = u32::MAX;
+
+#[derive(Debug)]
+#[cfg_attr(not(feature = "native-api"), derive(Default))]
 pub(in crate::control) struct RoutingDecision {
     pub(in crate::control) outbound: String,
     pub(in crate::control) must: bool,
     pub(in crate::control) mark: Option<u32>,
     pub(in crate::control) matched_rule: Option<(String, String)>,
+    #[cfg(feature = "native-api")]
+    pub(super) matched_rule_index: u32,
     pub(in crate::control) reroute_by_sniffed_domain: bool,
     pub(super) native_route: RouteTraceSlot,
 }
@@ -51,16 +57,42 @@ pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) group_manager: Arc<honk_outbound::group::GroupManager>,
     pub(in crate::control) runtime: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     #[cfg(feature = "native-api")]
-    pub(in crate::control) native: Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)>,
+    pub(in crate::control) generation: u64,
+    #[cfg(feature = "native-api")]
+    pub(in crate::control) catalog: Option<Arc<crate::observe::catalog::CatalogIdentity>>,
     pub(in crate::control) memory: Option<honk_netstack::MemoryReservation>,
 }
 
 impl PacketRoutingSnapshot {
+    #[cfg(feature = "native-api")]
+    pub(in crate::control) fn native(
+        &self,
+    ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
+        self.catalog
+            .as_ref()
+            .map(|catalog| (self.generation, Arc::clone(catalog)))
+    }
+
     pub(in crate::control) fn final_before_sniff(&self) -> bool {
         self.admission_final
             || self.decision.must
             || self.decision.outbound == "block"
             || self.mode.name == "block"
+    }
+}
+
+#[cfg(feature = "native-api")]
+impl Default for RoutingDecision {
+    fn default() -> Self {
+        Self {
+            outbound: String::new(),
+            must: false,
+            mark: None,
+            matched_rule: None,
+            matched_rule_index: UNATTRIBUTED_RULE,
+            reroute_by_sniffed_domain: false,
+            native_route: Default::default(),
+        }
     }
 }
 
@@ -110,11 +142,21 @@ impl RoutingDecision {
             outbound: action.outbound.clone(),
             must: action.must,
             mark: action.mark,
+            #[cfg(feature = "native-api")]
+            matched_rule_index: matched
+                .as_ref()
+                .map_or_else(|| router.route_count() as u32, |hit| hit.rule_id),
             matched_rule: matched
                 .map(|hit| (hit.rule_type.to_owned(), hit.rule_payload.to_owned())),
             reroute_by_sniffed_domain: false,
             native_route,
         }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(super) fn rule_traffic(&self, generation: u64) -> Option<(u64, u32)> {
+        (self.matched_rule_index != UNATTRIBUTED_RULE)
+            .then_some((generation, self.matched_rule_index))
     }
 
     pub(in crate::control) fn retained_bytes(&self) -> usize {
@@ -334,6 +376,7 @@ impl ControlPlaneHandle {
         {
             input.mac = packet_source.and_then(crate::control::netstack::SourceWork::source_mac);
         }
+        let generation;
         let (decision, facts) = {
             let router = self.router.read().await;
             let current = self.config.read().await;
@@ -341,7 +384,7 @@ impl ControlPlaneHandle {
                 Arc::ptr_eq(&config, &current),
                 "packet routing generation changed"
             );
-            let generation = self.diagnostics.read().generation;
+            generation = self.diagnostics.read().generation;
             let facts = self.dns_controller.packet_domain_bitmap(
                 scope,
                 destination.ip(),
@@ -370,17 +413,12 @@ impl ControlPlaneHandle {
         );
         let mode_state = self.mode_state.as_ref().map(|state| state.read().clone());
         #[cfg(feature = "native-api")]
-        let native = self.native.as_ref().map(|native| {
-            (
-                self.diagnostics.read().generation,
-                native.catalog.snapshot(),
-            )
-        });
+        let catalog = self.native.as_ref().map(|native| native.catalog.snapshot());
         let mode = super::handoff::mode_decision(
             mode_state.as_ref(),
             &config,
             #[cfg(feature = "native-api")]
-            native.as_ref().map(|(_, catalog)| &**catalog),
+            catalog.as_deref(),
             decision.outbound.clone(),
             decision.must,
         );
@@ -400,7 +438,9 @@ impl ControlPlaneHandle {
             group_manager: self.group_manager.read().clone(),
             runtime: self.runtime_registry.read().clone(),
             #[cfg(feature = "native-api")]
-            native,
+            generation,
+            #[cfg(feature = "native-api")]
+            catalog,
         })
     }
 
@@ -435,7 +475,7 @@ impl ControlPlaneHandle {
                 None,
                 None,
                 #[cfg(feature = "native-api")]
-                record_route,
+                (record_route, &mut snapshot.generation),
             )
             .await;
         #[cfg(feature = "native-api")]
@@ -461,7 +501,7 @@ impl ControlPlaneHandle {
             snapshot.mode_state.as_ref(),
             &snapshot.config,
             #[cfg(feature = "native-api")]
-            snapshot.native.as_ref().map(|(_, catalog)| &**catalog),
+            snapshot.catalog.as_deref(),
             snapshot.decision.outbound.clone(),
             snapshot.decision.must,
         );
@@ -475,7 +515,7 @@ impl ControlPlaneHandle {
         domain_verified: bool,
         handoff: Option<&HandoffResult>,
         handoff_group: Option<&str>,
-        #[cfg(feature = "native-api")] record_route: bool,
+        #[cfg(feature = "native-api")] (record_route, rule_generation): (bool, &mut u64),
     ) -> RoutingDecision {
         let reroute_by_sniffed_domain = Self::should_reroute_sniffed_domain(
             dial_mode,
@@ -500,12 +540,11 @@ impl ControlPlaneHandle {
                 outbound: handoff_name(handoff.outbound).await,
                 must: handoff.must != 0,
                 mark: (handoff.mark != 0).then_some(handoff.mark),
-                matched_rule: None,
-                reroute_by_sniffed_domain: false,
                 native_route: RouteTraceSlot::kernel(
                     #[cfg(feature = "native-api")]
                     record_route,
                 ),
+                ..Default::default()
             };
         }
         let route_with_domain = Self::should_route_with_sniffed_domain(
@@ -530,12 +569,16 @@ impl ControlPlaneHandle {
             } else {
                 None
             };
+            #[cfg(feature = "native-api")]
+            {
+                *rule_generation = self.diagnostics.read().generation;
+            }
             RoutingDecision::from_router(
                 &router,
                 &routing_conn_info,
                 None,
                 #[cfg(feature = "native-api")]
-                native.map(|native| (native, self.diagnostics.read().generation)),
+                native.map(|native| (native, *rule_generation)),
             )
         };
         if let Some(ho) = handoff {
@@ -549,6 +592,11 @@ impl ControlPlaneHandle {
             );
         }
         if let Some(ho) = kernel_route {
+            // A repeat for Clash display is not the decision that forwarded these bytes.
+            #[cfg(feature = "native-api")]
+            {
+                decision.matched_rule_index = UNATTRIBUTED_RULE;
+            }
             decision.outbound = handoff_name(ho.outbound).await;
             decision.must = ho.must != 0;
             decision.mark = (ho.mark != 0).then_some(ho.mark);
@@ -713,12 +761,20 @@ mod native_tests {
         let _router = handle.router.write().await;
         let decision = tokio::time::timeout(
             Duration::from_millis(100),
-            handle.prepare_routing(DialMode::Ip, &info, false, Some(&handoff), None, false),
+            handle.prepare_routing(
+                DialMode::Ip,
+                &info,
+                false,
+                Some(&handoff),
+                None,
+                (false, &mut 0),
+            ),
         )
         .await
         .expect("native observation must not repeat routing");
         assert_eq!(decision.outbound, "direct");
         assert!(decision.matched_rule.is_none());
+        assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);
         handle.connection_tracker.disable_native();
     }
 }

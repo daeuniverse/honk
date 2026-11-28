@@ -5102,6 +5102,8 @@ paths:
                           line: 12
                           column: 5
                         kind: rule
+                        upload_bytes: '8192'
+                        download_bytes: '65536'
                       - rule_id: traffic:1
                         index: 1
                         expression: dip(198.51.100.0/24) -> proxy
@@ -5113,6 +5115,8 @@ paths:
                           line: 13
                           column: 5
                         kind: rule
+                        upload_bytes: '1024'
+                        download_bytes: '4096'
                       - rule_id: traffic:2
                         index: 2
                         expression: 'fallback: block'
@@ -5120,6 +5124,8 @@ paths:
                         must: false
                         source: null
                         kind: fallback
+                        upload_bytes: '0'
+                        download_bytes: '0'
                     fallback:
                       outbound: block
                       source: null
@@ -13016,6 +13022,8 @@ components:
         - must
         - source
         - kind
+        - upload_bytes
+        - download_bytes
       properties:
         rule_id:
           type: string
@@ -13041,6 +13049,12 @@ components:
           enum:
             - rule
             - fallback
+        upload_bytes:
+          $ref: '#/components/schemas/UInt64'
+          description: Visible tracked upload bytes attributed to this userspace rule or fallback in this generation. Excludes kernel decisions and fixed DNS routes.
+        download_bytes:
+          $ref: '#/components/schemas/UInt64'
+          description: Visible tracked download bytes under the same accounting scope as upload_bytes.
     RuleFallback:
       type: object
       required:

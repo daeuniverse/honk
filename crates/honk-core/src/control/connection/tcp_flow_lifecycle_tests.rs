@@ -79,6 +79,8 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
         routed_outbound: None,
         #[cfg(feature = "native-api")]
         native_flow_id: None,
+        #[cfg(feature = "native-api")]
+        rule_traffic: None,
         rule: "Fallback".to_string(),
         rule_payload: String::new(),
         chains: vec!["direct".to_string()],

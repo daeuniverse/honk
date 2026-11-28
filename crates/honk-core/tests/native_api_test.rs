@@ -541,6 +541,7 @@ fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> Co
         proxy: "current-leaf-must-not-be-used".into(),
         routed_outbound: Some("routed-group".into()),
         native_flow_id: None,
+        rule_traffic: None,
         rule: "private-legacy-rule".into(),
         rule_payload: "private-legacy-payload".into(),
         chains: vec!["private-legacy-chain".into()],

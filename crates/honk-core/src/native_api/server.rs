@@ -18,8 +18,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
-use super::{NativeState, Peer, router, timestamp};
-use crate::connection_tracker::ConnectionTracker;
+use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -147,13 +146,6 @@ impl Drop for PeerSlot {
     }
 }
 
-struct NativeConsumer(Arc<ConnectionTracker>);
-impl Drop for NativeConsumer {
-    fn drop(&mut self) {
-        self.0.disable_native();
-    }
-}
-
 /// Owns HTTP connections through bounded grace, then joins admitted credential work.
 pub struct NativeServer {
     stop: watch::Sender<bool>,
@@ -163,8 +155,7 @@ pub struct NativeServer {
 impl NativeServer {
     pub fn start(listener: TcpListener, state: Arc<NativeState>) -> Self {
         let (stop, receiver) = watch::channel(false);
-        state.tracker.enable_native();
-        let consumer = NativeConsumer(Arc::clone(&state.tracker));
+        let consumer = state.enable_connection_tracking();
         let supervisor = tokio::spawn(supervise(listener, state, receiver, consumer));
         Self { stop, supervisor }
     }
@@ -398,7 +389,7 @@ async fn supervise(
     listener: TcpListener,
     state: Arc<NativeState>,
     mut stop: watch::Receiver<bool>,
-    _consumer: NativeConsumer,
+    _consumer: ConnectionTrackingGuard,
 ) {
     let router = router(Arc::clone(&state));
     let observation = Arc::clone(&state.observation);

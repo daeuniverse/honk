@@ -25,9 +25,7 @@ fn direct_mark_preserves_rule_and_clears_override() {
                 outbound: routed.to_owned(),
                 must: false,
                 mark,
-                matched_rule: None,
-                reroute_by_sniffed_domain: false,
-                native_route: Default::default(),
+                ..Default::default()
             };
             decision.apply_final_outbound(replacement.map(str::to_owned));
             assert_eq!(decision.outbound, final_outbound);

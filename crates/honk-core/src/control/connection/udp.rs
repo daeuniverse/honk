@@ -373,6 +373,8 @@ impl ControlPlaneHandle {
             .map(|owner| owner.name());
         let group_owner =
             handoff_group.is_some() || matches!(&raw_dns_route, Some(RawDnsRoute::Group(_)));
+        #[cfg(feature = "native-api")]
+        let mut rule_generation = 0;
         let mut route = if let Some(snapshot) = &mut packet_routing {
             let mut input =
                 build_connection_info(quic_domain.clone(), original_dst, client_addr, "udp", None);
@@ -386,6 +388,10 @@ impl ControlPlaneHandle {
                 (observation.is_recording(), packet_route_budget.as_ref()),
             )
             .await?;
+            #[cfg(feature = "native-api")]
+            {
+                rule_generation = snapshot.generation;
+            }
             std::mem::take(&mut snapshot.decision)
         } else if let Some(raw_dns_route) = &raw_dns_route {
             let (outbound, mark) = match raw_dns_route {
@@ -399,9 +405,7 @@ impl ControlPlaneHandle {
                 outbound,
                 must: true,
                 mark,
-                matched_rule: None,
-                reroute_by_sniffed_domain: false,
-                native_route: Default::default(),
+                ..Default::default()
             }
         } else {
             let conn_info = build_connection_info(
@@ -418,10 +422,12 @@ impl ControlPlaneHandle {
                 handoff.as_ref(),
                 handoff_group,
                 #[cfg(feature = "native-api")]
-                observation.is_recording(),
+                (observation.is_recording(), &mut rule_generation),
             )
             .await
         };
+        #[cfg(feature = "native-api")]
+        let rule_traffic = route.rule_traffic(rule_generation);
         observation.routed(&mut route);
         #[cfg(feature = "legacy-tc")]
         let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
@@ -556,7 +562,7 @@ impl ControlPlaneHandle {
                         )
                     })
                 },
-                |snapshot| snapshot.native.clone(),
+                |snapshot| snapshot.native(),
             );
             #[cfg(feature = "native-api")]
             let mode_constraint = if let Some(expected) = &mode_decision.group_id {
@@ -1053,6 +1059,8 @@ impl ControlPlaneHandle {
                             .connection_tracker
                             .native_enabled()
                             .then(|| outbound_name.clone()),
+                        #[cfg(feature = "native-api")]
+                        rule_traffic,
                         #[cfg(feature = "native-api")]
                         native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
                         rule,

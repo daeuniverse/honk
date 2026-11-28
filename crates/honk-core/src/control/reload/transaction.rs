@@ -1018,6 +1018,9 @@ impl ControlPlane {
                 }
                 publication.commit();
                 *router_guard = new_router;
+                #[cfg(feature = "native-api")]
+                self.connection_tracker
+                    .reset_rule_traffic(generation.get(), route_count + 1);
                 crate::ebpf::record_pname_routing(
                     &router_guard,
                     datapath.backend,

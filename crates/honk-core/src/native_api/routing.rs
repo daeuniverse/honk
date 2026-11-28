@@ -154,6 +154,8 @@ pub(crate) struct RoutingRule {
     pub(crate) expression: String,
     pub(crate) outbound: String,
     pub(crate) must: bool,
+    pub(crate) upload_bytes: String,
+    pub(crate) download_bytes: String,
     pub(crate) source: Option<RuleSource>,
     pub(crate) kind: &'static str,
 }
@@ -284,7 +286,17 @@ pub(super) async fn rules(
         let router = state.traffic_router.read().await;
         let config = state.config.read().await;
         let generation = state.diagnostics.read().generation;
-        let mut result = dictionary(&router, &state.instance_id, generation, deadline, id)?;
+        let bytes = state
+            .tracker
+            .rule_traffic_snapshot(generation, router.route_count() + 1);
+        let mut result = dictionary(
+            &router,
+            &state.instance_id,
+            generation,
+            &bytes,
+            deadline,
+            id,
+        )?;
         let source = |index| {
             state
                 .observation
@@ -335,28 +347,35 @@ fn dictionary(
     router: &Router,
     instance: &str,
     generation: u64,
+    bytes: &[(u64, u64)],
     deadline: Instant,
     id: &RequestId,
 ) -> Result<RuleList, ApiError> {
     let mut rules = Vec::with_capacity(router.route_count() + 1);
     for (index, rule) in router.compiled_routes().iter().enumerate() {
         check_deadline(deadline, id)?;
+        let (up, down) = bytes[index];
         rules.push(RoutingRule {
             rule_id: rule_id(instance, generation, Some(rule.id)),
             index,
             expression: rule.expression.clone(),
             outbound: rule.action.outbound.clone(),
             must: rule.action.must,
+            upload_bytes: up.to_string(),
+            download_bytes: down.to_string(),
             source: None,
             kind: "rule",
         });
     }
+    let (up, down) = bytes[rules.len()];
     rules.push(RoutingRule {
         rule_id: rule_id(instance, generation, None),
         index: rules.len(),
         expression: crate::observe::rules::fallback_expression(router),
         outbound: router.fallback().outbound.clone(),
         must: router.fallback().must,
+        upload_bytes: up.to_string(),
+        download_bytes: down.to_string(),
         source: None,
         kind: "fallback",
     });

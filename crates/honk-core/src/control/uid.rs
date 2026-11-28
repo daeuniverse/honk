@@ -320,6 +320,7 @@ mod tests {
                     destination: dst,
                     owner_uid: NO_UID.into(),
                     native_flow_id: Some(flow.id().into()),
+                    rule_traffic: None,
                     routed_outbound: None,
                     proxy: "direct".into(),
                     rule: String::new(),
