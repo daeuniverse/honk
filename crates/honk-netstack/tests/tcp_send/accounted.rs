@@ -148,6 +148,13 @@ fn rack_capacity_refusal_preserves_retransmission_until_shared_budget_resumes() 
             "unfunded FIFO growth must not emit a packet"
         );
     }
+    let mut frame = [0; 1600];
+    assert_eq!(
+        stack.poll_transmit_burst(now, false, &mut [&mut frame], |_, _, _, _| panic!(
+            "unfunded retransmission"
+        )),
+        (0, honk_netstack::BurstStop::Deferred)
+    );
     assert_eq!(stack.tcp_stats(peer.id).unwrap().retrans_segments, 16);
     assert_eq!(budget.used(), budget.limit());
     drop(held);

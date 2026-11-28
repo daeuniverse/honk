@@ -133,7 +133,208 @@ impl Selection {
     }
 }
 
+// A plan contains no borrowed payload or speculative protocol state.
+pub(crate) struct NewBurst {
+    header: wire_tcp::DataHeader,
+    cursor: super::ring::SendCursor,
+    cap: usize,
+    remaining: usize,
+    pacer: Pacer,
+}
+
 impl Tcb {
+    pub(crate) fn new_burst(
+        &mut self,
+        now: Instant,
+        pool: &mut Pool,
+        max: usize,
+        first_len: usize,
+    ) -> Option<NewBurst> {
+        if self.state != TcpState::Established
+            || self.rst_pending
+            || self.fin_requested
+            || self.syn_due
+            || self.tlp_due
+            || self.probe_due
+            || self.persist
+            || self.sent.lost != 0
+            || self.recovery.state() != super::recovery::State::Open
+            || !self.ooo.is_empty()
+            || self.dsack.is_some()
+            || self.ooo_acks != 0
+            || self.write_blocked
+            || (self.sent.outstanding == 0
+                && now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto())
+        {
+            return None;
+        }
+        let options = self.options(now, false);
+        let cap = self.payload_cap(&options);
+        if cap == 0 || cap > pool.chunk() {
+            return None;
+        }
+        let flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        let available = self
+            .tx
+            .len()
+            .saturating_sub(flight)
+            .min((self.snd_wnd as usize).saturating_sub(flight));
+        let pipe = self.recovery.pipe(&self.sent, self.sack);
+        let budget = self.recovery.budget(pipe, self.cc.cwnd()) as usize;
+        let mut count = max.min(available / cap).min(budget.div_ceil(cap));
+        if count == 0 {
+            return None;
+        }
+        let hdr = Header {
+            src_port: self.tuple.local.port(),
+            dst_port: self.tuple.remote.port(),
+            seq: 0,
+            ack: self.rcv_nxt,
+            flags: ACK,
+            window: self.wire_window(false),
+            urgent: 0,
+            options,
+        };
+        let header =
+            wire_tcp::DataHeader::new(self.tuple.local.ip(), self.tuple.remote.ip(), &hdr, cap)?;
+        if first_len < header.len() + cap {
+            return None;
+        }
+        let mss = self.send_mss();
+        let mut pacer = self.pacer;
+        if let Some(rate) = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain()) {
+            let burst_cap = super::pacing::BURST_SEGMENTS;
+            if pacer
+                .check(now, (cap as u32).min(mss), rate, mss, burst_cap)
+                .is_some()
+            {
+                return None;
+            }
+            count = count.min(usize::try_from(pacer.tokens() / cap as u64).unwrap_or(usize::MAX));
+        }
+        if count == 0 {
+            return None;
+        }
+        // Grow only at the scalar allocation boundary. A competing flow or an early
+        // consumer stop must see the same committed capacity as after one pull.
+        if matches!(self.sent.ensure_room(pool, 2), Room::Refused) {
+            return None;
+        }
+        count = count.min(self.sent.queue.capacity() - self.sent.queue.len() - 1);
+        Some(NewBurst {
+            header,
+            cursor: self.tx.cursor(flight),
+            cap,
+            remaining: count,
+            pacer,
+        })
+    }
+
+    pub(crate) fn burst_segment(
+        &mut self,
+        now: Instant,
+        plan: &mut NewBurst,
+        out: &mut [u8],
+        first: bool,
+    ) -> Option<usize> {
+        let size = plan.header.len() + plan.cap;
+        if plan.remaining == 0 || out.len() < size {
+            return None;
+        }
+        let left = self.tx.len() - (self.snd_nxt.wrapping_sub(self.snd_una) as usize) - plan.cap;
+        let mut parts = [&[][..]; 2];
+        let payload = self.tx.slices_at(&mut plan.cursor, plan.cap, &mut parts);
+        plan.header
+            .write(&mut out[..size], self.snd_nxt, left == 0, payload);
+        if first {
+            self.pacer = plan.pacer;
+            self.pacing_deadline = None;
+            let right = self.wire_right(false);
+            self.max_adv_right = super::seq::max(self.max_adv_right, right);
+            self.last_adv_right = right;
+            self.ack_due = 0;
+            self.delack_deadline = None;
+            self.last_ack_sent = self.rcv_nxt;
+            self.full_segments = 0;
+        }
+        self.record_new(now, plan.cap, false, 1, plan.cap, false, left);
+        plan.remaining -= 1;
+        Some(size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_new(
+        &mut self,
+        now: Instant,
+        data: usize,
+        fin: bool,
+        segs: usize,
+        seg_size: usize,
+        probe: bool,
+        unsent_left: usize,
+    ) {
+        let first = self.snd_nxt;
+        if self.sent.outstanding == 0 {
+            if now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto() {
+                self.cc.restart_idle(self.send_mss());
+            }
+            // Nothing in flight: a new delivery-rate interval starts here, and a probe
+            // from an earlier burst can no longer be judged by this one's ACKs.
+            self.first_tx_ts = now;
+            self.delivered_ts = now;
+            self.recovery.rack.tlp = None;
+        }
+        if fin {
+            self.fin_seq = Some(self.snd_nxt.wrapping_add(data as u32));
+        }
+        self.snd_nxt = self.snd_nxt.wrapping_add(data as u32 + u32::from(fin));
+        // Less than a segment left to send and room in the window: the sender, not the
+        // path, limits this sample (draft-cheng-iccrg-delivery-rate-estimation §3.4).
+        let mss = self.send_mss();
+        let flight = self.recovery.pipe(&self.sent, self.sack) + data as u32;
+        if !probe
+            && !fin
+            && unsent_left < mss as usize
+            && flight + mss <= self.cc.cwnd()
+            && self.sent.lost == 0
+        {
+            self.app_limited_until = (self.delivered + u64::from(flight)).max(1);
+        }
+        for k in 1..=segs {
+            // The last segment ends at the FIN too, which takes one sequence number.
+            let end = if k == segs {
+                first.wrapping_add(data as u32 + u32::from(fin))
+            } else {
+                first.wrapping_add((k * seg_size) as u32)
+            };
+            self.sent.push(Descriptor {
+                end_seq: end,
+                xmit_ts: now,
+                flags: if fin && k == segs { SENT_FIN } else { 0 }
+                    | if self.app_limited_until != 0 {
+                        APP_LIMITED
+                    } else {
+                        0
+                    },
+                delivered: self.delivered,
+                delivered_ts: self.delivered_ts,
+                first_tx_ts: self.first_tx_ts,
+            });
+        }
+        self.pacer.sent(data as u32);
+        let ts = self.timestamp(now);
+        self.recovery.sent_bytes(data as u32, false, ts);
+        if !probe {
+            let pipe = self.recovery.pipe(&self.sent, self.sack);
+            if pipe + self.send_mss() > self.cc.cwnd() {
+                self.cwnd_limited = true;
+            }
+        } else {
+            self.recovery.rack.start_tlp(self.snd_nxt, false);
+        }
+        self.last_data_tx = now;
+    }
+
     #[cfg(test)]
     pub fn output(&mut self, now: Instant, out: &mut [u8], pool: &mut Pool) -> Output {
         self.output_with(now, out, pool, TxCaps::NONE, &mut Transmit::plain(0), true)
@@ -385,67 +586,10 @@ impl Tcb {
             Kind::Ack => {}
             Kind::Probe => self.probe_due = false,
             Kind::New { data, fin, .. } => {
-                let first = self.snd_nxt;
-                if self.sent.outstanding == 0 {
-                    if now.saturating_duration_since(self.last_data_tx) >= self.rtt.rto() {
-                        self.cc.restart_idle(self.send_mss());
-                    }
-                    // Nothing in flight: a new delivery-rate interval starts here, and a probe
-                    // from an earlier burst can no longer be judged by this one's ACKs.
-                    self.first_tx_ts = now;
-                    self.delivered_ts = now;
-                    self.recovery.rack.tlp = None;
-                }
-                if fin {
-                    self.fin_seq = Some(self.snd_nxt.wrapping_add(data as u32));
-                }
-                self.snd_nxt = self.snd_nxt.wrapping_add(data as u32 + u32::from(fin));
-                // Less than a segment left to send and room in the window: the sender, not the
-                // path, limits this sample (draft-cheng-iccrg-delivery-rate-estimation §3.4).
-                let mss = self.send_mss();
-                let flight = self.recovery.pipe(&self.sent, self.sack) + data as u32;
-                if !probe
-                    && !fin
-                    && unsent_left < mss as usize
-                    && flight + mss <= self.cc.cwnd()
-                    && self.sent.lost == 0
-                {
-                    self.app_limited_until = (self.delivered + u64::from(flight)).max(1);
-                }
-                for k in 1..=segs {
-                    // The last segment ends at the FIN too, which takes one sequence number.
-                    let end = if k == segs {
-                        first.wrapping_add(data as u32 + u32::from(fin))
-                    } else {
-                        first.wrapping_add((k * seg_size) as u32)
-                    };
-                    self.sent.push(Descriptor {
-                        end_seq: end,
-                        xmit_ts: now,
-                        flags: if fin && k == segs { SENT_FIN } else { 0 }
-                            | if self.app_limited_until != 0 {
-                                APP_LIMITED
-                            } else {
-                                0
-                            },
-                        delivered: self.delivered,
-                        delivered_ts: self.delivered_ts,
-                        first_tx_ts: self.first_tx_ts,
-                    });
-                }
-                self.pacer.sent(data as u32);
-                let ts = self.timestamp(now);
-                self.recovery.sent_bytes(data as u32, false, ts);
+                self.record_new(now, data, fin, segs, seg_size, probe, unsent_left);
                 if !probe {
-                    let pipe = self.recovery.pipe(&self.sent, self.sack);
-                    if pipe + self.send_mss() > self.cc.cwnd() {
-                        self.cwnd_limited = true;
-                    }
                     self.rearm_pto(now);
-                } else {
-                    self.recovery.rack.start_tlp(self.snd_nxt, false);
                 }
-                self.last_data_tx = now;
             }
             Kind::Retransmit {
                 index,

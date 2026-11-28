@@ -321,6 +321,57 @@ fn emit_parts(
     Some(total)
 }
 
+/// Invariant words of a run of same-size software TCP segments.
+pub(crate) struct DataHeader {
+    bytes: [u8; 100],
+    ip_len: usize,
+    len: usize,
+    seed: Checksum,
+}
+
+impl DataHeader {
+    pub(crate) fn new(src: IpAddr, dst: IpAddr, header: &Header, payload: usize) -> Option<Self> {
+        debug_assert_eq!((header.seq, header.flags), (0, ACK));
+        let mut bytes = [0; 100];
+        let tcp_len = header_len(&header.options, false);
+        let ip_len = emit_ip_header(&mut bytes, src, dst, PROTO_TCP, tcp_len + payload)?;
+        let len = ip_len + tcp_len;
+        let tcp = &mut bytes[ip_len..len];
+        write_header(tcp, header, false);
+        let mut seed = Checksum::pseudo(src, dst, PROTO_TCP, tcp_len + payload);
+        sum_header(&mut seed, header, tcp);
+        Some(Self {
+            bytes,
+            ip_len,
+            len,
+            seed,
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn write(&self, out: &mut [u8], seq: u32, push: bool, parts: &[&[u8]]) {
+        let (head, mut body) = out.split_at_mut(self.len);
+        head.copy_from_slice(&self.bytes[..self.len]);
+        let tcp = &mut head[self.ip_len..];
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        let mut checksum = self.seed;
+        checksum.add_u32(seq);
+        if push {
+            tcp[13] |= PSH;
+            checksum.add_u16(u16::from(PSH));
+        }
+        for &part in parts {
+            let (to, rest) = body.split_at_mut(part.len());
+            checksum.copy_add(to, part);
+            body = rest;
+        }
+        tcp[16..18].copy_from_slice(&checksum.finish().to_be_bytes());
+    }
+}
+
 fn sum_header(ck: &mut Checksum, hdr: &Header, head: &[u8]) {
     let offset_flags = ((head.len() as u16 / 4) << 12) | u16::from(hdr.flags);
     let mut sum = u64::from(hdr.src_port)

@@ -1,5 +1,37 @@
 use super::*;
 
+struct FlowBurst<'a> {
+    stack: &'a mut Stack,
+    id: FlowId,
+    now: Instant,
+    emitted: usize,
+    deficit: u32,
+}
+
+impl Drop for FlowBurst<'_> {
+    fn drop(&mut self) {
+        if self.emitted == 0 {
+            return;
+        }
+        let stack = &mut *self.stack;
+        let slot = &mut stack.table.slots[self.id.idx as usize];
+        let Some(Flow::Tcp(t)) = &mut slot.flow else {
+            unreachable!()
+        };
+        t.rearm_pto(self.now);
+        t.rearm(self.now);
+        slot.deficit = self.deficit;
+        if self.deficit < u32::from(stack.cfg.mtu) {
+            let id = stack.ready.pop_front().expect("active bulk sender");
+            debug_assert_eq!(id, self.id);
+            stack.ready.push_back(id);
+        }
+        stack.counters.tx_packets += self.emitted as u64;
+        stack.class = 3;
+        stack.sync(self.id.idx, self.now);
+    }
+}
+
 impl Stack {
     /// Read immediately after a successful pull, before installing the output's sidecar.
     pub fn take_fragment_output(&mut self) -> Option<crate::FragmentInfo> {
@@ -108,12 +140,27 @@ impl Stack {
             self.prepare_control_queue();
         }
         let result = 'pull: {
-            for (index, out) in frames[..limit].iter_mut().enumerate() {
+            let mut index = 0;
+            while index < limit {
+                if !control_only
+                    && let Some((count, keep_going)) =
+                        self.new_tcp_burst(now, &mut frames[index..limit], |i, bytes, tx| {
+                            emit(index + i, bytes, tx, None)
+                        })
+                {
+                    index += count;
+                    if !keep_going {
+                        break 'pull (index, BurstStop::Limit);
+                    }
+                    continue;
+                }
+                let out = &mut frames[index];
                 match self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, None) {
                     Ok(tx) => {
                         if !emit(index, &out[..tx.len], tx, self.take_fragment_output()) {
                             break 'pull (index + 1, BurstStop::Limit);
                         }
+                        index += 1;
                     }
                     Err(stop) => break 'pull (index, stop),
                 }
@@ -123,6 +170,69 @@ impl Stack {
         #[cfg(feature = "fuzz-checks")]
         self.check();
         result
+    }
+
+    fn new_tcp_burst(
+        &mut self,
+        now: Instant,
+        frames: &mut [&mut [u8]],
+        mut emit: impl FnMut(usize, &[u8], Transmit) -> bool,
+    ) -> Option<(usize, bool)> {
+        if frames.len() < 2
+            || !self.controls.is_empty()
+            || !self.timewait_ready.is_empty()
+            || self.udp_tx.pending()
+            || self.reasm.pending_icmp()
+        {
+            return None;
+        }
+        let id = *self.ready.front()?;
+        let source = self.table.source(id.idx);
+        let slot = &mut self.table.slots[id.idx as usize];
+        if slot.generation != id.generation || !slot.on_tx {
+            return None;
+        }
+        let Some(Flow::Tcp(t)) = &mut slot.flow else {
+            return None;
+        };
+        let mut plan = t.new_burst(now, &mut self.pool, frames.len(), frames[0].len())?;
+        let quantum = u32::from(self.cfg.mtu);
+        let competing = self.ready.len() > 1;
+        let deficit = slot.deficit;
+        self.now = now;
+        if let Some(shard) = &mut self.shard {
+            shard.fragment_output = None;
+        }
+        let mut run = FlowBurst {
+            stack: self,
+            id,
+            now,
+            emitted: 0,
+            deficit,
+        };
+        let Some(Flow::Tcp(t)) = &mut run.stack.table.slots[id.idx as usize].flow else {
+            unreachable!()
+        };
+        let mut keep_going = true;
+        for (index, out) in frames.iter_mut().enumerate() {
+            let Some(len) = t.burst_segment(now, &mut plan, out, index == 0) else {
+                break;
+            };
+            if run.deficit < quantum {
+                run.deficit += quantum;
+            }
+            run.deficit = run.deficit.saturating_sub(len as u32);
+            run.emitted += 1;
+            let mut tx = Transmit::plain(len);
+            tx.flow = Some(id);
+            tx.source = source;
+            keep_going = emit(index, &out[..len], tx);
+            if !keep_going || (competing && run.deficit < quantum) {
+                break;
+            }
+        }
+        debug_assert!(run.emitted != 0);
+        Some((run.emitted, keep_going))
     }
 
     fn poll_transmit_filtered(
