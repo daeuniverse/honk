@@ -75,6 +75,7 @@ pub struct GeneratedError {
     #[cfg(target_os = "linux")]
     peer: Option<crate::xdp::worker::PeerHold>,
     outputs: Arc<Outputs>,
+    _box_charge: MemoryReservation,
 }
 impl GeneratedError {
     #[cfg(target_os = "linux")]
@@ -111,7 +112,7 @@ impl RoutedCore {
         read: &PolicyRead<'_>,
         now: Instant,
         out: &mut [u8],
-    ) -> anyhow::Result<Option<GeneratedError>> {
+    ) -> anyhow::Result<Option<Box<GeneratedError>>> {
         self.check_policy(read)?;
         anyhow::ensure!(
             out.len() >= 1280,
@@ -165,6 +166,10 @@ impl RoutedCore {
                 self.pending_reassembly_error = Some(pending);
                 return Ok(None);
             }
+            let Some(box_charge) = self.budget.reserve(size_of::<GeneratedError>()) else {
+                self.pending_reassembly_error = Some(pending);
+                return Ok(None);
+            };
             let Some(metadata) = transit::quote_metadata(&pending.quote) else {
                 continue;
             };
@@ -306,7 +311,7 @@ impl RoutedCore {
                 continue;
             };
             self.reassembly_outputs.begin()?;
-            return Ok(Some(GeneratedError {
+            return Ok(Some(Box::new(GeneratedError {
                 ingress: pending.ingress,
                 route,
                 generation,
@@ -316,7 +321,8 @@ impl RoutedCore {
                 #[cfg(target_os = "linux")]
                 peer: pending.peer,
                 outputs: Arc::clone(&self.reassembly_outputs),
-            }));
+                _box_charge: box_charge,
+            })));
         }
         Ok(None)
     }
@@ -428,6 +434,23 @@ mod tests {
         let pending = core.pending_reassembly_error.as_mut().unwrap();
         assert_eq!(pending.deadline, deadline);
         assert!(pending.retry_at > now);
+        pending.retry_at = now;
+        let quote = pending.quote.as_ptr();
+        let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
+        let mut untouched = [0xa5; 1280];
+        assert!(
+            core.poll_reassembly_error(&authority.read_policy().await, now, &mut untouched)
+                .unwrap()
+                .is_none()
+        );
+        let pending = core.pending_reassembly_error.as_mut().unwrap();
+        assert_eq!(
+            (pending.deadline, pending.retry_at, pending.quote.as_ptr()),
+            (deadline, now, quote)
+        );
+        assert_eq!(untouched, [0xa5; 1280]);
+        assert_eq!(core.reassembly_outputs.pending(), 0);
+        drop(pressure);
         // Keep wall-clock scheduling out of the retry test; the absolute expiry is unchanged.
         pending.retry_at = now + Duration::from_secs(60);
         let retry = pending.retry_at;

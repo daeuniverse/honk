@@ -1,7 +1,5 @@
 use super::*;
 
-// Boxing retained owners would allocate on the packet output path.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum Retained {
     Endpoint(OutputOwner),
     Forward {
@@ -13,9 +11,11 @@ pub(super) enum Retained {
         _peer: Option<worker::PeerHold>,
     },
     Generated {
-        _owner: GeneratedError,
+        _owner: Box<GeneratedError>,
     },
 }
+
+const _: () = assert!(size_of::<Retained>() <= 208);
 
 pub(super) fn fail_local_applications(realms: &mut [Realm]) {
     for realm in realms {
