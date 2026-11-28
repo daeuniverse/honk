@@ -171,13 +171,13 @@ pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<RoutingConfig, super::ParseFailure> {
-    parse_section_indexed(section, diagnostics, |_, _| {})
+    parse_section_indexed(section, diagnostics, |_, _, _, _| {})
 }
 
 pub(super) fn parse_section_indexed(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
-    mut location: impl FnMut(Option<usize>, Expression<'_, '_, '_>),
+    mut location: impl FnMut(Option<usize>, Expression<'_, '_, '_>, &str, bool),
 ) -> Result<RoutingConfig, super::ParseFailure> {
     let mut config = RoutingConfig::default();
     let lines = read::statements(section, diagnostics, super::cursor::BodySyntax::Expressions);
@@ -221,18 +221,23 @@ pub(super) fn parse_section_indexed(
                 error.diagnostic.setting = SettingPath::new("routing").field("fallback");
                 error
             })?;
+            location(None, statement, &outbound, must);
             // A later merged fallback replaces the whole action, including must/mark.
             config.default_outbound = outbound;
             config.default_must = must;
             config.default_mark = mark;
-            location(None, statement);
         } else {
             match parse_routing_rule(statement, config.rules.len(), ordinal, diagnostics) {
                 Ok(Some((rule, source))) => {
                     if let Some(source) = source {
                         config.record_complex_rule_source(rule.name.clone(), source);
                     }
-                    location(Some(config.rules.len()), statement);
+                    location(
+                        Some(config.rules.len()),
+                        statement,
+                        rule.outbound.as_str(),
+                        rule.must,
+                    );
                     config.rules.push(rule);
                 }
                 Ok(None) => anchor.notice(

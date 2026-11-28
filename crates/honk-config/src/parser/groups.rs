@@ -239,7 +239,7 @@ fn append_filter(group: &mut Group, filter: Text<'_, '_>, diagnostics: &mut Pars
     group.filters.push(filter.raw().to_owned());
 }
 
-fn standalone_group_reference<'d, 'a>(text: Text<'d, 'a>) -> Option<Vec<Text<'d, 'a>>> {
+pub(super) fn standalone_group_reference<'d, 'a>(text: Text<'d, 'a>) -> Option<Vec<Text<'d, 'a>>> {
     let text = text.trim();
     if text.has_error() || !text.raw().starts_with("group(") {
         return None;

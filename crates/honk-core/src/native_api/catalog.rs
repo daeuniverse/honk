@@ -652,6 +652,7 @@ fn group_value(
         })
     });
     result["config"] = json!({
+        "member_ids": manager.group_members(&group.name).filter_map(|m| member_id(m, identity)).collect::<Vec<_>>(),
         "default_member_id": default_id, "final_outbound": group.final_outbound,
         "exit": group.exit,
         "check_url": check_url(group), "check_interval": group.check_interval.filter(|value| *value > 0),
@@ -777,7 +778,7 @@ pub(super) async fn group(
     Ok(Json(value).into_response())
 }
 
-/// The group's `policy` and `config`, the target of `PATCH`, tagged with the
+/// The group's name, policy and config, the target of `PATCH`, tagged with the
 /// configuration revision that `If-Match` compares.
 pub(super) async fn group_config(
     state: &NativeState,
@@ -785,8 +786,8 @@ pub(super) async fn group_config(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let (value, revision) = group_document(state, group_id, uri, id, GroupView::Config).await?;
-    let document = json!({"policy": value["policy"], "config": value["config"]});
+    let (mut value, revision) = group_document(state, group_id, uri, id, GroupView::Config).await?;
+    let document = json!({"name": value["name"].take(), "policy": value["policy"].take(), "config": value["config"].take()});
     Ok(([(header::ETAG, format!("\"{revision}\""))], Json(document)).into_response())
 }
 

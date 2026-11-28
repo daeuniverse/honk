@@ -32,6 +32,8 @@ pub(crate) enum WriteError {
     InvalidUtf8,
     #[error("configuration source changed but durability is unconfirmed")]
     ChangedButNotDurable,
+    #[error("not all configuration source replacements could be confirmed")]
+    PartialReplacement,
 }
 
 pub(crate) struct SourceFile {

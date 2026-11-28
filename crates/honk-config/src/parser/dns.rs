@@ -286,6 +286,12 @@ pub(super) fn parse_section(
     Ok(cfg)
 }
 
+pub(super) fn upstream_detour_separator(rest: Text<'_, '_>) -> Option<(usize, usize)> {
+    rest.find("->")
+        .map(|offset| (offset, 2))
+        .or_else(|| rest.find("outbound:").map(|offset| (offset, 9)))
+}
+
 fn parse_dns_upstreams(
     section: &Segment<'_, '_>,
     diagnostics: &mut ParserDiagnostics<'_>,
@@ -311,10 +317,7 @@ fn parse_dns_upstreams(
                 "upstream comments start at an unquoted token-head `#`",
             );
         }
-        let separator = rest
-            .find("->")
-            .map(|offset| (offset, 2))
-            .or_else(|| rest.find("outbound:").map(|offset| (offset, 9)));
+        let separator = upstream_detour_separator(rest);
         let legacy_separator = rest
             .raw()
             .find("->")

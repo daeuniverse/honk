@@ -44,6 +44,18 @@ pub struct SourceEditError {
     pub reason: Option<&'static str>,
 }
 
+impl SourceEditError {
+    const LIMIT: &str = "edited source exceeds the source byte limit";
+    fn size_limit() -> Self {
+        Self {
+            reason: Some(Self::LIMIT),
+        }
+    }
+    pub fn is_size_limit(&self) -> bool {
+        self.reason == Some(Self::LIMIT)
+    }
+}
+
 fn group_source_indices(documents: &[Document<'_>]) -> HashMap<String, usize> {
     let mut result = HashMap::new();
     for (index, document) in documents.iter().enumerate() {
@@ -60,19 +72,49 @@ fn group_source_indices(documents: &[Document<'_>]) -> HashMap<String, usize> {
     result
 }
 
+/// An exact predicate, never a caller-supplied dae expression.
+#[derive(Debug)]
+pub enum StaticGroupMember<'a> {
+    Node(&'a str),
+    Inline(&'a str),
+    Subscription { tag: &'a str, name: &'a str },
+    Group(&'a str),
+}
+
+impl StaticGroupMember<'_> {
+    fn expression(&self) -> Result<String, SourceEditError> {
+        let quote = |s: &str| quote_scalar(s, None);
+        Ok(match self {
+            Self::Node(name) => format!("name({})", quote(name)?),
+            Self::Inline(name) => format!("!subtag(regex: '.+') && name({})", quote(name)?),
+            Self::Subscription { tag, name } => {
+                format!("subtag({}) && name({})", quote(tag)?, quote(name)?)
+            }
+            Self::Group(name) => {
+                subgroup_name(name)?;
+                format!("group({})", quote(name)?)
+            }
+        })
+    }
+}
+
+fn subgroup_name(name: &str) -> Result<(), SourceEditError> {
+    if name.is_empty() || name.trim() != name || name.contains([',', '|', ')', '）']) {
+        Err(SourceEditError::default())
+    } else {
+        Ok(())
+    }
+}
+
 /// `None` removes every occurrence of a scalar in the winning declaration,
 /// preventing an earlier repeated scalar from becoming effective again.
 pub fn edit_group_source(
     source: &SourceSnapshot,
     name: &str,
     changes: &[(GroupField, Option<String>)],
+    members: Option<&[StaticGroupMember<'_>]>,
 ) -> Result<String, SourceEditError> {
-    let document = Document::parse_attempt(
-        Source::new(&source.content, source.source.clone()),
-        &mut Vec::new(),
-        false,
-    )
-    .map_err(|_| SourceEditError::default())?;
+    let document = managed_document(source)?;
     let group = document
         .sections()
         .filter(|root| root.header() == "group")
@@ -81,7 +123,7 @@ pub fn edit_group_source(
         .filter(|group| read::block_header(group).is_some_and(|header| header.raw() == name))
         .last()
         .ok_or_else(SourceEditError::default)?;
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut edits = Splices::default();
     let mut additions = String::new();
     let newline = if source.content.contains("\r\n") {
         "\r\n"
@@ -129,7 +171,7 @@ pub fn edit_group_source(
                     _ => quote_scalar(value, preferred),
                 }?;
                 if let Some((_, value)) = fields.last() {
-                    edits.push((value.span.start..value.span.end, encoded));
+                    edits.push((value.span.start..value.span.end, encoded))?;
                 } else {
                     if !additions.is_empty() {
                         additions.push_str(newline);
@@ -146,30 +188,456 @@ pub fn edit_group_source(
                     edits.push((
                         line_of(&source.content, text.span.start..text.span.end),
                         String::new(),
-                    ));
+                    ))?;
                 }
+            }
+        }
+    }
+    if let Some(members) = members {
+        if members.is_empty() {
+            return Err(SourceEditError::default());
+        }
+        let mut members = members.iter();
+        let mut filter_indent = None;
+        for child in group
+            .body()
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_block() && !s.is_ignored())
+        {
+            let text = Text::segment(&child);
+            let Some((key, value)) = text.kv() else {
+                continue;
+            };
+            if key.raw() != "filter" {
+                continue;
+            }
+            filter_indent = filter_indent.or_else(|| {
+                own_line_start(&source.content, key.span.start)
+                    .map(|start| &source.content[start..key.span.start])
+            });
+            if let Some(member) = members.next() {
+                edits.push((value.span.start..value.span.end, member.expression()?))?;
+            } else {
+                edits.push((
+                    line_of(&source.content, text.span.start..text.span.end),
+                    String::new(),
+                ))?;
+            }
+        }
+        for member in members {
+            if !additions.is_empty() {
+                additions.push_str(newline);
+            }
+            if let Some(indent) = filter_indent {
+                additions.push_str(indent);
+            } else {
+                additions.push_str(indent);
+                additions.push_str("    ");
+            }
+            additions.push_str("filter: ");
+            additions.push_str(&member.expression()?);
+            if additions.len() > super::SourceLimits::DEFAULT.max_bytes {
+                return Err(SourceEditError::size_limit());
             }
         }
     }
     if !additions.is_empty() {
         let close = group.span().end - 1;
         match own_line_start(&source.content, close) {
-            Some(line_start) => edits.push((line_start..line_start, additions + newline)),
+            Some(line_start) => edits.push((line_start..line_start, additions + newline))?,
             None => edits.push((
                 close..close,
                 format!("{newline}{additions}{newline}{indent}"),
-            )),
+            ))?,
         }
     }
-    edits.sort_unstable_by_key(|(range, _)| range.start);
-    if edits.windows(2).any(|pair| pair[0].0.end > pair[1].0.start) {
-        return Err(SourceEditError::default());
+    edits.apply(&source.content)
+}
+
+#[derive(Default)]
+struct Splices {
+    replacements: Vec<(Range<usize>, String)>,
+    bytes: usize,
+}
+
+impl Splices {
+    fn push(&mut self, edit: (Range<usize>, String)) -> Result<(), SourceEditError> {
+        self.bytes = self.bytes.saturating_add(edit.1.len());
+        if self.bytes > super::SourceLimits::DEFAULT.max_bytes {
+            return Err(SourceEditError::size_limit());
+        }
+        self.replacements.push(edit);
+        Ok(())
     }
-    let mut output = source.content.to_string();
-    for (range, text) in edits.into_iter().rev() {
-        output.replace_range(range, &text);
+
+    fn apply(mut self, content: &str) -> Result<String, SourceEditError> {
+        self.replacements
+            .sort_unstable_by_key(|(range, _)| (range.start, range.end));
+        let mut end = 0;
+        let mut len = self.bytes;
+        for (span, _) in &self.replacements {
+            if span.start < end {
+                return Err(SourceEditError::default());
+            }
+            len += span.start - end;
+            end = span.end;
+        }
+        len += content.len() - end;
+        if len > super::SourceLimits::DEFAULT.max_bytes {
+            return Err(SourceEditError::size_limit());
+        }
+        let mut output = String::with_capacity(len);
+        let mut start = 0;
+        for (span, text) in self.replacements {
+            output.push_str(&content[start..span.start]);
+            output.push_str(&text);
+            start = span.end;
+        }
+        output.push_str(&content[start..]);
+        Ok(output)
     }
-    Ok(output)
+}
+
+/// All references in this source, including declarations hidden by later sources.
+pub struct RenamedSource {
+    pub content: String,
+    pub native_settings_changed: bool,
+}
+
+fn scalar_spelling(original: Text<'_, '_>, replacement: &str) -> Result<String, SourceEditError> {
+    let preferred = original
+        .quoted_prefix()
+        .filter(|q| q.span == original.span)
+        .and_then(|q| q.raw().chars().next());
+    if preferred.is_none()
+        && replacement
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '|'))
+    {
+        Ok(replacement.to_owned())
+    } else {
+        quote_scalar(replacement, preferred)
+    }
+}
+
+fn rename_scalar(
+    text: Text<'_, '_>,
+    old: &str,
+    new: &str,
+    edits: &mut Splices,
+) -> Result<(), SourceEditError> {
+    if text.unquote().raw() == old {
+        edits.push((text.span.start..text.span.end, scalar_spelling(text, new)?))?;
+    }
+    Ok(())
+}
+
+fn rename_field(
+    block: &Segment<'_, '_>,
+    key: &str,
+    old: &str,
+    new: &str,
+    edits: &mut Splices,
+) -> Result<(), SourceEditError> {
+    for child in block
+        .body()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_block() && !s.is_ignored())
+    {
+        if let Some((field, value)) = Text::segment(&child).kv()
+            && field.raw() == key
+        {
+            rename_scalar(value, old, new, edits)?;
+        }
+    }
+    Ok(())
+}
+
+fn rename_subgroups(
+    value: Text<'_, '_>,
+    old: &str,
+    new: &str,
+    edits: &mut Splices,
+) -> Result<bool, SourceEditError> {
+    let mut found = false;
+    for argument in super::groups::standalone_group_reference(value)
+        .into_iter()
+        .flatten()
+    {
+        let argument = argument.trim();
+        let raw = argument.unquote().raw();
+        if !raw.split([',', '|']).any(|part| part.trim() == old) {
+            continue;
+        }
+        subgroup_name(new)?;
+        found = true;
+        let mut changed = String::with_capacity(raw.len());
+        for part in raw.split_inclusive([',', '|']) {
+            if part.trim_end_matches([',', '|']).trim() == old {
+                let start = part.find(old).expect("matched subgroup");
+                changed.push_str(&part[..start]);
+                changed.push_str(new);
+                changed.push_str(&part[start + old.len()..]);
+            } else {
+                changed.push_str(part);
+            }
+            if changed.len() > super::SourceLimits::DEFAULT.max_bytes {
+                return Err(SourceEditError::size_limit());
+            }
+        }
+        edits.push((
+            argument.span.start..argument.span.end,
+            scalar_spelling(argument, &changed)?,
+        ))?;
+    }
+    Ok(found)
+}
+
+fn rename_subscription_entries(
+    block: &Segment<'_, '_>,
+    starts: &[usize],
+    old: &str,
+    new: &str,
+    edits: &mut Splices,
+) -> Result<(), SourceEditError> {
+    if starts.is_empty() || !block.is_block() {
+        return Ok(());
+    }
+    if starts[0] == block.span().start {
+        let legacy = Text::segment(block)
+            .kv()
+            .is_some_and(|(_, v)| v.raw().is_empty());
+        let mut fields = Vec::new();
+        option_spans(block, "route", legacy, &mut fields);
+        if legacy {
+            option_spans(block, "download_detour", true, &mut fields);
+        }
+        for (_, value) in fields {
+            rename_scalar(value, old, new, edits)?;
+        }
+    } else {
+        for entry in block.body_with(BodySyntax::Entries).into_iter().flatten() {
+            let span = entry.span();
+            let range = starts.partition_point(|start| *start < span.start)
+                ..starts.partition_point(|start| *start < span.end);
+            rename_subscription_entries(&entry, &starts[range], old, new, edits)?;
+        }
+    }
+    Ok(())
+}
+
+fn rename_in_group(
+    group: &Segment<'_, '_>,
+    old: &str,
+    new: &str,
+    edits: &mut Splices,
+) -> Result<(), SourceEditError> {
+    if let Some(header) = read::block_header(group)
+        && header.raw() == old
+    {
+        edits.push((header.span.start..header.span.end, new.to_owned()))?;
+    }
+    let mut has_subgroup = false;
+    for child in group
+        .body()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_block() && !s.is_ignored())
+    {
+        if let Some((key, value)) = Text::segment(&child).kv() {
+            match key.raw() {
+                "filter" => has_subgroup |= rename_subgroups(value, old, new, edits)?,
+                "final" | "exit" => rename_scalar(value, old, new, edits)?,
+                _ => {}
+            }
+        }
+    }
+    if has_subgroup {
+        rename_field(group, "default", old, new, edits)?;
+    }
+    Ok(())
+}
+
+/// A new group name enters both declaration headers and raw routing targets. Validate those
+/// grammars once, before any source can receive the replacement text.
+pub struct GroupRename<'a> {
+    old: &'a str,
+    new: &'a str,
+}
+
+impl<'a> GroupRename<'a> {
+    pub fn new(old: &'a str, new: &'a str) -> Result<Self, SourceEditError> {
+        let reserved = |name: &str| {
+            matches!(
+                name,
+                "direct" | "block" | "routing" | "must_rules" | "control_plane_routing"
+            )
+        };
+        if old.is_empty()
+            || reserved(old)
+            || reserved(new)
+            || new.is_empty()
+            || new.trim() != new
+            || new.chars().any(char::is_control)
+        {
+            return Err(SourceEditError::default());
+        }
+        let probe = format!("group {{\n{new} {{}}\n}}\nrouting {{\nfallback: {new}\n}}\n");
+        let cfg = super::parse_dae_config_with_detailed_diagnostics(&probe, &mut Vec::new())
+            .map_err(|_| SourceEditError::default())?;
+        if cfg.groups.len() != 1
+            || cfg.groups[0].name != new
+            || cfg.routing.default_outbound != new
+            || cfg.routing.default_must
+        {
+            return Err(SourceEditError::default());
+        }
+        Ok(Self { old, new })
+    }
+
+    pub fn edit(&self, source: &SourceSnapshot) -> Result<Option<RenamedSource>, SourceEditError> {
+        let (old, new) = (self.old, self.new);
+        let document = managed_document(source)?;
+        let mut notices = Vec::new();
+        let mut diagnostics =
+            super::diagnostics::ParserDiagnostics::new(&mut notices, source.source.clone());
+        let mut edits = Splices::default();
+        let mut native_settings_changed = false;
+        let mut routing = Vec::new();
+        for root in document.sections() {
+            match root.header() {
+                "group" => {
+                    for group in root
+                        .body_with(BodySyntax::Declarations)
+                        .into_iter()
+                        .flatten()
+                        .filter(Segment::is_block)
+                    {
+                        rename_in_group(&group, old, new, &mut edits)?;
+                    }
+                }
+                "routing" => routing.push(root),
+                "dns" => {
+                    for upstream in root
+                        .body()
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| s.is_block() && s.header() == "upstream")
+                    {
+                        for line in read::child_statements(
+                            &upstream,
+                            &mut diagnostics,
+                            BodySyntax::Statements,
+                        ) {
+                            if !line.has_error()
+                                && let Some((_, rest)) = line.kv()
+                                && let Some((at, len)) = super::dns::upstream_detour_separator(rest)
+                            {
+                                rename_scalar(
+                                    rest.sub(at + len, rest.raw().len()).trim(),
+                                    old,
+                                    new,
+                                    &mut edits,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                "assets" => {
+                    rename_field(&root, "route", old, new, &mut edits)?;
+                    for child in root
+                        .body()
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| s.is_block() && matches!(s.header(), "ui" | "geodata"))
+                    {
+                        rename_field(&child, "route", old, new, &mut edits)?;
+                    }
+                }
+                "subscription" => {
+                    let mut entries = Vec::new();
+                    super::entries::parse_subscription_section_indexed(
+                        std::slice::from_ref(&root),
+                        &AssetsConfig::default(),
+                        &mut diagnostics,
+                        |_, span| {
+                            if let Some(span) = span {
+                                entries.push(span.start);
+                            }
+                        },
+                    )
+                    .map_err(|_| SourceEditError::default())?;
+                    rename_subscription_entries(&root, &entries, old, new, &mut edits)?;
+                }
+                "experimental" => {
+                    for block in root.body().into_iter().flatten().filter(Segment::is_block) {
+                        match block.header() {
+                            "native_api" => {
+                                let count = edits.replacements.len();
+                                rename_field(
+                                    &block,
+                                    "geodata_download_detour",
+                                    old,
+                                    new,
+                                    &mut edits,
+                                )?;
+                                native_settings_changed |= edits.replacements.len() != count;
+                            }
+                            "clash_api" => rename_field(
+                                &block,
+                                "external_ui_download_detour",
+                                old,
+                                new,
+                                &mut edits,
+                            )?,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut result = Ok(());
+        super::routing::parse_section_indexed(
+            &routing,
+            &mut diagnostics,
+            |ordinal, stmt, outbound, must| {
+                if result.is_err() || outbound != old {
+                    return;
+                }
+                let start = if ordinal.is_some() {
+                    stmt.find("->").unwrap() + 2
+                } else {
+                    stmt.find(":").unwrap() + 1
+                };
+                let target = stmt.sub(start, stmt.span.end).trim();
+                let token = if must {
+                    target
+                        .sub(target.span.start, target.span.end - "(must)".len())
+                        .trim()
+                } else {
+                    target
+                };
+                let span = token.span.start..token.span.end;
+                result = if &source.content[span.clone()] == old {
+                    edits.push((span, new.to_owned()))
+                } else {
+                    Err(SourceEditError::default())
+                };
+            },
+        )
+        .map_err(|_| SourceEditError::default())?;
+        result?;
+        if edits.replacements.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(RenamedSource {
+            content: edits.apply(&source.content)?,
+            native_settings_changed,
+        }))
+    }
 }
 
 fn quote_scalar(value: &str, preferred: Option<char>) -> Result<String, SourceEditError> {
@@ -973,32 +1441,36 @@ pub fn source_indices(
     };
     let mut diagnostics =
         super::diagnostics::ParserDiagnostics::new(&mut notices, source.source.clone());
-    super::routing::parse_section_indexed(&sections, &mut diagnostics, |ordinal, statement| {
-        let span = statement.span;
-        if let Some(index) = sources
-            .iter()
-            .position(|source| source.source.index() == span.source)
-        {
-            let (line, column) = documents[index].source().location(span.start);
-            let location = RuleSourceLocation {
-                source_index: index,
-                bytes: span.start..span.end,
-                line,
-                column,
-                expression: match ordinal {
-                    Some(_) => statement.sub(span.start, statement.find("->").unwrap()),
-                    None => statement,
+    super::routing::parse_section_indexed(
+        &sections,
+        &mut diagnostics,
+        |ordinal, statement, _, _| {
+            let span = statement.span;
+            if let Some(index) = sources
+                .iter()
+                .position(|source| source.source.index() == span.source)
+            {
+                let (line, column) = documents[index].source().location(span.start);
+                let location = RuleSourceLocation {
+                    source_index: index,
+                    bytes: span.start..span.end,
+                    line,
+                    column,
+                    expression: match ordinal {
+                        Some(_) => statement.sub(span.start, statement.find("->").unwrap()),
+                        None => statement,
+                    }
+                    .trim()
+                    .display(),
+                };
+                if ordinal.is_some() {
+                    result.rules.push(location);
+                } else {
+                    result.fallback = Some(location);
                 }
-                .trim()
-                .display(),
-            };
-            if ordinal.is_some() {
-                result.rules.push(location);
-            } else {
-                result.fallback = Some(location);
             }
-        }
-    })
+        },
+    )
     .map_err(|_| SourceEditError::default())?;
     let dns = documents
         .iter()

@@ -3454,6 +3454,8 @@ paths:
                         name: jp
                         kind: group
                     config:
+                      member_ids: [node-hk-01, group-jp]
+                      exit: null
                       default_member_id: null
                       final_outbound: direct
                       check_url: null
@@ -3496,6 +3498,8 @@ paths:
                       supports_nested_groups: true
                       mutable_config:
                         - policy
+                        - name
+                        - member_ids
                         - default_member_id
                         - final_outbound
                         - check_url
@@ -3527,9 +3531,9 @@ paths:
       operationId: getGroupConfig
       tags:
         - Groups
-      summary: Read the group's policy and configured options
+      summary: Read the group's name, policy and configured options
       description: |
-        Returns the group's policy and config, the same values GET
+        Returns the group's name, policy and config, the same values GET
         /groups/{group_id} embeds, as the target document of PATCH. The ETag is
         the configuration-wide revision in double quotes; it changes only with
         an accepted configuration change.
@@ -3555,10 +3559,13 @@ paths:
               examples:
                 current:
                   value:
+                    name: proxy
                     policy:
                       kind: urltest
                       native: urltest
                     config:
+                      member_ids: [node-hk-01, group-jp]
+                      exit: null
                       default_member_id: null
                       final_outbound: direct
                       check_url: null
@@ -3599,6 +3606,7 @@ paths:
         unsupported_value. Requires resources.groups.config_patch. If-Match carries the
         configuration-wide revision from the ETag of GET; see
         [Groups](/v0.1.0/en/docs/groups.html) for 412 and 409.
+        Replacing member_ids materializes the direct members as static filters. An empty selection or an inexpressible set is refused before writing. Renaming updates source references together; the group_update result identifies the newly published group.
       x-permission: control
       security:
         - bearerAuth: []
@@ -3718,8 +3726,14 @@ paths:
         '428':
           $ref: '#/components/responses/PreconditionRequired'
         '503':
-          $ref: '#/components/responses/Unavailable'
-          description: The change could not be queued (temporarily_unavailable); nothing is written. Retry after Retry-After.
+          description: A pre-write unavailability may be retried. If source replacement already began, details.written is true and committed is false; inspect the files instead of retrying automatically.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+            Retry-After: {description: Only when retry is safe., schema: {type: integer, minimum: 1}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /api/v1/groups/{group_id}/selection:
     parameters:
       - $ref: '#/components/parameters/GroupId'
@@ -10552,11 +10566,13 @@ components:
             question: {type: string, enum: [none, availability, response, qualification, recovery]}
     GroupConfigDocument:
       type: object
-      description: The group's policy and configured options, the target document of PATCH /groups/{group_id}/config.
+      description: The group's name, policy and configured options, the target document of PATCH /groups/{group_id}/config.
       required:
+        - name
         - policy
         - config
       properties:
+        name: {type: string, minLength: 1}
         policy:
           $ref: '#/components/schemas/GroupPolicy'
         config:
@@ -10565,6 +10581,7 @@ components:
       type: object
       description: The group's own configured options, patched through PATCH /groups/{group_id}/config. For an option the engine supports, null means the group sets no value of its own and the engine's inheritance and defaults apply. Engine-only options go in a nested x-<engine> member, for example config["x-dae"].check_addresses; GET reports these members and they are not patch targets. Other unlisted keys are not allowed.
       required:
+        - member_ids
         - default_member_id
         - final_outbound
         - exit
@@ -10579,6 +10596,11 @@ components:
           type: object
           description: The engine's own group options, keyed by name. GET reports them; PATCH does not address them.
       properties:
+        member_ids:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+          description: Direct node and subgroup IDs in runtime order. Writing this list replaces dynamic filters with explicit members.
         default_member_id:
           type:
             - string
@@ -10763,6 +10785,8 @@ components:
             type: string
             enum:
               - policy
+              - name
+              - member_ids
               - default_member_id
               - final_outbound
               - exit
@@ -10875,6 +10899,8 @@ components:
       items:
         oneOf:
           - $ref: '#/components/schemas/PolicyPatch'
+          - $ref: '#/components/schemas/GroupNamePatch'
+          - $ref: '#/components/schemas/GroupMembersPatch'
           - $ref: '#/components/schemas/MemberIdPatch'
           - $ref: '#/components/schemas/OutboundPatch'
           - $ref: '#/components/schemas/ExitPatch'
@@ -10886,6 +10912,24 @@ components:
           - $ref: '#/components/schemas/RemovePatch'
           - $ref: '#/components/schemas/CopyMovePatch'
       description: RFC 6902 operations over the group's policy and config, applied in order. Bounded by resources.groups.max_patch_operations. Members an operation object does not define are ignored (RFC 6902 §4).
+    GroupNamePatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op: {enum: [add, replace, test]}
+        path: {const: /name}
+        value: {type: string, minLength: 1, not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}}
+    GroupMembersPatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op: {enum: [add, replace, test]}
+        path: {const: /config/member_ids}
+        value:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {type: string, minLength: 1}
     PolicyPatch:
       type: object
       required:
@@ -11069,6 +11113,8 @@ components:
       type: string
       enum:
         - /policy
+        - /name
+        - /config/member_ids
         - /config/default_member_id
         - /config/final_outbound
         - /config/exit
@@ -11087,6 +11133,7 @@ components:
           const: remove
         path:
           $ref: '#/components/schemas/MutableGroupPath'
+          not: {enum: [/name, /config/member_ids]}
     CopyMovePatch:
       type: object
       required:

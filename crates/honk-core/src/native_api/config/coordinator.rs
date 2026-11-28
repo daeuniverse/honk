@@ -158,11 +158,12 @@ impl Worker {
                 let id = reservation.id.clone();
                 let group_id = patch.id.clone();
                 let revision = patch.revision.clone();
+                let catalog = Arc::clone(&patch.catalog);
                 match self
                     .prepare_group_patch(*patch, &reservation.principal)
                     .await
                 {
-                    Ok(Some((candidate, sources, diagnostics, committed))) => {
+                    Ok(Some((name, (candidate, sources, diagnostics, committed)))) => {
                         self.replace_operation(
                             &id,
                             ActivationRequest {
@@ -172,7 +173,7 @@ impl Worker {
                                 expected_group_revision: Some(revision),
                                 deferred_provider: None,
                             },
-                            Some(&group_id),
+                            Some((&catalog, &name)),
                             committed,
                         )
                         .await;
@@ -478,7 +479,9 @@ impl Worker {
         &self,
         patch: super::super::groups::GroupPatch,
         principal: &str,
-    ) -> Result<Option<Prepared>, ApiError> {
+    ) -> Result<Option<(String, Prepared)>, ApiError> {
+        use super::super::groups;
+        use honk_config::parser::source_edit::{GroupRename, edit_group_source};
         let if_match = patch.expected.clone()?;
         patch.validate_shape()?;
         let accepted = self
@@ -506,47 +509,198 @@ impl Worker {
         if let Some(reason) = self.service.source_refusal(&accepted, index) {
             return Err(super::super::groups::read_only().with_reason(reason));
         }
-        let changes = patch.changes()?;
-        let content = honk_config::parser::source_edit::edit_group_source(
-            &accepted.update.sources[index],
-            &patch.name,
-            &changes,
-        )
-        .map_err(|_| invalid())?;
-        let condition = Precondition::Group {
-            if_match,
-            sha256: accepted.hashes[index].clone(),
-            revision: patch.revision,
-        };
-        if content == accepted.update.sources[index].content.as_ref() {
-            let store = self.store.clone();
-            let service = Arc::clone(&self.service);
-            tokio::task::spawn_blocking(move || {
-                let mut diagnostics = Vec::new();
-                let moved = || condition.refused(&store, None, &service);
-                let baseline = store
-                    .load(&HashMap::new(), &mut diagnostics)
-                    .map_err(|_| moved())?;
-                if service.sources.revision().as_deref() != condition.revision()
-                    || !same_source_documents(&accepted.update.sources, &baseline.sources)
+        let check = self.candidate_check().await?;
+        let service = Arc::clone(&self.service);
+        let principal = principal.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let changes = patch.changes()?;
+            let store = &check.store;
+            let moved = || {
+                if service
+                    .sources
+                    .revision()
+                    .is_some_and(|r| if_match.matches(&r))
                 {
+                    changed()
+                } else {
+                    stale()
+                }
+            };
+            let refused = |e| {
+                if e == WriteError::Conflict {
+                    moved()
+                } else {
+                    store_write_error(store, e)
+                }
+            };
+            let original = &accepted.update.sources;
+            let baseline = store
+                .load(&HashMap::new(), &mut Vec::new())
+                .map_err(|_| moved())?;
+            if service.sources.revision().as_deref() != Some(&patch.revision)
+                || !same_source_documents(original, &baseline.sources)
+            {
+                return Err(moved());
+            }
+            let final_name = changes.rename.as_deref().unwrap_or(&patch.name);
+            let rename = if let Some(name) = &changes.rename {
+                if check.secrets.contains(name) {
+                    return Err(groups::rename_error());
+                }
+                Some(GroupRename::new(&patch.name, name).map_err(|_| groups::rename_error())?)
+            } else {
+                None
+            };
+            let mut documents = original.clone();
+            let mut overlay = HashMap::new();
+            let mut pins = Vec::new();
+            let mut edited_bytes = 0;
+            for (i, doc) in documents.iter_mut().enumerate() {
+                let mut protected_setting = false;
+                if let Some(rename) = &rename
+                    && let Some(edit) = rename.edit(doc).map_err(|e| {
+                        if e.is_size_limit() {
+                            too_large()
+                        } else {
+                            groups::rename_error()
+                        }
+                    })?
+                {
+                    protected_setting = edit.native_settings_changed;
+                    doc.content = Arc::from(edit.content);
+                }
+                if i == index && (!changes.fields.is_empty() || changes.members.is_some()) {
+                    let filters = changes.members.as_ref().map(|m| m.filters.as_slice());
+                    doc.content = Arc::from(
+                        edit_group_source(doc, final_name, &changes.fields, filters).map_err(
+                            |e| {
+                                if e.is_size_limit() {
+                                    too_large()
+                                } else if filters.is_some() {
+                                    groups::member_error()
+                                } else {
+                                    invalid()
+                                }
+                            },
+                        )?,
+                    );
+                }
+                if doc.content == original[i].content {
+                    continue;
+                }
+                edited_bytes += doc.content.len();
+                if edited_bytes > MAX_SOURCE_BYTES {
+                    return Err(too_large());
+                }
+                if i != index
+                    && let Some(reason) =
+                        service.source_refusal_with_secrets(&accepted, i, &check.secrets)
+                {
+                    return Err(groups::protected_reference().with_reason(reason));
+                }
+                if protected_setting {
+                    return Err(groups::protected_reference()
+                        .with_reason(WriteRefusal::ListenerSettingsChanged));
+                }
+                if check.secrets.contains(&doc.content) {
+                    return Err(if i != index {
+                        groups::protected_reference()
+                    } else {
+                        denied().with_reason(WriteRefusal::ListenerSecretInContent)
+                    });
+                }
+                let pin = store.pin(&doc.path).map_err(refused)?;
+                if pin.sha256() != accepted.hashes[i] {
                     return Err(moved());
                 }
-                Ok(())
-            })
-            .await
-            .map_err(|_| unavailable())??;
-            return Ok(None);
-        }
-        self.prepare_replace(
-            &accepted.ids[&accepted.update.sources[index].path],
-            content,
-            condition,
-            None,
-            principal,
-        )
+                overlay.insert(doc.path.clone(), Arc::clone(&doc.content));
+                pins.push((i, pin));
+            }
+            if pins.is_empty() && changes.members.is_none() {
+                return Ok(None);
+            }
+            let mut diagnostics = Vec::new();
+            let target = &documents[index];
+            let source_id = &accepted.ids[&target.path];
+            let loaded = store.load(&overlay, &mut diagnostics).map_err(|e| {
+                config_error(
+                    e,
+                    &diagnostics,
+                    original,
+                    Some(source_id),
+                    Some(&accepted.ids),
+                )
+            })?;
+            if !same_source_documents(&documents, &loaded.sources) {
+                return Err(moved());
+            }
+            if changes.rename.is_some()
+                && (loaded
+                    .config
+                    .experimental
+                    .native_api
+                    .geodata_download_detour
+                    != check.active.experimental.native_api.geodata_download_detour
+                    || loaded
+                        .config
+                        .experimental
+                        .clash_api
+                        .external_ui_download_detour
+                        != check
+                            .active
+                            .experimental
+                            .clash_api
+                            .external_ui_download_detour)
+            {
+                return Err(groups::protected_reference());
+            }
+            let validated = check.validate(
+                loaded,
+                &mut diagnostics,
+                Some((&accepted, &target.path, &target.content)),
+                Some(source_id),
+                Some(&accepted.ids),
+            )?;
+            if changes.rename.is_some()
+                && (validated.config.groups.iter().any(|g| g.name == patch.name)
+                    || !validated.config.groups.iter().any(|g| g.name == final_name))
+            {
+                return Err(groups::rename_error());
+            }
+            if let Some(members) = &changes.members {
+                members.check(&validated.config, final_name)?;
+            }
+            let recheck = || {
+                #[cfg(test)]
+                {
+                    let hook = service.before_replace.lock().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                if service.sources.revision().as_deref() != Some(&patch.revision) {
+                    return Err(WriteError::Conflict);
+                }
+                check.recheck(&overlay, &validated)
+            };
+            if pins.is_empty() {
+                recheck().map_err(refused)?;
+                return Ok(None);
+            }
+            let pins = pins
+                .into_iter()
+                .map(|(i, pin)| (pin, accepted.hashes[i].as_str(), &documents[i]))
+                .collect();
+            let committed = store
+                .commit_group(pins, &validated.sources, &principal, recheck)
+                .map_err(refused)?;
+            Ok(Some((
+                final_name.to_owned(),
+                prepared(validated, diagnostics, committed),
+            )))
+        })
         .await
-        .map(Some)
+        .map_err(|_| unavailable())?
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -586,7 +740,7 @@ impl Worker {
         let service = Arc::clone(&self.service);
         tokio::task::spawn_blocking(move || {
             let store = check.store.clone();
-            let moved = || condition.refused(&store, Some(&target), &service);
+            let moved = || condition.refused(&store, &target);
             let refused = |error| match error {
                 WriteError::Conflict => moved(),
                 error => store_write_error(&store, error),
@@ -771,13 +925,6 @@ type Prepared = (Config, SourceUpdate, Vec<DetailedDiagnostic>, Committed);
 enum Precondition {
     /// The client's `If-Match` over the stored content hash of the source.
     Source(IfMatch),
-    /// The client's `If-Match` over the configuration revision, with the accepted content hash
-    /// and revision the patch was built from.
-    Group {
-        if_match: IfMatch,
-        sha256: String,
-        revision: String,
-    },
     /// The accepted content hash and revision a management mutation was built from.
     Internal { sha256: String, revision: String },
 }
@@ -787,36 +934,26 @@ impl Precondition {
     fn holds(&self, sha256: &str) -> bool {
         match self {
             Self::Source(if_match) => if_match.matches(sha256),
-            Self::Group { sha256: pinned, .. } | Self::Internal { sha256: pinned, .. } => {
-                pinned == sha256
-            }
+            Self::Internal { sha256: pinned, .. } => pinned == sha256,
         }
     }
 
     fn revision(&self) -> Option<&str> {
         match self {
             Self::Source(_) => None,
-            Self::Group { revision, .. } | Self::Internal { revision, .. } => Some(revision),
+            Self::Internal { revision, .. } => Some(revision),
         }
     }
 
     /// The refusal once the state this write was validated against moved: the client's
     /// condition is evaluated again against the current state, and a change it still matches
     /// is a conflict rather than a failed precondition.
-    fn refused(
-        &self,
-        store: &SourceStore,
-        target: Option<&Path>,
-        service: &ConfigService,
-    ) -> ApiError {
+    fn refused(&self, store: &SourceStore, target: &Path) -> ApiError {
         let still = match self {
-            Self::Source(if_match) => target
-                .and_then(|target| store.pin(target).ok())
+            Self::Source(if_match) => store
+                .pin(target)
+                .ok()
                 .is_some_and(|pin| if_match.matches(&pin.sha256())),
-            Self::Group { if_match, .. } => service
-                .sources
-                .revision()
-                .is_some_and(|revision| if_match.matches(&revision)),
             // No client condition: any concurrent change is a conflict.
             Self::Internal { .. } => true,
         };
@@ -854,6 +991,7 @@ fn write_error(error: WriteError) -> ApiError {
         WriteError::SecretContent => refused_write(WriteRefusal::ListenerSecretInContent),
         WriteError::InvalidUtf8 => invalid(),
         WriteError::Unavailable => unavailable().with_details(json!({"stage":"write"})),
+        WriteError::PartialReplacement => unavailable().with_details(json!({"stage":"partial_replace","written":true,"committed":false})).without_retry_after(),
         WriteError::ChangedButNotDurable => {
             unavailable().with_details(json!({"stage":"durability","written":true,"durability_confirmed":false,"committed":false})).without_retry_after()
         }

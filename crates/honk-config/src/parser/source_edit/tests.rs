@@ -657,6 +657,7 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
             (GroupField::Tolerance, None),
             (GroupField::Final, Some("block".into())),
         ],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -680,6 +681,7 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
         &empty.sources[0],
         "G",
         &[(GroupField::Final, Some("block".into()))],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -687,6 +689,36 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
             .final_outbound
             .as_deref(),
         Some("block")
+    );
+
+    let text = "# Old is data\r\ngroup {\r\n Old {}\r\n Parent {\r\n  filter: group('east, Old | west', Old) # Old stays\r\n  default: 'Old'\r\n  final: Old\r\n  exit: \"Old\"\r\n }\r\n Other {\r\n  filter: name('Old')\r\n  default: Old\r\n }\r\n}\r\nrouting {\r\n domain(full:Old) -> Old(must) # Old\r\n dport(53) -> direct(mark: 1, must)\r\n fallback: Old\r\n}\r\ndns { upstream { Old: 'udp://127.0.0.1:53' outbound: 'Old' } }\r\nsubscription { feed: 'https://example.test/Old' { route: Old } }\r\n";
+    assert!(GroupRename::new("Old", "incomplete {").is_err());
+    let rewritten = GroupRename::new("Old", "New")
+        .unwrap()
+        .edit(&managed_source(text).sources[0])
+        .unwrap()
+        .unwrap();
+    let expected = text
+        .replace(" Old {}", " New {}")
+        .replace("'east, Old | west', Old)", "'east, New | west', New)")
+        .replace("default: 'Old'", "default: 'New'")
+        .replace("final: Old", "final: New")
+        .replace("exit: \"Old\"", "exit: \"New\"")
+        .replace("-> Old(must)", "-> New(must)")
+        .replace("fallback: Old", "fallback: New")
+        .replace("outbound: 'Old'", "outbound: 'New'")
+        .replace("route: Old", "route: New");
+    assert_eq!(rewritten.content, expected);
+    assert!(!rewritten.native_settings_changed);
+    let marked = "group { direct(mark: 7) {} }\nrouting { dport(81) -> direct(mark: 7) }\n";
+    let changed = GroupRename::new("direct(mark: 7)", "renamed")
+        .unwrap()
+        .edit(&managed_source(marked).sources[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changed.content,
+        "group { renamed {} }\nrouting { dport(81) -> direct(mark: 7) }\n"
     );
 }
 
@@ -711,6 +743,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(empty).sources[0],
         "G",
         &[(GroupField::CheckUrl, Some(url.into()))],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -725,6 +758,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(quoted).sources[0],
         "G",
         &[(GroupField::CheckUrl, Some(apostrophe.into()))],
+        None,
     )
     .unwrap();
     assert_eq!(replaced, quoted.replace("http://old.test/", apostrophe));
@@ -733,6 +767,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(quoted).sources[0],
         "G",
         &[(GroupField::CheckUrl, None)],
+        None,
     )
     .unwrap();
     assert_eq!(
