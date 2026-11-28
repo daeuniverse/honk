@@ -61,6 +61,9 @@ impl SupervisorState {
                 }
             }
         }
+        if !self.auto_update.load(Ordering::Acquire) {
+            return startup_diagnostics;
+        }
 
         // Routing starts after this, so routed first fetches stay queued for
         // it and do not hold startup; direct ones get the grace period.

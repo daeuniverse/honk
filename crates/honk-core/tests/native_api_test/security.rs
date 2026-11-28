@@ -101,6 +101,7 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             "config_import": "/api/v1/x-honk/config/import",
             "config_revisions": "/api/v1/x-honk/config/revisions",
             "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+            "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
             "runtime_usage": "/api/v1/x-honk/runtime/usage",
         })
     );
@@ -113,6 +114,7 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
         "config_import",
         "config_revisions",
         "config_revision",
+        "provider_edit",
         "runtime_usage",
         "runtime_mode",
     ] {

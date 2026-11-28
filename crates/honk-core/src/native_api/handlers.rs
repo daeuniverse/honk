@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, delete, get, post, put};
+use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use axum::{Json, Router};
 
 use super::{
@@ -360,6 +360,20 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                     },
                 ),
                 &["GET", "DELETE"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/providers/{provider_id}",
+            resource(
+                patch(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let action = management::Action::EditProvider(
+                            path_id(request.uri().path()).to_owned(),
+                        );
+                        respond(management::mutate(&state, action, request, &id).await, id)
+                    },
+                ),
+                &["PATCH"],
             ),
         )
         .route(

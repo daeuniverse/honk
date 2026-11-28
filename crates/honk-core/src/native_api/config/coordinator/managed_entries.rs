@@ -22,9 +22,11 @@ impl Worker {
             return Err(management::unsupported().with_reason(reason));
         }
         let main = &accepted.update.sources[0];
+        let mut edited_provider = None;
         use honk_config::parser::source_edit::{
-            append_chain_node_source, append_node_source, append_subscription_source,
-            remove_chain_node_source, remove_node_source, remove_subscription_source,
+            SubscriptionEdit, append_chain_node_source, append_node_source,
+            append_subscription_source, edit_subscription_source, remove_chain_node_source,
+            remove_node_source, remove_subscription_source,
         };
         let content = match &mutation {
             Mutation::CreateNode { name, source } => {
@@ -109,7 +111,7 @@ impl Worker {
                 }
                 content
             }
-            Mutation::DeleteProvider(id) => {
+            Mutation::DeleteProvider(id) | Mutation::EditProvider { id, .. } => {
                 if id == "inline" {
                     return Err(management::unsupported());
                 }
@@ -120,6 +122,9 @@ impl Worker {
                         .find(|subscription| subscription.id == id)
                 });
                 let Some(subscription) = subscription else {
+                    if matches!(mutation, Mutation::EditProvider { .. }) {
+                        return Err(crate::native_api::providers::not_found());
+                    }
                     return Ok(Completion::Deleted(0));
                 };
                 if active.subscriptions.iter().any(|other| {
@@ -136,9 +141,45 @@ impl Worker {
                 {
                     return Err(management::unsupported());
                 }
-                remove_subscription_source(main, subscription, &active.assets)
-                    .map_err(|_| management::unsupported())?
-                    .ok_or_else(management::unsupported)?
+                if let Mutation::EditProvider { patch, .. } = &mutation {
+                    if patch.name.as_ref().is_some_and(|name| {
+                        active
+                            .subscriptions
+                            .iter()
+                            .any(|other| other.id != subscription.id && &other.name == name)
+                    }) {
+                        return Err(management::conflict());
+                    }
+                    let options = SubscriptionEdit {
+                        name: patch.name.as_deref(),
+                        user_agent: patch.user_agent.as_ref().map(Option::as_deref),
+                        update_interval: patch.update_interval,
+                        cache: patch.cache,
+                    };
+                    let (content, target) =
+                        edit_subscription_source(main, subscription, &active.assets, &options)
+                            .map_err(|_| management::unsupported())?
+                            .ok_or_else(management::unsupported)?;
+                    if active.subscriptions.iter().any(|other| {
+                        other.id != subscription.id
+                            && crate::subscription::same_subscription_fetch_identity(other, &target)
+                    }) {
+                        return Err(management::unsupported());
+                    }
+                    let had_replaced_nodes = !crate::subscription::same_subscription_fetch_identity(
+                        subscription,
+                        &target,
+                    ) && active
+                        .nodes
+                        .iter()
+                        .any(|node| node.subscription_id == Some(subscription.id));
+                    edited_provider = Some((target, had_replaced_nodes));
+                    content
+                } else {
+                    remove_subscription_source(main, subscription, &active.assets)
+                        .map_err(|_| management::unsupported())?
+                        .ok_or_else(management::unsupported)?
+                }
             }
         };
         drop(active);
@@ -196,7 +237,7 @@ impl Worker {
         if mutation.deleting() {
             return Ok(Completion::Deleted(1));
         }
-        let (collection, id) = created.ok_or_else(|| {
+        let unavailable_resource = || {
             management::activation_error(
                 "resource_unavailable",
                 Some(true),
@@ -204,9 +245,20 @@ impl Worker {
                 Some(true),
                 None,
             )
-        })?;
+        };
         // Capture under the publication barrier before the queue can delete this resource.
         let active = self.active.read().await;
+        let edited = edited_provider.as_ref().and_then(|(target, _)| {
+            active
+                .subscriptions
+                .iter()
+                .find(|row| {
+                    row.name == target.name
+                        && crate::subscription::same_subscription_fetch_identity(row, target)
+                })
+                .map(|row| ("providers", row.id))
+        });
+        let (collection, id) = edited.or(created).ok_or_else(unavailable_resource)?;
         let value = if collection == "nodes" {
             let secrets = self.service.secrets_with(&active);
             super::super::super::catalog::node_value(
@@ -226,15 +278,14 @@ impl Worker {
                 |name| super::super::super::geodata::group_id(catalog, name),
             )
         }
-        .ok_or_else(|| {
-            management::activation_error(
-                "resource_unavailable",
-                Some(true),
-                Some(true),
-                Some(true),
-                None,
-            )
-        })?;
+        .ok_or_else(unavailable_resource)?;
+        if let Some((_, had_replaced_nodes)) = edited_provider {
+            let nodes_cleared = had_replaced_nodes && value["node_count"] == 0;
+            return Ok(Completion::EditedProvider {
+                value,
+                nodes_cleared,
+            });
+        }
         Ok(Completion::Created {
             collection,
             id,

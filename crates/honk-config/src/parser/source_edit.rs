@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::cursor::{BodySyntax, Document};
+use super::cursor::{BodySyntax, Document, Segment};
 use super::lexer::Source;
 use super::read::{self, Text};
 use super::sources::SourceSnapshot;
 use crate::diagnostic::Severity;
+use crate::{assets::AssetsConfig, subscription::Subscription};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupField {
@@ -368,13 +369,36 @@ pub fn remove_subscription_source(
     assets: &crate::assets::AssetsConfig,
 ) -> Result<Option<String>, SourceEditError> {
     let document = managed_document(source)?;
+    let range = subscription_range(&document, assets, |row| {
+        subscription_matches(row, subscription)
+    })?;
+    Ok(range.map(|range| {
+        let mut output = source.content.to_string();
+        output.replace_range(line_of(&source.content, range), "");
+        output
+    }))
+}
+
+fn subscription_matches(row: &Subscription, target: &Subscription) -> bool {
+    row.name == target.name
+        && row.url == target.url
+        && row.headers == target.headers
+        && row.user_agent.as_deref().unwrap_or_default()
+            == target.user_agent.as_deref().unwrap_or_default()
+}
+
+fn subscription_range(
+    document: &Document<'_>,
+    assets: &AssetsConfig,
+    matches: impl Fn(&Subscription) -> bool,
+) -> Result<Option<Range<usize>>, SourceEditError> {
     let sections = document
         .sections()
         .filter(|root| root.header() == "subscription")
         .collect::<Vec<_>>();
     let mut notices = Vec::new();
     let mut diagnostics =
-        super::diagnostics::ParserDiagnostics::new(&mut notices, source.source.clone());
+        super::diagnostics::ParserDiagnostics::new(&mut notices, document.source().reference());
     let mut target = None;
     let mut ambiguous = false;
     super::entries::parse_subscription_section_indexed(
@@ -382,12 +406,7 @@ pub fn remove_subscription_source(
         assets,
         &mut diagnostics,
         |existing, span| {
-            if existing.name == subscription.name
-                && existing.url == subscription.url
-                && existing.user_agent.as_deref().unwrap_or_default()
-                    == subscription.user_agent.as_deref().unwrap_or_default()
-                && existing.headers == subscription.headers
-            {
+            if matches(existing) {
                 if let Some(span) = span {
                     ambiguous |= target.replace(span.start..span.end).is_some();
                 } else {
@@ -400,11 +419,208 @@ pub fn remove_subscription_source(
     if ambiguous {
         return Err(SourceEditError::default());
     }
-    Ok(target.map(|range| {
-        let mut output = source.content.to_string();
-        output.replace_range(line_of(&source.content, range), "");
-        output
-    }))
+    Ok(target)
+}
+
+#[derive(Default)]
+pub struct SubscriptionEdit<'a> {
+    pub name: Option<&'a str>,
+    pub user_agent: Option<Option<&'a str>>,
+    pub update_interval: Option<u64>,
+    pub cache: Option<bool>,
+}
+
+fn entry_at<'d, 'a>(segment: Segment<'d, 'a>, start: usize) -> Option<Segment<'d, 'a>> {
+    if segment.span().start == start {
+        return Some(segment);
+    }
+    let child = segment
+        .body_with(BodySyntax::Entries)?
+        .find(|child| (child.span().start..child.span().end).contains(&start))?;
+    entry_at(child, start)
+}
+
+fn option_spans<'d, 'a>(
+    entry: &Segment<'d, 'a>,
+    key: &str,
+    legacy: bool,
+    fields: &mut Vec<(Text<'d, 'a>, Text<'d, 'a>)>,
+) {
+    for child in entry.body().into_iter().flatten() {
+        let text = Text::segment(&child);
+        if child.is_block() {
+            if !legacy
+                && text.kv().is_some_and(|(_, value)| {
+                    value
+                        .quoted_prefix()
+                        .is_some_and(|quoted| quoted.span == value.span)
+                })
+            {
+                continue;
+            }
+            option_spans(&child, key, legacy, fields);
+        } else if !child.is_ignored()
+            && let Some((field, value)) = text.kv()
+            && field.raw() == key
+        {
+            fields.push((text, value));
+        }
+    }
+}
+
+/// Edits the unique main-source declaration and returns the fetch identity it reads back with the active asset defaults.
+pub fn edit_subscription_source(
+    source: &SourceSnapshot,
+    old: &Subscription,
+    assets: &AssetsConfig,
+    patch: &SubscriptionEdit<'_>,
+) -> Result<Option<(String, Subscription)>, SourceEditError> {
+    let document = managed_document(source)?;
+    let Some(range) = subscription_range(&document, assets, |row| subscription_matches(row, old))?
+    else {
+        return Ok(None);
+    };
+    let entry = document
+        .sections()
+        .find(|root| (root.span().start..root.span().end).contains(&range.start))
+        .and_then(|root| entry_at(root, range.start))
+        .ok_or_else(SourceEditError::default)?;
+    let mut target = old.clone();
+    if let Some(name) = patch.name {
+        target.name = name.to_owned();
+    }
+    if let Some(agent) = patch.user_agent {
+        target.user_agent = agent
+            .map(str::to_owned)
+            .or_else(|| assets.subscription.ua.clone());
+    }
+    if let Some(interval) = patch.update_interval {
+        target.update_interval = interval;
+    }
+    if let Some(cache) = patch.cache {
+        target.cache = cache;
+    }
+
+    let content = &source.content;
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let indent =
+        own_line_start(content, range.start).map_or("", |start| &content[start..range.start]);
+    let tag = |name: &str| {
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            Ok(name.to_owned())
+        } else {
+            quote_scalar(name, None)
+        }
+    };
+    let mut edits = Vec::new();
+    let header = Text::segment(&entry);
+    let mut ua = patch.user_agent;
+    let mut additions = String::new();
+    let only_name = ua.is_none() && patch.update_interval.is_none() && patch.cache.is_none();
+    let keep_header = header.kv().is_some_and(|(key, value)| {
+        key.unquote().raw() == old.name
+            && (only_name
+                || value
+                    .quoted_prefix()
+                    .is_some_and(|url| url.span.end == range.end && url.unquote().raw() == old.url))
+    });
+    if entry.is_block() || keep_header {
+        if let Some(name) = patch.name {
+            let (key, _) = header.kv().ok_or_else(SourceEditError::default)?;
+            edits.push((key.span.start..key.span.end, tag(name)?));
+        }
+    } else {
+        // A scalar can also own the legacy (UA) suffix. Keep it explicit when expanding the entry.
+        let value = header.kv().map_or(header, |(_, value)| value);
+        if ua.is_none()
+            && value.quoted_prefix().is_some()
+            && content[range.clone()].trim_end().ends_with(')')
+        {
+            ua = Some(old.user_agent.as_deref());
+        }
+        edits.push((
+            range.clone(),
+            format!("{}: {}", tag(&target.name)?, quote_scalar(&old.url, None)?),
+        ));
+    }
+    let legacy = header.kv().is_some_and(|(_, value)| value.raw().is_empty());
+    for (key, change) in [
+        (
+            "ua",
+            ua.map(|agent| agent.map(quote_dae_scalar).transpose())
+                .transpose()?,
+        ),
+        (
+            "interval",
+            patch.update_interval.map(|s| Some(format!("{s}s"))),
+        ),
+        ("cache", patch.cache.map(|cache| Some(cache.to_string()))),
+    ] {
+        let Some(replacement) = change else { continue };
+        let mut fields = Vec::new();
+        option_spans(&entry, key, legacy, &mut fields);
+        if let Some(encoded) = replacement {
+            if let Some((_, value)) = fields.last() {
+                edits.push((value.span.start..value.span.end, encoded));
+            } else {
+                additions.push_str(&format!("{indent}    {key}: {encoded}{newline}"));
+            }
+        } else {
+            for (text, _) in fields {
+                edits.push((
+                    line_of(content, text.span.start..text.span.end),
+                    String::new(),
+                ));
+            }
+        }
+    }
+    if !additions.is_empty() {
+        if entry.is_block() {
+            let close = range.end - 1;
+            match own_line_start(content, close) {
+                Some(start) => edits.push((start..start, additions)),
+                None => edits.push((close..close, format!("{newline}{additions}{indent}"))),
+            }
+        } else {
+            // A closing brace must be its own token, even when the scalar had a glued comment.
+            let separator = if content[range.end..].starts_with('#') {
+                " "
+            } else {
+                ""
+            };
+            edits.push((
+                range.end..range.end,
+                format!(" {{{newline}{additions}{indent}}}{separator}"),
+            ));
+        }
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut output = content.to_string();
+    for (range, text) in edits.into_iter().rev() {
+        output.replace_range(range, &text);
+    }
+    let parsed = plain_document(&output)?;
+    let verified = subscription_range(&parsed, assets, |row| {
+        subscription_matches(row, &target)
+            && row.user_agent == target.user_agent
+            && row.update_interval == target.update_interval
+            && row.cache == target.cache
+            && row.download_detour == target.download_detour
+            && row.enabled == target.enabled
+            && row.sub_type == target.sub_type
+    })?;
+    if verified.is_none_or(|found| found.start != range.start) {
+        return Err(SourceEditError::default());
+    }
+    Ok(Some((output, target)))
 }
 
 fn is_blank(byte: &u8) -> bool {

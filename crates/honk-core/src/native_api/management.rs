@@ -59,15 +59,65 @@ impl ProviderCreate {
     }
 }
 
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderPatch {
+    #[serde(default, deserialize_with = "present")]
+    pub(super) name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub(super) user_agent: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub(super) update_interval: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    pub(super) cache: Option<bool>,
+}
+
+fn provider_field_error(message: &'static str, field: &str) -> ApiError {
+    invalid_value(message, json!({"resource":"/providers", "field":field}))
+}
+
+fn validate_provider_options(
+    name: Option<&str>,
+    user_agent: Option<&str>,
+    interval: Option<u64>,
+) -> Result<(), ApiError> {
+    if name.is_some_and(|name| {
+        !(1..=64).contains(&name.chars().count()) || name.chars().any(char::is_control)
+    }) {
+        return Err(provider_field_error(
+            "Provider name must be 1 to 64 characters without control characters",
+            "name",
+        ));
+    }
+    if interval.is_some_and(|seconds| seconds > MAX_UPDATE_INTERVAL) {
+        return Err(provider_field_error(
+            "Provider update interval must be at most one year in seconds",
+            "update_interval",
+        ));
+    }
+    if user_agent.is_some_and(|agent| {
+        !(1..=256).contains(&agent.len())
+            || !agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    }) {
+        return Err(provider_field_error(
+            "Provider user agent must be 1 to 256 printable ASCII characters",
+            "user_agent",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) enum Action {
     CreateNode,
     CreateProvider,
+    EditProvider(String),
     Delete(Mutation),
 }
 
 pub(super) enum Mutation {
     CreateNode { name: String, source: NodeSource },
     CreateProvider(ProviderCreate),
+    EditProvider { id: String, patch: ProviderPatch },
     DeleteNode(String),
     DeleteProvider(String),
 }
@@ -83,6 +133,10 @@ pub(super) enum Completion {
         collection: &'static str,
         id: Uuid,
         value: serde_json::Value,
+    },
+    EditedProvider {
+        value: serde_json::Value,
+        nodes_cleared: bool,
     },
     Deleted(u8),
 }
@@ -100,6 +154,10 @@ impl Completion {
                 Json(value),
             )
                 .into_response(),
+            Self::EditedProvider {
+                value,
+                nodes_cleared,
+            } => Json(json!({"provider":value,"nodes_cleared":nodes_cleared})).into_response(),
             Self::Deleted(deleted) => Json(json!({"deleted":deleted})).into_response(),
         }
     }
@@ -251,6 +309,18 @@ pub(super) async fn mutate(
     let result = async {
         let mutation = match action {
             Action::Delete(mutation) => mutation,
+            Action::EditProvider(id) => {
+                let patch: ProviderPatch = super::body::decode(&body, invalid)?;
+                if patch == ProviderPatch::default() {
+                    return Err(invalid());
+                }
+                validate_provider_options(
+                    patch.name.as_deref(),
+                    patch.user_agent.as_ref().and_then(Option::as_deref),
+                    patch.update_interval,
+                )?;
+                Mutation::EditProvider { id, patch }
+            }
             Action::CreateNode => {
                 let input: NodeCreate = super::body::decode(&body, invalid)?;
                 if !(1..=64).contains(&input.name.chars().count()) {
@@ -298,29 +368,22 @@ pub(super) async fn mutate(
             }
             Action::CreateProvider => {
                 let input: ProviderCreate = super::body::decode(&body, invalid)?;
-                let rejected = |message, field: &str| {
-                    Err(invalid_value(
-                        message,
-                        json!({"resource":"/providers","field":field}),
-                    ))
-                };
                 if input.kind != "subscription" {
                     return Err(invalid_value(
                         "Provider kind must be subscription",
                         json!({"resource":"/providers","field":"kind","allowed":["subscription"]}),
                     ));
                 }
-                // The writer quotes any other name it can hold, and rejects the rest.
-                if !(1..=64).contains(&input.name.chars().count())
-                    || input.name.chars().any(char::is_control)
-                {
-                    return rejected(
-                        "Provider name must be 1 to 64 characters without control characters",
-                        "name",
-                    );
-                }
+                validate_provider_options(
+                    Some(&input.name),
+                    input.user_agent.as_deref(),
+                    input.update_interval,
+                )?;
                 if !(1..=4096).contains(&input.url.chars().count()) {
-                    return rejected("Provider URL must be 1 to 4096 characters", "url");
+                    return Err(provider_field_error(
+                        "Provider URL must be 1 to 4096 characters",
+                        "url",
+                    ));
                 }
                 if !(input.url.starts_with("http://") || input.url.starts_with("https://"))
                     || reqwest::Url::parse(&input.url)
@@ -331,24 +394,6 @@ pub(super) async fn mutate(
                         "Provider URL must be an HTTP(S) URL with a host",
                         json!({"resource":"/providers","field":"url"}),
                     ));
-                }
-                if input
-                    .update_interval
-                    .is_some_and(|seconds| seconds > MAX_UPDATE_INTERVAL)
-                {
-                    return rejected(
-                        "Provider update interval must be at most one year in seconds",
-                        "update_interval",
-                    );
-                }
-                if input.user_agent.as_ref().is_some_and(|agent| {
-                    !(1..=256).contains(&agent.len())
-                        || !agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-                }) {
-                    return rejected(
-                        "Provider user agent must be 1 to 256 printable ASCII characters",
-                        "user_agent",
-                    );
                 }
                 if input.cache.is_some() && !state.observation.providers.caches() {
                     return Err(unsupported_value(

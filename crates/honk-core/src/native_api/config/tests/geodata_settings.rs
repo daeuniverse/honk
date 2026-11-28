@@ -590,7 +590,7 @@ async fn a_dropped_request_still_lands_its_geodata_commit_and_settings() {
         fixture
             .request(Method::PATCH, SETTINGS)
             .header("content-type", "application/json")
-            .body(MIXED)
+            .json(&json!({"record_flows":"on","geodata":{"auto_update":{"enabled":false}},"subscriptions":{"auto_update":false}}))
             .send(),
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -608,6 +608,7 @@ async fn a_dropped_request_still_lands_its_geodata_commit_and_settings() {
     }
     assert_eq!(landed["recording"]["flows"]["mode"], "on");
     assert_eq!(landed["geodata"]["auto_update"]["enabled"], false);
+    assert_eq!(landed["subscriptions"]["auto_update"], false);
     fixture.shutdown().await;
 }
 
@@ -668,4 +669,157 @@ async fn shutdown_during_a_commit_answers_unavailable_after_the_geodata_is_store
         false
     );
     fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn persisted_auto_update_off_skips_startup_reconcile_and_tick_but_allows_manual_refresh() {
+    use crate::subscription::{SubscriptionSettings, SubscriptionStore};
+    let mut fixture = Fixture::new_with_state(Access::Admin, setup_rules).await;
+    let key = "subscriptions.auto_update";
+    let capability = fixture.get("/api/v1/capabilities").await;
+    assert!(
+        capability["resources"]["runtime_settings"]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(key))
+    );
+    assert_eq!(
+        fixture.get(SETTINGS).await["subscriptions"],
+        json!({"auto_update":true})
+    );
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"auto_update":null}),
+        json!({"auto_update":0}),
+        json!({"auto_update":false,"more":1}),
+    ] {
+        error(
+            patch_settings(&fixture, json!({"subscriptions":bad})).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    let off = json!({"subscriptions":{"auto_update":false}});
+    {
+        let state = fixture.state.upgrade().unwrap();
+        let db = state.subscription_db.as_ref().unwrap();
+        db.strict().pragma_update(None, "query_only", true).unwrap();
+        error(
+            patch_settings(&fixture, off.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "temporarily_unavailable",
+        )
+        .await;
+        assert_eq!(
+            fixture.get(SETTINGS).await["subscriptions"]["auto_update"],
+            true
+        );
+        db.strict()
+            .pragma_update(None, "query_only", false)
+            .unwrap();
+    }
+    let landed = ok(patch_settings(&fixture, json!({"record_flows":"off","subscriptions":{"auto_update":false},"geodata":{"verify_checksum":false}})).await).await;
+    assert_eq!(landed["subscriptions"], off["subscriptions"]);
+    assert_eq!(landed["recording"]["flows"]["mode"], "off");
+    assert_eq!(landed["geodata"]["verify_checksum"], false);
+    let origin =
+        AssetServer::new(Vec::new(), b"socks5://127.0.0.1:11181#live".to_vec(), false).await;
+    let url = format!("http://{}/sub", origin.address);
+    std::fs::write(
+        fixture.path("editable.dae"),
+        format!("subscription {{\n periodic: '{url}' {{\n route: direct\n interval: 1s\n }}\n}}\n"),
+    )
+    .unwrap();
+    reload(&fixture).await;
+    let subscription = fixture.active.read().await.subscriptions[0].clone();
+    tokio::time::sleep(Duration::from_millis(2150)).await;
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        0,
+        "reconcile and periodic scheduling are paused"
+    );
+    let op = accepted(
+        fixture
+            .request(
+                Method::POST,
+                &format!("{PROVIDERS}/{}/refresh", subscription.id),
+            )
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fixture.terminal(&op).await["result"]["node_count"], 1);
+    assert_eq!(origin.requests.load(Ordering::SeqCst), 1);
+    ok(patch_settings(&fixture, json!({"subscriptions":{"auto_update":true}})).await).await;
+    timeout(WAIT, async {
+        while origin.requests.load(Ordering::SeqCst) == 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ok(patch_settings(&fixture, off.clone()).await).await;
+    let root = std::mem::replace(&mut fixture.directory, tempfile::tempdir().unwrap());
+    fixture.shutdown().await;
+
+    let db = Arc::new(crate::state::StateDb::open(&root.path().join("state")).unwrap());
+    let flag = SubscriptionSettings::load(Some(Arc::clone(&db)))
+        .await
+        .unwrap();
+    assert!(!flag.load(Ordering::Acquire));
+    let store = SubscriptionStore::new(db);
+    store
+        .store_content(&subscription, "socks5://127.0.0.1:11182#offline".into())
+        .await
+        .unwrap();
+    let mut startup = Config {
+        subscriptions: vec![subscription.clone()],
+        ..Default::default()
+    };
+    let baseline = origin.requests.load(Ordering::SeqCst);
+    let mut supervisor = SubscriptionSupervisor::prepare_with_auto_update(
+        &mut startup,
+        Some(store),
+        Vec::new(),
+        flag,
+    )
+    .await
+    .unwrap();
+    assert!(
+        startup
+            .nodes
+            .iter()
+            .any(|node| node.name == "offline" && node.subscription_id == Some(subscription.id))
+    );
+    let (commands, _rx) = mpsc::channel(4);
+    supervisor.start(commands);
+    tokio::time::sleep(Duration::from_millis(2150)).await;
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        baseline,
+        "restart restores only the cache while paused"
+    );
+    assert_eq!(supervisor.shutdown().await.unwrap(), 0);
+    origin.close().await;
+
+    let unbacked = Fixture::new(Access::Admin, false).await;
+    assert!(unbacked.get(SETTINGS).await.get("subscriptions").is_none());
+    error(
+        patch_settings(&unbacked, off.clone()).await,
+        StatusCode::NOT_FOUND,
+        "capability_not_supported",
+    )
+    .await;
+    unbacked.shutdown().await;
+    let anonymous = Fixture::new_with_state(Access::Anonymous, setup_rules).await;
+    error(
+        patch_settings(&anonymous, off).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    anonymous.shutdown().await;
 }

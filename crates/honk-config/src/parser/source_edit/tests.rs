@@ -12,6 +12,115 @@ fn managed_source(content: &str) -> super::super::LoadedConfig {
 }
 
 #[test]
+fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
+    let source = "assets { subscription { ua: 'inherited' } }\r\nsubscription {\r\n  old: {\r\n    url: 'https://example.test/feed'\r\n    ua: 'shadow'\r\n    ua: 'last' # keep the note\r\n    download_detour: direct\r\n    headers { X-Token: 'keep' }\r\n    enabled: true\r\n  }\r\n  next: 'https://other.test/' # sibling\r\n}\r\n";
+    let loaded = managed_source(source);
+    let edit = SubscriptionEdit {
+        name: Some("new name"),
+        user_agent: Some(None),
+        update_interval: Some(0),
+        cache: Some(false),
+    };
+    let (output, target) = edit_subscription_source(
+        &loaded.sources[0],
+        &loaded.config.subscriptions[0],
+        &loaded.config.assets,
+        &edit,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(target.user_agent.as_deref(), Some("inherited"));
+    let expected = source
+        .replace("old: {", "'new name': {")
+        .replace("    ua: 'shadow'\r\n", "")
+        .replace("ua: 'last'", "")
+        .replace(
+            "    enabled: true\r\n",
+            "    enabled: true\r\n      interval: 0s\r\n      cache: false\r\n",
+        );
+    assert_eq!(output, expected);
+    let scalar = "subscription {\r\n  feed: 'https://a.test/'('agent:A')# keep\r\n}\r\n";
+    let loaded = managed_source(scalar);
+    let (renamed, _) = edit_subscription_source(
+        &loaded.sources[0],
+        &loaded.config.subscriptions[0],
+        &loaded.config.assets,
+        &SubscriptionEdit {
+            name: Some("renamed"),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(renamed, scalar.replace("feed:", "renamed:"));
+    let (output, _) = edit_subscription_source(
+        &loaded.sources[0],
+        &loaded.config.subscriptions[0],
+        &loaded.config.assets,
+        &SubscriptionEdit {
+            cache: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        output,
+        "subscription {\r\n  feed: 'https://a.test/' {\r\n      ua: 'agent:A'\r\n      cache: true\r\n  } # keep\r\n}\r\n"
+    );
+}
+
+#[test]
+fn subscription_edits_require_unique_owned_declaration() {
+    for text in [
+        "subscription {\n a: 'https://one.test/'\n a: 'https://one.test/'\n}",
+        "subscription {\n a: b: { url: 'https://example.test/sub' }\n}",
+    ] {
+        let loaded = managed_source(text);
+        assert!(
+            edit_subscription_source(
+                &loaded.sources[0],
+                &loaded.config.subscriptions[0],
+                &loaded.config.assets,
+                &SubscriptionEdit {
+                    name: Some("updated"),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    let loaded = parse_dae_sources(
+        &[
+            (
+                PathBuf::from("main.dae"),
+                Arc::from("include { 'child.dae' }"),
+            ),
+            (
+                PathBuf::from("child.dae"),
+                Arc::from("subscription { child: 'https://one.test/' }"),
+            ),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        edit_subscription_source(
+            &loaded.sources[0],
+            &loaded.config.subscriptions[0],
+            &loaded.config.assets,
+            &SubscriptionEdit {
+                user_agent: Some(Some("ua")),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
 fn managed_appends_use_last_roots_and_preserve_literal_names_and_crlf() {
     let text = "include { 'child.dae' }\r\nnode {} # first\r\nsubscription {} # first\r\nnode {} # last\r\nsubscription {} # last\r\n# untouched\r\n";
     let loaded = managed_source(text);

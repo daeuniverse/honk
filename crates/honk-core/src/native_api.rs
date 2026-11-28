@@ -66,6 +66,7 @@ pub struct NativeState {
     /// Stored geodata sources and the update schedule; absent without a state db.
     pub(crate) geodata: Option<Arc<geodata::Sources>>,
     usage: Option<usage::Usage>,
+    subscription_db: Option<Arc<crate::state::StateDb>>,
     ui: Option<ui::Ui>,
     instance_id: String,
     started_at: SystemTime,
@@ -158,6 +159,16 @@ impl NativeState {
         } else {
             None
         };
+        let subscription_db = control.state_db();
+        if subscription_db.is_some() && observation.providers.auto_update.read().is_none() {
+            let flag =
+                crate::subscription::SubscriptionSettings::load(subscription_db.clone()).await?;
+            observation
+                .providers
+                .auto_update
+                .write()
+                .get_or_insert(flag);
+        }
         let geodata = match control.state_db() {
             Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
                 Ok(sources) => Some(Arc::new(sources)),
@@ -203,6 +214,7 @@ impl NativeState {
             security: security::Security::new(&settings, listen),
             auth,
             geodata,
+            subscription_db,
             usage,
             ui: ui::load(&settings.ui).await?,
             settings,

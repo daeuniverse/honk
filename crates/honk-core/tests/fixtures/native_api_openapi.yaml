@@ -5481,7 +5481,11 @@ paths:
         until the process restarts or the next configuration activation resets it; it
         is not written to the configuration file.
 
-        geodata is the exception. It requires resources.geodata.configurable_sources,
+        subscriptions.auto_update requires a credential and a state database. An anonymous
+        loopback caller receives 403 and a credentialed caller without storage receives 404.
+        A successful change takes effect immediately and survives restart.
+
+        geodata requires resources.geodata.configurable_sources,
         control and a credential; an anonymous loopback caller gets 403
         permission_denied. The engine keeps a geodata patch as an override for as
         long as resources.geodata.lifecycle advertises and does not change the
@@ -6664,6 +6668,60 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /api/v1/x-honk/providers/{provider_id}:
+    patch:
+      operationId: editHonkProvider
+      tags: [Providers]
+      summary: Edit a subscription declaration in the writable main source
+      x-permission: control
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: '#/components/parameters/ProviderId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                name: {type: string, minLength: 1, maxLength: 64, not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}}
+                user_agent: {type: [string, 'null'], minLength: 1, maxLength: 256, pattern: '^[ -~]+$', description: Null restores the configured default.}
+                update_interval: {type: integer, minimum: 0, maximum: 31536000, description: Seconds between refreshes. Zero disables periodic refresh.}
+                cache: {type: boolean}
+      responses:
+        '200':
+          description: The committed provider. A changed fetch identity can receive a new ID.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider, nodes_cleared]
+                properties:
+                  provider: {$ref: '#/components/schemas/Provider'}
+                  nodes_cleared: {type: boolean, description: The previous identity had nodes and its replacement has none.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '412':
+          description: The accepted source changed during the edit.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/config/revisions:
     get:
       operationId: listHonkRevisions
@@ -13680,6 +13738,15 @@ components:
         - record_logs
         - record_dns_log
         - geodata
+        - subscriptions.auto_update
+    HonkSubscriptionSettings:
+      type: object
+      additionalProperties: false
+      required: [auto_update]
+      properties:
+        auto_update:
+          type: boolean
+          description: Enables automatic subscription fetches. Manual refresh and offline cache restoration remain available.
     RuntimeSettings:
       type: object
       required:
@@ -13753,6 +13820,8 @@ components:
             grace_remaining_seconds:
               $ref: '#/components/schemas/SafeUInt'
               description: Seconds left in the engine's attachment grace after the last client left, 0 while a client is attached or once the grace has run out. Which recorders follow this grace is engine-defined, and a recorder may keep its own demand timer that this value does not count. Absent when the engine keeps no attachment grace.
+        subscriptions:
+          $ref: '#/components/schemas/HonkSubscriptionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettings'
           description: Geodata download sources and automatic updates. Present when resources.geodata.configurable_sources is true. URLs are returned as written, with only listener-secret values masked, to every admitted caller.
@@ -13796,6 +13865,8 @@ components:
             retention_seconds:
               $ref: '#/components/schemas/SafeUInt'
               minimum: 1
+        subscriptions:
+          $ref: '#/components/schemas/HonkSubscriptionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettingsPatch'
     RecorderMode:

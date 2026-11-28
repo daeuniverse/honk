@@ -19,8 +19,11 @@ mod json;
 mod network;
 mod records;
 mod route;
+mod settings;
 mod store;
 mod supervisor;
+
+pub(crate) use settings::SubscriptionSettings;
 
 #[cfg(feature = "native-api")]
 pub(crate) use store::StoredBodies;

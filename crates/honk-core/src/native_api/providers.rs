@@ -1,5 +1,6 @@
 //! Provider observations and supervisor-owned refresh admission.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use axum::{
@@ -281,6 +282,7 @@ impl pages::Snapshot for Snapshot {
 
 pub(crate) struct ProviderApi {
     supervisor: RwLock<Option<SubscriptionSupervisorHandle>>,
+    pub(crate) auto_update: RwLock<Option<Arc<AtomicBool>>>,
     snapshots: Pages<Snapshot>,
 }
 
@@ -288,11 +290,18 @@ impl ProviderApi {
     pub(crate) fn new() -> Self {
         Self {
             supervisor: RwLock::new(None),
+            auto_update: RwLock::new(None),
             snapshots: Pages::default(),
         }
     }
 
     pub(crate) fn attach(&self, supervisor: SubscriptionSupervisorHandle) {
+        let mut flag = self.auto_update.write();
+        if let Some(previous) = flag.replace(Arc::clone(&supervisor.auto_update)) {
+            supervisor
+                .auto_update
+                .store(previous.load(Ordering::Acquire), Ordering::Release);
+        }
         *self.supervisor.write() = Some(supervisor);
     }
 
@@ -641,7 +650,7 @@ fn not_refreshable() -> ApiError {
         None,
     )
 }
-fn not_found() -> ApiError {
+pub(super) fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::ResourceNotFound,
