@@ -393,6 +393,26 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Install or reuse the flags owner before sharing it with an embedded API or endpoint.
+    pub fn ensure_datapath_flags_coordinator(
+        &mut self,
+    ) -> anyhow::Result<crate::mode::DatapathFlagsHandle> {
+        if let Some(handle) = &self.datapath_flags {
+            return Ok(handle.clone());
+        }
+        if self.mode_state.is_none() {
+            #[cfg(feature = "native-api")]
+            let mode = crate::mode::ModeState::native();
+            #[cfg(not(feature = "native-api"))]
+            let mode = crate::mode::ModeState::new("Rule", "Proxy");
+            self.set_mode_state(Arc::new(parking_lot::RwLock::new(mode)));
+        }
+        self.start_datapath_flags_coordinator()?;
+        Ok(self
+            .datapath_flags_handle()
+            .expect("flags owner just started"))
+    }
+
     pub fn datapath_flags_handle(&self) -> Option<crate::mode::DatapathFlagsHandle> {
         self.datapath_flags.clone()
     }

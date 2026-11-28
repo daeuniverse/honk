@@ -1495,6 +1495,15 @@ impl Drop for PacketEndpointOwner {
 }
 
 impl EndpointRuntime {
+    async fn initialize_packet_flags(&mut self) -> anyhow::Result<()> {
+        self.plane.ensure_datapath_flags_coordinator()?;
+        match self.plane.initialize_datapath_flags(false, false).await {
+            // An embedder may already have initialized the shared owner before starting ingress.
+            Err(error) if error.to_string() == "datapath flags are already initialized" => Ok(()),
+            result => result,
+        }
+    }
+
     async fn handle_command(
         &mut self,
         mut command: super::ControlCommand,
@@ -1647,17 +1656,14 @@ impl EndpointRuntime {
                 }
             }
             let egress_mark = config.required_socket_mark();
-            let authorizations = if configured_packet {
+            let authorizations =
                 match crate::subscription::SubscriptionAuthorizations::new(&config.subscriptions) {
                     Ok(authorizations) => Some(authorizations),
                     Err(error) => {
                         failure = Some(error);
                         None
                     }
-                }
-            } else {
-                None
-            };
+                };
             let endpoint = if configured_packet {
                 config.dns.bind_endpoint().map_err(anyhow::Error::from)
             } else {
@@ -1668,10 +1674,9 @@ impl EndpointRuntime {
             (false, None, None, Ok(None))
         };
         let fact_scope = self.standalone_dns_scope;
-        if configured_packet
-            && failure.is_none()
+        if failure.is_none()
             && !self.shared.is_closing()
-            && let Err(error) = self.plane.initialize_datapath_flags(false, false).await
+            && let Err(error) = self.initialize_packet_flags().await
         {
             failure = Some(error);
         }
@@ -1732,6 +1737,20 @@ impl EndpointRuntime {
                 .expect("unstarted packet control receiver"),
         );
         let handle = self.plane.spawn_handle();
+        #[cfg(feature = "native-api")]
+        let handle = if handle.native.is_none()
+            && handle.mode_state.as_ref().is_some_and(|state| {
+                let state = state.read();
+                state.is_native() && state.is_rule()
+            }) {
+            // Rule needs no override. Without a native catalog this owner cannot change native mode.
+            ControlPlaneHandle {
+                mode_state: None,
+                ..handle
+            }
+        } else {
+            handle
+        };
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
             Arc::clone(&self.plane.connection_tracker),
