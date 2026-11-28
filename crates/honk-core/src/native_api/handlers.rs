@@ -115,6 +115,36 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            "/api/v1/x-honk/config/revisions/{number}",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(
+                            state
+                                .observation
+                                .configuration
+                                .revision_detail(path_id(uri.path()), &uri, &id)
+                                .await,
+                            id,
+                        )
+                    },
+                )
+                .patch(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(
+                            state
+                                .observation
+                                .configuration
+                                .rename_revision(request, &id)
+                                .await,
+                            id,
+                        )
+                    },
+                ),
+                &["GET", "PATCH"],
+            ),
+        )
+        .route(
             "/api/v1/x-honk/config/revisions/{number}/activate",
             resource(
                 post(
@@ -162,6 +192,17 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 get(
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
                         respond(super::runtime(&state, &uri, &id).await, id)
+                    },
+                ),
+                &["GET"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/runtime/usage",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(super::usage::get(&state, &uri, &id).await, id)
                     },
                 ),
                 &["GET"],

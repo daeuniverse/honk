@@ -100,6 +100,8 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             "config_export": "/api/v1/x-honk/config/export",
             "config_import": "/api/v1/x-honk/config/import",
             "config_revisions": "/api/v1/x-honk/config/revisions",
+            "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+            "runtime_usage": "/api/v1/x-honk/runtime/usage",
         })
     );
     assert!(full["links"].get("config_export").is_none());
@@ -110,11 +112,17 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
         "config_export",
         "config_import",
         "config_revisions",
+        "config_revision",
+        "runtime_usage",
         "runtime_mode",
     ] {
         assert!(resources.get(key).is_none(), "{key}");
         assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
     }
+    assert_eq!(
+        resources["x-honk"]["runtime_usage"],
+        serde_json::json!({"available":false,"retention_days":90})
+    );
     assert!(resources["config"].get("store").is_none());
     assert_eq!(resources["config"]["x-honk"]["store"], "file");
     let version = response_json(app.get("/api/v1/version").send().await.unwrap()).await;

@@ -445,6 +445,8 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
                 "config_export": "/api/v1/x-honk/config/export",
                 "config_import": "/api/v1/x-honk/config/import",
                 "config_revisions": "/api/v1/x-honk/config/revisions",
+                "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+                "runtime_usage": "/api/v1/x-honk/runtime/usage",
             },
         },
         "auth": {
@@ -484,6 +486,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
         )
     };
     let dns_rules = super::dns::rules_capability(&state.config.read().await.dns.routing);
+    let revisions = config.revisions_capability();
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -497,7 +500,9 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
-                "config_revisions": config.revisions_capability(),
+                "config_revisions": revisions,
+                "config_revision": {"available": revisions["available"], "can_rename": revisions["can_activate"]},
+                "runtime_usage": {"available": state.usage.is_some(), "retention_days": super::usage::RETENTION_DAYS},
                 "runtime_mode": {"available":false},
             },
             "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},

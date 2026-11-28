@@ -21,7 +21,7 @@ use rusqlite::{Connection, params};
 
 use super::{Class, StateDb, StateError};
 
-const CHANNEL_CAPACITY: usize = 256;
+pub(crate) const CHANNEL_CAPACITY: usize = 256;
 /// Rows kept after each DNS batch, earliest expiry evicted first.
 pub(crate) const MAX_DNS_ROWS: i64 = 4096;
 const DNS_BUDGET_ROWS: i64 = 2048;
@@ -35,6 +35,12 @@ pub enum CacheDbError {
     /// Only the result code: SQLite messages can quote stored values.
     #[error("state cache operation failed with SQLite result code {0}")]
     Sqlite(i32),
+    #[cfg(feature = "native-api")]
+    #[error("state cache write queue is full")]
+    Full,
+    #[cfg(feature = "native-api")]
+    #[error("state cache page budget exhausted")]
+    Budget,
 }
 
 impl From<rusqlite::Error> for CacheDbError {
@@ -57,6 +63,9 @@ struct PendingWrite {
 
 /// `(key, expire_at_unix, entry)`.
 pub(crate) type DnsRow = (String, u64, Vec<u8>);
+
+#[cfg(feature = "native-api")]
+pub(crate) type UsageHours = std::collections::BTreeMap<i64, (u64, u64)>;
 
 /// What became of a DNS batch that did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +95,12 @@ enum Write {
     Delays(Vec<(String, u64, u64)>),
     DeleteDelaysBefore(u64),
     Dns(Vec<DnsRow>, mpsc::Sender<Result<DnsWrite, DnsWriteError>>),
+    #[cfg(feature = "native-api")]
+    Usage(
+        Arc<UsageHours>,
+        i64,
+        tokio::sync::oneshot::Sender<Result<(), CacheDbError>>,
+    ),
     Maintain(Maintenance, mpsc::Sender<Result<(), CacheDbError>>),
     FlushDns(mpsc::Sender<Result<(), CacheDbError>>),
     #[cfg(any(feature = "native-api", test))]
@@ -259,6 +274,31 @@ impl Writer {
         Ok(DnsWrite::Written)
     }
 
+    #[cfg(feature = "native-api")]
+    fn write_usage(&mut self, rows: &UsageHours, cutoff: i64) -> Result<(), CacheDbError> {
+        let transaction = self.connection.transaction()?;
+        {
+            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes)
+                VALUES (?1, ?2, ?3) ON CONFLICT(bucket_start) DO UPDATE SET
+                upload_bytes = min(upload_bytes, 9223372036854775807 - excluded.upload_bytes) + excluded.upload_bytes,
+                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes")?;
+            for (&hour, &(up, down)) in rows {
+                insert.execute(params![hour, unix(up), unix(down)])?;
+            }
+        }
+        transaction.execute(
+            "DELETE FROM traffic_usage_hourly WHERE bucket_start < ?1",
+            [cutoff],
+        )?;
+        if !fits(&transaction, self.budget_pages)? {
+            drop(transaction);
+            self.skip();
+            return Err(CacheDbError::Budget);
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     fn maintain(&mut self, work: &Maintenance) -> rusqlite::Result<()> {
         let transaction = self.connection.transaction()?;
         {
@@ -365,6 +405,10 @@ fn run_writer(mut writer: Writer, receiver: mpsc::Receiver<Write>) {
                     .write_dns(&entries)
                     .map_err(|error| (CacheDbError::from(error), entries));
                 let _ = ack.send(result);
+            }
+            #[cfg(feature = "native-api")]
+            Write::Usage(rows, cutoff, ack) => {
+                let _ = ack.send(writer.write_usage(&rows, cutoff));
             }
             Write::Maintain(work, ack) => {
                 let _ = ack.send(writer.maintain(&work).map_err(CacheDbError::from));
@@ -657,6 +701,50 @@ impl CacheDb {
         result
             .recv()
             .unwrap_or_else(|_| Err((CacheDbError::Closed, Vec::new())))
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn queue_usage(
+        &self,
+        rows: Arc<UsageHours>,
+        cutoff: i64,
+        wait: bool,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CacheDbError>>, CacheDbError> {
+        let (ack, result) = tokio::sync::oneshot::channel();
+        match self.writer.try_send(Write::Usage(rows, cutoff, ack)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(work)) if wait => {
+                let writer = self.writer.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = writer.send(work);
+                });
+            }
+            Err(mpsc::TrySendError::Full(_)) => return Err(CacheDbError::Full),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(CacheDbError::Closed),
+        }
+        Ok(result)
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn usage_hours(
+        &self,
+        cutoff: i64,
+        through: i64,
+    ) -> Result<UsageHours, CacheDbError> {
+        let conn = self.conn.lock().map_err(|_| CacheDbError::Closed)?;
+        let mut statement = conn.prepare(
+            "SELECT bucket_start, upload_bytes, download_bytes FROM traffic_usage_hourly
+            WHERE bucket_start BETWEEN ?1 AND ?2 ORDER BY bucket_start",
+        )?;
+        let rows = statement.query_map([cutoff, through], |row| {
+            let count = |column| {
+                let value: i64 = row.get(column)?;
+                u64::try_from(value)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+            };
+            Ok((row.get(0)?, (count(1)?, count(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Calls `visit(key, entry)` for every DNS row, one row at a time.

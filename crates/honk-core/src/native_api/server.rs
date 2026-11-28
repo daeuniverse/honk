@@ -37,6 +37,11 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                 state.observation.core.flows.maintain();
                 let now = Instant::now();
                 let totals = state.stats.traffic_totals();
+                if let Some(usage) = &state.usage
+                    && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
+                {
+                    crate::logging::warn_throttled!(%error, "traffic usage write deferred");
+                }
                 let rates = previous.and_then(|(instant, old)| {
                     let elapsed = now.duration_since(instant);
                     let (old_up, old_down) = old?;
@@ -494,6 +499,9 @@ async fn supervise(
     let _ = sampler_stop.send(true);
     if sampler_running {
         let _ = sampler.await;
+    }
+    if let Err(error) = state.flush_usage().await {
+        tracing::warn!(%error, "final traffic usage flush failed");
     }
     reconcile_kernel_trace(&state, &mut false).await;
     let _ = schedule_stop.send(true);

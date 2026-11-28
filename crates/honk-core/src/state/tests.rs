@@ -50,7 +50,7 @@ fn pragmas_read_back_on_a_fresh_and_a_reopened_file() {
         ("page_size", "Integer(4096)"),
         ("auto_vacuum", "Integer(2)"),
         ("application_id", "Integer(1752133227)"),
-        ("user_version", "Integer(3)"),
+        ("user_version", "Integer(4)"),
     ]
     .into_iter()
     .map(|(name, value)| (name, value.to_owned()))
@@ -573,14 +573,61 @@ fn older_databases_upgrade() {
         "DROP TABLE geodata_status; DROP TABLE geodata_settings; PRAGMA user_version = 1;",
         "DROP TABLE geodata_status; INSERT INTO geodata_settings (id, record) VALUES (1, '{}'); PRAGMA user_version = 1;",
         "DROP TABLE geodata_status; INSERT INTO geodata_settings (id, record) VALUES (1, '{}'); PRAGMA user_version = 2;",
+        "PRAGMA user_version = 3;",
     ] {
         let directory = tempfile::tempdir().unwrap();
         drop(StateDb::open(directory.path()).unwrap());
         let connection = Connection::open(db_path(directory.path())).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE revision DROP COLUMN name;
+            DROP TABLE traffic_usage_hourly; DROP TABLE subscription_settings;",
+            )
+            .unwrap();
+        let content = "routing { fallback: direct }\n";
+        let files = serde_json::json!([{"name":"main.dae","parent":null,"content":content,
+            "sha256":crate::configuration::digest(content.as_bytes())}])
+        .to_string();
+        let digest = crate::configuration::digest(files.as_bytes());
+        connection.execute("INSERT INTO revision (created_at,principal,origin,root,sources,content_sha256,bytes)
+            VALUES (42,'operator','import',?1,?2,?3,?4)",
+            rusqlite::params![directory.path().to_str().unwrap(), files, digest, content.len() as i64]).unwrap();
+        connection
+            .execute("INSERT INTO head VALUES (1,1)", [])
+            .unwrap();
         connection.execute_batch(downgrade).unwrap();
         drop(connection);
+        #[cfg(feature = "native-api")]
+        assert!(
+            crate::native_api::store::db::export(directory.path(), false)
+                .unwrap()
+                .contains(content.trim())
+        );
         let state = StateDb::open(directory.path()).unwrap();
         assert_eq!(pragma(&state.strict(), "user_version"), Ok(SCHEMA_VERSION));
+        let preserved = state
+            .strict()
+            .query_row(
+                "SELECT name,sources,content_sha256,bytes FROM revision JOIN head ON active=number",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(preserved, (None, files, digest, content.len() as i64));
+        state
+            .strict()
+            .execute_batch(
+                "INSERT INTO traffic_usage_hourly VALUES (0, 7, 9);
+            INSERT INTO subscription_settings VALUES (1, '{}');",
+            )
+            .unwrap();
         state
             .strict()
             .execute(

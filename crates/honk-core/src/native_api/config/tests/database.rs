@@ -275,6 +275,178 @@ async fn file_mode_has_export_but_no_import_or_revisions() {
 }
 
 #[tokio::test]
+async fn revision_rename_and_content_preserve_head_and_secrets() {
+    const LIST: &str = "/api/v1/x-honk/config/revisions";
+    let path = format!("{LIST}/1");
+    let mut fixture = Fixture::new_db(Access::Admin).await;
+    let store = fixture.database.as_ref().unwrap();
+    let config = fixture.get(CONFIG).await;
+    let original = &fixture.originals["main.dae"];
+    let changed = format!("{original}# second revision\n");
+    let operation = accepted(
+        fixture
+            .replace(source(&config, original), &changed)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
+    let head = store.cached_head();
+    assert_eq!(head, Some((2, Some(1))));
+    let before = fixture.get(&path).await;
+    assert_eq!(before.get("name"), Some(&Value::Null));
+    let files = before["files"].as_array().unwrap();
+    assert_eq!(files[0]["content"], *original);
+    assert_eq!(files[0]["parent"], Value::Null);
+    let auth = files
+        .iter()
+        .find(|file| file["path"] == "auth.dae")
+        .unwrap();
+    assert_eq!(auth["parent"], 0);
+    assert!(!auth["content"].as_str().unwrap().contains("secret:"));
+    assert!(!before.to_string().contains(SECRET));
+    for file in files {
+        assert_eq!(file["sha256"], sha256(file["content"].as_str().unwrap()));
+    }
+
+    let patch = |body: Value| fixture.request(Method::PATCH, &path).json(&body).send();
+    let name = "名".repeat(128);
+    let renamed = ok(patch(json!({"name": name})).await.unwrap()).await;
+    assert_eq!(renamed["name"], name);
+    let list = fixture.get(LIST).await;
+    assert_eq!(list["active"], 2);
+    assert_eq!(list["revisions"][1], renamed);
+    assert!(renamed["bytes"].is_number() && renamed.get("files").is_none());
+    assert!(!list.to_string().contains("\"content\""));
+    let mut expected = before.clone();
+    expected["name"] = json!(name);
+    assert_eq!(fixture.get(&path).await, expected);
+    for invalid in ["".to_owned(), "\n".into(), "名".repeat(129)] {
+        error(
+            patch(json!({"name":invalid})).await.unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+    }
+    for invalid in [json!({}), json!({"name":null,"extra":1})] {
+        error(
+            patch(invalid).await.unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    error(
+        patch(json!({"name":format!("abc{SECRET}")})).await.unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    assert_eq!(fixture.get(&path).await, expected);
+    assert_eq!(
+        ok(patch(json!({"name":null})).await.unwrap()).await["name"],
+        Value::Null
+    );
+    assert_eq!(fixture.get(&path).await, before);
+    assert_eq!(store.cached_head(), head);
+    store
+        .state()
+        .strict()
+        .execute("DELETE FROM revision WHERE number=1", [])
+        .unwrap();
+    error(
+        fixture.request(Method::GET, &path).send().await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
+    error(
+        patch(json!({"name":"gone"})).await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
+    fixture.coordinator.take().unwrap().shutdown().await;
+    let current = format!("{LIST}/2");
+    let refused = error(
+        fixture
+            .request(Method::PATCH, &current)
+            .json(&json!({"name":"denied"}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    assert_eq!(
+        refused["error"]["details"]["reason"],
+        "configuration_unavailable"
+    );
+    assert_eq!(fixture.get(&current).await["name"], Value::Null);
+    fixture.shutdown().await;
+    let file = Fixture::new(Access::Admin, false).await;
+    for request in [
+        file.request(Method::GET, &path),
+        file.request(Method::PATCH, &path)
+            .json(&json!({"name":null})),
+    ] {
+        error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "capability_not_supported",
+        )
+        .await;
+    }
+    file.shutdown().await;
+}
+
+#[tokio::test]
+async fn usage_is_available_with_the_standalone_state_db_and_cache_disabled() {
+    let fixture = Fixture::new_with_state(Access::Admin, |root, files| {
+        std::fs::create_dir(root.join("state")).unwrap();
+        files
+            .get_mut("main.dae")
+            .unwrap()
+            .push_str("experimental { cache_file { enabled: false } }\n");
+    })
+    .await;
+    let state = fixture.state.upgrade().unwrap();
+    state
+        .stats
+        .record_bytes("direct", crate::stats::OutboundKind::Node, 123, 456);
+    state.sample_usage_now().await.unwrap();
+    let path = "/api/v1/x-honk/runtime/usage?granularity=hour";
+    let totals = |result: &Value| {
+        result["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .fold((0, 0), |(up, down), row| {
+                (
+                    up + row["upload_bytes"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                    down + row["download_bytes"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap(),
+                )
+            })
+    };
+    assert_eq!(totals(&fixture.get(path).await), (123, 456));
+    state.flush_usage().await.unwrap();
+    assert_eq!(totals(&fixture.get(path).await), (123, 456));
+    drop(state);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn import_preserves_subscription_declarations() {
     let fixture = Fixture::new_db(Access::Admin).await;
     let edited = format!(

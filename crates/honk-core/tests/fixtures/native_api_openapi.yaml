@@ -6664,6 +6664,128 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /api/v1/x-honk/config/revisions:
+    get:
+      operationId: listHonkRevisions
+      summary: List stored revisions from newest to oldest
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: Current head and revision metadata from one database snapshot
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevisionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/revisions/{number}:
+    parameters:
+      - name: number
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    get:
+      operationId: getHonkRevision
+      summary: Read the stored files of one revision with listener secrets stripped
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: Revision metadata and original files in loader preorder
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevisionDetail'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    patch:
+      operationId: renameHonkRevision
+      summary: Set or clear the display name of an existing revision
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name:
+                  oneOf:
+                    - {type: 'null'}
+                    - type: string
+                      minLength: 1
+                      maxLength: 128
+                      not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}
+      responses:
+        '200':
+          description: Updated metadata of the same revision
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevision'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/runtime/usage:
+    get:
+      operationId: getHonkTrafficUsage
+      summary: Read visible userspace traffic usage from UTC hour buckets
+      tags: [Runtime]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: granularity
+          in: query
+          schema: {type: string, enum: [hour, day], default: day}
+        - name: tz_offset_minutes
+          in: query
+          description: A day contains each whole UTC hour whose start falls on that local date.
+          schema: {type: integer, minimum: -840, maximum: 840, default: 0}
+      responses:
+        '200':
+          description: Ascending nonempty buckets including pending samples
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkUsage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   securitySchemes:
     bearerAuth:
@@ -7206,6 +7328,70 @@ components:
                 Cache-Control: no-store
                 X-Content-Type-Options: nosniff
   schemas:
+    HonkRevision:
+      type: object
+      required: [revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources]
+      properties:
+        revision: {type: integer, minimum: 1}
+        parent: {type: [integer, 'null'], minimum: 1}
+        name: {type: [string, 'null']}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        principal: {type: string}
+        origin: {type: string, enum: [import, write, activate]}
+        content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        bytes: {$ref: '#/components/schemas/SafeUInt'}
+        sources:
+          type: array
+          items:
+            type: object
+            required: [path, sha256]
+            properties:
+              path: {type: string}
+              sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+    HonkRevisionList:
+      type: object
+      required: [active, max_revisions, revisions]
+      properties:
+        active: {type: [integer, 'null'], minimum: 1}
+        max_revisions: {type: integer, minimum: 1}
+        revisions:
+          type: array
+          items: {$ref: '#/components/schemas/HonkRevision'}
+    HonkRevisionDetail:
+      allOf:
+        - {$ref: '#/components/schemas/HonkRevision'}
+        - type: object
+          required: [files]
+          properties:
+            files:
+              type: array
+              minItems: 1
+              items:
+                allOf:
+                  - {$ref: '#/components/schemas/HonkRevision/properties/sources/items'}
+                  - type: object
+                    required: [parent, content]
+                    properties:
+                      parent: {type: [integer, 'null'], minimum: 0, description: Preorder index of the including file.}
+                      content: {type: string}
+    HonkUsage:
+      type: object
+      required: [observed_at, granularity, tz_offset_minutes, retention_days, buckets]
+      properties:
+        observed_at: {$ref: '#/components/schemas/Timestamp'}
+        granularity: {type: string, enum: [hour, day]}
+        tz_offset_minutes: {type: integer, minimum: -840, maximum: 840}
+        retention_days: {const: 90}
+        buckets:
+          type: array
+          items:
+            type: object
+            required: [bucket_start, date, upload_bytes, download_bytes]
+            properties:
+              bucket_start: {$ref: '#/components/schemas/Timestamp'}
+              date: {type: [string, 'null'], format: date}
+              upload_bytes: {$ref: '#/components/schemas/UInt64'}
+              download_bytes: {$ref: '#/components/schemas/UInt64'}
     EmptyObject:
       type: object
       additionalProperties: false

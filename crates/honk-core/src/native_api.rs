@@ -32,6 +32,7 @@ pub(crate) mod store;
 pub(crate) mod telemetry;
 mod types;
 mod ui;
+mod usage;
 
 pub use server::NativeServer;
 pub(crate) use startup::NativeRuntime;
@@ -64,6 +65,7 @@ pub struct NativeState {
     pub(crate) auth: Option<Arc<auth::Auth>>,
     /// Stored geodata sources and the update schedule; absent without a state db.
     pub(crate) geodata: Option<Arc<geodata::Sources>>,
+    usage: Option<usage::Usage>,
     ui: Option<ui::Ui>,
     instance_id: String,
     started_at: SystemTime,
@@ -170,6 +172,30 @@ impl NativeState {
             },
             None => None,
         };
+        let cache = match (control.state_db(), control.cache_db()) {
+            (Some(_), Some(cache)) => Some(cache),
+            (Some(db), None) => {
+                match tokio::task::spawn_blocking(move || crate::state::cache::CacheDb::open(db))
+                    .await?
+                {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    Err(error) => {
+                        tracing::warn!(%error, "traffic usage storage is unavailable");
+                        None
+                    }
+                }
+            }
+            (None, _) => None,
+        };
+        let stats = control.stats_handle();
+        let usage = cache.map(|db| {
+            usage::Usage::new(
+                db,
+                stats.traffic_totals(),
+                chrono::Utc::now().timestamp(),
+                Instant::now(),
+            )
+        });
         observation.telemetry.discover().await;
         let phase = control.observe_phase();
         observation.configuration.attach_phase(phase.clone());
@@ -177,6 +203,7 @@ impl NativeState {
             security: security::Security::new(&settings, listen),
             auth,
             geodata,
+            usage,
             ui: ui::load(&settings.ui).await?,
             settings,
             instance_id: observation.core.instance_id.clone(),
@@ -194,7 +221,7 @@ impl NativeState {
             started,
             config,
             diagnostics: control.diagnostics_handle(),
-            stats: control.stats_handle(),
+            stats,
             tracker: control.connection_tracker(),
             phase,
             #[cfg(test)]
@@ -203,6 +230,36 @@ impl NativeState {
             sample: parking_lot::RwLock::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
+    }
+
+    /// Sample visible traffic for an embedded runtime that drives its own timer.
+    pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .sample(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Capture the last delta and wait for the cache writer's commit acknowledgement.
+    pub async fn flush_usage(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .flush(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Who owns the operations this listener's callers start: the administrator when a credential protects the

@@ -73,6 +73,99 @@ pub(in crate::native_api) async fn export(
     Ok(response)
 }
 
+fn metadata(row: &crate::native_api::store::db::RevisionInfo, secrets: &ListenerSecrets) -> Value {
+    let created_at = SystemTime::UNIX_EPOCH
+        + std::time::Duration::from_secs(u64::try_from(row.created_at).unwrap_or(0));
+    json!({"revision":row.number, "parent":row.parent, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
+        "created_at":timestamp(created_at), "principal":row.principal, "origin":row.origin,
+        "content_sha256":row.content_sha256, "bytes":row.bytes,
+        "sources":row.sources.iter().map(|(path,sha256)| json!({"path":secrets.mask_borrowed(path),"sha256":sha256})).collect::<Vec<_>>()})
+}
+
+fn storage_error() -> ApiError {
+    unavailable().with_details(json!({"stage":"store"}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    #[serde(deserialize_with = "Option::deserialize")]
+    name: Option<String>,
+}
+
+impl ConfigService {
+    fn revision_store(&self) -> Result<Arc<crate::native_api::store::db::DbStore>, ApiError> {
+        match &*self.store.read() {
+            Some(SourceStore::Db(store)) => Ok(Arc::clone(store)),
+            _ => Err(unsupported()),
+        }
+    }
+
+    pub(in crate::native_api) async fn revision_detail(
+        &self,
+        number: &str,
+        uri: &Uri,
+        id: &RequestId,
+    ) -> Result<Response, ApiError> {
+        parse_query(uri, &[], id)?;
+        let store = self.revision_store()?;
+        let number = number.parse::<i64>().map_err(|_| not_found())?;
+        let secrets = self.current_secrets();
+        tokio::task::spawn_blocking(move || {
+            let (row, files) = store.revision_detail(number).map_err(|_| storage_error())?.ok_or_else(not_found)?;
+            let mut value = metadata(&row, &secrets);
+            value["files"] = Value::Array(files.into_iter().map(|file| {
+                let mut value = json!({"path":secrets.mask_borrowed(&file.name), "parent":file.parent, "sha256":file.sha256});
+                value["content"] = Value::String(if secrets.contains(&file.content) { secrets.mask(&file.content).0 } else { file.content });
+                value
+            }).collect());
+            Ok::<_, ApiError>(Json(value).into_response())
+        }).await.map_err(|_| storage_error())?
+    }
+
+    pub(in crate::native_api) async fn rename_revision(
+        &self,
+        request: Request,
+        id: &RequestId,
+    ) -> Result<Response, ApiError> {
+        parse_query(request.uri(), &[], id)?;
+        let store = self.revision_store()?;
+        if let Some(reason) = self.write_refusal() {
+            return Err(denied().with_reason(reason));
+        }
+        json_type(&request)?;
+        let number = request
+            .uri()
+            .path()
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(not_found)?;
+        let Rename { name } = body::decode(&body::buffered(request.into_body()).await, invalid)?;
+        let secrets = self.current_secrets();
+        if let Some(value) = &name {
+            if !(1..=128).contains(&value.chars().count()) || value.chars().any(char::is_control) {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ErrorCode::UnsupportedValue,
+                    "Revision names require 1 to 128 characters without control characters",
+                    None,
+                ));
+            }
+            if secrets.contains(value) {
+                return Err(denied().with_reason(WriteRefusal::ListenerSecretInContent));
+            }
+        }
+        let row =
+            tokio::task::spawn_blocking(move || store.rename_revision(number, name.as_deref()))
+                .await
+                .map_err(|_| storage_error())?
+                .map_err(|_| storage_error())?
+                .ok_or_else(not_found)?;
+        Ok(Json(metadata(&row, &secrets)).into_response())
+    }
+}
+
 pub(in crate::native_api) async fn revisions(
     state: &NativeState,
     uri: &Uri,
@@ -80,28 +173,13 @@ pub(in crate::native_api) async fn revisions(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     let service = &state.observation.configuration;
-    let Some(SourceStore::Db(store)) = service.store.read().clone() else {
-        return Err(unsupported());
-    };
-    let store_error = || unavailable().with_details(json!({"stage":"store"}));
+    let store = service.revision_store()?;
     let (active, rows) = tokio::task::spawn_blocking(move || store.revisions())
         .await
-        .map_err(|_| store_error())?
-        .map_err(|_| store_error())?;
+        .map_err(|_| storage_error())?
+        .map_err(|_| storage_error())?;
     let secrets = service.current_secrets();
-    let revisions: Vec<Value> = rows
-        .into_iter()
-        .map(|row| {
-            let created_at = std::time::UNIX_EPOCH
-                + std::time::Duration::from_secs(u64::try_from(row.created_at).unwrap_or(0));
-            json!({
-                "revision":row.number, "parent":row.parent, "created_at":timestamp(created_at),
-                "principal":row.principal, "origin":row.origin, "content_sha256":row.content_sha256,
-                "bytes":row.bytes,
-                "sources":row.sources.iter().map(|(path,sha256)|json!({"path":secrets.mask(path).0,"sha256":sha256})).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
+    let revisions: Vec<_> = rows.iter().map(|row| metadata(row, &secrets)).collect();
     Ok(
         Json(json!({"active":active,"max_revisions":MAX_REVISIONS,"revisions":revisions}))
             .into_response(),
