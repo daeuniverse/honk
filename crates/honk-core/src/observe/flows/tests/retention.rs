@@ -5,6 +5,29 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     let store = store();
     let first = begin(&store, crate::observe::vocab::Network::Tcp);
     first.attach_connection("connection-old");
+    let before = store.get(first.id()).unwrap();
+    assert_eq!(before["input"].get("uid"), Some(&Value::Null));
+    store.set_uid(&first.key, 142);
+    let filled = store.get(first.id()).unwrap();
+    assert_eq!(filled["input"]["uid"], 142);
+    assert_eq!(
+        filled["revision"].as_u64(),
+        before["revision"].as_u64().map(|n| n + 1)
+    );
+    first.update_input(
+        Some("later.example"),
+        Some(DomainSource::TlsSni),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let after_sniff = store.get(first.id()).unwrap();
+    assert_eq!(after_sniff["input"]["uid"], 142);
+    let steps = after_sniff["trace"]["steps"].as_array().unwrap();
+    assert_eq!(steps[0]["data"]["values"].get("uid"), Some(&Value::Null));
+    assert_eq!(steps.last().unwrap()["data"]["values"]["uid"], 142);
     first.routed(
         "original-group",
         None,
@@ -33,6 +56,13 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         "replacement-node-id".to_owned(),
     ]);
     assert_ne!(first.id(), second.id());
+    let closed = store.get(first.id()).unwrap();
+    store.set_uid(&first.key, 999);
+    assert_eq!(store.get(first.id()).unwrap(), closed);
+    assert_eq!(
+        store.get(second.id()).unwrap()["input"].get("uid"),
+        Some(&Value::Null)
+    );
     let evidence = store.connection_evidence(first.id()).unwrap();
     assert_eq!(evidence.chain, ["original-group-id", "original-node-id"]);
     let detail = store.get(first.id()).unwrap();
@@ -52,6 +82,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     assert_eq!(page["flows"].as_array().unwrap().len(), 1);
     assert_eq!(page["flows"][0]["id"], first.id());
     assert_eq!(page["flows"][0]["input"]["src"], "127.0.0.1:31000");
+    assert_eq!(page["flows"][0]["input"]["uid"], 142);
 }
 
 #[test]
@@ -263,6 +294,8 @@ fn retention_distinguishes_expired_unknown_and_active_records() {
     store.set_limits(MAX_RECORDS, 1);
     let reduced_deadline = Instant::now() + Duration::from_secs(1);
     store.prune(&mut store.inner.lock(), reduced_deadline);
+    assert_eq!(store.get(terminal.id()).unwrap_err(), FlowMissing::Expired);
+    store.set_uid(&terminal.key, 999);
     assert_eq!(store.get(terminal.id()).unwrap_err(), FlowMissing::Expired);
     assert_eq!(
         store.get("not-a-recorded-id").unwrap_err(),

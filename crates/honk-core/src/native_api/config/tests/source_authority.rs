@@ -598,6 +598,7 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
         download: Arc::new(AtomicU64::new(0)),
         start_time: Instant::now(),
         started_at: SystemTime::UNIX_EPOCH,
+        owner_uid: crate::connection_tracker::NO_UID.into(),
         domain: None,
         network: "tcp",
         process: Some("/usr/bin/user@host".into()),

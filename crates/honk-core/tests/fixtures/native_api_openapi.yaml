@@ -4021,6 +4021,7 @@ paths:
                     tcp:
                       - id: tcp-01HZX4K8W5
                         flow_id: flow-23
+                        owner_uid: 10042
                         pname: curl
                         state: active
                         src: 192.168.1.100:12345
@@ -4045,6 +4046,7 @@ paths:
                     udp:
                       - id: udp-01HZX4K8W6
                         flow_id: null
+                        owner_uid: null
                         pname: null
                         state: unknown
                         src: 192.168.1.100:5353
@@ -4550,6 +4552,7 @@ paths:
                       domain: example.com
                       domain_source: tls_sni
                       pid: null
+                      uid: 10042
                       process_path: null
                       src_mac: null
                       ingress: wan
@@ -4683,6 +4686,7 @@ paths:
                       domain: example.com
                       domain_source: explicit
                       pid: null
+                      uid: null
                       process_path: null
                       src_mac: null
                       ingress: wan
@@ -11374,6 +11378,7 @@ components:
       required:
         - id
         - flow_id
+        - owner_uid
         - pname
         - state
         - outbound
@@ -11398,6 +11403,8 @@ components:
           type:
             - string
             - 'null'
+        owner_uid:
+          $ref: '#/components/schemas/ConnectionOwnerUid'
         pname:
           type:
             - string
@@ -11538,6 +11545,11 @@ components:
         - complete
         - partial
         - disabled
+    ConnectionOwnerUid:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 4294967294
+      description: OS owner UID resolved for this original socket tuple; null when unknown.
     FlowInput:
       type: object
       required:
@@ -11546,6 +11558,7 @@ components:
         - domain
         - domain_source
         - pid
+        - uid
         - process_path
         - src_mac
         - ingress
@@ -11571,6 +11584,8 @@ components:
             - $ref: '#/components/schemas/DomainSource'
         pid:
           $ref: '#/components/schemas/NullableSafeUInt'
+        uid:
+          $ref: '#/components/schemas/ConnectionOwnerUid'
         process_path:
           type:
             - string

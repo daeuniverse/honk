@@ -14,6 +14,7 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
 ) -> ConnectionEntry {
     ConnectionEntry {
         id: id.parse().unwrap(),
+        owner_uid: crate::connection_tracker::NO_UID.into(),
         source: client,
         destination: dst,
         proxy: "direct".into(),

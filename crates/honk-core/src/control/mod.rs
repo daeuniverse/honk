@@ -57,6 +57,7 @@ pub mod tcp_sniff;
 mod udp_dial;
 pub mod udp_endpoint;
 mod udp_ingress;
+mod uid;
 use crate::connection_tracker::ConnectionTracker;
 use crate::control::packet_sniffer::PacketSnifferPool;
 use crate::control::udp_endpoint::{EndpointReservation, UdpEndpointPool, UdpInitLease};
@@ -101,6 +102,7 @@ use tokio::net::TcpListener;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, trace, warn};
+pub use uid::UidResolver;
 
 mod commands;
 
@@ -251,6 +253,7 @@ pub struct ControlPlane {
     alive_set: Arc<crate::outbound::AliveDialerSet>,
     connection_pool: Arc<ConnectionPool>,
     connection_tracker: Arc<ConnectionTracker>,
+    uid_worker: Option<uid::Worker>,
     tcp_flow_pins: Arc<TcpFlowPins>,
     retirement: Arc<retirement_worker::RetirementPort>,
     /// Persistent cache (selector choices, delay samples); opened by `run()`
@@ -498,6 +501,21 @@ impl ControlPlane {
 
     pub fn connection_tracker(&self) -> Arc<ConnectionTracker> {
         self.connection_tracker.clone()
+    }
+
+    /// Installs a blocking UID resolver for subsequently created connection handlers.
+    /// Replacing or clearing it joins the old thread. A thread creation failure leaves attribution disabled.
+    pub fn set_uid_resolver(&mut self, resolver: Option<UidResolver>) {
+        self.uid_worker.take();
+        self.uid_worker = resolver.and_then(|resolver| {
+            match uid::Worker::start(resolver, Arc::clone(&self.connection_tracker)) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    warn!(%error, "connection UID attribution is unavailable");
+                    None
+                }
+            }
+        });
     }
 
     pub fn proxy_registry(&self) -> Arc<ProxyRegistry> {

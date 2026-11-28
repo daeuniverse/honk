@@ -299,6 +299,7 @@ impl ControlPlane {
                 resource_budget.tcp_pool_entries,
             )),
             connection_tracker: Arc::new(ConnectionTracker::new()),
+            uid_worker: None,
             tcp_flow_pins: Arc::new(TcpFlowPins::default()),
             retirement: Arc::new(retirement_worker::RetirementPort::default()),
             cache_db: None,

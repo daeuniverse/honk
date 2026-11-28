@@ -72,6 +72,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     }
     for key in [
         "flow_id",
+        "owner_uid",
         "pname",
         "rule_id",
         "rule_expression",
@@ -87,6 +88,9 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     assert_eq!(row["chain_source"], "unknown");
     assert_eq!(row["rule_source"], "unknown");
     assert!(!summary.to_string().contains("private-"));
+    let udp_id = uuid::uuid!("00000000-0000-0000-0000-000000000001");
+    tracker.update_owner_uid(&udp_id, u32::MAX - 1);
+    tracker.update_owner_uid(&udp_id, u32::MAX);
     assert!(!summary.to_string().contains("current-leaf"));
     let full = response_json(
         app.get("/api/v1/connections?src=%3A%3Affff%3A192.0.2.1&limit=3&detail=full")
@@ -108,6 +112,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
         ]
     );
     assert_eq!(full["udp"][0]["id"], "00000000-0000-0000-0000-000000000001");
+    assert_eq!(full["udp"][0]["owner_uid"], u32::MAX - 1);
     assert_eq!(full["udp"][0]["src"], "[::ffff:192.0.2.1]:4001");
     assert_eq!(full["udp"][0]["dst"], "198.51.100.10:443");
     assert_eq!(full["udp"][0].get("domain"), Some(&Value::Null));

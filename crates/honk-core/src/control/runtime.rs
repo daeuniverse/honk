@@ -519,6 +519,10 @@ impl ControlPlane {
             alive_set: self.alive_set.clone(),
             connection_pool: self.connection_pool.clone(),
             connection_tracker: self.connection_tracker.clone(),
+            uid: self
+                .uid_worker
+                .as_ref()
+                .and_then(|worker| worker.admission.clone()),
             tcp_flow_pins: self.tcp_flow_pins.clone(),
             retirement: Arc::clone(&self.retirement),
             mode_state: self.mode_state.clone(),

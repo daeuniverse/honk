@@ -86,6 +86,7 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
         download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         start_time: std::time::Instant::now(),
         started_at: std::time::SystemTime::now(),
+        owner_uid: crate::connection_tracker::NO_UID.into(),
         domain: None,
         network: "tcp",
         process: None,

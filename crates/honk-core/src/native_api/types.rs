@@ -351,6 +351,7 @@ pub(super) struct TrafficRates {
 pub(super) struct Connection {
     pub(super) id: String,
     pub(super) flow_id: Option<String>,
+    pub(super) owner_uid: Option<u32>,
     pub(super) pname: Option<String>,
     pub(super) state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]

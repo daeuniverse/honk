@@ -1052,7 +1052,7 @@ impl ControlPlaneHandle {
                 let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let outbound = self.stats.outbound_tracker(&outbound_name, outbound_kind);
-                if let Some(close) = &close_signal {
+                let tracker_id = if let Some(close) = &close_signal {
                     let groups = captured_groups(
                         selection_chains
                             .get(&target.key())
@@ -1071,12 +1071,13 @@ impl ControlPlaneHandle {
                             }
                         },
                     );
-                    if let Some(conn_id) = flow.track_if_enabled(
+                    flow.track_if_enabled(
                         |id| {
                             let (rule, rule_payload) = matched_rule
                                 .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
                             crate::connection_tracker::ConnectionEntry {
                                 id,
+                                owner_uid: crate::connection_tracker::NO_UID.into(),
                                 source: client_addr,
                                 destination: original_dst,
                                 proxy: node.name.clone(),
@@ -1113,16 +1114,22 @@ impl ControlPlaneHandle {
                             action: CloseAction::Tcp,
                             groups,
                         },
-                    ) {
-                        if let Some(native) = observation.flow() {
-                            native.attach_connection(
-                                conn_id
-                                    .as_hyphenated()
-                                    .encode_lower(&mut uuid::Uuid::encode_buffer()),
-                            );
-                        }
-                        self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
+                    )
+                } else {
+                    None
+                };
+                if let Some(conn_id) = tracker_id {
+                    if let Some(native) = observation.flow() {
+                        native.attach_connection(
+                            conn_id
+                                .as_hyphenated()
+                                .encode_lower(&mut uuid::Uuid::encode_buffer()),
+                        );
                     }
+                    self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
+                }
+                if let Some(uid) = &self.uid {
+                    uid.submit(tracker_id, observation.flow(), 6, client_addr, original_dst);
                 }
 
                 debug!(

@@ -1044,6 +1044,7 @@ impl ControlPlaneHandle {
                     let (upload, download) = endpoint.byte_counters();
                     crate::connection_tracker::ConnectionEntry {
                         id,
+                        owner_uid: crate::connection_tracker::NO_UID.into(),
                         source: client_addr,
                         destination: original_dst,
                         proxy: node.name.clone(),
@@ -1081,6 +1082,15 @@ impl ControlPlaneHandle {
             flow.attach_connection(
                 id.as_hyphenated()
                     .encode_lower(&mut uuid::Uuid::encode_buffer()),
+            );
+        }
+        if let Some(uid) = &self.uid {
+            uid.submit(
+                tracker_id,
+                endpoint.native.flow(),
+                17,
+                client_addr,
+                original_dst,
             );
         }
         let first = lease.take_first().ok_or_else(|| {

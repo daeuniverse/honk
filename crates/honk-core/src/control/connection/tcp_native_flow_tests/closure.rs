@@ -124,6 +124,7 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
         for index in 0..1000 {
             tracker.register(crate::connection_tracker::ConnectionEntry {
                 id: uuid::Uuid::from_u128(index as u128),
+                owner_uid: crate::connection_tracker::NO_UID.into(),
                 source: format!("[::ffff:127.0.0.1]:{}", index + 1).parse().unwrap(),
                 destination: "192.0.2.1:443".parse().unwrap(),
                 proxy: "direct".into(),

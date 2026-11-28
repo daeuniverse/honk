@@ -5,11 +5,14 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::watch;
+
+/// Sentinel for an unknown connection UID; zero is a valid owner.
+pub const NO_UID: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
@@ -179,6 +182,7 @@ pub(crate) fn captured_groups(
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
     pub id: String,
+    pub owner_uid: Option<u32>,
     pub source: String,
     pub destination: String,
     pub proxy: String,
@@ -204,6 +208,7 @@ pub struct ConnectionSnapshot {
 /// Live per-connection entry, updated concurrently from the relay task.
 pub struct ConnectionEntry {
     pub id: uuid::Uuid,
+    pub owner_uid: AtomicU32,
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub proxy: String,
@@ -231,10 +236,16 @@ pub struct ConnectionEntry {
 }
 
 impl ConnectionEntry {
+    pub fn owner_uid(&self) -> Option<u32> {
+        let uid = self.owner_uid.load(Ordering::Acquire);
+        (uid != NO_UID).then_some(uid)
+    }
+
     /// Create a read-only snapshot of the current entry state.
     pub fn snapshot(&self) -> ConnectionSnapshot {
         ConnectionSnapshot {
             id: self.id.to_string(),
+            owner_uid: self.owner_uid(),
             source: self.source.to_string(),
             destination: self.destination.to_string(),
             proxy: self.proxy.clone(),
@@ -523,6 +534,14 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn update_owner_uid(&self, id: &uuid::Uuid, uid: u32) {
+        if uid != NO_UID
+            && let Some(tracked) = self.entries.get(id)
+        {
+            tracked.entry.owner_uid.store(uid, Ordering::Release);
+        }
+    }
+
     /// Attach process metadata after registration. A missing entry means the
     /// flow closed before the blocking `/proc` lookup completed.
     pub fn update_process_path(&self, id: &uuid::Uuid, process_path: String) {
@@ -590,6 +609,7 @@ mod tests {
         fn entry(id: &str) -> ConnectionEntry {
             ConnectionEntry {
                 id: id.parse().unwrap(),
+                owner_uid: NO_UID.into(),
                 source: "127.0.0.1:1".parse().unwrap(),
                 destination: "127.0.0.1:2".parse().unwrap(),
                 proxy: "direct".into(),

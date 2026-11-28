@@ -562,6 +562,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
 
 struct Candidate {
     observed: Instant,
+    started_at: SystemTime,
     tcp: bool,
     value: Connection,
 }
@@ -585,41 +586,25 @@ impl Ord for Candidate {
     }
 }
 
-fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Connection {
-    let evidence = entry
-        .native_flow_id
-        .as_deref()
-        .and_then(|id| state.observation.core.flows.connection_evidence(id));
+fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
     Connection {
         id: entry.id.to_string(),
         flow_id: entry.native_flow_id.clone(),
+        owner_uid: entry.owner_uid(),
         pname: entry.process.clone(),
         state: "active",
         src: full.then(|| entry.source.to_string()),
         dst: full.then(|| entry.destination.to_string()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
-        chain: evidence
-            .as_ref()
-            .map(|value| value.chain.clone())
-            .unwrap_or_default(),
-        chain_source: evidence
-            .as_ref()
-            .map_or("unknown", |value| value.chain_source),
-        rule_id: evidence.as_ref().and_then(|value| value.rule_id.clone()),
-        rule_expression: evidence
-            .as_ref()
-            .and_then(|value| value.rule_expression.clone()),
-        rule_source: evidence
-            .as_ref()
-            .map_or(crate::observe::vocab::RuleSource::Unknown, |value| {
-                value.rule_source
-            }),
+        chain: Vec::new(),
+        chain_source: "unknown",
+        rule_id: None,
+        rule_expression: None,
+        rule_source: crate::observe::vocab::RuleSource::Unknown,
         ingress: None,
-        domain_source: evidence.as_ref().and_then(|value| value.domain_source),
-        started_at: Some(
-            evidence.map_or_else(|| timestamp(entry.started_at), |value| value.started_at),
-        ),
+        domain_source: None,
+        started_at: None,
         observed_by: "userspace",
         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
         download_bytes: Some(entry.download.load(Ordering::Relaxed).to_string()),
@@ -677,14 +662,32 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         }
         selected.push(Candidate {
             observed: entry.start_time,
+            started_at: entry.started_at,
             tcp,
-            value: connection(state, entry, full),
+            value: connection(entry, full),
         });
     });
     let truncated = total_tcp + total_udp > selected.len() as u64;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for entry in selected.into_sorted_vec() {
+    for mut entry in selected.into_sorted_vec() {
+        // A tracker guard must be released before reading the flow recorder.
+        let value = &mut entry.value;
+        if let Some(evidence) = value
+            .flow_id
+            .as_deref()
+            .and_then(|id| state.observation.core.flows.connection_evidence(id))
+        {
+            value.chain = evidence.chain;
+            value.chain_source = evidence.chain_source;
+            value.rule_id = evidence.rule_id;
+            value.rule_expression = evidence.rule_expression;
+            value.rule_source = evidence.rule_source;
+            value.domain_source = evidence.domain_source;
+            value.started_at = Some(evidence.started_at);
+        } else {
+            value.started_at = Some(timestamp(entry.started_at));
+        }
         if entry.tcp {
             tcp.push(entry.value);
         } else {

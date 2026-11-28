@@ -93,6 +93,7 @@ pub(crate) struct Input {
     pub domain: Option<String>,
     pub domain_source: Option<DomainSource>,
     pub pid: Option<u32>,
+    pub uid: Option<u32>,
     pub process_path: (),
     pub src_mac: Option<String>,
     pub ingress: (),

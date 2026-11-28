@@ -535,6 +535,7 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
 fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> ConnectionEntry {
     ConnectionEntry {
         id: id.parse().unwrap(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
         source: source.parse().unwrap(),
         destination: "198.51.100.10:443".parse().unwrap(),
         proxy: "current-leaf-must-not-be-used".into(),
