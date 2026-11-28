@@ -191,35 +191,76 @@ pub(super) fn service_generated_output(
     while serviced < BATCH {
         let mut no_credit = false;
         if realm.pending[class_index].is_none() {
-            let mut attempt = GeneratedAttempt::Idle;
-            match port.transmit_generated(class, max_length, |frame| {
-                realm.generate_output(
-                    now,
+            if class == TxClass::Bulk
+                && BATCH - serviced >= 2
+                && let Some(target) = realm.driver.bulk_target()
+            {
+                let header = realm.output_header(target.path, ifindex, target.address.is_ipv6())?;
+                if header.len() != realm.generated.unwrap().0 {
+                    return Err(io::Error::other("generated Endpoint header length changed").into());
+                }
+                match port.transmit_generated_burst(
                     class,
-                    ifindex,
-                    #[cfg(test)]
-                    &[],
-                    frame,
-                    &mut attempt,
-                )
-            }) {
-                Ok(_) => match attempt {
-                    GeneratedAttempt::Emitted => {
-                        serviced += 1;
+                    max_length,
+                    BATCH - serviced,
+                    |frames, sink| {
+                        let mut heads: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                        let mut bodies: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                        let count = frames.len();
+                        for (i, frame) in frames.iter_mut().enumerate() {
+                            (heads[i], bodies[i]) = frame.split_at_mut(header.len());
+                        }
+                        realm.driver.materialize_burst_into(
+                            now,
+                            target,
+                            &mut bodies[..count],
+                            |i, len, owner| {
+                                heads[i].copy_from_slice(&header);
+                                sink.publish(header.len() + len, Retained::Endpoint(owner))
+                            },
+                        )
+                    },
+                ) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        serviced += count;
                         continue;
                     }
-                    GeneratedAttempt::Idle => break,
-                    GeneratedAttempt::Closed => {
-                        ensure!(
-                            endpoints.is_closing(),
-                            "XDP packet scope ended before endpoint close"
-                        );
-                        break;
-                    }
-                    GeneratedAttempt::CpuQueuePending => {}
-                },
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => no_credit = true,
-                Err(error) => return Err(error.into()),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => no_credit = true,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if !no_credit {
+                let mut attempt = GeneratedAttempt::Idle;
+                match port.transmit_generated(class, max_length, |frame| {
+                    realm.generate_output(
+                        now,
+                        class,
+                        ifindex,
+                        #[cfg(test)]
+                        &[],
+                        frame,
+                        &mut attempt,
+                    )
+                }) {
+                    Ok(_) => match attempt {
+                        GeneratedAttempt::Emitted => {
+                            serviced += 1;
+                            continue;
+                        }
+                        GeneratedAttempt::Idle => break,
+                        GeneratedAttempt::Closed => {
+                            ensure!(
+                                endpoints.is_closing(),
+                                "XDP packet scope ended before endpoint close"
+                            );
+                            break;
+                        }
+                        GeneratedAttempt::CpuQueuePending => {}
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => no_credit = true,
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         // A conservative zero still needs a singleton check for the oldest CPU packet.

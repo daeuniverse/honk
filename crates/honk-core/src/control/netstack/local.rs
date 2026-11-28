@@ -2987,9 +2987,9 @@ impl LocalPeers {
 }
 
 impl Inner {
-    pub(super) fn output_peer_hold(&mut self, target: OutputTarget) -> Option<PeerHold> {
+    pub(super) fn output_peer(&mut self, target: OutputTarget) -> Option<&PeerHold> {
         let (Some(local), Some(index)) = (&self.local_peers, target.slot) else {
-            return self.peer_hold_at(target.address).cloned();
+            return self.peer_hold_at(target.address);
         };
         let cell = &mut self.slots[index]
             .as_mut()
@@ -3002,10 +3002,10 @@ impl Inner {
                 .filter(|p| p.learned() && p.address() == target.address)
         };
         if let Some(held) = cell.and_then(matching) {
-            return Some(held.clone());
+            return Some(held);
         }
         *cell = local.existing(target.address);
-        cell.and_then(matching).cloned()
+        cell.and_then(matching)
     }
 
     pub(super) fn peer_hold_at(&self, address: IpAddr) -> Option<&PeerHold> {
@@ -3225,6 +3225,77 @@ mod source_work_tests {
     }
 
     #[tokio::test]
+    async fn funded_bulk_prefix_keeps_each_original_output_through_independent_returns() {
+        let now = Instant::now();
+        let budget = MemoryBudget::new(32 << 20);
+        let (realm, mut owners) = capture_realm(1280, 64, 16, 1, 1, &budget).unwrap();
+        let owner = owners.pop().unwrap();
+        let scope = realm.owners()[0].clone();
+        let mut driver = owner.hand_off();
+        driver.make_local(1).unwrap();
+        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+        let client = "192.0.2.3:44000".parse().unwrap();
+        let dst = "198.51.100.7:443".parse().unwrap();
+        let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
+        receive(
+            &mut driver,
+            &authority,
+            &input(client, dst, 101, ack, tcp::ACK, b""),
+            now,
+        );
+        let id = flow.flow_id();
+        assert_eq!(
+            driver
+                .local
+                .as_mut()
+                .unwrap()
+                .inner
+                .stack
+                .as_mut()
+                .unwrap()
+                .tcp_write(id, &[0x42; 5000]),
+            Ok(5000)
+        );
+        let target = driver.bulk_target().expect("sole learned flow");
+        assert_eq!(target.path, path());
+        let mut buffers = [[0u8; 1280]; 8];
+        let mut frames = buffers.each_mut().map(|data| &mut data[..]);
+        let mut retained = Vec::new();
+        let result = driver.materialize_burst_into(now, target, &mut frames, |i, len, output| {
+            assert_eq!(output.flow_id(), Some(id));
+            assert!(len > 40);
+            if i == 2 {
+                return Err(io::Error::other("writer stopped"));
+            }
+            retained.push(output);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().to_string(), "writer stopped");
+        assert_eq!(retained.len(), 2);
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.begin_local_turn(&cx, now);
+        let count = |d: &PacketDriver| {
+            let inner = &d.local.as_ref().unwrap().inner;
+            inner
+                .ledger
+                .outstanding_tx()
+                .filter(|p| p.owner == Some(id))
+                .count()
+        };
+        assert_eq!(count(&driver), 2);
+        for remaining in [1, 0] {
+            let mut receipt = retained.pop().unwrap();
+            assert!(driver.complete_local(&mut receipt));
+            assert_eq!(count(&driver), remaining);
+        }
+        drop(flow);
+        scope.shutdown(true);
+        driver.service_closing(&mut cx, now);
+        assert!(owner.reclaim().await);
+        owner.run().await;
+    }
+
+    #[tokio::test]
     async fn cached_output_cell_never_selects_another_clients_path() {
         let now = Instant::now();
         let budget = MemoryBudget::new(32 << 20);
@@ -3259,16 +3330,13 @@ mod source_work_tests {
         let inner = &mut driver.local.as_mut().unwrap().inner;
         for stale in [flows[1].2, usize::MAX] {
             inner.slots[*slot].as_mut().unwrap().peer_cell = Some(stale);
-            let peer = inner.output_peer_hold(target).unwrap();
+            let peer = inner.output_peer(target).unwrap();
             assert_eq!(peer.address(), target.address);
             assert_eq!(inner.slots[*slot].as_ref().unwrap().peer_cell, Some(*cell));
         }
         let local = inner.local_peers.as_ref().unwrap();
         let lookups = local.lookup_steps.load(Ordering::Relaxed);
-        assert_eq!(
-            inner.output_peer_hold(target).unwrap().address(),
-            target.address
-        );
+        assert_eq!(inner.output_peer(target).unwrap().address(), target.address);
         assert_eq!(
             inner
                 .local_peers

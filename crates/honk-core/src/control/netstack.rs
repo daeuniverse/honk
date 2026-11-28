@@ -36,6 +36,8 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
+mod burst;
+#[cfg(target_os = "linux")]
 mod fragment_peer;
 #[cfg(target_os = "linux")]
 pub(crate) mod local;
@@ -1761,7 +1763,7 @@ impl Inner {
         }
         #[cfg(target_os = "linux")]
         let held = if fragment.is_none() && index < self.output_peer_holds.len() {
-            self.output_peer_hold(target)
+            self.output_peer(target).cloned()
         } else {
             None
         };

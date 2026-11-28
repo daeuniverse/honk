@@ -30,7 +30,7 @@ pub use rx::{RetainedRxHandle, RetainedRxIdentity, RxCompletion, RxDisposition};
 use tx::Sidecar;
 #[cfg(test)]
 use tx::TxReservation;
-pub use tx::TxSink;
+pub use tx::{GeneratedTx, TxSink};
 
 /// Boundary at which this port must recheck outstanding TX wakeups.
 #[derive(Clone, Copy, PartialEq, Eq)]

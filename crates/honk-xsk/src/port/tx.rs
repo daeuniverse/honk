@@ -1,4 +1,6 @@
 use super::*;
+mod burst;
+pub use burst::GeneratedTx;
 
 fn class_index(class: TxClass) -> usize {
     match class {
@@ -42,17 +44,22 @@ impl<L> Sidecar<L> {
     }
 
     pub(super) fn occupy(&mut self, retained: L, remaining: u8) -> u32 {
-        let index = self.free;
-        let slot = &mut self.slots[index as usize];
-        let TxOwnerSlot::Free(next) = slot else {
-            unreachable!("TX sidecar free list points to an occupied slot");
-        };
-        self.free = *next;
-        *slot = TxOwnerSlot::Occupied {
+        let index = self.reserve_slot().expect("available TX sidecar");
+        self.slots[index as usize] = TxOwnerSlot::Occupied {
             remaining,
             retained,
         };
         index
+    }
+
+    fn reserve_slot(&mut self) -> Option<u32> {
+        let index = self.free;
+        let slot = self.slots.get(index as usize)?;
+        let TxOwnerSlot::Free(next) = slot else {
+            unreachable!("TX sidecar free list points to an occupied slot");
+        };
+        self.free = *next;
+        Some(index)
     }
 
     pub(super) fn release(&mut self, index: u32) {

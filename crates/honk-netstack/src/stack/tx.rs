@@ -172,6 +172,26 @@ impl Stack {
         result
     }
 
+    /// Sole established bulk sender, when every other output class is empty.
+    /// The witness is valid until the next mutation of this stack.
+    pub fn sole_bulk_tcp(&self) -> Option<(FlowId, std::net::IpAddr)> {
+        if self.ready.len() != 1
+            || !self.controls.is_empty()
+            || !self.timewait_ready.is_empty()
+            || self.udp_tx.pending()
+            || self.reasm.pending_icmp()
+        {
+            return None;
+        }
+        let id = *self.ready.front()?;
+        let slot = &self.table.slots[id.idx as usize];
+        let Some(Flow::Tcp(t)) = &slot.flow else {
+            return None;
+        };
+        (slot.generation == id.generation && slot.on_tx && t.state == TcpState::Established)
+            .then_some((id, t.tuple.remote.ip()))
+    }
+
     fn new_tcp_burst(
         &mut self,
         now: Instant,

@@ -1835,6 +1835,74 @@ fn wrapped_cq_lends_each_complete_owner_in_sidecar_order() {
 }
 
 #[test]
+fn generated_burst_publishes_only_completed_prefix_on_stop_error_or_unwind() {
+    let n = 4;
+    for stop in [0, n / 2, n - 1, n] {
+        for outcome in 0..3 {
+            let budget = MemoryBudget::new(1 << 20);
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut port = fake(
+                PortConfig {
+                    bulk_frames: n,
+                    ring_size: 8,
+                    ..config()
+                },
+                &budget,
+            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                port.transmit_generated_burst(TxClass::Bulk, 128, n, |frames, sink| {
+                    assert_eq!(frames.len(), n);
+                    for (i, f) in frames.iter_mut().enumerate() {
+                        if i == stop {
+                            return match outcome {
+                                0 => Ok(()),
+                                1 => Err(io::Error::other("writer stopped")),
+                                _ => panic!("writer unwind"),
+                            };
+                        }
+                        f.fill(0xcc);
+                        f[0] = i as u8;
+                        let mut owner = Retained::new(&drops);
+                        owner.bytes[0] = i as u8;
+                        sink.publish(42, owner)?;
+                    }
+                    Ok(())
+                })
+            }));
+            assert_eq!(result.is_err(), stop < n && outcome == 2);
+            if let Ok(work) = result {
+                assert_eq!(work.is_err(), stop < n && outcome == 1);
+            }
+            assert_eq!(port.rings.tx.producer(), stop as u32);
+            assert_eq!(port.closed.get(), stop < n && outcome == 2);
+            assert_eq!(port.outstanding().count(), stop);
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            for i in 0..stop {
+                let desc = port.rings.tx.read(i as u32);
+                assert_eq!(desc.len, 60);
+                let wire = port.umem.frame(desc.addr, 60).unwrap();
+                assert_eq!(wire[0], i as u8);
+                assert_eq!(wire[42..], [0; 18]);
+                port.rings.cq.write(i as u32, desc.addr);
+            }
+            port.rings.tx.publish_consumer(stop as u32);
+            port.rings.cq.publish_producer(stop as u32);
+            assert_eq!(
+                port.complete(|owners| {
+                    for (i, o) in owners.iter().enumerate() {
+                        assert_eq!(o.as_ref().unwrap().bytes[0], i as u8);
+                    }
+                })
+                .unwrap(),
+                stop
+            );
+            assert_eq!(drops.load(Ordering::Relaxed), stop);
+            assert!(port.close().ready_for_backend_teardown());
+        }
+    }
+}
+
+#[test]
 fn repeated_cq_batches_reuse_slots_and_drop_owners_in_allocation_order() {
     struct Trace(u8, std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
     impl Drop for Trace {

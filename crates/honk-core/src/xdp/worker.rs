@@ -120,6 +120,20 @@ impl PeerHold {
     pub(crate) fn original_path(&self) -> ReturnPath {
         self.path
     }
+    pub(crate) fn reserve_pins(&self, count: usize) -> Option<FundedPins> {
+        if count == 0 || !self.learned() {
+            return None;
+        }
+        let pin = &self.pin;
+        pin.authority.pin_many(pin.slot, count, true)?;
+        Some(FundedPins {
+            pin: Some(PeerPin {
+                authority: Arc::clone(&pin.authority),
+                slot: pin.slot,
+            }),
+            remaining: count,
+        })
+    }
     pub(crate) fn into_pin(self) -> PeerPin {
         self.pin
     }
@@ -173,6 +187,33 @@ impl PeerPin {
 impl Drop for PeerPin {
     fn drop(&mut self) {
         self.release(1);
+    }
+}
+
+pub(crate) struct FundedPins {
+    pin: Option<PeerPin>,
+    remaining: usize,
+}
+
+impl FundedPins {
+    pub(crate) fn take(&mut self) -> PeerPin {
+        self.remaining = self.remaining.checked_sub(1).expect("funded peer pin");
+        if self.remaining == 0 {
+            return self.pin.take().unwrap();
+        }
+        let pin = self.pin.as_ref().unwrap();
+        PeerPin {
+            authority: Arc::clone(&pin.authority),
+            slot: pin.slot,
+        }
+    }
+}
+
+impl Drop for FundedPins {
+    fn drop(&mut self) {
+        if let Some(pin) = &mut self.pin {
+            pin.release(self.remaining);
+        }
     }
 }
 
