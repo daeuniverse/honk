@@ -190,7 +190,7 @@ fn projections_keep_duplicate_names_and_nested_member_identity_separate() {
         manager.group("parent").unwrap(),
         &identity,
         &AliveDialerSet::new(),
-        true,
+        GroupView::Detail,
     );
     assert_eq!(
         value["members"]
@@ -262,9 +262,27 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
     let identity = Catalog::new(&config).snapshot();
     let counters = manager.score_reason_snapshot();
     let cache = manager.score_cache_snapshot();
+    let accounting = || {
+        [SelectionNetwork::Tcp, SelectionNetwork::Udp].map(|network| {
+            (
+                manager.score_budget_counters("score", network),
+                manager.score_verification_counters("score", network),
+            )
+        })
+    };
+    let before = accounting();
     for _ in 0..20 {
         for group in &config.groups {
-            group_value(&manager, group, &identity, &alive, true);
+            let detail = group_value(&manager, group, &identity, &alive, GroupView::Detail);
+            let score = group.policy == GroupPolicy::Score;
+            assert_eq!(detail["runtime"].get("score").is_some(), score);
+            assert!(
+                detail["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.get("coverage").is_some() == score)
+            );
         }
     }
     assert!(alive.is_group_idle("urltest"));
@@ -273,6 +291,7 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
             .peek_selection("urltest", SelectionNetwork::Tcp)
             .is_none()
     );
+    assert_eq!(accounting(), before);
     assert_eq!(manager.score_reason_snapshot(), counters);
     assert_eq!(manager.score_cache_snapshot(), cache);
     for _ in 0..8 {
@@ -282,6 +301,44 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
                 untouched.select_node(group).unwrap().id
             );
         }
+    }
+}
+
+#[test]
+fn score_counters_sum_both_networks_without_losing_full_width() {
+    let tcp = ScoreBudgetCounters {
+        business_starts: 9,
+        trial_starts: 3,
+        trial_success: 1,
+        trial_failure: 2,
+        trial_cancelled: 3,
+        ..Default::default()
+    };
+    let mut udp = ScoreBudgetCounters {
+        business_starts: 5,
+        trial_starts: 2,
+        trial_success: 4,
+        trial_failure: 6,
+        trial_cancelled: 8,
+        ..Default::default()
+    };
+    assert_eq!(
+        score_runtime(tcp, udp, None),
+        json!({"connections_started":"19", "trials_succeeded":"5", "trials_failed":"8", "trials_cancelled":"11",
+        "coverage":{"candidates":0,"evaluated":0,"unevaluated":0,"pending":0}})
+    );
+    udp.business_starts = u64::MAX;
+    udp.trial_success = u64::MAX;
+    udp.trial_failure = u64::MAX;
+    udp.trial_cancelled = u64::MAX;
+    let saturated = score_runtime(tcp, udp, None);
+    for field in [
+        "connections_started",
+        "trials_succeeded",
+        "trials_failed",
+        "trials_cancelled",
+    ] {
+        assert_eq!(saturated[field], u64::MAX.to_string());
     }
 }
 

@@ -256,6 +256,11 @@ fn real_flow_gaps_become_usable_and_compared_with_measured_exposure() {
     let initial = verification_at(&manager, &nodes, &target, now);
     assert_eq!(initial.state, ScoreVerificationState::Provisional);
     assert_eq!(initial.pending_count, 2);
+    for (row, leaf) in initial.members.iter().zip(&nodes) {
+        assert_eq!(row.node_id, leaf.id);
+        assert!(row.evaluated && row.pending && !row.usable && !row.excluded);
+        assert_eq!(row.question, ScoreEvidenceQuestion::Availability);
+    }
     let mut resolved = None;
     for step in 0..256 {
         let at = now + Duration::from_millis(step * 100);
@@ -279,6 +284,11 @@ fn real_flow_gaps_become_usable_and_compared_with_measured_exposure() {
     let snapshot =
         resolved.expect("funded high-rate short flows must resolve the response dispute");
     assert_eq!(snapshot.state, ScoreVerificationState::ObservedUsable);
+    assert_eq!(snapshot.members.len(), nodes.len());
+    assert!(snapshot.members.iter().all(|row| row.evaluated
+        && row.usable
+        && !row.pending
+        && row.question == ScoreEvidenceQuestion::None));
     assert_eq!(
         snapshot.challengers[0].basis,
         ScoreEvidenceBasis::TargetResponse
@@ -354,6 +364,13 @@ fn funded_large_group_serves_promising_contender_until_graduation() {
     // Untried rivals are reported as unevaluated, never as compared challengers.
     assert!(snapshot.evaluated_count < snapshot.candidate_count);
     assert!(snapshot.challengers.len() < snapshot.evaluated_count);
+    assert!(
+        snapshot
+            .members
+            .iter()
+            .filter(|row| !row.evaluated)
+            .all(|row| !row.usable && !row.pending && row.question == ScoreEvidenceQuestion::None)
+    );
 }
 
 #[test]
@@ -693,6 +710,13 @@ fn stale_failure_keeps_recovery_work_outside_comparisons() {
         );
         assert_eq!(snapshot.candidate_count, 3);
         assert_eq!(snapshot.pending_count, 0);
+        let failed = snapshot
+            .members
+            .iter()
+            .find(|row| row.node_id == nodes[2].id)
+            .unwrap();
+        assert!(failed.excluded && !failed.pending && !failed.usable);
+        assert_eq!(failed.question, ScoreEvidenceQuestion::Recovery);
         let at = now + PERFORMANCE_MAX_AGE + Duration::from_secs(2);
         for leaf in &nodes[..2] {
             train_at(&manager, leaf, &target, 5, 100, 1, at);

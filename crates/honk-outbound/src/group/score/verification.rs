@@ -1,4 +1,5 @@
 use super::ranking::decision;
+use super::selection::ScoreMemberCoverage;
 use super::*;
 use honk_config::node::Node;
 
@@ -85,6 +86,8 @@ pub struct ScoreVerificationSnapshot {
     pub question: ScoreEvidenceQuestion,
     pub wait_reason: ScoreWaitReason,
     pub challengers: Vec<ScoreChallenger>,
+    /// One row per distinct candidate leaf, in the ordinary decision's order.
+    pub members: Vec<ScoreMemberCoverage>,
     pub candidate_count: usize,
     /// Members receiving comparisons; smaller than `candidate_count` when the set is bounded.
     pub evaluated_count: usize,

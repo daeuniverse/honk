@@ -4,6 +4,18 @@ use crate::group::{DialKey, GroupMember, ScoreView, SelectorState, Target};
 
 use super::*;
 
+/// Read-only evidence for the immediate member that represented this leaf in a verification decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoreMemberCoverage {
+    pub node_id: Uuid,
+    pub via_group: Option<String>,
+    pub evaluated: bool,
+    pub pending: bool,
+    pub usable: bool,
+    pub excluded: bool,
+    pub question: ScoreEvidenceQuestion,
+}
+
 pub(in crate::group) struct ExcludedScoreLeaf<'a> {
     node_id: Uuid,
     final_owners: &'a [String],
@@ -1313,24 +1325,23 @@ impl super::GroupManager {
                 ..Default::default()
             },
         );
-        let mut unique = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            if !unique
-                .iter()
-                .any(|existing: &&super::Candidate<'_>| existing.node.id == candidate.node.id)
-            {
-                unique.push(candidate);
-            }
-        }
+        let mut seen = HashSet::with_capacity(candidates.len());
+        let unique: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| seen.insert(candidate.node.id))
+            .collect();
         let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
         let names: Vec<_> = unique.iter().map(|candidate| candidate.tag()).collect();
-        let (index, snapshot) = self.score_state.verification_selection(
+        let (index, mut snapshot) = self.score_state.verification_selection(
             group_name,
             &context,
             &nodes,
             &names,
             &candidates,
         )?;
+        for (member, origin) in snapshot.members.iter_mut().zip(unique) {
+            member.via_group = origin.via.map(|group| group.name.clone());
+        }
         Some((names[index].to_owned(), snapshot))
     }
 

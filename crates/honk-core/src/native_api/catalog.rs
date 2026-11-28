@@ -23,7 +23,10 @@ use honk_config::{
 };
 use honk_outbound::{
     alive::{AliveDialerSet, HealthAverages, HealthObservation},
-    group::{GroupManager, GroupMember, SelectionNetwork},
+    group::{
+        GroupManager, GroupMember, ScoreBudgetCounters, ScoreEvidenceQuestion, ScoreMemberCoverage,
+        ScoreVerificationSnapshot, SelectionNetwork,
+    },
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -487,48 +490,91 @@ fn group_observation(
     result
 }
 
+fn score_member(coverage: Option<&ScoreMemberCoverage>) -> Value {
+    let (state, usable, question) =
+        coverage.map_or(("unevaluated", false, ScoreEvidenceQuestion::None), |row| {
+            let state = if row.excluded {
+                "excluded"
+            } else if row.pending {
+                "pending"
+            } else if row.evaluated {
+                "evaluated"
+            } else {
+                "unevaluated"
+            };
+            (state, row.usable, row.question)
+        });
+    let question = match question {
+        ScoreEvidenceQuestion::None => "none",
+        ScoreEvidenceQuestion::Availability => "availability",
+        ScoreEvidenceQuestion::Response => "response",
+        ScoreEvidenceQuestion::Qualification => "qualification",
+        ScoreEvidenceQuestion::Recovery => "recovery",
+    };
+    json!({"state": state, "usable": usable, "question": question})
+}
+
+fn score_runtime(
+    tcp: ScoreBudgetCounters,
+    udp: ScoreBudgetCounters,
+    snapshot: Option<&ScoreVerificationSnapshot>,
+) -> Value {
+    let (candidates, evaluated, pending) = snapshot.map_or((0, 0, 0), |s| {
+        (s.candidate_count, s.evaluated_count, s.pending_count)
+    });
+    let starts = tcp
+        .business_starts
+        .saturating_add(tcp.trial_starts)
+        .saturating_add(udp.business_starts)
+        .saturating_add(udp.trial_starts);
+    json!({
+        "connections_started": starts.to_string(),
+        "trials_succeeded": tcp.trial_success.saturating_add(udp.trial_success).to_string(),
+        "trials_failed": tcp.trial_failure.saturating_add(udp.trial_failure).to_string(),
+        "trials_cancelled": tcp.trial_cancelled.saturating_add(udp.trial_cancelled).to_string(),
+        "coverage": {"candidates":candidates,"evaluated":evaluated,"unevaluated":candidates - evaluated,"pending":pending}
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupView {
+    Summary,
+    Detail,
+    Config,
+}
+
 fn group_value(
     manager: &GroupManager,
     group: &Group,
     identity: &CatalogIdentity,
     alive: &AliveDialerSet,
-    full: bool,
+    view: GroupView,
 ) -> Value {
-    let tcp = selection(manager, group, SelectionNetwork::Tcp, identity);
-    let udp = selection(manager, group, SelectionNetwork::Udp, identity);
+    let selected = |network| selection(manager, group, network, identity);
     let mut result = json!({
         "id": identity.groups[&group.name], "name": group.name, "icon": group.icon,
         "config_revision": identity.revision,
         "policy": { "kind": group.policy.as_str(), "native": group.policy.as_str() }
     });
-    if !full {
+    if view == GroupView::Summary {
         result["exit"] = json!(group.exit);
         result["member_count"] = json!(manager.group_members(&group.name).count());
-        result["selection"] =
-            json!({ "tcp_member_id": tcp["member_id"], "udp_member_id": udp["member_id"] });
+        result["selection"] = json!({ "tcp_member_id": selected(SelectionNetwork::Tcp)["member_id"], "udp_member_id": selected(SelectionNetwork::Udp)["member_id"] });
         return result;
     }
-    let members: Vec<_> = manager
-        .group_members(&group.name)
-        .filter_map(|member| {
-            let id = member_id(member, identity)?;
-            let (name, kind) = match member {
-                GroupMember::Node(node) => (&node.name, "node"),
-                GroupMember::Group(group) => (&group.name, "group"),
+    let default_id = group.default.as_deref().and_then(|name| {
+        manager.group_members(&group.name).find_map(|member| {
+            let tag = match member {
+                GroupMember::Node(node) => &node.name,
+                GroupMember::Group(child) => &child.name,
             };
-            Some(json!({ "id": id, "name": name, "kind": kind }))
+            if tag == name {
+                member_id(member, identity)
+            } else {
+                None
+            }
         })
-        .collect();
-    let default_id = group
-        .default
-        .as_ref()
-        .and_then(|name| {
-            members
-                .iter()
-                .find(|member| member["name"].as_str() == Some(name.as_str()))
-        })
-        .map(|member| member["id"].clone());
-    result["members"] = json!(members);
+    });
     result["config"] = json!({
         "default_member_id": default_id, "final_outbound": group.final_outbound,
         "exit": group.exit,
@@ -536,7 +582,61 @@ fn group_value(
         "tolerance": tolerance(group), "idle_timeout": group.idle_timeout,
         "interrupt_connections": interrupt_connections(group)
     });
-    result["runtime"] = json!({ "selection": { "tcp": tcp, "udp": udp }, "health": group_health(manager, group, identity, alive) });
+    if view == GroupView::Config {
+        return result;
+    }
+    let score = group.policy == GroupPolicy::Score;
+    let snapshot = if score {
+        [SelectionNetwork::Tcp, SelectionNetwork::Udp]
+            .into_iter()
+            .find_map(|network| {
+                manager
+                    .score_verification_for_network(&group.name, network)
+                    .map(|(_, snapshot)| snapshot)
+            })
+    } else {
+        None
+    };
+    let mut leaves = HashMap::new();
+    let mut subgroups = HashMap::new();
+    if let Some(report) = &snapshot {
+        for row in &report.members {
+            match row.via_group.as_deref() {
+                Some(name) => {
+                    subgroups.insert(name, row);
+                }
+                None => {
+                    leaves.insert(row.node_id, row);
+                }
+            }
+        }
+    }
+    let members: Vec<_> = manager
+        .group_members(&group.name)
+        .filter_map(|member| {
+            let id = member_id(member, identity)?;
+            let (name, kind) = match member {
+                GroupMember::Node(node) => (&node.name, "node"),
+                GroupMember::Group(child) => (&child.name, "group"),
+            };
+            let mut value = json!({ "id": id, "name": name, "kind": kind });
+            if score {
+                let coverage = match member {
+                    GroupMember::Node(node) => leaves.get(&node.id),
+                    GroupMember::Group(child) => subgroups.get(child.name.as_str()),
+                };
+                value["coverage"] = score_member(coverage.copied());
+            }
+            Some(value)
+        })
+        .collect();
+    result["members"] = Value::Array(members);
+    result["runtime"] = json!({ "selection": { "tcp": selected(SelectionNetwork::Tcp), "udp": selected(SelectionNetwork::Udp) }, "health": group_health(manager, group, identity, alive) });
+    if score {
+        let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp]
+            .map(|network| manager.score_budget_counters(&group.name, network));
+        result["runtime"]["score"] = score_runtime(tcp, udp, snapshot.as_ref());
+    }
     result["capabilities"] = json!({
         "can_select": group.policy == honk_config::group::GroupPolicy::Selector, "can_override": group.policy != honk_config::group::GroupPolicy::Selector, "supports_nested_groups": true,
         "mutable_config": [], "probe_transports": ["tcp", "udp"]
@@ -573,7 +673,13 @@ pub(super) async fn groups(
         .into_iter()
         .filter_map(|name| manager.group(name))
         .map(|group| {
-            let mut value = group_value(&manager, group, &identity, &state.alive_set, false);
+            let mut value = group_value(
+                &manager,
+                group,
+                &identity,
+                &state.alive_set,
+                GroupView::Summary,
+            );
             value["config_revision"] = json!(revision);
             value
         })
@@ -591,7 +697,7 @@ pub(super) async fn group(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let (value, _) = group_document(state, group_id, uri, id).await?;
+    let (value, _) = group_document(state, group_id, uri, id, GroupView::Detail).await?;
     Ok(Json(value).into_response())
 }
 
@@ -603,7 +709,7 @@ pub(super) async fn group_config(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let (value, revision) = group_document(state, group_id, uri, id).await?;
+    let (value, revision) = group_document(state, group_id, uri, id, GroupView::Config).await?;
     let document = json!({"policy": value["policy"], "config": value["config"]});
     Ok(([(header::ETAG, format!("\"{revision}\""))], Json(document)).into_response())
 }
@@ -613,6 +719,7 @@ async fn group_document(
     group_id: &str,
     uri: &Uri,
     id: &RequestId,
+    view: GroupView,
 ) -> Result<(Value, String), ApiError> {
     parse_query(uri, &[], id)?;
     let _config = state.config.read().await;
@@ -631,9 +738,9 @@ async fn group_document(
         .sources
         .revision()
         .unwrap_or_else(|| identity.revision.clone());
-    let mut value = group_value(&manager, group, &identity, &state.alive_set, true);
+    let mut value = group_value(&manager, group, &identity, &state.alive_set, view);
     value["config_revision"] = json!(revision);
-    if state.observation.configuration.group_writable(name) {
+    if view == GroupView::Detail && state.observation.configuration.group_writable(name) {
         let mutable: Vec<_> = super::groups::FIELDS
             .into_iter()
             .map(|(field, ..)| field)

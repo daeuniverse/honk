@@ -383,6 +383,151 @@ async fn native_catalog_capabilities_and_recording_disable_are_honest() {
 }
 
 #[tokio::test]
+async fn history_limits_and_score_member_identity_match_the_http_contract() {
+    use honk_config::{
+        group::{Group, GroupPolicy},
+        node::Node,
+    };
+    use honk_outbound::{
+        alive::{IpVersion, ProbeDomain},
+        group::{ScoreOutcome, ScoreSelectionContext, ScoreTarget, SelectionNetwork},
+    };
+
+    let nodes = [24001, 24002, 24003]
+        .map(|port| Node::from_share_link(&format!("socks5://127.0.0.1:{port}#twin")).unwrap());
+    let [first, trained, nested] = nodes.each_ref().map(|node| node.id);
+    let app = TestApp::new(move |config| {
+        config.nodes.extend(nodes);
+        config.groups.push(Group {
+            name: "parent".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![first, trained],
+            groups: vec!["child".into(), "alias".into()],
+            ..Default::default()
+        });
+        for name in ["child", "alias"] {
+            config.groups.push(Group {
+                name: name.into(),
+                nodes: vec![nested],
+                ..Default::default()
+            });
+        }
+    })
+    .await;
+    let get = async |path: &str| response_json(app.get(path).send().await.unwrap()).await;
+    let caps = get("/api/v1/capabilities").await;
+    for (kind, limit) in [("traffic", 3600), ("memory", 600)] {
+        let cap = &caps["resources"][format!("{kind}_history")];
+        assert_eq!(cap["max_window_seconds"], limit);
+        assert_eq!(cap["max_points"], 600);
+        let path = format!("/api/v1/runtime/{kind}/history");
+        assert_eq!(get(&path).await["window_seconds"], limit);
+        error_response(
+            app.get(&format!("{path}?window_seconds={}", limit + 1))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+
+    let list = get("/api/v1/groups").await;
+    let group_id = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g.get("runtime").is_none() && g.get("members").is_none())
+    );
+    let child = get(&format!("/api/v1/groups/{}", group_id("child"))).await;
+    assert!(
+        child["runtime"].get("score").is_none() && child["members"][0].get("coverage").is_none()
+    );
+
+    let manager = app.control.group_manager().read().clone();
+    let ctx = ScoreSelectionContext {
+        network: SelectionNetwork::Tcp,
+        probe_domain: ProbeDomain::Tcp,
+        health_family: IpVersion::V4,
+        target_family: Some(IpVersion::V4),
+        target: Some(ScoreTarget::domain("evidence.example", 443)),
+    };
+    for _ in 0..8 {
+        let flow = manager
+            .feedback_for_group_node("parent", trained, ctx.clone())
+            .unwrap()
+            .start();
+        flow.setup_succeeded();
+        flow.tx(1);
+        flow.rx(1);
+        flow.finish(ScoreOutcome::Success);
+    }
+    let path = format!("/api/v1/groups/{}", group_id("parent"));
+    let detail = get(&path).await;
+    let score = &detail["runtime"]["score"];
+    assert_eq!(score["connections_started"], "8");
+    assert_eq!(
+        score["coverage"],
+        json!({"candidates":3,"evaluated":3,"unevaluated":0,"pending":2})
+    );
+    let member = |id: &str| {
+        &detail["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()["coverage"]
+    };
+    let pending = json!({"state":"pending","usable":false,"question":"availability"});
+    assert_eq!(member(&first.to_string()), &pending);
+    assert_eq!(
+        member(&trained.to_string()),
+        &json!({"state":"evaluated","usable":true,"question":"none"})
+    );
+    assert_eq!(member(group_id("child")), &pending);
+    assert_eq!(
+        member(group_id("alias")),
+        &json!({"state":"unevaluated","usable":false,"question":"none"})
+    );
+
+    let alive = app.control.alive_set();
+    for id in [first, trained, nested] {
+        alive.report_unavailable_forced(id, ProbeDomain::Tcp, IpVersion::V4);
+    }
+    // A UDP observation distinguishes this leaf's still-live DataUdp from TCP liveness fallback.
+    alive.report_unavailable_forced(trained, ProbeDomain::DnsUdp, IpVersion::V4);
+    assert_eq!(
+        get(&path).await["runtime"]["score"]["coverage"],
+        json!({"candidates":1,"evaluated":1,"unevaluated":0,"pending":1})
+    );
+    alive.report_unavailable_forced(trained, ProbeDomain::DataUdp, IpVersion::V4);
+    let empty = get(&path).await;
+    assert_eq!(
+        empty["runtime"]["score"]["coverage"],
+        json!({"candidates":0,"evaluated":0,"unevaluated":0,"pending":0})
+    );
+    assert!(
+        empty["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["coverage"]
+                == json!({"state":"unevaluated","usable":false,"question":"none"}))
+    );
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn catalog_reports_protocol_tls_endpoints_chain_hops_and_group_exit() {
     use base64::Engine as _;
     use honk_config::{group::Group, node::Node};

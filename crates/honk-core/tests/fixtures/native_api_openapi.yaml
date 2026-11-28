@@ -236,11 +236,11 @@ paths:
                       traffic_history:
                         available: true
                         max_window_seconds: 3600
-                        max_points: 360
+                        max_points: 600
                       memory_history:
                         available: true
-                        max_window_seconds: 3600
-                        max_points: 720
+                        max_window_seconds: 600
+                        max_points: 600
                       datapath:
                         available: true
                         kinds:
@@ -1862,6 +1862,8 @@ paths:
                     observed_at: '2026-08-15T10:00:00Z'
                     window_seconds: 60
                     sampled_every_seconds: 20
+                    peak_upload_bytes_per_second: '8192'
+                    peak_download_bytes_per_second: '32768'
                     samples:
                       - sampled_at: '2026-08-15T09:59:20Z'
                         upload_bytes_per_second: '2048'
@@ -9327,6 +9329,8 @@ components:
         - observed_at
         - window_seconds
         - sampled_every_seconds
+        - peak_upload_bytes_per_second
+        - peak_download_bytes_per_second
         - samples
       description: |
         Samples lie in (observed_at - window_seconds, observed_at], oldest first.
@@ -9347,6 +9351,12 @@ components:
           type: number
           exclusiveMinimum: 0
           description: Nominal interval between returned samples after thinning, or the recorder interval for an empty result; not the rate averaging interval.
+        peak_upload_bytes_per_second:
+          $ref: '#/components/schemas/NullableUInt64'
+          description: Highest non-null upload rate among all retained samples in the requested window, before thinning. Null when no upload rate was observed.
+        peak_download_bytes_per_second:
+          $ref: '#/components/schemas/NullableUInt64'
+          description: Highest non-null download rate among all retained samples in the requested window, before thinning. Null when no download rate was observed.
         samples:
           type: array
           description: At most max_points retained samples; missed intervals remain gaps, never fabricated zero traffic.
@@ -10481,6 +10491,14 @@ components:
           enum:
             - node
             - group
+        coverage:
+          type: object
+          description: Evidence for this immediate member in the Score group's reported aggregate verification snapshot. Absent for other policies.
+          required: [state, usable, question]
+          properties:
+            state: {type: string, enum: [evaluated, pending, unevaluated, excluded]}
+            usable: {type: boolean}
+            question: {type: string, enum: [none, availability, response, qualification, recovery]}
     GroupConfigDocument:
       type: object
       description: The group's policy and configured options, the target document of PATCH /groups/{group_id}/config.
@@ -10653,6 +10671,23 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GroupHealthObservation'
+        score:
+          type: object
+          description: Score group detail only. Counters sum this group's TCP and UDP scopes; coverage counts distinct candidate leaves from TCP verification, or UDP if TCP has no snapshot.
+          required: [connections_started, trials_succeeded, trials_failed, trials_cancelled, coverage]
+          properties:
+            connections_started: {$ref: '#/components/schemas/UInt64', description: Original business starts plus trial starts.}
+            trials_succeeded: {$ref: '#/components/schemas/UInt64'}
+            trials_failed: {$ref: '#/components/schemas/UInt64'}
+            trials_cancelled: {$ref: '#/components/schemas/UInt64'}
+            coverage:
+              type: object
+              required: [candidates, evaluated, unevaluated, pending]
+              properties:
+                candidates: {$ref: '#/components/schemas/SafeUInt'}
+                evaluated: {$ref: '#/components/schemas/SafeUInt'}
+                unevaluated: {$ref: '#/components/schemas/SafeUInt'}
+                pending: {$ref: '#/components/schemas/SafeUInt'}
     GroupCapabilities:
       type: object
       required:

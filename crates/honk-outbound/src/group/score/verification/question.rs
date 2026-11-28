@@ -301,6 +301,26 @@ pub(in crate::group::score) fn report(
             wait_reason = wait;
         }
     }
+    let mut members = Vec::with_capacity(nodes.len());
+    let (mut evaluated_count, mut pending_count) = (0, 0);
+    for ((node, candidate), evidence) in nodes.iter().zip(candidates).zip(&decision.evidence) {
+        let pending = candidate.pending();
+        evaluated_count += usize::from(candidate.evaluated);
+        pending_count += usize::from(pending);
+        members.push(ScoreMemberCoverage {
+            node_id: node.id,
+            via_group: None,
+            evaluated: candidate.evaluated,
+            pending,
+            usable: candidate.evaluated && !candidate.excluded && usable(evidence),
+            excluded: candidate.excluded,
+            question: if candidate.evaluated {
+                candidate.question
+            } else {
+                ScoreEvidenceQuestion::None
+            },
+        });
+    }
     ScoreVerificationSnapshot {
         state: if guarded {
             ScoreVerificationState::ObservedUsable
@@ -311,15 +331,10 @@ pub(in crate::group::score) fn report(
         question,
         wait_reason,
         challengers: challengers(decision, names, now),
+        members,
         candidate_count: decision.scores.len(),
-        evaluated_count: candidates
-            .iter()
-            .filter(|candidate| candidate.evaluated)
-            .count(),
-        pending_count: candidates
-            .iter()
-            .filter(|candidate| candidate.pending())
-            .count(),
+        evaluated_count,
+        pending_count,
         network: context.network,
         target_family: context.target_family,
         health_family: context.health_family,
