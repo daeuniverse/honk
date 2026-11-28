@@ -214,6 +214,8 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 单队列 TUN 选择 bulk 128 与配置的逻辑 MTU（默认 1500），使用一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU frame 各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列使用一个非物理 realm，在各归属者之间划分 Stack 与输出容量，realm 内共享半开 TCP、待处理 UDP 和 ICMP 限额。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
+未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。只有内置 Direct 胜出且嗅探缓冲区为空时，队列才接管已连接的出站 socket。注册被拒时，共享中继继续使用同一 socket。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
+
 [TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再借用协议栈的头和载荷切片执行一次 `writev`。setup 在每个队列 FD 上回读 10 字节小端 vnet 头，仅启用 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；内核不支持时明确拒绝。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
 
 每个 scope/class 每轮最多处理 32 次发送或维护。完整记录写成功才提交协议状态。EAGAIN 保留待发报文并重新注册可写唤醒，EINTR 在本轮预算内重试。短写或零写立即终止该设备。就绪和 joined close 期间服务所有 driver。独立 DNS 在 plain scope 学习，透明 DNS 使用各 packet 的 scope，均不借用 HOST 事实。Socket HostFacts 保留原始来源有效期与所有权；plain 不提供进程权威。Direct 新建 dial，不保留原 socket operation 或 pre-NAT/TTL 行为。

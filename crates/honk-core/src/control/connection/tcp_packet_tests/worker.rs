@@ -1,5 +1,5 @@
 use super::*;
-use crate::control::netstack::{CAPTURE_MEMORY, PacketDriver, capture_realm};
+use crate::control::netstack::{CAPTURE_MEMORY, PacketDriver, capture_realm, capture_tun_realm};
 use crate::control::packet_endpoint::PacketEndpoints;
 use crate::test_support::{Socks5Relay, socks5_chain, socks5_relay};
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
@@ -11,15 +11,24 @@ use std::time::Instant;
 struct WorkerWire {
     endpoints: PacketEndpoints,
     driver: PacketDriver,
-    peers: Arc<PeerAuthority>,
+    peers: Option<Arc<PeerAuthority>>,
     client: Stack,
 }
 
 impl WorkerWire {
+    fn attached(&self, source: SocketAddr, destination: SocketAddr) -> bool {
+        if self.peers.is_some() {
+            self.driver.local_direct_attached(source, destination)
+        } else {
+            self.driver.tun_direct_attached()
+        }
+    }
+
     fn pump(&mut self) -> anyhow::Result<()> {
         let now = Instant::now();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         if self.endpoints.is_closing() {
+            self.driver.close_tun_direct();
             self.driver.service_closing(&mut cx, now);
             return Ok(());
         }
@@ -32,20 +41,27 @@ impl WorkerWire {
             vlan_proto: [0; 2],
             vlan_count: 0,
         };
-        self.driver.poll_local_io(&mut cx, now)?;
+        if self.peers.is_some() {
+            self.driver.poll_local_io(&mut cx, now)?;
+        }
         self.client.handle_timeout(now);
         let mut packet = [0; 2048];
         while let Some(len) = self.client.poll_transmit(now, &mut packet) {
-            self.endpoints.receive_local_on_timed(
-                &mut self.driver,
-                &packet[..len],
-                now,
-                now,
-                None,
-                false,
-                |source, pending| self.peers.retain(scope, source, path, now, pending),
-            )?;
+            if let Some(peers) = &self.peers {
+                self.endpoints.receive_local_on_timed(
+                    &mut self.driver,
+                    &packet[..len],
+                    now,
+                    now,
+                    None,
+                    false,
+                    |source, pending| peers.retain(scope, source, path, now, pending),
+                )?;
+            } else {
+                self.endpoints.receive(scope, &packet[..len], now)?;
+            }
         }
+        self.driver.service_tun_direct(&mut cx, now)?;
         self.driver.service(&mut cx, now);
         for class in [TxClass::Control, TxClass::Bulk] {
             let mut batch = [None];
@@ -83,7 +99,7 @@ enum WorkerRoute<'a> {
 
 #[tokio::test]
 async fn local_worker_stock_direct_transfers_the_dialed_socket() -> anyhow::Result<()> {
-    tokio::time::timeout(RELAY_WAIT, worker_route(WorkerRoute::Direct)).await?
+    tokio::time::timeout(RELAY_WAIT, worker_route(WorkerRoute::Direct, false, b"")).await?
 }
 
 #[tokio::test]
@@ -91,7 +107,7 @@ async fn local_worker_direct_leaf_relays_through_both_socks5_exits() -> anyhow::
     tokio::time::timeout(RELAY_WAIT, async {
         let front = socks5_relay().await;
         let land = socks5_relay().await;
-        worker_route(WorkerRoute::Chain(&front, &land)).await
+        worker_route(WorkerRoute::Chain(&front, &land), false, b"").await
     })
     .await?
 }
@@ -99,11 +115,46 @@ async fn local_worker_direct_leaf_relays_through_both_socks5_exits() -> anyhow::
 #[cfg(feature = "native-api")]
 #[tokio::test]
 async fn local_worker_refused_direct_relays_the_original_socket() -> anyhow::Result<()> {
-    tokio::time::timeout(RELAY_WAIT, worker_route(WorkerRoute::DirectRefused)).await?
+    tokio::time::timeout(
+        RELAY_WAIT,
+        worker_route(WorkerRoute::DirectRefused, false, b""),
+    )
+    .await?
 }
 
-async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
-    let direct_attached = matches!(route, WorkerRoute::Direct);
+#[tokio::test]
+async fn plain_tun_relay_keeps_consumed_prefix_and_both_proxy_hops() -> anyhow::Result<()> {
+    tokio::time::timeout(RELAY_WAIT, async {
+        worker_route(
+            WorkerRoute::Direct,
+            true,
+            b"GET / HTTP/1.1\r\nHost: prefix.example\r\n\r\n",
+        )
+        .await?;
+        let front = socks5_relay().await;
+        let land = socks5_relay().await;
+        worker_route(WorkerRoute::Chain(&front, &land), true, b"").await
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn plain_tun_stock_direct_attaches_and_joins() -> anyhow::Result<()> {
+    tokio::time::timeout(RELAY_WAIT, worker_route(WorkerRoute::Direct, true, b"")).await?
+}
+
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn plain_tun_refusal_relays_once_with_one_first_reply() -> anyhow::Result<()> {
+    tokio::time::timeout(
+        RELAY_WAIT,
+        worker_route(WorkerRoute::DirectRefused, true, b""),
+    )
+    .await?
+}
+
+async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> anyhow::Result<()> {
+    let direct_attached = matches!(route, WorkerRoute::Direct) && prefix.is_empty();
     let exits = match route {
         WorkerRoute::Chain(front, land) => Some((front, land)),
         _ => None,
@@ -111,6 +162,9 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
     let application = TcpListener::bind("127.0.0.1:0").await?;
     let destination = application.local_addr()?;
     let mut config = config();
+    if !prefix.is_empty() {
+        config.global.dial_mode = "domain+".into();
+    }
     select_leaf(&mut config, honk_config::config::DIRECT_NODE_ID);
     if let Some((front, land)) = exits {
         let [_, front_node, land_node] = socks5_chain(front, land);
@@ -165,14 +219,24 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
     );
 
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = capture_realm(1500, 1, 16, 1, 1, &budget)?;
+    let (realm, owners) = if plain {
+        capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget)?
+    } else {
+        capture_realm(1500, 1, 16, 1, 1, &budget)?
+    };
     let admission = Arc::new(AtomicBool::new(false));
     realm.install_admission_fence(Arc::clone(&admission))?;
     let (endpoints, mut owner, mut drivers) =
         PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST).await?;
     let mut driver = drivers.pop().unwrap();
-    driver.make_local(1)?;
-    let peers = PeerAuthority::new(Arc::clone(&admission), &budget)?;
+    let peers = if plain {
+        PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)?
+            .expect("TUN Direct funded");
+        None
+    } else {
+        driver.make_local(1)?;
+        Some(PeerAuthority::new(Arc::clone(&admission), &budget)?)
+    };
     let mut client_config = honk_netstack::Config::new([61; 32]);
     client_config.local_v4 = Some("10.0.0.2".parse()?);
     let mut wire = WorkerWire {
@@ -190,11 +254,22 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
         .map_err(|error| anyhow::anyhow!("packet client connect: {error:?}"))?;
     #[cfg(feature = "native-api")]
     if matches!(route, WorkerRoute::DirectRefused) {
-        while !wire.driver.has_submitted_direct() {
+        if plain {
+            wire.driver.refuse_tun_direct_for_test();
+        } else {
+            while !wire.driver.has_submitted_direct() {
+                wire.pump()?;
+                tokio::task::yield_now().await;
+            }
+            wire.driver.close_local_direct();
+        }
+    }
+    if !prefix.is_empty() {
+        while wire.client.tcp_state(id) != Some(TcpState::Established) {
             wire.pump()?;
             tokio::task::yield_now().await;
         }
-        wire.driver.close_local_direct();
+        assert_eq!(wire.client.tcp_write(id, prefix), Ok(prefix.len()));
     }
     let (mut upstream, _) = wire.driving(application.accept()).await??;
     let connection = loop {
@@ -204,13 +279,18 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
         wire.driving(tokio::time::sleep(Duration::from_millis(1)))
             .await?;
     };
+    if !prefix.is_empty() {
+        let mut received = vec![0; prefix.len()];
+        wire.driving(upstream.read_exact(&mut received)).await??;
+        assert_eq!(received, prefix);
+    }
     let source = connection.source.parse()?;
     if let Some((front, land)) = exits {
         assert_eq!(*front.requests.lock(), [land.addr]);
         assert_eq!(*land.requests.lock(), [destination]);
-        assert!(!wire.driver.local_direct_attached(source, destination));
+        assert!(!wire.attached(source, destination));
     } else if direct_attached {
-        while !wire.driver.local_direct_attached(source, destination) {
+        while !wire.attached(source, destination) {
             wire.driving(tokio::time::sleep(Duration::from_millis(1)))
                 .await?;
         }
@@ -231,15 +311,19 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
         }
     }
     assert_eq!(&received, b"r");
-    assert_eq!(
-        wire.driver.local_direct_attached(source, destination),
-        direct_attached
-    );
+    assert_eq!(wire.attached(source, destination), direct_attached);
     let tracker = handle
         .stats
         .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group);
     let bytes = tracker.snapshot();
-    assert_eq!((bytes.tx_bytes, bytes.rx_bytes), (1, 1));
+    assert_eq!(
+        (bytes.tx_bytes, bytes.rx_bytes),
+        (1 + prefix.len() as u64, 1)
+    );
+    assert!(
+        futures::poll!(std::pin::pin!(application.accept())).is_pending(),
+        "redialed the upstream"
+    );
     #[cfg(feature = "native-api")]
     let flow_id = {
         let mut id = None;
@@ -254,14 +338,16 @@ async fn worker_route(route: WorkerRoute<'_>) -> anyhow::Result<()> {
     #[cfg(feature = "native-api")]
     {
         let detail = native.core.flows.test_detail(&flow_id);
-        assert!(
+        assert_eq!(
             detail["trace"]["steps"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|step| {
+                .filter(|step| {
                     step["stage"] == "connection" && step["data"]["milestone"] == "first_reply"
                 })
+                .count(),
+            1
         );
     }
     drop((wire, handle));

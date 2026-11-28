@@ -96,6 +96,25 @@ impl PacketDriver {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::control) fn tun_direct_attached(&self) -> bool {
+        self.scope
+            .0
+            .inner
+            .lock()
+            .tun_direct
+            .as_ref()
+            .is_some_and(|b| b.entries.iter().any(|e| e.active.is_some()))
+    }
+
+    #[cfg(all(test, feature = "native-api"))]
+    pub(in crate::control) fn refuse_tun_direct_for_test(&mut self) {
+        self.tun_pump
+            .as_mut()
+            .expect("prepared TUN reactor")
+            .close();
+    }
+
     pub(crate) fn register_tun_direct(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if let Some(r) = &mut self.tun_pump {
             r.poll_ready(cx)?;

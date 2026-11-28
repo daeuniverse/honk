@@ -1,0 +1,180 @@
+use super::*;
+use crate::relay::RelayProgress;
+use crate::xdp::worker::direct::{DirectAttach, DirectObserver, DirectOutcome};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::task::Wake;
+
+struct Reentrant(PacketScope, AtomicUsize);
+impl Wake for Reentrant {
+    fn wake(self: Arc<Self>) {
+        assert!(
+            self.0.0.inner.try_lock().is_some(),
+            "Direct observer reentered the locked shard"
+        );
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn connected(budget: &Arc<MemoryBudget>) -> (DirectAttach, DirectObserver, TcpStream, u64) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let cookie = socket2::SockRef::from(&socket).cookie().unwrap();
+    let peer = listener.accept().unwrap().0;
+    socket.set_nonblocking(true).unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let progress = RelayProgress {
+        upload: Arc::default(),
+        download: Arc::default(),
+        outbound: None,
+        first_response: None,
+        on_transfer: None,
+    };
+    let credit = DirectAttach::credit(|n| budget.reserve(n)).unwrap();
+    let (attach, observer) = DirectAttach::new_with_ack(socket, &progress, credit, true, true);
+    (attach, observer, peer, cookie)
+}
+
+#[tokio::test]
+async fn shared_direct_rechecks_pending_work_and_publishes_unlocked() {
+    let now = Instant::now();
+    let client = "192.0.2.1:40000".parse().unwrap();
+    let (scope, owner, budget) = runtime(now);
+    let (flow, ack) = handshake(&scope, now, client, 90);
+    let mut driver = owner.hand_off();
+    let fence = PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)
+        .unwrap()
+        .unwrap();
+    let lease = fence.try_join_lease().unwrap();
+    let (attach, mut observer, mut peer, _) = connected(&budget);
+    let reentrant = Arc::new(Reentrant(scope.clone(), 0.into()));
+    let waker = Waker::from(reentrant.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(observer.poll_update(&mut cx).is_pending());
+    driver.begin_turn(now);
+    flow.submit_tun_direct(attach);
+    for class in [TxClass::Control, TxClass::Bulk] {
+        loop {
+            if matches!(
+                driver.write_tun(now, class, |_, _, _| Ok(())).unwrap(),
+                TunOutput::Idle
+            ) {
+                break;
+            }
+        }
+    }
+    let before = reentrant.1.load(Ordering::SeqCst);
+    driver.finish_turn(&mut cx, now);
+    assert!(
+        reentrant.1.load(Ordering::SeqCst) > before,
+        "request queued during the last output pass must wake the queue"
+    );
+    driver.service_tun_direct(&mut cx, now).unwrap();
+    assert!(matches!(observer.poll_update(&mut cx),Poll::Ready((s,None)) if s.attached));
+    assert!(observer.poll_update(&mut cx).is_pending());
+    driver.service_tun_direct(&mut cx, now).unwrap();
+    assert_eq!(
+        scope.receive(&segment(client, 91, ack, tcp::ACK, b"later"), now),
+        Rx::Consumed
+    );
+    driver.service_tun_direct(&mut cx, now).unwrap();
+    let mut buf = [0; 5];
+    peer.read_exact(&mut buf)
+        .expect("Stack readability must resume pump without a socket edge");
+    assert_eq!(&buf, b"later");
+    assert!(
+        matches!(observer.poll_update(&mut cx),Poll::Ready((s,None)) if s.upload==5 && s.first_upload.is_some())
+    );
+    assert!(observer.poll_update(&mut cx).is_pending());
+    scope.shutdown(true);
+    driver.service_tun_direct(&mut cx, now).unwrap();
+    assert!(matches!(
+        observer.poll_update(&mut cx),
+        Poll::Ready((_, Some(DirectOutcome::Cancelled)))
+    ));
+    assert!(observer.poll_update(&mut cx).is_pending());
+    assert!(fence.try_join_lease().is_none());
+    drop(lease);
+    fence.join_closed().await;
+    drop((driver, flow, observer, waker, reentrant, fence));
+    owner.run().await;
+    drop(scope);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn shared_direct_refusal_returns_original_cookie_before_any_io() {
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let (flow, _) = handshake(&scope, now, "192.0.2.1:43000".parse().unwrap(), 14);
+    let mut driver = owner.hand_off();
+    let _fence = PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)
+        .unwrap()
+        .unwrap();
+    let (attach, mut observer, mut peer, cookie) = connected(&budget);
+    peer.write_all(b"early").unwrap();
+    driver.tun_pump.as_mut().unwrap().close();
+    flow.submit_tun_direct(attach);
+    driver.service_tun_direct(&mut context(), now).unwrap();
+    let (s, Some(DirectOutcome::Fallback(mut socket))) =
+        std::future::poll_fn(|cx| observer.poll_update(cx)).await
+    else {
+        panic!("refused socket lost")
+    };
+    assert!(!s.attached && s.first_response.is_none());
+    assert_eq!((s.upload, s.download), (0, 0));
+    assert_eq!(socket2::SockRef::from(&socket).cookie().unwrap(), cookie);
+    let mut bytes = [0; 5];
+    socket.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"early");
+    socket.write_all(b"reply").unwrap();
+    peer.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"reply");
+    assert!(observer.poll_update(&mut context()).is_pending());
+}
+
+#[tokio::test]
+async fn optional_second_queue_budget_refusal_refunds_the_first() {
+    let now = Instant::now();
+    let (one, o1, budget) = runtime(now);
+    let (two, o2) = PacketScope::new(config(), budget.clone(), limits(), now).unwrap();
+    let mut drivers = [o1.hand_off(), o2.hand_off()];
+    let baseline = budget.used();
+    let fence = PacketDriver::prepare_tun_direct(&mut drivers[..1], &budget)
+        .unwrap()
+        .unwrap();
+    let first = budget.used() - baseline;
+    drivers[0].close_tun_direct();
+    drop(fence);
+    assert_eq!(budget.used(), baseline);
+    let held = budget.reserve(budget.limit() - baseline - first).unwrap();
+    let pressured = budget.used();
+    assert!(
+        PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(budget.used(), pressured);
+    for d in &drivers {
+        assert!(d.tun_pump.is_none());
+        assert!(d.scope.0.inner.lock().tun_direct.is_none());
+    }
+    drop(held);
+    let dst = "192.0.2.1:53".parse().unwrap();
+    for s in [&one, &two] {
+        assert_eq!(
+            s.datagram_sender("203.0.113.1:53".parse().unwrap())
+                .send_to(b"ok", dst)
+                .await
+                .unwrap(),
+            2
+        );
+        s.shutdown(true);
+    }
+    drop(drivers);
+    o1.run().await;
+    o2.run().await;
+    drop((one, two));
+    assert_eq!(budget.used(), 0);
+}

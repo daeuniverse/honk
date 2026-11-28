@@ -13,6 +13,8 @@ mod offload;
 mod progress;
 #[cfg(target_os = "linux")]
 mod realm;
+#[cfg(target_os = "linux")]
+mod tun_direct;
 
 fn config() -> Config {
     let mut cfg = Config::new([37; 32]);

@@ -666,3 +666,146 @@ async fn exercise_queue_tasks(fatal: bool) {
     .await
     .expect("TUN queue startup, handoff, selected reply and joined scope retirement");
 }
+
+#[tokio::test]
+async fn failing_second_direct_registration_withholds_ack_and_returns_every_owner() {
+    use crate::tun::multiqueue::{Capture, CloseOnDrop, Phase, Worker};
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    const CHILD: &str = "HONK_TEST_TUN_SECOND_REGISTRATION";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(
+            module_path!(),
+            "::failing_second_direct_registration_withholds_ack_and_returns_every_owner"
+        );
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stdout)
+                .contains("second TUN registration returned EMFILE")
+        );
+        return;
+    }
+    let Fixture {
+        queues,
+        devices,
+        peers,
+        mut drivers,
+        realm,
+        endpoints,
+        owner,
+        admission,
+        budget,
+        _health,
+    } = Fixture::new().await;
+    admission.store(false, Ordering::Release);
+    let fence = PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+        .unwrap()
+        .unwrap();
+    let gate = Arc::new(Capture {
+        phase: tokio::sync::watch::channel(Phase::Starting).0,
+        open: admission,
+        direct: Some(fence),
+    });
+    let mut acks = Vec::new();
+    let mut tasks = Vec::new();
+    let anchors: Vec<_> = devices.into_iter().map(Arc::new).collect();
+    for ((driver, queue), fd) in drivers.into_iter().zip(queues).zip(&anchors) {
+        let (send, ack) = tokio::sync::oneshot::channel();
+        acks.push(ack);
+        tasks.push(Box::pin(
+            Worker {
+                driver,
+                queue,
+                realm: realm.clone(),
+                endpoints: endpoints.clone(),
+                fence: CloseOnDrop(gate.clone()),
+            }
+            .run(fd.clone(), send),
+        ));
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(tasks[0].as_mut().poll(&mut cx).is_pending());
+    acks[0].try_recv().unwrap();
+    let resource = Resource::RLIMIT_NOFILE;
+    let (soft, hard) = getrlimit(resource).unwrap();
+    // open() returns the lowest free FD. Keeping it open fills every slot
+    // below this limit while leaving F_DUPFD_CLOEXEC's minimum fd valid.
+    let last = std::fs::File::open("/dev/null").unwrap();
+    let limit = u64::try_from(last.as_raw_fd() + 1).unwrap();
+    assert!(limit > 3);
+    setrlimit(resource, limit, hard).unwrap();
+    let second = tasks[1].as_mut().poll(&mut cx);
+    setrlimit(resource, soft, hard).unwrap();
+    assert!(second.is_pending());
+    assert_eq!(
+        acks[1].try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+        "failed epoll registration acknowledged queue"
+    );
+    assert!(!gate.open.load(Ordering::Acquire));
+    assert!(gate.publish(|| Ok(()), || Ok(())).is_err());
+    gate.phase.send_replace(Phase::Draining);
+    endpoints.close();
+    let mut workers = tokio::task::JoinSet::new();
+    for task in tasks {
+        workers.spawn(task);
+    }
+    let (plane, supervisor) = owner.join_plane().await.unwrap();
+    assert!(supervisor.is_err());
+    gate.phase.send_replace(Phase::Joined);
+    let mut outcome = Ok(());
+    crate::tun::multiqueue::join_workers(workers, anchors, gate.direct.as_deref(), &mut outcome)
+        .await;
+    assert_eq!(
+        outcome
+            .unwrap_err()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .raw_os_error(),
+        Some(libc::EMFILE)
+    );
+    drop((plane, gate, endpoints, realm, peers));
+    assert_eq!(budget.used(), 0);
+    println!("second TUN registration returned EMFILE");
+}
+
+#[tokio::test]
+async fn last_queue_file_outlives_final_worker() {
+    let (device, peer) = UnixDatagram::pair().unwrap();
+    device.set_nonblocking(true).unwrap();
+    // SAFETY: AsyncFd owns this socket through the worker join.
+    let anchor = Arc::new(unsafe { AsyncFd::register(device) }.unwrap());
+    let weak = Arc::downgrade(&anchor);
+    let (release, wait) = tokio::sync::oneshot::channel::<()>();
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(async move {
+        wait.await?;
+        Ok(())
+    });
+    let mut outcome = Ok(());
+    let mut join = Box::pin(crate::tun::multiqueue::join_workers(
+        workers,
+        vec![anchor],
+        None,
+        &mut outcome,
+    ));
+    assert!(futures::poll!(&mut join).is_pending());
+    peer.send(b"held")
+        .expect("last TUN FD released before join");
+    let mut buf = [0; 4];
+    assert_eq!(weak.upgrade().unwrap().get_ref().recv(&mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"held");
+    release.send(()).unwrap();
+    join.await;
+    outcome.unwrap();
+    assert!(weak.upgrade().is_none());
+}
