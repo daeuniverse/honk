@@ -318,6 +318,18 @@ const CONTROL_LIMIT: usize = 128;
 /// Maximum number of owners in an accounted realm.
 pub const MAX_ACCOUNTED_SHARDS: usize = 8;
 
+/// Why a bounded software packet pull ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstStop {
+    Idle,
+    NeedsIcmp,
+    BufferTooSmall,
+    Deferred,
+    Limit,
+}
+
+pub const MAX_TX_BURST: usize = 32;
+
 /// A sharded owner borrows its realm's ICMP limiter only for actual ICMP output.
 pub enum AccountedTransmit {
     Packet(Transmit),

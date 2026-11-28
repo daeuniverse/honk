@@ -43,24 +43,16 @@ impl Stack {
         out: &mut [u8],
         caps: TxCaps,
     ) -> Option<Transmit> {
-        match self.poll_transmit_filtered(now, out, caps, false, None) {
-            AccountedTransmit::Packet(tx) => Some(tx),
-            AccountedTransmit::NeedsIcmp
-            | AccountedTransmit::BufferTooSmall
-            | AccountedTransmit::Idle => None,
-        }
+        self.poll_transmit_filtered(now, out, caps, false, None)
+            .ok()
     }
 
     /// Pulls only protocol control output: no TCP payload or UDP datagrams/fragments.
     /// A driver reserves control credit before this call; payload readiness stays queued.
     pub fn poll_control_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         self.prepare_control_queue();
-        match self.poll_transmit_filtered(now, out, TxCaps::NONE, true, None) {
-            AccountedTransmit::Packet(tx) => Some(tx),
-            AccountedTransmit::NeedsIcmp
-            | AccountedTransmit::BufferTooSmall
-            | AccountedTransmit::Idle => None,
-        }
+        self.poll_transmit_filtered(now, out, TxCaps::NONE, true, None)
+            .ok()
     }
 
     pub(super) fn prepare_control_queue(&mut self) {
@@ -92,7 +84,45 @@ impl Stack {
         if control_only {
             self.prepare_control_queue();
         }
-        self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, icmp)
+        match self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, icmp) {
+            Ok(tx) => AccountedTransmit::Packet(tx),
+            Err(BurstStop::BufferTooSmall) => AccountedTransmit::BufferTooSmall,
+            Err(BurstStop::NeedsIcmp) => AccountedTransmit::NeedsIcmp,
+            Err(BurstStop::Idle | BurstStop::Deferred) => AccountedTransmit::Idle,
+            Err(BurstStop::Limit) => unreachable!(),
+        }
+    }
+
+    /// Pull at most 32 independent L3 packets at one service time. Each successful
+    /// packet is committed before `emit`; returning false stops after that packet.
+    /// Retry `NeedsIcmp` with the realm limiter and a single accounted pull.
+    pub fn poll_transmit_burst(
+        &mut self,
+        now: Instant,
+        control_only: bool,
+        frames: &mut [&mut [u8]],
+        mut emit: impl FnMut(usize, &[u8], Transmit, Option<crate::FragmentInfo>) -> bool,
+    ) -> (usize, BurstStop) {
+        let limit = frames.len().min(MAX_TX_BURST);
+        if limit != 0 && control_only {
+            self.prepare_control_queue();
+        }
+        let result = 'pull: {
+            for (index, out) in frames[..limit].iter_mut().enumerate() {
+                match self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, None) {
+                    Ok(tx) => {
+                        if !emit(index, &out[..tx.len], tx, self.take_fragment_output()) {
+                            break 'pull (index + 1, BurstStop::Limit);
+                        }
+                    }
+                    Err(stop) => break 'pull (index, stop),
+                }
+            }
+            (limit, BurstStop::Limit)
+        };
+        #[cfg(feature = "fuzz-checks")]
+        self.check();
+        result
     }
 
     fn poll_transmit_filtered(
@@ -102,7 +132,7 @@ impl Stack {
         caps: TxCaps,
         control_only: bool,
         mut icmp: Option<&mut crate::IcmpState>,
-    ) -> AccountedTransmit {
+    ) -> Result<Transmit, BurstStop> {
         self.now = now;
         if let Some(shard) = &mut self.shard {
             shard.fragment_output = None;
@@ -114,7 +144,7 @@ impl Stack {
                 .as_mut()
                 .and_then(|shard| shard.icmp_class.take())
             else {
-                return AccountedTransmit::Idle;
+                return Err(BurstStop::Idle);
             };
             Some(class)
         } else {
@@ -134,6 +164,7 @@ impl Stack {
             self.class
         };
         let mut saw_too_small = false;
+        let mut deferred = false;
         for step in 0..if icmp_retry { 1 } else { 5 } {
             let class = (first_class + step) % 5;
             let needs_icmp = (class == 0
@@ -144,7 +175,7 @@ impl Stack {
                 && let Some(shard) = self.shard.as_mut()
             {
                 shard.icmp_class = Some(class);
-                return AccountedTransmit::NeedsIcmp;
+                return Err(BurstStop::NeedsIcmp);
             }
             let result = match class {
                 0 => self.emit_control(now, out, caps, &mut tx, &mut icmp),
@@ -178,7 +209,7 @@ impl Stack {
                         self.counters.tx_packets += 1;
                     }
                     tx.len = n;
-                    return AccountedTransmit::Packet(tx);
+                    return Ok(tx);
                 }
                 Output::Blocked => {
                     saw_too_small = true;
@@ -191,13 +222,16 @@ impl Stack {
                         }
                     }
                 }
-                Output::Deferred | Output::None => {}
+                Output::Deferred => deferred = true,
+                Output::None => {}
             }
         }
         if saw_too_small {
-            AccountedTransmit::BufferTooSmall
+            Err(BurstStop::BufferTooSmall)
+        } else if deferred {
+            Err(BurstStop::Deferred)
         } else {
-            AccountedTransmit::Idle
+            Err(BurstStop::Idle)
         }
     }
 
@@ -318,6 +352,7 @@ impl Stack {
             self.ready.len()
         };
         let mut saw_too_small = false;
+        let mut deferred = false;
         for _ in 0..ready {
             let id = if control_only {
                 self.control_ready.as_mut().unwrap().pop_front()
@@ -371,6 +406,7 @@ impl Stack {
                 }
                 Output::Blocked | Output::Deferred => {
                     saw_too_small |= matches!(result, Output::Blocked);
+                    deferred |= matches!(result, Output::Deferred);
                     slot.deficit = deficit;
                     if control_only {
                         slot.on_control = true;
@@ -386,6 +422,8 @@ impl Stack {
         }
         if saw_too_small {
             Output::Blocked
+        } else if deferred {
+            Output::Deferred
         } else {
             Output::None
         }

@@ -287,3 +287,108 @@ fn rack_capacity_deferral_serves_funded_tcp_and_udp_before_retransmission_resume
     drop(stack);
     assert_eq!(budget.used(), 0);
 }
+
+#[test]
+fn burst_tracks_each_scalar_packet_timer_event_and_credit_boundary() {
+    use honk_netstack::{AccountedTransmit, BurstStop};
+    for limit in [1, 2, 10, 16, 32] {
+        for flows in [1, 2, 8] {
+            for chunk in [4096, 16384, 6000] {
+                let start = Instant::now();
+                let make = || {
+                    let mut cfg = config();
+                    cfg.tcp_chunk = Some(chunk);
+                    let mut stack = Stack::new(cfg, start);
+                    let mut now = start;
+                    let mut peers = Vec::new();
+                    for i in 0..flows {
+                        let mut dst = remote(i % 2 == 1 || chunk == 16384);
+                        dst.set_port(443 + i as u16);
+                        peers.push(open(&mut stack, &mut now, dst, i % 2 == 0, true));
+                    }
+                    let mut accepted = 0;
+                    for peer in &peers {
+                        let n = stack.tcp_write(peer.id, &pattern(23571)).unwrap();
+                        assert!(n > chunk);
+                        accepted += n;
+                    }
+                    (stack, peers, now, accepted)
+                };
+                let (mut scalar, peers, mut now, accepted) = make();
+                let (mut burst, _, _, other) = make();
+                assert_eq!(accepted, other);
+                let mut total = 0;
+                for turn in 0..(3 + flows * 32) {
+                    let short = turn == 0;
+                    let control = turn == 1;
+                    let extent = if short { 1 } else { 1600 };
+                    let mut scratch = vec![vec![0; extent]; limit];
+                    let mut frames: Vec<_> = scratch.iter_mut().map(Vec::as_mut_slice).collect();
+                    let mut expected = Vec::new();
+                    let mut stop = BurstStop::Limit;
+                    for _ in 0..limit {
+                        let mut bytes = vec![0; extent];
+                        match scalar.poll_transmit_accounted(now, &mut bytes, control, None) {
+                            AccountedTransmit::Packet(tx) => {
+                                bytes.truncate(tx.len);
+                                expected.push((bytes, tx, scalar.take_fragment_output()));
+                            }
+                            AccountedTransmit::Idle => {
+                                stop = BurstStop::Idle;
+                                break;
+                            }
+                            AccountedTransmit::BufferTooSmall => {
+                                stop = BurstStop::BufferTooSmall;
+                                break;
+                            }
+                            AccountedTransmit::NeedsIcmp => {
+                                stop = BurstStop::NeedsIcmp;
+                                break;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        burst.poll_transmit_burst(
+                            now,
+                            control,
+                            &mut frames,
+                            |i, bytes, tx, fragment| {
+                                let want = &expected[i];
+                                assert_eq!(
+                                    (bytes, tx, fragment),
+                                    (want.0.as_slice(), want.1, want.2)
+                                );
+                                true
+                            }
+                        ),
+                        (expected.len(), stop)
+                    );
+                    assert_eq!(scalar.stats(), burst.stats());
+                    assert_eq!(scalar.poll_timeout(), burst.poll_timeout());
+                    assert_eq!(scalar.take_tx_wakeup(), burst.take_tx_wakeup());
+                    loop {
+                        let event = scalar.poll_event();
+                        assert_eq!(event, burst.poll_event());
+                        if event.is_none() {
+                            break;
+                        }
+                    }
+                    now += Duration::from_millis(4);
+                    for (bytes, tx, _) in expected {
+                        let packet = Packet::decode(bytes);
+                        let peer = peers.iter().find(|p| Some(p.id) == tx.flow).unwrap();
+                        total += packet.data().len();
+                        peer.ack(&mut scalar, now, packet.end());
+                        peer.ack(&mut burst, now, packet.end());
+                    }
+                    if total == accepted {
+                        break;
+                    }
+                    scalar.handle_timeout(now);
+                    burst.handle_timeout(now);
+                }
+                assert_eq!(total, accepted);
+            }
+        }
+    }
+}

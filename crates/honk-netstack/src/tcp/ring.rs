@@ -336,6 +336,12 @@ pub struct SendRing {
     index_reserved: u32,
 }
 
+pub(super) struct SendCursor {
+    chunk: usize,
+    index: usize,
+    offset: usize,
+}
+
 impl SendRing {
     pub fn len(&self) -> usize {
         self.len as usize
@@ -455,15 +461,40 @@ impl SendRing {
         parts: &'b mut [&'a [u8]],
     ) -> &'b [&'a [u8]] {
         debug_assert!(off + len <= self.len as usize && len <= usize::from(u16::MAX));
-        let mut pos = self.head + off;
-        let (mut left, mut count) = (len, 0);
+        self.slices_at(&mut self.cursor(off), len, parts)
+    }
+
+    pub(super) fn cursor(&self, off: usize) -> SendCursor {
+        let pos = self.head + off;
         let chunk = self.chunks.front().map_or(1, |c| c.len());
+        let (index, offset) = if chunk.is_power_of_two() {
+            (pos >> chunk.trailing_zeros(), pos & (chunk - 1))
+        } else {
+            (pos / chunk, pos % chunk)
+        };
+        SendCursor {
+            chunk,
+            index,
+            offset,
+        }
+    }
+
+    pub(super) fn slices_at<'a, 'b>(
+        &'a self,
+        cursor: &mut SendCursor,
+        mut left: usize,
+        parts: &'b mut [&'a [u8]],
+    ) -> &'b [&'a [u8]] {
+        let mut count = 0;
         while left != 0 {
-            let (ci, co) = (pos / chunk, pos % chunk);
-            let n = left.min(chunk - co);
-            parts[count] = &self.chunks[ci][co..co + n];
+            let n = left.min(cursor.chunk - cursor.offset);
+            parts[count] = &self.chunks[cursor.index][cursor.offset..cursor.offset + n];
             count += 1;
-            pos += n;
+            cursor.offset += n;
+            if cursor.offset == cursor.chunk {
+                cursor.offset = 0;
+                cursor.index += 1;
+            }
             left -= n;
         }
         &parts[..count]
