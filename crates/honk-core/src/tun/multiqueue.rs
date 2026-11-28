@@ -6,7 +6,7 @@ mod queue;
 use super::*;
 use crate::control::{
     dns_listener::PreparedDnsBind,
-    netstack::{PacketRealm, capture_tun_realm},
+    netstack::{DirectRelayFence, PacketRealm, capture_tun_realm},
 };
 use queue::QueueIo;
 use tokio::{
@@ -19,12 +19,14 @@ enum Phase {
     Starting,
     Active,
     Closing,
+    Draining,
     Joined,
 }
 
 struct Capture {
     phase: watch::Sender<Phase>,
     open: Arc<AtomicBool>,
+    direct: Option<Arc<DirectRelayFence>>,
 }
 
 impl Capture {
@@ -38,12 +40,15 @@ impl Capture {
                 false
             }
         });
+        if let Some(fence) = &self.direct {
+            fence.close();
+        }
     }
 
     async fn closed(&self) {
         let mut state = self.phase.subscribe();
         let _ = state
-            .wait_for(|phase| matches!(phase, Phase::Closing | Phase::Joined))
+            .wait_for(|phase| matches!(phase, Phase::Closing | Phase::Draining | Phase::Joined))
             .await;
     }
 
@@ -114,38 +119,54 @@ impl Worker {
         let gate = &self.fence.0;
         let mut phases = gate.phase.subscribe();
         let mut ready = Some(ready);
+        let mut outcome = Ok(());
         let timer = None;
         tokio::pin!(timer);
         loop {
             let phase = *phases.borrow_and_update();
-            if phase == Phase::Joined {
-                return Ok(());
+            // A failed worker abandons its driving right after withdrawal so the
+            // supervisor retains the original failure even if shutdown won the race.
+            if phase == Phase::Joined || (phase == Phase::Draining && outcome.is_err()) {
+                return outcome;
+            }
+            if phase == Phase::Closing {
+                phases
+                    .changed()
+                    .await
+                    .context("TUN coordinator stopped before withdrawal")?;
+                continue;
             }
             tokio::select! {
                 biased;
                 changed = phases.changed() => { changed.context("TUN coordinator stopped")?; continue; }
                 result = poll_fn(|cx| {
                     let now = Instant::now();
-                    let more = if self.endpoints.is_closing() || phase == Phase::Closing {
-                        if phase != Phase::Closing { gate.close(); }
+                    let more = if phase == Phase::Draining {
+                        self.driver.close_tun_direct();
                         self.driver.service_closing(cx, now)
-                    } else if phase == Phase::Active && !gate.open.load(Ordering::Acquire) {
-                        self.driver.service_closing(cx, now)
+                    } else if self.endpoints.is_closing() || (phase == Phase::Active && !gate.open.load(Ordering::Acquire)) {
+                        gate.close();
+                        return Poll::Ready(Ok(()));
                     } else if phase == Phase::Active {
                         self.driver.begin_turn(now);
                         let result = self.queue.poll(cx, &device, &mut self.driver,
                             &self.endpoints, &self.realm, &gate.open, now);
-                        if result.is_err() { gate.close(); }
                         self.driver.finish_turn(cx, Instant::now());
                         result?
                     } else {
-                        self.driver.service(cx, now)
+                        if ready.is_some() { self.driver.register_tun_direct(cx)?; }
+                        let more = self.driver.service(cx, now);
+                        if let Some(ack) = ready.take() { let _ = ack.send(()); }
+                        more
                     };
-                    if let Some(ready) = ready.take() { let _ = ready.send(()); }
                     if more || poll_deadline(timer.as_mut(), self.driver.deadline(), cx).is_ready() {
                         Poll::Ready(Ok::<(), anyhow::Error>(()))
                     } else { Poll::Pending }
-                }) => { result?; }
+                }) => if let Err(error) = result {
+                    gate.close();
+                    ready.take();
+                    outcome = Err(error);
+                }
             }
             tokio::task::yield_now().await;
         }
@@ -167,11 +188,18 @@ pub(super) async fn run(
         .expect("validated TUN");
     let count = usize::from(tun.queues);
     let shutdown = plane.shutdown_intent();
+    fn worker_bytes<F: Future>(
+        _: impl FnOnce(Worker, Arc<AsyncFd<TunDevice>>, oneshot::Sender<()>) -> F,
+    ) -> usize {
+        size_of::<F>()
+    }
     let prepared = (|| -> anyhow::Result<_> {
+        // Fund every mandatory worker before the optional Direct queue set.
         let fixed = count
             * (size_of::<Arc<AsyncFd<TunDevice>>>()
                 + size_of::<AsyncFd<TunDevice>>()
                 + size_of::<oneshot::Receiver<()>>()
+                + worker_bytes(Worker::run)
                 + 1024)
             + size_of::<Capture>();
         let memory = budget
@@ -210,7 +238,7 @@ pub(super) async fn run(
         Err(error) => return (Some(plane), Err(finish_failed_setup(setup, error.into()))),
     };
     let scope = realm.scope();
-    let (endpoints, mut owner, drivers) = match PacketEndpoints::start_driven(
+    let (endpoints, mut owner, mut drivers) = match PacketEndpoints::start_driven(
         plane,
         vec![(realm.clone(), owners)],
         capacity,
@@ -225,23 +253,24 @@ pub(super) async fn run(
             return (None, Err(finish_failed_setup(setup, error)));
         }
     };
+    let direct = PacketDriver::prepare_tun_direct(&mut drivers, &budget);
     let gate = Arc::new(Capture {
         phase: watch::channel(Phase::Starting).0,
         open: admission,
+        direct: direct.as_ref().ok().cloned().flatten(),
     });
     let _coordinator_fence = CloseOnDrop(Arc::clone(&gate));
     let mut workers = JoinSet::new();
     let mut acks = Vec::with_capacity(count);
     let mut joined = None;
     let mut outcome = async {
+        direct?;
         ensure!(devices.len() == count && drivers.len() == count && queues.len() == count, "incomplete TUN queue set");
         for (index, ((device, driver), queue)) in devices.iter().zip(drivers).zip(queues).enumerate() {
             ensure!(driver.worker() == index && driver.scope() == scope, "TUN queue owner mismatch");
             let (ready, ack) = oneshot::channel();
             let worker = Worker { driver, queue, realm: realm.clone(), endpoints: endpoints.clone(), fence: CloseOnDrop(Arc::clone(&gate)) };
-            let task = worker.run(Arc::clone(device), ready);
-            let memory = budget.reserve(std::mem::size_of_val(&task)).context("TUN worker future exceeds budget")?;
-            workers.spawn(async move { let _memory = memory; task.await });
+            workers.spawn(worker.run(Arc::clone(device), ready));
             acks.push(ack);
         }
         let mut topology = tokio::select! {
@@ -283,20 +312,13 @@ pub(super) async fn run(
     if let Err(error) = setup.close_capture(devices[0].get_ref()) {
         record_error(&mut outcome, error);
     }
+    gate.phase.send_replace(Phase::Draining);
     endpoints.close();
     if joined.is_none() && !owner.is_joined() {
         joined = Some(owner.join_plane().await);
     }
     gate.phase.send_replace(Phase::Joined);
-    while let Some(worker) = workers.join_next().await {
-        if let Err(error) = worker
-            .map_err(anyhow::Error::from)
-            .and_then(|result| result)
-        {
-            record_error(&mut outcome, error);
-        }
-    }
-    drop(devices);
+    join_workers(workers, devices, gate.direct.as_deref(), &mut outcome).await;
     let plane = match joined {
         Some(Ok((plane, result))) => {
             if let Err(error) = result {
@@ -314,6 +336,26 @@ pub(super) async fn run(
         record_error(&mut outcome, error);
     }
     (plane, outcome)
+}
+
+async fn join_workers<T: AsRawFd>(
+    mut workers: JoinSet<anyhow::Result<()>>,
+    devices: Vec<Arc<AsyncFd<T>>>,
+    direct: Option<&DirectRelayFence>,
+    outcome: &mut anyhow::Result<()>,
+) {
+    while let Some(worker) = workers.join_next().await {
+        if let Err(error) = worker
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        {
+            record_error(outcome, error);
+        }
+    }
+    if let Some(fence) = direct {
+        fence.join_closed().await;
+    }
+    drop(devices);
 }
 
 fn record_error(outcome: &mut anyhow::Result<()>, error: anyhow::Error) {
@@ -361,6 +403,7 @@ mod tests {
         let gate = Arc::new(Capture {
             phase: watch::channel(Phase::Starting).0,
             open: open.clone(),
+            direct: None,
         });
         gate.publish(|| Ok(()), || Ok(())).unwrap();
         let fence = CloseOnDrop(gate.clone());

@@ -958,7 +958,16 @@ pub(crate) async fn run(
     pname_support: crate::ebpf::PnameSupportCell,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
     let backend = plane.policy_backend_handle();
-    let (plane, result) = run_owned(plane, pin_root, admission, pname_support).await;
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (plane, result) = run_owned(
+        plane,
+        pin_root,
+        admission,
+        pname_support,
+        Arc::clone(&budget),
+    )
+    .await;
+    tracing::debug!(used_bytes = budget.used(), "TUN capture owners joined");
     let result = match (result, backend.write().await.cleanup().await) {
         (Ok(()), cleanup) => cleanup,
         (Err(error), Ok(())) => Err(error),
@@ -1002,10 +1011,10 @@ async fn run_owned(
     _pin_root: &std::path::Path,
     admission: Arc<AtomicBool>,
     pname_support: crate::ebpf::PnameSupportCell,
+    budget: Arc<MemoryBudget>,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
     let config = plane.config_handle().read().await.as_ref().clone();
     let shutdown = plane.shutdown_intent();
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let prepared = (|| -> anyhow::Result<_> {
         validate_config(&config)?;
         let dns = PacketEndpoints::prepare_dns_bind(&config)?;

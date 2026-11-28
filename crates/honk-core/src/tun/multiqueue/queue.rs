@@ -304,6 +304,7 @@ impl QueueIo {
             return Ok(false);
         }
         let tx_now = Instant::now();
+        let direct_more = driver.service_tun_direct(cx, tx_now)?;
         driver.begin_turn(tx_now);
         let write_more = poll_outputs(
             io,
@@ -313,7 +314,7 @@ impl QueueIo {
             tx_now,
             || turn.open(),
         )?;
-        Ok(inbox_more || read_more || write_more)
+        Ok(inbox_more || read_more || direct_more || write_more)
     }
 }
 

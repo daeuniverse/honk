@@ -580,6 +580,7 @@ async fn exercise_queue_tasks(fatal: bool) {
         let gate = Arc::new(Capture {
             phase: watch::channel(Phase::Starting).0,
             open: admission,
+            direct: None,
         });
         let anchors: Vec<_> = devices.into_iter().map(Arc::new).collect();
         let peers: Vec<_> = peers
@@ -636,6 +637,7 @@ async fn exercise_queue_tasks(fatal: bool) {
         } else {
             gate.close();
         }
+        gate.phase.send_replace(Phase::Draining);
         endpoints.close();
         let (plane, result) = owner.join_plane().await.unwrap();
         assert_eq!(
