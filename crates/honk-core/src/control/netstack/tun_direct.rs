@@ -1,17 +1,44 @@
 use super::*;
+use crate::xdp::worker::direct::{DirectAttach, DirectHandle, DirectReactor, DirectStep};
+use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Entry {
     id: Option<FlowId>,
     queued: bool,
+    request: Option<DirectAttach>,
+    active: Option<DirectHandle>,
+    cancel: bool,
 }
 
 pub(super) struct Bindings {
     entries: Box<[Entry]>,
-    ready: std::collections::VecDeque<FlowId>,
+    ready: VecDeque<FlowId>,
+    fence: Arc<DirectRelayFence>,
+    _memory: MemoryReservation,
 }
 
 impl Bindings {
+    pub(super) fn pending(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
+    fn clear(&mut self, id: FlowId) {
+        let entry = &mut self.entries[id.index()];
+        if entry.id == Some(id) {
+            debug_assert!(entry.request.is_none());
+            if entry.queued {
+                self.ready.retain(|v| *v != id);
+            }
+            *entry = Entry::default();
+        }
+    }
+    pub(super) fn cancel(&mut self, id: FlowId) {
+        if self.mark(id) {
+            self.entries[id.index()].cancel = true;
+        }
+    }
+
     pub(super) fn mark(&mut self, id: FlowId) -> bool {
         let Some(entry) = self
             .entries
@@ -24,5 +51,224 @@ impl Bindings {
             self.ready.push_back(id);
         }
         true
+    }
+}
+
+impl PacketDriver {
+    /// Called before capture publication. Refusal drops every provisional queue grant.
+    pub(crate) fn prepare_tun_direct(
+        drivers: &mut [Self],
+        budget: &Arc<MemoryBudget>,
+    ) -> io::Result<Option<Arc<DirectRelayFence>>> {
+        let mut prepare = || -> io::Result<Arc<DirectRelayFence>> {
+            let fence = DirectRelayFence::new(budget)?;
+            for driver in &mut *drivers {
+                let n = driver.scope.0.configured_slots;
+                let bytes = n
+                    .checked_mul(size_of::<Entry>() + size_of::<FlowId>())
+                    .and_then(|n| n.checked_add(size_of::<Bindings>()))
+                    .ok_or_else(capacity)?;
+                let memory = budget.reserve(bytes).ok_or_else(capacity)?;
+                let reactor = DirectReactor::new(n, |b| budget.reserve(b))?;
+                let bindings = Bindings {
+                    entries: (0..n).map(|_| Entry::default()).collect(),
+                    ready: VecDeque::with_capacity(n),
+                    fence: fence.clone(),
+                    _memory: memory,
+                };
+                driver.tun_pump = Some(Box::new(reactor));
+                driver.scope.0.inner.lock().tun_direct = Some(Box::new(bindings));
+            }
+            Ok(fence)
+        };
+        match prepare() {
+            Ok(fence) => Ok(Some(fence)),
+            Err(e) => {
+                for d in drivers {
+                    d.close_tun_direct();
+                }
+                if e.kind() == io::ErrorKind::OutOfMemory && e.raw_os_error().is_none() {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn register_tun_direct(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some(r) = &mut self.tun_pump {
+            r.poll_ready(cx)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn close_tun_direct(&mut self) {
+        let Some(mut reactor) = self.tun_pump.take() else {
+            return;
+        };
+        let bindings = self.scope.0.inner.lock().tun_direct.take();
+        if let Some(mut b) = bindings {
+            b.fence.close();
+            for e in &mut b.entries {
+                if let Some(attach) = e.request.take() {
+                    attach.cancel();
+                }
+            }
+        }
+        reactor.close();
+    }
+
+    pub(crate) fn service_tun_direct(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let Some(reactor) = &mut self.tun_pump else {
+            return Ok(false);
+        };
+        reactor.poll_ready(cx)?;
+        let shared = &self.scope.0;
+        for _ in 0..BATCH {
+            let mut inner = shared.inner.lock();
+            if inner.closing || inner.stack.is_none() {
+                drop(inner);
+                self.close_tun_direct();
+                return Ok(false);
+            }
+            let Some(id) = inner
+                .tun_direct
+                .as_mut()
+                .expect("prepared TUN bindings")
+                .ready
+                .pop_front()
+            else {
+                break;
+            };
+            let state = inner.stack.as_ref().and_then(|stack| stack.tcp_state(id));
+            let b = inner.tun_direct.as_mut().unwrap();
+            let entry = &mut b.entries[id.index()];
+            debug_assert_eq!(entry.id, Some(id));
+            entry.queued = false;
+            let cancel = entry.cancel || b.fence.state.load(Ordering::Acquire) & RELAY_CLOSED != 0;
+            if let Some(attach) = entry.request.take() {
+                if cancel || attach.cancelled() {
+                    b.clear(id);
+                    drop(inner);
+                    attach.cancel();
+                    continue;
+                }
+                if state == Some(honk_netstack::TcpState::SynReceived) {
+                    entry.request = Some(attach);
+                    continue;
+                }
+                if state.is_none() {
+                    b.clear(id);
+                    drop(inner);
+                    attach.cancel();
+                    continue;
+                }
+                match reactor.attach_deferred(id, attach, now) {
+                    Ok((handle, wake)) => {
+                        entry.active = Some(handle);
+                        drop(inner);
+                        if let Some(wake) = wake {
+                            wake.wake();
+                        }
+                    }
+                    Err(attach) => {
+                        b.clear(id);
+                        drop(inner);
+                        attach.reject();
+                    }
+                }
+            } else if let Some(handle) = entry.active {
+                if cancel {
+                    b.clear(id);
+                    if let Some(stack) = &mut inner.stack {
+                        stack.tcp_abort(id);
+                    }
+                    drop(inner);
+                    reactor.abort(handle);
+                } else {
+                    reactor.mark_ready(handle);
+                }
+            }
+        }
+        let mut turn = reactor.begin_service()?;
+        loop {
+            // The guard ends before any external wake, terminal send, or next pump quota.
+            let action = {
+                let mut inner = shared.inner.lock();
+                let Some(stack) = inner.stack.as_mut() else {
+                    drop(inner);
+                    self.close_tun_direct();
+                    return Ok(false);
+                };
+                let step = reactor.step(stack, now, &mut turn);
+                if let DirectStep::Finished(id, _) = &step {
+                    inner.tun_direct.as_mut().unwrap().clear(*id);
+                }
+                step
+            };
+            match action {
+                DirectStep::Idle => break,
+                DirectStep::More(wake) => {
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                }
+                DirectStep::Finished(_, terminal) => terminal.publish(),
+            }
+        }
+        Ok(reactor.poll_ready(cx)? || turn.worked)
+    }
+}
+
+impl FlowIo {
+    pub(in crate::control) fn tun_direct_fence(&self) -> Option<Arc<DirectRelayFence>> {
+        self.scope
+            .0
+            .inner
+            .lock()
+            .tun_direct
+            .as_ref()
+            .map(|b| b.fence.clone())
+    }
+    pub(in crate::control) fn submit_tun_direct(&self, attach: DirectAttach) {
+        let id = self.flow_id();
+        let mut request = Some(attach);
+        let cancelled = self.scope.0.with(|inner| {
+            if inner.closing || inner.aborted || self.binding != self.scope.binding() {
+                return true;
+            }
+            if !inner
+                .slot(id)
+                .is_some_and(|s| s.app_open && s.accepted && !s.retiring && !s.close_pending)
+            {
+                return true;
+            }
+            let Some(b) = inner.tun_direct.as_mut() else {
+                return false;
+            };
+            if b.fence.state.load(Ordering::Acquire) & RELAY_CLOSED != 0 {
+                return true;
+            }
+            if let Some(e) = b.entries.get_mut(id.index())
+                && e.id.is_none()
+            {
+                e.id = Some(id);
+                e.request = request.take();
+                b.mark(id);
+            }
+            false
+        });
+        if let Some(attach) = request {
+            if cancelled {
+                attach.cancel()
+            } else {
+                attach.reject()
+            }
+        }
     }
 }

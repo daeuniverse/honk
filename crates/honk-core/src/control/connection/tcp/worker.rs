@@ -1,6 +1,6 @@
 use super::input::{DirectFallback, RemoteAccounting, WorkerRemote};
 use super::*;
-use crate::control::netstack::local::LocalFlow;
+use crate::control::netstack::{DirectRelayLease, FlowRetirement, local::LocalFlow};
 use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::group::{ScoreOutcome, ScoreReporter};
@@ -26,11 +26,15 @@ pub(super) struct WorkerTcp<'a> {
 impl<'a> WorkerTcp<'a> {
     pub(super) fn complete_on_worker(
         &mut self,
-        job: WorkerDirect,
+        mut job: WorkerDirect,
         credit: MemoryReservation,
     ) -> anyhow::Result<()> {
         let admission = self.admission.take().expect("one worker admission");
-        drop(self.copy_credit.take());
+        if job.tun_lease.is_some() {
+            job.tun_copy = self.copy_credit.take();
+        } else {
+            drop(self.copy_credit.take());
+        }
         self.completions
             .send(Box::pin(job.finish(admission, credit)))
             .map_err(|_| anyhow::anyhow!("packet Direct completion owner closed"))?;
@@ -70,7 +74,7 @@ impl ControlPlaneHandle {
     ) -> anyhow::Result<()> {
         let client = stream.peer_addr();
         let destination = stream.local_addr();
-        let local = stream.local().expect("physical packet TCP flow").clone();
+        let mut retirement = stream.retirement();
         let mut worker = WorkerTcp {
             completion_credit: Some(completion_credit),
             copy_credit: Some(copy_credit),
@@ -93,12 +97,13 @@ impl ControlPlaneHandle {
         .await;
         worker.release_copy_credit();
         let retired = if worker.handed_off {
+            retirement.transfer();
             Ok(())
         } else {
             if !matches!(&result, Ok(Some(Ok(())))) {
-                local.abort();
+                retirement.abort();
             }
-            let retired = local.wait().await;
+            let retired = retirement.wait().await;
             if let Some(accounting) = &mut worker.remote {
                 accounting.publish();
             }
@@ -114,38 +119,62 @@ impl ControlPlaneHandle {
 }
 
 pub(super) enum DirectStart {
-    Submitted(DirectObserver, MemoryReservation),
+    Submitted(DirectObserver, MemoryReservation, Option<DirectRelayLease>),
     Remote(ProxyStream),
     Closed,
 }
 
 pub(super) fn start_direct(
-    local: &LocalFlow,
+    flow: &FlowIo,
     socket: ProxyStream,
     progress: &relay::RelayProgress,
     observe_live: bool,
     close: Option<&Arc<CloseSignal>>,
 ) -> io::Result<DirectStart> {
     if close.is_some_and(|signal| signal.cancelled().now_or_never().is_some()) {
-        local.abort();
+        flow.retirement().abort();
         return Ok(DirectStart::Closed);
     }
-    let Some(job_credit) = reserve_job(local, WorkerDirect::finish) else {
+    let Some(job_credit) = reserve_job(flow, WorkerDirect::finish) else {
         return Ok(DirectStart::Remote(socket));
     };
-    let Some(socket_credit) = local.reserve_direct() else {
+    let local = flow.local();
+    let socket_credit = match local {
+        Some(local) => local.reserve_direct(),
+        None => DirectAttach::credit(|bytes| flow.try_reserve_memory(bytes)),
+    };
+    let Some(socket_credit) = socket_credit else {
         return Ok(DirectStart::Remote(socket));
+    };
+    let lease = if local.is_none() {
+        let Some(fence) = flow.tun_direct_fence() else {
+            return Ok(DirectStart::Remote(socket));
+        };
+        let Some(lease) = fence.try_join_lease() else {
+            return Ok(DirectStart::Closed);
+        };
+        Some(lease)
+    } else {
+        None
     };
     let socket = match socket.into_tcp_stream() {
         Ok(socket) => socket.into_std()?,
         Err(socket) => return Ok(DirectStart::Remote(socket)),
     };
-    let (attach, observer) = DirectAttach::new(socket, progress, socket_credit, observe_live);
+    let (attach, observer) = if local.is_some() {
+        DirectAttach::new(socket, progress, socket_credit, observe_live)
+    } else {
+        DirectAttach::new_with_ack(socket, progress, socket_credit, observe_live, true)
+    };
+    let Some(local) = local else {
+        flow.submit_tun_direct(attach);
+        return Ok(DirectStart::Submitted(observer, job_credit, lease));
+    };
     match local.submit_direct(attach) {
-        Ok(()) => Ok(DirectStart::Submitted(observer, job_credit)),
+        Ok(()) => Ok(DirectStart::Submitted(observer, job_credit, None)),
         // The occupied request cell already returned the original socket to this observer.
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Ok(DirectStart::Submitted(observer, job_credit))
+            Ok(DirectStart::Submitted(observer, job_credit, None))
         }
         Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => Ok(DirectStart::Closed),
         Err(error) => Err(error),
@@ -153,14 +182,16 @@ pub(super) fn start_direct(
 }
 
 fn reserve_job<F: Future<Output = ()>>(
-    local: &LocalFlow,
+    flow: &FlowIo,
     _finish: impl FnOnce(WorkerDirect, Admission, MemoryReservation) -> F,
 ) -> Option<MemoryReservation> {
     // Includes the boxed future, ready-list node and completion channel cell.
-    local.reserve(size_of::<F>() + TASK_BOOKKEEPING)
+    flow.try_reserve_memory(size_of::<F>() + TASK_BOOKKEEPING)
 }
 
 pub(super) struct WorkerDirect {
+    pub(super) tun_lease: Option<DirectRelayLease>,
+    pub(super) tun_copy: Option<MemoryReservation>,
     pub(super) flow: TcpFlow,
     pub(super) observer: DirectObserver,
     pub(super) close: Option<Arc<CloseSignal>>,
@@ -175,20 +206,32 @@ pub(super) struct WorkerDirect {
 
 impl WorkerDirect {
     async fn finish(self, _admission: Admission, _credit: MemoryReservation) {
-        let local = self.flow.local().expect("direct worker flow").clone();
-        if let Err(panic) = std::panic::AssertUnwindSafe(self.complete(&local))
+        let mut retirement = self
+            .flow
+            .packet_stream()
+            .expect("packet direct flow")
+            .retirement();
+        let local = self.flow.local().cloned();
+        if let Err(panic) = std::panic::AssertUnwindSafe(self.complete(local.as_ref(), &retirement))
             .catch_unwind()
             .await
         {
-            local.abort();
-            let _ = local.wait().await;
+            retirement.abort();
+            let _ = retirement.wait().await;
             std::panic::resume_unwind(panic);
         }
+        retirement.transfer();
     }
 
-    async fn complete(mut self, local: &LocalFlow) {
+    async fn complete(mut self, local: Option<&LocalFlow>, retirement: &FlowRetirement) {
         let close = self.close.take();
-        let mut cancelled = std::pin::pin!(wait_for_close(close.as_ref()));
+        let lease = self.tun_lease.take();
+        let mut cancelled = std::pin::pin!(async {
+            tokio::select! {
+                ()=wait_for_close(close.as_ref())=>(),
+                ()=async { if let Some(l)=&lease {l.wait_closed().await} else {std::future::pending().await} }=>(),
+            }
+        });
         let mut closing = false;
         let mut observed = DirectSnapshot::default();
         let completion = loop {
@@ -196,11 +239,14 @@ impl WorkerDirect {
                 biased;
                 () = &mut cancelled, if !closing => {
                     closing = true;
-                    local.cancel_direct();
+                    if let Some(local)=local {local.cancel_direct();} else {retirement.cancel_tun_direct();}
                     continue;
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
             };
+            if update.attached {
+                drop(self.tun_copy.take());
+            }
             self.observe(&observed, &update);
             observed = update;
             match outcome {
@@ -211,6 +257,11 @@ impl WorkerDirect {
                         self.stats.record_direct_attach_fallback(false);
                         break RelayCompletion::Closed;
                     }
+                    let Some(local) = local else {
+                        let fallback = self.tun_fallback(socket, close.as_ref());
+                        tokio::pin!(fallback);
+                        break tokio::select! {biased; ()=&mut cancelled=>RelayCompletion::Closed, result=&mut fallback=>result};
+                    };
                     break match self.fallback(local, socket, close.as_ref()) {
                         Ok(copy) => copy.await,
                         Err(error) => RelayCompletion::LocalError(error),
@@ -225,7 +276,7 @@ impl WorkerDirect {
             }
         };
         if matches!(completion, RelayCompletion::LocalError(_)) {
-            local.abort();
+            retirement.abort();
         }
         #[cfg(feature = "native-api")]
         let terminal = completion.terminal();
@@ -269,6 +320,37 @@ impl WorkerDirect {
         }
         #[cfg(not(feature = "native-api"))]
         let _ = retired;
+    }
+
+    async fn tun_fallback(
+        &mut self,
+        socket: std::net::TcpStream,
+        close: Option<&Arc<CloseSignal>>,
+    ) -> RelayCompletion {
+        let _credit = self.tun_copy.take().expect("pre-funded TUN copy fallback");
+        let socket = match TcpStream::from_std(socket) {
+            Ok(socket) => socket,
+            Err(error) => return RelayCompletion::LocalError(error),
+        };
+        self.stats.record_direct_attach_fallback(true);
+        let mut progress = self.observer.copy_progress();
+        progress.first_response =
+            self.observation
+                .first_response(self.score.clone().map(|score| {
+                    Arc::new(move || score.first_response()) as Arc<dyn Fn() + Send + Sync>
+                }));
+        progress.on_transfer = super::accepted_transfer(self.score.as_ref(), &self.observation);
+        let (client, destination) = self.endpoints;
+        let proxy = ProxyStream {
+            stream: Box::new(socket),
+            target_addr: destination,
+            target_domain: None,
+        };
+        let relay =
+            input::relay_until_close(close, self.flow.relay(proxy, client, destination, progress));
+        #[cfg(feature = "native-api")]
+        let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
+        relay.await
     }
 
     fn fallback<'a>(
@@ -446,6 +528,7 @@ mod tests {
                     panic!("Direct refusal must return the original socket");
                 };
                 let mut job = WorkerDirect {
+                    tun_lease:None,tun_copy:None,
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
                     observer,
                     close: None,

@@ -1153,18 +1153,25 @@ impl ControlPlaneHandle {
                 let mut direct_fallback = None;
                 #[cfg(target_os = "linux")]
                 if let Some(worker) = worker.as_deref_mut().filter(|_| {
-                    handoff_direct && proxy_stream.stream.as_ref().as_any().is::<TcpStream>()
+                    handoff_direct
+                        && (flow.local().is_some()
+                            || (sniff_result.buffered.is_empty() && route_traffic.is_none()))
+                        && proxy_stream.stream.as_ref().as_any().is::<TcpStream>()
                 }) {
-                    let local = flow.local().expect("worker Direct requires a local flow");
+                    let stream = flow
+                        .packet_stream()
+                        .expect("packet Direct requires a packet flow");
                     match worker::start_direct(
-                        local,
+                        stream,
                         proxy_stream,
                         &conn_progress,
                         score_reporter.is_some() || observation.flow().is_some(),
                         close_signal.as_ref(),
                     ) {
-                        Ok(worker::DirectStart::Submitted(observer, credit)) => {
+                        Ok(worker::DirectStart::Submitted(observer, credit, tun_lease)) => {
                             let job = worker::WorkerDirect {
+                                tun_lease,
+                                tun_copy: None,
                                 flow,
                                 observer,
                                 close: close_signal.clone(),
@@ -1180,7 +1187,11 @@ impl ControlPlaneHandle {
                         }
                         Ok(worker::DirectStart::Remote(proxy)) => {
                             proxy_stream = proxy;
-                            direct_fallback = Some(input::DirectFallback::new(&self.stats));
+                            if flow.local().is_some() {
+                                direct_fallback = Some(input::DirectFallback::new(&self.stats));
+                            } else {
+                                self.stats.record_direct_attach_fallback(true);
+                            }
                         }
                         Ok(worker::DirectStart::Closed) => {
                             if let Some(score) = &score_reporter {
@@ -1255,8 +1266,9 @@ impl ControlPlaneHandle {
                     accepted_transfer(score_reporter.as_ref(), &observation);
                 let direct = direct.filter(|_| handoff_direct);
                 #[cfg(target_os = "linux")]
-                let remote =
-                    worker.map(|worker| worker.remote(score_reporter.as_ref(), direct_fallback));
+                let remote = worker
+                    .filter(|_| flow.local().is_some())
+                    .map(|worker| worker.remote(score_reporter.as_ref(), direct_fallback));
                 let Some((flow, relay_result)) = flow
                     .relay_owned(
                         direct,

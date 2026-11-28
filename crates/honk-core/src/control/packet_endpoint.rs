@@ -1817,10 +1817,10 @@ impl EndpointRuntime {
                         }
                         self.plane.udp_pool.reap_tasks();
                         #[cfg(target_os = "linux")]
-                        if flow.local().is_some() {
-                            self.dispatch_worker_connection(&handle, flow, permit);
-                            continue;
-                        }
+                        let (flow, permit) = if flow.local().is_some() || (auxiliary.is_none() && flow.tun_direct_fence().is_some()) {
+                            let Some(pair) = self.dispatch_worker_connection(&handle, flow, permit) else { continue };
+                            pair
+                        } else { (flow, permit) };
                         let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
                         let mut auxiliary = auxiliary;
                         let owner = flow.direct_relay_runtime()
@@ -1991,20 +1991,25 @@ impl EndpointRuntime {
         handle: &ControlPlaneHandle,
         flow: FlowIo,
         permit: OwnedSemaphorePermit,
-    ) {
-        let mut flow = Some(flow);
+    ) -> Option<(FlowIo, OwnedSemaphorePermit)> {
+        let plain = flow.local().is_none();
+        let mut pending = Some((flow, permit));
         let result = (|| {
-            let stream = flow.as_ref().unwrap();
+            let stream = &pending.as_ref().unwrap().0;
             let completion = stream.worker_completion_credit().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
             })?;
-            // A refused Direct transfer can still use the original socket over SPSC.
-            let copy = stream.reserve_memory(crate::relay::REMOTE_COPY_BUFFER_MEMORY)?;
+            // Reserve the ordinary copy path before transferring the dialed socket.
+            let copy = stream.reserve_memory(if plain {
+                crate::relay::COPY_BUFFER_MEMORY
+            } else {
+                crate::relay::REMOTE_COPY_BUFFER_MEMORY
+            })?;
             #[cfg(test)]
             worker_copy_tests::observe(&copy);
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {
-                    let flow = flow.take().unwrap();
+                    let (flow, permit) = pending.take().unwrap();
                     let completions = self.direct_completions.clone();
                     let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
                     let handle = handle.clone();
@@ -2019,17 +2024,25 @@ impl EndpointRuntime {
                             )
                             .await
                         {
-                            tracing::debug!(%error, "physical packet TCP endpoint ended");
+                            tracing::debug!(%error, "packet TCP endpoint ended");
                         }
                     }
                 },
-                0,
+                if plain {
+                    crate::sniffing::SNIFF_MEMORY
+                } else {
+                    0
+                },
             )
         })();
         if let Err(error) = result {
-            flow.as_mut().unwrap().abort();
-            tracing::debug!(%error, "physical packet TCP task admission refused");
+            if plain && error.kind() == io::ErrorKind::OutOfMemory {
+                return pending;
+            }
+            pending.as_mut().unwrap().0.abort();
+            tracing::debug!(%error,"packet TCP task admission refused");
         }
+        None
     }
 
     async fn dispatch_datagram(&self, handle: &ControlPlaneHandle, datagram: Datagram) {

@@ -160,6 +160,14 @@ impl TcpFlow {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn packet_stream(&self) -> Option<&FlowIo> {
+        match self {
+            Self::Packet(p) => Some(&p.stream),
+            Self::Kernel(_) => None,
+        }
+    }
+
     pub(super) fn is_kernel(&self) -> bool {
         matches!(self, Self::Kernel(_))
     }
@@ -462,7 +470,7 @@ impl TcpFlow {
         result
     }
 
-    async fn relay(
+    pub(super) async fn relay(
         &mut self,
         proxy: ProxyStream,
         client: SocketAddr,
@@ -506,7 +514,7 @@ impl TcpFlow {
     }
 }
 
-async fn relay_until_close(
+pub(super) async fn relay_until_close(
     close: Option<&Arc<CloseSignal>>,
     relay: impl Future<Output = anyhow::Result<relay::RelayStats>>,
 ) -> RelayCompletion {

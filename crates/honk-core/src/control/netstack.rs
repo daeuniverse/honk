@@ -182,6 +182,12 @@ pub(crate) struct DirectRelayFence {
 
 pub(in crate::control) struct DirectRelayLease(Arc<DirectRelayFence>);
 
+impl DirectRelayLease {
+    pub(in crate::control) async fn wait_closed(&self) {
+        self.0.wait_closed().await;
+    }
+}
+
 impl Drop for DirectRelayLease {
     fn drop(&mut self) {
         if self.0.state.fetch_sub(1, Ordering::AcqRel) == RELAY_CLOSED + 1 {
@@ -250,6 +256,8 @@ struct Shared {
     scope: ScopeId,
     worker: usize,
     workers: usize,
+    #[cfg(target_os = "linux")]
+    configured_slots: usize,
     budget: Arc<MemoryBudget>,
     auxiliary: Option<Arc<Auxiliary>>,
     inner: Mutex<Inner>,
@@ -679,6 +687,8 @@ impl PacketScope {
             scope,
             worker,
             workers,
+            #[cfg(target_os = "linux")]
+            configured_slots: limits.max_slots,
             budget,
             auxiliary,
             inner: Mutex::new(Inner {
@@ -2110,6 +2120,8 @@ impl PacketOwner {
         PacketDriver {
             #[cfg(target_os = "linux")]
             local: None,
+            #[cfg(target_os = "linux")]
+            tun_pump: None,
             scope: self.scope.clone(),
             fallback: None,
             deadline: None,
@@ -2242,6 +2254,8 @@ pub(crate) struct DirectOutput {
 pub(crate) struct PacketDriver {
     #[cfg(target_os = "linux")]
     local: Option<Box<local::LocalOwner>>,
+    #[cfg(target_os = "linux")]
+    tun_pump: Option<Box<crate::xdp::worker::direct::DirectReactor>>,
     scope: PacketScope,
     // Kept until serviced so frequent unrelated device polls cannot postpone it.
     fallback: Option<Instant>,
@@ -2294,6 +2308,10 @@ impl PacketDriver {
 
     /// The protocol or conditional refund-readiness deadline found by the last service.
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        #[cfg(target_os = "linux")]
+        if let Some(pump) = &self.tun_pump {
+            return self.deadline.into_iter().chain(pump.deadline()).min();
+        }
         self.deadline
     }
 
@@ -2394,11 +2412,17 @@ impl PacketDriver {
         .min();
         // A mutation after either class's last empty pull (or its budget cutoff) needs
         // one more poll. Later producers see the registration under the same mutex.
-        if inner
+        let rescan = inner
             .turn_needs_scan
             .take()
-            .is_some_and(|classes| classes.contains(&true))
-        {
+            .is_some_and(|classes| classes.contains(&true));
+        #[cfg(target_os = "linux")]
+        let rescan = rescan
+            || inner
+                .tun_direct
+                .as_ref()
+                .is_some_and(|bindings| bindings.pending());
+        if rescan {
             let wake = inner.output_waker.take().expect("armed driving device");
             drop(inner);
             wake.wake();
@@ -2688,8 +2712,10 @@ impl PacketDriver {
 }
 
 impl Drop for PacketDriver {
-    /// Only a right change; the parked original owner performs any cleanup.
+    /// The parked original owner retains protocol/output cleanup after abandonment.
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.close_tun_direct();
         #[cfg(target_os = "linux")]
         if let Some(owner) = self.local.take() {
             owner.return_right(&self.scope);

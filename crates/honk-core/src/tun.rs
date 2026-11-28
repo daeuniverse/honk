@@ -129,6 +129,7 @@ struct Runtime {
     topology: AsyncFd<Topology>,
     setup: Option<TunSetup>,
     drivers: Vec<PacketDriver>,
+    direct_fence: Option<Arc<crate::control::netstack::DirectRelayFence>>,
     plain_scope: ScopeId,
     host_scope: Option<ScopeId>,
     #[cfg(feature = "packet-ebpf")]
@@ -161,12 +162,18 @@ impl Runtime {
         #[cfg(feature = "packet-ebpf")]
         let source_close = self.source.as_mut().map(source::Source::close).transpose();
         self.admission.store(false, Ordering::Release);
+        if let Some(fence) = &self.direct_fence {
+            fence.close();
+        }
         let result = self
             .setup
             .as_mut()
             .expect("live TUN setup")
             .close_capture(self.io.as_ref().expect("live TUN FD").get_ref());
         self.closing = true;
+        for d in &mut self.drivers {
+            d.close_tun_direct();
+        }
         self.endpoints.close();
         #[cfg(feature = "packet-ebpf")]
         if let Err(error) = source_close {
@@ -238,7 +245,9 @@ impl Runtime {
             }
             let read_more = self.read_batch(cx, now)?;
             let tx_now = Instant::now();
+            let mut direct_more = false;
             for driver in drivers.iter_mut() {
+                direct_more |= driver.service_tun_direct(cx, tx_now)?;
                 driver.begin_turn(tx_now);
             }
             let write_more = poll_outputs(
@@ -249,7 +258,7 @@ impl Runtime {
                 tx_now,
                 || self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing(),
             )?;
-            Ok(read_more || write_more)
+            Ok(read_more || direct_more || write_more)
         });
         self.drivers = drivers;
         let more = serviced? || topology_more;
@@ -1168,6 +1177,7 @@ async fn run_owned(
         topology,
         setup: Some(setup),
         drivers,
+        direct_fence: None,
         plain_scope,
         host_scope,
         #[cfg(feature = "packet-ebpf")]
@@ -1186,7 +1196,17 @@ async fn run_owned(
     };
     let timer = None;
     tokio::pin!(timer);
-    if let Err(mut error) = poll_fn(|cx| runtime.poll_startup(cx, timer.as_mut())).await {
+    let started = async {
+        if !tun.host_facts {
+            runtime.direct_fence = PacketDriver::prepare_tun_direct(&mut runtime.drivers, &budget)?;
+            if let Some(driver) = runtime.drivers.first_mut() {
+                poll_fn(|cx| Poll::Ready(driver.register_tun_direct(cx))).await?;
+            }
+        }
+        poll_fn(|cx| runtime.poll_startup(cx, timer.as_mut())).await
+    }
+    .await;
+    if let Err(mut error) = started {
         if let Err(close) = runtime.close_capture() {
             error = error.context(close);
         }
@@ -1290,6 +1310,9 @@ async fn run_owned(
             None
         }
     };
+    if let Some(fence) = &runtime.direct_fence {
+        fence.close_and_join().await;
+    }
     runtime.drivers.clear();
     drop(runtime.io.take());
     #[cfg(feature = "packet-ebpf")]

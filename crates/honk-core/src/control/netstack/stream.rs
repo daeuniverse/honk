@@ -19,8 +19,8 @@ use super::{
 /// Application ownership of an original, Stack-local TCP incarnation.
 #[derive(Debug)]
 pub struct FlowIo {
-    scope: PacketScope,
-    binding: u64,
+    pub(super) scope: PacketScope,
+    pub(super) binding: u64,
     #[cfg(target_os = "linux")]
     physical: Option<LocalFlow>,
     #[cfg(target_os = "linux")]
@@ -345,6 +345,14 @@ pub struct FlowRetirement {
 }
 
 impl FlowRetirement {
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn cancel_tun_direct(&self) {
+        self.scope.0.with(|inner| {
+            if let Some(b) = &mut inner.tun_direct {
+                b.cancel(self.id)
+            }
+        });
+    }
     pub fn abort(&self) {
         #[cfg(target_os = "linux")]
         if let Some(local) = &self.physical {
@@ -361,6 +369,11 @@ impl FlowRetirement {
             return local.set_retirement_callback(callback, None);
         }
         set_callback(&self.scope, self.id, self.binding, callback)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn transfer(mut self) {
+        self.completed = true;
     }
 
     pub async fn wait(&mut self) -> io::Result<()> {
@@ -391,6 +404,10 @@ fn abort_retirement(scope: &PacketScope, id: FlowId, binding: u64) {
     }
     if let Some(stack) = &mut inner.stack {
         stack.tcp_abort(id);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(b) = &mut inner.tun_direct {
+        b.cancel(id);
     }
     let wakers = inner
         .slot_index(id)

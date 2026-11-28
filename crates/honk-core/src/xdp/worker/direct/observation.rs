@@ -176,6 +176,16 @@ impl DirectAttach {
         credit: MemoryReservation,
         observe_live: bool,
     ) -> (Self, DirectObserver) {
+        Self::new_with_ack(socket, progress, credit, observe_live, false)
+    }
+
+    pub(crate) fn new_with_ack(
+        socket: TcpStream,
+        progress: &RelayProgress,
+        credit: MemoryReservation,
+        observe_live: bool,
+        acknowledge: bool,
+    ) -> (Self, DirectObserver) {
         let origin = Instant::now();
         let shared = Arc::new(SharedProgress {
             origin,
@@ -188,7 +198,7 @@ impl DirectAttach {
             first_response: 0.into(),
             last_upload: 0.into(),
             last_download: 0.into(),
-            reader: observe_live.then(AtomicWaker::new),
+            reader: (observe_live || acknowledge).then(AtomicWaker::new),
             _credit: credit,
         });
         let (terminal, receiver) = oneshot::channel();
