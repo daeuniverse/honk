@@ -92,9 +92,16 @@ pub(crate) struct PeerObservation<'a> {
 pub(crate) struct PeerPathChanged;
 
 #[derive(Debug)]
-pub(crate) struct PeerHold {
+pub(crate) struct PeerPin {
     authority: Arc<PeerAuthority>,
     slot: usize,
+}
+
+const _: () = assert!(size_of::<Option<PeerPin>>() == 2 * size_of::<usize>());
+
+#[derive(Clone, Debug)]
+pub(crate) struct PeerHold {
+    pin: PeerPin,
     generation: u64,
     address: IpAddr,
     path: ReturnPath,
@@ -105,13 +112,16 @@ impl PeerHold {
         self.address
     }
     pub(crate) fn learned(&self) -> bool {
-        self.slot != usize::MAX
+        self.pin.slot != usize::MAX
     }
     pub(super) fn path(&self) -> Option<ReturnPath> {
         self.learned().then_some(self.path)
     }
     pub(crate) fn original_path(&self) -> ReturnPath {
         self.path
+    }
+    pub(crate) fn into_pin(self) -> PeerPin {
+        self.pin
     }
     #[cfg(test)]
     pub(crate) fn for_test(address: IpAddr, path: ReturnPath) -> Self {
@@ -123,8 +133,10 @@ impl PeerHold {
     }
     fn unlearned(authority: Arc<PeerAuthority>, address: IpAddr, path: ReturnPath) -> Self {
         Self {
-            authority,
-            slot: usize::MAX,
+            pin: PeerPin {
+                authority,
+                slot: usize::MAX,
+            },
             generation: 0,
             address,
             path,
@@ -132,36 +144,66 @@ impl PeerHold {
     }
 }
 
-impl Clone for PeerHold {
+impl Clone for PeerPin {
     fn clone(&self) -> Self {
-        if !self.learned() {
-            return Self::unlearned(Arc::clone(&self.authority), self.address, self.path);
+        if self.slot != usize::MAX {
+            self.authority
+                .pin_many(self.slot, 1, true)
+                .expect("invalid peer pin count");
         }
-        // The existing hold prevents this slot from being recycled before the increment.
-        self.authority
-            .pin(self.slot, true)
-            .expect("invalid peer pin count");
         Self {
             authority: Arc::clone(&self.authority),
             slot: self.slot,
-            generation: self.generation,
-            address: self.address,
-            path: self.path,
         }
     }
 }
 
-impl Drop for PeerHold {
-    fn drop(&mut self) {
+impl PeerPin {
+    fn release(&mut self, count: usize) {
         if std::thread::panicking() {
             self.authority.admission.store(false, Ordering::Release);
         }
-        if !self.learned() {
+        let slot = std::mem::replace(&mut self.slot, usize::MAX);
+        if slot != usize::MAX {
+            self.authority.unpin_many(slot, count);
+        }
+    }
+}
+
+impl Drop for PeerPin {
+    fn drop(&mut self) {
+        self.release(1);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct BatchUnpin(Option<(PeerPin, usize)>);
+
+impl BatchUnpin {
+    pub(super) fn push(&mut self, mut pin: Option<PeerPin>) {
+        if let (Some((old, count)), Some(next)) = (&mut self.0, &mut pin)
+            && old.slot == next.slot
+            && Arc::ptr_eq(&old.authority, &next.authority)
+        {
+            *count += 1;
+            // Transfer its counter debit to the guard; the Arc still drops normally.
+            next.slot = usize::MAX;
             return;
         }
-        self.authority.pins[self.slot]
-            .try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1))
-            .expect("peer hold underflow");
+        self.flush();
+        self.0 = pin.map(|p| (p, 1));
+    }
+
+    fn flush(&mut self) {
+        if let Some((mut pin, count)) = self.0.take() {
+            pin.release(count);
+        }
+    }
+}
+
+impl Drop for BatchUnpin {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -195,19 +237,26 @@ impl PeerAuthority {
         self.pins[slot].load(Ordering::Acquire)
     }
 
-    fn pin(&self, slot: usize, require_live: bool) -> Option<()> {
+    fn pin_many(&self, slot: usize, count: usize, require_live: bool) -> Option<()> {
+        debug_assert_ne!(count, 0);
         self.pins[slot]
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 if require_live && n == 0 {
                     return None;
                 }
-                if n == usize::MAX - 1 {
+                let total = n.checked_add(count)?;
+                if total == usize::MAX {
                     self.revision.store(u64::MAX, Ordering::Release);
                 }
-                n.checked_add(1)
+                Some(total)
             })
             .ok()
             .map(|_| ())
+    }
+
+    fn unpin_many(&self, slot: usize, count: usize) {
+        let previous = self.pins[slot].fetch_sub(count, Ordering::Release);
+        assert!(previous >= count, "peer hold underflow");
     }
 
     fn invalidate(&self) {
@@ -300,10 +349,12 @@ impl PeerAuthority {
             slot
         };
         let peer = &peers[slot];
-        self.pin(slot, false)?;
+        self.pin_many(slot, 1, false)?;
         Some(PeerHold {
-            authority: Arc::clone(self),
-            slot,
+            pin: PeerPin {
+                authority: Arc::clone(self),
+                slot,
+            },
             generation: peer.generation,
             address,
             path: peer.path,
@@ -321,7 +372,7 @@ impl PeerAuthority {
         now: Instant,
         checked: &mut Option<PeerObservation<'a>>,
     ) -> Result<bool, PeerPathChanged> {
-        if !std::ptr::eq(self, held.authority.as_ref())
+        if !std::ptr::eq(self, held.pin.authority.as_ref())
             || !held.learned()
             || held.address != source.src.ip()
             || held.path != path
@@ -336,7 +387,7 @@ impl PeerAuthority {
         if checked.as_ref().is_some_and(|previous| {
             std::ptr::eq(previous.authority, self)
                 && previous.scope == scope
-                && previous.slot == held.slot
+                && previous.slot == held.pin.slot
                 && previous.generation == held.generation
                 && previous.path == path
                 && previous.ingress_at == now
@@ -346,11 +397,11 @@ impl PeerAuthority {
             return Ok(true);
         }
         let mut peers = self.slots.lock();
-        let peer = &mut peers[held.slot];
+        let peer = &mut peers[held.pin.slot];
         if peer.scope != scope || peer.generation != held.generation {
             return Ok(false);
         }
-        let pins = self.pin_count(held.slot);
+        let pins = self.pin_count(held.pin.slot);
         if SHARDED {
             if peer.address != held.address
                 || pins == 0
@@ -369,7 +420,7 @@ impl PeerAuthority {
         *checked = Some(PeerObservation {
             authority: self,
             scope,
-            slot: held.slot,
+            slot: held.pin.slot,
             generation: held.generation,
             path,
             ingress_at: now,
@@ -395,11 +446,13 @@ impl PeerAuthority {
         if !peer.path.same_identity(path) || peer.conflict.is_some() {
             return Err(io::Error::from(io::ErrorKind::WouldBlock));
         }
-        self.pin(slot, false)
+        self.pin_many(slot, 1, false)
             .ok_or_else(|| io::Error::other("peer hold exhausted"))?;
         Ok(Some(PeerHold {
-            authority: Arc::clone(self),
-            slot,
+            pin: PeerPin {
+                authority: Arc::clone(self),
+                slot,
+            },
             generation: peer.generation,
             address,
             path: peer.path,

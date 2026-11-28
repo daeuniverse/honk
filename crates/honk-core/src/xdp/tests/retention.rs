@@ -215,9 +215,16 @@ fn generate(
     let Retained::Endpoint(output) = &owner else {
         panic!("generated Endpoint owner");
     };
-    assert!(output.packet().is_none());
+    let l2 = realm.generated.unwrap().0;
+    assert!(output.cpu_bytes(length - l2).is_none());
     assert_eq!(output.scope(), realm.driver.scope());
-    assert_eq!(length, realm.generated.unwrap().0 + output.len());
+    let l3 = &frame[l2..length];
+    let ip_len = if l3[0] >> 4 == 4 {
+        usize::from(u16::from_be_bytes([l3[2], l3[3]]))
+    } else {
+        40 + usize::from(u16::from_be_bytes([l3[4], l3[5]]))
+    };
+    assert_eq!(l3.len(), ip_len);
     assert!(frame[length..].iter().all(|byte| *byte == 0xa5));
     frame.truncate(length);
     (frame, owner)
@@ -2258,7 +2265,11 @@ sock.close()
             let Retained::Endpoint(owner) = retained else {
                 return Err(io::Error::other("wrong G17 output owner"));
             };
-            fill_output(target, &header, owner.packet().unwrap())
+            fill_output(
+                target,
+                &header,
+                owner.cpu_bytes(frame.len() - header.len()).unwrap(),
+            )
         },
     )?;
     assert_eq!(port.counters().submitted - before.submitted, 1);

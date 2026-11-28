@@ -10,7 +10,7 @@ fn control_output(driver: &mut PacketDriver, now: Instant) -> (OutputOwner, tcp:
     else {
         panic!("expected original TCP control output");
     };
-    let ip = wire::parse_ip(&packet[..output.owner.len()]).unwrap();
+    let ip = wire::parse_ip(&packet[..output.l3_len]).unwrap();
     let (header, _) = tcp::parse(&packet[ip.payload]).unwrap();
     (output.owner, header)
 }

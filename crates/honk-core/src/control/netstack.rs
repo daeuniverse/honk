@@ -329,6 +329,25 @@ struct Queued {
     class: TxClass,
 }
 
+#[derive(Clone, Copy)]
+struct QueuedOwner {
+    lease: FrameLease,
+    source: Option<SourceContext>,
+    flow: Option<FlowId>,
+    class: TxClass,
+}
+
+impl From<Queued> for QueuedOwner {
+    fn from(q: Queued) -> Self {
+        Self {
+            lease: q.lease,
+            source: q.tx.source,
+            flow: q.tx.flow,
+            class: q.class,
+        }
+    }
+}
+
 /// The one mutex-protected authority for who may drive this scope and whom mutations wake.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rights {
@@ -1555,17 +1574,22 @@ impl Inner {
                 .take()
                 .expect("queued frame owns storage");
             self.exported_cpu[usize::from(queued.class == TxClass::Bulk)] += 1;
-            *output = Some(OutputLease(OutputOwner {
+            *output = Some(OutputLease {
                 #[cfg(target_os = "linux")]
                 local_peer: scope
                     .0
                     .local
                     .get()
                     .and_then(|_| self.output_peer_holds.get_mut(index)?.take()),
-                scope: scope.clone(),
-                queued: Some(queued),
-                bytes: Some(bytes),
-            }));
+                tx: queued.tx,
+                owner: OutputOwner {
+                    #[cfg(target_os = "linux")]
+                    local_peer: None,
+                    scope: scope.clone(),
+                    queued: Some(queued.into()),
+                    bytes: Some(bytes),
+                },
+            });
             count += 1;
         }
         if count != 0 {
@@ -1805,11 +1829,11 @@ impl Inner {
         }
     }
 
-    fn release(&mut self, queued: Queued) {
+    fn release(&mut self, queued: QueuedOwner) {
         let index = self.index(queued.lease);
         let destination = self.output_peers[index].take();
         #[cfg(target_os = "linux")]
-        self.unpin_local_output(queued.tx.flow, destination);
+        self.unpin_local_output(queued.flow, destination);
         #[cfg(not(target_os = "linux"))]
         let _ = destination;
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
@@ -1824,8 +1848,8 @@ impl Inner {
             .ledger
             .release_tx(queued.lease)
             .expect("unique local output lease release");
-        assert_eq!(owner, queued.tx.flow);
-        if let Some(context) = queued.tx.source {
+        assert_eq!(owner, queued.flow);
+        if let Some(context) = queued.source {
             self.source_work.release_output(context);
         }
         if let Some(id) = owner
@@ -1838,7 +1862,7 @@ impl Inner {
         }
     }
 
-    fn release_output(&mut self, queued: Queued, bytes: Option<Box<[u8]>>) {
+    fn release_output(&mut self, queued: QueuedOwner, bytes: Option<Box<[u8]>>) {
         let index = self.index(queued.lease);
         if let Some(bytes) = bytes {
             self.exported_cpu[usize::from(queued.class == TxClass::Bulk)] -= 1;
@@ -2006,7 +2030,7 @@ impl Inner {
             grant.take();
         }
         while let Some(queued) = self.pop(None) {
-            self.release(queued);
+            self.release(queued.into());
         }
     }
 
@@ -2188,6 +2212,7 @@ pub(crate) enum MaterializedOutput {
 
 pub(crate) struct DirectOutput {
     pub(crate) owner: OutputOwner,
+    pub(crate) l3_len: usize,
     #[cfg(target_os = "linux")]
     pub(crate) path: Option<crate::xdp::ReturnPath>,
     #[cfg(target_os = "linux")]
@@ -2389,7 +2414,7 @@ impl PacketDriver {
         let more = self.begin(now, Some(cx), |inner| {
             for _ in 0..BATCH {
                 let Some(queued) = inner.pop(None) else { break };
-                inner.release(queued);
+                inner.release(queued.into());
             }
             inner.queued != 0
         });
@@ -2507,11 +2532,12 @@ impl PacketDriver {
         Ok(MaterializedOutput::Packet(DirectOutput {
             owner: OutputOwner {
                 #[cfg(target_os = "linux")]
-                local_peer,
+                local_peer: local_peer.map(crate::xdp::worker::PeerHold::into_pin),
                 scope: self.scope.clone(),
-                queued: Some(queued),
+                queued: Some(queued.into()),
                 bytes: None,
             },
+            l3_len: tx.len,
             #[cfg(target_os = "linux")]
             path,
             #[cfg(target_os = "linux")]
@@ -2551,7 +2577,7 @@ impl PacketDriver {
                 .expect("queued frame owns storage");
             emit(&packet[..queued.tx.len], &[], queued.tx)?;
             let queued = inner.pop_at(at);
-            inner.release(queued);
+            inner.release(queued.into());
             inner.wake_credit_waiters();
             return Ok(TunOutput::Packet(queued.tx.len));
         }
@@ -2612,7 +2638,7 @@ impl PacketDriver {
                     .submit_output(lease, tx, class, slot)
                     .expect("complete reserved TUN output");
                 reservation.lease = None;
-                reservation.inner.release(queued);
+                reservation.inner.release(queued.into());
                 reservation.inner.wake_credit_waiters();
                 Ok(TunOutput::Packet(tx.len))
             }
@@ -2669,46 +2695,66 @@ impl Drop for PacketDriver {
 
 /// An immutable local output capability, not an AF_XDP completion descriptor.
 /// Dropping/releasing it means the actual consumer has finished I/O or explicitly disposed it.
-pub struct OutputLease(OutputOwner);
+pub struct OutputLease {
+    #[cfg(target_os = "linux")]
+    local_peer: Option<crate::xdp::worker::PeerHold>,
+    tx: Transmit,
+    owner: OutputOwner,
+}
 
 pub(crate) struct OutputOwner {
     #[cfg(target_os = "linux")]
-    local_peer: Option<crate::xdp::worker::PeerHold>,
+    pub(crate) local_peer: Option<crate::xdp::worker::PeerPin>,
     scope: PacketScope,
-    queued: Option<Queued>,
+    queued: Option<QueuedOwner>,
     bytes: Option<Box<[u8]>>,
 }
 
 impl OutputLease {
     pub fn packet(&self) -> &[u8] {
-        self.0.packet().expect("CPU output storage")
+        self.owner
+            .cpu_bytes(self.tx.len)
+            .expect("CPU output storage")
     }
     pub(crate) fn transmit(&self) -> Transmit {
-        self.0.queued.expect("live output lease").tx
+        self.tx
     }
     #[cfg(test)]
     pub(crate) fn host_return(&self) -> Option<honk_ebpf_common::host::HostSourceFacts> {
-        self.0.host_return()
+        self.owner.host_return()
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn peer_hold(&self) -> Option<crate::xdp::worker::PeerHold> {
-        self.0.peer_hold()
+        if self.owner.scope.0.local.get().is_some() {
+            return self.local_peer.clone();
+        }
+        let queued = self.owner.queued?;
+        let inner = self.owner.scope.0.inner.lock();
+        inner
+            .output_peer_holds
+            .get(inner.index(queued.lease))
+            .and_then(Clone::clone)
     }
     pub fn flow_id(&self) -> Option<FlowId> {
-        self.0.flow_id()
+        self.owner.flow_id()
     }
     pub fn scope(&self) -> ScopeId {
-        self.0.scope()
+        self.owner.scope()
     }
     pub fn class(&self) -> TxClass {
-        self.0.class()
+        self.owner.class()
     }
     pub fn release(self) {
         drop(self);
     }
 
     pub(crate) fn into_owner(self) -> OutputOwner {
-        self.0
+        let mut owner = self.owner;
+        #[cfg(target_os = "linux")]
+        {
+            owner.local_peer = self.local_peer.map(crate::xdp::worker::PeerHold::into_pin);
+        }
+        owner
     }
 
     /// Return completed or explicitly disposed outputs without moving their owners.
@@ -2718,33 +2764,20 @@ impl OutputLease {
         assert!(outputs.len() <= BATCH);
         let mut owners: [Option<&mut OutputOwner>; BATCH] = std::array::from_fn(|_| None);
         for (owner, output) in owners.iter_mut().zip(outputs.iter_mut()) {
-            *owner = output.take().map(|output| &mut output.0);
+            *owner = output.take().map(|output| {
+                #[cfg(target_os = "linux")]
+                output.local_peer.take();
+                &mut output.owner
+            });
         }
         OutputOwner::release_batch(&mut owners[..outputs.len()]);
     }
 }
 
 impl OutputOwner {
-    pub(crate) fn len(&self) -> usize {
-        self.queued.expect("live output").tx.len
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn peer_hold(&self) -> Option<crate::xdp::worker::PeerHold> {
-        let queued = self.queued?;
-        if self.scope.0.local.get().is_some() {
-            return self.local_peer.clone();
-        }
-        let inner = self.scope.0.inner.lock();
-        inner
-            .output_peer_holds
-            .get(inner.index(queued.lease))
-            .and_then(Clone::clone)
-    }
-
     #[cfg(test)]
     pub(crate) fn host_return(&self) -> Option<honk_ebpf_common::host::HostSourceFacts> {
-        let context = self.queued.as_ref()?.tx.source?;
+        let context = self.queued.as_ref()?.source?;
         Some(
             *self
                 .scope
@@ -2758,7 +2791,7 @@ impl OutputOwner {
     }
 
     fn flow_id(&self) -> Option<FlowId> {
-        self.queued.expect("live output").tx.flow
+        self.queued.expect("live output").flow
     }
 
     pub(crate) fn scope(&self) -> ScopeId {
@@ -2769,8 +2802,8 @@ impl OutputOwner {
         self.queued.expect("live output").class
     }
 
-    pub(crate) fn packet(&self) -> Option<&[u8]> {
-        self.bytes.as_ref().map(|bytes| &bytes[..self.len()])
+    pub(crate) fn cpu_bytes(&self, len: usize) -> Option<&[u8]> {
+        self.bytes.as_ref().map(|bytes| &bytes[..len])
     }
 
     pub(crate) fn release_batch(outputs: &mut [Option<&mut OutputOwner>]) {

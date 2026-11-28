@@ -4,18 +4,18 @@ pub(super) enum Retained {
     Endpoint(OutputOwner),
     Forward {
         _owner: ForwardLease,
-        _peer: Option<worker::PeerHold>,
+        _peer: Option<worker::PeerPin>,
     },
     Error {
         _binding: Option<honk_datapath::firewall::BindingLease>,
-        _peer: Option<worker::PeerHold>,
+        _peer: Option<worker::PeerPin>,
     },
     Generated {
         _owner: Box<GeneratedError>,
     },
 }
 
-const _: () = assert!(size_of::<Retained>() <= 208);
+const _: () = assert!(size_of::<Retained>() <= 128);
 
 pub(super) fn fail_local_applications(realms: &mut [Realm]) {
     for realm in realms {
@@ -27,8 +27,10 @@ pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option
     let mut outputs: [Option<&mut OutputOwner>; 64] = std::array::from_fn(|_| None);
     let mut count = 0;
     let mut last = None;
+    let mut pins = worker::BatchUnpin::default();
     for owner in completed.iter_mut().filter_map(Option::take) {
         if let Retained::Endpoint(output) = owner {
+            pins.push(output.local_peer.take());
             let scope = output.scope();
             let index = match last {
                 Some((key, index)) if key == scope => index,
@@ -45,6 +47,8 @@ pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option
             }
             outputs[count] = Some(output);
             count += 1;
+        } else {
+            pins.push(None);
         }
     }
     if count != 0 {

@@ -46,7 +46,7 @@ struct Replies {
     closed: bool,
 }
 
-type Returned = (Queued, Option<Box<[u8]>>);
+type Returned = (QueuedOwner, Option<Box<[u8]>>);
 
 pub(super) struct LocalShared {
     wake: AtomicWaker,
@@ -1173,7 +1173,7 @@ impl LocalOwner {
             self.inner.release_unused_local_peer(address);
         }
     }
-    fn complete(&mut self, queued: Queued, bytes: Option<Box<[u8]>>) {
+    fn complete(&mut self, queued: QueuedOwner, bytes: Option<Box<[u8]>>) {
         self.inner.release_output(queued, bytes);
     }
     pub(super) fn start_turn(
@@ -2728,9 +2728,11 @@ mod tests {
         assert!(futures::poll!(&mut send).is_pending());
         drivers[1].service(&mut cx, now);
         assert_eq!(send.await.unwrap(), 9);
-        let mut actual = take(&mut drivers[1], TxClass::Bulk).into_owner();
+        let lease = take(&mut drivers[1], TxClass::Bulk);
+        let len = lease.transmit().len;
+        let mut actual = lease.into_owner();
         assert!(!drivers[0].complete_local(&mut actual));
-        assert!(actual.packet().unwrap().ends_with(b"owner one"));
+        assert!(actual.cpu_bytes(len).unwrap().ends_with(b"owner one"));
         for scope in realm.owners() {
             scope.shutdown(true);
         }
@@ -3211,7 +3213,7 @@ mod source_work_tests {
             panic!("SYN-ACK");
         };
         assert_eq!(output.owner.flow_id(), Some(syn.id));
-        let ip = wire::parse_ip(&bytes[..output.owner.len()]).unwrap();
+        let ip = wire::parse_ip(&bytes[..output.l3_len]).unwrap();
         assert_eq!(output.destination, ip.dst);
         assert_eq!(ip.dst, client.ip());
         let (synack, _) = tcp::parse(&bytes[ip.payload]).unwrap();
@@ -3539,7 +3541,7 @@ mod source_work_tests {
             else {
                 panic!("expected TCP FIN");
             };
-            let ip = wire::parse_ip(&bytes[..output.owner.len()]).unwrap();
+            let ip = wire::parse_ip(&bytes[..output.l3_len]).unwrap();
             let (header, _) = tcp::parse(&bytes[ip.payload]).unwrap();
             if header.flags & tcp::FIN != 0 {
                 assert_eq!(header.seq, ack);

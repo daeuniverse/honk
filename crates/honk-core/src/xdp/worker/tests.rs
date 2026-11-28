@@ -447,6 +447,49 @@ fn exported_peer_can_finish_during_topology_work_and_holds_its_charge() {
 }
 
 #[test]
+fn batched_device_pins_flush_on_switch_cross_thread_drop_and_unwind() {
+    let gate = Arc::new(AtomicBool::new(true));
+    let peers = PeerAuthority::isolated(gate.clone());
+    let scope = ScopeId::allocate().unwrap();
+    let first = peers
+        .retain(
+            scope,
+            source(40000, Some(tcp::SYN)),
+            path(),
+            Instant::now(),
+            false,
+        )
+        .unwrap()
+        .into_pin();
+    let mut other = source(40001, Some(tcp::SYN));
+    other.src.set_ip("198.51.100.18".parse().unwrap());
+    let second = peers
+        .retain(scope, other, path(), Instant::now(), false)
+        .unwrap()
+        .into_pin();
+    let (a, b) = (first.slot, second.slot);
+    let independent = first.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut group = BatchUnpin::default();
+        group.push(Some(first.clone()));
+        group.push(Some(first));
+        assert_eq!(peers.pin_count(a), 3);
+        group.push(Some(second.clone()));
+        assert_eq!(peers.pin_count(a), 1);
+        group.push(Some(second));
+        panic!("completion callback");
+    }));
+    assert!(result.is_err());
+    assert!(!gate.load(Ordering::Acquire));
+    assert_eq!((peers.pin_count(a), peers.pin_count(b)), (1, 0));
+    std::thread::spawn(move || drop(independent))
+        .join()
+        .unwrap();
+    assert_eq!(peers.pin_count(a), 0);
+    assert!(peers.pin_many(a, 2, true).is_none());
+}
+
+#[test]
 fn full_peer_table_reuses_only_unpinned_slots_and_never_wraps() {
     let peers = PeerAuthority::isolated(Arc::new(true.into()));
     let scope = ScopeId::allocate().unwrap();
@@ -458,21 +501,21 @@ fn full_peer_table_reuses_only_unpinned_slots_and_never_wraps() {
     };
     let mut live: Vec<_> = (0..PEERS).map(|n| learn(n).unwrap()).collect();
     let exported = live[0].clone();
-    let (slot, generation) = (exported.slot, exported.generation);
+    let (slot, generation) = (exported.pin.slot, exported.generation);
     drop(live.swap_remove(0));
     assert!(learn(PEERS).is_none());
     drop(exported);
     let replacement = learn(PEERS).unwrap();
     assert_eq!(
-        (replacement.slot, replacement.generation),
+        (replacement.pin.slot, replacement.generation),
         (slot, generation + 1)
     );
     drop(replacement);
     assert_eq!(peers.pin_count(slot), 0);
     // Exercise the real increment at its unreachable-in-memory arithmetic boundary.
-    peers.pins[slot].store(usize::MAX - 1, Ordering::Relaxed);
-    assert!(peers.pin(slot, true).is_some());
-    assert!(peers.pin(slot, true).is_none());
+    peers.pins[slot].store(usize::MAX - 3, Ordering::Relaxed);
+    assert!(peers.pin_many(slot, 3, true).is_some());
+    assert!(peers.pin_many(slot, 1, true).is_none());
     assert_eq!(peers.pin_count(slot), usize::MAX);
     peers.invalidate();
     assert_eq!(peers.revision.load(Ordering::Acquire), u64::MAX);
@@ -534,19 +577,19 @@ fn checked_peer_reuses_one_timestamp_until_another_worker_moves_the_path() {
         );
         {
             let slots = peers.slots.lock();
-            assert_eq!(slots[original.slot].path, moved);
-            assert_eq!(slots[original.slot].last_seen, later);
-            assert_eq!(peers.pin_count(original.slot), 1);
+            assert_eq!(slots[original.pin.slot].path, moved);
+            assert_eq!(slots[original.pin.slot].last_seen, later);
+            assert_eq!(peers.pin_count(original.pin.slot), 1);
         }
         assert_eq!(
             peers.confirm_tcp::<false>(&original, scope, ack, path(), now, &mut checked),
             Ok(true)
         );
-        assert_eq!(peers.slots.lock()[original.slot].path, path());
+        assert_eq!(peers.slots.lock()[original.pin.slot].path, path());
     }
     {
         let mut slots = peers.slots.lock();
-        slots[original.slot].conflict = Some(later);
+        slots[original.pin.slot].conflict = Some(later);
         peers.invalidate();
     }
     assert_eq!(

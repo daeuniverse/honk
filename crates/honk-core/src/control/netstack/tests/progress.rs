@@ -142,8 +142,8 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
                     break;
                 };
                 let owner = output.owner;
-                assert!(owner.packet().is_none());
-                packets.push(decode_packet(&frame[..owner.len()]));
+                assert!(owner.cpu_bytes(output.l3_len).is_none());
+                packets.push(decode_packet(&frame[..output.l3_len]));
                 drop(owner);
             }
             driver.finish_turn(&mut context(), *now);
@@ -183,7 +183,7 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
     let mut frame = [0; 1280];
     driver.begin_turn(now);
     let synack = materialized(&mut driver, now, TxClass::Control, &mut frame);
-    let server_seq = decode_packet(&frame[..synack.len()]).0.seq.wrapping_add(1);
+    let server_seq = decode_packet(&frame[..synack.l3_len]).0.seq.wrapping_add(1);
     drop(synack);
     now += Duration::from_millis(10);
     scope.receive(&segment(client, 101, server_seq, tcp::ACK, &[]), now);

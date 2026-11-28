@@ -856,11 +856,11 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     scope.receive(&segment(stranger, 1, 700, tcp::ACK, &[]), now);
     driver.begin_turn(now);
     let control = materialized(&mut driver, now, TxClass::Control, &mut packet);
-    assert_eq!(decode_packet(&packet[..control.len()]).0.flags, tcp::RST);
+    assert_eq!(decode_packet(&packet[..control.l3_len]).0.flags, tcp::RST);
     drop(control);
     scope.0.inner.lock().ledger.cancel_tx(unavailable).unwrap();
     let held = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-    let (header, payload) = decode_packet(&packet[..held.len()]);
+    let (header, payload) = decode_packet(&packet[..held.l3_len]);
     assert_eq!(
         (header.seq, payload.as_slice()),
         (server_seq, first.as_slice())
@@ -891,7 +891,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     drop(held);
     assert_eq!(budget.used(), held_budget);
     let sent = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-    let (header, payload) = decode_packet(&packet[..sent.len()]);
+    let (header, payload) = decode_packet(&packet[..sent.l3_len]);
     assert_eq!(header.seq, server_seq.wrapping_add(first.len() as u32));
     assert_eq!(payload, next);
     drop(sent);
@@ -998,7 +998,7 @@ async fn direct_udp_observes_atomic_cpu_fragment_prefix_for_both_families() {
         let mut completed = false;
         for _ in 0..8 {
             let owner = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-            let bytes = &packet[..owner.len()];
+            let bytes = &packet[..owner.l3_len];
             assert_eq!(fragment_offset(bytes), offset);
             assert_eq!(
                 wire::packet_addresses(bytes).unwrap(),
@@ -1102,7 +1102,7 @@ fn direct_scope_unwind_cancels_only_unpublished_credit_without_relocking() {
         driver.begin_turn(now);
         let _emitted = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
         assert_eq!(
-            decode_packet(&packet[.._emitted.len()]).1,
+            decode_packet(&packet[.._emitted.l3_len]).1,
             b"guarded-original"
         );
         scope.shutdown(true);
@@ -1168,10 +1168,13 @@ fn mixed_direct_cpu_return_finishes_panicking_callback_before_other_scope() {
         driver.begin_turn(now);
         let mut packet = [0; 1280];
         let direct = materialized(&mut driver, now, TxClass::Control, &mut packet);
-        assert_eq!(direct.flow_id(), cpu.flow_id());
-        assert_ne!(decode_packet(&packet[..direct.len()]).0.flags & tcp::RST, 0);
+        assert_eq!(direct.owner.flow_id(), cpu.flow_id());
+        assert_ne!(
+            decode_packet(&packet[..direct.l3_len]).0.flags & tcp::RST,
+            0
+        );
         scope.shutdown(true);
-        outputs.extend([cpu, direct]);
+        outputs.extend([cpu, direct.owner]);
         runtimes.push((scope, owner, driver, retired));
     }
     let mut batch: [Option<&mut OutputOwner>; 4] = std::array::from_fn(|_| None);
@@ -1239,7 +1242,7 @@ fn direct_ack_before_output_return_keeps_original_credit_and_retirement() {
     driver.begin_turn(now);
     let held = materialized(&mut driver, now, TxClass::Bulk, &mut frame);
     let original = frame;
-    let length = held.len();
+    let length = held.l3_len;
     assert_eq!(
         scope.receive(
             &segment(client, 101, server_seq.wrapping_add(8), tcp::ACK, &[]),
@@ -1272,7 +1275,7 @@ fn direct_ack_before_output_return_keeps_original_credit_and_retirement() {
     drop(io);
     driver.begin_turn(now);
     let reset = materialized(&mut driver, now, TxClass::Control, &mut scratch);
-    assert_eq!(reset.flow_id(), Some(id));
+    assert_eq!(reset.owner.flow_id(), Some(id));
     drop(reset);
     scope.shutdown(true);
     driver.finish_turn(&mut context(), now);
@@ -1303,7 +1306,7 @@ fn direct_output_return_before_ack_preserves_original_retransmit_bytes() {
     let mut frame = [0; 1280];
     driver.begin_turn(now);
     let sent = materialized(&mut driver, now, TxClass::Bulk, &mut frame);
-    assert_eq!(decode_packet(&frame[..sent.len()]).1, payload);
+    assert_eq!(decode_packet(&frame[..sent.l3_len]).1, payload);
     drop(sent);
     frame.fill(0xcc);
     assert_eq!(scope.0.inner.lock().ledger.outstanding_tx().count(), 0);
@@ -1335,7 +1338,7 @@ fn direct_output_return_before_ack_preserves_original_retransmit_bytes() {
             .unwrap()
         {
             let retransmit = output.owner;
-            let (header, bytes) = decode_packet(&frame[..retransmit.len()]);
+            let (header, bytes) = decode_packet(&frame[..output.l3_len]);
             assert_eq!(
                 (header.seq, bytes.as_slice()),
                 (server_seq, payload.as_slice())
@@ -1407,7 +1410,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     driver.begin_turn(now);
     assert_eq!(scope.0.inner.lock().queued, 0);
     let synack = materialized(&mut driver, now, TxClass::Control, &mut packet);
-    let syn = decode_packet(&packet[..synack.len()]).0;
+    let syn = decode_packet(&packet[..synack.l3_len]).0;
     assert_eq!(syn.flags, tcp::SYN | tcp::ACK);
     driver.finish_turn(&mut cx, now);
     let due = driver
@@ -1427,7 +1430,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     assert_eq!(driver.deadline(), Some(due));
     driver.begin_turn(due);
     let retransmit = materialized(&mut driver, due, TxClass::Control, &mut packet);
-    let retrans = decode_packet(&packet[..retransmit.len()]).0;
+    let retrans = decode_packet(&packet[..retransmit.l3_len]).0;
     assert_eq!(
         (retrans.seq, retrans.ack, retrans.flags),
         (syn.seq, syn.ack, syn.flags)
@@ -1454,7 +1457,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     driver.begin_turn(time);
     assert_eq!(scope.0.inner.lock().queued, 0);
     let app = materialized(&mut driver, time, TxClass::Bulk, &mut packet);
-    assert_eq!(decode_packet(&packet[..app.len()]).1, b"app");
+    assert_eq!(decode_packet(&packet[..app.l3_len]).1, b"app");
     driver.finish_turn(&mut cx, time);
     assert_eq!(
         driver.deadline(),
@@ -1472,7 +1475,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     let ack_time = time + Duration::from_millis(50);
     driver.begin_turn(ack_time);
     let ack = materialized(&mut driver, ack_time, TxClass::Control, &mut packet);
-    assert_eq!(decode_packet(&packet[..ack.len()]).0.ack, 105);
+    assert_eq!(decode_packet(&packet[..ack.l3_len]).0.ack, 105);
     drop(ack);
     let mut bytes = [0; 4];
     let mut read = tokio::io::ReadBuf::new(&mut bytes);
@@ -1488,7 +1491,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     assert_eq!(scope.0.inner.lock().pending_closes, 0);
     assert_eq!(scope.0.inner.lock().queued, 0);
     let fin = materialized(&mut driver, ack_time, TxClass::Control, &mut packet);
-    let (header, payload) = decode_packet(&packet[..fin.len()]);
+    let (header, payload) = decode_packet(&packet[..fin.l3_len]);
     assert_eq!(
         (header.flags, header.seq, header.ack),
         (tcp::FIN | tcp::ACK, server_seq.wrapping_add(3), 105)
@@ -1589,7 +1592,10 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
     let (_, mut io) = scope.poll_accept().unwrap();
     driver.begin_turn(start);
     let synack = materialized(&mut driver, start, TxClass::Control, &mut packet);
-    let mut server_seq = decode_packet(&packet[..synack.len()]).0.seq.wrapping_add(1);
+    let mut server_seq = decode_packet(&packet[..synack.l3_len])
+        .0
+        .seq
+        .wrapping_add(1);
     drop(synack);
     let mut now = start + Duration::from_millis(10);
     scope.receive(&segment(client, 101, server_seq, tcp::ACK, &[]), now);
@@ -1599,7 +1605,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
         Poll::Ready(Ok(1))
     ));
     let warm = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-    assert_eq!(decode_packet(&packet[..warm.len()]).1, b"r");
+    assert_eq!(decode_packet(&packet[..warm.l3_len]).1, b"r");
     server_seq = server_seq.wrapping_add(1);
     drop(warm);
     now += Duration::from_millis(10);
@@ -1622,7 +1628,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
             break;
         };
         let owner = output.owner;
-        let (header, bytes) = decode_packet(&packet[..owner.len()]);
+        let (header, bytes) = decode_packet(&packet[..output.l3_len]);
         assert_eq!(header.seq, server_seq.wrapping_add(emitted as u32));
         assert_eq!(bytes, payload[emitted..emitted + bytes.len()]);
         emitted += bytes.len();
@@ -1655,7 +1661,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
     assert_eq!(driver.deadline(), Some(due));
     driver.begin_turn(due);
     let next = materialized(&mut driver, due, TxClass::Bulk, &mut packet);
-    let (header, bytes) = decode_packet(&packet[..next.len()]);
+    let (header, bytes) = decode_packet(&packet[..next.l3_len]);
     assert_eq!(header.seq, server_seq.wrapping_add(emitted as u32));
     assert_eq!(bytes, payload[emitted..emitted + bytes.len()]);
     assert_eq!(scope.0.inner.lock().queued, 0);

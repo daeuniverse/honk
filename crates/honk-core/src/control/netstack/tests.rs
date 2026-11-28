@@ -160,7 +160,7 @@ fn materialized(
     now: Instant,
     class: TxClass,
     packet: &mut [u8],
-) -> OutputOwner {
+) -> DirectOutput {
     let MaterializedOutput::Packet(output) = driver.materialize_into(now, class, packet).unwrap()
     else {
         panic!("expected actual direct stack output");
@@ -168,14 +168,11 @@ fn materialized(
     #[cfg(target_os = "linux")]
     assert_eq!(
         output.destination,
-        wire::packet_addresses(&packet[..output.owner.len()])
-            .unwrap()
-            .1
+        wire::packet_addresses(&packet[..output.l3_len]).unwrap().1
     );
-    let owner = output.owner;
-    assert_eq!(owner.class(), class);
-    assert!(owner.packet().is_none());
-    owner
+    assert_eq!(output.owner.class(), class);
+    assert!(output.owner.cpu_bytes(output.l3_len).is_none());
+    output
 }
 
 #[cfg(target_os = "linux")]
@@ -204,9 +201,9 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
                 let mut driver = owner.hand_off();
                 let mut frame = [0; 1280];
                 let output = materialized(&mut driver, now, TxClass::Control, &mut frame);
-                assert_eq!(output.flow_id(), Some(id));
+                assert_eq!(output.owner.flow_id(), Some(id));
                 assert_eq!(
-                    wire::packet_addresses(&frame[..output.len()]).unwrap().1,
+                    wire::packet_addresses(&frame[..output.l3_len]).unwrap().1,
                     client.ip()
                 );
             } else {
@@ -216,7 +213,7 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
                 let dst = wire::packet_addresses(output.packet()).unwrap().1;
                 let inner = scope.0.inner.lock();
                 assert_eq!(
-                    inner.output_peers[inner.index(output.0.queued.unwrap().lease)],
+                    inner.output_peers[inner.index(output.owner.queued.unwrap().lease)],
                     Some(dst)
                 );
                 assert_eq!(dst, client.ip());
@@ -475,8 +472,9 @@ fn mixed_direct_cpu_batch_retains_original_flows_through_reuse_and_close() {
             Poll::Ready(Ok(7))
         ));
         scope.drive(now);
-        let cpu = output(&scope).into_owner();
-        let cpu_bytes = cpu.packet().unwrap().to_vec();
+        let cpu = output(&scope);
+        let cpu_bytes = cpu.packet().to_vec();
+        let cpu = cpu.into_owner();
         assert_eq!(decode_packet(&cpu_bytes).1, b"cpu-old");
         let mut driver = owner.hand_off();
         assert!(matches!(
@@ -486,9 +484,9 @@ fn mixed_direct_cpu_batch_retains_original_flows_through_reuse_and_close() {
         driver.begin_turn(now);
         let mut packet = [0; 1280];
         let direct = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-        assert_eq!(direct.flow_id(), Some(old));
-        assert_eq!(decode_packet(&packet[..direct.len()]).1, b"direct-old");
-        assert_eq!(cpu.packet().unwrap(), cpu_bytes);
+        assert_eq!(direct.owner.flow_id(), Some(old));
+        assert_eq!(decode_packet(&packet[..direct.l3_len]).1, b"direct-old");
+        assert_eq!(cpu.cpu_bytes(cpu_bytes.len()).unwrap(), cpu_bytes);
         assert_eq!(
             scope.receive(&segment(client, 101, server_seq, tcp::ACK, b"data"), now),
             Rx::Consumed
@@ -497,15 +495,15 @@ fn mixed_direct_cpu_batch_retains_original_flows_through_reuse_and_close() {
         driver.begin_turn(ack_time);
         let mut control_packet = [0; 1280];
         let ack = materialized(&mut driver, ack_time, TxClass::Control, &mut control_packet);
-        assert_eq!(decode_packet(&control_packet[..ack.len()]).0.ack, 105);
+        assert_eq!(decode_packet(&control_packet[..ack.l3_len]).0.ack, 105);
         drop(ack);
         io.abort();
         drop(io);
         driver.begin_turn(ack_time);
         let reset = materialized(&mut driver, ack_time, TxClass::Control, &mut control_packet);
-        assert_eq!(reset.flow_id(), Some(old));
+        assert_eq!(reset.owner.flow_id(), Some(old));
         assert_ne!(
-            decode_packet(&control_packet[..reset.len()]).0.flags & tcp::RST,
+            decode_packet(&control_packet[..reset.l3_len]).0.flags & tcp::RST,
             0
         );
         driver.finish_turn(&mut context(), ack_time);
@@ -520,11 +518,11 @@ fn mixed_direct_cpu_batch_retains_original_flows_through_reuse_and_close() {
         driver.begin_turn(ack_time);
         let mut new_packet = [0; 1280];
         let new_synack = materialized(&mut driver, ack_time, TxClass::Control, &mut new_packet);
-        assert_eq!(new_synack.flow_id(), Some(new_io.flow_id()));
+        assert_eq!(new_synack.owner.flow_id(), Some(new_io.flow_id()));
         let frames = [packet, control_packet, new_packet];
         scope.shutdown(false);
         let after_retirement = budget.used() - callback_bytes;
-        outputs.extend([cpu, direct, reset]);
+        outputs.extend([cpu, direct.owner, reset.owner]);
         runtimes.push((
             scope,
             owner,

@@ -294,10 +294,10 @@ async fn host_cpu_and_generated_udp_fragments_keep_original_source_after_sender_
     let mut packet = [0; 1280];
     driver.begin_turn(now);
     let direct = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-    assert_eq!(direct.host_return(), Some(source));
+    assert_eq!(direct.owner.host_return(), Some(source));
     drop(direct);
     let last = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
-    assert_eq!(last.host_return(), Some(source));
+    assert_eq!(last.owner.host_return(), Some(source));
     assert_eq!(
         scope.hold_host_source(&facts(34)).err().unwrap().kind(),
         io::ErrorKind::OutOfMemory

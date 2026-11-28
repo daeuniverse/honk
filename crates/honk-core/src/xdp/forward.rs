@@ -113,7 +113,7 @@ impl Realm {
                         return Err(io::Error::other("wrong Endpoint TX owner"));
                     };
                     let packet = owner
-                        .packet()
+                        .cpu_bytes(length - header.len())
                         .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
                     fill_output(target, &header, packet)
                 },
@@ -171,7 +171,7 @@ impl Realm {
             return Err(io::Error::other("generated Endpoint header length changed"));
         }
         l2.copy_from_slice(&header);
-        Ok(Some((l2_len + owner.len(), Retained::Endpoint(owner))))
+        Ok(Some((l2_len + output.l3_len, Retained::Endpoint(owner))))
     }
 }
 
@@ -314,7 +314,7 @@ pub(super) fn submit_member_output(
                 target,
                 &header,
                 owner
-                    .packet()
+                    .cpu_bytes(length - header.len())
                     .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
             )
         },
@@ -529,7 +529,7 @@ impl Runtime {
                                     &[&header, &self.staging[..length]],
                                     Retained::Error {
                                         _binding: packet.into_binding(),
-                                        _peer: work.peer,
+                                        _peer: work.peer.map(worker::PeerHold::into_pin),
                                     },
                                 )
                                 .map(Some)
@@ -596,7 +596,7 @@ impl Runtime {
                     header.len() + length,
                     Retained::Forward {
                         _owner: lease,
-                        _peer: work._peer.clone(),
+                        _peer: work._peer.clone().map(worker::PeerHold::into_pin),
                     },
                     |_, target| {
                         work.output

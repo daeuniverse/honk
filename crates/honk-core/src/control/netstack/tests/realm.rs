@@ -1212,7 +1212,7 @@ async fn short_shard_frame_returns_its_lease_and_preserves_the_control_packet() 
         assert_eq!(inner.queued, 0);
     }
     let output = materialized(&mut driver, now, TxClass::Control, &mut frame);
-    assert_eq!(decode_packet(&frame[..output.len()]).0.flags, tcp::RST);
+    assert_eq!(decode_packet(&frame[..output.l3_len]).0.flags, tcp::RST);
     drop(output);
     scope.shutdown(true);
     drop(driver);
