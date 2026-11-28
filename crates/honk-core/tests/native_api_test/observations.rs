@@ -270,7 +270,8 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
     use honk_core::ebpf::userspace::UserspaceBackend;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let app = TestApp::new(|_| {}).await;
+    let mut app = TestApp::new(|_| {}).await;
+    let flags = app.control.ensure_datapath_flags_coordinator().unwrap();
     let admission = Arc::new(AtomicBool::new(false));
     *app.control.policy_backend_handle().write().await = Box::new(UserspaceBackend::new(
         Arc::clone(&admission),
@@ -278,6 +279,7 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
             honk_core::ebpf::PnameSupport::Unavailable,
         )),
     ));
+    flags.initialize(false, false).await.unwrap();
     let capabilities = response_json(app.get("/api/v1/capabilities").send().await.unwrap()).await;
     assert!(
         capabilities["resources"]["datapath"]["kinds"]
@@ -286,34 +288,73 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
             .contains(&json!("userspace"))
     );
 
-    for admitted in [false, true] {
-        admission.store(admitted, Ordering::Release);
-        for query in ["", "?detail=summary", "?detail=full"] {
-            let runtime = response_json(
-                app.get(&format!("/api/v1/runtime{query}"))
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            let datapath = response_json(
-                app.get(&format!("/api/v1/datapath{query}"))
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(
-                runtime["datapath"],
-                json!({"kind":"userspace", "state":"unknown", "visibility":"none", "ebpf":null})
-            );
-            for field in ["kind", "state", "visibility", "ebpf"] {
-                assert_eq!(datapath[field], runtime["datapath"][field]);
+    let check = async |states: [&str; 2], generation: Option<u64>| {
+        for (admitted, expected) in [false, true].into_iter().zip(states) {
+            admission.store(admitted, Ordering::Release);
+            for query in ["", "?detail=summary", "?detail=full"] {
+                let runtime = response_json(
+                    app.get(&format!("/api/v1/runtime{query}"))
+                        .send()
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                let datapath = response_json(
+                    app.get(&format!("/api/v1/datapath{query}"))
+                        .send()
+                        .await
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(
+                    runtime["datapath"],
+                    json!({"kind":"userspace", "state":expected, "visibility":"partial", "ebpf":null})
+                );
+                for field in ["kind", "state", "visibility", "ebpf"] {
+                    assert_eq!(datapath.get(field), runtime["datapath"].get(field));
+                }
+                let instance = runtime["instance_id"].as_str().unwrap();
+                assert_eq!(
+                    datapath["x-honk"]["routing"],
+                    json!({
+                        "state": if generation.is_some() { "published" } else { "not_published" },
+                        "generation_id": generation.map(|n| format!("{instance}:datapath:{n}")),
+                    })
+                );
+                assert!(datapath["x-honk"].get("xdp").is_some());
+                assert_eq!(datapath["errors"], json!([]));
+                assert_eq!(admission.load(Ordering::Acquire), admitted);
             }
-            assert_eq!(datapath["errors"], json!([]));
-            assert_eq!(admission.load(Ordering::Acquire), admitted);
         }
-    }
+    };
+    check(["disabled", "unknown"], None).await;
+
+    let original = app.control.config_handle().read().await.as_ref().clone();
+    let mut candidate = original.clone();
+    candidate.routing.default_outbound = "block".into();
+    assert!(
+        app.control
+            .reload_runtime_config(candidate, Default::default())
+            .await
+    );
+    let backend = app.control.policy_backend_handle();
+    let generation = backend
+        .read()
+        .await
+        .observe_datapath()
+        .routing_generation
+        .unwrap();
+    check(["disabled", "active"], Some(generation)).await;
+
+    // Failure to restore the disabled flags owner leaves the published route in degraded health.
+    flags.disable().await.unwrap();
+    assert!(
+        !app.control
+            .reload_runtime_config(original, Default::default())
+            .await
+    );
+    assert!(!app.control.is_datapath_healthy());
+    check(["degraded", "degraded"], Some(generation)).await;
     app.shutdown().await;
 }
 

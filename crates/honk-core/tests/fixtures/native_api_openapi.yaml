@@ -9310,6 +9310,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SafeError'
+        x-honk:
+          type: object
+          properties:
+            routing:
+              description: Routing policy observed by the userspace packet backend.
+              $ref: '#/components/schemas/EbpfRoutingSummary'
     EbpfDetail:
       allOf:
         - $ref: '#/components/schemas/EbpfSummary'
