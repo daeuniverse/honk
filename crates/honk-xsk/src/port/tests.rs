@@ -1790,7 +1790,7 @@ fn retains_class_credit_and_padded_packet_until_real_fake_cq() {
 
 #[test]
 fn wrapped_cq_lends_each_complete_owner_in_sidecar_order() {
-    for order in [[0u32, 1, 2], [2, 0, 1]] {
+    for order in [[0u32, 1, 2], [2, 1, 0], [2, 0, 1]] {
         let budget = MemoryBudget::new(1 << 20);
         let drops = Arc::new(AtomicUsize::new(0));
         let mut port = fake(
@@ -1831,6 +1831,52 @@ fn wrapped_cq_lends_each_complete_owner_in_sidecar_order() {
         );
         assert_eq!(drops.load(Ordering::Relaxed), 3);
         assert!(port.outstanding().next().is_none());
+    }
+}
+
+#[test]
+fn repeated_cq_batches_reuse_slots_and_drop_owners_in_allocation_order() {
+    struct Trace(u8, std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+    impl Drop for Trace {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+    let trace = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut port = fake(
+        PortConfig {
+            bulk_frames: 3,
+            ring_size: 8,
+            ..config()
+        },
+        &MemoryBudget::new(1 << 20),
+    );
+    for base in [0, 3, 6] {
+        for n in 0..3 {
+            port.transmit_segments(
+                TxClass::Bulk,
+                &[&[0; 60]],
+                Trace((base + n) as u8, trace.clone()),
+            )
+            .unwrap();
+        }
+        port.rings.tx.publish_consumer(base + 3);
+        for (n, pos) in [2, 0, 1].into_iter().enumerate() {
+            port.rings
+                .cq
+                .write(base + n as u32, port.rings.tx.read(base + pos).addr);
+        }
+        port.rings.cq.publish_producer(base + 3);
+        assert_eq!(
+            port.complete(|owners| {
+                for (n, owner) in owners.iter().enumerate() {
+                    assert_eq!(owner.as_ref().unwrap().0, (base + n as u32) as u8);
+                }
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(*trace.borrow(), (0..(base + 3) as u8).collect::<Vec<_>>());
     }
 }
 

@@ -95,9 +95,19 @@ struct CompletedOwners<'a, L> {
 
 impl<L> Drop for CompletedOwners<'_, L> {
     fn drop(&mut self) {
+        // Keep each slot reachable if an owner's destructor unwinds mid-prefix.
+        let mut next = self.sidecar.free;
         for &index in self.indices {
             self.sidecar.release(index);
         }
+        for &index in self.indices.iter().rev() {
+            let TxOwnerSlot::Free(link) = &mut self.sidecar.slots[index as usize] else {
+                unreachable!()
+            };
+            *link = next;
+            next = index;
+        }
+        self.sidecar.free = next;
     }
 }
 
