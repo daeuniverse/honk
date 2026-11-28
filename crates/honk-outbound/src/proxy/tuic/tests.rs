@@ -479,10 +479,11 @@ fn test_fragmentation_and_defrag() {
             .feed(msg.packet_id, msg.frag_id, msg.frag_total, peer, msg.data)
             .or(out);
     }
-    assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
-    );
+    let (payload, peer) = out.expect("reassembled payload");
+    let mut buf = [0; 3000];
+    assert_eq!(payload.copy_to(&mut buf), Some(data.len()));
+    assert_eq!(buf.as_slice(), data);
+    assert_eq!(peer, "8.8.8.8:53".parse().unwrap());
 }
 
 #[test]

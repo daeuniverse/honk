@@ -797,7 +797,7 @@ pub struct TuicUdpTransport {
     session_id: u16,
     packet_id: AtomicU16,
     rx: tokio::sync::Mutex<mpsc::Receiver<UdpInbound>>,
-    defrag: tokio::sync::Mutex<Defragmenter>,
+    defrag: tokio::sync::Mutex<Defragmenter<Vec<u8>>>,
     target_addr: TuicAddr,
     target: SocketAddr,
     request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
@@ -907,14 +907,10 @@ impl PacketTransport for TuicUdpTransport {
                 msg.data,
             );
             if let Some((data, peer)) = complete {
-                if data.len() > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TUIC packet exceeds buffer",
-                    ));
-                }
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok((data.len(), peer));
+                let len = data.copy_to(buf).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
+                })?;
+                return Ok((len, peer));
             }
         }
     }

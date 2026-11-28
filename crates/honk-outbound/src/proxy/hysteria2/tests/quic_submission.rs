@@ -9,16 +9,20 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
         for hopping in [false, true] {
             for obfs in [false, true] {
                 let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = Arc::new(Hy2UdpSocket::from_socket(
-                    raw,
-                    obfs.then(|| Arc::from(password)),
-                    hopping.then(|| {
-                        (
-                            vec![hop.local_addr().unwrap().port()],
-                            Duration::from_secs(60),
-                        )
-                    }),
-                ));
+                let socket = Arc::new(
+                    Hy2UdpSocket::from_socket(
+                        raw,
+                        obfs.then(|| Arc::from(password)),
+                        hopping.then(|| {
+                            (
+                                Arc::from([hop.local_addr().unwrap().port()]),
+                                Duration::from_secs(60),
+                            )
+                        }),
+                        false,
+                    )
+                    .unwrap(),
+                );
                 let mut poller = socket.clone().create_io_poller();
                 std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
                     .await
@@ -58,6 +62,74 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
     })
     .await
     .expect("strict Hy2 send did not deliver on the selected port");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hy2_gso_keeps_wire_boundaries_and_confirms_the_short_tail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let destination = "127.0.0.1:1".parse().unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        if quinn::udp::UdpSocketState::new((&probe).into())
+            .unwrap()
+            .max_gso_segments()
+            == 1
+        {
+            return;
+        }
+        let password = b"batch-test-password".as_slice();
+        for obfs in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = Arc::new(
+                Hy2UdpSocket::from_socket(
+                    raw,
+                    obfs.then(|| Arc::from(password)),
+                    Some((Arc::from([port]), Duration::from_secs(60))),
+                    true,
+                )
+                .unwrap(),
+            );
+            let cap = socket.max_transmit_segments();
+            assert!(cap > 1, "the kernel supports GSO but Hy2 did not enable it");
+
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            for stride in [64, 65507 / cap + 16] {
+                let payload: Vec<_> = (0..cap * stride - 3)
+                    .map(|i| (i / stride + i % stride) as u8)
+                    .collect();
+                assert!(
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination,
+                            ecn: None,
+                            contents: &payload,
+                            segment_size: Some(stride),
+                            src_ip: None,
+                        })
+                        .unwrap()
+                );
+                let mut wire = vec![0; stride + SALAMANDER_SALT_LEN];
+                for expected in payload.chunks(stride) {
+                    let (n, addr) = peer.recv_from(&mut wire).await.unwrap();
+                    assert_eq!(addr, socket.local_addr().unwrap());
+                    let len = if obfs {
+                        assert_eq!(n, expected.len() + SALAMANDER_SALT_LEN);
+                        salamander_open(password, &mut wire[..n]).unwrap()
+                    } else {
+                        n
+                    };
+                    assert_eq!(&wire[..len], expected);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(feature = "flow-observation")]

@@ -6,21 +6,48 @@ const DEFRAG_MAX_PENDING: usize = 64;
 const DEFRAG_MAX_FRAGMENTS: usize = 64;
 const DEFRAG_MAX_AGE: Duration = Duration::from_secs(10);
 
-struct DefragBuffer {
-    frags: Vec<Option<Vec<u8>>>,
+struct DefragBuffer<T> {
+    frags: Vec<Option<T>>,
     peer: Option<SocketAddr>,
     count: usize,
     bytes: usize,
     updated: Instant,
 }
 
-pub(crate) struct Defragmenter {
-    map: HashMap<u64, DefragBuffer>,
+pub(crate) enum PacketPayload<T> {
+    Single(T),
+    Fragmented { parts: Vec<Option<T>>, len: usize },
+}
+
+impl<T: AsRef<[u8]>> PacketPayload<T> {
+    pub(crate) fn copy_to(self, buf: &mut [u8]) -> Option<usize> {
+        match self {
+            Self::Single(data) => {
+                let data = data.as_ref();
+                buf.get_mut(..data.len())?.copy_from_slice(data);
+                Some(data.len())
+            }
+            Self::Fragmented { parts, len } => {
+                let mut remaining = buf.get_mut(..len)?;
+                for part in parts.iter().flatten() {
+                    let data = part.as_ref();
+                    let (out, rest) = remaining.split_at_mut(data.len());
+                    out.copy_from_slice(data);
+                    remaining = rest;
+                }
+                Some(len)
+            }
+        }
+    }
+}
+
+pub(crate) struct Defragmenter<T> {
+    map: HashMap<u64, DefragBuffer<T>>,
     latest_packet: Option<u64>,
     max_payload: usize,
 }
 
-impl Defragmenter {
+impl<T: AsRef<[u8]>> Defragmenter<T> {
     pub(crate) fn new(max_payload: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -59,12 +86,13 @@ impl Defragmenter {
         frag_id: u8,
         frag_total: u8,
         peer: Option<SocketAddr>,
-        data: Vec<u8>,
-    ) -> Option<(Vec<u8>, SocketAddr)> {
+        data: T,
+    ) -> Option<(PacketPayload<T>, SocketAddr)> {
+        let len = data.as_ref().len();
         if frag_total == 0
             || usize::from(frag_id) >= usize::from(frag_total)
             || usize::from(frag_total) > DEFRAG_MAX_FRAGMENTS
-            || data.len() > self.max_payload
+            || len > self.max_payload
         {
             return None;
         }
@@ -78,11 +106,11 @@ impl Defragmenter {
         });
         let packet_key = self.packet_key(packet_id);
         if frag_total == 1 {
-            return peer.map(|peer| (data, peer));
+            return peer.map(|peer| (PacketPayload::Single(data), peer));
         }
         let frag_total = usize::from(frag_total);
+        let now = Instant::now();
         if self.map.len() >= DEFRAG_MAX_PENDING && !self.map.contains_key(&packet_key) {
-            let now = Instant::now();
             self.map
                 .retain(|_, buffer| now.duration_since(buffer.updated) < DEFRAG_MAX_AGE);
             // One table serves every destination of a source, so groups whose
@@ -103,9 +131,9 @@ impl Defragmenter {
             peer: None,
             count: 0,
             bytes: 0,
-            updated: Instant::now(),
+            updated: now,
         });
-        if entry.updated.elapsed() >= DEFRAG_MAX_AGE || entry.frags.len() != frag_total {
+        if now.duration_since(entry.updated) >= DEFRAG_MAX_AGE || entry.frags.len() != frag_total {
             entry.frags = (0..frag_total).map(|_| None).collect();
             entry.peer = None;
             entry.count = 0;
@@ -120,28 +148,32 @@ impl Defragmenter {
         {
             return None;
         }
-        let Some(bytes) = entry.bytes.checked_add(data.len()) else {
+        let Some(bytes) = entry
+            .bytes
+            .checked_add(len)
+            .filter(|&len| len <= self.max_payload)
+        else {
             self.map.remove(&packet_key);
             return None;
         };
-        if bytes > self.max_payload {
-            self.map.remove(&packet_key);
-            return None;
-        }
         entry.peer = entry.peer.or(peer);
         entry.frags[frag_id] = Some(data);
         entry.count += 1;
         entry.bytes = bytes;
-        entry.updated = Instant::now();
-        if entry.count != entry.frags.len() {
-            return None;
+        if entry.count == entry.frags.len() {
+            let entry = self.map.remove(&packet_key).expect("entry just inserted");
+            return entry.peer.map(|peer| {
+                (
+                    PacketPayload::Fragmented {
+                        parts: entry.frags,
+                        len: bytes,
+                    },
+                    peer,
+                )
+            });
         }
-        let entry = self.map.remove(&packet_key).expect("entry just inserted");
-        let mut data = Vec::with_capacity(entry.bytes);
-        for frag in entry.frags.into_iter().flatten() {
-            data.extend_from_slice(&frag);
-        }
-        entry.peer.map(|peer| (data, peer))
+        entry.updated = now;
+        None
     }
 }
 
@@ -152,6 +184,15 @@ mod tests {
     const PEER: SocketAddr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53);
 
+    fn assembled(
+        packet: Option<(PacketPayload<Vec<u8>>, SocketAddr)>,
+    ) -> Option<(Vec<u8>, SocketAddr)> {
+        let (payload, peer) = packet?;
+        let mut buf = [0; 8];
+        let len = payload.copy_to(&mut buf).expect("complete packet fits");
+        Some((buf[..len].to_vec(), peer))
+    }
+
     #[test]
     fn mapped_peers_match_ipv4_without_changing_native_ipv6() {
         let mapped = "[::ffff:127.0.0.1]:53".parse().unwrap();
@@ -159,11 +200,11 @@ mod tests {
         for (first, last) in [(PEER, mapped), (mapped, PEER)] {
             assert!(defrag.feed(7, 0, 2, Some(first), vec![1]).is_none());
             assert_eq!(
-                defrag.feed(7, 0, 1, Some(mapped), vec![3]),
+                assembled(defrag.feed(7, 0, 1, Some(mapped), vec![3])),
                 Some((vec![3], PEER))
             );
             assert_eq!(
-                defrag.feed(7, 1, 2, Some(last), vec![2]),
+                assembled(defrag.feed(7, 1, 2, Some(last), vec![2])),
                 Some((vec![1, 2], PEER))
             );
         }
@@ -174,12 +215,12 @@ mod tests {
             23,
         ));
         assert_eq!(
-            defrag.feed(8, 0, 1, Some(native), vec![1]),
+            assembled(defrag.feed(8, 0, 1, Some(native), vec![1])),
             Some((vec![1], native))
         );
         assert!(defrag.feed(8, 1, 2, Some(native), vec![2]).is_none());
         assert_eq!(
-            defrag.feed(8, 0, 2, Some(native), vec![1]),
+            assembled(defrag.feed(8, 0, 2, Some(native), vec![1])),
             Some((vec![1, 2], native))
         );
     }
@@ -193,20 +234,20 @@ mod tests {
 
         assert!(defrag.feed(0, 0, 2, Some(PEER), vec![0]).is_none());
         assert_eq!(
-            defrag.feed(32_767, 0, 1, Some(PEER), vec![0]),
+            assembled(defrag.feed(32_767, 0, 1, Some(PEER), vec![0])),
             Some((vec![0], PEER))
         );
         assert_eq!(
-            defrag.feed(65_534, 0, 1, Some(PEER), vec![0]),
+            assembled(defrag.feed(65_534, 0, 1, Some(PEER), vec![0])),
             Some((vec![0], PEER))
         );
         assert_eq!(
-            defrag.feed(1, 0, 1, Some(PEER), vec![0]),
+            assembled(defrag.feed(1, 0, 1, Some(PEER), vec![0])),
             Some((vec![0], PEER))
         );
         assert!(defrag.feed(0, 0, 2, Some(PEER), vec![2]).is_none());
         assert_eq!(
-            defrag.feed(0, 1, 2, Some(PEER), vec![3]),
+            assembled(defrag.feed(0, 1, 2, Some(PEER), vec![3])),
             Some((vec![2, 3], PEER))
         );
     }
@@ -218,11 +259,11 @@ mod tests {
         assert!(defrag.feed(40_001, 0, 2, Some(PEER), vec![2]).is_none());
         assert!(defrag.feed(50_001, 1, 2, Some(PEER), vec![3]).is_none());
         assert_eq!(
-            defrag.feed(40_001, 1, 2, Some(PEER), vec![4]),
+            assembled(defrag.feed(40_001, 1, 2, Some(PEER), vec![4])),
             Some((vec![2, 4], PEER))
         );
         assert_eq!(
-            defrag.feed(50_001, 0, 2, Some(PEER), vec![5]),
+            assembled(defrag.feed(50_001, 0, 2, Some(PEER), vec![5])),
             Some((vec![5, 3], PEER))
         );
     }
@@ -235,11 +276,11 @@ mod tests {
         assert!(defrag.feed(0, 0, 2, Some(PEER), vec![3]).is_none());
         assert!(defrag.feed(65_500, 0, 2, Some(PEER), vec![4]).is_none());
         assert_eq!(
-            defrag.feed(0, 1, 2, Some(PEER), vec![5]),
+            assembled(defrag.feed(0, 1, 2, Some(PEER), vec![5])),
             Some((vec![3, 5], PEER))
         );
         assert_eq!(
-            defrag.feed(65_500, 1, 2, Some(PEER), vec![6]),
+            assembled(defrag.feed(65_500, 1, 2, Some(PEER), vec![6])),
             Some((vec![4, 6], PEER))
         );
     }
@@ -253,7 +294,7 @@ mod tests {
             Instant::now() - DEFRAG_MAX_AGE - Duration::from_secs(1);
         assert!(defrag.feed(7, 1, 2, Some(PEER), vec![3]).is_none());
         assert_eq!(
-            defrag.feed(7, 0, 2, Some(PEER), vec![2]),
+            assembled(defrag.feed(7, 0, 2, Some(PEER), vec![2])),
             Some((vec![2, 3], PEER))
         );
     }
@@ -266,7 +307,7 @@ mod tests {
         assert_eq!(defrag.latest_packet, Some((1 << 16) | 10));
         assert!(defrag.feed(11, 0, 2, Some(PEER), vec![2]).is_none());
         assert_eq!(
-            defrag.feed(11, 1, 2, Some(PEER), vec![3]),
+            assembled(defrag.feed(11, 1, 2, Some(PEER), vec![3])),
             Some((vec![2, 3], PEER))
         );
     }
@@ -288,7 +329,7 @@ mod tests {
         let after = &defrag.map[&key];
         assert_eq!((after.count, after.bytes, after.peer), (2, 2, Some(PEER)));
         assert_eq!(
-            defrag.feed(7, 2, 3, None, vec![3]),
+            assembled(defrag.feed(7, 2, 3, None, vec![3])),
             Some((vec![1, 2, 3], PEER))
         );
         assert!(!defrag.map.contains_key(&key));
@@ -298,7 +339,7 @@ mod tests {
         assert!(defrag.feed(7, 1, 2, None, vec![4]).is_none());
         assert_eq!(defrag.map[&key].peer, None);
         assert_eq!(
-            defrag.feed(7, 0, 2, Some(other), vec![3]),
+            assembled(defrag.feed(7, 0, 2, Some(other), vec![3])),
             Some((vec![3, 4], other))
         );
 
@@ -306,16 +347,16 @@ mod tests {
         assert!(defrag.feed(7, 1, 2, None, vec![4]).is_none());
         assert_eq!(defrag.map[&key].peer, None);
         assert_eq!(
-            defrag.feed(7, 0, 2, Some(other), vec![3]),
+            assembled(defrag.feed(7, 0, 2, Some(other), vec![3])),
             Some((vec![3, 4], other))
         );
         assert!(defrag.feed(7, 0, 2, Some(PEER), vec![1]).is_none());
         assert_eq!(
-            defrag.feed(7, 0, 1, Some(other), vec![]),
+            assembled(defrag.feed(7, 0, 1, Some(other), vec![])),
             Some((vec![], other))
         );
         assert_eq!(
-            defrag.feed(7, 1, 2, None, vec![2]),
+            assembled(defrag.feed(7, 1, 2, None, vec![2])),
             Some((vec![1, 2], PEER))
         );
     }
@@ -333,7 +374,7 @@ mod tests {
         assert!(defrag.feed(100, 1, 2, None, vec![2]).is_none());
         assert_eq!(defrag.map.len(), 1);
         assert_eq!(
-            defrag.feed(100, 0, 2, Some(PEER), vec![1]),
+            assembled(defrag.feed(100, 0, 2, Some(PEER), vec![1])),
             Some((vec![1, 2], PEER))
         );
     }
@@ -352,7 +393,7 @@ mod tests {
         assert!(!defrag.map.contains_key(&stale));
         assert!(defrag.map.contains_key(&(1 << 16)));
         assert_eq!(
-            defrag.feed(100, 1, 2, None, vec![2]),
+            assembled(defrag.feed(100, 1, 2, None, vec![2])),
             Some((vec![1, 2], PEER))
         );
     }
@@ -372,7 +413,7 @@ mod tests {
         let oldest = (1 << 16) | 5;
         defrag.map.get_mut(&oldest).unwrap().updated = Instant::now() - Duration::from_secs(5);
         assert_eq!(
-            defrag.feed(5, 1, 2, None, vec![2]),
+            assembled(defrag.feed(5, 1, 2, None, vec![2])),
             Some((vec![1, 2], PEER))
         );
         assert_eq!(defrag.map.len(), DEFRAG_MAX_PENDING - 1);
@@ -393,13 +434,13 @@ mod tests {
         assert!(defrag.feed(0, 0, 2, Some(PEER), vec![1]).is_none());
         for packet in [32_767, 65_534, 1] {
             assert_eq!(
-                defrag.feed(packet, 0, 1, Some(other), vec![]),
+                assembled(defrag.feed(packet, 0, 1, Some(other), vec![])),
                 Some((vec![], other))
             );
         }
         assert!(defrag.feed(0, 1, 2, None, vec![3]).is_none());
         assert_eq!(
-            defrag.feed(0, 0, 2, Some(other), vec![2]),
+            assembled(defrag.feed(0, 0, 2, Some(other), vec![2])),
             Some((vec![2, 3], other))
         );
     }

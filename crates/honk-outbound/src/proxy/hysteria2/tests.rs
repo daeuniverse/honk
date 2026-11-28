@@ -2,7 +2,7 @@ use super::wire::{
     AUTH_PADDING_MAX, AUTH_PADDING_MIN, FRAME_TYPE_TCP_REQUEST, HEADER_AUTH, HEADER_CC_RX,
     HEADER_PADDING, HEADER_UDP, MAX_ADDRESS_LENGTH, MAX_FIELD_SECTION, MAX_PADDING_LENGTH,
     STATUS_AUTH_OK, URL_HOST, URL_PATH, decode_udp_message, encode_tcp_request, encode_udp_message,
-    fragment_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
+    plan_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
 };
 use super::*;
 use crate::quic::{recv_read_exact as read_exact, testutil};
@@ -158,11 +158,15 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
     let config = testutil::server_config(&[b"h3"], true).unwrap();
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::from(obfs_password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::from(obfs_password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let runtime = quinn::default_runtime().unwrap();
     let endpoint = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
@@ -560,11 +564,15 @@ async fn test_salamander_receives_quic_go_initial_size() {
     let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::clone(&password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let payload = vec![0x5a; 1280];
     let packet = salamander_seal(&password, &payload);
@@ -591,11 +599,15 @@ async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
     let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
     let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
+    let socket = Arc::new(
+        Hy2UdpSocket::from_socket(
+            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+            Some(Arc::clone(&password)),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let destination = socket.local_addr().unwrap();
     let source = sender.local_addr().unwrap();
@@ -671,43 +683,43 @@ fn test_udp_message_codec_roundtrip() {
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.frag_id, 0);
-    assert_eq!(
-        msg.addr,
-        super::super::addr::SocksAddr::new("8.8.8.8:53".parse().unwrap(), None).unwrap()
-    );
-    assert_eq!(msg.data, b"payload");
+    let msg = msg.with_data(Bytes::from(pkt));
+    let peer = "8.8.8.8:53".parse().unwrap();
+    assert_eq!(msg.peer(None, peer), Some(peer));
+    assert_eq!(msg.into_payload().as_ref(), b"payload");
 }
 
 #[test]
 fn test_fragmentation_and_defrag() {
-    let data = vec![0xabu8; 3000];
-    let frags = fragment_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let data: Vec<u8> = (0..3000).map(|n| n as u8).collect();
+    let frags = plan_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
     assert_eq!(frags.len(), 3);
-    assert!(frags.iter().all(|f| f.len() <= 1200));
     // Every fragment repeats the full header (sing parity).
     let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
     let mut out = None;
-    for pkt in frags.iter().rev() {
-        let msg = decode_udp_message(pkt).unwrap();
-        let peer = "8.8.8.8:53".parse().unwrap();
-        assert_eq!(
-            msg.addr,
-            super::super::addr::SocksAddr::new(peer, None).unwrap()
-        );
+    let expected_peer = "8.8.8.8:53".parse().unwrap();
+    for pkt in frags.rev() {
+        assert!(pkt.len() <= 1200);
+        let msg = decode_udp_message(&pkt)
+            .unwrap()
+            .with_data(Bytes::from(pkt));
+        let peer = msg.peer(None, expected_peer);
+        assert_eq!(peer, Some(expected_peer));
         out = defrag
             .feed(
-                msg.packet_id,
-                msg.frag_id,
-                msg.frag_total,
-                Some(peer),
-                msg.data,
+                msg.message.packet_id,
+                msg.message.frag_id,
+                msg.message.frag_total,
+                peer,
+                msg.into_payload(),
             )
             .or(out);
     }
-    assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
-    );
+    let (payload, peer) = out.expect("reassembled payload");
+    let mut buf = [0; 3000];
+    assert_eq!(payload.copy_to(&mut buf), Some(data.len()));
+    assert_eq!(buf.as_slice(), data);
+    assert_eq!(peer, expected_peer);
 }
 
 #[test]
@@ -1539,14 +1551,14 @@ fn test_embedded_hop_spec_parity_with_share_link_parser() {
 
 #[test]
 fn test_hop_state_rotation() {
-    let mut hop = HopState::new(vec![], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([]), Duration::from_millis(10));
     assert_eq!(hop.port(8443), 8443);
 
-    let mut hop = HopState::new(vec![20000], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([20000]), Duration::from_millis(10));
     assert_eq!(hop.port(8443), 20000);
     assert_eq!(hop.port(8443), 20000);
 
-    let mut hop = HopState::new(vec![20000, 20001, 20002], Duration::from_millis(10));
+    let mut hop = HopState::new(Arc::from([20000, 20001, 20002]), Duration::from_millis(10));
     let mut seen = std::collections::HashSet::new();
     for _ in 0..10 {
         hop.last_hop = Instant::now() - Duration::from_secs(1);

@@ -148,7 +148,7 @@ Sets the QUIC UDP payload size from `mtu`. Takes an integer from 1200 to 65527. 
 
 By default, the send MTU starts at 1200 bytes and can grow through path MTU discovery. An explicit `mtu` sets both the initial UDP payload size and the upper bound for discovery. Setting `quic_disable_mtu_discovery` to `true` stops the client from sending path MTU probes.
 
-A value above 1252 enables GSO on regular sockets, excluding the Hysteria2 obfuscation and hopping socket. `HONK_QUIC_GSO=0` disables GSO.
+A value above 1252 enables GSO on supported sockets. `HONK_QUIC_GSO=0` disables GSO.
 
 In a share link, a malformed or out-of-range `mtu` is ignored rather than rejecting the link.
 

@@ -25,14 +25,17 @@ mod metrics;
 mod path_health;
 mod stream;
 
-use endpoint::clamp_quic_payload_size;
 use metrics::QuicClientConnectionMonitor;
 
-pub(crate) use endpoint::endpoint_config_with_mtu;
+pub(crate) use endpoint::{
+    MAX_QUIC_GSO_SEGMENTS, clamp_quic_payload_size, endpoint_config_with_mtu,
+};
 pub use endpoint::{
     client_endpoint, client_endpoint_with_mtu, client_endpoint_with_owner_and_tasks,
     marked_udp_socket,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use endpoint::{gso_transmit_segments, quic_gso_enabled};
 pub use metrics::{
     QuicConnectionMonitor, QuicStatsSnapshot, monitor_quic_connection, quic_stats_snapshot,
     record_quic_path_stall, record_quic_send_timeout,
