@@ -424,6 +424,38 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
 }
 
 #[test]
+fn catalog_uses_the_explicit_host_or_the_full_address_literal() {
+    let config = fixture();
+    let mut node = config.nodes[0].clone();
+    let alive = AliveDialerSet::new();
+    let secrets = ListenerSecrets::empty();
+    for (host, address, expected) in [
+        (
+            "explicit.example",
+            "other.example:443",
+            Some("explicit.example"),
+        ),
+        ("", "[2001:db8::1]:443", Some("2001:db8::1")),
+        ("", "2001:db8::1", Some("2001:db8::1")),
+        ("", "[::1]", Some("::1")),
+        ("", "fallback.example:443", Some("fallback.example")),
+        ("", "fallback.example", Some("fallback.example")),
+        ("", "", None),
+    ] {
+        node.host = host.into();
+        node.address = address.into();
+        node.port = 0;
+        let row = serde_json::to_value(node_row(&node, &config, &alive, vec![], &secrets)).unwrap();
+        assert_eq!(
+            row.get("server"),
+            Some(&json!(expected)),
+            "{host} / {address}"
+        );
+        assert_eq!(row.get("port"), Some(&Value::Null));
+    }
+}
+
+#[test]
 fn unknown_configured_stream_transport_is_null() {
     let mut config = fixture();
     let mut node =

@@ -154,6 +154,7 @@ impl ListenerSecrets {
                     "expression"
                         | "rule_expression"
                         | "domain"
+                        | "server"
                         | "pname"
                         | "src_mac"
                         | "outbound"
@@ -167,6 +168,7 @@ impl ListenerSecrets {
                         | "icon"
                         | "check_url"
                         | "final_outbound"
+                        | "exit"
                         | "from_upstream"
                         | "upstream"
                         | "file"
@@ -176,7 +178,7 @@ impl ListenerSecrets {
                         | "source_redacted"
                 ) {
                     self.mask_display(value)
-                } else if key == "chain"
+                } else if matches!(key.as_str(), "chain" | "hops")
                     && let Some(chain) = value.as_array_mut()
                 {
                     chain
@@ -220,6 +222,9 @@ mod tests {
             "next_cursor": "12345678-abcd-1234-abcd-123456789012:1",
             "network": "tcp",
             "chain": ["node-with-secret"],
+            "server": "with-secret.example",
+            "hops": ["node-with-secret", "exit-with-secret"],
+            "config": {"exit": "exit-with-secret"},
             "trace_status": "complete",
             "trace": {"status": "complete", "missing": [], "steps": [
                 {"chain": "traffic", "rule_id": "instance-1:2:rule:0", "expression": "pname(node-with-secret)"}
@@ -231,6 +236,9 @@ mod tests {
         assert_eq!(value["next_cursor"], original["next_cursor"]);
         assert_eq!(value["network"], "tcp");
         assert_eq!(value["chain"][0], "node-<redacted>");
+        assert_eq!(value["server"], "<redacted>.example");
+        assert_eq!(value["hops"], json!(["node-<redacted>", "exit-<redacted>"]));
+        assert_eq!(value["config"]["exit"], "exit-<redacted>");
         assert_eq!(value["trace"]["steps"][0]["chain"], "traffic");
         assert_eq!(value["trace"]["steps"][0]["rule_id"], "instance-1:2:rule:0");
         assert_eq!(value["trace_status"], "partial");

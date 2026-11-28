@@ -18,6 +18,8 @@ use axum::{
 use honk_config::{
     Config,
     group::{Group, GroupPolicy},
+    node::{Node, TlsOptions},
+    types::NodeProtocol,
 };
 use honk_outbound::{
     alive::{AliveDialerSet, HealthAverages, HealthObservation},
@@ -136,6 +138,10 @@ struct NodeRow<'a> {
     id: Uuid,
     name: Cow<'a, str>,
     protocol: &'static str,
+    server: Option<Cow<'a, str>>,
+    port: Option<u16>,
+    tls: Option<bool>,
+    hops: Option<Vec<Cow<'a, str>>>,
     stream_transport: Option<&'static str>,
     subscription_tag: Option<Cow<'a, str>>,
     provider_id: Option<ProviderId>,
@@ -151,6 +157,25 @@ pub(super) fn is_inline_node(node: &honk_config::node::Node) -> bool {
         )
 }
 
+fn node_server(node: &Node) -> Option<&str> {
+    let host = if node.host.is_empty() {
+        match node.address.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') || host.ends_with(']') => {
+                port.parse::<u16>().ok()?;
+                host
+            }
+            _ => &node.address,
+        }
+    } else {
+        &node.host
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty()).then_some(host)
+}
+
 fn node_row<'a>(
     node: &'a honk_config::node::Node,
     config: &'a Config,
@@ -158,10 +183,35 @@ fn node_row<'a>(
     group_ids: Vec<&'a String>,
     secrets: &ListenerSecrets,
 ) -> NodeRow<'a> {
+    let protocol = node.protocol();
+    let endpoint = |tls| {
+        (
+            node_server(node).map(|host| secrets.mask_borrowed(host)),
+            (node.port != 0).then_some(node.port),
+            Some(tls),
+        )
+    };
+    let (server, port, tls) = match protocol {
+        NodeProtocol::Direct | NodeProtocol::Block | NodeProtocol::Chain => (None, None, None),
+        NodeProtocol::Hysteria2
+        | NodeProtocol::Tuic
+        | NodeProtocol::Juicity
+        | NodeProtocol::AnyTLS => endpoint(true),
+        NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess => {
+            endpoint(node.tls().is_some_and(TlsOptions::is_secure))
+        }
+        NodeProtocol::SS | NodeProtocol::Socks5 | NodeProtocol::WireGuard => endpoint(false),
+    };
     NodeRow {
         id: node.id,
         name: secrets.mask_borrowed(&node.name),
-        protocol: node.protocol().as_str(),
+        protocol: protocol.as_str(),
+        server,
+        port,
+        tls,
+        hops: node
+            .chain_hops()
+            .map(|hops| hops.iter().map(|hop| secrets.mask_borrowed(hop)).collect()),
         stream_transport: node
             .transport()
             .and_then(|t| honk_config::options::vocab::xhttp_stream_transport(&t.transport).ok()),
@@ -452,6 +502,7 @@ fn group_value(
         "policy": { "kind": group.policy.as_str(), "native": group.policy.as_str() }
     });
     if !full {
+        result["exit"] = json!(group.exit);
         result["member_count"] = json!(manager.group_members(&group.name).count());
         result["selection"] =
             json!({ "tcp_member_id": tcp["member_id"], "udp_member_id": udp["member_id"] });
@@ -480,6 +531,7 @@ fn group_value(
     result["members"] = json!(members);
     result["config"] = json!({
         "default_member_id": default_id, "final_outbound": group.final_outbound,
+        "exit": group.exit,
         "check_url": check_url(group), "check_interval": group.check_interval.filter(|value| *value > 0),
         "tolerance": tolerance(group), "idle_timeout": group.idle_timeout,
         "interrupt_connections": interrupt_connections(group)

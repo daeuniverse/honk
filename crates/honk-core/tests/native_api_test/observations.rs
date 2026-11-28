@@ -383,6 +383,84 @@ async fn native_catalog_capabilities_and_recording_disable_are_honest() {
 }
 
 #[tokio::test]
+async fn catalog_reports_protocol_tls_endpoints_chain_hops_and_group_exit() {
+    use base64::Engine as _;
+    use honk_config::{group::Group, node::Node};
+
+    let vmess = format!(
+        "vmess://{}",
+        base64::engine::general_purpose::STANDARD.encode(
+            r#"{"v":"2","ps":"vmess","add":"proxy.example","port":443,"id":"b831381d-6324-4d53-ad4f-8cda48b30811","net":"tcp"}"#,
+        )
+    );
+    let physical = [
+        ("hy2://p@proxy.example:443#hy2", true),
+        ("tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@proxy.example:443#tuic", true),
+        ("juicity://b831381d-6324-4d53-ad4f-8cda48b30811:p@proxy.example:443#juicity", true),
+        ("anytls://p@proxy.example:443#anytls", true),
+        ("vless://b831381d-6324-4d53-ad4f-8cda48b30811@proxy.example:443?security=tls#tls", true),
+        ("vless://b831381d-6324-4d53-ad4f-8cda48b30811@proxy.example:443?security=reality&pbk=jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc#reality", true),
+        ("vless://b831381d-6324-4d53-ad4f-8cda48b30811@proxy.example:443?security=none#plain", false),
+        (vmess.as_str(), false),
+        ("ss://YWVzLTEyOC1nY206cGFzcw@proxy.example:443#ss", false),
+        ("wireguard://AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=@proxy.example:443/?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI%3D&address=10.0.0.2/32#wg", false),
+    ].map(|(link, tls)| (Node::from_share_link(link).unwrap(), tls));
+    let app = TestApp::new(|config| {
+        let front = Node::from_share_link("socks5://[2001:db8::1]:1080#front").unwrap();
+        let mut exit = Node::from_share_link("trojan://p@[2001:db8::2]:8443").unwrap();
+        exit.name = format!("exit-{SECRET}");
+        exit.host = "2001:db8::2".into();
+        exit.id = exit.derive_id();
+        config.groups.push(Group {
+            name: "via-exit".into(),
+            nodes: vec![front.id],
+            exit: Some(exit.name.clone()),
+            ..Default::default()
+        });
+        let chain = Node::chain("two-hop", vec![front.name.clone(), exit.name.clone()]);
+        config.nodes.extend([front, exit, chain]);
+        config
+            .nodes
+            .extend(physical.iter().map(|(node, _)| node.clone()));
+    })
+    .await;
+
+    let list = response_json(app.get("/api/v1/nodes").send().await.unwrap()).await;
+    let rows = list["nodes"].as_array().unwrap();
+    let check_node = async |name: &str, expected: Value| {
+        let row = rows.iter().find(|row| row["name"] == name).unwrap();
+        let fields = ["server", "port", "tls", "hops"].map(|key| row.get(key).unwrap());
+        assert_eq!(json!(fields), expected, "{name}");
+        let path = format!("/api/v1/nodes/{}", row["id"].as_str().unwrap());
+        let detail = response_json(app.get(&path).send().await.unwrap()).await;
+        assert_eq!(&detail, row);
+    };
+    for (node, tls) in &physical {
+        check_node(&node.name, json!(["proxy.example", 443, tls, null])).await;
+    }
+    check_node("front", json!(["2001:db8::1", 1080, false, null])).await;
+    check_node("exit-<redacted>", json!(["2001:db8::2", 8443, true, null])).await;
+    for name in ["direct", "block"] {
+        check_node(name, json!([null, null, null, null])).await;
+    }
+    check_node(
+        "two-hop",
+        json!([null, null, null, ["front", "exit-<redacted>"]]),
+    )
+    .await;
+
+    let groups = response_json(app.get("/api/v1/groups").send().await.unwrap()).await;
+    let group = &groups[0];
+    assert_eq!(group["exit"], "exit-<redacted>");
+    let path = format!("/api/v1/groups/{}", group["id"].as_str().unwrap());
+    for path in [&path, &format!("{path}/config")] {
+        let detail = response_json(app.get(path).send().await.unwrap()).await;
+        assert_eq!(detail["config"]["exit"], group["exit"]);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_catalog_masks_listener_secrets_without_changing_membership_or_cursors() {
     use honk_config::{group::Group, node::Node, subscription::Subscription};
     use honk_core::stats::OutboundKind;
@@ -395,7 +473,7 @@ async fn native_catalog_masks_listener_secrets_without_changing_membership_or_cu
         ..Default::default()
     };
     let mut nodes: Vec<_> = (1080..1083)
-        .map(|port| Node::from_share_link(&format!("socks5://127.0.0.1:{port}")).unwrap())
+        .map(|port| Node::from_share_link(&format!("socks5://{display}.example:{port}")).unwrap())
         .collect();
     nodes.sort_unstable_by_key(|node| node.id);
     for (index, node) in nodes.iter_mut().enumerate() {
@@ -471,6 +549,7 @@ async fn native_catalog_masks_listener_secrets_without_changing_membership_or_cu
     clean(&first);
     assert_eq!(first["nodes"][0]["id"], nodes[0].id.to_string());
     assert_eq!(first["nodes"][0]["name"], "node-0-<redacted>-<redacted>");
+    assert_eq!(first["nodes"][0]["server"], "<redacted>-<redacted>.example");
     assert_eq!(
         first["nodes"][0]["subscription_tag"],
         "provider-<redacted>-<redacted>"

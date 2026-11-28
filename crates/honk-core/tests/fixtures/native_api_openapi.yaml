@@ -9552,6 +9552,10 @@ components:
         - id
         - name
         - protocol
+        - server
+        - port
+        - tls
+        - hops
         - subscription_tag
         - group_ids
         - health
@@ -9566,6 +9570,21 @@ components:
           type:
             - string
             - 'null'
+        server:
+          type: [string, 'null']
+          description: Configured endpoint hostname or unbracketed IP literal.
+        port:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 65535
+        tls:
+          type: [boolean, 'null']
+          description: Whether the protocol uses TLS or REALITY. Null for built-ins and chains.
+        hops:
+          type: [array, 'null']
+          items:
+            type: string
+          description: Configured chain hop names in entry-to-exit order.
         stream_transport:
           type:
             - string
@@ -10209,6 +10228,7 @@ components:
       required:
         - default_member_id
         - final_outbound
+        - exit
         - check_url
         - check_interval
         - tolerance
@@ -10228,6 +10248,9 @@ components:
           type:
             - string
             - 'null'
+        exit:
+          type: [string, 'null']
+          description: Name of the group's configured exit node.
         check_url:
           description: The one health-check URL. Engines probe this URL only; there is no list of URLs. The value read back may be masked, so it is a MaskedHttpUrl rather than a SafeHttpUrl.
           oneOf:
@@ -10444,6 +10467,7 @@ components:
         - icon
         - config_revision
         - policy
+        - exit
         - member_count
         - selection
       properties:
@@ -10465,6 +10489,8 @@ components:
           description: Same opaque configuration revision as Group.config_revision; preserve without numeric parsing.
         policy:
           $ref: '#/components/schemas/GroupPolicy'
+        exit:
+          $ref: '#/components/schemas/GroupConfig/properties/exit'
         member_count:
           type: integer
           minimum: 0

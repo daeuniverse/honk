@@ -193,6 +193,7 @@ async fn group_config_document_carries_the_etag_that_patch_compares() {
         document,
         json!({"policy": detail["policy"], "config": detail["config"]})
     );
+    assert_eq!(document["config"].get("exit"), Some(&Value::Null));
     let body = json!([{"op":"replace","path":"/config/final_outbound","value":"block"}]);
     let legacy = fixture
         .request(Method::PATCH, &path)
