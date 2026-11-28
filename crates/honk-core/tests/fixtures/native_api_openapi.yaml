@@ -6680,6 +6680,35 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /api/v1/x-honk/nodes/{node_id}/share-link:
+    parameters:
+      - $ref: '#/components/parameters/NodeId'
+    get:
+      operationId: getHonkNodeShareLink
+      tags: [Nodes]
+      summary: Export one accepted node as a credential-bearing share URI
+      description: Virtual nodes and settings the import dialect cannot preserve return 422. Listener secrets in display names are masked; secrets in dial parameters prevent export.
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: A share link for the accepted dial configuration
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [link]
+                properties:
+                  link: {type: string, minLength: 1}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
   /api/v1/x-honk/providers/{provider_id}:
     patch:
       operationId: editHonkProvider
@@ -7610,6 +7639,12 @@ components:
             - operations
             - geodata
           properties:
+            x-honk:
+              type: object
+              required: [node_share_link]
+              properties:
+                node_share_link:
+                  const: /api/v1/x-honk/nodes/{node_id}/share-link
             version:
               type: string
               const: /api/v1/version
@@ -7880,6 +7915,12 @@ components:
               additionalProperties:
                 $ref: '#/components/schemas/AvailableResource'
           properties:
+            x-honk:
+              type: object
+              properties:
+                node_share_link:
+                  $ref: '#/components/schemas/AvailableResource'
+                  description: The engine can export a share link for a representable node.
             config:
               type: object
               required:

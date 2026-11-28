@@ -533,6 +533,130 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
 }
 
 #[tokio::test]
+async fn node_share_link_matches_node_and_refuses_virtual_nodes() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use honk_config::node::Node;
+
+    const CLASH: &str = "share+\"%:token";
+    let good = Node::from_share_link("socks5://u%3A:p%25%40@[2001:db8::1]:1080#正常节点").unwrap();
+    let vmess = |name: &str, sni: &str| {
+        Node::from_share_link(&format!("vmess://{}", STANDARD.encode(json!({
+        "add":"peer.example", "port":8443, "id":"b831381d-6324-4d53-ad4f-8cda48b30811", "net":"ws", "path":"/t", "tls":"tls", "sni":sni, "ps":name
+    }).to_string()))).unwrap()
+    };
+    let masked = vmess(&format!("node-{SECRET}"), "clean.example");
+    let forbidden = [
+        vmess("sensitive-vmess", CLASH),
+        Node::from_share_link(&format!(
+            "ss://{}@ss.example:443#sensitive-ss",
+            STANDARD.encode(format!("aes-128-gcm:{SECRET}"))
+        ))
+        .unwrap(),
+        Node::from_share_link("anytls://share%2B%22%25%3Atoken@any.example:443#sensitive-uri")
+            .unwrap(),
+    ];
+    let mut headers =
+        Node::from_share_link("trojan://PRIVATE-pw@bad.example:443?type=ws#ws-headers").unwrap();
+    headers
+        .transport_mut()
+        .unwrap()
+        .ws_headers
+        .insert("x-custom".into(), "PRIVATE".into());
+    headers.id = headers.derive_id();
+    let chain = Node::chain_from_nodes("two-hop", &[&good, &headers]).unwrap();
+    let app = TestApp::new(|config| {
+        config.experimental.clash_api.secret = CLASH.into();
+        config
+            .nodes
+            .extend([good.clone(), masked.clone(), headers.clone(), chain.clone()]);
+        config.nodes.extend(forbidden.iter().cloned());
+    })
+    .await;
+    let path = |id| format!("/api/v1/x-honk/nodes/{id}/share-link");
+    for (expected, name) in [(&good, good.name.as_str()), (&masked, "node-<redacted>")] {
+        let result = response_json(app.get(&path(expected.id)).send().await.unwrap()).await;
+        let link = result["link"].as_str().unwrap();
+        assert!(!link.contains(SECRET) && !link.contains(CLASH));
+        let actual = Node::from_share_link(link).unwrap();
+        assert_eq!(actual.name, name);
+        assert_eq!(actual.outbound, expected.outbound);
+        assert_eq!(actual.derive_id(), expected.derive_id());
+    }
+    for node in forbidden {
+        let res = app.get(&path(node.id)).send().await.unwrap();
+        error_response_details(
+            res,
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            json!({"reason":"listener_secret_in_content"}),
+        )
+        .await;
+    }
+    for id in [
+        Config::builtin_direct_node().id,
+        Config::builtin_block_node().id,
+        chain.id,
+        headers.id,
+    ] {
+        error_response(
+            app.get(&path(id)).send().await.unwrap(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+    }
+    for id in ["not-a-uuid", "00000000-0000-0000-0000-000000000000"] {
+        error_response(
+            app.get(&format!("/api/v1/x-honk/nodes/{id}/share-link"))
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+        )
+        .await;
+    }
+    let url = app.url(&path(good.id));
+    error_response(
+        app.get(&format!("{}?extra=PRIVATE", path(good.id)))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    error_response(
+        app.client.get(&url).send().await.unwrap(),
+        StatusCode::UNAUTHORIZED,
+        "authentication_required",
+    )
+    .await;
+    let head = app
+        .client
+        .head(&url)
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    api_headers(&head);
+    assert!(head.bytes().await.unwrap().is_empty());
+    error_response(
+        app.client
+            .post(&url)
+            .bearer_auth(SECRET)
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+    )
+    .await;
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn catalog_reports_protocol_tls_endpoints_chain_hops_and_group_exit() {
     use base64::Engine as _;
     use honk_config::{group::Group, node::Node};

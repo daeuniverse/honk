@@ -315,6 +315,25 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            "/api/v1/x-honk/nodes/{node_id}/share-link",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        let node_id = uri
+                            .path()
+                            .rsplit('/')
+                            .nth(1)
+                            .expect("matched node share path");
+                        respond(
+                            catalog::node_share_link(&state, node_id, &uri, &id).await,
+                            id,
+                        )
+                    },
+                ),
+                &["GET"],
+            ),
+        )
+        .route(
             "/api/v1/providers",
             resource(
                 get(

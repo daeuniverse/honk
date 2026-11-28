@@ -419,6 +419,82 @@ pub(super) async fn node(
         })
 }
 
+#[derive(serde::Serialize)]
+struct ShareLink {
+    link: String,
+}
+
+pub(super) async fn node_share_link(
+    state: &NativeState,
+    node_id: &str,
+    uri: &Uri,
+    id: &RequestId,
+) -> Result<Response, ApiError> {
+    parse_query(uri, &[], id)?;
+    let (config, secrets) = {
+        let config = state.config.read().await;
+        (Arc::clone(&config), listener_secrets(state))
+    };
+    let node = Uuid::parse_str(node_id)
+        .ok()
+        .and_then(|id| config.nodes.iter().find(|node| node.id == id))
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::ResourceNotFound,
+                "Node not found",
+                id,
+            )
+        })?;
+    let mut node = Cow::Borrowed(node);
+    if let Cow::Owned(name) = secrets.mask_borrowed(&node.name) {
+        node.to_mut().name = name;
+    }
+    let link = node.to_share_link().map_err(|_| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::UnsupportedValue,
+            "Node cannot be represented by a share link",
+            id,
+        )
+    })?;
+    if share_link_contains_secret(&link, &secrets) {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            ErrorCode::PermissionDenied,
+            "Share link contains a protected listener secret",
+            id,
+        )
+        .with_reason(super::types::WriteRefusal::ListenerSecretInContent));
+    }
+    Ok(Json(ShareLink { link }).into_response())
+}
+
+fn share_link_contains_secret(link: &str, secrets: &ListenerSecrets) -> bool {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    if secrets.contains(link)
+        || secrets.contains(&percent_encoding::percent_decode_str(link).decode_utf8_lossy())
+    {
+        return true;
+    }
+    // Base64 is reversible: inspect the inner credentials, JSON, or Shadowrocket authority too.
+    let (engine, payload) = if let Some(ss) = link.strip_prefix("ss://") {
+        (&URL_SAFE_NO_PAD, ss.split('@').next().unwrap())
+    } else if let Some(vmess) = link.strip_prefix("vmess://") {
+        (&STANDARD, vmess.split(['?', '#']).next().unwrap())
+    } else {
+        return false;
+    };
+    engine
+        .decode(payload)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_none_or(|plain| secrets.contains(&plain))
+}
+
 fn listener_secrets(state: &NativeState) -> Arc<ListenerSecrets> {
     state.observation.configuration.current_secrets()
 }
