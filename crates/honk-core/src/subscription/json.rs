@@ -4,9 +4,9 @@
 use honk_config::node::Node;
 use serde_yaml::{Mapping, Value};
 
-use super::IndexedOutcome;
 #[cfg(test)]
 use super::IndexedOutcomeKind;
+use super::{IndexedOutcome, SubscriptionFormat};
 
 mod sing_box;
 
@@ -39,7 +39,7 @@ pub(super) fn emit_json_subscription(
     value: Value,
     subscription_id: Option<uuid::Uuid>,
     mut emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     match value {
         Value::Sequence(servers) => parse_entries(
             servers,
@@ -47,7 +47,8 @@ pub(super) fn emit_json_subscription(
             normalize_sip008,
             "servers",
             &mut emit,
-        ),
+        )
+        .map(|()| SubscriptionFormat::Sip008),
         Value::Mapping(mut root) => {
             let outbounds = root.remove("outbounds");
             let endpoints = root.remove("endpoints");
@@ -70,7 +71,8 @@ pub(super) fn emit_json_subscription(
                     normalize_sip008,
                     "servers",
                     &mut emit,
-                );
+                )
+                .map(|()| SubscriptionFormat::Sip008);
             }
             if outbounds.is_none() && endpoints.is_none() {
                 anyhow::bail!("unsupported JSON subscription wrapper");
@@ -92,7 +94,7 @@ pub(super) fn emit_json_subscription(
                     )?;
                 }
             }
-            Ok(())
+            Ok(SubscriptionFormat::SingBox)
         }
         _ => anyhow::bail!("JSON subscription root must be an object or array"),
     }

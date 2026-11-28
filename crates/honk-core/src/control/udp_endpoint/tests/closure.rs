@@ -27,6 +27,7 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: Instant::now(),
+        started_at: std::time::SystemTime::now(),
         domain: None,
         network: "udp",
         process: None,

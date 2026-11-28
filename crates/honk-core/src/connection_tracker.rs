@@ -6,7 +6,7 @@
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::watch;
@@ -219,6 +219,7 @@ pub struct ConnectionEntry {
     pub upload: Arc<AtomicU64>,
     pub download: Arc<AtomicU64>,
     pub start_time: Instant,
+    pub started_at: SystemTime,
     pub domain: Option<String>,
     pub network: &'static str,
     /// Originating process name for locally-generated flows (cgroup cookie
@@ -600,6 +601,7 @@ mod tests {
                 upload: Arc::new(AtomicU64::new(0)),
                 download: Arc::new(AtomicU64::new(0)),
                 start_time: Instant::now(),
+                started_at: SystemTime::now(),
                 domain: None,
                 network: "tcp",
                 process: None,

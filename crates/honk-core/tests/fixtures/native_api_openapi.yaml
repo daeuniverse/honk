@@ -8480,7 +8480,11 @@ components:
           required:
             - writable
             - loaded_at
+            - parent_source_id
           properties:
+            parent_source_id:
+              type: [string, 'null']
+              description: ID of the including source in this snapshot. Null for the main source.
             writable:
               type: boolean
               description: |
@@ -9640,6 +9644,8 @@ components:
         - name
         - kind
         - url_redacted
+        - format
+        - user_agent
         - node_count
         - updated_at
         - expires_at
@@ -9666,6 +9672,12 @@ components:
             - 'null'
           minLength: 1
           description: The configured source URL as written, with only listener-secret values masked; subscription credentials in it are returned. Null for file/inline sources. The wire name is kept for compatibility.
+        format:
+          enum: [clash, sing_box, sip008, uri, records, null]
+          description: Format of the last accepted subscription body, including a restored cached body.
+        user_agent:
+          type: [string, 'null']
+          description: Effective subscription User-Agent with listener secrets masked. Null for inline nodes.
         node_count:
           $ref: '#/components/schemas/SafeUInt'
         updated_at:
@@ -9929,9 +9941,13 @@ components:
       required:
         - observed_at
         - assets
+        - updating
       properties:
         observed_at:
           $ref: '#/components/schemas/Timestamp'
+        updating:
+          type: boolean
+          description: Whether a manual or scheduled geodata update is pending or running.
         assets:
           type: array
           items:

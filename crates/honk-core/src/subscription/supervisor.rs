@@ -8,7 +8,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use super::route::FetchFailure;
-use super::{SubscriptionManager, SubscriptionStore, SubscriptionUserinfo};
+use super::{
+    ParsedSubscription, SubscriptionFormat, SubscriptionManager, SubscriptionStore,
+    SubscriptionUserinfo,
+};
 use crate::control::ControlCommand;
 use crate::control::ReloadOutcome;
 use schedule::{Provider, ProviderSchedule};
@@ -29,6 +32,7 @@ pub(crate) struct SubscriptionMergeReply {
 #[derive(Clone, Default)]
 pub(crate) struct ProviderLoad {
     pub(crate) updated_at: Option<SystemTime>,
+    pub(crate) format: Option<SubscriptionFormat>,
     pub(crate) userinfo: SubscriptionUserinfo,
     pub(crate) cached: bool,
     pub(crate) error: Option<&'static str>,
@@ -231,7 +235,7 @@ pub(crate) fn drop_nodes_published_elsewhere(
 
 struct FetchCompletion {
     authorized: AuthorizedSubscription,
-    result: Option<anyhow::Result<(Vec<Node>, SubscriptionUserinfo)>>,
+    result: Option<anyhow::Result<(ParsedSubscription, SubscriptionUserinfo)>>,
     diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
 }
 
@@ -252,7 +256,7 @@ async fn fetch_once(
         }
     };
     let result = match fetched {
-        Some(Ok((nodes, content, userinfo))) => {
+        Some(Ok((parsed, content, userinfo))) => {
             // Once a blocking cache write starts, its owner must join it even on pause/shutdown.
             SubscriptionManager::persist_content(
                 &authorized.subscription,
@@ -262,7 +266,7 @@ async fn fetch_once(
                 0,
             )
             .await;
-            Some(Ok((nodes, userinfo)))
+            Some(Ok((parsed, userinfo)))
         }
         Some(Err(error)) => Some(Err(error)),
         None => None,
@@ -277,6 +281,7 @@ async fn fetch_once(
 struct Flight {
     authorized: AuthorizedSubscription,
     userinfo: SubscriptionUserinfo,
+    format: Option<SubscriptionFormat>,
     failure: Option<FetchFailure>,
     #[cfg(feature = "native-api")]
     operation: Option<Box<dyn RefreshReport>>,
@@ -331,6 +336,7 @@ impl SupervisorState {
             Flight {
                 authorized: provider.authorized.clone(),
                 userinfo: SubscriptionUserinfo::default(),
+                format: None,
                 failure: None,
                 #[cfg(feature = "native-api")]
                 operation: None,
@@ -457,6 +463,7 @@ impl SupervisorState {
                 );
                 observed.load.updated_at = Some(SystemTime::now());
                 observed.load.userinfo = flight.userinfo;
+                observed.load.format = flight.format;
                 observed.load.cached = false;
                 observed.load.error =
                     matches!(reply.outcome, ReloadOutcome::CommittedDegraded { .. })
@@ -482,6 +489,7 @@ impl SupervisorState {
                 fallback = ProviderLoad {
                     updated_at: Some(SystemTime::now()),
                     userinfo: flight.userinfo,
+                    format: flight.format,
                     cached: false,
                     error: matches!(reply.outcome, ReloadOutcome::CommittedDegraded { .. })
                         .then_some("publication_degraded"),
@@ -518,8 +526,10 @@ impl SupervisorState {
     fn fetched(&mut self, completion: FetchCompletion, command_tx: &mpsc::Sender<ControlCommand>) {
         let id = completion.authorized.subscription.id;
         match completion.result {
-            Some(Ok((nodes, userinfo))) => {
-                self.flights.get_mut(&id).unwrap().userinfo = userinfo;
+            Some(Ok((ParsedSubscription { nodes, format }, userinfo))) => {
+                let flight = self.flights.get_mut(&id).unwrap();
+                flight.userinfo = userinfo;
+                flight.format = Some(format);
                 let command_tx = command_tx.clone();
                 let task = self.publications.spawn(async move {
                     let (result, wait) = oneshot::channel();
@@ -600,6 +610,7 @@ impl SupervisorState {
             Flight {
                 authorized: provider.authorized.clone(),
                 userinfo: SubscriptionUserinfo::default(),
+                format: None,
                 failure: None,
                 operation: Some(operation),
             },

@@ -213,10 +213,12 @@ async fn invalid_later_asset_never_replaces_either_file() {
 async fn disconnect_and_replay_keep_one_inflight_owner() {
     let mut server = AssetServer::new(geosite("new.example"), geoip(203), true).await;
     let fixture = fixture(server.address, false).await;
+    assert_eq!(fixture.get(GEO).await["updating"], false);
     let mut stream = TcpStream::connect(fixture.addr).await.unwrap();
     stream.write_all(format!("POST {UPDATE} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {SECRET}\r\nIdempotency-Key: disconnect\r\nContent-Length: 0\r\n\r\n", fixture.addr).as_bytes()).await.unwrap();
     timeout(WAIT, &mut server.entered).await.unwrap().unwrap();
     drop(stream);
+    assert_eq!(fixture.get(GEO).await["updating"], true);
     let replay = accepted(
         fixture
             .request(Method::POST, UPDATE)
@@ -251,6 +253,8 @@ async fn disconnect_and_replay_keep_one_inflight_owner() {
     server.release.take().unwrap().send(()).unwrap();
     let terminal = fixture.terminal(&replay).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
+    assert_eq!(terminal["result"]["updating"], false);
+    assert_eq!(fixture.get(GEO).await["updating"], false);
     assert_eq!(server.requests.load(Ordering::SeqCst), 2);
     fixture.shutdown().await;
     server.close().await;

@@ -1065,6 +1065,7 @@ impl ControlPlaneHandle {
                         upload,
                         download,
                         start_time: std::time::Instant::now(),
+                        started_at: std::time::SystemTime::now(),
                         domain: quic_domain.clone(),
                         network: "udp",
                         process: match packet_input {

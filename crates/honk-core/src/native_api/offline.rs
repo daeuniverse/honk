@@ -163,10 +163,16 @@ fn capture_inner(
     .map_err(|cause| dependency_error(source, "config", cause))?;
     config.append_diagnostics(source.clone(), diagnostics);
     config.validate_detailed().map_err(|mut error| {
-        error.diagnostic.source = validated_subscription(&config, &error)
-            .and_then(|subscription| declaring_source(&sources, subscription))
-            .unwrap_or(source)
-            .clone();
+        let origin = &error.diagnostic.source;
+        if !source.same_table(origin)
+            && origin.sources().metadata()[origin.index()].path.is_none()
+            && error.diagnostic.line.is_none()
+            && error.diagnostic.span.is_none()
+            && let Some(declared) = validated_subscription(&config, &error)
+                .and_then(|subscription| declaring_source(&sources, subscription))
+        {
+            error.diagnostic.source = declared.clone();
+        }
         error
     })?;
     crate::subscription::validate_subscription_ids(&config.subscriptions).map_err(|_| {
@@ -253,12 +259,7 @@ fn capture_inner(
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
     crate::control::reload::rebase_subscription_nodes(active, &mut config);
-    let config = config
-        .assemble(honk_config::parser::resolve_group_filters)
-        .map_err(|mut error| {
-            error.diagnostic.source = source.clone();
-            error
-        })?;
+    let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 
     let dns_requirements = DnsRouter::geo_requirements(&config.dns);
     let requirements = GeoRequirements::for_forwarding(&config).union(&dns_requirements);
@@ -408,11 +409,19 @@ fn declaring_source<'a>(
     sources: &'a [SourceSnapshot],
     subscription: &honk_config::subscription::Subscription,
 ) -> Option<&'a SourceRef> {
-    let index = subscription.source.as_ref()?.0.index();
+    let declared = &subscription.source.as_ref()?.0;
+    if let Some(snapshot) = sources
+        .iter()
+        .find(|snapshot| snapshot.source.same_source(declared))
+    {
+        return Some(&snapshot.source);
+    }
+    let metadata = declared.sources().metadata();
+    let path = metadata[declared.index()].path.as_ref()?;
     sources
         .iter()
+        .find(|snapshot| &snapshot.path == path)
         .map(|snapshot| &snapshot.source)
-        .find(|source| source.index() == index)
 }
 
 fn error(

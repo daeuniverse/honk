@@ -81,10 +81,7 @@ fn dns_error(
         SettingPath::new("dns").field(field),
         message,
     );
-    let (line, column) = text.source.location(text.span.start);
-    error.diagnostic.line = Some(line);
-    error.diagnostic.span = Some(text.span.start..text.span.end);
-    error.diagnostic.byte_column = Some(column);
+    text.source.locate(&mut error.diagnostic, text.span);
     error
 }
 

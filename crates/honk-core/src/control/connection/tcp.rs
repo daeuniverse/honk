@@ -1098,6 +1098,7 @@ impl ControlPlaneHandle {
                                 upload: conn_upload.clone(),
                                 download: conn_download.clone(),
                                 start_time: std::time::Instant::now(),
+                                started_at: std::time::SystemTime::now(),
                                 domain: target_domain.clone(),
                                 network: "tcp",
                                 process: match packet_input {

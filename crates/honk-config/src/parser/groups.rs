@@ -184,7 +184,7 @@ fn group_scalar_error(
             .field(field),
         message,
     );
-    error.diagnostic.line = Some(value.source.location(value.span.start).0);
+    value.source.locate(&mut error.diagnostic, value.span);
     error
 }
 

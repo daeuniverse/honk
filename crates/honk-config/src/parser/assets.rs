@@ -271,7 +271,6 @@ fn conflict(
     field: &'static str,
     message: &'static str,
 ) -> DetailedConfigError {
-    let (line, column) = value.source.location(value.span.start);
     let mut error = DetailedConfigError::new(
         ErrorCategory::Parse,
         "conflicting-assets-setting",
@@ -280,8 +279,6 @@ fn conflict(
         message,
     );
     error.diagnostic.value = SafeValue::Fields(vec![key, field]);
-    error.diagnostic.line = Some(line);
-    error.diagnostic.span = Some(value.span.start..value.span.end);
-    error.diagnostic.byte_column = Some(column);
+    value.source.locate(&mut error.diagnostic, value.span);
     error
 }

@@ -546,6 +546,7 @@ fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> Co
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: observed,
+        started_at: SystemTime::UNIX_EPOCH + Duration::from_secs(42),
         domain: None,
         network,
         process: None,

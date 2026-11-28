@@ -17,10 +17,7 @@ impl SupervisorState {
                 continue;
             };
             let mut diagnostics = Vec::new();
-            match store
-                .load_nodes_with_diagnostics(subscription, &mut diagnostics)
-                .await
-            {
+            match store.load_parsed(subscription, &mut diagnostics).await {
                 Ok(Some(nodes)) => {
                     honk_config::diagnostic::report_detailed_diagnostics(&diagnostics);
                     let Some(count) = self.add_startup_nodes(
@@ -169,10 +166,11 @@ impl SupervisorState {
         current: &mut Vec<Node>,
         subscriptions: &[Subscription],
         subscription: &Subscription,
-        mut nodes: Vec<Node>,
+        parsed: ParsedSubscription,
         cached: bool,
         userinfo: SubscriptionUserinfo,
     ) -> Option<usize> {
+        let ParsedSubscription { mut nodes, format } = parsed;
         super::drop_nodes_published_elsewhere(current, subscriptions, subscription.id, &mut nodes);
         let mut ids: HashSet<_> = current
             .iter()
@@ -203,6 +201,7 @@ impl SupervisorState {
         *load = ProviderLoad {
             updated_at: Some(SystemTime::now()),
             userinfo,
+            format: Some(format),
             cached,
             error: None,
             rejection: None,

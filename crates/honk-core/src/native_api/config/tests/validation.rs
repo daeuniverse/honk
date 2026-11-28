@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn config_sources_report_the_direct_parent_only_in_the_listing() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace(" 'locked.dae'\n", "");
+        files.insert("editable.dae", "include { 'locked.dae' }\n".into());
+    })
+    .await;
+    let config = fixture.get(CONFIG).await;
+    let main = source(&config, &fixture.originals["main.dae"]);
+    let child = source(&config, &fixture.originals["editable.dae"]);
+    let leaf = source(&config, &fixture.originals["locked.dae"]);
+    assert_eq!(main.get("parent_source_id"), Some(&Value::Null));
+    assert_eq!(child["parent_source_id"], main["id"]);
+    assert_eq!(leaf["parent_source_id"], child["id"]);
+    assert!(
+        fixture
+            .get(&source_path(leaf))
+            .await
+            .get("parent_source_id")
+            .is_none()
+    );
+    fixture.shutdown().await;
+}
+
+#[test]
+fn diagnostic_spans_use_original_utf8_bytes_and_exclusive_end_positions() {
+    use honk_config::diagnostic::{DetailedDiagnostic, SafeValue, SettingPath};
+
+    let path = PathBuf::from("source.dae");
+    let text = "#猫\r\n#é\r\nglobal {}\r\n";
+    let loaded = honk_config::parser::parse_dae_sources(
+        &[(path.clone(), Arc::from(text))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let ids = HashMap::from([(path, "original".to_owned())]);
+    let mut diag = DetailedDiagnostic::warning(
+        "test",
+        loaded.sources[0].source.clone(),
+        SettingPath::new("config"),
+        SafeValue::Redacted,
+        "test",
+    );
+    diag.entry_index = Some(99);
+    let project =
+        |d: &DetailedDiagnostic| super::super::project_diagnostic(d, &loaded.sources, &ids, None);
+    for (start, end, coords) in [
+        (1, 9, [1, 2, 2, 4]),
+        (9, 9, [2, 4, 2, 4]),
+        (text.len(), text.len(), [4, 1, 4, 1]),
+    ] {
+        diag.span = Some(start..end);
+        let row = project(&diag);
+        let [sl, sc, el, ec] = coords;
+        assert_eq!(
+            row["span"],
+            json!({"start_line":sl,"start_column":sc,"end_line":el,"end_column":ec})
+        );
+        assert_eq!((&row["line"], &row["column"]), (&json!(sl), &json!(sc)));
+    }
+    for (start, end) in [(9, 1), (0, text.len() + 1)] {
+        diag.span = Some(start..end);
+        let row = project(&diag);
+        assert!(row["span"].is_null() && row["line"].is_null() && row["column"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn validation_is_offline_readonly_and_distinguishes_syntax_from_full_admission() {
     let fixture = Fixture::new(Access::Admin, false).await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -280,7 +349,7 @@ async fn failed_reload_reports_the_diagnostics_of_the_file_on_disk() {
     let before = fixture.get(CONFIG).await;
     std::fs::write(
         fixture.path("locked.dae"),
-        "group {\n  broken {\n    policy: honk\n  }\n}\n",
+        "group {\r\n  broken {\r\n\u{3000}policy: honk\r\n  }\r\n}\r\n",
     )
     .unwrap();
     let operation = accepted(fixture.request(Method::POST, RELOAD).send().await.unwrap()).await;
@@ -293,6 +362,11 @@ async fn failed_reload_reports_the_diagnostics_of_the_file_on_disk() {
     let row = rows.iter().find(|row| row["level"] == "error").unwrap();
     assert_eq!(row["code"], "unsupported-policy", "{row}");
     assert_eq!(row["line"], 3, "{row}");
+    assert_eq!(row["column"], 12, "{row}");
+    assert_eq!(
+        row["span"],
+        json!({"start_line":3,"start_column":12,"end_line":3,"end_column":16})
+    );
     assert_eq!(
         row["source_id"],
         source(&before, &fixture.originals["locked.dae"])["id"],

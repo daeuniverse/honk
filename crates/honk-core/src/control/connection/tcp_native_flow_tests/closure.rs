@@ -135,6 +135,7 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
                 upload: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 start_time: std::time::Instant::now(),
+                started_at: std::time::SystemTime::now(),
                 domain: None,
                 network: "tcp",
                 process: None,

@@ -45,7 +45,7 @@ pub(crate) enum OperationResult {
         datapath_generation_id: Option<String>,
     },
     Probe(super::probes::ProbeResult),
-    ProviderRefresh(super::providers::Provider),
+    ProviderRefresh(Box<super::providers::Provider>),
     Geodata(super::geodata::GeoData),
     GroupUpdate {
         group_id: String,
@@ -245,6 +245,10 @@ impl OperationStore {
         state.reservation(principal, &replay)
     }
 
+    pub(crate) fn has_active(&self, kind: OperationKind) -> bool {
+        self.state.lock().has_active(kind)
+    }
+
     pub(crate) fn reserve(
         self: &Arc<Self>,
         principal: &str,
@@ -271,12 +275,7 @@ impl OperationStore {
         {
             return Ok(reservation);
         }
-        if kind == OperationKind::GeodataUpdate
-            && state
-                .records
-                .iter()
-                .any(|record| record.kind == kind && record.terminal_at.is_none())
-        {
+        if kind == OperationKind::GeodataUpdate && state.has_active(kind) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 ErrorCode::StateConflict,
@@ -503,6 +502,12 @@ impl OperationStore {
 }
 
 impl State {
+    fn has_active(&self, kind: OperationKind) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.kind == kind && record.terminal_at.is_none())
+    }
+
     fn reservation(
         &self,
         principal: &str,

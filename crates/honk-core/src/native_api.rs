@@ -548,7 +548,9 @@ fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Conne
             }),
         ingress: None,
         domain_source: evidence.as_ref().and_then(|value| value.domain_source),
-        started_at: evidence.map(|value| value.started_at),
+        started_at: Some(
+            evidence.map_or_else(|| timestamp(entry.started_at), |value| value.started_at),
+        ),
         observed_by: "userspace",
         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
         download_bytes: Some(entry.download.load(Ordering::Relaxed).to_string()),

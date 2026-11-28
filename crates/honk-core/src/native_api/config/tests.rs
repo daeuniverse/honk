@@ -665,6 +665,7 @@ fn source_content(row: &Value) -> Value {
     let mut row = row.clone();
     let object = row.as_object_mut().unwrap();
     assert!(object.remove("writable").is_some() && object.remove("loaded_at").is_some());
+    assert!(object.remove("parent_source_id").is_some());
     object.remove("read_only_reason");
     row
 }

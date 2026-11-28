@@ -66,6 +66,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     let row = &summary["udp"][0];
     assert_eq!(row["upload_bytes"], big.to_string());
     assert_eq!(row["download_bytes"], u64::MAX.to_string());
+    assert_eq!(row["started_at"], "1970-01-01T00:00:42.000Z");
     for key in ["src", "dst", "domain"] {
         assert!(row.get(key).is_none());
     }
@@ -76,7 +77,6 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
         "rule_expression",
         "ingress",
         "domain_source",
-        "started_at",
         "upload_bytes_per_second",
         "download_bytes_per_second",
     ] {

@@ -38,6 +38,7 @@ const MAX_CHECKSUM_BYTES: usize = 1024;
 #[derive(Serialize)]
 pub(crate) struct GeoData {
     observed_at: String,
+    updating: bool,
     assets: Vec<GeoAsset>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     status: Option<Value>,
@@ -258,6 +259,7 @@ pub(crate) fn project(
     geodata: Option<&Sources>,
     active: &honk_config::Config,
     sources: &config::ConfigService,
+    updating: bool,
     group_id: impl Fn(&str) -> Option<String>,
 ) -> GeoData {
     let secrets = sources.secrets_with(active);
@@ -275,6 +277,7 @@ pub(crate) fn project(
     });
     GeoData {
         observed_at: timestamp(SystemTime::now()),
+        updating,
         assets: assets
             .into_iter()
             .map(|asset| {
@@ -355,6 +358,10 @@ pub(super) async fn get(
         state.geodata.as_deref(),
         &active,
         &state.observation.configuration,
+        state
+            .observation
+            .operations
+            .has_active(OperationKind::GeodataUpdate),
         |name| group_id(&state.observation.core.catalog, name),
     ))
     .into_response())

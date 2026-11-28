@@ -103,6 +103,7 @@ pub(crate) fn declare_diagnostics(source: &SourceRef, diagnostics: &mut [Detaile
     for diagnostic in diagnostics {
         diagnostic.source = source.clone();
         diagnostic.span = None;
+        diagnostic.span_end = None;
         diagnostic.line = None;
         diagnostic.byte_column = None;
     }

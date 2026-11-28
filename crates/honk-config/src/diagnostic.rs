@@ -169,6 +169,8 @@ pub struct DetailedDiagnostic {
     pub severity: Severity,
     pub source: SourceRef,
     pub span: Option<std::ops::Range<usize>>,
+    /// Exclusive (line, UTF-8 byte column) captured before a rejected source is released.
+    pub span_end: Option<(usize, usize)>,
     pub line: Option<usize>,
     pub byte_column: Option<usize>,
     pub setting: SettingPath,
@@ -192,6 +194,7 @@ impl DetailedDiagnostic {
             severity: Severity::Warning,
             source,
             span: None,
+            span_end: None,
             line: None,
             byte_column: None,
             setting,

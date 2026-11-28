@@ -597,6 +597,7 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: Instant::now(),
+        started_at: SystemTime::UNIX_EPOCH,
         domain: None,
         network: "tcp",
         process: Some("/usr/bin/user@host".into()),
@@ -606,6 +607,9 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
     let row = &value["tcp"][0];
     assert_eq!(row["id"], "00000000-0000-0000-0000-000000000013");
     assert_eq!(row["flow_id"], flow.id());
+    let recorded = state.observation.core.flows.test_detail(flow.id());
+    assert_eq!(row["started_at"], recorded["started_at"]);
+    assert_ne!(row["started_at"], "1970-01-01T00:00:00.000Z");
     assert_eq!(row["rule_id"], rule_id);
     assert_eq!(row["outbound"], "group/name@host");
     assert_eq!(row["pname"], "/usr/bin/user@host");
