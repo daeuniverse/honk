@@ -46,6 +46,8 @@ mod realm_receive;
 #[cfg(target_os = "linux")]
 pub(in crate::control) mod remote;
 #[cfg(target_os = "linux")]
+mod tun_direct;
+#[cfg(target_os = "linux")]
 pub(in crate::control) use fragment_peer::{FragmentPeer, fragment_offset_zero};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use realm::capture_realm;
@@ -178,9 +180,9 @@ pub(crate) struct DirectRelayFence {
     _memory: MemoryReservation,
 }
 
-pub(in crate::control) struct DirectRelayLease<'a>(&'a DirectRelayFence);
+pub(in crate::control) struct DirectRelayLease(Arc<DirectRelayFence>);
 
-impl Drop for DirectRelayLease<'_> {
+impl Drop for DirectRelayLease {
     fn drop(&mut self) {
         if self.0.state.fetch_sub(1, Ordering::AcqRel) == RELAY_CLOSED + 1 {
             self.0.changed.notify_waiters();
@@ -201,13 +203,13 @@ impl DirectRelayFence {
         }))
     }
 
-    pub(in crate::control) fn try_join_lease(&self) -> Option<DirectRelayLease<'_>> {
+    pub(in crate::control) fn try_join_lease(self: &Arc<Self>) -> Option<DirectRelayLease> {
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < RELAY_CLOSED - 1).then(|| state + 1)
             })
             .ok()?;
-        Some(DirectRelayLease(self))
+        Some(DirectRelayLease(Arc::clone(self)))
     }
 
     /// Wait while holding an active join lease. Calls after closure return immediately.
@@ -364,6 +366,8 @@ enum Rights {
 }
 
 struct Inner {
+    #[cfg(target_os = "linux")]
+    tun_direct: Option<Box<tun_direct::Bindings>>,
     #[cfg(target_os = "linux")]
     local_slots: Option<local::SlotIndex>,
     #[cfg(target_os = "linux")]
@@ -678,6 +682,8 @@ impl PacketScope {
             budget,
             auxiliary,
             inner: Mutex::new(Inner {
+                #[cfg(target_os = "linux")]
+                tun_direct: None,
                 #[cfg(target_os = "linux")]
                 local_slots: None,
                 #[cfg(target_os = "linux")]
@@ -1993,6 +1999,14 @@ impl Inner {
             }
         }
         while let Some((id, ready)) = self.stack.as_mut().and_then(Stack::poll_event) {
+            #[cfg(target_os = "linux")]
+            if self
+                .tun_direct
+                .as_mut()
+                .is_some_and(|bindings| bindings.mark(id))
+            {
+                continue;
+            }
             let Some(index) = self.slot_index(id) else {
                 continue;
             };

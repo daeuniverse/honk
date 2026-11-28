@@ -142,6 +142,19 @@ impl ReactorEpoll {
     }
 }
 
+pub(crate) enum DirectStep {
+    Idle,
+    More(Option<std::task::Waker>),
+    Finished(FlowId, Completion),
+}
+
+pub(crate) struct Completion(observation::Progress, anyhow::Result<RelayStats>);
+impl Completion {
+    pub(crate) fn publish(self) {
+        self.0.finish(DirectOutcome::Finished(self.1));
+    }
+}
+
 pub(crate) struct ServiceTurn {
     ready: usize,
     timers: usize,
@@ -245,6 +258,20 @@ impl DirectReactor {
         attach: DirectAttach,
         now: Instant,
     ) -> Result<DirectHandle, DirectAttach> {
+        let (handle, wake) = self.attach_deferred(id, attach, now)?;
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        Ok(handle)
+    }
+
+    /// Only the returned notification may run an external waker.
+    pub(crate) fn attach_deferred(
+        &mut self,
+        id: FlowId,
+        attach: DirectAttach,
+        now: Instant,
+    ) -> Result<(DirectHandle, Option<std::task::Waker>), DirectAttach> {
         if self.closed {
             return Err(attach);
         }
@@ -277,10 +304,11 @@ impl DirectReactor {
         slot.generation = generation;
         slot.watch_generation = watch_generation;
         slot.epoll_et = false;
-        slot.pump = Some(Pump::new(id, attach, now));
+        let (pump, wake) = Pump::new(id, attach, now);
+        slot.pump = Some(pump);
         self.sync_epoll_waiter(index);
         self.enqueue(index);
-        Ok(DirectHandle { index, generation })
+        Ok((DirectHandle { index, generation }, wake))
     }
 
     fn sync_epoll_waiter(&mut self, index: usize) {
@@ -494,13 +522,9 @@ impl DirectReactor {
         (pump.id, pump.progress)
     }
 
-    fn finish(
-        &mut self,
-        index: usize,
-        result: anyhow::Result<RelayStats>,
-    ) -> (FlowId, impl FnOnce() + use<>) {
+    fn finish(&mut self, index: usize, result: anyhow::Result<RelayStats>) -> DirectStep {
         let (id, progress) = self.detach(index);
-        (id, move || progress.finish(DirectOutcome::Finished(result)))
+        DirectStep::Finished(id, Completion(progress, result))
     }
 
     pub(crate) fn abort(&mut self, handle: DirectHandle) {
@@ -566,13 +590,36 @@ impl DirectReactor {
         now: Instant,
         turn: &mut ServiceTurn,
     ) -> Option<(FlowId, impl FnOnce() + use<>)> {
-        while turn.ready != 0 {
+        loop {
+            match self.step(stack, now, turn) {
+                DirectStep::Idle => return None,
+                DirectStep::More(wake) => {
+                    if let Some(wake) = wake {
+                        wake.wake();
+                    }
+                }
+                DirectStep::Finished(id, completion) => {
+                    return Some((id, move || completion.publish()));
+                }
+            }
+        }
+    }
+
+    /// One pump quota or timer per call. A shared Stack owner releases its lock
+    /// before delivering the returned wake or terminal outcome.
+    pub(crate) fn step(
+        &mut self,
+        stack: &mut Stack,
+        now: Instant,
+        turn: &mut ServiceTurn,
+    ) -> DirectStep {
+        if turn.ready != 0 {
             turn.ready -= 1;
             let index = self.ready.pop_front().expect("counted Direct work");
             let slot = &mut self.slots[index];
             slot.queued = false;
             let Some(pump) = &slot.pump else {
-                continue;
+                return DirectStep::More(None);
             };
             let before = (
                 pump.progress.snapshot.upload,
@@ -594,9 +641,10 @@ impl DirectReactor {
                     let progressed = before != after;
                     let renew =
                         pump.draining() && (progressed || slot.timers[DRAIN].deadline.is_none());
+                    let mut wake = None;
                     if pump.progress.observe_live && progressed {
                         if (before.0 == 0 && after.0 != 0) || (before.1 == 0 && after.1 != 0) {
-                            pump.progress.publish();
+                            wake = pump.progress.publish();
                             self.remove_deadline(index, REPORT);
                         } else if slot.timers[REPORT].deadline.is_none() {
                             self.schedule(index, REPORT, REPORT_INTERVAL, now);
@@ -611,10 +659,10 @@ impl DirectReactor {
                     if more {
                         self.enqueue(index);
                     }
-                    continue;
+                    return DirectStep::More(wake);
                 }
             };
-            return Some(self.finish(index, outcome));
+            return self.finish(index, outcome);
         }
         if turn.timers != 0
             && let Some((index, at)) = self.head(DRAIN)
@@ -627,14 +675,14 @@ impl DirectReactor {
             let result = pump.finish_drain(stack, now);
             turn.timers -= 1;
             turn.worked = true;
-            return Some(self.finish(index, result));
+            return self.finish(index, result);
         }
-        while turn.timers != 0
+        if turn.timers != 0
             && let Some((index, at)) = self.head(REPORT)
             && at <= now
         {
             self.remove_deadline(index, REPORT);
-            self.slots[index]
+            let wake = self.slots[index]
                 .pump
                 .as_ref()
                 .expect("pending Direct progress")
@@ -642,8 +690,9 @@ impl DirectReactor {
                 .publish();
             turn.timers -= 1;
             turn.worked = true;
+            return DirectStep::More(wake);
         }
-        None
+        DirectStep::Idle
     }
 }
 

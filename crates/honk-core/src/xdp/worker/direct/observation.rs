@@ -221,7 +221,7 @@ impl DirectAttach {
         let _ = self.terminal.send(DirectOutcome::Cancelled);
     }
 
-    pub(super) fn accepted(self) -> (TcpStream, Progress) {
+    pub(super) fn accepted(self) -> (TcpStream, Progress, Option<std::task::Waker>) {
         let Self {
             socket,
             shared,
@@ -239,10 +239,8 @@ impl DirectAttach {
         };
         // All counters and timestamps are still at their initial values.
         progress.shared.revision.store(2, Ordering::Release);
-        if let Some(reader) = &progress.shared.reader {
-            reader.wake();
-        }
-        (socket, progress)
+        let wake = progress.shared.reader.as_ref().and_then(AtomicWaker::take);
+        (socket, progress, wake)
     }
 }
 
@@ -275,11 +273,9 @@ impl Progress {
         }
     }
 
-    pub(super) fn publish(&self) {
+    pub(super) fn publish(&self) -> Option<std::task::Waker> {
         self.shared.publish(&self.snapshot);
-        if let Some(reader) = &self.shared.reader {
-            reader.wake();
-        }
+        self.shared.reader.as_ref().and_then(AtomicWaker::take)
     }
 
     pub(super) fn finish(self, outcome: DirectOutcome) {
@@ -327,7 +323,10 @@ mod tests {
             let waker = Waker::from(Arc::clone(&count));
             let mut cx = Context::from_waker(&waker);
             assert!(observer.poll_update(&mut cx).is_pending());
-            let (_socket, progress) = attach.accepted();
+            let (_socket, progress, wake) = attach.accepted();
+            if let Some(wake) = wake {
+                wake.wake();
+            }
             assert_eq!(count.0.load(Ordering::Relaxed), u64::from(live));
             assert!(
                 matches!(observer.poll_update(&mut cx), Poll::Ready((snapshot, None)) if snapshot.attached)

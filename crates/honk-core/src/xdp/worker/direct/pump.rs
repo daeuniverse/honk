@@ -30,23 +30,30 @@ fn client(error: StreamError) -> anyhow::Error {
 }
 
 impl Pump {
-    pub(super) fn new(id: FlowId, attach: DirectAttach, now: Instant) -> Self {
-        let (socket, progress) = attach.accepted();
-        Self {
-            id,
-            socket,
-            progress,
-            started: now,
-            sock_read: false,
-            sock_read_tail: false,
-            sock_write: true,
-            sock_error: false,
-            upload_done: false,
-            remote_eof: false,
-            download_bulk: false,
-            download_blocked: false,
-            download_done: false,
-        }
+    pub(super) fn new(
+        id: FlowId,
+        attach: DirectAttach,
+        now: Instant,
+    ) -> (Self, Option<std::task::Waker>) {
+        let (socket, progress, wake) = attach.accepted();
+        (
+            Self {
+                id,
+                socket,
+                progress,
+                started: now,
+                sock_read: false,
+                sock_read_tail: false,
+                sock_write: true,
+                sock_error: false,
+                upload_done: false,
+                remote_eof: false,
+                download_bulk: false,
+                download_blocked: false,
+                download_done: false,
+            },
+            wake,
+        )
     }
 
     pub(super) fn socket_ready(&mut self, flags: u32) {

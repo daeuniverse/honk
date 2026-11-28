@@ -739,6 +739,7 @@ impl PacketDriver {
             new_local_ledger(ledger_config, budget, &pool).map_err(io::Error::other)?;
         ledger.close();
         let parked = Inner {
+            tun_direct: None,
             local_slots: None,
             local_pending: Vec::new(),
             worker: guard.worker,

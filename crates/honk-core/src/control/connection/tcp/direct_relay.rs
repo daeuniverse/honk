@@ -14,10 +14,10 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 type RelayOutput = (TcpFlow, RelayCompletion);
 
-struct RelayTask<'a> {
+struct RelayTask {
     join: JoinHandle<RelayOutput>,
     _memory: Option<MemoryReservation>,
-    _join_lease: DirectRelayLease<'a>,
+    _join_lease: DirectRelayLease,
 }
 
 #[derive(Default)]
@@ -55,15 +55,15 @@ impl RelayPublication {
 pub(super) struct DirectRelay<'a> {
     owner: Handle,
     publication: &'a RelayPublication,
-    fence: &'a DirectRelayFence,
-    task: Option<RelayTask<'a>>,
+    fence: &'a std::sync::Arc<DirectRelayFence>,
+    task: Option<RelayTask>,
 }
 
 impl<'a> DirectRelay<'a> {
     pub(super) fn new(
         owner: Handle,
         publication: &'a RelayPublication,
-        fence: &'a DirectRelayFence,
+        fence: &'a std::sync::Arc<DirectRelayFence>,
     ) -> Self {
         Self {
             owner,
@@ -79,7 +79,7 @@ impl<'a> DirectRelay<'a> {
         proxy: &ProxyStream,
         prefix: &SniffPrefix,
         _create: &impl FnOnce(PacketFlow, ProxyStream, RelayProgress, SniffPrefix) -> F,
-    ) -> Option<(Option<MemoryReservation>, DirectRelayLease<'a>)> {
+    ) -> Option<(Option<MemoryReservation>, DirectRelayLease)> {
         if !proxy.stream.as_ref().as_any().is::<TcpStream>() {
             return None;
         }
@@ -102,7 +102,7 @@ impl<'a> DirectRelay<'a> {
     pub(super) fn run(
         &mut self,
         memory: Option<MemoryReservation>,
-        join_lease: DirectRelayLease<'a>,
+        join_lease: DirectRelayLease,
         future: impl Future<Output = RelayOutput> + Send + 'static,
     ) -> impl Future<Output = Option<RelayOutput>> + '_ {
         assert!(self.task.is_none(), "TCP relay already started");
