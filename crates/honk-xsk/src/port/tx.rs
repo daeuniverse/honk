@@ -161,20 +161,47 @@ impl<L> Port<L> {
     /// Panicking work closes admission without I/O or releasing published owners.
     /// Scopes on the same Port must not nest or span an asynchronous suspension.
     pub fn transmit_batch<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> (R, io::Result<()>) {
+        let (value, kick, _) = self.transmit_batch_with(TxBatchWake::Immediate, work);
+        (value, kick)
+    }
+
+    /// A deferred wake belongs to this live Port until a Settle batch or explicit settlement.
+    pub fn transmit_batch_with<R>(
+        &mut self,
+        wake: TxBatchWake,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> (R, io::Result<()>, bool) {
         assert!(!self.tx_batch_active, "nested Port transmit scope");
+        let before = self.counters.submitted;
         self.tx_cached_consumer.set(self.rings.tx.consumer());
         self.tx_batch_active = true;
         let guard = TxBatchGuard { port: self };
         let result = work(guard.port);
         guard.port.publish_tx_prefix();
-        let rx = guard.port.kick_rx();
-        let tx = if guard.port.counters.submitted != guard.port.counters.completed {
+        let active = wake == TxBatchWake::Immediate || !guard.port.closed.get();
+        let rx = if active { guard.port.kick_rx() } else { Ok(()) };
+        let outstanding = guard.port.counters.submitted != guard.port.counters.completed;
+        let deferred = wake == TxBatchWake::DeferUnchanged
+            && !guard.port.closed.get()
+            && outstanding
+            && guard.port.counters.submitted == before;
+        let tx = if outstanding
+            && !deferred
+            && (wake == TxBatchWake::Immediate || !guard.port.closed.get())
+        {
             guard.port.kick_tx()
         } else {
             Ok(())
         };
         guard.port.tx_batch_active = false;
-        (result, rx.and(tx))
+        (result, rx.and(tx), deferred)
+    }
+
+    pub fn settle_deferred_tx(&mut self) -> io::Result<()> {
+        if self.closed.get() {
+            return Ok(());
+        }
+        self.kick_outstanding_tx()
     }
 
     /// Copy borrowed L2 segments directly to reserved UMEM chunks, then publish once.

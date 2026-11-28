@@ -3022,6 +3022,51 @@ fn batch_writer_errors_and_credit_pressure_keep_the_final_kick_separate() {
 }
 
 #[test]
+fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
+    for coalesce in [false, true] {
+        for early_exit in [false, true] {
+            let mut port = fake(config(), &MemoryBudget::new(1 << 20));
+            let (fd, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+            port.socket = Some(fd.into());
+            port.transmit_segments(TxClass::Bulk, &[&[0; 60]], ())
+                .unwrap();
+            port.rings.fill.set_wakeup();
+            port.rings.tx.set_wakeup();
+            let rx = if coalesce {
+                TxBatchWake::DeferUnchanged
+            } else {
+                TxBatchWake::Immediate
+            };
+            let ((), kick, debt) = port.transmit_batch_with(rx, |_| ());
+            kick.unwrap();
+            assert_eq!(port.counters().rx_kicks, 1);
+            assert_eq!(debt, coalesce);
+            if early_exit {
+                if debt {
+                    port.settle_deferred_tx().unwrap();
+                }
+            } else {
+                port.transmit_batch_with(TxBatchWake::Settle, |_| ())
+                    .1
+                    .unwrap();
+            }
+            assert_eq!(
+                port.counters().tx_kicks,
+                if coalesce || early_exit { 1 } else { 2 }
+            );
+            port.close();
+            let before = port.counters();
+            port.settle_deferred_tx().unwrap();
+            assert_eq!(port.counters(), before);
+            port.rings.tx.publish_consumer(1);
+            port.rings.cq.write(0, port.rings.tx.read(0).addr);
+            port.rings.cq.publish_producer(1);
+            assert_eq!(port.complete(|_| {}).unwrap(), 1);
+        }
+    }
+}
+
+#[test]
 fn empty_tx_batch_only_wakes_fill_after_the_last_completion() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));

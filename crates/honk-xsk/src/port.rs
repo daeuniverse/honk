@@ -32,6 +32,14 @@ use tx::Sidecar;
 use tx::TxReservation;
 pub use tx::TxSink;
 
+/// Boundary at which this port must recheck outstanding TX wakeups.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TxBatchWake {
+    Immediate,
+    DeferUnchanged,
+    Settle,
+}
+
 pub const FRAME_SIZE: usize = 4096;
 pub const MAX_SEGMENTS: usize = 18;
 pub const METADATA_SIZE: usize = 32;

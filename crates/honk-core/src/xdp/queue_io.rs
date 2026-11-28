@@ -1,4 +1,5 @@
 use super::*;
+use honk_xsk::TxBatchWake;
 
 #[derive(Clone, Copy)]
 pub(super) enum CapturePoll {
@@ -225,7 +226,25 @@ impl Runtime {
         shutdown: &crate::control::ShutdownIntent,
         reading: bool,
     ) -> Poll<anyhow::Result<()>> {
-        let result = self.poll_io_turn(cx, interval, shutdown, reading);
+        let mut debt = None;
+        let mut result = self.poll_io_turn(cx, interval, shutdown, reading, &mut debt);
+        if let Some((device, queue)) = debt
+            && self.devices[device].active
+        {
+            let kick = self.devices[device].queues[queue]
+                .io
+                .get_mut()
+                .settle_deferred_tx();
+            if let Err(error) = kick {
+                result = Poll::Ready(finish_transmit(
+                    match result {
+                        Poll::Ready(work) => work,
+                        Poll::Pending => Ok(()),
+                    },
+                    Err(error),
+                ));
+            }
+        }
         if matches!(result, Poll::Ready(Err(_))) {
             // All generated realms began before RX; an early device error can skip their TX pass.
             for realm in &mut self.realms {
@@ -241,6 +260,7 @@ impl Runtime {
         interval: Option<&BusyInterval>,
         shutdown: &crate::control::ShutdownIntent,
         reading: bool,
+        debt: &mut Option<(usize, usize)>,
     ) -> Poll<anyhow::Result<()>> {
         if polling_segment_stop(&self.polling, interval, shutdown, None).is_some() {
             self.round_cut_short = true;
@@ -328,6 +348,12 @@ impl Runtime {
                 realm.driver.begin_turn(now);
             }
         }
+        let coalesce = !self.closing
+            && self.core.is_none()
+            && interval.is_none()
+            && self.polling.config.mode == honk_config::datapath::PollMode::Event
+            && matches!(&self.devices[..], [device] if device.active && device.queues.len() == 1)
+            && matches!(&self.realms[..], [realm] if realm.device == 0 && realm.members.as_slice() == [0]);
         let mut finalized = [false; 64];
         let start_device = self.rx_device.min(self.devices.len().saturating_sub(1));
         'receive: for device_offset in 0..self.devices.len() {
@@ -380,7 +406,12 @@ impl Runtime {
                     continue;
                 }
                 let mut backpressure = None;
-                let (received, kick) = port.transmit_batch(|port| {
+                let wake = if coalesce {
+                    TxBatchWake::DeferUnchanged
+                } else {
+                    TxBatchWake::Immediate
+                };
+                let (received, kick, deferred) = port.transmit_batch_with(wake, |port| {
                     let capture = &device.capture;
                     let core = &mut self.core;
                     let waiting = &mut self.waiting;
@@ -528,6 +559,9 @@ impl Runtime {
                     }
                     received.map_err(Into::into)
                 });
+                if deferred {
+                    *debt = Some((device_index, queue_index));
+                }
                 let received = match (received, backpressure) {
                     (Ok(_), Some(error)) if kick.is_err() => Err(error.into()),
                     (received, _) => received,
@@ -600,84 +634,94 @@ impl Runtime {
             }
             let device = &mut self.devices[realm.device];
             let ifindex = device.info.ifindex;
-            let (work, kick) = device.queues[0].io.get_mut().transmit_batch(|port| {
-                let mut serviced = 0;
-                let start_class = if realm_index == start_realm {
-                    self.tx_class
-                } else {
-                    0
-                };
-                let mut serviced_classes = 0;
-                for class_offset in 0..2 {
-                    if polling_segment_stop(&self.polling, interval, shutdown, deadline).is_some() {
-                        self.round_cut_short = true;
-                        break;
-                    }
-                    let class_index = (start_class + class_offset) % 2;
-                    let class = [TxClass::Control, TxClass::Bulk][class_index];
-                    self.tx_class = (class_index + 1) % 2;
-                    self.tx_realm = if self.tx_class == 0 {
-                        (realm_index + 1) % realm_count
+            let wake = if debt.take().is_some() {
+                TxBatchWake::Settle
+            } else {
+                TxBatchWake::Immediate
+            };
+            let (work, kick, _) = device.queues[0]
+                .io
+                .get_mut()
+                .transmit_batch_with(wake, |port| {
+                    let mut serviced = 0;
+                    let start_class = if realm_index == start_realm {
+                        self.tx_class
                     } else {
-                        realm_index
+                        0
                     };
-                    serviced_classes += 1;
-                    if realm.generated.is_some() {
-                        let (count, blocked) = service_generated_output(
-                            realm,
-                            port,
-                            cx,
-                            now,
-                            class,
-                            ifindex,
-                            &self.endpoints,
-                        )?;
-                        serviced += count;
-                        if blocked {
-                            self.pressure.counters.tx_credit =
-                                self.pressure.counters.tx_credit.saturating_add(1);
-                            self.pressure.counters.refused = true;
-                        }
-                        continue;
-                    }
-                    let mut considered = 0;
-                    while considered < BATCH {
-                        let capacity = port.tx_packet_capacity(class)?;
-                        let (selected, pending_path) = realm.poll_outputs(
-                            cx,
-                            class,
-                            capacity,
-                            &mut outputs[..BATCH - considered],
-                        );
-                        let count = match selected {
-                            Poll::Ready(Some(count)) => count,
-                            Poll::Ready(None) if !self.endpoints.is_closing() => {
-                                anyhow::bail!("XDP packet scope ended before endpoint close");
-                            }
-                            _ => break,
-                        };
-                        considered += count;
-                        if !realm.transmit_cpu_outputs(
-                            port,
-                            class,
-                            ifindex,
-                            pending_path,
-                            &mut outputs[..count],
-                        )? {
-                            self.pressure.counters.tx_credit =
-                                self.pressure.counters.tx_credit.saturating_add(1);
-                            self.pressure.counters.refused = true;
+                    let mut serviced_classes = 0;
+                    for class_offset in 0..2 {
+                        if polling_segment_stop(&self.polling, interval, shutdown, deadline)
+                            .is_some()
+                        {
+                            self.round_cut_short = true;
                             break;
                         }
-                        serviced += count;
+                        let class_index = (start_class + class_offset) % 2;
+                        let class = [TxClass::Control, TxClass::Bulk][class_index];
+                        self.tx_class = (class_index + 1) % 2;
+                        self.tx_realm = if self.tx_class == 0 {
+                            (realm_index + 1) % realm_count
+                        } else {
+                            realm_index
+                        };
+                        serviced_classes += 1;
+                        if realm.generated.is_some() {
+                            let (count, blocked) = service_generated_output(
+                                realm,
+                                port,
+                                cx,
+                                now,
+                                class,
+                                ifindex,
+                                &self.endpoints,
+                            )?;
+                            serviced += count;
+                            if blocked {
+                                self.pressure.counters.tx_credit =
+                                    self.pressure.counters.tx_credit.saturating_add(1);
+                                self.pressure.counters.refused = true;
+                            }
+                            continue;
+                        }
+                        let mut considered = 0;
+                        while considered < BATCH {
+                            let capacity = port.tx_packet_capacity(class)?;
+                            let (selected, pending_path) = realm.poll_outputs(
+                                cx,
+                                class,
+                                capacity,
+                                &mut outputs[..BATCH - considered],
+                            );
+                            let count = match selected {
+                                Poll::Ready(Some(count)) => count,
+                                Poll::Ready(None) if !self.endpoints.is_closing() => {
+                                    anyhow::bail!("XDP packet scope ended before endpoint close");
+                                }
+                                _ => break,
+                            };
+                            considered += count;
+                            if !realm.transmit_cpu_outputs(
+                                port,
+                                class,
+                                ifindex,
+                                pending_path,
+                                &mut outputs[..count],
+                            )? {
+                                self.pressure.counters.tx_credit =
+                                    self.pressure.counters.tx_credit.saturating_add(1);
+                                self.pressure.counters.refused = true;
+                                break;
+                            }
+                            serviced += count;
+                        }
                     }
-                }
-                if serviced_classes == 2 {
-                    self.tx_class = 0;
-                    self.tx_realm = (realm_index + 1) % realm_count;
-                }
-                Ok(serviced)
-            });
+                    if serviced_classes == 2 {
+                        self.tx_class = 0;
+                        self.tx_realm = (realm_index + 1) % realm_count;
+                    }
+                    Ok(serviced)
+                });
             if realm.generated.is_some() {
                 realm.driver.finish_turn(cx, now);
             }

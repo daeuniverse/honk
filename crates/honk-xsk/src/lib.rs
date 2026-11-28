@@ -26,5 +26,6 @@ pub use bpf::{TunKernelOffsets, TunMaps, TunProgramConfig, TunPrograms, TunTrace
 pub use capture::{Capture, DecodeError, DecodedPacket, GeneralCapture, Protocol, Reject};
 pub use port::{
     BindMode, FRAME_SIZE, MAX_SEGMENTS, Port, PortConfig, PortCounters, RetainedRxHandle,
-    RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition, SocketStats, TxSink,
+    RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition, SocketStats, TxBatchWake,
+    TxSink,
 };
