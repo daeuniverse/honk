@@ -583,3 +583,37 @@ fn pacing_maintenance_arms_one_wakeup_and_quiesces_until_it_fires() {
     assert_eq!(packet.tcp().1, &data[500..]);
     assert_eq!(rig.t.snd_nxt, rig.t.snd_una + 1000);
 }
+
+#[test]
+fn software_burst_uses_rate_and_stays_inside_two_milliseconds() {
+    for (mbps, rtt_us, expected) in [(10, 200_000, 1), (100, 20_000, 10), (10_000, 200, 32)] {
+        let mut rig = Rig::established();
+        rig.t.cc = crate::tcp::cc::Cc::Cubic(crate::tcp::cubic::Cubic::new(125_000));
+        rig.t.snd_wnd = 125_000;
+        rig.t.pmtu = 1500;
+        rig.t.rtt.sample(Duration::from_micros(rtt_us));
+        let rate = Pacer::rate(rig.t.cc.cwnd(), rig.t.rtt.srtt(), rig.t.cc.pacing_gain()).unwrap();
+        assert_eq!(rate * 8, mbps * 1_000_000);
+        let mss = rig.t.send_mss() as usize;
+        rig.write(&vec![0x5a; 40 * mss]);
+        let mut emitted = 0;
+        while emitted < 32 {
+            let Some(mut plan) = rig.t.new_burst(rig.now, &mut rig.pool, 32 - emitted, 1500) else {
+                break;
+            };
+            let mut first = true;
+            while emitted < 32
+                && rig
+                    .t
+                    .burst_segment(rig.now, &mut plan, &mut [0; 1500], first)
+                    .is_some()
+            {
+                first = false;
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, expected, "{mbps} Mbit/s");
+        assert!(emitted as u64 * mss as u64 <= (rate / 500).max(mss as u64));
+        assert_eq!(rig.t.sent.queue.len(), emitted);
+    }
+}

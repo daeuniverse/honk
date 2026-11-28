@@ -203,7 +203,10 @@ impl Tcb {
         let mss = self.send_mss();
         let mut pacer = self.pacer;
         if let Some(rate) = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain()) {
-            let burst_cap = super::pacing::BURST_SEGMENTS;
+            let by_size = rate / 1000 / cap as u64;
+            let burst_cap = (max as u64)
+                .min(by_size.max(super::pacing::BURST_SEGMENTS))
+                .max(super::pacing::BURST_SEGMENTS);
             if pacer
                 .check(now, (cap as u32).min(mss), rate, mss, burst_cap)
                 .is_some()
