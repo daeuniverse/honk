@@ -44,7 +44,7 @@ async fn created_nodes_list_only_canonical_configured_stream_transport() {
             "creating node {name}: {}",
             response.text().await.unwrap()
         );
-        let node = created(response, "nodes").await;
+        let mut node = created(response, "nodes").await;
         assert_eq!(node["protocol"], protocol);
         assert_eq!(node.get("stream_transport"), Some(&json!(transport)));
         assert!(
@@ -56,6 +56,10 @@ async fn created_nodes_list_only_canonical_configured_stream_transport() {
         for field in ["password", "host", "path", "extra", "link", "transport"] {
             assert!(node.get(field).is_none(), "{field}");
         }
+        assert_eq!(
+            node.as_object_mut().unwrap().remove("server"),
+            Some(json!("127.0.0.1"))
+        );
         let encoded = node.to_string();
         for private in [
             "private-password",
@@ -202,57 +206,117 @@ async fn node_management_commits_disk_catalog_and_generation_before_success() {
 }
 
 #[tokio::test]
-async fn deleting_a_bound_chain_keeps_the_managed_source_unchanged() {
+async fn managed_chain_create_delete_and_exit_patch_use_assembled_identity() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
         originals.get_mut("main.dae").unwrap().push_str(
-            "node {\n via: front -> land\n front: 'socks5://127.0.0.1:1080'\n land: 'socks5://127.0.0.1:1081'\n}\ngroup { pool { filter: name(via) } }\n",
+            "node {\n 'front: east': 'socks5://127.0.0.1:1080'\n 'land -> west': 'socks5://127.0.0.1:1081'\n}\ngroup { pool { filter: name('front: east', via) } }\n",
         );
     })
     .await;
-    let before = fixture.get(CONFIG).await;
-    let catalog = fixture.get(NODES).await;
-    let node = catalog["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|node| node["name"] == "via")
-        .unwrap();
-    let id = node["id"].as_str().unwrap();
-    let id_value = uuid::Uuid::parse_str(id).unwrap();
-    {
-        let active = fixture.active.read().await;
-        let via = active
-            .nodes
-            .iter()
-            .find(|node| node.id == id_value)
-            .unwrap();
-        assert!(!id_value.is_nil());
-        assert_eq!(via.derive_id(), id_value);
-        assert!(via.resolved_chain_hops().is_some());
-    }
-    error(
+    let hops = ["front: east", "land -> west"];
+    let chain = created(
         fixture
-            .request(Method::DELETE, &format!("{NODES}/{id}"))
+            .request(Method::POST, NODES)
+            .json(&json!({"name":"via", "hops":hops}))
             .send()
             .await
             .unwrap(),
-        StatusCode::NOT_FOUND,
-        "capability_not_supported",
+        "nodes",
     )
     .await;
+    let path = format!("{NODES}/{}", chain["id"].as_str().unwrap());
+    assert_eq!(fixture.get(&path).await, chain);
+    assert_eq!(chain["hops"], json!(hops));
+    let active = fixture.active.read().await.clone();
+    let via = active.nodes.iter().find(|node| node.name == "via").unwrap();
+    let bound = via.resolved_chain_hops().unwrap();
+    assert!(!via.id.is_nil());
+    assert_eq!(chain["id"], via.derive_id().to_string());
+    let delete_hop = async |index: usize| {
+        fixture
+            .request(Method::DELETE, &format!("{NODES}/{}", bound[index]))
+            .send()
+            .await
+            .unwrap()
+    };
+    let before = disk(fixture.directory.path());
+    let refused = error(delete_hop(0).await, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(refused["error"]["details"]["written"], false);
+    assert_eq!(refused["error"]["details"]["chains"], json!([chain["id"]]));
+    assert_eq!(disk(fixture.directory.path()), before);
+
+    let group = &fixture.get("/api/v1/groups").await[0];
+    for invalid in ["", "front\neast", "missing", "via"] {
+        let body = json!([{"op":"replace", "path":"/config/exit", "value":invalid}]);
+        let response = super::groups::patch(
+            &fixture,
+            group,
+            group["config_revision"].as_str().unwrap(),
+            &body,
+        )
+        .send()
+        .await
+        .unwrap();
+        error(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+    }
+    assert_eq!(disk(fixture.directory.path()), before);
+
+    let set_exit = async |exit: Option<&str>| {
+        let group = &fixture.get("/api/v1/groups").await[0];
+        let body = json!([{"op":"replace","path":"/config/exit","value":exit}]);
+        let response = super::groups::patch(
+            &fixture,
+            group,
+            group["config_revision"].as_str().unwrap(),
+            &body,
+        )
+        .send()
+        .await
+        .unwrap();
+        let operation = accepted(response).await;
+        assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
+        let document = fixture
+            .get(&format!(
+                "/api/v1/groups/{}/config",
+                group["id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(document["config"].get("exit"), Some(&json!(exit)));
+    };
+    set_exit(Some(hops[1])).await;
     assert_eq!(
-        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
-        fixture.originals["main.dae"]
+        ok(fixture.request(Method::DELETE, &path).send().await.unwrap()).await,
+        json!({"deleted":1})
     );
-    let after = fixture.get(CONFIG).await;
-    assert_eq!(after["revision"], before["revision"]);
-    assert_eq!(after["generation_id"], before["generation_id"]);
+    assert!(
+        !std::fs::read_to_string(fixture.path("main.dae"))
+            .unwrap()
+            .contains("via:")
+    );
+    let before = disk(fixture.directory.path());
+    let refused = error(delete_hop(1).await, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(refused["error"]["details"]["written"], false);
+    assert_eq!(refused["error"]["details"]["groups"], json!([group["id"]]));
+    assert_eq!(disk(fixture.directory.path()), before);
+    set_exit(None).await;
+    assert_eq!(ok(delete_hop(1).await).await, json!({"deleted":1}));
+    error(
+        fixture.request(Method::GET, &path).send().await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
     fixture.shutdown().await;
 }
 
 #[tokio::test]
 async fn queued_delete_cannot_change_committed_creation_response() {
-    use crate::native_api::management::{Mutation, NodeCreate};
+    use crate::native_api::management::{Mutation, NodeSource};
 
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
         originals.insert(
@@ -279,10 +343,10 @@ async fn queued_delete_cannot_change_committed_creation_response() {
                 .unwrap();
             wait
         };
-        let creation = enqueue(Mutation::CreateNode(NodeCreate {
+        let creation = enqueue(Mutation::CreateNode {
             name: "managed-node".into(),
-            link: LINK.into(),
-        }));
+            source: NodeSource::Link(LINK.into()),
+        });
         let deletion = enqueue(Mutation::DeleteNode(node_id.to_string()));
 
         // Leave the create receipt unread until the next mutation has committed.
@@ -397,6 +461,10 @@ async fn management_rejects_duplicate_invalid_and_foreign_source_entries_without
         json!({"name":"n".repeat(65),"link":LINK}),
         json!({"name":"bounded","link":""}),
         json!({"name":"bounded","link":"x".repeat(8193)}),
+        json!({"name":"missing"}),
+        json!({"name":"both","link":LINK,"hops":["a","b"]}),
+        json!({"name":"null-hops","link":LINK,"hops":null}),
+        json!({"name":"null-link","link":null,"hops":["a","b"]}),
     ] {
         error(
             fixture
@@ -513,9 +581,9 @@ async fn management_rejects_duplicate_invalid_and_foreign_source_entries_without
 }
 
 #[tokio::test]
-async fn deleting_a_chain_from_the_main_source_is_refused_without_writing() {
+async fn deleting_a_chain_from_an_included_source_is_refused_without_writing() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
-        originals.get_mut("main.dae").unwrap().push_str(
+        originals.get_mut("editable.dae").unwrap().push_str(
             "node {\n front: 'socks5://127.0.0.1:11081'\n land: 'socks5://127.0.0.1:11082'\n via: front -> land\n}\n",
         );
     })

@@ -2186,14 +2186,14 @@ paths:
       operationId: createNode
       tags:
         - Nodes
-      summary: Add an inline node from a share link
+      summary: Add an inline node from a share link or ordered chain hops
       description: |
         Requires resources.nodes.can_manage; otherwise returns 404
-        capability_not_supported. The engine parses the link with its own
-        share-link support, writes it into the node section of its managed main
-        source under the given name, advances the configuration revision and emits
-        generation.changed. The response does not echo the link; the source text
-        returns it as written (see Visibility in API Configuration). A link the engine
+        capability_not_supported. Supply exactly one of link or hops. The engine
+        parses the link or binds the ordered physical hop names against the assembled
+        configuration, writes the named declaration into its managed main source,
+        advances the revision and emits generation.changed. The source text retains
+        the submitted link (see Visibility in API Configuration). A link the engine
         cannot parse returns 422 unsupported_value with a sanitized reason in
         error.message. A name already in use, or a configuration change while the
         create is being admitted, returns 409 state_conflict. The node belongs to the
@@ -3113,7 +3113,7 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
-          description: A group or the routing final outbound still names the node, or the configuration changed while the delete was being admitted (state_conflict); nothing is removed. Filter-matched membership is not a reference. After a concurrent change, read the node back and retry.
+          description: A group final or exit, another chain's hops, or the routing final outbound still references the node, or the configuration changed during deletion (state_conflict). Filter-matched membership permits deletion.
         '413':
           $ref: '#/components/responses/TooLarge'
         '503':
@@ -9849,7 +9849,9 @@ components:
       additionalProperties: false
       required:
         - name
-        - link
+      oneOf:
+        - required: [link]
+        - required: [hops]
       properties:
         name:
           type: string
@@ -9861,6 +9863,14 @@ components:
           minLength: 1
           maxLength: 8192
           description: A share link in a scheme the engine parses (for example vless, vmess, trojan, ss); stored in the managed main source, whose text returns it as written.
+        hops:
+          type: array
+          minItems: 2
+          maxItems: 4
+          items:
+            type: string
+            minLength: 1
+          description: Names of physical nodes in entry-to-exit order, resolved during activation.
     GeoAssetKind:
       type: string
       enum:
@@ -10409,6 +10419,7 @@ components:
               - policy
               - default_member_id
               - final_outbound
+              - exit
               - check_url
               - check_interval
               - tolerance
@@ -10520,6 +10531,7 @@ components:
           - $ref: '#/components/schemas/PolicyPatch'
           - $ref: '#/components/schemas/MemberIdPatch'
           - $ref: '#/components/schemas/OutboundPatch'
+          - $ref: '#/components/schemas/ExitPatch'
           - $ref: '#/components/schemas/CheckUrlPatch'
           - $ref: '#/components/schemas/PositiveIntegerPatch'
           - $ref: '#/components/schemas/TolerancePatch'
@@ -10586,6 +10598,22 @@ components:
           type:
             - string
             - 'null'
+    ExitPatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op:
+          type: string
+          enum: [add, replace, test]
+        path:
+          const: /config/exit
+        value:
+          oneOf:
+            - type: 'null'
+            - type: string
+              minLength: 1
+              not:
+                pattern: '[\u0000-\u001f\u007f-\u009f]'
     CheckUrlPatch:
       type: object
       required:
@@ -10697,6 +10725,7 @@ components:
         - /policy
         - /config/default_member_id
         - /config/final_outbound
+        - /config/exit
         - /config/check_url
         - /config/check_interval
         - /config/tolerance

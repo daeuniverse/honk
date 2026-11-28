@@ -14,6 +14,7 @@ pub enum GroupField {
     Policy,
     Default,
     Final,
+    Exit,
     Tolerance,
     IdleTimeout,
     InterruptConnections,
@@ -26,6 +27,7 @@ impl GroupField {
             Self::Policy => "policy",
             Self::Default => "default",
             Self::Final => "final",
+            Self::Exit => "exit",
             Self::Tolerance => "tolerance",
             Self::IdleTimeout => "idle_timeout",
             Self::InterruptConnections => "interrupt_connections",
@@ -121,7 +123,10 @@ pub fn edit_group_source(
                     .last()
                     .and_then(|(_, text)| text.raw().chars().next())
                     .filter(|quote| matches!(quote, '\'' | '"'));
-                let encoded = quote_scalar(value, preferred)?;
+                let encoded = match field {
+                    GroupField::Exit => quote_dae_scalar(value),
+                    _ => quote_scalar(value, preferred),
+                }?;
                 if let Some((_, value)) = fields.last() {
                     edits.push((value.span.start..value.span.end, encoded));
                 } else {
@@ -186,11 +191,36 @@ pub fn append_node_source(
     name: &str,
     link: &str,
 ) -> Result<String, SourceEditError> {
-    let (entry, config) = managed_entry("node", name, link, &[])?;
+    append_node_entry(source, name, &quote_scalar(link, None)?, None)
+}
+
+/// Append a chain declaration with ordered hop names, leaving binding to snapshot assembly.
+pub fn append_chain_node_source(
+    source: &SourceSnapshot,
+    name: &str,
+    hops: &[String],
+) -> Result<String, SourceEditError> {
+    let mut value = String::new();
+    for hop in hops {
+        if !value.is_empty() {
+            value.push_str(" -> ");
+        }
+        value.push_str(&quote_dae_scalar(hop)?);
+    }
+    append_node_entry(source, name, &value, Some(hops))
+}
+
+fn append_node_entry(
+    source: &SourceSnapshot,
+    name: &str,
+    encoded_value: &str,
+    hops: Option<&[String]>,
+) -> Result<String, SourceEditError> {
+    let (entry, config) = managed_entry("node", name, encoded_value, &[])?;
     let [node] = config.nodes.as_slice() else {
         return Err(SourceEditError::default());
     };
-    if node.name != name || node.chain_hops().is_some() {
+    if node.chain_hops() != hops {
         return Err(SourceEditError::default());
     }
     let document = managed_document(source)?;
@@ -205,7 +235,7 @@ pub fn append_node_source(
         .map_err(|_| SourceEditError::default())?;
     if nodes
         .iter()
-        .any(|existing| existing.name == name || existing.id == node.id)
+        .any(|existing| existing.name == name || (!node.id.is_nil() && existing.id == node.id))
     {
         return Err(SourceEditError::default());
     }
@@ -218,6 +248,24 @@ pub fn remove_node_source(
     source: &SourceSnapshot,
     id: uuid::Uuid,
 ) -> Result<Option<String>, SourceEditError> {
+    remove_node_matching(source, |node| !id.is_nil() && node.id == id)
+}
+
+/// An unbound chain has no ID in the source. Match its name and ordered hops together.
+pub fn remove_chain_node_source(
+    source: &SourceSnapshot,
+    name: &str,
+    hops: &[String],
+) -> Result<Option<String>, SourceEditError> {
+    remove_node_matching(source, |node| {
+        node.name == name && node.chain_hops() == Some(hops)
+    })
+}
+
+fn remove_node_matching(
+    source: &SourceSnapshot,
+    matches: impl Fn(&crate::node::Node) -> bool,
+) -> Result<Option<String>, SourceEditError> {
     let document = managed_document(source)?;
     let sections = document
         .sections()
@@ -229,7 +277,7 @@ pub fn remove_node_source(
     let mut target = None;
     let mut duplicate = false;
     super::entries::parse_node_section_indexed(&sections, &mut diagnostics, |node, span| {
-        if !id.is_nil() && node.id == id {
+        if matches(node) {
             duplicate |= target.replace(span.start..span.end).is_some();
         }
     })
@@ -271,7 +319,7 @@ pub fn append_subscription_source(
     if let Some(cache) = options.cache {
         fields.push(format!("cache: {cache}"));
     }
-    let (entry, config) = managed_entry("subscription", name, url, &fields)?;
+    let (entry, config) = managed_entry("subscription", name, &quote(url)?, &fields)?;
     let [subscription] = config.subscriptions.as_slice() else {
         return Err(SourceEditError::default());
     };
@@ -400,17 +448,16 @@ fn managed_document(source: &SourceSnapshot) -> Result<Document<'_>, SourceEditE
     .map_err(|_| SourceEditError::default())
 }
 
-/// A scalar `name: value` entry, or with `fields` a block whose `url` is `value`.
+/// Parse one declaration, trying a bare key first and preserving the encoded dae value.
 fn managed_entry(
     section: &str,
     name: &str,
-    value: &str,
+    encoded_value: &str,
     fields: &[String],
 ) -> Result<(String, crate::Config), SourceEditError> {
     if name.trim().is_empty() {
         return Err(SourceEditError::default());
     }
-    let value = quote_scalar(value, None)?;
     let quoted = quote_scalar(name, None).map_err(|_| SourceEditError::default())?;
     let bare = name
         .bytes()
@@ -420,9 +467,9 @@ fn managed_entry(
     let mut reason = None;
     for key in bare.into_iter().chain([quoted]) {
         let entry = if fields.is_empty() {
-            format!("{key}: {value}")
+            format!("{key}: {encoded_value}")
         } else {
-            let mut entry = format!("{key}: {value} {{");
+            let mut entry = format!("{key}: {encoded_value} {{");
             for field in fields {
                 entry.push_str(&format!("\n        {field}"));
             }

@@ -1,6 +1,6 @@
 use super::*;
 
-fn patch(
+pub(super) fn patch(
     fixture: &Fixture,
     group: &Value,
     revision: &str,

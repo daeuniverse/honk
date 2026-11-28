@@ -19,9 +19,23 @@ const MAX_UPDATE_INTERVAL: u64 = 365 * 24 * 60 * 60;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NodeCreate {
-    pub(super) name: String,
-    pub(super) link: String,
+struct NodeCreate {
+    name: String,
+    #[serde(default, deserialize_with = "present")]
+    link: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    hops: Option<Vec<String>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(super) enum NodeSource {
+    Link(String),
+    Hops(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -52,7 +66,7 @@ pub(super) enum Action {
 }
 
 pub(super) enum Mutation {
-    CreateNode(NodeCreate),
+    CreateNode { name: String, source: NodeSource },
     CreateProvider(ProviderCreate),
     DeleteNode(String),
     DeleteProvider(String),
@@ -140,14 +154,18 @@ pub(super) fn conflict() -> ApiError {
     )
 }
 
-pub(super) fn referenced(groups: &[&String]) -> ApiError {
+pub(super) fn referenced(groups: &[&String], chains: &[uuid::Uuid]) -> ApiError {
+    let mut details = json!({"groups": groups});
+    if !chains.is_empty() {
+        details["chains"] = json!(chains);
+    }
     ApiError::new(
         StatusCode::CONFLICT,
         ErrorCode::StateConflict,
-        "Groups still name this node as their final outbound",
+        "The node is still referenced by a group or proxy chain",
         None,
     )
-    .with_details(json!({"groups":groups}))
+    .with_details(details)
 }
 
 pub(super) fn activation_error(
@@ -241,13 +259,42 @@ pub(super) async fn mutate(
                         json!({"resource":"/nodes","field":"name"}),
                     ));
                 }
-                if !(1..=8192).contains(&input.link.chars().count()) {
-                    return Err(invalid_value(
-                        "Node share link must be 1 to 8192 characters",
-                        json!({"resource":"/nodes","field":"link"}),
-                    ));
+                let source = match (input.link, input.hops) {
+                    (Some(link), None) => {
+                        if !(1..=8192).contains(&link.chars().count()) {
+                            return Err(invalid_value(
+                                "Node share link must be 1 to 8192 characters",
+                                json!({"resource":"/nodes","field":"link"}),
+                            ));
+                        }
+                        NodeSource::Link(link)
+                    }
+                    (None, Some(hops)) => {
+                        if !(2..=honk_config::node::MAX_CHAIN_HOPS).contains(&hops.len()) {
+                            return Err(invalid_value(
+                                "A proxy chain must have two to four hops",
+                                json!({"resource":"/nodes","field":"hops"}),
+                            ));
+                        }
+                        NodeSource::Hops(hops)
+                    }
+                    (None, None) => {
+                        return Err(invalid_value(
+                            "A share link or chain hops are required",
+                            json!({"field":"link","kind":"missing"}),
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(invalid_value(
+                            "Specify exactly one of link and hops",
+                            json!({"fields":["link","hops"]}),
+                        ));
+                    }
+                };
+                Mutation::CreateNode {
+                    name: input.name,
+                    source,
                 }
-                Mutation::CreateNode(input)
             }
             Action::CreateProvider => {
                 let input: ProviderCreate = super::body::decode(&body, invalid)?;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::native_api::management::{Completion, Mutation};
+use crate::native_api::management::{Completion, Mutation, NodeSource};
 
 impl Worker {
     pub(super) async fn manage(
@@ -23,20 +23,24 @@ impl Worker {
         }
         let main = &accepted.update.sources[0];
         use honk_config::parser::source_edit::{
-            append_node_source, append_subscription_source, remove_node_source,
-            remove_subscription_source,
+            append_chain_node_source, append_node_source, append_subscription_source,
+            remove_chain_node_source, remove_node_source, remove_subscription_source,
         };
         let content = match &mutation {
-            Mutation::CreateNode(input) => {
-                if active.nodes.iter().any(|node| node.name == input.name) {
+            Mutation::CreateNode { name, source } => {
+                if active.nodes.iter().any(|node| &node.name == name) {
                     return Err(management::conflict());
                 }
-                append_node_source(main, &input.name, &input.link).map_err(|error| {
+                let (field, edit) = match source {
+                    NodeSource::Link(link) => ("link", append_node_source(main, name, link)),
+                    NodeSource::Hops(hops) => ("hops", append_chain_node_source(main, name, hops)),
+                };
+                edit.map_err(|error| {
                     management::unsupported_value(
                         error
                             .reason
-                            .unwrap_or("The main source cannot hold this node name and share link"),
-                        json!({"resource":"/nodes","fields":["name","link"]}),
+                            .unwrap_or("The main source cannot hold this node declaration"),
+                        json!({"resource":"/nodes","fields":["name",field]}),
                     )
                 })?
             }
@@ -70,24 +74,40 @@ impl Worker {
                         node.protocol(),
                         honk_config::types::NodeProtocol::Direct
                             | honk_config::types::NodeProtocol::Block
-                            | honk_config::types::NodeProtocol::Chain
                     )
                 {
                     return Err(management::unsupported());
                 }
+                let content = match node.chain_hops() {
+                    Some(hops) => remove_chain_node_source(main, &node.name, hops),
+                    None => remove_node_source(main, node.id),
+                }
+                .map_err(|_| management::unsupported())?
+                .ok_or_else(management::unsupported)?;
                 let identity = catalog.snapshot();
                 let groups: Vec<_> = active
                     .groups
                     .iter()
-                    .filter(|group| group.final_outbound.as_deref() == Some(node.name.as_str()))
+                    .filter(|group| {
+                        group.final_outbound.as_ref() == Some(&node.name)
+                            || group.exit.as_ref() == Some(&node.name)
+                    })
                     .filter_map(|group| identity.groups.get(&group.name))
                     .collect();
-                if !groups.is_empty() {
-                    return Err(management::referenced(&groups));
+                let chains: Vec<_> = active
+                    .nodes
+                    .iter()
+                    .filter(|chain| {
+                        chain
+                            .resolved_chain_hops()
+                            .is_some_and(|hops| hops.contains(&node.id))
+                    })
+                    .map(|chain| chain.id)
+                    .collect();
+                if !groups.is_empty() || !chains.is_empty() {
+                    return Err(management::referenced(&groups, &chains));
                 }
-                remove_node_source(main, node.id)
-                    .map_err(|_| management::unsupported())?
-                    .ok_or_else(management::unsupported)?
+                content
             }
             Mutation::DeleteProvider(id) => {
                 if id == "inline" {
@@ -138,10 +158,10 @@ impl Worker {
             )
             .await?;
         let created = match &mutation {
-            Mutation::CreateNode(input) => candidate
+            Mutation::CreateNode { name, .. } => candidate
                 .nodes
                 .iter()
-                .find(|node| node.name == input.name && node.subscription_id.is_none())
+                .find(|node| &node.name == name && node.subscription_id.is_none())
                 .map(|node| ("nodes", node.id)),
             Mutation::CreateProvider(input) => candidate
                 .subscriptions

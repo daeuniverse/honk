@@ -230,6 +230,46 @@ fn managed_node_deletion_uses_normalized_identity_and_keeps_nested_siblings() {
 }
 
 #[test]
+fn managed_chains_keep_order_and_remove_only_the_unique_declaration() {
+    let text = "node {\r\n    old: a -> b # keep\r\n}\r\n";
+    let loaded = managed_source(text);
+    let source = &loaded.sources[0];
+    let hops = ["front: east".into(), "land -> west".into()];
+    assert!(append_chain_node_source(source, "old", &hops).is_err());
+    assert!(append_chain_node_source(source, "", &hops).is_err());
+    assert!(append_chain_node_source(source, "via", &hops[..1]).is_err());
+    let five_hops = ["a", "b", "c", "d", "e"].map(String::from);
+    assert!(append_chain_node_source(source, "via", &five_hops).is_err());
+    let invalid_hops = ["a".into(), "b\n}".into()];
+    assert!(append_chain_node_source(source, "via", &invalid_hops).is_err());
+    let edited = append_chain_node_source(source, "via", &hops).unwrap();
+    let loaded = managed_source(&edited);
+    let node = loaded
+        .config
+        .nodes
+        .iter()
+        .find(|node| node.name == "via")
+        .unwrap();
+    assert_eq!(node.chain_hops(), Some(hops.as_slice()));
+    let source = &loaded.sources[0];
+    assert!(
+        remove_chain_node_source(source, "old", &hops)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        remove_chain_node_source(source, "via", &hops)
+            .unwrap()
+            .as_deref(),
+        Some(text)
+    );
+    let doubled = managed_source("node {\n via: a -> b\n via: a -> b\n}\n");
+    assert!(
+        remove_chain_node_source(&doubled.sources[0], "via", &["a".into(), "b".into()]).is_err()
+    );
+}
+
+#[test]
 fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole() {
     for newline in ["\n", "\r\n"] {
         let text =
