@@ -59,7 +59,7 @@ use crate::stats::StatsManager;
 use types::*;
 
 /// Keeps connection tracking and per-rule accounting active for this consumer.
-#[must_use = "keep the guard for as long as connections should be tracked"]
+#[must_use = "dropping the guard stops native connection tracking"]
 pub struct ConnectionTrackingGuard(Arc<ConnectionTracker>);
 
 impl Drop for ConnectionTrackingGuard {

@@ -563,12 +563,15 @@ async fn node_share_link_matches_node_and_refuses_virtual_nodes() {
         .ws_headers
         .insert("x-custom".into(), "PRIVATE".into());
     headers.id = headers.derive_id();
+    let mut plaintext = Node::from_share_link("trojan://PRIVATE-pw@plain.example:443").unwrap();
+    plaintext.tls_mut().unwrap().enabled = false;
     let chain = Node::chain_from_nodes("two-hop", &[&good, &headers]).unwrap();
     let app = TestApp::new(|config| {
         config.experimental.clash_api.secret = CLASH.into();
         config
             .nodes
             .extend([good.clone(), masked.clone(), headers.clone(), chain.clone()]);
+        config.nodes.push(plaintext.clone());
         config.nodes.extend(forbidden.iter().cloned());
     })
     .await;
@@ -597,6 +600,7 @@ async fn node_share_link_matches_node_and_refuses_virtual_nodes() {
         Config::builtin_block_node().id,
         chain.id,
         headers.id,
+        plaintext.id,
     ] {
         error_response(
             app.get(&path(id)).send().await.unwrap(),

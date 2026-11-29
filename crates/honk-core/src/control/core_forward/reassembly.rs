@@ -1,8 +1,8 @@
 //! Reassembly timeout control output on the same Core/FIB/policy owner.
 
 use super::{
-    Disposition, FirewallVerdict, PolicyGeneration, PolicyRead, Resolution, RoutedCore,
-    disposition, mode_decision, route_action,
+    Disposition, FirewallVerdict, OutboundIndex, PolicyGeneration, PolicyRead, Resolution,
+    RoutedCore, disposition, mode_decision, route_action,
 };
 use honk_datapath::{
     firewall::{FragmentLease, Tuple},
@@ -213,11 +213,12 @@ impl RoutedCore {
                     action.outbound.clone(),
                     action.must,
                 );
+                let builtin = mode.builtin_outbound();
                 let marked = action.outbound == "direct"
-                    && mode.name == "direct"
+                    && builtin == Some(OutboundIndex::Direct)
                     && action.mark.is_some_and(|mark| mark != 0);
                 if disposition(
-                    &mode.name,
+                    builtin,
                     action.must,
                     marked,
                     query,

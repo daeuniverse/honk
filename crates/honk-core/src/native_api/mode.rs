@@ -88,7 +88,7 @@ async fn document(
         Selection::Target(Some(target)) => {
             let catalog = state.observation.core.catalog.snapshot();
             let name = target.current_name(&config, &catalog.groups);
-            let secrets = state.observation.configuration.current_secrets();
+            let secrets = state.observation.configuration.secrets_with(&config);
             let (kind, id) = match target {
                 ModeTarget::Node { id, .. } => ("node", json!(id)),
                 ModeTarget::Group { id, .. } => ("group", json!(id)),

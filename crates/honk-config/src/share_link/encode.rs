@@ -484,7 +484,9 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
         }
         (OutboundConfig::Trojan(a), OutboundConfig::Trojan(b)) => {
             restore_network(&a.network, &mut b.network);
-            b.tls.enabled = a.tls.enabled;
+            if matches!(a.tls.effective_reality_public_key(), Ok(Some(_))) {
+                b.tls.enabled = a.tls.enabled;
+            }
         }
         (OutboundConfig::AnyTls(a), OutboundConfig::AnyTls(b)) => {
             restore_network(&a.network, &mut b.network);

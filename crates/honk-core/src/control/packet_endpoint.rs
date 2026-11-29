@@ -1495,13 +1495,6 @@ impl Drop for PacketEndpointOwner {
 }
 
 impl EndpointRuntime {
-    async fn initialize_packet_flags(&mut self) -> anyhow::Result<()> {
-        self.plane
-            .ensure_datapath_flags_coordinator()?
-            .ensure_initialized(false, false)
-            .await
-    }
-
     async fn handle_command(
         &mut self,
         mut command: super::ControlCommand,
@@ -1672,11 +1665,11 @@ impl EndpointRuntime {
             (false, None, None, Ok(None))
         };
         let fact_scope = self.standalone_dns_scope;
-        if failure.is_none()
-            && !self.shared.is_closing()
-            && let Err(error) = self.initialize_packet_flags().await
-        {
-            failure = Some(error);
+        if failure.is_none() && !self.shared.is_closing() {
+            failure = match self.plane.ensure_datapath_flags_coordinator() {
+                Ok(flags) => flags.ensure_initialized(false, false).await.err(),
+                Err(error) => Some(error),
+            };
         }
         let mut dns_listener = None;
         if configured_packet && failure.is_none() && !self.shared.is_closing() {

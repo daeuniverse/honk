@@ -722,11 +722,8 @@ fn routed_only_rejects_implicit_requirements_and_marked_or_proxy_policy() {
     assert!(validate_policy(&routing).is_err());
 }
 
-#[test]
-fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
-    let mut config = honk_config::Config::default();
-    config.ensure_builtin_nodes();
-    let query = RouteQuery {
+fn execution_query() -> RouteQuery {
+    RouteQuery {
         ingress: Ingress {
             scope: honk_datapath::ScopeId::HOST,
             namespace: 1,
@@ -739,7 +736,14 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         protocol: 6,
         ports: Some((40000, 443)),
         traffic_class: 0,
-    };
+    }
+}
+
+#[test]
+fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let query = execution_query();
     for (state, routed, must, expected) in [
         (
             crate::mode::ModeState::new("Rule", "block"),
@@ -794,7 +798,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         );
         assert_eq!(
             disposition(
-                &selected.name,
+                selected.builtin_outbound(),
                 must,
                 false,
                 query,
@@ -805,7 +809,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         );
     }
     assert_eq!(
-        disposition("proxy", false, false, query, Execution::RoutedOnly, false),
+        disposition(None, false, false, query, Execution::RoutedOnly, false),
         Disposition::Drop
     );
     let dns = RouteQuery {
@@ -815,7 +819,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
     };
     assert_eq!(
         disposition(
-            "direct",
+            Some(OutboundIndex::Direct),
             false,
             false,
             dns,
@@ -825,23 +829,23 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         Disposition::Endpoint
     );
     assert_eq!(
-        disposition("direct", true, false, dns, Execution::MixedEndpoints, false),
-        Disposition::Core
-    );
-    assert_eq!(
         disposition(
-            "proxy",
+            Some(OutboundIndex::Direct),
+            true,
             false,
-            false,
-            query,
+            dns,
             Execution::MixedEndpoints,
-            true
+            false
         ),
         Disposition::Core
     );
     assert_eq!(
+        disposition(None, false, false, query, Execution::MixedEndpoints, true),
+        Disposition::Core
+    );
+    assert_eq!(
         disposition(
-            "block",
+            Some(OutboundIndex::Block),
             false,
             false,
             query,
@@ -851,9 +855,87 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         Disposition::Drop
     );
     assert_eq!(
-        disposition("block", true, false, query, Execution::MixedEndpoints, true),
+        disposition(
+            Some(OutboundIndex::Block),
+            true,
+            false,
+            query,
+            Execution::MixedEndpoints,
+            true
+        ),
         Disposition::Drop
     );
+}
+
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn mixed_core_preserves_global_target_identity_for_reserved_display_names() {
+    use crate::control::{
+        client::NativeModeTarget, reload::OutboundConstraint, tests::support::control_plane,
+    };
+    use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
+
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    for name in ["direct", "block"] {
+        config.groups.push(honk_config::node::Group {
+            name: name.into(),
+            nodes: vec![DIRECT_NODE_ID],
+            ..Default::default()
+        });
+    }
+    let catalog = crate::observe::catalog::Catalog::new(&config).snapshot();
+    let mut plane = control_plane(config.clone());
+    let flags = plane.ensure_datapath_flags_coordinator().unwrap();
+    flags.initialize(false, false).await.unwrap();
+    let select = async |target: NativeModeTarget| {
+        flags
+            .set_native_mode("global", Some(&target), &config, &catalog.groups)
+            .await
+            .unwrap()
+    };
+    let execute = |decision: ModeDecision, must| {
+        disposition(
+            decision.builtin_outbound(),
+            must,
+            false,
+            execution_query(),
+            Execution::MixedEndpoints,
+            false,
+        )
+    };
+    for name in ["direct", "block"] {
+        let state = select(NativeModeTarget::Group {
+            id: catalog.groups[name].clone(),
+        })
+        .await;
+        for (route, must, expected) in [
+            ("proxy", false, Disposition::Endpoint),
+            ("direct", true, Disposition::Core),
+            ("block", false, Disposition::Drop),
+        ] {
+            let decision = mode_decision(Some(&state), &config, Some(&catalog), route.into(), must);
+            assert_eq!(
+                execute(decision, must),
+                expected,
+                "pinned group {name}, route {route}"
+            );
+        }
+        let user_node = ModeDecision {
+            name: name.into(),
+            constraint: OutboundConstraint::Node(uuid::Uuid::from_u128(123)),
+            group_id: None,
+        };
+        assert_eq!(execute(user_node, false), Disposition::Endpoint);
+    }
+    for (id, expected) in [
+        (DIRECT_NODE_ID, Disposition::Core),
+        (BLOCK_NODE_ID, Disposition::Drop),
+    ] {
+        let state = select(NativeModeTarget::Node { id: id.to_string() }).await;
+        let decision = mode_decision(Some(&state), &config, Some(&catalog), "proxy".into(), false);
+        assert_eq!(execute(decision, false), expected);
+    }
 }
 
 #[tokio::test]

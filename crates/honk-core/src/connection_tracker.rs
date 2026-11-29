@@ -272,12 +272,6 @@ impl ConnectionEntry {
     }
 }
 
-#[derive(Default)]
-struct Consumers {
-    #[cfg(feature = "native-api")]
-    native_consumers: usize,
-}
-
 #[cfg(feature = "native-api")]
 #[derive(Default)]
 struct RuleTrafficTable {
@@ -296,9 +290,10 @@ impl RuleTrafficTable {
         };
         for (total, live) in [(up, &entry.upload), (down, &entry.download)] {
             let bytes = live.load(Ordering::Relaxed);
-            // A snapshot excludes every flusher, including an overflowing add until it has saturated.
-            if bytes != 0 && total.fetch_add(bytes, Ordering::Relaxed) > u64::MAX - bytes {
-                total.store(u64::MAX, Ordering::Relaxed);
+            if bytes != 0 {
+                let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(bytes))
+                });
             }
         }
     }
@@ -309,7 +304,10 @@ impl RuleTrafficTable {
 pub struct ConnectionTracker {
     entries: DashMap<uuid::Uuid, TrackedConnection>,
     consumers: AtomicU8,
-    consumer_transition: parking_lot::Mutex<Consumers>,
+    #[cfg(feature = "native-api")]
+    consumer_transition: parking_lot::Mutex<usize>,
+    #[cfg(not(feature = "native-api"))]
+    consumer_transition: parking_lot::Mutex<()>,
     #[cfg(feature = "native-api")]
     rule_accounting: parking_lot::RwLock<RuleTrafficTable>,
 }
@@ -365,21 +363,21 @@ impl ConnectionTracker {
 
     #[cfg(feature = "native-api")]
     pub(crate) fn enable_native(&self) {
-        let mut consumers = self.consumer_transition.lock();
-        consumers.native_consumers += 1;
-        if consumers.native_consumers == 1 {
+        let mut count = self.consumer_transition.lock();
+        *count += 1;
+        if *count == 1 {
             self.consumers.fetch_or(NATIVE_CONSUMER, Ordering::AcqRel);
         }
     }
 
     #[cfg(feature = "native-api")]
     pub(crate) fn disable_native(&self) {
-        let mut consumers = self.consumer_transition.lock();
-        if consumers.native_consumers == 0 {
+        let mut count = self.consumer_transition.lock();
+        if *count == 0 {
             return;
         }
-        consumers.native_consumers -= 1;
-        if consumers.native_consumers != 0 {
+        *count -= 1;
+        if *count != 0 {
             return;
         }
         let previous = self.consumers.fetch_and(!NATIVE_CONSUMER, Ordering::AcqRel);
@@ -616,17 +614,27 @@ impl ConnectionTracker {
         &self,
         generation: u64,
         slot_count: usize,
-    ) -> Vec<(u64, u64)> {
-        let mut totals = vec![(0u64, 0u64); slot_count];
+        deadline: Instant,
+    ) -> Option<Vec<(u64, u64)>> {
         // A connection is either live or flushed, never both. Live counters are sampled independently.
-        let table = self.rule_accounting.write();
+        let table = self.rule_accounting.try_write_until(deadline)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut totals = vec![(0u64, 0u64); slot_count];
         if generation == table.generation {
             let length = slot_count.min(table.closed.len());
             let slots = &mut totals[..length];
-            for (slot, (up, down)) in slots.iter_mut().zip(&table.closed) {
+            for (index, (slot, (up, down))) in slots.iter_mut().zip(&table.closed).enumerate() {
+                if index.is_multiple_of(256) && Instant::now() >= deadline {
+                    return None;
+                }
                 *slot = (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
             }
-            for tracked in &self.entries {
+            for (index, tracked) in self.entries.iter().enumerate() {
+                if index.is_multiple_of(256) && Instant::now() >= deadline {
+                    return None;
+                }
                 let entry = &tracked.entry;
                 if let Some((up, down)) = entry.rule_slot(generation).and_then(|i| slots.get_mut(i))
                 {
@@ -635,7 +643,7 @@ impl ConnectionTracker {
                 }
             }
         }
-        totals
+        (Instant::now() < deadline).then_some(totals)
     }
 
     #[cfg(any(feature = "native-api", feature = "clash-api", test))]
@@ -750,6 +758,20 @@ mod tests {
         let ids: Vec<_> = (0..64)
             .map(|n| register(n, Some((7, (n % 2) as u32)), n as u64 + 1, 1))
             .collect();
+        assert!(
+            tracker
+                .rule_traffic_snapshot(7, 2, Instant::now())
+                .is_none()
+        );
+        let snapshot = |generation| {
+            tracker
+                .rule_traffic_snapshot(
+                    generation,
+                    2,
+                    Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .unwrap()
+        };
         let expected = [(1024, 32), (1056, 32)];
         let gate = std::sync::Barrier::new(3);
         std::thread::scope(|scope| {
@@ -765,24 +787,24 @@ mod tests {
             }
             gate.wait();
             for _ in 0..32 {
-                assert_eq!(tracker.rule_traffic_snapshot(7, 2), expected);
+                assert_eq!(snapshot(7), expected);
             }
         });
-        assert_eq!(tracker.rule_traffic_snapshot(7, 2), expected);
+        assert_eq!(snapshot(7), expected);
         for (n, tag) in [None, Some((6, 0)), Some((7, u32::MAX))]
             .into_iter()
             .enumerate()
         {
             let id = register(n as u128, tag, 100, 400);
-            assert_eq!(tracker.rule_traffic_snapshot(7, 2), expected);
+            assert_eq!(snapshot(7), expected);
             tracker.remove(&id);
         }
         let id = register(0, Some((7, 0)), u64::MAX, u64::MAX);
         let saturated = [(u64::MAX, u64::MAX), expected[1]];
-        assert_eq!(tracker.rule_traffic_snapshot(7, 2), saturated);
+        assert_eq!(snapshot(7), saturated);
         tracker.remove(&id);
-        assert_eq!(tracker.rule_traffic_snapshot(7, 2), saturated);
-        assert_eq!(tracker.rule_traffic_snapshot(8, 2), [(0, 0); 2]);
+        assert_eq!(snapshot(7), saturated);
+        assert_eq!(snapshot(8), [(0, 0); 2]);
     }
 
     #[cfg(feature = "native-api")]

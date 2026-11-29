@@ -70,10 +70,6 @@ const NAME: usize = 8;
 const MEMBERS: usize = 9;
 const MAX_CHECK_URL_BYTES: usize = 2048;
 
-fn paths() -> [&'static str; FIELDS.len()] {
-    FIELDS.map(|(_, path, _)| path)
-}
-
 pub(super) struct GroupPatch {
     pub(super) id: String,
     pub(super) name: String,
@@ -84,7 +80,7 @@ pub(super) struct GroupPatch {
     active: Arc<Config>,
     identity: Arc<CatalogIdentity>,
     pub(super) catalog: Arc<Catalog>,
-    operations: Value,
+    operations: Result<Vec<(usize, PatchOp)>, ApiError>,
 }
 
 #[derive(Debug)]
@@ -214,14 +210,13 @@ fn field(operation: &serde_json::Map<String, Value>, key: &'static str) -> Resul
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    let paths = paths();
-    paths
+    FIELDS
         .iter()
-        .position(|candidate| *candidate == pointer)
+        .position(|(_, path, _)| *path == pointer)
         .ok_or_else(|| {
             unsupported(
                 "Group patch path is unsupported",
-                json!({"field": key, "allowed": paths}),
+                json!({"field": key, "allowed": FIELDS.map(|(_, path, _)| path)}),
             )
         })
 }
@@ -305,14 +300,25 @@ fn check_url(value: &str) -> Option<String> {
     })
 }
 
+enum PatchOp {
+    Add(Value),
+    Replace(Value),
+    Test(Value),
+    Remove,
+    Copy(usize),
+    Move(usize),
+}
+
 /// The body checks that precede the `If-Match` comparison: a non-empty array
 /// within the operation limit whose operations name a known `op`, their
 /// required members and supported paths.
-fn operation_list(value: &Value) -> Result<&Vec<Value>, ApiError> {
-    let operations = value
-        .as_array()
-        .filter(|operations| !operations.is_empty())
-        .ok_or_else(invalid)?;
+fn operation_list(value: Value) -> Result<Vec<(usize, PatchOp)>, ApiError> {
+    let Value::Array(operations) = value else {
+        return Err(invalid());
+    };
+    if operations.is_empty() {
+        return Err(invalid());
+    }
     if operations.len() > MAX_PATCH_OPERATIONS {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -321,29 +327,40 @@ fn operation_list(value: &Value) -> Result<&Vec<Value>, ApiError> {
             None,
         ));
     }
-    for operation in operations {
-        let operation = operation.as_object().ok_or_else(invalid)?;
-        let op = operation.get("op").and_then(Value::as_str);
-        let complete = match op {
-            Some("add" | "replace" | "test") => operation.contains_key("value"),
-            Some("remove" | "copy" | "move") => true,
-            _ => false,
-        };
-        if !complete {
-            return Err(invalid());
-        }
-        field(operation, "path")?;
-        if matches!(op, Some("copy" | "move")) {
-            field(operation, "from")?;
-        }
-    }
-    Ok(operations)
+    operations
+        .into_iter()
+        .map(|operation| {
+            let Value::Object(mut fields) = operation else {
+                return Err(invalid());
+            };
+            let op = fields.remove("op").ok_or_else(invalid)?;
+            let mut with_value = |make: fn(Value) -> PatchOp| {
+                let value = fields.remove("value").ok_or_else(invalid)?;
+                Ok((field(&fields, "path")?, make(value)))
+            };
+            match op.as_str() {
+                Some("add") => with_value(PatchOp::Add),
+                Some("replace") => with_value(PatchOp::Replace),
+                Some("test") => with_value(PatchOp::Test),
+                Some("remove") => Ok((field(&fields, "path")?, PatchOp::Remove)),
+                Some("copy") => Ok((
+                    field(&fields, "path")?,
+                    PatchOp::Copy(field(&fields, "from")?),
+                )),
+                Some("move") => Ok((
+                    field(&fields, "path")?,
+                    PatchOp::Move(field(&fields, "from")?),
+                )),
+                _ => Err(invalid()),
+            }
+        })
+        .collect()
 }
 
 impl GroupPatch {
-    /// Body checks that the coordinator runs before the revision comparison.
+    /// Surface a malformed operation before comparing the accepted revision.
     pub(super) fn validate_shape(&self) -> Result<(), ApiError> {
-        operation_list(&self.operations).map(drop)
+        self.operations.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
     fn static_members(
@@ -438,42 +455,31 @@ impl GroupPatch {
             ),
         ];
         let mut values = initial.clone().map(Some);
-        let operations = operation_list(&self.operations)?;
+        let operations = self.operations.as_ref().map_err(Clone::clone)?;
         let mut materialize = false;
-        let rejected = |op: &str, path: usize| {
+        let rejected = |op: &PatchOp, path: usize| {
             // Without a policy write the group cannot become URLTest, so any
             // tolerance write fails on the policy rule whatever its value.
             let never_urltest = || {
                 initial[POLICY]["kind"] != "urltest"
-                    && !operations.iter().any(|operation| {
-                        operation.get("path").and_then(Value::as_str) == Some(FIELDS[POLICY].1)
-                    })
+                    && !operations.iter().any(|(path, _)| *path == POLICY)
             };
-            if path == TOLERANCE && op != "test" && never_urltest() {
+            if path == TOLERANCE && !matches!(op, PatchOp::Test(_)) && never_urltest() {
                 tolerance_not_urltest()
             } else {
                 unsupported_value(path)
             }
         };
-        for operation in operations {
-            let operation = operation.as_object().ok_or_else(invalid)?;
-            let op = operation
-                .get("op")
-                .and_then(Value::as_str)
-                .ok_or_else(invalid)?;
-            let path = field(operation, "path")?;
-            materialize |= path == MEMBERS && op != "test";
+        for (path, op) in operations {
+            let path = *path;
+            materialize |= path == MEMBERS && !matches!(op, PatchOp::Test(_));
             match op {
-                "add" | "replace" | "test" => {
-                    if !operation.contains_key("value") {
+                PatchOp::Add(value) | PatchOp::Replace(value) | PatchOp::Test(value) => {
+                    let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
+                    if !matches!(op, PatchOp::Add(_)) && values[path].is_none() {
                         return Err(invalid());
                     }
-                    let value =
-                        normalized(path, &operation["value"]).ok_or_else(|| rejected(op, path))?;
-                    if op != "add" && values[path].is_none() {
-                        return Err(invalid());
-                    }
-                    if op == "test" {
+                    if matches!(op, PatchOp::Test(_)) {
                         if values[path].as_ref() != Some(&value) {
                             return Err(ApiError::new(
                                 StatusCode::CONFLICT,
@@ -486,7 +492,7 @@ impl GroupPatch {
                         values[path] = Some(value);
                     }
                 }
-                "remove" => {
+                PatchOp::Remove => {
                     if matches!(path, NAME | MEMBERS) {
                         return Err(unsupported_value(path));
                     }
@@ -494,19 +500,21 @@ impl GroupPatch {
                         return Err(invalid());
                     }
                 }
-                "copy" | "move" => {
-                    let from = field(operation, "from")?;
-                    if op == "move" && from != path && matches!(from, NAME | MEMBERS) {
+                PatchOp::Copy(from) | PatchOp::Move(from) => {
+                    let from = *from;
+                    if matches!(op, PatchOp::Move(_))
+                        && from != path
+                        && matches!(from, NAME | MEMBERS)
+                    {
                         return Err(unsupported_value(from));
                     }
                     let value = values[from].as_ref().ok_or_else(invalid)?;
                     let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
-                    if op == "move" {
+                    if matches!(op, PatchOp::Move(_)) {
                         values[from] = None;
                     }
                     values[path] = Some(value);
                 }
-                _ => return Err(invalid()),
             }
         }
         let urltest = values[POLICY]
@@ -696,7 +704,7 @@ pub(super) async fn patch(
                 active: Arc::clone(&config),
                 identity,
                 catalog: Arc::clone(&state.observation.core.catalog),
-                operations,
+                operations: operation_list(operations),
             })
         }
         .await;
@@ -856,7 +864,7 @@ mod tests {
             active,
             identity: catalog.snapshot(),
             catalog,
-            operations,
+            operations: operation_list(operations),
         }
     }
 
@@ -930,7 +938,7 @@ mod tests {
             ("first".into(), "PRIVATE".into()),
             ("second".into(), "PRIVATE".into()),
         ];
-        let allowed = |field| json!({"field":field,"allowed":paths()});
+        let allowed = |field| json!({"field":field,"allowed":FIELDS.map(|(_, path, _)| path)});
         for (patch, message, details) in [
             (
                 request(json!([{"op":"replace","path":"/config/PRIVATE","value":1}])),
@@ -1055,8 +1063,9 @@ mod tests {
             patch.changes().unwrap().fields,
             vec![(GroupField::CheckUrl, None)]
         );
-        patch.operations =
-            json!([{"op":"replace","path":"/config/check_url","value":"http://example.test/"}]);
+        patch.operations = operation_list(
+            json!([{"op":"replace","path":"/config/check_url","value":"http://example.test/"}]),
+        );
         assert!(patch.changes().unwrap().fields.is_empty());
     }
 

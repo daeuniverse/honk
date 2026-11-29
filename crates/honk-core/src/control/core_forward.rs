@@ -5,7 +5,7 @@
 
 use super::ControlPlane;
 use super::connection::{
-    handoff::mode_decision,
+    handoff::{ModeDecision, mode_decision},
     routing::{PacketRoutingSnapshot, RoutingDecision},
 };
 pub use super::packet_endpoint::EndpointAdmission;
@@ -22,7 +22,7 @@ use honk_datapath::{
         CoreForward, ForwardError, Ingress, MarkProvenance, Packet, Prepared, Route, RouteQuery,
     },
 };
-use honk_ebpf_common::DomainRouting;
+use honk_ebpf_common::{DomainRouting, OutboundIndex};
 use honk_netstack::{MemoryBudget, MemoryReservation, transit::TransitError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,18 +168,21 @@ fn route_action<'a>(
 }
 
 fn disposition(
-    outbound: &str,
+    builtin: Option<OutboundIndex>,
     must: bool,
     marked: bool,
     query: RouteQuery,
     execution: Execution,
     retained: bool,
 ) -> Disposition {
-    if outbound == "block" {
+    if builtin == Some(OutboundIndex::Block) {
         return Disposition::Drop;
     }
     let dns = query.ports.is_some_and(|ports| ports.1 == 53);
-    if outbound == "direct" && !marked && (execution == Execution::RoutedOnly || !dns || must) {
+    if builtin == Some(OutboundIndex::Direct)
+        && !marked
+        && (execution == Execution::RoutedOnly || !dns || must)
+    {
         return Disposition::Core;
     }
     if execution == Execution::MixedEndpoints && matches!(query.protocol, 6 | 17) {
@@ -763,7 +766,7 @@ impl RoutedCore {
             &action.outbound
         };
         match disposition(
-            outbound,
+            ModeDecision::named_builtin(outbound),
             action.must,
             action.mark.is_some_and(|mark| mark != 0),
             query,
@@ -904,11 +907,12 @@ impl RoutedCore {
                 action.outbound.clone(),
                 action.must,
             );
+            let builtin = mode.builtin_outbound();
             let marked = action.outbound == "direct"
-                && mode.name == "direct"
+                && builtin == Some(OutboundIndex::Direct)
                 && action.mark.is_some_and(|mark| mark != 0);
             let selected = disposition(
-                &mode.name,
+                builtin,
                 action.must,
                 marked,
                 packet.query(),

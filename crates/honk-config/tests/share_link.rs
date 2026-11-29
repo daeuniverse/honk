@@ -2713,6 +2713,9 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
     reject(Config::builtin_direct_node());
     reject(Config::builtin_block_node());
     reject(Node::chain("chain", vec!["a".into(), "b".into()]));
+    let mut plain_trojan = Node::from_share_link("trojan://p@proxy.example:443").unwrap();
+    plain_trojan.tls_mut().unwrap().enabled = false;
+    reject(plain_trojan);
     let ws = Node::from_share_link("trojan://p@proxy.example:443?type=ws").unwrap();
     let mut node = ws.clone();
     node.transport_mut()

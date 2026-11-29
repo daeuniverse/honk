@@ -12,6 +12,15 @@ fn managed_source(content: &str) -> super::super::LoadedConfig {
 }
 
 #[test]
+fn splices_keep_insertions_at_the_same_offset_in_request_order() {
+    let mut edits = Splices::default();
+    for (span, text) in [(1..2, "new"), (1..1, "first "), (1..1, "second ")] {
+        edits.push((span, text.into())).unwrap();
+    }
+    assert_eq!(edits.apply("(x)").unwrap(), "(first second new)");
+}
+
+#[test]
 fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
     let source = "assets { subscription { ua: 'inherited' } }\r\nsubscription {\r\n  old: {\r\n    url: 'https://example.test/feed'\r\n    ua: 'shadow'\r\n    ua: 'last' # keep the note\r\n    download_detour: direct\r\n    headers { X-Token: 'keep' }\r\n    enabled: true\r\n  }\r\n  next: 'https://other.test/' # sibling\r\n}\r\n";
     let loaded = managed_source(source);

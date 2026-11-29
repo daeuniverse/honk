@@ -419,11 +419,6 @@ pub(super) async fn node(
         })
 }
 
-#[derive(serde::Serialize)]
-struct ShareLink {
-    link: String,
-}
-
 pub(super) async fn node_share_link(
     state: &NativeState,
     node_id: &str,
@@ -467,7 +462,7 @@ pub(super) async fn node_share_link(
         )
         .with_reason(super::types::WriteRefusal::ListenerSecretInContent));
     }
-    Ok(Json(ShareLink { link }).into_response())
+    Ok(Json(json!({"link": link})).into_response())
 }
 
 fn share_link_contains_secret(link: &str, secrets: &ListenerSecrets) -> bool {

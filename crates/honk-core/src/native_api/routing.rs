@@ -288,7 +288,8 @@ pub(super) async fn rules(
         let generation = state.diagnostics.read().generation;
         let bytes = state
             .tracker
-            .rule_traffic_snapshot(generation, router.route_count() + 1);
+            .rule_traffic_snapshot(generation, router.route_count() + 1, deadline)
+            .ok_or_else(|| snapshot_unavailable(id))?;
         let mut result = dictionary(
             &router,
             &state.instance_id,
