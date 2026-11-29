@@ -4,18 +4,6 @@ use crate::group::{DialKey, GroupMember, ScoreView, SelectorState, Target};
 
 use super::*;
 
-/// Read-only evidence for the immediate member that represented this leaf in a verification decision.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScoreMemberCoverage {
-    pub node_id: Uuid,
-    pub via_groups: Vec<String>,
-    pub evaluated: bool,
-    pub pending: bool,
-    pub usable: bool,
-    pub excluded: bool,
-    pub question: ScoreEvidenceQuestion,
-}
-
 pub(in crate::group) struct ExcludedScoreLeaf<'a> {
     node_id: Uuid,
     final_owners: &'a [String],

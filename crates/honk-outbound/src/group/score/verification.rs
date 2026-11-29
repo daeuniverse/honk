@@ -1,5 +1,4 @@
 use super::ranking::decision;
-use super::selection::ScoreMemberCoverage;
 use super::*;
 use honk_config::node::Node;
 
@@ -77,6 +76,18 @@ pub enum ScoreTrialSource {
     Cold,
     Periodic,
     Recovery,
+}
+
+/// Read-only evidence for the immediate member that represented this leaf in a verification decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoreMemberCoverage {
+    pub node_id: Uuid,
+    pub via_groups: Vec<String>,
+    pub evaluated: bool,
+    pub pending: bool,
+    pub usable: bool,
+    pub excluded: bool,
+    pub question: ScoreEvidenceQuestion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

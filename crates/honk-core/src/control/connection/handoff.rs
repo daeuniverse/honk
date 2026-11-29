@@ -473,6 +473,17 @@ pub(in crate::control) struct ModeDecision {
     pub(in crate::control) group_id: Option<String>,
 }
 
+impl ModeDecision {
+    fn passthrough(name: String, constraint: crate::control::reload::OutboundConstraint) -> Self {
+        Self {
+            name,
+            constraint,
+            #[cfg(feature = "native-api")]
+            group_id: None,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl ModeDecision {
     pub(in crate::control) fn named_builtin(name: &str) -> Option<OutboundIndex> {
@@ -531,20 +542,13 @@ impl ModeDecision {
                 ModeOverride::Unchanged => return,
                 ModeOverride::Direct => ("direct".into(), OutboundConstraint::Any),
                 ModeOverride::Block => ("block".into(), OutboundConstraint::Any),
-                ModeOverride::Node(id) if id == honk_config::config::DIRECT_NODE_ID => {
+                ModeOverride::Node { id, .. } if id == honk_config::config::DIRECT_NODE_ID => {
                     ("direct".into(), OutboundConstraint::Any)
                 }
-                ModeOverride::Node(id) if id == honk_config::config::BLOCK_NODE_ID => {
+                ModeOverride::Node { id, .. } if id == honk_config::config::BLOCK_NODE_ID => {
                     ("block".into(), OutboundConstraint::Any)
                 }
-                ModeOverride::Node(id) => {
-                    let node = config
-                        .nodes
-                        .iter()
-                        .find(|node| node.id == id)
-                        .expect("validated mode target");
-                    (node.name.clone(), OutboundConstraint::Node(id))
-                }
+                ModeOverride::Node { id, name } => (name, OutboundConstraint::Node(id)),
                 ModeOverride::Group(name) => {
                     self.group_id = catalog.groups.get(&name).cloned();
                     (name, OutboundConstraint::Group)
@@ -763,57 +767,41 @@ impl ControlPlaneHandle {
         must: bool,
         constraint: OutboundConstraint,
     ) -> ModeDecision {
-        let mut result = ModeDecision {
-            name: outbound_name,
-            constraint,
-            #[cfg(feature = "native-api")]
-            group_id: None,
+        let Some(mode_state) = self
+            .mode_state
+            .as_ref()
+            .filter(|_| !must && outbound_name != "block")
+        else {
+            return ModeDecision::passthrough(outbound_name, constraint);
         };
-        let Some(mode_state) = &self.mode_state else {
-            return result;
-        };
-        if must || result.name == "block" {
-            return result;
-        }
+        let config = self.config.read().await;
         let state = mode_state.read().clone();
         #[cfg(feature = "native-api")]
-        if state.is_native() {
-            let config = self.config.read().await;
-            let state = mode_state.read().clone();
-            let catalog = self.native.as_ref().map(|native| native.catalog.snapshot());
-            result.apply_native_override(&state, must, &config, catalog.as_deref());
-            return result;
-        }
-        let selection = state.global_selection();
-        let selection_resolvable = if state.is_global() && !selection.is_empty() {
-            let config = self.config.read().await;
-            matches!(selection, "direct" | "block")
-                || config.groups.iter().any(|group| group.name == selection)
-                || config.nodes.iter().any(|node| node.name == selection)
-        } else {
-            false
-        };
-        result.name = state.override_outbound(&result.name, false, selection_resolvable);
-        if state.is_direct() || selection_resolvable || result.name == "block" {
-            result.constraint = OutboundConstraint::Any;
-        }
-        result
+        let catalog = state
+            .is_native()
+            .then(|| self.native.as_ref().map(|native| native.catalog.snapshot()))
+            .flatten();
+        resolve_mode_decision(
+            Some(&state),
+            &config,
+            #[cfg(feature = "native-api")]
+            catalog.as_deref(),
+            outbound_name,
+            must,
+            constraint,
+        )
     }
 }
 
-pub(in crate::control) fn mode_decision(
+fn resolve_mode_decision(
     state: Option<&crate::mode::ModeState>,
     config: &honk_config::Config,
     #[cfg(feature = "native-api")] catalog: Option<&crate::observe::catalog::CatalogIdentity>,
     outbound: String,
     must: bool,
+    constraint: OutboundConstraint,
 ) -> ModeDecision {
-    let mut result = ModeDecision {
-        name: outbound,
-        constraint: Default::default(),
-        #[cfg(feature = "native-api")]
-        group_id: None,
-    };
+    let mut result = ModeDecision::passthrough(outbound, constraint);
     let Some(state) = state else {
         return result;
     };
@@ -832,7 +820,28 @@ pub(in crate::control) fn mode_decision(
             || config.groups.iter().any(|group| group.name == selection)
             || config.nodes.iter().any(|node| node.name == selection));
     result.name = state.override_outbound(&result.name, must, resolvable);
+    if state.is_direct() || resolvable || result.name == "block" {
+        result.constraint = OutboundConstraint::Any;
+    }
     result
+}
+
+pub(in crate::control) fn mode_decision(
+    state: Option<&crate::mode::ModeState>,
+    config: &honk_config::Config,
+    #[cfg(feature = "native-api")] catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    outbound: String,
+    must: bool,
+) -> ModeDecision {
+    resolve_mode_decision(
+        state,
+        config,
+        #[cfg(feature = "native-api")]
+        catalog,
+        outbound,
+        must,
+        OutboundConstraint::Any,
+    )
 }
 
 #[cfg(test)]

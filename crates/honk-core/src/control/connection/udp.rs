@@ -373,9 +373,8 @@ impl ControlPlaneHandle {
             .map(|owner| owner.name());
         let group_owner =
             handoff_group.is_some() || matches!(&raw_dns_route, Some(RawDnsRoute::Group(_)));
-        #[cfg(feature = "native-api")]
-        let mut rule_generation = 0;
-        let mut route = if let Some(snapshot) = &mut packet_routing {
+        #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
+        let (mut route, rule_generation) = if let Some(snapshot) = &mut packet_routing {
             let mut input =
                 build_connection_info(quic_domain.clone(), original_dst, client_addr, "udp", None);
             input.dscp = lease.packet_dscp;
@@ -389,10 +388,10 @@ impl ControlPlaneHandle {
             )
             .await?;
             #[cfg(feature = "native-api")]
-            {
-                rule_generation = snapshot.generation;
-            }
-            std::mem::take(&mut snapshot.decision)
+            let rule_generation = snapshot.generation;
+            #[cfg(not(feature = "native-api"))]
+            let rule_generation = 0u64;
+            (std::mem::take(&mut snapshot.decision), rule_generation)
         } else if let Some(raw_dns_route) = &raw_dns_route {
             let (outbound, mark) = match raw_dns_route {
                 RawDnsRoute::Group(name) => (name.to_string(), None),
@@ -401,12 +400,15 @@ impl ControlPlaneHandle {
                     anyhow::bail!("packet fallback identity requires captured routing")
                 }
             };
-            RoutingDecision {
-                outbound,
-                must: true,
-                mark,
-                ..Default::default()
-            }
+            (
+                RoutingDecision {
+                    outbound,
+                    must: true,
+                    mark,
+                    ..Default::default()
+                },
+                0u64,
+            )
         } else {
             let conn_info = build_connection_info(
                 quic_domain.clone(),
@@ -415,16 +417,32 @@ impl ControlPlaneHandle {
                 "udp",
                 handoff.as_ref(),
             );
-            self.prepare_routing(
-                dial_mode,
-                &conn_info,
-                domain_verified,
-                handoff.as_ref(),
-                handoff_group,
-                #[cfg(feature = "native-api")]
-                (observation.is_recording(), &mut rule_generation),
-            )
-            .await
+            #[cfg(feature = "native-api")]
+            {
+                self.prepare_routing(
+                    dial_mode,
+                    &conn_info,
+                    domain_verified,
+                    handoff.as_ref(),
+                    handoff_group,
+                    observation.is_recording(),
+                )
+                .await
+            }
+            #[cfg(not(feature = "native-api"))]
+            {
+                (
+                    self.prepare_routing(
+                        dial_mode,
+                        &conn_info,
+                        domain_verified,
+                        handoff.as_ref(),
+                        handoff_group,
+                    )
+                    .await,
+                    0u64,
+                )
+            }
         };
         #[cfg(feature = "native-api")]
         let rule_traffic = route.rule_traffic(rule_generation);

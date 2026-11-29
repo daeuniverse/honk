@@ -416,6 +416,18 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 },
                 ..Default::default()
             });
+            #[cfg(feature = "native-api")]
+            let (mut route, _) = handle
+                .prepare_routing(
+                    DialMode::Ip,
+                    &info,
+                    false,
+                    Some(&handoff),
+                    Some(name.as_str()),
+                    false,
+                )
+                .await;
+            #[cfg(not(feature = "native-api"))]
             let mut route = handle
                 .prepare_routing(
                     DialMode::Ip,
@@ -423,8 +435,6 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                     false,
                     Some(&handoff),
                     Some(name.as_str()),
-                    #[cfg(feature = "native-api")]
-                    (false, &mut 0),
                 )
                 .await;
             let decision = handle

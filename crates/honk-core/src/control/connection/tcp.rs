@@ -635,45 +635,57 @@ impl ControlPlaneHandle {
                     .and_then(PacketRoutingSnapshot::native);
                 let mut admitted_mode = None;
                 let mut _routing_memory = None;
-                #[cfg(feature = "native-api")]
-                let mut rule_generation = 0;
-                let (mut route, pinned_generation) = if let Some(mut snapshot) = pinned_route {
-                    if !flow.is_kernel() {
-                        self.route_packet_with_sniffed(
-                            &mut snapshot,
-                            dial_mode,
-                            &conn_info,
-                            domain_verified,
-                            #[cfg(feature = "native-api")]
-                            (observation.is_recording(), flow.packet_memory_budget()),
+                #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
+                let (mut route, rule_generation, pinned_generation) =
+                    if let Some(mut snapshot) = pinned_route {
+                        if !flow.is_kernel() {
+                            self.route_packet_with_sniffed(
+                                &mut snapshot,
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                #[cfg(feature = "native-api")]
+                                (observation.is_recording(), flow.packet_memory_budget()),
+                            )
+                            .await?;
+                        }
+                        #[cfg(feature = "native-api")]
+                        let rule_generation = snapshot.generation;
+                        #[cfg(not(feature = "native-api"))]
+                        let rule_generation = 0u64;
+                        admitted_mode = Some(snapshot.mode);
+                        _routing_memory = snapshot.memory;
+                        (
+                            snapshot.decision,
+                            rule_generation,
+                            Some((snapshot.config, snapshot.group_manager, snapshot.runtime)),
                         )
-                        .await?;
-                    }
-                    #[cfg(feature = "native-api")]
-                    {
-                        rule_generation = snapshot.generation;
-                    }
-                    admitted_mode = Some(snapshot.mode);
-                    _routing_memory = snapshot.memory;
-                    (
-                        snapshot.decision,
-                        Some((snapshot.config, snapshot.group_manager, snapshot.runtime)),
-                    )
-                } else {
-                    (
-                        self.prepare_routing(
-                            dial_mode,
-                            &conn_info,
-                            domain_verified,
-                            handoff.as_ref(),
-                            None,
-                            #[cfg(feature = "native-api")]
-                            (observation.is_recording(), &mut rule_generation),
-                        )
-                        .await,
-                        None,
-                    )
-                };
+                    } else {
+                        #[cfg(feature = "native-api")]
+                        let (decision, rule_generation) = self
+                            .prepare_routing(
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                handoff.as_ref(),
+                                None,
+                                observation.is_recording(),
+                            )
+                            .await;
+                        #[cfg(not(feature = "native-api"))]
+                        let (decision, rule_generation) = (
+                            self.prepare_routing(
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                handoff.as_ref(),
+                                None,
+                            )
+                            .await,
+                            0u64,
+                        );
+                        (decision, rule_generation, None)
+                    };
                 #[cfg(feature = "native-api")]
                 let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);

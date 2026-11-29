@@ -396,19 +396,25 @@ impl ControlPlane {
         self.mode_state = Some(mode_state);
     }
 
-    /// Install the serialized flags writer after cache-backed mode restoration.
-    pub fn start_datapath_flags_coordinator(&mut self) -> anyhow::Result<()> {
+    fn start_flags_inner(&mut self) -> anyhow::Result<crate::mode::DatapathFlagsHandle> {
         let mode_state = self
             .mode_state
             .clone()
             .ok_or_else(|| anyhow::anyhow!("mode state is not initialized"))?;
+        let handle = crate::mode::DatapathFlagsHandle::new(
+            Arc::clone(&self.ebpf),
+            mode_state,
+            self.mode_db.clone(),
+        );
         self.datapath_flags
-            .set(crate::mode::DatapathFlagsHandle::new(
-                Arc::clone(&self.ebpf),
-                mode_state,
-                self.mode_db.clone(),
-            ))
-            .map_err(|_| anyhow::anyhow!("datapath flags writer already started"))
+            .set(handle.clone())
+            .map_err(|_| anyhow::anyhow!("datapath flags writer already started"))?;
+        Ok(handle)
+    }
+
+    /// Install the serialized flags writer after cache-backed mode restoration.
+    pub fn start_datapath_flags_coordinator(&mut self) -> anyhow::Result<()> {
+        self.start_flags_inner().map(drop)
     }
 
     /// Install or reuse the flags owner before sharing it with an embedded API or endpoint.
@@ -425,10 +431,7 @@ impl ControlPlane {
             let mode = crate::mode::ModeState::new("Rule", "Proxy");
             self.set_mode_state(Arc::new(parking_lot::RwLock::new(mode)));
         }
-        self.start_datapath_flags_coordinator()?;
-        Ok(self
-            .datapath_flags_handle()
-            .expect("flags owner just started"))
+        self.start_flags_inner()
     }
 
     pub fn datapath_flags_handle(&self) -> Option<crate::mode::DatapathFlagsHandle> {

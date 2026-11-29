@@ -56,14 +56,16 @@ impl Admission {
         src: SocketAddr,
         dst: SocketAddr,
     ) {
-        if !(conn_id.is_some() || flow.is_some()) {
+        if conn_id.is_none() && flow.is_none() {
             return;
         }
         let mut queue = self.0.state.lock();
-        if queue.closed || queue.items.len() >= CAPACITY {
-            let closed = queue.closed;
+        if queue.closed {
+            return;
+        }
+        if queue.items.len() >= CAPACITY {
             drop(queue);
-            if !closed && self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+            if self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::debug!(
                     capacity = CAPACITY,
                     "connection UID lookup queue full; dropping attribution"

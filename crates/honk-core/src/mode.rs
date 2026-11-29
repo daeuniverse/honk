@@ -128,7 +128,7 @@ pub(crate) enum ModeOverride {
     Unchanged,
     Direct,
     Block,
-    Node(uuid::Uuid),
+    Node { id: uuid::Uuid, name: String },
     Group(String),
 }
 
@@ -189,12 +189,16 @@ impl ModeState {
         if self.is_direct() {
             return ModeOverride::Direct;
         }
-        match target
-            .as_ref()
-            .filter(|target| target.current_name(config, groups).is_some())
-        {
-            Some(ModeTarget::Node { id, .. }) => ModeOverride::Node(*id),
-            Some(ModeTarget::Group { name, .. }) => ModeOverride::Group(name.clone()),
+        match target.as_ref().and_then(|target| {
+            target
+                .current_name(config, groups)
+                .map(|name| (target, name))
+        }) {
+            Some((ModeTarget::Node { id, .. }, name)) => ModeOverride::Node {
+                id: *id,
+                name: name.to_owned(),
+            },
+            Some((ModeTarget::Group { .. }, name)) => ModeOverride::Group(name.to_owned()),
             None => ModeOverride::Block,
         }
     }
@@ -345,7 +349,7 @@ pub(crate) async fn apply_mode_request(
     flags: &DatapathFlagsHandle,
     request: crate::control::client::ModeRequest,
 ) -> Result<ModeState, crate::control::client::ControlError> {
-    use crate::control::client::{ControlError, ModeRequest};
+    use crate::control::client::ModeRequest;
 
     match request {
         ModeRequest::Native { mode, target } => {
@@ -354,31 +358,14 @@ pub(crate) async fn apply_mode_request(
                 .await
         }
         #[cfg(feature = "clash-api")]
-        ModeRequest::ClashMode(mode) => {
-            if ModeState::normalize(&mode).is_none() {
-                return Err(ControlError::Unsupported);
-            }
-            flags.set_clash_mode(&mode, config, groups).await
-        }
+        ModeRequest::ClashMode(mode) => flags.set_clash_mode(&mode, config, groups).await,
         #[cfg(feature = "clash-api")]
         ModeRequest::ClashSelection(selection) => {
-            if flags.snapshot().is_native()
-                && ModeTarget::from_name(&selection, config, groups).is_none()
-            {
-                return Err(ControlError::Unsupported);
-            }
             flags
                 .set_clash_global_selection(selection, config, groups)
                 .await
         }
     }
-    .map_err(|error| {
-        if let Some(cause) = error.downcast_ref::<ControlError>() {
-            return *cause;
-        }
-        tracing::warn!(%error, "mode publication failed");
-        ControlError::Unavailable
-    })
 }
 
 #[cfg(all(test, feature = "native-api"))]
@@ -466,21 +453,45 @@ impl DatapathFlagsHandle {
     }
 
     #[cfg(feature = "native-api")]
+    async fn update_control(
+        &self,
+        change: impl FnOnce(
+            &mut DatapathFlagsState,
+            &mut ModeState,
+        ) -> Result<Persistence, crate::control::client::ControlError>,
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        self.update(false, |state, current| {
+            change(state, current).map_err(anyhow::Error::new)
+        })
+        .await
+        .map_err(|error| {
+            if let Some(cause) = error.downcast_ref::<ControlError>() {
+                return *cause;
+            }
+            tracing::warn!(%error, "mode publication failed");
+            ControlError::Unavailable
+        })
+    }
+
+    #[cfg(feature = "native-api")]
     pub(crate) async fn set_native_mode(
         &self,
         mode: &str,
         target: Option<&crate::control::client::NativeModeTarget>,
         config: &honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<ModeState> {
+    ) -> Result<ModeState, crate::control::client::ControlError> {
         use crate::control::client::ControlError;
-        self.update(false, |state, current| {
-            anyhow::ensure!(state.initialized, ControlError::Unavailable);
+        self.update_control(|state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
+            }
             let canonical = match mode {
                 "rule" => "Rule",
                 "direct" => "Direct",
                 "global" => "Global",
-                _ => return Err(ControlError::Unsupported.into()),
+                _ => return Err(ControlError::Unsupported),
             };
             if let Some(target) = target {
                 current.selection = Selection::Target(Some(
@@ -502,10 +513,13 @@ impl DatapathFlagsHandle {
         mode: &str,
         config: &honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<ModeState> {
-        let mode = ModeState::normalize(mode).context("invalid clash mode")?;
-        self.update(false, move |state, current| {
-            anyhow::ensure!(state.initialized, "datapath flags are not initialized");
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        let mode = ModeState::normalize(mode).ok_or(ControlError::Unsupported)?;
+        self.update_control(move |state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
+            }
             current.choose_mode(mode, config, groups)?;
             Ok(Persistence::Mode)
         })
@@ -518,15 +532,17 @@ impl DatapathFlagsHandle {
         selection: String,
         config: &honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<ModeState> {
-        self.update(false, move |state, current| {
-            anyhow::ensure!(state.initialized, "datapath flags are not initialized");
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        self.update_control(move |state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
+            }
             current.selection = if current.is_native() {
+                let target = ModeTarget::from_name(&selection, config, groups)
+                    .ok_or(ControlError::Unsupported)?;
                 current.source = ModeSource::Runtime;
-                Selection::Target(Some(
-                    ModeTarget::from_name(&selection, config, groups)
-                        .context("unknown or ambiguous GLOBAL selection")?,
-                ))
+                Selection::Target(Some(target))
             } else {
                 Selection::Name(selection)
             };

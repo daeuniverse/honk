@@ -37,14 +37,13 @@ use state::{SelectorState, SelectorStorage, UrlTestSelections};
 
 #[cfg(feature = "flow-observation")]
 pub use resolver::GroupSelection;
-pub use score::selection::ScoreMemberCoverage;
 pub use score::{
     ScoreAttempt, ScoreAttribution, ScoreBudgetCounters, ScoreBusinessGuard, ScoreCacheSnapshot,
     ScoreChallenger, ScoreContinuation, ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFeedback,
-    ScoreOutcome, ScorePolicyState, ScoreReasonCounters, ScoreReasonGroupSnapshot, ScoreRelation,
-    ScoreReporter, ScoreSelectionContext, ScoreSource, ScoreTarget, ScoreTrialSource,
-    ScoreValidationAction, ScoreVerificationCounters, ScoreVerificationSnapshot,
-    ScoreVerificationState, ScoreWaitReason,
+    ScoreMemberCoverage, ScoreOutcome, ScorePolicyState, ScoreReasonCounters,
+    ScoreReasonGroupSnapshot, ScoreRelation, ScoreReporter, ScoreSelectionContext, ScoreSource,
+    ScoreTarget, ScoreTrialSource, ScoreValidationAction, ScoreVerificationCounters,
+    ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
 };
 #[cfg(test)]
 pub use state::SelectorChoices;
