@@ -666,8 +666,6 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | `listener_secret_source` | 源声明了 listener secret。 |
 | `listener_secret_in_content` | 源包含 listener secret 值。 |
 
-`GET /config/sources/{source_id}` 不返回 `parent_source_id`、`read_only_reason`、`writable` 和 `loaded_at`。
-
 源里含 listener secret 值时保持只读，honk 照常运行。启动时以及每次 reload 被接受之后，honk 都会为每个这样的源记一条 WARN 日志，内容没变的 reload 也一样。声明凭据的源、以及禁用配置写入的情况，同样照此处理。
 
 warning 里有源 ID 和按列表方式遮蔽的路径。换成任何源里都没有的凭据之后，这个源就恢复可写。
@@ -832,7 +830,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
 - `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
 - `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
-- `GET /runtime/usage` 读取 StateDb v4 保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
+- `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
@@ -1098,21 +1096,19 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | 见 [Geodata 来源与自动更新](#geodata-来源与自动更新) | 单独存储，不因激活重置 |
-| `subscriptions.auto_update` | 布尔值，默认 `true` | 保存在状态数据库中，重启和显式配置激活后仍生效。 |
+| `subscriptions.auto_update` | 布尔值 | `true`；保存在状态数据库中，不因重启或激活重置 |
 
 未知字段、null、空对象和越界值都算结构或边界错误，返回 `400 invalid_request`。`geodata: null` 是例外，它表示清除已存储的 geodata 设置。匿名请求包含 `geodata` 或 `subscriptions` 时，在解析这些设置之前返回 `403 permission_denied`。以下字段在未声明支持时返回 `422 unsupported_value`，包括配置禁止了对应记录器时的 `log.*`、`dns_log.*`、`flows.*`，或没有状态数据库和 geodata owner 时的 `geodata`。
 
 有状态数据库时，`resources.runtime_settings.fields` 包含 `subscriptions.auto_update`。提交 `{"subscriptions":{"auto_update":false}}` 可暂停自动拉取，订阅管理器仍恢复缓存节点、接受手动刷新，各订阅的间隔保留。有凭据但没有状态数据库时，写入返回 `404 capability_not_supported`。
 
-GET 和成功的 PATCH 返回内部一致的记录器设置快照，含 `source: "config"|"runtime"`。持久化的 geodata 与订阅设置单独读取，可能已经反映了并发更新。配置里的 `log.buffered_records` 和 `dns_log.max_records` 都是 512，`flows.max_flows` 是 1024，`flows.retention_seconds` 是 300。
+GET 和成功的 PATCH 返回内部一致的记录器设置快照，含 `source: "config"|"runtime"`。持久化的 geodata 与订阅设置单独读取，可能已经反映了并发更新。
 
 整个合并结果通过校验后，记录器设置由同一个 owner 原子发布，`source` 为 `runtime`。只改 geodata 或订阅设置时，顶层 `source` 保持不变。缩容会淘汰旧记录，并让受影响的游标失效。
 
 capability 声明的是取值范围，不是当前值：`logs.min_buffered_records`、`dns_log.min_records` 和 `flows.min_flows` 都是 64；`flows` capability 声明返回 `max_flows` 和 `retention_seconds` 的上限，即 1024 和 300。修改 `log.level` 会同时替换控制台和日志文件的过滤器，包括由 `RUST_LOG` 或 `--debug` 设下的过滤器。Clash `/logs` 仍按各请求的级别过滤。
 
 这些记录器覆盖值不会写进 `.dae` 或缓存数据库。每次显式配置激活被接受时，包括 no-op 或提交后 degraded 的激活，都会恢复配置里的级别、启动时的控制台与日志文件过滤器、初始留存上限，并把记录模式重置成 `"auto"`。激活被拒绝、provider 刷新或网络刷新时，运行时设置保留。
-
-`geodata` 单独存储，不受激活影响，见 [Geodata 来源与自动更新](#geodata-来源与自动更新)。
 
 在顶层记录字段里，`"on"` 让已放行的记录器一直开着，`"off"` 强制关闭。初始的 `"auto"` 让流、日志、DNS 日志各自按对应的独立诊断需求决定。省略的字段保持不变。
 
@@ -1422,8 +1418,6 @@ Global 绑定的是稳定身份：目标消失后，新流量按 fail-closed 处
 
 可通过 `GET /api/v1/x-honk/runtime/mode` 和配置操作结果核对实际状态。`must` 和 `block` 始终为终局。
 
-正常的 no-op 接受也会触发重置，provider 与网络更新则不触发。
-
 XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。默认 summary 包含 `state`、`state_changed_at_unix_ms` 和 `queue_count`；`detail=full` 增加 `queues` 与 `truncated`。Clash `GET /stats` 的 `xdp` 使用同一完整投影。尚未安装 XDP owner（包括 TC/TUN）时为 null；生产者不依赖任一 HTTP feature。每个 XDP 投影至多 64 KiB；`truncated: true` 表示只容纳了按准入设备/队列顺序排列的前若干项，`queue_count` 仍为全部已准入队列数。
 
 `cross_worker_handoffs` 统计另一 worker 实际接收入队的封装，不代表送达。`handoffs[目标][种类]` 按目标 worker（0 或 1，来源为另一 worker）和种类（0：需继续分类的入向包；1：Endpoint）拆分。`packets`、`l3_bytes` 是入队成功的包数与 L3 字节；`refused`、`refused_l3_bytes` 是共享 cell 用尽或目标队列未接纳的包数与 L3 字节。均不含 L2、设备元数据或本地处理的包；统计的是交接次数，不是 TCP 应用字节或去重包数。只在同一次捕获内比较差值。
@@ -1447,7 +1441,7 @@ XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。默认 summary 包�
 
 `GET /datapath` 返回 `{observed_at,kind,state,visibility,ebpf,errors}`。`kind` 不是 `ebpf` 时 `ebpf` 为 `null`。`detail=full` 增加 `ebpf.attachments` 与 `ebpf.maps`，默认的 `summary` 省略二者。
 
-`kind:"userspace"`（PacketUserspace）的 `visibility` 为 `partial`，`ebpf` 为 `null`。数据面不健康或观测出错时为 `degraded`。其余情况下，准入关闭为 `disabled`，准入开放且已验证路由代次为 `active`，证据不足为 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
+`kind:"userspace"`（PacketUserspace）在数据面不健康或观测出错时报告 `degraded`；否则准入关闭为 `disabled`，准入开放且已验证路由代次为 `active`，证据不足为 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
 | 字段 | 取值 |
 | --- | --- |

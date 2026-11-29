@@ -444,7 +444,7 @@ Native cold/warm HTTP probe 与 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 显式激活已提交 routing/config 后，若 backend mode 重置失败，保留先前 mode/source，但设置已恢复配置值。事务报告 committed-degraded 并关闭 admission，operation 失败。这不表示 mode 已重置为 Rule，也不表示旧配置仍 active。
 
-原生 `GET/PUT /api/v1/x-honk/runtime/mode` 已开放，通过共享的 `DatapathFlagsHandle` 读写 `rule`/`direct`/`global` 与带类型目标（含无 `clash-api` 构建），并明确返回 `404`/`409`/`422`/`503` 失败状态。
+原生 `GET/PUT /api/v1/x-honk/runtime/mode` 通过共享的 `DatapathFlagsHandle` 读写 `rule`/`direct`/`global` 与带类型目标（含无 `clash-api` 构建），并明确返回 `404`/`409`/`422`/`503` 失败状态。
 
 ### 终止所有权
 

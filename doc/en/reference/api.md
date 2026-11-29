@@ -455,7 +455,7 @@ Group IDs are not positional configuration UUIDs or name hashes.
 
 A group's `exit` appears in list rows and as `config.exit` in detail and config responses. PATCH `/config/exit` sets or clears it. [Group exit semantics](./groups.md#exit)
 
-For Score groups, `runtime.score` contains four UInt64 decimal strings summed across TCP and UDP (`connections_started`, `trials_succeeded`, `trials_failed`, `trials_cancelled`). Its `coverage` contains four SafeUInt numbers (`candidates`, `evaluated`, `unevaluated`, `pending`) from the TCP verification snapshot, using UDP if TCP has none. Each direct member’s `coverage` is `{state,usable,question}`. The state is `evaluated`, `pending`, `unevaluated` or `excluded`.
+For Score groups, `runtime.score` contains four UInt64 decimal strings summed across TCP and UDP (`connections_started`, `trials_succeeded`, `trials_failed`, `trials_cancelled`). Its `coverage` contains four SafeUInt numbers (`candidates`, `evaluated`, `unevaluated`, `pending`) from the TCP verification snapshot, using UDP if TCP has none. Each direct member's `coverage` is `{state,usable,question}`. The state is `evaluated`, `pending`, `unevaluated` or `excluded`.
 
 These display values use the same listener-secret mask as source and flow displays:
 
@@ -720,8 +720,6 @@ A source listed by `GET /config` with `writable: false` names its first failed c
 | `listener_secret_source` | The source declares a listener secret. |
 | `listener_secret_in_content` | The source contains a listener-secret value. |
 
-`GET /config/sources/{source_id}` omits `parent_source_id`, `read_only_reason`, `writable` and `loaded_at`.
-
 A source that contains a listener-secret value stays read-only, and honk keeps running. At startup and each accepted reload, including no-op reloads, honk logs one WARN per such source. This includes secret-declaring sources and applies even when configuration writes are disabled.
 
 The warning includes the source ID and the path masked as in the listing. A secret that no source contains makes the source writable again.
@@ -885,13 +883,13 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 
 Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
 
-- `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener keys in DB mode. An archive with any effective or superseded listener secret requires a bearer credential or password session. Requests from anonymous loopback for such an archive receive `403 permission_denied`. Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded DB revision or `honk.dae` otherwise.
+- `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener secrets in db mode. An archive containing any effective or superseded listener secret requires a bearer credential or password session (`403 permission_denied` for anonymous loopback). Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded db revision or `honk.dae` otherwise.
 - `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
-- `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision’s metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
+- `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
 - `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
-- `GET /runtime/usage` reads StateDb v4 hourly UTC byte totals retained for 90 days. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
+- `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
 
@@ -1202,7 +1200,7 @@ DELETE takes no body or query. Sending one returns `400 invalid_request`, and a 
 
 Successful removal returns `{"deleted":1}` only after activation. A main-source inline node or chain can be deleted. Builtins, subscription-derived nodes, declarations outside the main source and unsupported or ambiguous ownership return `404 capability_not_supported`. Static includes remain visible under `inline`.
 
-The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node referenced by a group’s `final` or `exit`, or used as a chain hop, returns `409 state_conflict`. `details.groups` lists the groups and `details.chains` lists any referring chains. Other still-referenced entries fail validation before writing.
+The fixed client contract has no per-node writable flag, so a displayed removal action may still be refused. Deleting a node referenced by a group's `final` or `exit`, or used as a chain hop, returns `409 state_conflict`. `details.groups` lists the groups and `details.chains` lists any referring chains. Other still-referenced entries fail validation before writing.
 
 A main source changed on disk after it was read returns `409 state_conflict`. Edit existing nodes and subscription URLs through source PUT. `PATCH /api/v1/x-honk/providers/{provider_id}` edits the other supported main-source subscription fields.
 
@@ -1474,11 +1472,11 @@ Supported fields are:
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | See [geodata sources](#geodata-sources-and-automatic-updates) | Stored separately; not reset by activation |
-| `subscriptions.auto_update` | Boolean, default `true` | Persisted in the state DB across restarts and explicit activations. |
+| `subscriptions.auto_update` | Boolean | `true`; stored in state db, not reset by activation |
 
 Configuration permission determines which level and retention controls are available, independently of temporary recording activity. Schema and bound violations return `400 invalid_request`. Examples are empty, unknown or out-of-range values, and null for every field except `geodata: null`, which clears stored geodata settings. An anonymous request containing `geodata` or `subscriptions` returns `403 permission_denied` before those settings are decoded.
 
-With a state DB, `resources.runtime_settings.fields` includes `subscriptions.auto_update`. `PATCH` with `{"subscriptions":{"auto_update":false}}` pauses automatic fetches. The subscription supervisor still restores cached nodes and accepts manual refreshes. Subscription intervals are preserved. An authenticated write without a DB returns `404 capability_not_supported`.
+With a state db, `resources.runtime_settings.fields` includes `subscriptions.auto_update`. `PATCH` with `{"subscriptions":{"auto_update":false}}` pauses automatic fetches while preserving subscription intervals, cached-node restore and manual refreshes. Without a db, an authenticated write returns `404 capability_not_supported`.
 
 `422 unsupported_value` applies to a recorder's `log.*`, `dns_log.*` or `flows.*` fields when configuration prohibits that recorder, and `geodata` without a state db or geodata owner. The full merge is validated before any store changes, and shrinking discards old records.
 
@@ -1532,7 +1530,7 @@ Map capacity may be known while occupancy remains null. Attached hooks alone do 
 
 `GET /datapath` returns `{observed_at,kind,state,visibility,ebpf,errors}`. `ebpf` is null unless `kind` is `ebpf`. `detail=full` adds `ebpf.attachments` and `ebpf.maps`; the default `summary` omits them.
 
-For `kind:"userspace"` (PacketUserspace), `visibility` is `partial` and `ebpf` is null. An unhealthy datapath or observation error yields `degraded`. Otherwise closed admission yields `disabled`, and open admission with a verified routing generation yields `active`. Incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
+For `kind:"userspace"` (PacketUserspace), an unhealthy datapath or observation error yields `degraded`; otherwise closed admission yields `disabled`, open admission with a verified routing generation yields `active`, and incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
 
 | Field | Values |
 | --- | --- |

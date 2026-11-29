@@ -210,7 +210,7 @@ UDP 选择及 Score 比较要求路径合格且健康状态匹配。VMess 等仅
 
 原生 `PUT /api/v1/groups/{groupId}/selection` 用直接成员的 `member_id` 更新选择，`network: "tcp"|"udp"|"both"` 必填。`both` 会一起校验、原子发布，TCP 写入不会连带改变 UDP。Clash 写入映射为 `both`，`now` 明确显示 TCP 选择。两者共用 `control/reload` owner、按网络分开的持久化和预热回调。按网络的选择在 reload 和持久化后仍然保留，中断只在真正关闭后确认。自动代理组可以在运行时固定成员；下次配置激活，或通过 DELETE 请求清除固定成员时，固定失效。
 
-组 PATCH 按解析器记录的来源位置，改写可写 `.dae` 文件里的 `policy`、`name`（跨源 AST 改名）、静态直接成员（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url`。其他原文字节保持不变。改动会走完整校验、持久写入和真实 reload，不只停留在内存。请求必须带针对组 ETag 的强 `If-Match`，并独立于源文件 hash 校验。写入后激活被拒绝时，磁盘内容不回滚。`icon` 与动态 `filter` 表达式仍需在配置或源编辑器里修改。详见[原生组控制](./api.md#节点与代理组)。
+组 PATCH 按解析器记录的来源位置，改写可写 `.dae` 文件里的 `policy`、`name`（跨源改名）、静态直接成员（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url`。其他原文字节保持不变。改动会走完整校验、持久写入和真实 reload，不只停留在内存。请求必须带针对组 ETag 的强 `If-Match`，并独立于源文件 hash 校验。写入后激活被拒绝时，磁盘内容不回滚。`icon` 与动态 `filter` 表达式仍需在配置或源编辑器里修改。详见[原生组控制](./api.md#节点与代理组)。
 
 ### URLTest 冷启动
 

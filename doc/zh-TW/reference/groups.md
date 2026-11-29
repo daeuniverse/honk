@@ -210,7 +210,7 @@ UDP 選擇及 Score 比較要求路徑合格且健康狀態相符。VMess 等僅
 
 原生 `PUT /api/v1/groups/{groupId}/selection` 用直接成員的 `member_id` 更新選擇，`network: "tcp"|"udp"|"both"` 必填。`both` 會一起驗證、原子發布，TCP 寫入不會連帶改變 UDP。Clash 寫入對映為 `both`，`now` 明確顯示 TCP 選擇。兩者共用 `control/reload` owner、依網路分開的持久化和預熱回呼。依網路的選擇在 reload 和持久化後仍然保留，中斷只在真正關閉後確認。自動代理群組可以在執行時固定成員；下次設定啟用，或透過 DELETE 請求清除固定成員時，固定失效。
 
-群組 PATCH 依解析器記錄的來源位置，改寫可寫的 `.dae` 檔案裡的 `policy`、`name`（跨來源 AST 改名）、靜態直接成員（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url`。其他原文字元組保持不變。改動會走完整驗證、持久寫入和真實 reload，不只停留在記憶體。請求必須帶針對群組 ETag 的強 `If-Match`，並獨立於來源檔案 hash 驗證。寫入後啟用被拒絕時，磁碟內容不會復原。`icon` 與動態 `filter` 運算式仍需在設定或來源編輯器裡修改。詳見[原生群組控制](./api.md#節點與代理群組)。
+群組 PATCH 依解析器記錄的來源位置，改寫可寫的 `.dae` 檔案裡的 `policy`、`name`（跨來源改名）、靜態直接成員（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url`。其他原文字元組保持不變。改動會走完整驗證、持久寫入和真實 reload，不只停留在記憶體。請求必須帶針對群組 ETag 的強 `If-Match`，並獨立於來源檔案 hash 驗證。寫入後啟用被拒絕時，磁碟內容不會復原。`icon` 與動態 `filter` 運算式仍需在設定或來源編輯器裡修改。詳見[原生群組控制](./api.md#節點與代理群組)。
 
 ### URLTest 冷啟動
 
