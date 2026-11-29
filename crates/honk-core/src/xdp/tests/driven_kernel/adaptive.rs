@@ -1346,7 +1346,7 @@ def send(label, state):
     state['sequence'] += 1
     sequence = state['sequence']
     payload = b'v7e4/' + label.encode() + b'/' + struct.pack('!I', sequence) + bytes(range(48))
-    body = struct.pack('!HHHH', 43000 + sequence % 64, 18086, 8 + len(payload), 0) + payload
+    body = struct.pack('!HHHH', 43000 + sequence % 16, 18086, 8 + len(payload), 0) + payload
     pseudo = state['source'] + destination + struct.pack('!BBH', 0, 17, len(body))
     body = body[:6] + struct.pack('!H', checksum(pseudo + body) or 65535) + body[8:]
     ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(body), sequence % 65536, 0, 64, 17, 0, state['source'], destination)
@@ -1477,7 +1477,7 @@ while running:
                 assert source == 18086 and udp_length == len(body)
                 assert payload[:7] == b'v7e4/' + label.encode() + b'/' and payload[11:] == bytes(range(48))
                 sequence, = struct.unpack('!I', payload[7:11])
-                assert 0 < sequence <= state['sequence'] and port == 43000 + sequence % 64
+                assert 0 < sequence <= state['sequence'] and port == 43000 + sequence % 16
                 state['received'] += 1
 for state in owners.values():
     for sock in [state['receive']] + state['transmit']:
