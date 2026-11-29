@@ -457,7 +457,7 @@ impl ControlPlaneHandle {
         };
         let mode_decision = if let Some(snapshot) = &packet_routing {
             let mode = snapshot.mode.clone();
-            route.apply_final_outbound(Some(mode.name.clone()));
+            route.apply_mode_decision(&mode);
             mode
         } else {
             self.apply_mode_override(&mut route, routed_constraint)

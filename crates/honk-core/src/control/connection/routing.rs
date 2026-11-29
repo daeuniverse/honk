@@ -198,6 +198,20 @@ impl RoutingDecision {
             self.mark = None;
         }
     }
+
+    /// Installs a resolved mode decision. A rule mark survives only when the
+    /// flow originally routed to `direct` and remains the built-in `direct`
+    /// outbound (never a user group or subscription node named `"direct"`).
+    pub(in crate::control) fn apply_mode_decision(
+        &mut self,
+        decision: &super::handoff::ModeDecision,
+    ) {
+        if decision.builtin_outbound() != Some(honk_ebpf_common::OutboundIndex::Direct) {
+            self.mark = None;
+        }
+        let replacement = (decision.name != self.outbound).then(|| decision.name.clone());
+        self.apply_final_outbound(replacement);
+    }
 }
 
 pub(super) fn build_connection_info(

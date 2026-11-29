@@ -442,6 +442,10 @@ impl DatapathFlagsHandle {
         self.mode_state.read().clone()
     }
 
+    pub(crate) fn mode_state(&self) -> &SharedModeState {
+        &self.mode_state
+    }
+
     #[cfg(feature = "native-api")]
     pub(crate) fn api_mode(&self) -> &'static str {
         self.mode_state.read().api_mode()

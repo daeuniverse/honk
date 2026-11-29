@@ -42,6 +42,7 @@ struct Flush {
     rows: Arc<UsageHours>,
     ack: oneshot::Receiver<Result<(), CacheDbError>>,
     hour: i64,
+    advance_prune_anchor: bool,
     at: Instant,
 }
 
@@ -49,12 +50,17 @@ struct Counters {
     previous: Option<(u64, u64)>,
     sampled_at: Instant,
     confirmed_at: Instant,
-    confirmed_hour: i64,
+    flushed_hour: i64,
+    prune_anchor_hour: i64,
     pending: UsageHours,
     writing: Option<Flush>,
 }
 
 impl Counters {
+    fn is_forward_jump(&self, hour: i64) -> bool {
+        hour.saturating_sub(self.prune_anchor_hour) > MAX_PRUNE_JUMP
+    }
+
     fn record(&mut self, totals: Option<(u64, u64)>, hour: i64, at: Instant) {
         if at < self.sampled_at {
             return;
@@ -67,12 +73,14 @@ impl Counters {
                 add(self.pending.entry(hour).or_default(), delta);
             }
         }
-        while self
-            .pending
-            .first_key_value()
-            .is_some_and(|(&bucket, _)| bucket < cutoff(hour))
-        {
-            self.pending.pop_first();
+        if !self.is_forward_jump(hour) {
+            while self
+                .pending
+                .first_key_value()
+                .is_some_and(|(&bucket, _)| bucket < cutoff(hour))
+            {
+                self.pending.pop_first();
+            }
         }
         while self
             .pending
@@ -105,7 +113,10 @@ impl Counters {
         };
         if result.is_ok() {
             self.confirmed_at = flush.at;
-            self.confirmed_hour = flush.hour;
+            self.flushed_hour = flush.hour;
+            if flush.advance_prune_anchor {
+                self.prune_anchor_hour = flush.hour;
+            }
         } else {
             for (&hour, &delta) in flush.rows.iter() {
                 add(self.pending.entry(hour).or_default(), delta);
@@ -125,17 +136,15 @@ impl Counters {
             return Ok(());
         }
         let rows = Arc::new(std::mem::take(&mut self.pending));
-        let prune_before = if hour.saturating_sub(self.confirmed_hour) > MAX_PRUNE_JUMP {
-            i64::MIN
-        } else {
-            cutoff(hour)
-        };
+        let forward_jump = self.is_forward_jump(hour);
+        let prune_before = if forward_jump { i64::MIN } else { cutoff(hour) };
         match db.queue_usage(Arc::clone(&rows), prune_before, mode) {
             Ok(ack) => {
                 self.writing = Some(Flush {
                     rows,
                     ack,
                     hour,
+                    advance_prune_anchor: !forward_jump,
                     at,
                 });
                 Ok(())
@@ -160,13 +169,15 @@ impl Usage {
         seconds: i64,
         at: Instant,
     ) -> Self {
+        let hour = hour_of(seconds);
         Self {
             db,
             counters: Mutex::new(Counters {
                 previous: totals,
                 sampled_at: at,
                 confirmed_at: at,
-                confirmed_hour: hour_of(seconds),
+                flushed_hour: hour,
+                prune_anchor_hour: hour,
                 pending: UsageHours::new(),
                 writing: None,
             }),
@@ -183,7 +194,7 @@ impl Usage {
         let mut state = self.counters.lock().await;
         state.record(totals, hour, at);
         state.settle(UsageFlushMode::NonBlocking).await?;
-        if hour != state.confirmed_hour
+        if hour != state.flushed_hour
             || at.saturating_duration_since(state.confirmed_at) >= FLUSH_INTERVAL
         {
             state.submit(&self.db, hour, at, UsageFlushMode::NonBlocking)?;
@@ -471,20 +482,63 @@ mod tests {
             .unwrap();
         assert_eq!(db.usage_hours(oldest - HOUR, next).unwrap(), stored);
 
-        // A transient live forward jump > 7 days must not wipe 90 days of persisted history.
+        // A transient live forward jump > 7 days must neither evict unflushed pending buckets
+        // nor wipe 90 days of persisted history across repeated flushes.
+        let jumped = Usage::new(Arc::clone(&db), Some((100, 200)), next, at(74));
+        // Hold a real unflushed delta in `pending` before the RTC jumps forward.
+        jumped.sample(Some((110, 220)), next, at(75)).await.unwrap();
         let far_future = next + 120 * DAY;
-        usage
-            .flush(Some((u64::MAX, u64::MAX)), far_future, at(74))
+        jumped
+            .flush(Some((125, 250)), far_future, at(76))
             .await
             .unwrap();
         assert_eq!(db.usage_hours(oldest, oldest).unwrap()[&oldest], (1, 1));
+        assert_eq!(
+            db.usage_hours(far_future, far_future).unwrap()[&far_future],
+            (15, 30)
+        );
+        // Verify the pending bucket from `next` survived `record()` during the forward jump.
+        let before_jump = Usage::new(Arc::clone(&db), Some((0, 0)), base, at(77));
+        before_jump
+            .sample(Some((10, 20)), base, at(78))
+            .await
+            .unwrap();
+        before_jump
+            .flush(Some((15, 30)), far_future, at(79))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.usage_hours(base, base).unwrap()[&base],
+            (75, 126),
+            "unflushed bucket before a >7d forward jump must survive and persist"
+        );
+        // Second flush >= 60s later while still at far_future must still refuse to prune 90d history.
+        jumped
+            .flush(Some((145, 290)), far_future, at(140))
+            .await
+            .unwrap();
+        assert_eq!(db.usage_hours(oldest, oldest).unwrap()[&oldest], (1, 1));
+        assert_eq!(
+            db.usage_hours(far_future, far_future).unwrap()[&far_future],
+            (40, 80)
+        );
+        // Sampling 1s later inside the same jumped hour must not busy-flush every tick.
+        jumped
+            .sample(Some((150, 300)), far_future, at(141))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.usage_hours(far_future, far_future).unwrap()[&far_future],
+            (40, 80)
+        );
 
         // Backward clock jump drops future pending buckets without unbounded growth.
         let mut counters = Counters {
             previous: Some((0, 0)),
             sampled_at: at(0),
             confirmed_at: at(0),
-            confirmed_hour: base,
+            flushed_hour: base,
+            prune_anchor_hour: base,
             pending: UsageHours::new(),
             writing: None,
         };

@@ -114,6 +114,7 @@ async fn provider_patch_returns_committed_identity_and_nodes_cleared() {
         json!({}),
         json!({"url":url}),
         json!({"name":null}),
+        json!({"name":"   "}),
         json!({"cache":null}),
         json!({"name":"no\n"}),
         json!({"user_agent":"é"}),

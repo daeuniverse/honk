@@ -335,3 +335,160 @@ fn native_mode_rule_and_direct_do_not_blackhole_without_catalog_and_global_direc
         Some(honk_ebpf_common::OutboundIndex::Direct)
     );
 }
+
+#[tokio::test]
+async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip_config_lock() {
+    let scope = honk_datapath::ScopeId::allocate().unwrap();
+    let client: SocketAddr = "192.0.2.10:45000".parse().unwrap();
+    let destination: SocketAddr = "198.51.100.10:443".parse().unwrap();
+
+    // Case 1: subscription node named "direct" (non-builtin UUID) vs built-in DIRECT_NODE_ID.
+    let sub_node = crate::control::tests::support::canonical_socks5(
+        "direct",
+        "127.0.0.1",
+        1080,
+        Some(uuid::Uuid::from_u128(0x50b)),
+    );
+    let sub_node_id = sub_node.id;
+    let mut cfg = Config::default();
+    cfg.ensure_builtin_nodes();
+    cfg.nodes.push(sub_node);
+    cfg.routing.default_outbound = "direct".into();
+    cfg.routing.default_mark = Some(0x20);
+    cfg.routing.default_must = false;
+
+    let routing = cfg.routing.clone();
+    let mut plane = crate::control::tests::support::control_plane(cfg);
+    *plane.router.write().await = crate::routing::Router::from_config(&routing).unwrap();
+    let _observation = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+    let mode_state = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::native()));
+    plane.set_mode_state(Arc::clone(&mode_state));
+    let handle = plane.spawn_handle();
+
+    for (target, expected_builtin, expected_mark) in [
+        (
+            crate::mode::ModeTarget::Node {
+                id: sub_node_id,
+                name: "direct".into(),
+            },
+            None,
+            None,
+        ),
+        (
+            crate::mode::ModeTarget::Node {
+                id: honk_config::config::DIRECT_NODE_ID,
+                name: "direct".into(),
+            },
+            Some(honk_ebpf_common::OutboundIndex::Direct),
+            Some(0x20),
+        ),
+    ] {
+        {
+            let mut state = mode_state.write();
+            state.mode = "Global".into();
+            state.selection = crate::mode::Selection::Target(Some(target));
+        }
+        for protocol in ["tcp", "udp"] {
+            let mut snapshot = handle
+                .prepare_packet_routing_snapshot(
+                    scope,
+                    client,
+                    destination,
+                    protocol,
+                    0,
+                    None,
+                    None,
+                    (false, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(snapshot.decision.mark, Some(0x20));
+            assert_eq!(snapshot.mode.builtin_outbound(), expected_builtin);
+            snapshot.decision.apply_mode_decision(&snapshot.mode);
+            assert_eq!(snapshot.decision.outbound, "direct");
+            assert_eq!(snapshot.decision.mark, expected_mark);
+        }
+    }
+
+    // Rule and Direct fast paths must not block behind a held config write lock.
+    let _reload_writer = plane.config.write().await;
+    for (mode_name, initial_outbound, expected_outbound, expected_mark) in [
+        ("Rule", "direct", "direct", Some(0x20)),
+        ("Direct", "proxy", "direct", None),
+    ] {
+        mode_state.write().mode = mode_name.into();
+        let mut route = RoutingDecision {
+            outbound: initial_outbound.into(),
+            mark: (initial_outbound == "direct").then_some(0x20),
+            ..Default::default()
+        };
+        let decision = {
+            let mut fut =
+                std::pin::pin!(handle.apply_mode_override(&mut route, OutboundConstraint::Any));
+            match futures::poll!(&mut fut) {
+                std::task::Poll::Ready(decision) => decision,
+                std::task::Poll::Pending => {
+                    panic!("{mode_name} mode_override blocked on config lock")
+                }
+            }
+        };
+        assert_eq!(decision.name, expected_outbound);
+        assert_eq!(route.outbound, expected_outbound);
+        assert_eq!(route.mark, expected_mark);
+    }
+    drop(_reload_writer);
+
+    // Case 2: user group named "direct" overrides `direct(mark: 0x20)` and must clear mark.
+    let leaf = crate::control::tests::support::canonical_socks5("leaf", "127.0.0.1", 1081, None);
+    let leaf_id = leaf.id;
+    let mut group_cfg = Config::default();
+    group_cfg.ensure_builtin_nodes();
+    group_cfg.nodes.push(leaf);
+    group_cfg.groups.push(honk_config::group::Group {
+        name: "direct".into(),
+        nodes: vec![leaf_id],
+        ..Default::default()
+    });
+    group_cfg.routing.default_outbound = "direct".into();
+    group_cfg.routing.default_mark = Some(0x20);
+    group_cfg.routing.default_must = false;
+
+    let group_routing = group_cfg.routing.clone();
+    let mut group_plane = crate::control::tests::support::control_plane(group_cfg);
+    *group_plane.router.write().await =
+        crate::routing::Router::from_config(&group_routing).unwrap();
+    let group_obs =
+        crate::native_api::observation::NativeObservation::attach(&mut group_plane).await;
+    let direct_group_id = group_obs.core.catalog.snapshot().groups["direct"].clone();
+    let group_mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::native()));
+    {
+        let mut state = group_mode.write();
+        state.mode = "Global".into();
+        state.selection = crate::mode::Selection::Target(Some(crate::mode::ModeTarget::Group {
+            id: direct_group_id,
+            name: "direct".into(),
+        }));
+    }
+    group_plane.set_mode_state(group_mode);
+    let group_handle = group_plane.spawn_handle();
+    for protocol in ["tcp", "udp"] {
+        let mut snapshot = group_handle
+            .prepare_packet_routing_snapshot(
+                scope,
+                client,
+                destination,
+                protocol,
+                0,
+                None,
+                None,
+                (false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.decision.mark, Some(0x20));
+        assert_eq!(snapshot.mode.builtin_outbound(), None);
+        snapshot.decision.apply_mode_decision(&snapshot.mode);
+        assert_eq!(snapshot.decision.outbound, "direct");
+        assert_eq!(snapshot.decision.mark, None);
+    }
+}

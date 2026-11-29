@@ -2441,7 +2441,7 @@ paths:
                       - id: provider-a
                         name: provider-a
                         kind: subscription
-                        format: base64
+                        format: uri
                         user_agent: honk/0.1.0
                         url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                         node_count: 1
@@ -2734,7 +2734,7 @@ paths:
                     id: provider-a
                     name: provider-a
                     kind: subscription
-                    format: base64
+                    format: uri
                     user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                     node_count: 1
@@ -6748,6 +6748,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
         '422': {$ref: '#/components/responses/Unprocessable'}
   /api/v1/x-honk/providers/{provider_id}:
     patch:
@@ -6834,6 +6835,14 @@ paths:
       tags: [Configuration]
       x-permission: control
       security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Required replay key for re-importing the startup configuration tree.
+          schema:
+            type: string
+            minLength: 1
       requestBody:
         required: true
         content:
@@ -6854,6 +6863,7 @@ paths:
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/config/revisions:
@@ -6959,6 +6969,8 @@ paths:
       tags: [Configuration]
       x-permission: control
       security: [{bearerAuth: []}, {}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
       responses:
         '202': {$ref: '#/components/responses/OperationAccepted'}
         '400': {$ref: '#/components/responses/BadRequest'}

@@ -330,14 +330,15 @@ impl<'a> GroupRename<'a> {
                 return;
             }
             let token = if must {
-                let Some(open) = source.content[target.span.start..target.span.end].rfind('(')
+                let Some((open, _)) = target
+                    .parentheses()
+                    .filter(|&(_, byte)| byte == b'(')
+                    .last()
                 else {
                     result = Err(SourceEditError::default());
                     return;
                 };
-                target
-                    .sub(target.span.start, target.span.start + open)
-                    .trim()
+                target.sub(target.span.start, open).trim()
             } else {
                 target
             };

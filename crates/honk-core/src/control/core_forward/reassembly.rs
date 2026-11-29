@@ -174,12 +174,7 @@ impl RoutedCore {
             let generation = {
                 let router = &*read.router;
                 let config = &*read.config;
-                let mode_state = self
-                    .authority
-                    .0
-                    .mode_state
-                    .as_ref()
-                    .map(|state| state.read());
+                let mode_state = self.authority.0.mode_state().map(|state| state.read());
                 let mut generation = self.authority.generation(mode_state.as_deref());
                 let bitmap = if router.domain_predicate_count() != 0 {
                     let mut facts = self.authority.0.projection.packet_facts();

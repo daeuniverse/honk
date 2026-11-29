@@ -1874,5 +1874,122 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
     );
 }
 
+#[tokio::test]
+async fn core_forward_policy_acquired_before_packet_endpoints_sees_runtime_mode_switches() {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "ip".into();
+    let plane = crate::control::tests::support::control_plane(config.clone());
+    assert!(plane.mode_state.is_none());
+    let flags_cell = Arc::clone(&plane.datapath_flags);
+    let authority = plane
+        .core_forward_policy(Execution::MixedEndpoints)
+        .await
+        .unwrap();
+
+    let budget = MemoryBudget::new(16 << 20);
+    let mut stack = honk_netstack::Config::new([19; 32]);
+    stack.mode = honk_netstack::Mode::Transparent {
+        exclude: honk_netstack::ExcludeSet::default(),
+    };
+    stack.mtu = 1280;
+    stack.max_flows = 8;
+    stack.memory_limit = 2 << 20;
+    let (scope, scope_owner) = crate::control::netstack::PacketScope::new(
+        stack,
+        Arc::clone(&budget),
+        crate::control::netstack::RuntimeLimits {
+            max_slots: 8,
+            control_frames: 2,
+            bulk_frames: 2,
+            max_waiters: 8,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let (endpoints, owner) =
+        crate::control::packet_endpoint::PacketEndpoints::new(plane, vec![(scope, scope_owner)], 1)
+            .await
+            .unwrap();
+
+    let flags = flags_cell
+        .get()
+        .expect("PacketEndpoints::new installs datapath flags coordinator")
+        .clone();
+    let before = authority.generation(
+        authority
+            .0
+            .mode_state()
+            .map(|state| state.read())
+            .as_deref(),
+    );
+    assert!(authority.0.mode_state().is_some());
+
+    use std::os::fd::AsFd;
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    let ingress = Ingress {
+        scope: honk_datapath::ScopeId::allocate().unwrap(),
+        namespace: socket_namespace(socket.as_fd()).unwrap(),
+        ifindex: 2,
+        attachment: 1,
+        mark: MarkProvenance::BeforeSkb,
+    };
+    let mut core = unsynchronized_core(authority.clone(), &[ingress], &budget, None);
+    core.fib.synchronize().unwrap();
+    let route = Route {
+        generation: core.fib.generation(),
+        ifindex: 2,
+        l2: honk_datapath::forward::LinkPath::untagged(2),
+        mtu: 1500,
+        next_hop: "192.0.2.2".parse().unwrap(),
+        preferred_source: None,
+        source_mac: [2; 6],
+        destination_mac: [4; 6],
+    };
+    assert_eq!(
+        core.submit(&authority.read_policy().await, route, before, || Ok(Some(
+            3
+        )))
+        .unwrap(),
+        Some(3)
+    );
+
+    #[cfg(feature = "native-api")]
+    flags
+        .set_native_mode("direct", None, &config, &std::collections::HashMap::new())
+        .await
+        .unwrap();
+    #[cfg(not(feature = "native-api"))]
+    flags.set_mode("Direct").await.unwrap();
+    let after = authority.generation(
+        authority
+            .0
+            .mode_state()
+            .map(|state| state.read())
+            .as_deref(),
+    );
+    assert_ne!(after.mode, before.mode);
+    assert!(
+        core.submit(
+            &authority.read_policy().await,
+            route,
+            before,
+            || -> io::Result<Option<()>> {
+                panic!("pre-endpoints policy ignored runtime mode switch");
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        core.submit(&authority.read_policy().await, route, after, || Ok(Some(5)))
+            .unwrap(),
+        Some(5)
+    );
+
+    endpoints.shutdown().await.unwrap();
+    owner.run().await.unwrap();
+}
+
 mod endpoint;
 mod facts;

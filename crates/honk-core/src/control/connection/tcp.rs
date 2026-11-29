@@ -692,7 +692,7 @@ impl ControlPlaneHandle {
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
                 let mode_decision = if let Some(mode) = admitted_mode {
-                    route.apply_final_outbound(Some(mode.name.clone()));
+                    route.apply_mode_decision(&mode);
                     mode
                 } else {
                     self.apply_mode_override(&mut route, OutboundConstraint::Any)

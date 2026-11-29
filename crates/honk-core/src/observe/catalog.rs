@@ -153,6 +153,7 @@ fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
                 filters,
                 group.default,
                 group.final_outbound,
+                group.exit,
                 check_url(group),
                 group.check_interval,
                 tolerance(group),

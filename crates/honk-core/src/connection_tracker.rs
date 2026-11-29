@@ -275,15 +275,18 @@ impl ConnectionEntry {
 #[cfg(feature = "native-api")]
 #[derive(Default)]
 struct RuleTrafficTable {
-    generation: u64,
+    generation: Option<u64>,
     closed: Vec<(AtomicU64, AtomicU64)>,
 }
 
 #[cfg(feature = "native-api")]
 impl RuleTrafficTable {
     fn flush(&self, entry: &ConnectionEntry) {
+        let Some(generation) = self.generation else {
+            return;
+        };
         let Some((up, down)) = entry
-            .rule_slot(self.generation)
+            .rule_slot(generation)
             .and_then(|slot| self.closed.get(slot))
         else {
             return;
@@ -604,7 +607,10 @@ impl ConnectionTracker {
     #[cfg(feature = "native-api")]
     pub(crate) fn reset_rule_traffic(&self, generation: u64, slot_count: usize) {
         let closed = (0..slot_count).map(|_| Default::default()).collect();
-        *self.rule_accounting.write() = RuleTrafficTable { generation, closed };
+        *self.rule_accounting.write() = RuleTrafficTable {
+            generation: Some(generation),
+            closed,
+        };
     }
 
     #[cfg(feature = "native-api")]
@@ -620,24 +626,29 @@ impl ConnectionTracker {
             return None;
         }
         let mut totals = vec![(0u64, 0u64); slot_count];
-        if generation == table.generation {
-            let length = slot_count.min(table.closed.len());
-            let slots = &mut totals[..length];
-            for (index, (slot, (up, down))) in slots.iter_mut().zip(&table.closed).enumerate() {
-                if index.is_multiple_of(256) && Instant::now() >= deadline {
-                    return None;
+        match table.generation {
+            None => {}
+            Some(current) if current != generation => return None,
+            Some(_) => {
+                let length = slot_count.min(table.closed.len());
+                let slots = &mut totals[..length];
+                for (index, (slot, (up, down))) in slots.iter_mut().zip(&table.closed).enumerate() {
+                    if index.is_multiple_of(256) && Instant::now() >= deadline {
+                        return None;
+                    }
+                    *slot = (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
                 }
-                *slot = (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
-            }
-            for (index, tracked) in self.entries.iter().enumerate() {
-                if index.is_multiple_of(256) && Instant::now() >= deadline {
-                    return None;
-                }
-                let entry = &tracked.entry;
-                if let Some((up, down)) = entry.rule_slot(generation).and_then(|i| slots.get_mut(i))
-                {
-                    *up = up.saturating_add(entry.upload.load(Ordering::Relaxed));
-                    *down = down.saturating_add(entry.download.load(Ordering::Relaxed));
+                for (index, tracked) in self.entries.iter().enumerate() {
+                    if index.is_multiple_of(256) && Instant::now() >= deadline {
+                        return None;
+                    }
+                    let entry = &tracked.entry;
+                    if let Some((up, down)) =
+                        entry.rule_slot(generation).and_then(|i| slots.get_mut(i))
+                    {
+                        *up = up.saturating_add(entry.upload.load(Ordering::Relaxed));
+                        *down = down.saturating_add(entry.download.load(Ordering::Relaxed));
+                    }
                 }
             }
         }
@@ -802,7 +813,18 @@ mod tests {
         assert_eq!(snapshot(7), saturated);
         tracker.remove(&id);
         assert_eq!(snapshot(7), saturated);
-        assert_eq!(snapshot(8), [(0, 0); 2]);
+        assert_eq!(
+            ConnectionTracker::new()
+                .rule_traffic_snapshot(1, 2, Instant::now() + std::time::Duration::from_secs(5),)
+                .unwrap(),
+            [(0, 0); 2]
+        );
+        assert!(
+            tracker
+                .rule_traffic_snapshot(8, 2, Instant::now() + std::time::Duration::from_secs(5),)
+                .is_none(),
+            "mismatched generation after initialization must refuse to fabricate zeros"
+        );
     }
 
     #[cfg(feature = "native-api")]

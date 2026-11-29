@@ -204,6 +204,9 @@ pub fn edit_subscription_source(
         .ok_or_else(SourceEditError::default)?;
     let mut target = old.clone();
     if let Some(name) = patch.name {
+        if name.trim().is_empty() {
+            return Err(SourceEditError::default());
+        }
         target.name = name.to_owned();
     }
     if let Some(agent) = patch.user_agent {

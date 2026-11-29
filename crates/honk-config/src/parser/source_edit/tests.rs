@@ -460,6 +460,20 @@ fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole(
         append_subscription_source(&loaded.sources[0], "d", "https://example.test/d", &control)
             .is_err()
     );
+    let existing = managed_source("subscription {\n    sub: 'https://example.test/sub'\n}\n");
+    let blank_name = SubscriptionEdit {
+        name: Some("   "),
+        ..Default::default()
+    };
+    assert!(
+        edit_subscription_source(
+            &existing.sources[0],
+            &existing.config.subscriptions[0],
+            &existing.config.assets,
+            &blank_name,
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -1049,4 +1063,20 @@ fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
     assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
     assert!(reparsed.routing.rules[0].must);
     assert_eq!(reparsed.routing.default_outbound, "fresh");
+
+    let commented = "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must # (comment)\n )\n fallback: old(must # (tail)\n )\n}\n";
+    let loaded = managed_source(commented);
+    let renamed = GroupRename::new("old", "fresh")
+        .unwrap()
+        .edit(&loaded.sources[0])
+        .unwrap()
+        .unwrap();
+    assert!(renamed.content.contains("# (comment)"));
+    assert!(renamed.content.contains("# (tail)"));
+    let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
+    assert_eq!(reparsed.groups[0].name, "fresh");
+    assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
+    assert!(reparsed.routing.rules[0].must);
+    assert_eq!(reparsed.routing.default_outbound, "fresh");
+    assert!(reparsed.routing.default_must);
 }

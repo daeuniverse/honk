@@ -82,7 +82,9 @@ fn validate_provider_options(
     caches: bool,
 ) -> Result<(), ApiError> {
     if name.is_some_and(|name| {
-        !(1..=64).contains(&name.chars().count()) || name.chars().any(char::is_control)
+        name.trim().is_empty()
+            || !(1..=64).contains(&name.chars().count())
+            || name.chars().any(char::is_control)
     }) {
         return Err(provider_field_error(
             "Provider name must be 1 to 64 characters without control characters",

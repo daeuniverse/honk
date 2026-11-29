@@ -484,7 +484,6 @@ impl ModeDecision {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl ModeDecision {
     pub(in crate::control) fn named_builtin(name: &str) -> Option<OutboundIndex> {
         match name {
@@ -752,11 +751,7 @@ impl ControlPlaneHandle {
         let decision = self
             .mode_override(route.outbound.clone(), route.must, constraint)
             .await;
-        if decision.builtin_outbound() != Some(honk_ebpf_common::OutboundIndex::Direct) {
-            route.mark = None;
-        }
-        let replacement = (decision.name != route.outbound).then(|| decision.name.clone());
-        route.apply_final_outbound(replacement);
+        route.apply_mode_decision(&decision);
         decision
     }
 
@@ -774,6 +769,18 @@ impl ControlPlaneHandle {
         else {
             return ModeDecision::passthrough(outbound_name, constraint);
         };
+        {
+            let state = mode_state.read();
+            if state.is_rule() {
+                return ModeDecision::passthrough(outbound_name, constraint);
+            }
+            if state.is_direct() {
+                return ModeDecision::passthrough("direct".into(), OutboundConstraint::Any);
+            }
+            if !state.is_global() {
+                return ModeDecision::passthrough(outbound_name, constraint);
+            }
+        }
         let config = self.config.read().await;
         let state = mode_state.read().clone();
         #[cfg(feature = "native-api")]
