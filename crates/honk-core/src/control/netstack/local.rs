@@ -31,20 +31,8 @@ const CANCELLED: u8 = 8;
 const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
-struct Reply {
-    source: SocketAddr,
-    client: SocketAddr,
-    peer: Option<PeerHold>,
-    payload: Box<[u8]>,
-    done: oneshot::Sender<io::Result<usize>>,
-    _memory: MemoryReservation,
-}
-struct Replies {
-    frames: usize,
-    queue: VecDeque<Reply>,
-    bytes: usize,
-    closed: bool,
-}
+mod replies;
+use replies::{Replies, ReplyRoute};
 
 type Returned = (QueuedOwner, Option<Box<[u8]>>);
 
@@ -87,20 +75,7 @@ impl LocalShared {
     pub(super) fn shutdown(&self, abort: bool) {
         self.shutdown
             .fetch_max(if abort { 2 } else { 1 }, Ordering::AcqRel);
-        let rejected = {
-            let mut replies = self.replies.lock();
-            replies.closed = true;
-            let queued = std::mem::take(&mut replies.queue);
-            self.has_replies.store(false, Ordering::Release);
-            replies.frames -= queued.len();
-            replies.bytes -= queued
-                .iter()
-                .map(|reply| reply.payload.len())
-                .sum::<usize>();
-            queued
-        };
-        drop(rejected);
-        self.wake.wake();
+        self.close_replies();
     }
     pub(super) fn deliver_callbacks(&self) {
         let mut outcome = Ok(());
@@ -116,80 +91,6 @@ impl LocalShared {
             flow.0.changed.notify_waiters();
         }
         resume_wake_panic(outcome);
-    }
-    pub(super) async fn send_udp(
-        &self,
-        sender: &DatagramSender,
-        payload: &[u8],
-        client: SocketAddr,
-    ) -> io::Result<usize> {
-        let (rx, wake) = {
-            let mut replies = self.replies.lock();
-            if replies.closed {
-                return Err(if self.failed() {
-                    worker_failed()
-                } else {
-                    closed()
-                });
-            }
-            if replies.frames == UDP_FRAMES || payload.len() > UDP_BYTES - replies.bytes {
-                self.udp_queue_full.fetch_add(1, Ordering::Relaxed);
-                return Err(capacity());
-            }
-            let charge = payload
-                .len()
-                .checked_add(size_of::<Reply>() + 128)
-                .ok_or_else(capacity)?;
-            let memory = self.reserve(charge).ok_or_else(capacity)?;
-            let (done, rx) = oneshot::channel();
-            let was_empty = replies.queue.is_empty();
-            replies.bytes += payload.len();
-            replies.frames += 1;
-            replies.queue.push_back(Reply {
-                source: sender.source,
-                client,
-                peer: sender
-                    .packet_source
-                    .as_ref()
-                    .and_then(SourceWork::peer)
-                    .cloned(),
-                payload: payload.into(),
-                done,
-                _memory: memory,
-            });
-            if was_empty {
-                self.has_replies.store(true, Ordering::Release);
-            }
-            (rx, was_empty)
-        };
-        if wake {
-            self.wake.wake();
-        }
-        struct ReplyWait<'a> {
-            rx: oneshot::Receiver<io::Result<usize>>,
-            wake: Option<&'a AtomicWaker>,
-        }
-        impl Drop for ReplyWait<'_> {
-            fn drop(&mut self) {
-                if let Some(wake) = self.wake {
-                    self.rx.close();
-                    wake.wake();
-                }
-            }
-        }
-        let mut wait = ReplyWait {
-            rx,
-            wake: Some(&self.wake),
-        };
-        let result = (&mut wait.rx).await;
-        wait.wake = None;
-        result.map_err(|_| {
-            if self.failed() {
-                worker_failed()
-            } else {
-                closed()
-            }
-        })?
     }
 }
 
@@ -710,13 +611,8 @@ impl PacketDriver {
             .expect("checked local stack")
             .pending_source_bound();
         let bytes = window_bytes(slots, frames, peers, ancillary)
-            .and_then(|n| {
-                n.checked_add(
-                    UDP_FRAMES * size_of::<Reply>()
-                        + size_of::<LocalOwner>()
-                        + size_of::<LocalShared>(),
-                )
-            })
+            .and_then(|n| n.checked_add(Replies::metadata_bytes()?))
+            .and_then(|n| n.checked_add(size_of::<LocalOwner>() + size_of::<LocalShared>()))
             .ok_or_else(capacity)?;
         let memory = pool.reserve(bytes).ok_or_else(capacity)?;
         let direct = DirectReactor::new(max_slots, |bytes| pool.reserve(bytes))?;
@@ -795,12 +691,7 @@ impl PacketDriver {
             returns: Mutex::new(VecDeque::with_capacity(frames)),
             has_returns: AtomicBool::new(false),
             callbacks: Mutex::new(LinkedList::new()),
-            replies: Mutex::new(Replies {
-                queue: VecDeque::with_capacity(UDP_FRAMES),
-                bytes: 0,
-                frames: 0,
-                closed: false,
-            }),
+            replies: Mutex::new(Replies::new()),
             has_replies: AtomicBool::new(false),
             abandoned: Mutex::new(None),
             remote_backpressure: Arc::new(AtomicU64::new(0)),
@@ -1270,17 +1161,8 @@ impl LocalOwner {
                 return;
             }
             let mut replies = shared.replies.lock();
-            let Some(front) = replies.queue.front() else {
+            if !shared.has_replies.load(Ordering::Relaxed) {
                 return;
-            };
-            if front.done.is_closed() {
-                let dead = replies.queue.pop_front().expect("cancelled reply");
-                if replies.queue.is_empty() {
-                    shared.has_replies.store(false, Ordering::Release);
-                }
-                replies.bytes -= dead.payload.len();
-                replies.frames -= 1;
-                continue;
             }
             let grant = self.inner.ledger.reserve_tx(TxClass::Bulk);
             if matches!(
@@ -1288,91 +1170,65 @@ impl LocalOwner {
                 Err(honk_datapath::buffer::LedgerError::NoDescriptor
                     | honk_datapath::buffer::LedgerError::NoFrame)
             ) {
-                // Cancellation behind a head waiting for CQ must release its byte/frame quota too.
-                let mut removed = 0;
-                let before = replies.queue.len();
-                replies.queue.retain(|r| {
-                    if r.done.is_closed() {
-                        removed += r.payload.len();
-                        false
-                    } else {
-                        true
-                    }
-                });
-                replies.bytes -= removed;
-                replies.frames -= before - replies.queue.len();
-                if replies.queue.is_empty() {
-                    shared.has_replies.store(false, Ordering::Release);
-                }
                 return;
             }
-            let reply = replies.queue.pop_front().expect("funded reply");
-            replies.bytes -= reply.payload.len();
-            replies.frames -= 1;
-            if replies.queue.is_empty() {
-                shared.has_replies.store(false, Ordering::Release);
-            }
-            drop(replies);
-            let _source_update = shared.source_update(Some(reply.client.ip()));
-            let result = grant.map_err(io::Error::other).and_then(|lease| {
-                if let Some(peer) = &reply.peer {
-                    let address = peer.address();
-                    if peer.learned() && self.inner.peer_cell(address).is_none() {
-                        self.inner
-                            .ledger
-                            .cancel_tx(lease)
-                            .expect("original reply credit");
-                        return Err(capacity());
-                    }
-                    self.inner.remember_peer(peer);
-                }
-                let result = self.inner.send_reserved_udp(
-                    lease,
-                    reply.source,
-                    reply.client,
-                    &reply.payload,
-                    None,
-                );
-                if result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.get_ref())
-                    .and_then(|error| error.downcast_ref::<UdpError>())
-                    == Some(&UdpError::Busy)
-                {
-                    // Busy consumes no datagram and cancels its unpublished frame grant.
-                    shared.drain_pool();
-                    let retry = self
-                        .inner
-                        .ledger
-                        .reserve_tx(TxClass::Bulk)
-                        .expect("retry keeps the original reply grant available");
-                    self.inner.send_reserved_udp(
-                        retry,
-                        reply.source,
-                        reply.client,
-                        &reply.payload,
-                        None,
-                    )
-                } else {
-                    result
-                }
-            });
+            let id = replies.claim(shared).expect("funded queued reply");
+            let (route, payload) = replies.packet(id);
+            let _source_update = shared.source_update(Some(route.client.ip()));
+            let result = grant
+                .map_err(io::Error::other)
+                .and_then(|lease| self.send_cpu_reply(shared, lease, route, payload));
             if result.is_err() {
-                self.inner.release_unused_local_peer(reply.client.ip());
+                self.inner.release_unused_local_peer(route.client.ip());
             }
-            let Reply {
-                done,
-                payload,
-                peer,
-                _memory,
-                ..
-            } = reply;
-            drop((payload, peer, _memory));
-            let _ = done.send(result);
+            let waiter = replies.finish(id, result);
+            drop(_source_update);
+            drop(replies);
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
         }
         if shared.has_replies.load(Ordering::Acquire) {
             shared.wake.wake();
+        }
+    }
+    fn send_cpu_reply(
+        &mut self,
+        shared: &LocalShared,
+        lease: FrameLease,
+        route: &ReplyRoute,
+        payload: &[u8],
+    ) -> io::Result<usize> {
+        if let Some(peer) = &route.peer {
+            if peer.learned() && self.inner.peer_cell(peer.address()).is_none() {
+                self.inner
+                    .ledger
+                    .cancel_tx(lease)
+                    .expect("original reply credit");
+                return Err(capacity());
+            }
+            self.inner.remember_peer(peer);
+        }
+        let result = self
+            .inner
+            .send_reserved_udp(lease, route.source, route.client, payload, None);
+        if result
+            .as_ref()
+            .err()
+            .and_then(|error| error.get_ref())
+            .and_then(|error| error.downcast_ref::<UdpError>())
+            == Some(&UdpError::Busy)
+        {
+            shared.drain_pool();
+            let retry = self
+                .inner
+                .ledger
+                .reserve_tx(TxClass::Bulk)
+                .expect("retry keeps the original reply grant available");
+            self.inner
+                .send_reserved_udp(retry, route.source, route.client, payload, None)
+        } else {
+            result
         }
     }
     fn abort(&mut self, shared: &LocalShared) {
@@ -2897,7 +2753,7 @@ mod tests {
             io::ErrorKind::OutOfMemory
         );
         drop(pending);
-        assert!(shared.has_replies.load(Ordering::Acquire));
+        assert!(!shared.has_replies.load(Ordering::Acquire));
         driver.service(&mut Context::from_waker(Waker::noop()), Instant::now());
         assert_eq!(driver.local.as_ref().unwrap().inner.queued, 0);
         assert!(!shared.has_replies.load(Ordering::Acquire));
