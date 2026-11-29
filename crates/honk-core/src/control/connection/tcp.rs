@@ -496,9 +496,10 @@ impl ControlPlaneHandle {
                     );
                 }
                 if original_dst.port() == 53
-                    && !pinned_route
-                        .as_ref()
-                        .is_some_and(|route| route.decision.must || route.mode.name == "block")
+                    && !pinned_route.as_ref().is_some_and(|route| {
+                        route.decision.must
+                            || route.mode.builtin_outbound() == Some(OutboundIndex::Block)
+                    })
                     && !handoff
                         .as_ref()
                         .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8)
@@ -691,6 +692,7 @@ impl ControlPlaneHandle {
                         .is_none_or(|mark| !honk_ebpf_common::skb_mark_has_reserved_bits(mark)),
                     "direct rule mark uses a reserved datapath bit"
                 );
+                let mode_builtin = mode_decision.builtin_outbound();
                 let outbound_name = mode_decision.name;
                 let mode_constraint = mode_decision.constraint;
                 observation.mode_applied(&outbound_name);
@@ -817,10 +819,12 @@ impl ControlPlaneHandle {
                 }
                 // Domain targets are meaningful only for non-reserved proxy
                 // outbounds. Direct and block always use the original IP.
-                let target_domain = if matches!(
-                    outbound_name.as_str(),
-                    "direct" | "block" | "must_rules" | "control_plane_routing"
-                ) {
+                let target_domain = if mode_builtin.is_some()
+                    || (matches!(mode_constraint, OutboundConstraint::Any)
+                        && matches!(
+                            outbound_name.as_str(),
+                            "must_rules" | "control_plane_routing"
+                        )) {
                     None
                 } else {
                     domain.clone()
@@ -1007,7 +1011,7 @@ impl ControlPlaneHandle {
                                 #[cfg(feature = "native-api")]
                                 if terminal.is_none() {
                                     terminal = Some(
-                                        if outbound_name == "block"
+                                        if mode_builtin == Some(OutboundIndex::Block)
                                             || only_block_nodes(
                                                 candidates.iter().map(|target| &target.node),
                                             )

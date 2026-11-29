@@ -263,6 +263,13 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
         StatusCode::NOT_FOUND => "capability",
         _ => "admission",
     };
+    let unsafe_path = error
+        .error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        == Some("unsafe_path");
     if !matches!(
         error.status,
         StatusCode::NOT_FOUND
@@ -270,13 +277,13 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
             | StatusCode::CONFLICT
             | StatusCode::PRECONDITION_FAILED
     ) && (deleting
-        || !matches!(
+        || (!matches!(
             error.status,
             StatusCode::UNPROCESSABLE_ENTITY
                 | StatusCode::BAD_REQUEST
                 | StatusCode::PAYLOAD_TOO_LARGE
                 | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        ))
+        ) && !(error.status == StatusCode::FORBIDDEN && !unsafe_path)))
     {
         error.status = StatusCode::SERVICE_UNAVAILABLE;
         error.error.code = ErrorCode::TemporarilyUnavailable;
@@ -319,6 +326,12 @@ pub(super) async fn mutate(
                     patch.user_agent.as_ref().and_then(Option::as_deref),
                     patch.update_interval,
                 )?;
+                if patch.cache.is_some() && !state.observation.providers.caches() {
+                    return Err(unsupported_value(
+                        "Provider cache requires global.store_subscribe",
+                        json!({"resource":"/providers","field":"cache"}),
+                    ));
+                }
                 Mutation::EditProvider { id, patch }
             }
             Action::CreateNode => {
@@ -340,9 +353,11 @@ pub(super) async fn mutate(
                         NodeSource::Link(link)
                     }
                     (None, Some(hops)) => {
-                        if !(2..=honk_config::node::MAX_CHAIN_HOPS).contains(&hops.len()) {
+                        if !(2..=honk_config::node::MAX_CHAIN_HOPS).contains(&hops.len())
+                            || hops.iter().any(String::is_empty)
+                        {
                             return Err(invalid_value(
-                                "A proxy chain must have two to four hops",
+                                "A proxy chain must have two to four nonempty hops",
                                 json!({"resource":"/nodes","field":"hops"}),
                             ));
                         }

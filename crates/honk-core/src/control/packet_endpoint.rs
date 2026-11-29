@@ -1728,20 +1728,6 @@ impl EndpointRuntime {
                 .expect("unstarted packet control receiver"),
         );
         let handle = self.plane.spawn_handle();
-        #[cfg(feature = "native-api")]
-        let handle = if handle.native.is_none()
-            && handle.mode_state.as_ref().is_some_and(|state| {
-                let state = state.read();
-                state.is_native() && state.is_rule()
-            }) {
-            // Rule needs no override. Without a native catalog this owner cannot change native mode.
-            ControlPlaneHandle {
-                mode_state: None,
-                ..handle
-            }
-        } else {
-            handle
-        };
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
             Arc::clone(&self.plane.connection_tracker),
@@ -2129,7 +2115,7 @@ impl EndpointRuntime {
                 finish_packet_dns(packet_observation.as_ref().unwrap(), None);
                 return;
             }
-            if snapshot.mode.name == "block" {
+            if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block) {
                 #[cfg(feature = "native-api")]
                 if let Some(mut observation) = packet_observation.take() {
                     observation.routed(&mut snapshot.decision);
@@ -2310,18 +2296,21 @@ impl EndpointRuntime {
                 }
                 return;
             }
-            raw_route = Some(if snapshot.mode.name == "direct" {
-                let mark = snapshot.decision.mark.unwrap_or(0);
-                if snapshot.decision.must {
-                    RawDnsRoute::Direct(mark)
+            raw_route = Some(
+                if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Direct)
+                {
+                    let mark = snapshot.decision.mark.unwrap_or(0);
+                    if snapshot.decision.must {
+                        RawDnsRoute::Direct(mark)
+                    } else {
+                        RawDnsRoute::FallbackDirect(mark)
+                    }
+                } else if snapshot.decision.must {
+                    RawDnsRoute::Group(snapshot.mode.name.clone())
                 } else {
-                    RawDnsRoute::FallbackDirect(mark)
-                }
-            } else if snapshot.decision.must {
-                RawDnsRoute::Group(snapshot.mode.name.clone())
-            } else {
-                RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
-            });
+                    RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
+                },
+            );
             packet_routing = Some(snapshot);
         }
         if pool

@@ -8,7 +8,7 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScoreMemberCoverage {
     pub node_id: Uuid,
-    pub via_group: Option<String>,
+    pub via_groups: Vec<String>,
     pub evaluated: bool,
     pub pending: bool,
     pub usable: bool,
@@ -1339,8 +1339,20 @@ impl super::GroupManager {
             &names,
             &candidates,
         )?;
-        for (member, origin) in snapshot.members.iter_mut().zip(unique) {
-            member.via_group = origin.via.map(|group| group.name.clone());
+        let positions: HashMap<Uuid, usize> = unique
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| (candidate.node.id, index))
+            .collect();
+        for candidate in &candidates {
+            if let Some(via) = candidate.via
+                && let Some(&pos) = positions.get(&candidate.node.id)
+            {
+                let groups = &mut snapshot.members[pos].via_groups;
+                if !groups.iter().any(|name| name == &via.name) {
+                    groups.push(via.name.clone());
+                }
+            }
         }
         Some((names[index].to_owned(), snapshot))
     }

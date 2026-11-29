@@ -15,10 +15,9 @@ async fn provider_patch_returns_committed_identity_and_nodes_cleared() {
         AssetServer::new(Vec::new(), b"socks5://127.0.0.1:11081#live".to_vec(), false).await;
     let fixture = Fixture::new_with_state(Access::Admin, |root, files| {
         std::fs::create_dir(root.join("state")).unwrap();
-        files
-            .get_mut("main.dae")
-            .unwrap()
-            .push_str("assets {\n route: direct\n subscription { ua: 'asset-agent' }\n}\n");
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace("store_subscribe: false", "store_subscribe: true");
+        main.push_str("assets {\n route: direct\n subscription { ua: 'asset-agent' }\n}\n");
     })
     .await;
     ok(patch_settings(&fixture, json!({"subscriptions":{"auto_update":false}})).await).await;
@@ -163,8 +162,8 @@ async fn provider_patch_returns_committed_identity_and_nodes_cleared() {
     .await;
     error(
         patch_provider(&fixture, third, json!({"user_agent":"taken"})).await,
-        StatusCode::NOT_FOUND,
-        "capability_not_supported",
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
     )
     .await;
     assert_eq!(std::fs::read(fixture.path("main.dae")).unwrap(), before);
@@ -1091,5 +1090,63 @@ async fn db_store_degraded_management_reports_recorded_write() {
     assert_eq!(details["committed"], true);
     assert!(details["active_generation_id"].is_string(), "{details}");
     assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(2)));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn management_preserves_403_for_secrets_and_validates_provider_cache_and_empty_hops() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    error(
+        fixture
+            .request(Method::POST, NODES)
+            .json(&json!({"name":"bad-chain","hops":["a",""]}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    error(
+        create_node(
+            &fixture,
+            "leak",
+            &format!("socks5://127.0.0.1:1080#{SECRET}"),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    let feed = created(
+        fixture
+            .request(Method::POST, PROVIDERS)
+            .json(&json!({"kind":"subscription","name":"feed","url":"http://127.0.0.1:9/sub"}))
+            .send()
+            .await
+            .unwrap(),
+        "providers",
+    )
+    .await;
+    let feed_id = feed["id"].as_str().unwrap();
+    error(
+        patch_provider(&fixture, feed_id, json!({"cache":true})).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    error(
+        patch_provider(
+            &fixture,
+            feed_id,
+            json!({"user_agent":format!("ua-{SECRET}")}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
     fixture.shutdown().await;
 }

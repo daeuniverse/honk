@@ -413,13 +413,11 @@ impl ConnectionTracker {
     }
 
     fn insert(&self, entry: ConnectionEntry, owner: Option<Arc<ConnectionOwner>>) -> uuid::Uuid {
-        #[cfg(feature = "native-api")]
-        let table = self.rule_accounting.read();
         let id = entry.id;
         let _previous = self.entries.insert(id, TrackedConnection { entry, owner });
         #[cfg(feature = "native-api")]
         if let Some(previous) = _previous {
-            table.flush(&previous.entry);
+            self.rule_accounting.read().flush(&previous.entry);
         }
         id
     }

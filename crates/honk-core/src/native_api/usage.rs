@@ -21,13 +21,16 @@ pub(super) const RETENTION_DAYS: i64 = 90;
 const DAY: i64 = 86_400;
 const HOUR: i64 = 3600;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_PENDING_BUCKETS: usize = (RETENTION_DAYS as usize) * 24 + 48;
+/// Guard persisted history against a transient live RTC forward jump wiping 90 days in one tick.
+const MAX_PRUNE_JUMP: i64 = 7 * DAY;
 
 fn hour_of(seconds: i64) -> i64 {
     seconds.div_euclid(HOUR) * HOUR
 }
 
 fn cutoff(hour: i64) -> i64 {
-    hour - RETENTION_DAYS * DAY
+    hour.saturating_sub(RETENTION_DAYS * DAY)
 }
 
 fn add(total: &mut (u64, u64), delta: (u64, u64)) {
@@ -71,6 +74,16 @@ impl Counters {
         {
             self.pending.pop_first();
         }
+        while self
+            .pending
+            .last_key_value()
+            .is_some_and(|(&bucket, _)| bucket > hour)
+        {
+            self.pending.pop_last();
+        }
+        while self.pending.len() > MAX_PENDING_BUCKETS {
+            self.pending.pop_first();
+        }
     }
 
     // Leave the receiver in the owner while awaiting it: cancelling GET or shutdown
@@ -111,7 +124,12 @@ impl Counters {
             return Ok(());
         }
         let rows = Arc::new(std::mem::take(&mut self.pending));
-        match db.queue_usage(Arc::clone(&rows), cutoff(hour), wait) {
+        let prune_before = if hour.saturating_sub(self.confirmed_hour) > MAX_PRUNE_JUMP {
+            i64::MIN
+        } else {
+            cutoff(hour)
+        };
+        match db.queue_usage(Arc::clone(&rows), prune_before, wait) {
             Ok(ack) => {
                 self.writing = Some(Flush {
                     rows,
@@ -418,6 +436,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.usage_hours(oldest - HOUR, next).unwrap(), stored);
+
+        // A transient live forward jump > 7 days must not wipe 90 days of persisted history.
+        let far_future = next + 120 * DAY;
+        usage
+            .flush(Some((u64::MAX, u64::MAX)), far_future, at(74))
+            .await
+            .unwrap();
+        assert_eq!(db.usage_hours(oldest, oldest).unwrap()[&oldest], (1, 1));
+
+        // Backward clock jump drops future pending buckets without unbounded growth.
+        let mut counters = Counters {
+            previous: Some((0, 0)),
+            sampled_at: at(0),
+            confirmed_at: at(0),
+            confirmed_hour: base,
+            pending: UsageHours::new(),
+            writing: None,
+        };
+        counters.record(Some((10, 20)), base + 5 * HOUR, at(1));
+        assert!(counters.pending.contains_key(&(base + 5 * HOUR)));
+        counters.record(Some((15, 25)), base + HOUR, at(2));
+        assert!(!counters.pending.contains_key(&(base + 5 * HOUR)));
+        assert_eq!(counters.pending[&(base + HOUR)], (5, 5));
 
         let now = DateTime::from_timestamp(next, 0).unwrap();
         let id = RequestId("usage".into());

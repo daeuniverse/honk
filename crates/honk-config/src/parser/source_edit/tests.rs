@@ -1004,3 +1004,20 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
     assert_eq!(fallback.source_index, 1);
     assert_eq!(fallback.expression, "fallback: block");
 }
+
+#[test]
+fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
+    assert!(GroupRename::new("old", "a'\"b").is_err());
+    let content = "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must\n )\n fallback: old\n}\n";
+    let loaded = managed_source(content);
+    let renamed = GroupRename::new("old", "fresh")
+        .unwrap()
+        .edit(&loaded.sources[0])
+        .unwrap()
+        .unwrap();
+    let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
+    assert_eq!(reparsed.groups[0].name, "fresh");
+    assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
+    assert!(reparsed.routing.rules[0].must);
+    assert_eq!(reparsed.routing.default_outbound, "fresh");
+}

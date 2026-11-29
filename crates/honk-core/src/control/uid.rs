@@ -2,13 +2,14 @@
 
 use crate::connection_tracker::{ConnectionTracker, NO_UID};
 use crate::observe::flows::FlowGuard;
+use parking_lot::{Condvar, Mutex};
 use std::{
+    collections::VecDeque,
     io,
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
 };
@@ -31,8 +32,20 @@ struct Lookup {
     dst: SocketAddr,
 }
 
+#[derive(Default)]
+struct QueueState {
+    items: VecDeque<Lookup>,
+    closed: bool,
+}
+
+struct SharedQueue {
+    state: Mutex<QueueState>,
+    wake: Condvar,
+    dropped: AtomicU64,
+}
+
 #[derive(Clone)]
-pub(super) struct Admission(mpsc::SyncSender<Option<Lookup>>);
+pub(super) struct Admission(Arc<SharedQueue>);
 
 impl Admission {
     pub(super) fn submit(
@@ -43,22 +56,36 @@ impl Admission {
         src: SocketAddr,
         dst: SocketAddr,
     ) {
-        if conn_id.is_some() || flow.is_some() {
-            let _ = self.0.try_send(Some(Lookup {
-                conn_id,
-                #[cfg(feature = "native-api")]
-                flow: flow.map(|flow| flow.uid_target()),
-                proto,
-                src,
-                dst,
-            }));
+        if !(conn_id.is_some() || flow.is_some()) {
+            return;
         }
+        let mut queue = self.0.state.lock();
+        if queue.closed || queue.items.len() >= CAPACITY {
+            let closed = queue.closed;
+            drop(queue);
+            if !closed && self.0.dropped.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::debug!(
+                    capacity = CAPACITY,
+                    "connection UID lookup queue full; dropping attribution"
+                );
+            }
+            return;
+        }
+        queue.items.push_back(Lookup {
+            conn_id,
+            #[cfg(feature = "native-api")]
+            flow: flow.map(|flow| flow.uid_target()),
+            proto,
+            src,
+            dst,
+        });
+        self.0.wake.notify_one();
     }
 }
 
 pub(super) struct Worker {
     pub(super) admission: Option<Admission>,
-    stopping: Arc<AtomicBool>,
+    queue: Arc<SharedQueue>,
     finished: oneshot::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -68,17 +95,30 @@ impl Worker {
         resolver: UidResolver,
         tracker: Arc<ConnectionTracker>,
     ) -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Option<Lookup>>(CAPACITY);
+        let queue = Arc::new(SharedQueue {
+            state: Mutex::new(QueueState::default()),
+            wake: Condvar::new(),
+            dropped: AtomicU64::new(0),
+        });
+        let worker_queue = Arc::clone(&queue);
         let (done, finished) = oneshot::channel();
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&stopping);
         let thread = thread::Builder::new()
             .name("honk-uid".into())
             .spawn(move || {
-                while let Ok(Some(job)) = rx.recv() {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
+                loop {
+                    let job = {
+                        let mut state = worker_queue.state.lock();
+                        while state.items.is_empty() && !state.closed {
+                            worker_queue.wake.wait(&mut state);
+                        }
+                        if state.closed {
+                            break;
+                        }
+                        state.items.pop_front()
+                    };
+                    let Some(job) = job else {
+                        continue;
+                    };
                     let Some(uid) =
                         resolver(job.proto, job.src, job.dst).filter(|uid| *uid != NO_UID)
                     else {
@@ -98,24 +138,32 @@ impl Worker {
                 let _ = done.send(());
             })?;
         Ok(Self {
-            admission: Some(Admission(tx)),
-            stopping,
+            admission: Some(Admission(Arc::clone(&queue))),
+            queue,
             finished,
             thread: Some(thread),
         })
     }
 
     fn close(&mut self) {
-        if let Some(sender) = self.admission.take() {
-            self.stopping.store(true, Ordering::Release);
-            // Connection handles may still own senders. Wake an idle receiver; a full queue already wakes it.
-            let _ = sender.0.try_send(None);
-        }
+        self.admission = None;
+        let mut state = self.queue.state.lock();
+        state.closed = true;
+        state.items.clear();
+        self.queue.wake.notify_all();
     }
 
     pub(super) async fn stop(&mut self) {
         self.close();
         let _ = (&mut self.finished).await;
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if thread.join().is_err() {
+                    tracing::warn!("connection UID resolver thread panicked");
+                }
+            })
+            .await;
+        }
     }
 }
 
@@ -142,6 +190,7 @@ mod tests {
     };
     use crate::native_api::{NativeServer, NativeState};
     use serde_json::{Value, json};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -436,7 +485,7 @@ mod tests {
                 let (resolver, mut calls) = gated_resolver();
                 plane.set_uid_resolver(Some(resolver));
                 let port = plane.spawn_handle().uid.unwrap();
-                let stopping = Arc::clone(&plane.uid_worker.as_ref().unwrap().stopping);
+                let queue = Arc::clone(&plane.uid_worker.as_ref().unwrap().queue);
                 let addr = "127.0.0.1:1".parse().unwrap();
                 port.submit(Some(Uuid::new_v4()), None, 6, addr, addr);
                 let (_, _, _, release) = calls.recv().await.unwrap();
@@ -447,7 +496,7 @@ mod tests {
                     }
                     drop(plane);
                 });
-                while !stopping.load(Ordering::Acquire) {
+                while !queue.state.lock().closed {
                     tokio::task::yield_now().await;
                 }
                 assert!(!teardown.is_finished());

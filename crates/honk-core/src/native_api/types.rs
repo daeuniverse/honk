@@ -476,10 +476,19 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     let config = &state.observation.configuration;
     let telemetry = &state.observation.telemetry;
     let kinds = super::events::kind_names();
+    let active_config = state.config.read().await;
     let mut providers = state
         .observation
         .providers
-        .capability(&state.config.read().await.assets);
+        .capability(&active_config.assets);
+    if let Some(ua) = providers
+        .pointer_mut("/create_options/user_agent")
+        .and_then(|value| value.as_str().map(str::to_owned))
+    {
+        let secrets = config.secrets_with(&active_config);
+        providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
+    }
+    drop(active_config);
     providers["can_manage"] = json!(config.can_manage());
     providers["create_unfetched"] = json!(true);
     let geodata = super::geodata::capability(state).await;

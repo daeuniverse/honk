@@ -282,19 +282,17 @@ pub(super) async fn rules(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     let deadline = Instant::now() + TIMEOUT;
-    let result = tokio::time::timeout_at(deadline.into(), async {
+    let (mut result, generation, slot_count) = tokio::time::timeout_at(deadline.into(), async {
         let router = state.traffic_router.read().await;
         let config = state.config.read().await;
         let generation = state.diagnostics.read().generation;
-        let bytes = state
-            .tracker
-            .rule_traffic_snapshot(generation, router.route_count() + 1, deadline)
-            .ok_or_else(|| snapshot_unavailable(id))?;
+        let slot_count = router.route_count() + 1;
+        let zeros = vec![(0u64, 0u64); slot_count];
         let mut result = dictionary(
             &router,
             &state.instance_id,
             generation,
-            &bytes,
+            &zeros,
             deadline,
             id,
         )?;
@@ -333,10 +331,25 @@ pub(super) async fn rules(
             }
         }
         result.fallback.source = result.rules.last().and_then(|rule| rule.source.clone());
-        Ok::<_, ApiError>(result)
+        Ok::<_, ApiError>((result, generation, slot_count))
     })
     .await
     .map_err(|_| snapshot_unavailable(id))??;
+    let tracker = std::sync::Arc::clone(&state.tracker);
+    let bytes = tokio::time::timeout_at(
+        deadline.into(),
+        tokio::task::spawn_blocking(move || {
+            tracker.rule_traffic_snapshot(generation, slot_count, deadline)
+        }),
+    )
+    .await
+    .map_err(|_| snapshot_unavailable(id))?
+    .map_err(|_| snapshot_unavailable(id))?
+    .ok_or_else(|| snapshot_unavailable(id))?;
+    for (rule, (up, down)) in result.rules.iter_mut().zip(bytes) {
+        rule.upload_bytes = up.to_string();
+        rule.download_bytes = down.to_string();
+    }
     Ok(Json(super::config::administrative_projection(
         state,
         json!(result),

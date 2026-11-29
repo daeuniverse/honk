@@ -180,7 +180,11 @@ impl SourceStore {
             match result {
                 Ok(file) if file.durability_confirmed => installed.push(file.file),
                 Ok(_) | Err(WriteError::ChangedButNotDurable) => {
-                    return Err(WriteError::ChangedButNotDurable);
+                    return Err(if installed.is_empty() && staged.is_empty() {
+                        WriteError::ChangedButNotDurable
+                    } else {
+                        WriteError::PartialReplacement
+                    });
                 }
                 Err(error) if installed.is_empty() => return Err(error),
                 Err(_) => return Err(WriteError::PartialReplacement),

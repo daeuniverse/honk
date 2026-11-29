@@ -294,3 +294,44 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
     assert_eq!(response(get_mode(), 200).await, reset);
     server.shutdown().await;
 }
+
+#[test]
+fn native_mode_rule_and_direct_do_not_blackhole_without_catalog_and_global_direct_is_builtin() {
+    let mut cfg = Config::default();
+    cfg.ensure_builtin_nodes();
+    let rule = crate::mode::ModeState::native();
+    let mut direct = crate::mode::ModeState::native();
+    direct.mode = "Direct".into();
+    let mut global_direct = crate::mode::ModeState::native();
+    global_direct.mode = "Global".into();
+    global_direct.selection = crate::mode::Selection::Target(Some(crate::mode::ModeTarget::Node {
+        id: honk_config::config::DIRECT_NODE_ID,
+        name: "direct".into(),
+    }));
+    let catalog = crate::observe::catalog::Catalog::new(&cfg).snapshot();
+
+    let r = mode_decision(Some(&rule), &cfg, None, "Proxy".into(), false);
+    assert_eq!(r.name, "Proxy");
+    assert!(matches!(r.constraint, OutboundConstraint::Any));
+
+    let d = mode_decision(Some(&direct), &cfg, None, "Proxy".into(), false);
+    assert_eq!(d.name, "direct");
+    assert_eq!(
+        d.builtin_outbound(),
+        Some(honk_ebpf_common::OutboundIndex::Direct)
+    );
+
+    let gd = mode_decision(
+        Some(&global_direct),
+        &cfg,
+        Some(&catalog),
+        "Proxy".into(),
+        false,
+    );
+    assert_eq!(gd.name, "direct");
+    assert!(matches!(gd.constraint, OutboundConstraint::Any));
+    assert_eq!(
+        gd.builtin_outbound(),
+        Some(honk_ebpf_common::OutboundIndex::Direct)
+    );
+}

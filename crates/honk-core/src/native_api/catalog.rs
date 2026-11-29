@@ -670,16 +670,25 @@ fn group_value(
         None
     };
     let mut leaves = HashMap::new();
-    let mut subgroups = HashMap::new();
+    let mut subgroups: HashMap<&str, ScoreMemberCoverage> = HashMap::new();
     if let Some(report) = &snapshot {
         for row in &report.members {
-            match row.via_group.as_deref() {
-                Some(name) => {
-                    subgroups.insert(name, row);
-                }
-                None => {
-                    leaves.insert(row.node_id, row);
-                }
+            leaves.insert(row.node_id, row);
+            for name in &row.via_groups {
+                subgroups
+                    .entry(name.as_str())
+                    .and_modify(|acc| {
+                        acc.evaluated |= row.evaluated;
+                        acc.pending |= row.pending;
+                        acc.usable |= row.usable;
+                        acc.excluded &= row.excluded;
+                        if acc.question == ScoreEvidenceQuestion::None
+                            && row.question != ScoreEvidenceQuestion::None
+                        {
+                            acc.question = row.question;
+                        }
+                    })
+                    .or_insert_with(|| row.clone());
             }
         }
     }
@@ -694,10 +703,10 @@ fn group_value(
             let mut value = json!({ "id": id, "name": name, "kind": kind });
             if score {
                 let coverage = match member {
-                    GroupMember::Node(node) => leaves.get(&node.id),
+                    GroupMember::Node(node) => leaves.get(&node.id).copied(),
                     GroupMember::Group(child) => subgroups.get(child.name.as_str()),
                 };
-                value["coverage"] = score_member(coverage.copied());
+                value["coverage"] = score_member(coverage);
             }
             Some(value)
         })

@@ -513,6 +513,14 @@ impl ModeDecision {
         catalog: Option<&crate::observe::catalog::CatalogIdentity>,
     ) {
         use crate::mode::ModeOverride;
+        if must || self.name == "block" || state.is_rule() {
+            return;
+        }
+        if state.is_direct() {
+            self.name = "direct".into();
+            self.constraint = OutboundConstraint::Any;
+            return;
+        }
         let Some(catalog) = catalog else {
             self.name = "block".into();
             self.constraint = OutboundConstraint::Any;
@@ -523,6 +531,12 @@ impl ModeDecision {
                 ModeOverride::Unchanged => return,
                 ModeOverride::Direct => ("direct".into(), OutboundConstraint::Any),
                 ModeOverride::Block => ("block".into(), OutboundConstraint::Any),
+                ModeOverride::Node(id) if id == honk_config::config::DIRECT_NODE_ID => {
+                    ("direct".into(), OutboundConstraint::Any)
+                }
+                ModeOverride::Node(id) if id == honk_config::config::BLOCK_NODE_ID => {
+                    ("block".into(), OutboundConstraint::Any)
+                }
                 ModeOverride::Node(id) => {
                     let node = config
                         .nodes
@@ -734,7 +748,7 @@ impl ControlPlaneHandle {
         let decision = self
             .mode_override(route.outbound.clone(), route.must, constraint)
             .await;
-        if matches!(constraint, OutboundConstraint::Group) {
+        if decision.builtin_outbound() != Some(honk_ebpf_common::OutboundIndex::Direct) {
             route.mark = None;
         }
         let replacement = (decision.name != route.outbound).then(|| decision.name.clone());

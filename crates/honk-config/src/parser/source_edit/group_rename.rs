@@ -241,6 +241,7 @@ impl<'a> GroupRename<'a> {
             || new.is_empty()
             || new.trim() != new
             || new.chars().any(char::is_control)
+            || quote_scalar(new, None).is_err()
         {
             return Err(SourceEditError::default());
         }
@@ -373,8 +374,13 @@ impl<'a> GroupRename<'a> {
                 };
                 let target = stmt.sub(start, stmt.span.end).trim();
                 let token = if must {
+                    let Some(open) = source.content[target.span.start..target.span.end].rfind('(')
+                    else {
+                        result = Err(SourceEditError::default());
+                        return;
+                    };
                     target
-                        .sub(target.span.start, target.span.end - "(must)".len())
+                        .sub(target.span.start, target.span.start + open)
                         .trim()
                 } else {
                     target

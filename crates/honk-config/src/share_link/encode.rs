@@ -459,6 +459,11 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
             to.clone_from(from);
         }
     };
+    let normalize_reality = |a: &TlsOptions, b: &mut TlsOptions| {
+        if matches!(a.effective_reality_public_key(), Ok(Some(_))) {
+            b.enabled = a.enabled;
+        }
+    };
     match (original, &mut imported) {
         (OutboundConfig::Shadowsocks(a), OutboundConfig::Shadowsocks(b)) => {
             if let Some((name, opts)) = a.plugin.as_deref().and_then(|p| p.split_once(';'))
@@ -484,9 +489,13 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
         }
         (OutboundConfig::Trojan(a), OutboundConfig::Trojan(b)) => {
             restore_network(&a.network, &mut b.network);
-            if matches!(a.tls.effective_reality_public_key(), Ok(Some(_))) {
-                b.tls.enabled = a.tls.enabled;
-            }
+            normalize_reality(&a.tls, &mut b.tls);
+        }
+        (OutboundConfig::Vless(a), OutboundConfig::Vless(b)) => {
+            normalize_reality(&a.tls, &mut b.tls);
+        }
+        (OutboundConfig::WireGuard(a), OutboundConfig::WireGuard(b)) => {
+            restore_network(&a.network, &mut b.network);
         }
         (OutboundConfig::AnyTls(a), OutboundConfig::AnyTls(b)) => {
             restore_network(&a.network, &mut b.network);

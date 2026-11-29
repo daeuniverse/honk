@@ -158,13 +158,21 @@ impl Worker {
                     };
                     let (content, target) =
                         edit_subscription_source(main, subscription, &active.assets, &options)
-                            .map_err(|_| management::unsupported())?
+                            .map_err(|_| {
+                                management::unsupported_value(
+                                    "Provider declaration cannot be updated with these values",
+                                    json!({"resource":"/providers","fields":["name","user_agent","update_interval","cache"]}),
+                                )
+                            })?
                             .ok_or_else(management::unsupported)?;
                     if active.subscriptions.iter().any(|other| {
                         other.id != subscription.id
                             && crate::subscription::same_subscription_fetch_identity(other, &target)
                     }) {
-                        return Err(management::unsupported());
+                        return Err(management::unsupported_value(
+                            "Another subscription already uses this URL and user agent",
+                            json!({"resource":"/providers","fields":["user_agent"]}),
+                        ));
                     }
                     let had_replaced_nodes = !crate::subscription::same_subscription_fetch_identity(
                         subscription,

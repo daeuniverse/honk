@@ -445,12 +445,15 @@ impl ControlPlaneHandle {
             self.apply_mode_override(&mut route, routed_constraint)
                 .await
         };
+        let mode_builtin = mode_decision.builtin_outbound();
         let outbound_name = mode_decision.name;
         let mode_constraint = mode_decision.constraint;
-        let target_domain = if matches!(
-            outbound_name.as_str(),
-            "direct" | "block" | "must_rules" | "control_plane_routing"
-        ) {
+        let target_domain = if mode_builtin.is_some()
+            || (matches!(mode_constraint, OutboundConstraint::Any)
+                && matches!(
+                    outbound_name.as_str(),
+                    "must_rules" | "control_plane_routing"
+                )) {
             None
         } else {
             quic_domain.as_deref().map(Arc::<str>::from)
@@ -467,8 +470,8 @@ impl ControlPlaneHandle {
             .record_udp_route_latency(route_started_at.elapsed());
         #[cfg(feature = "legacy-tc")]
         if let Some((verdicts, identity)) = &pending {
-            match outbound_name.as_str() {
-                "direct" if !matches!(mode_constraint, OutboundConstraint::Group) => {
+            match mode_builtin {
+                Some(honk_ebpf_common::OutboundIndex::Direct) => {
                     if let Some(owner) = original_group {
                         self.revalidate_udp_group(&self.group_manager.read(), &owner)?;
                     }
@@ -515,7 +518,7 @@ impl ControlPlaneHandle {
                     }
                     return Ok(());
                 }
-                "block" if !matches!(mode_constraint, OutboundConstraint::Group) => {
+                Some(honk_ebpf_common::OutboundIndex::Block) => {
                     verdicts.block(*identity, lease).await.inspect_err(|_| {
                         #[cfg(feature = "native-api")]
                         kernel_enforcement(observation, "drop", Some("block_failed"));
@@ -527,7 +530,7 @@ impl ControlPlaneHandle {
                     }
                     return Ok(());
                 }
-                _ => {}
+                None => {}
             }
         }
         let requested_ipver = if original_dst.is_ipv6() {

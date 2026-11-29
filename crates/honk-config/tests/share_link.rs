@@ -2782,4 +2782,28 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
     let mut node = ws;
     node.mark = Some(256);
     reject(node);
+
+    // Valid REALITY VLESS with tls.enabled=false and WireGuard tcp,udp round-trip.
+    let mut vless_reality = Node::from_share_link(&format!(
+        "vless://{UUID_A}@reality.example:443?security=reality&pbk={reality}&sid=01ab&sni=cdn.example#vr"
+    ))
+    .unwrap();
+    vless_reality.tls_mut().unwrap().enabled = false;
+    let encoded = vless_reality.to_share_link().unwrap();
+    assert_eq!(
+        Node::from_share_link(&encoded).unwrap().derive_id(),
+        vless_reality.derive_id()
+    );
+
+    let mut wg = Node::from_share_link(&format!(
+        "wireguard://{}@wg.example:51820?publickey={public}&address=10.0.0.2/32#wg",
+        key.replace('/', "%2F").replace('+', "%2B")
+    ))
+    .unwrap();
+    wg.wireguard_mut().unwrap().network = Some("tcp,udp".into());
+    let encoded = wg.to_share_link().unwrap();
+    assert_eq!(
+        Node::from_share_link(&encoded).unwrap().derive_id(),
+        wg.derive_id()
+    );
 }

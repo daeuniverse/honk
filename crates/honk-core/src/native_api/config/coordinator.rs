@@ -54,6 +54,7 @@ impl ConfigService {
         commands: mpsc::Sender<ControlCommand>,
         subscriptions: SubscriptionSupervisorHandle,
     ) -> ConfigCoordinator {
+        *self.store.write() = Some(store.clone());
         if let Some(initial) = &initial {
             let config = active.read().await;
             let generation = diagnostics.read().generation;
@@ -62,7 +63,6 @@ impl ConfigService {
             self.sources
                 .generation_committed(&crate::observe::catalog::revision_for(&config), generation);
         }
-        *self.store.write() = Some(store.clone());
         self.warn_secret_collisions();
         let (sender, mut receiver) = mpsc::channel(16);
         *self.sender.lock() = Some(sender);

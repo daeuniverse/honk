@@ -607,6 +607,7 @@ paths:
                       - id: source-main
                         path: api.dae
                         kind: main
+                        parent_source_id: null
                         content_sha256: '0000000000000000000000000000000000000000000000000000000000000000'
                         bytes: 60
                         writable: false
@@ -641,6 +642,7 @@ paths:
                       - id: source-main
                         path: config.dae
                         kind: main
+                        parent_source_id: null
                         content_sha256: d1f62f00c6da9ec33956e66b8cc3b4670f164556fc12453193904af23451dec1
                         bytes: 31
                         writable: true
@@ -2149,6 +2151,10 @@ paths:
                       - id: node-hk-01
                         name: hk-01
                         protocol: vless
+                        server: example.com
+                        port: 443
+                        tls: true
+                        hops: null
                         stream_transport: xhttp
                         subscription_tag: provider-a
                         provider_id: provider-a
@@ -2245,6 +2251,10 @@ paths:
                     id: node-hk-03
                     name: hk-03
                     protocol: vless
+                    server: example.com
+                    port: 443
+                    tls: true
+                    hops: null
                     subscription_tag: null
                     provider_id: inline
                     group_ids:
@@ -2431,6 +2441,8 @@ paths:
                       - id: provider-a
                         name: provider-a
                         kind: subscription
+                        format: base64
+                        user_agent: honk/0.1.0
                         url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                         node_count: 1
                         updated_at: '2026-08-15T10:00:00Z'
@@ -2537,6 +2549,8 @@ paths:
                     id: provider-b
                     name: provider-b
                     kind: subscription
+                    format: null
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/sub?token=secret
                     node_count: 0
                     updated_at: null
@@ -2720,6 +2734,8 @@ paths:
                     id: provider-a
                     name: provider-a
                     kind: subscription
+                    format: base64
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                     node_count: 1
                     updated_at: '2026-08-15T10:00:00Z'
@@ -3012,6 +3028,10 @@ paths:
                     id: node-hk-03
                     name: hk-03
                     protocol: vless
+                    server: example.com
+                    port: 443
+                    tls: true
+                    hops: null
                     subscription_tag: null
                     provider_id: inline
                     group_ids:
@@ -3159,6 +3179,7 @@ paths:
                 loaded:
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
+                    updating: false
                     assets:
                       - kind: geosite
                         sha256: 3f5a9c1e7b2d4c6a8e0f1b3d5a7c9e1f3b5d7a9c1e3f5a7b9d1c3e5f7a9b1d3c
@@ -3201,6 +3222,7 @@ paths:
                   summary: Files installed by a package, before any update
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
+                    updating: false
                     assets:
                       - kind: geosite
                         sha256: 3f5a9c1e7b2d4c6a8e0f1b3d5a7c9e1f3b5d7a9c1e3f5a7b9d1c3e5f7a9b1d3c
@@ -3388,6 +3410,7 @@ paths:
                     - id: group-proxy
                       name: proxy
                       icon: https://icons.example/proxy.png
+                      exit: null
                       config_revision: '17'
                       policy:
                         kind: urltest
@@ -3504,6 +3527,7 @@ paths:
                         - member_ids
                         - default_member_id
                         - final_outbound
+                        - exit
                         - check_url
                         - check_interval
                         - tolerance
@@ -6731,7 +6755,7 @@ paths:
       tags: [Providers]
       summary: Edit a subscription declaration in the writable main source
       x-permission: control
-      security: [{bearerAuth: []}]
+      security: [{bearerAuth: []}, {}]
       parameters:
         - {$ref: '#/components/parameters/ProviderId'}
       requestBody:
@@ -6766,14 +6790,6 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '409': {$ref: '#/components/responses/Conflict'}
-        '412':
-          description: The accepted source changed during the edit.
-          headers:
-            Cache-Control: {$ref: '#/components/headers/NoStore'}
-            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/ErrorResponse'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/Unprocessable'}
@@ -6810,6 +6826,35 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
         '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/import:
+    post:
+      operationId: importHonkConfig
+      summary: Re-import the startup configuration tree into the configuration database
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [replace]
+              additionalProperties: false
+              properties:
+                replace: {type: boolean}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/config/revisions:
     get:
@@ -6867,7 +6912,7 @@ paths:
       summary: Set or clear the display name of an existing revision
       tags: [Configuration]
       x-permission: control
-      security: [{bearerAuth: []}]
+      security: [{bearerAuth: []}, {}]
       requestBody:
         required: true
         content:
@@ -6897,6 +6942,30 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/revisions/{number}/activate:
+    parameters:
+      - name: number
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    post:
+      operationId: activateHonkRevision
+      summary: Validate and activate a stored configuration revision
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
         '413': {$ref: '#/components/responses/TooLarge'}
         '415': {$ref: '#/components/responses/UnsupportedMediaType'}
         '422': {$ref: '#/components/responses/Unprocessable'}
@@ -6936,7 +7005,7 @@ paths:
                 mode: {$ref: '#/components/schemas/HonkMode'}
                 target:
                   type: [object, 'null']
-                  description: An omitted or null target retains the pin. Global without a previous pin selects the first available group, then the first node if there are no groups.
+                  description: An explicit target updates the pinned Global target in the same write even when switching to rule or direct. An omitted or null target retains the pin; Global without a previous pin selects the first available group, then the first node if there are no groups.
                   additionalProperties: false
                   required: [kind, id]
                   properties:
@@ -7767,10 +7836,30 @@ components:
           properties:
             x-honk:
               type: object
-              required: [node_share_link, runtime_mode]
+              required:
+                - config_export
+                - config_import
+                - config_revisions
+                - config_revision
+                - node_share_link
+                - provider_edit
+                - runtime_usage
+                - runtime_mode
               properties:
+                config_export:
+                  const: /api/v1/x-honk/config/export
+                config_import:
+                  const: /api/v1/x-honk/config/import
+                config_revisions:
+                  const: /api/v1/x-honk/config/revisions
+                config_revision:
+                  const: /api/v1/x-honk/config/revisions/{number}
                 node_share_link:
                   const: /api/v1/x-honk/nodes/{node_id}/share-link
+                provider_edit:
+                  const: /api/v1/x-honk/providers/{provider_id}
+                runtime_usage:
+                  const: /api/v1/x-honk/runtime/usage
                 runtime_mode:
                   const: /api/v1/x-honk/runtime/mode
             version:
@@ -8045,11 +8134,48 @@ components:
           properties:
             x-honk:
               type: object
-              required: [runtime_mode]
+              required:
+                - config_export
+                - config_import
+                - config_revisions
+                - config_revision
+                - node_share_link
+                - provider_edit
+                - runtime_usage
+                - runtime_mode
               properties:
+                config_export:
+                  $ref: '#/components/schemas/AvailableResource'
+                config_import:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    replace_required: {type: boolean}
+                config_revisions:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    can_activate: {type: boolean}
+                    max_revisions: {$ref: '#/components/schemas/SafeUInt'}
+                config_revision:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    can_rename: {type: boolean}
                 node_share_link:
                   $ref: '#/components/schemas/AvailableResource'
                   description: The engine can export a share link for a representable node.
+                provider_edit:
+                  $ref: '#/components/schemas/AvailableResource'
+                runtime_usage:
+                  type: object
+                  required: [available, retention_days]
+                  properties:
+                    available: {type: boolean}
+                    retention_days: {$ref: '#/components/schemas/SafeUInt'}
                 runtime_mode:
                   type: object
                   required: [available, writable]
@@ -11275,6 +11401,14 @@ components:
           $ref: '#/components/schemas/MutableGroupPath'
         from:
           $ref: '#/components/schemas/MutableGroupPath'
+      if:
+        properties:
+          op:
+            const: move
+      then:
+        properties:
+          from:
+            not: {enum: [/name, /config/member_ids]}
     GroupSelectionRequest:
       type: object
       additionalProperties: false

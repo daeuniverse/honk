@@ -77,7 +77,7 @@ impl PacketRoutingSnapshot {
         self.admission_final
             || self.decision.must
             || self.decision.outbound == "block"
-            || self.mode.name == "block"
+            || self.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block)
     }
 }
 

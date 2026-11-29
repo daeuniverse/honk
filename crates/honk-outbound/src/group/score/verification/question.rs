@@ -309,7 +309,7 @@ pub(in crate::group::score) fn report(
         pending_count += usize::from(pending);
         members.push(ScoreMemberCoverage {
             node_id: node.id,
-            via_group: None,
+            via_groups: Vec::new(),
             evaluated: candidate.evaluated,
             pending,
             usable: candidate.evaluated && !candidate.excluded && usable(evidence),

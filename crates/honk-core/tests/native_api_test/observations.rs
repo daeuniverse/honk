@@ -402,12 +402,13 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         .map(|port| Node::from_share_link(&format!("socks5://127.0.0.1:{port}#twin")).unwrap());
     let [first, trained, nested] = nodes.each_ref().map(|node| node.id);
     let app = TestApp::new(move |config| {
+        config.assets.subscription.ua = Some(format!("ua-{SECRET}"));
         config.nodes.extend(nodes);
         config.groups.push(Group {
             name: "parent".into(),
             policy: GroupPolicy::Score,
             nodes: vec![first, trained],
-            groups: vec!["child".into(), "alias".into()],
+            groups: vec!["child".into(), "alias".into(), "mixed".into()],
             ..Default::default()
         });
         for name in ["child", "alias"] {
@@ -417,10 +418,19 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
                 ..Default::default()
             });
         }
+        config.groups.push(Group {
+            name: "mixed".into(),
+            nodes: vec![trained, nested],
+            ..Default::default()
+        });
     })
     .await;
     let get = async |path: &str| response_json(app.get(path).send().await.unwrap()).await;
     let caps = get("/api/v1/capabilities").await;
+    assert_eq!(
+        caps["resources"]["providers"]["create_options"]["user_agent"],
+        "ua-<redacted>"
+    );
     for (kind, limit) in [("traffic", 3600), ("memory", 600)] {
         let cap = &caps["resources"][format!("{kind}_history")];
         assert_eq!(cap["max_window_seconds"], limit);
@@ -500,9 +510,10 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         &json!({"state":"evaluated","usable":true,"question":"none"})
     );
     assert_eq!(member(group_id("child")), &pending);
+    assert_eq!(member(group_id("alias")), &pending);
     assert_eq!(
-        member(group_id("alias")),
-        &json!({"state":"unevaluated","usable":false,"question":"none"})
+        member(group_id("mixed")),
+        &json!({"state":"evaluated","usable":true,"question":"none"})
     );
 
     let alive = app.control.alive_set();
@@ -1359,4 +1370,148 @@ async fn native_admitted_anonymous_loopback_get_attaches() {
     .await;
     assert_eq!(settings["recording"]["flows"]["active"], true);
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn x_honk_mode_and_usage_match_openapi_contract() {
+    use honk_config::{group::Group, node::Node};
+    use honk_core::control::{
+        netstack::{PacketScope, RuntimeLimits},
+        packet_endpoint::PacketEndpoints,
+    };
+    use honk_core::native_api::{NativeServer, NativeState};
+    use honk_core::state::StateDb;
+    use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node = Node::from_share_link("socks5://127.0.0.1:24180#edge").unwrap();
+    let mut config = Config::default();
+    config.global.data_dir = dir.path().to_string_lossy().into_owned();
+    config.global.nfqueue_enable = false;
+    config.global.store_subscribe = false;
+    config.global.tcp_check_url.clear();
+    config.global.udp_check_dns = Some(vec!["127.0.0.1:9".into()]);
+    config.global.preconnect_node_count = 0;
+    config.global.udp_warm_node_count = 0;
+    config.experimental.native_api.enabled = true;
+    config.experimental.native_api.listen = addr.to_string();
+    config.experimental.native_api.secret = SECRET.into();
+    config.nodes.push(node.clone());
+    config.ensure_builtin_nodes();
+    config.groups.push(Group {
+        name: "Proxy".into(),
+        nodes: vec![node.id],
+        ..Default::default()
+    });
+    let mut plane = control_plane(config);
+    plane
+        .init_cache_db(Some(Arc::new(StateDb::open(dir.path()).unwrap())), None)
+        .await;
+    plane
+        .alive_set()
+        .set_direct_check_addr("127.0.0.1:9".into());
+    let state = Arc::new(
+        NativeState::new(&mut plane, addr, SystemTime::now(), Instant::now())
+            .await
+            .unwrap(),
+    );
+    let server = NativeServer::start(listener, Arc::clone(&state));
+    let budget = MemoryBudget::new(8 * 1024 * 1024);
+    let mut stack = honk_netstack::Config::new([1; 32]);
+    stack.mode = Mode::Transparent {
+        exclude: ExcludeSet::default(),
+    };
+    stack.mtu = 1280;
+    stack.max_flows = 8;
+    stack.memory_limit = 2 * 1024 * 1024;
+    let pair = PacketScope::new(
+        stack,
+        budget,
+        RuntimeLimits {
+            max_slots: 8,
+            control_frames: 8,
+            bulk_frames: 16,
+            max_waiters: 8,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let (endpoints, owner) = PacketEndpoints::new(plane, vec![pair], 1).await.unwrap();
+    state.sample_usage_now().await.unwrap();
+    state.flush_usage().await.unwrap();
+
+    let client = contract::ContractClient(
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(IO_TIMEOUT)
+            .build()
+            .unwrap(),
+    );
+    let url = |path: &str| format!("http://{addr}{path}");
+    let get = |path: &str| client.get(url(path)).bearer_auth(SECRET);
+    let put = |path: &str, body: Value| {
+        client
+            .request(Method::PUT, url(path))
+            .bearer_auth(SECRET)
+            .json(&body)
+    };
+
+    let caps = response_json(get("/api/v1/capabilities").send().await.unwrap()).await;
+    assert_eq!(
+        caps["resources"]["x-honk"]["runtime_mode"]["available"],
+        true
+    );
+    assert_eq!(
+        caps["resources"]["x-honk"]["runtime_usage"]["available"],
+        true
+    );
+
+    let usage = response_json(
+        get("/api/v1/x-honk/runtime/usage?granularity=day&tz_offset_minutes=480")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(usage["granularity"], "day");
+
+    let groups = response_json(get("/api/v1/groups").send().await.unwrap()).await;
+    let group_id = groups[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        response_json(get("/api/v1/x-honk/runtime/mode").send().await.unwrap()).await["mode"],
+        "rule"
+    );
+    for (body, expected) in [
+        (json!({"mode":"direct"}), "direct"),
+        (
+            json!({"mode":"global","target":{"kind":"group","id":group_id}}),
+            "global",
+        ),
+        (
+            json!({"mode":"global","target":{"kind":"node","id":node.id}}),
+            "global",
+        ),
+        (json!({"mode":"rule"}), "rule"),
+    ] {
+        assert_eq!(
+            response_json(
+                put("/api/v1/x-honk/runtime/mode", body)
+                    .send()
+                    .await
+                    .unwrap()
+            )
+            .await["mode"],
+            expected
+        );
+        assert_eq!(
+            response_json(get("/api/v1/runtime").send().await.unwrap()).await["mode"],
+            expected
+        );
+    }
+    endpoints.close();
+    owner.run().await.unwrap();
+    server.shutdown().await;
 }
