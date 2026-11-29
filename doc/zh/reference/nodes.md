@@ -38,8 +38,8 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `tls_alpn` | string[] | `[]` | AnyTLS 与 TCP 传输的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名称。见 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 声明得出的证书校验旁路。见 [`skip_cert_verify`](#skip_cert_verify)。 |
 | `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`。 |
-| `ech_config` | string? | `null` | 来自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
-| `ech_config_path` | string? | `null` | 结构化 loader 中指向 base64 ECHConfigList 的路径；不是分享链接查询参数。 |
+| `ech_config` | string? | `null` | 来自 `ech_config`、`echconfig` 或 `ech=<base64>` 的 Base64 编码 RFC 9849 `ECHConfigList`（解码后最多 65,537 字节）。 |
+| `ech_config_path` | string? | `null` | 结构化 loader 中指向 Base64 编码 RFC 9849 `ECHConfigList` 的路径；不是分享链接查询参数。 |
 | `reality_public_key` | string? | `null` | 来自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 来自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 存储的 `spx`；REALITY 链接默认设为 `/`。 |
@@ -405,7 +405,7 @@ Shadowsocks UDP（传统 AEAD 与 2022）为每个客户端源的所有目的地
 
 `type`、`network` 与兼容的 `obfs` 传输选择声明必须一致，重复的选择参数也须一致。`h2`、`kcp` 等不支持的名称在解析时被拒绝。`sni` 独立生效。除 XHTTP 外，分享链接的 `alpn` 仍只为兼容而接受，不会存储。
 
-XHTTP 以外，重复的查询 key 取最后一个值，`serviceName`、`pinSHA256` 和 `ech_config` 分别优先于 `service_name`、`pin_sha256` 和 `echconfig`。TLS、SNI、证书校验与 VMess 加密方式的声明仍须一致。编码地址形式的 VMess 拒绝值不同的重复 key。XHTTP 要求重复的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
+XHTTP 以外，重复的查询 key 取最后一个值，`serviceName` 和 `pinSHA256` 分别优先于 `service_name` 和 `pin_sha256`；ECH 查询按 `ech_config` > `echconfig` > `ech` 生效，并拒绝与 `ech=0`/`false` 的冲突（见 [TLS 指纹与 ECH](#tls-指纹与-ech)）。TLS、SNI、证书校验与 VMess 加密方式的声明仍须一致。编码地址形式的 VMess 拒绝值不同的重复 key。XHTTP 要求重复的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
 
 WebSocket 路径和 gRPC 服务名里无法直接放进 URI 的字符会做百分号编码，例如空格和非 ASCII 文字。已有的 `%XX` 转义和查询分隔符保持不变；查询值里的空格和非 ASCII 文字也会编码，例如 `?tag=a b` 变成 `?tag=a%20b`。XHTTP 沿用下文的转义规则。
 
@@ -817,13 +817,23 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 
 | 输入 | 行为 |
 | --- | --- |
-| `ech_config=<base64>` / `echconfig=<base64>` | 静态 ECHConfigList；隐含 `ech_enabled` 且优先 |
-| `ech_config_path` | 结构化 loader 文件路径；两者同时存在时 `ech_config` 优先 |
-| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现 |
+| `ech_config=<base64>` / `echconfig=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled` 且优先于 `ech`。空值以及与 `ech=0`/`false` 的冲突会被拒绝。 |
+| `ech_config_path` | 结构化 loader 文件路径，指向 Base64 编码的 RFC 9849 `ECHConfigList`；两者同时存在时 `ech_config` 优先。 |
+| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现。 |
+| `ech=0` / `ech=false` / `ech=` | 关闭 ECH。 |
+| `ech=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled`。`ech=https://...`、`ech=name+https://...` 等不支持的形式会拒绝该条目。 |
 
-`ech_config` 和 `ech_config_path` 文件的内容是 Base64 文本，标准或 URL-safe 均可，填充可选；文件不能是二进制 ECHConfigList。读取或解码失败会使节点被拒绝，不会回退到发现。
+**破坏性变更：** 分享链接中无法识别的 `ech=...` 值（例如 `ech=https://...` 或 `ech=name+https://...` 这类解析器 URL 形式）现在会 fail-closed 拒绝该条目，不再像之前那样静默按禁用处理。
 
-静态配置会提供真实 ECH；ECH 被拒绝时，握手 fail-closed。发现是尽力而为且 fail-open：找不到 ECHConfigList 时，握手不带真实 ECH 继续，`utls` 仍发送 ECH GREASE。发现走 bootstrap resolver，未配置时使用系统首个 nameserver，并按域名缓存结果。同一组控制项也适用于 QUIC 协议。
+分享链接的 ECH 查询参数（`ech_config`、`echconfig`、`ech`）在原始查询值中保留字面 `+`（`%2B` 等价于 `+`；`%20` 保持为空格）。优先级为 `ech_config` > `echconfig` > `ech`，同名键重复出现时取最后一个值。静态配置值会先去除首尾 ASCII 空白再存储，并在 `Node` admission 阶段完成单次 Base64 与 RFC 9849 线格式校验。
+
+`ech_config`、`echconfig` 和 `ech_config_path` 文件保存 Base64 编码的 RFC 9849 `ECHConfigList` 文本（标准或 URL-safe 均可，填充可选，解码后最多 65,537 字节；不能是原始二进制数据）。Base64 与 RFC 9849 结构化线格式均按 fail-closed 校验：内联 `ech_config` 在 `Node` admission 阶段校验，`ech_config_path` 在文件加载或预检阶段校验。读取、解码或语法错误都会拒绝该条目，不会回退到发现或明文 SNI。
+
+明文节点（非 QUIC、非 AnyTLS 且非 REALITY 的 `tls: false` 节点）携带活跃 ECH 字段时会被拒绝。REALITY 使用自己的握手流程并忽略普通 TLS pin 与 ECH（包括预检与离线校验阶段未使用的 `ech_config_path`），仅在 `utls` 模式下发送 Chrome ECH GREASE。
+
+静态配置会提供真实 ECH；服务端拒绝 ECH 时，握手 fail-closed。发现走 bootstrap resolver，未配置时使用系统首个 nameserver，按域名缓存结果，并保持尽力而为且 fail-open：格式错误的 DNS HTTPS RR `ech` 载荷会被忽略并负缓存 5 分钟，既不缓存为有效值，也不导致握手失败。在 Chrome（`utls`）模式下，只要没有选中受支持的真实 ECH 参数，ECH GREASE 就会保持开启，包括发现未返回结果或有效 `ECHConfigList` 不含受支持参数的情况。
+
+QUIC 与 AnyTLS 节点即使 `tls` 为 `false`，也与普通非 REALITY TCP TLS 共用相同的 `Node::uses_tls()` 预检与离线依赖校验（原生离线校验仅在满足 `node.uses_tls()` 且未设置内联 `ech_config` 时授权已生效节点上的 `ech_config_path`）；QUIC 协议还与 TCP TLS 共用 `uses_ech_discovery()` 判定与 `tls_server_name()`。
 
 ## 链式节点
 
