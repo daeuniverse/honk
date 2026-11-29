@@ -33,6 +33,82 @@ impl DirectMark {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub struct DirectUdpCandidate {
+    socket: std::net::UdpSocket,
+    target: SocketAddr,
+    mark: u32,
+    generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectUdpCandidate {
+    pub(super) fn bind(
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        target: SocketAddr,
+        mark: Option<DirectMark>,
+    ) -> std::io::Result<Self> {
+        let (socket, mark) = bind_udp(target, mark)?;
+        udp_transport_ready();
+        Ok(Self {
+            socket,
+            target,
+            mark,
+            generation,
+        })
+    }
+
+    pub fn socket(&self) -> &std::net::UdpSocket {
+        &self.socket
+    }
+
+    pub fn target(&self) -> SocketAddr {
+        self.target
+    }
+
+    pub fn verified_for(&self, generation: &Arc<crate::runtime::OutboundRuntimeRegistry>) -> bool {
+        Arc::ptr_eq(generation, &self.generation)
+            && !generation.is_shutdown()
+            && socket2::SockRef::from(&self.socket).mark().ok() == Some(self.mark)
+    }
+
+    /// Registration was refused before any send. Move the same file description into Tokio.
+    pub fn into_transport(self) -> std::io::Result<Arc<UdpSocketTransport>> {
+        udp_transport(self.socket, self.target)
+    }
+}
+
+fn bind_udp(
+    target: SocketAddr,
+    mark: Option<DirectMark>,
+) -> std::io::Result<(std::net::UdpSocket, u32)> {
+    debug!("Direct UDP to {}", target);
+    let ip = if target.is_ipv4() {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    };
+    let mark = mark.map_or_else(crate::util::bypass_mark, DirectMark::socket_mark);
+    Ok((
+        crate::util::marked_udp_socket_with_mark(SocketAddr::new(ip, 0), mark)?,
+        mark,
+    ))
+}
+
+fn udp_transport(
+    socket: std::net::UdpSocket,
+    target: SocketAddr,
+) -> std::io::Result<Arc<UdpSocketTransport>> {
+    let socket = tokio::net::UdpSocket::from_std(socket)?;
+    Ok(Arc::new(UdpSocketTransport::new(Arc::new(socket), target)))
+}
+
+fn udp_transport_ready() {
+    crate::runtime::flow_observation::milestone(
+        crate::runtime::flow_observation::Milestone::TransportReady,
+    );
+}
+
 #[derive(Default)]
 pub struct DirectHandler;
 
@@ -75,23 +151,10 @@ impl DirectHandler {
         target: SocketAddr,
         mark: Option<DirectMark>,
     ) -> anyhow::Result<Arc<UdpSocketTransport>> {
-        debug!("Direct UDP to {}", target);
-        let bind_addr = SocketAddr::new(
-            if target.is_ipv4() {
-                std::net::Ipv4Addr::UNSPECIFIED.into()
-            } else {
-                std::net::Ipv6Addr::UNSPECIFIED.into()
-            },
-            0,
-        );
-        let mark = mark.map_or_else(crate::util::bypass_mark, DirectMark::socket_mark);
-        let socket = tokio::net::UdpSocket::from_std(crate::util::marked_udp_socket_with_mark(
-            bind_addr, mark,
-        )?)?;
-        crate::runtime::flow_observation::milestone(
-            crate::runtime::flow_observation::Milestone::TransportReady,
-        );
-        Ok(Arc::new(UdpSocketTransport::new(Arc::new(socket), target)))
+        let (socket, _) = bind_udp(target, mark)?;
+        let transport = udp_transport(socket, target)?;
+        udp_transport_ready();
+        Ok(transport)
     }
 }
 

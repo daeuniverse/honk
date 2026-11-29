@@ -725,6 +725,39 @@ impl ProxyRegistry {
         Ok(result)
     }
 
+    /// Prepare the stock per-flow UDP socket without registering it on a Tokio reactor.
+    #[cfg(target_os = "linux")]
+    pub async fn prepare_direct_udp(
+        &self,
+        generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
+        winner: &crate::group::OwnedTarget,
+        target: SocketAddr,
+        mark: Option<DirectMark>,
+    ) -> anyhow::Result<Option<super::direct::DirectUdpCandidate>> {
+        if !self.stock_direct
+            || winner.node.protocol() != NodeProtocol::Direct
+            || winner.uses_route_evidence()
+            || winner.node.chain_hops().is_some()
+            || self.has_shared_source(NodeProtocol::Direct)
+        {
+            return Ok(None);
+        }
+        self.dial_generation(Arc::clone(&generation), winner.node.id, |runtime, entry| {
+            anyhow::ensure!(
+                runtime.node.protocol() == NodeProtocol::Direct
+                    && runtime.node.chain_hops().is_none(),
+                "Direct UDP node differs from captured runtime"
+            );
+            Self::packet_for_runtime(&runtime, entry, target.port())?;
+            Ok(async move {
+                Ok(Some(super::direct::DirectUdpCandidate::bind(
+                    generation, target, mark,
+                )?))
+            })
+        })
+        .await
+    }
+
     /// Generation-pinned framed UDP transport for an authoritative flow.
     pub async fn dial_udp_transport_runtime(
         &self,

@@ -709,10 +709,23 @@ impl ControlPlaneHandle {
             tokio::time::Instant::now() + overall_dial_timeout(connect_timeout);
         let scheduler_ipver = plan.health_family;
         observation.udp_preparing();
+        #[cfg(target_os = "linux")]
+        let plain_numeric = skip_sniff
+            && sniffed_followers.is_empty()
+            && quic_domain.is_none()
+            && raw_dns_route.is_none()
+            && original_dst.port() != 53
+            && lease.decision_token() == 0
+            && !lease.owner().has_kernel_capture()
+            && lease
+                .packet_source()
+                .is_some_and(|source| source.direct_udp_owner(client_addr));
         let Some((target, prepared)) = self
             .prepare_udp_candidates(
                 lease.scope(),
                 lease.packet_source().cloned(),
+                #[cfg(target_os = "linux")]
+                plain_numeric,
                 plan,
                 mark.and_then(honk_outbound::proxy::DirectMark::new),
                 client_addr,
@@ -845,6 +858,8 @@ impl ControlPlaneHandle {
                         .commit()
                         .await
                         .map(CommittedEndpointTransport::Flow),
+                    #[cfg(target_os = "linux")]
+                    PreparedEndpointTransport::Direct(candidate) => Ok(CommittedEndpointTransport::Flow(candidate.into_transport()?)),
                     PreparedEndpointTransport::Source(prepared) => prepared
                         .commit(&source_pool)
                         .await

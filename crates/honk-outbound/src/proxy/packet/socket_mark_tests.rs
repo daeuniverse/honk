@@ -20,6 +20,55 @@ fn tcp_mark(stream: &ProxyStream) -> u32 {
     socket2::SockRef::from(socket).mark().unwrap()
 }
 
+#[tokio::test]
+async fn direct_udp_refusal_preserves_cookie_and_loser_releases_port() {
+    use crate::group::OwnedTarget;
+    use crate::proxy::ProxyRegistry;
+    use crate::runtime::OutboundRuntimeRegistry;
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let direct = OwnedTarget::node(
+        config
+            .nodes
+            .iter()
+            .find(|node| node.protocol() == honk_config::types::NodeProtocol::Direct)
+            .unwrap()
+            .clone(),
+    );
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = echo.local_addr().unwrap();
+    let prepare = || registry.prepare_direct_udp(generation.clone(), &direct, target, None);
+    let first = prepare().await.unwrap().unwrap();
+    let loser = prepare().await.unwrap().unwrap();
+    let loser_bind = loser.socket().local_addr().unwrap();
+    assert!(std::net::UdpSocket::bind(loser_bind).is_err());
+    drop(loser);
+    let _rebound = std::net::UdpSocket::bind(loser_bind).unwrap();
+    let cookie = socket2::SockRef::from(first.socket()).cookie().unwrap();
+    let port = first.socket().local_addr().unwrap().port();
+    let fallback = first.into_transport().unwrap();
+    assert_eq!(
+        socket2::SockRef::from(fallback.socket.as_ref())
+            .cookie()
+            .unwrap(),
+        cookie,
+        "refusal must preserve the socket cookie"
+    );
+    assert_eq!(
+        fallback.socket.peer_addr().unwrap_err().kind(),
+        std::io::ErrorKind::NotConnected
+    );
+    fallback.send_packet(b"").await.unwrap();
+    let (n, client) = echo.recv_from(&mut [0; 8]).await.unwrap();
+    assert_eq!((n, client.port()), (0, port));
+    echo.send_to(b"same fd", client).await.unwrap();
+    let mut data = [0; 16];
+    let (n, from) = fallback.recv_packet(&mut data).await.unwrap();
+    assert_eq!((&data[..n], from), (b"same fd".as_slice(), target));
+}
+
 #[test]
 #[ignore = "requires real SO_MARK and credential isolation in the disposable VM"]
 fn socket_marks_preserve_global_and_direct_flow_isolation() {

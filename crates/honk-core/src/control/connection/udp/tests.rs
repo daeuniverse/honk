@@ -34,6 +34,57 @@ fn socks5_registry(shared: bool) -> ProxyRegistry {
     registry
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_stock_direct_can_prepare_an_owned_udp_socket() {
+    use honk_outbound::group::{ExitCollapse, OwnedTarget};
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let direct = config
+        .nodes
+        .into_iter()
+        .find(|n| n.protocol() == NodeProtocol::Direct)
+        .unwrap();
+    let registry = production();
+    let dst = "127.0.0.1:14443".parse().unwrap();
+    for protocol in [
+        NodeProtocol::Socks5,
+        NodeProtocol::WireGuard,
+        NodeProtocol::Tuic,
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Chain,
+        NodeProtocol::Block,
+    ] {
+        let mut target = OwnedTarget::node(node(protocol));
+        target.node.name = "direct".into();
+        assert!(
+            registry
+                .prepare_direct_udp(generation.clone(), &target, dst, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut target = OwnedTarget::node(direct);
+    assert!(
+        ProxyRegistry::new()
+            .prepare_direct_udp(generation.clone(), &target, dst, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    target.collapse = ExitCollapse::Member;
+    assert!(
+        registry
+            .prepare_direct_udp(generation, &target, dst, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[test]
 fn source_path_selects_shared_exactly_for_the_registered_slots() {
     let registry = production();
@@ -316,6 +367,8 @@ async fn prepare_plan(
         .prepare_udp_candidates(
             honk_datapath::ScopeId::HOST,
             None,
+            #[cfg(target_os = "linux")]
+            false,
             plan,
             None,
             "127.0.0.1:40000".parse().unwrap(),

@@ -725,6 +725,21 @@ impl SourceWork {
     pub(in crate::control) fn owner(&self) -> &PacketScope {
         &self.scope
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn direct_udp_owner(&self, client: SocketAddr) -> bool {
+        if self.context.is_some()
+            || self.scope.0.auxiliary.is_some()
+            || self.plain_client() != Some(client)
+        {
+            return false;
+        }
+        match self.origin {
+            SourceOrigin::Plain => self.scope.0.inner.lock().tun_direct.is_some(),
+            SourceOrigin::Physical(_) => self.scope.0.local.get().is_some(),
+            #[cfg(any(test, feature = "packet-ebpf"))]
+            SourceOrigin::Gateway { .. } => false,
+        }
+    }
     #[cfg(feature = "native-api")]
     pub(in crate::control) fn memory_budget(&self) -> &Arc<MemoryBudget> {
         &self.scope.0.budget
