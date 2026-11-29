@@ -710,7 +710,9 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         let mut long_rule = config.routing.rules[0].clone();
         long_rule.priority = config.routing.rules.last().unwrap().priority + 1;
         long_rule.condition = honk_config::routing::RoutingCondition {
-            port: (1000..10000).map(|port| port.to_string()).collect(),
+            port: (0..9000)
+                .map(|i| format!("{}-{}", 1000 + i * 3, 1001 + i * 3))
+                .collect(),
             ..Default::default()
         };
         let long_rule_index = config.routing.rules.len();
@@ -743,7 +745,7 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         );
 
         let mut candidate = fixture.config.clone();
-        candidate.routing.rules[long_rule_index].condition.port[0] = "10000".into();
+        candidate.routing.rules[long_rule_index].condition.port[0] = "28000-28001".into();
         let next = compile(&candidate)?;
         assert_ne!(next.fingerprint, initial.fingerprint);
         reload(&mut fixture, candidate.clone()).await?;
