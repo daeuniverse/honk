@@ -19,6 +19,7 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     first: bool,
     tx: VecDeque<QueuedDatagram>,
     single_head: bool,
+    gso: bool,
     rx: VecDeque<Buffer>,
     sink: DirectReplySink,
     sink_error: Option<io::Error>,
@@ -80,6 +81,7 @@ impl DirectUdpFlow {
             first: true,
             tx: VecDeque::with_capacity(TURN),
             single_head: false,
+            gso: true,
             rx: VecDeque::with_capacity(BUFFERS),
             sink,
             sink_error: None,
@@ -358,47 +360,55 @@ impl DirectUdpFlow {
         self.read_batch(buffers, turn)?;
         if !self.rx.is_empty() {
             while self.rx.front().is_some_and(|b| b.invalid.is_some()) {
-                let size = self.rx[0].len.min(budget::RECEIVE_BYTES);
+                let size = self.rx[0].next_len().min(budget::RECEIVE_BYTES);
                 if turn.packets == 0 || size > turn.bytes {
                     self.socket.wake();
                     return Ok(());
                 }
                 turn.packets -= 1;
                 turn.bytes -= size;
-                buffers.recycle(self.rx.pop_front().unwrap());
+                if self.rx[0].advance() {
+                    buffers.recycle(self.rx.pop_front().unwrap());
+                }
             }
-            let mut bytes = 0;
-            let count = self
+            let mut slices = [&[][..]; TURN];
+            let (mut count, mut bytes) = (0, 0);
+            for data in self
                 .rx
                 .iter()
+                .take_while(|b| b.invalid.is_none())
+                .flat_map(Buffer::segments)
                 .take(turn.packets)
-                .take_while(|b| {
-                    if b.invalid.is_some() || bytes + b.len > turn.bytes {
-                        return false;
-                    }
-                    bytes += b.len;
-                    true
-                })
-                .count();
+            {
+                if bytes + data.len() > turn.bytes {
+                    break;
+                }
+                bytes += data.len();
+                slices[count] = data;
+                count += 1;
+            }
             if count == 0 {
                 self.socket.wake();
                 return Ok(());
             }
             let batch = self.sink.submit(
-                self.rx.iter().take(count).map(|b| &b.data[..b.len]),
+                slices[..count].iter().copied(),
                 &mut Context::from_waker(&self.waker),
             );
-            if batch.consumed == count && count < self.rx.len() {
-                self.socket.wake();
-            }
             for i in 0..batch.consumed {
-                let b = self.rx.pop_front().expect("accepted receive prefix");
-                turn.packets -= 1;
-                turn.bytes -= b.len;
-                if i < batch.accepted {
-                    self.delivered(b.len, turn.ns);
+                let b = self.rx.front_mut().expect("received prefix");
+                let len = b.next_len();
+                if b.advance() {
+                    buffers.recycle(self.rx.pop_front().unwrap());
                 }
-                buffers.recycle(b);
+                turn.packets -= 1;
+                turn.bytes -= len;
+                if i < batch.accepted {
+                    self.delivered(len, turn.ns);
+                }
+            }
+            if batch.consumed == count && !self.rx.is_empty() && !self.sink.pending() {
+                self.socket.wake();
             }
             if let Some(error) = batch.error {
                 self.sink_error = Some(self.context.endpoint.delivery_error(error));

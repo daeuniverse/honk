@@ -35,6 +35,9 @@ pub(super) struct Buffer {
     pub len: usize,
     pub peer: SocketAddr,
     pub invalid: Option<&'static str>,
+    control: batch::offload::Control,
+    stride: Option<std::num::NonZeroU16>,
+    offset: usize,
 }
 impl Buffer {
     fn new() -> Self {
@@ -43,7 +46,34 @@ impl Buffer {
             len: 0,
             peer: SocketAddr::from(([0; 4], 0)),
             invalid: None,
+            control: Default::default(),
+            stride: None,
+            offset: 0,
         }
+    }
+
+    fn end(&self, start: usize) -> usize {
+        self.stride
+            .map_or(self.len, |s| (start + usize::from(s.get())).min(self.len))
+    }
+
+    pub(super) fn segments(&self) -> impl Iterator<Item = &[u8]> {
+        let mut next = Some(self.offset);
+        std::iter::from_fn(move || {
+            let start = next?;
+            let end = self.end(start);
+            next = (end < self.len).then_some(end);
+            Some(&self.data[start..end])
+        })
+    }
+
+    pub(super) fn next_len(&self) -> usize {
+        self.end(self.offset) - self.offset
+    }
+
+    pub(super) fn advance(&mut self) -> bool {
+        self.offset = self.end(self.offset);
+        self.offset == self.len
     }
 }
 pub(super) struct Buffers {
@@ -337,6 +367,8 @@ impl Socket {
             .lock()
             .take()
             .ok_or(io::ErrorKind::AlreadyExists)?;
+        // A rejected registration may still hand its FD to a recv_from-only driver.
+        batch::offload::enable_gro(self.fd());
         let signal = &self.watch.signal;
         let flow = Box::new(DirectUdpFlow::new(
             launch,

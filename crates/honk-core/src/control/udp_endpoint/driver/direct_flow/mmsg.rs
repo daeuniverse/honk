@@ -31,10 +31,11 @@ impl DirectUdpFlow {
             bytes += packet.data.len();
         }
         debug_assert!(count > 0);
-        let sent = batch::send(
+        let sent = batch::offload::send(
             self.socket.fd(),
             self.socket.destination(),
             &slices[..count],
+            &mut self.gso,
         )?;
         Ok((sent, count))
     }

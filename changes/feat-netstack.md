@@ -59,3 +59,4 @@ Added
 - Select the private Direct UDP queue by the final unsniffed route, not by the payload's first byte.
 - Drive private Direct UDP on the TUN or XDP queue without a per-flow async pump. TUN credits only funded replies; physical XDP credits only published descriptors.
 - Batch eligible Direct socket sends and receives on Linux without waiting to fill a batch or replaying a partially submitted burst.
+- Use Linux UDP GRO and per-message segmentation on eligible Direct sockets. Unsupported segmentation retries only unsent datagrams on that socket; TUN records are unchanged.

@@ -5,6 +5,8 @@ use std::io;
 use std::net::UdpSocket;
 use std::os::fd::AsRawFd;
 
+pub(in crate::control::udp_endpoint) mod offload;
+
 pub(super) const SCRATCH_BYTES: usize = TURN
     * (size_of::<libc::mmsghdr>() + size_of::<libc::iovec>() + size_of::<&[u8]>())
     + BUFFERS * size_of::<SockAddrStorage>();
@@ -83,6 +85,8 @@ pub(in crate::control::udp_endpoint) fn receive(
         msg.msg_hdr.msg_namelen = addr.size_of();
         msg.msg_hdr.msg_iov = vec;
         msg.msg_hdr.msg_iovlen = 1;
+        msg.msg_hdr.msg_control = buf.control.bytes.as_mut_ptr().cast();
+        msg.msg_hdr.msg_controllen = buf.control.bytes.len() as _;
     }
     // SAFETY: all output ranges are disjoint and fully writable for their stated extents.
     let n = unsafe {
@@ -106,6 +110,24 @@ pub(in crate::control::udp_endpoint) fn receive(
         buf.invalid = (msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0
             || buf.len > buf.data.len())
         .then_some("truncated_direct_udp");
+        buf.offset = 0;
+        buf.stride = None;
+        if buf.invalid.is_none() {
+            #[cfg(target_env = "musl")]
+            let length = msg.msg_hdr.msg_controllen as usize;
+            #[cfg(not(target_env = "musl"))]
+            let length = msg.msg_hdr.msg_controllen;
+            match buf
+                .control
+                .bytes
+                .get(..length)
+                .ok_or("malformed_udp_cmsg")
+                .and_then(offload::stride)
+            {
+                Ok(stride) => buf.stride = stride,
+                Err(reason) => buf.invalid = Some(reason),
+            }
+        }
         // SAFETY: addr is aligned and zero-initialized; validate the returned family and extent before conversion.
         let family = unsafe { addr.view_as::<libc::sockaddr_storage>().ss_family } as i32;
         let size = match family {
