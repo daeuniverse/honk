@@ -894,7 +894,7 @@ impl ControlPlaneHandle {
                     PreparedEndpointTransport::Direct(candidate) => {
                         let queue = lease.still_initializing().then(|| lease.packet_source()?.udp_queue(client_addr)).flatten();
                         match queue {
-                            Some(queue) if candidate.verified_for(&runtime_generation) && candidate.target() == original_dst => match queue.register(candidate, &source_pool) {
+                            Some(queue) if candidate.verified_for(&runtime_generation) && candidate.target() == original_dst => match queue.register(candidate, &source_pool, native_terminal.as_ref()) {
                                 Ok(socket) => Ok(CommittedEndpointTransport::Direct(socket)),
                                 Err(candidate) => Ok(CommittedEndpointTransport::Flow(candidate.into_transport()?)),
                             },

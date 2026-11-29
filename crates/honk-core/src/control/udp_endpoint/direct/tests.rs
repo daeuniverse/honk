@@ -92,6 +92,10 @@ impl Device {
         }
     }
     fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
         let driver = &mut self.drivers[self.index];
         let mut cx = Context::from_waker(Waker::noop());
         if let Some(poll) = &self.epoll {
@@ -100,9 +104,9 @@ impl Device {
             for e in &events[..n] {
                 driver.direct_socket_ready(e.u64, e.events);
             }
-            driver.poll_local_io_sync(&mut cx, Instant::now()).unwrap();
+            driver.poll_local_io_sync(&mut cx, now).unwrap();
         } else {
-            driver.service_tun_direct(&mut cx, Instant::now()).unwrap();
+            driver.service_tun_direct(&mut cx, now).unwrap();
         }
     }
     async fn until(&mut self, mut ready: impl FnMut() -> bool) {
@@ -162,7 +166,7 @@ async fn exchange(queues: usize) {
     let socket = scope
         .direct_udp_queue()
         .unwrap()
-        .register(candidate, &pool)
+        .register(candidate, &pool, None)
         .ok()
         .expect("funded Direct watch");
     let endpoint = Arc::new(UdpEndpoint::new_direct(
@@ -214,8 +218,7 @@ async fn exchange(queues: usize) {
     assert!(lease.commit_ready(endpoint.clone()));
     let flags = &socket.watch.signal.interest;
     socket
-        .retry(io::ErrorKind::WouldBlock.into(), WRITE)
-        .await
+        .retry(io::ErrorKind::WouldBlock.into(), WRITE, Instant::now())
         .unwrap();
     handle
         .start_with_followers(lease.take_first().unwrap(), vec![follower])
@@ -225,12 +228,13 @@ async fn exchange(queues: usize) {
     let mut ack = std::pin::pin!(handle.wait_first_ack());
     assert!(futures::poll!(&mut ack).is_pending());
     assert_eq!(endpoint.byte_counters().0.load(Ordering::Relaxed), 0);
-    {
-        let retry = socket.retry(io::Error::from_raw_os_error(libc::ENOBUFS), WRITE);
-        tokio::pin!(retry);
-        assert!(futures::poll!(&mut retry).is_pending());
-        retry.await.unwrap();
-    }
+    let now = Instant::now();
+    assert_eq!(
+        socket
+            .retry(io::Error::from_raw_os_error(libc::ENOBUFS), WRITE, now)
+            .unwrap(),
+        Some(now + Duration::from_millis(1))
+    );
     // The real initial writable edge may already have been consumed when the driver announced Ready.
     flags.fetch_or(WRITE, Ordering::Relaxed);
     socket.watch.signal.schedule();
@@ -249,10 +253,11 @@ async fn exchange(queues: usize) {
     foreign.send_to(b"wrong", addr).await.unwrap();
     peer.send_to(b"real", addr).await.unwrap();
     if queues == 0 {
+        peer.send_to(b"next!", addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 device.tick();
-                if device.drivers[0].pending_udp_scope().is_some() {
+                if scope.with_udp_replies(|batch| batch.queued()) == 2 {
                     break;
                 }
                 tokio::task::yield_now().await;
@@ -281,6 +286,30 @@ async fn exchange(queues: usize) {
         let ip = wire::parse_ip(&packet[..n]).unwrap();
         assert_eq!(&packet[ip.payload.start + 8..n], b"real");
         device.until(|| endpoint.has_reply()).await;
+        assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+        device.tick_at(Instant::now() + Duration::from_secs(121));
+        assert!(
+            !endpoint.retired(),
+            "publication backpressure is not reply idle"
+        );
+        assert!(device.drivers[0].complete_local(&mut owner));
+        let mut tail = None;
+        scope.with_udp_replies(|batch| {
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
+                        tail = Some((n, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = tail.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        assert_eq!(&packet[ip.payload.start + 8..n], b"next!");
+        device
+            .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == 9)
+            .await;
         assert!(device.drivers[0].complete_local(&mut owner));
     } else {
         device.until(|| endpoint.has_reply()).await;
@@ -298,7 +327,10 @@ async fn exchange(queues: usize) {
             })
             .unwrap();
     }
-    assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        endpoint.byte_counters().1.load(Ordering::Relaxed),
+        if queues == 0 { 9 } else { 4 }
+    );
     endpoint.expire_for_test();
     assert_eq!(
         pool.janitor_cycle(),

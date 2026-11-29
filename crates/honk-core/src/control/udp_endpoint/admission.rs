@@ -172,8 +172,9 @@ impl QueuedDatagram {
         &self.data
     }
 
-    pub(super) fn expired(&self, max_age: Duration) -> bool {
-        queue_now().wrapping_sub(self.accounting.enqueued_at) >= duration_millis(max_age)
+    pub(super) fn expired_at(&self, now: u32, max_age: Duration) -> bool {
+        // A producer can enqueue after the device samples its turn clock.
+        (now.wrapping_sub(self.accounting.enqueued_at) as i32) >= duration_millis(max_age) as i32
     }
 
     #[cfg(test)]

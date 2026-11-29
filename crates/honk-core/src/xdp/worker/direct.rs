@@ -237,8 +237,8 @@ impl DirectReactor {
         }
     }
 
-    pub(crate) fn service_udp(&mut self, cx: &mut Context<'_>) -> bool {
-        self.udp.as_mut().is_some_and(|udp| udp.service(cx))
+    pub(crate) fn service_udp(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        self.udp.as_mut().is_some_and(|udp| udp.service(cx, now))
     }
 
     pub(crate) fn bind_worker_epoll(
@@ -479,6 +479,7 @@ impl DirectReactor {
         [DRAIN, REPORT]
             .into_iter()
             .filter_map(|kind| self.head(kind).map(|(_, at)| at))
+            .chain(self.udp.as_ref().and_then(DirectUdpReactor::deadline))
             .min()
     }
 

@@ -4,6 +4,10 @@ use honk_outbound::proxy::{DialFailureScope, QuicSendAttempt, dial_failure_scope
 
 mod reply;
 use reply::{is_local_reply_error, receive_loop};
+#[cfg(target_os = "linux")]
+mod direct_flow;
+#[cfg(target_os = "linux")]
+pub(super) use direct_flow::DirectUdpFlow;
 
 /// How long the endpoint driver waits for proxy data before giving up.
 pub(super) const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -433,7 +437,7 @@ impl UdpEndpoint {
     }
 }
 
-struct DriverLaunch {
+pub(super) struct DriverLaunch {
     pool: Arc<UdpEndpointPool>,
     key: EndpointKey,
     generation: u64,
@@ -442,11 +446,6 @@ struct DriverLaunch {
     start_rx: oneshot::Receiver<UdpDriverStart>,
     first_ack_tx: oneshot::Sender<io::Result<()>>,
     context: UdpDriverContext,
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn direct_job_bytes() -> usize {
-    direct::job_bytes(DriverLaunch::run)
 }
 
 impl DriverLaunch {
@@ -493,18 +492,7 @@ impl DriverLaunch {
                     debug!(%client, %dst, %error, "UDP endpoint driver stopped");
                 }
             };
-            let ran = {
-                let mut run = std::pin::pin!(run);
-                #[cfg(target_os = "linux")]
-                let ran = if let EndpointTransport::Direct(socket) = &endpoint.transport {
-                    tokio::select! { biased; _ = socket.closed() => false, () = run.as_mut() => true }
-                } else {
-                    run_while_bound(endpoint.packet_source(), run.as_mut()).await
-                };
-                #[cfg(not(target_os = "linux"))]
-                let ran = run_while_bound(endpoint.packet_source(), run.as_mut()).await;
-                ran
-            };
+            let ran = run_while_bound(endpoint.packet_source(), run).await;
             if !ran {
                 endpoint.kill(true);
                 endpoint.native.finish(UdpTerminal::IntentionalRetirement);
@@ -581,40 +569,37 @@ impl UdpEndpointPool {
             EndpointTransport::Direct(socket) => Some(Arc::clone(socket)),
             _ => None,
         };
-        let future = move || {
-            DriverLaunch {
-                pool: Arc::clone(&pool),
-                key,
-                generation,
-                decision_token,
-                ready_tx,
-                start_rx,
-                first_ack_tx,
-                context: UdpDriverContext {
-                    endpoint: Arc::clone(&endpoint),
-                    queue_rx,
-                    reply_socket,
-                    foreign_replies: Arc::clone(&pool.foreign_replies),
-                    client_addr,
-                    client_dst,
-                    alive_set,
-                    stats,
-                    outbound_tracker,
-                    health_family: endpoint.health_family,
-                },
-            }
-            .run()
+        let launch = DriverLaunch {
+            pool: Arc::clone(&pool),
+            key,
+            generation,
+            decision_token,
+            ready_tx,
+            start_rx,
+            first_ack_tx,
+            context: UdpDriverContext {
+                endpoint: Arc::clone(&endpoint),
+                queue_rx,
+                reply_socket,
+                foreign_replies: Arc::clone(&pool.foreign_replies),
+                client_addr,
+                client_dst,
+                alive_set,
+                stats,
+                outbound_tracker,
+                health_family: endpoint.health_family,
+            },
         };
         #[cfg(target_os = "linux")]
         let spawned = match direct {
-            Some(socket) => socket.launch(future).map(|()| None),
+            Some(socket) => socket.launch(launch).map(|()| None),
             None => drivers
-                .spawn_with(future, super::budget::RECEIVE_BYTES)
+                .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
                 .map(Some),
         };
         #[cfg(not(target_os = "linux"))]
         let spawned = drivers
-            .spawn_with(future, super::budget::RECEIVE_BYTES)
+            .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
             .map(Some);
         let (task, admission_error) = match spawned {
             Ok(task) => (task, None),
@@ -770,13 +755,22 @@ pub(super) async fn run_endpoint_driver(
             result = &mut receiver => result,
         }
     };
+    finish_driver(&endpoint, &alive_set, health_family, result)
+}
+
+fn finish_driver(
+    endpoint: &UdpEndpoint,
+    alive_set: &honk_outbound::alive::AliveDialerSet,
+    health_family: honk_outbound::alive::IpVersion,
+    result: io::Result<()>,
+) -> UdpDriverResult {
     #[cfg(feature = "native-api")]
     endpoint.finish_native_driver(&result);
     if endpoint.is_source() && result.as_ref().err().is_some_and(is_reply_idle_timeout) {
         endpoint.source_flow_idle_expired();
     }
     // Capture the score before the error-triggered death callback can retire it.
-    let outcome = score_driver_outcome(&endpoint, &result);
+    let outcome = score_driver_outcome(endpoint, &result);
     if let Err(error) = &result
         && !endpoint.is_source()
         && !endpoint.retired()
@@ -788,7 +782,7 @@ pub(super) async fn run_endpoint_driver(
         )
         && !(is_reply_idle_timeout(error) && endpoint.has_reply())
     {
-        report_flow_failure(&endpoint, &alive_set, health_family, error);
+        report_flow_failure(endpoint, alive_set, health_family, error);
     }
     UdpDriverResult { result, outcome }
 }
@@ -876,16 +870,14 @@ async fn send_source_followers(
     }
 }
 
-async fn send_one(
+fn prepare_send(
     endpoint: &UdpEndpoint,
     stats: &StatsManager,
-    outbound_tracker: &OutboundTracker,
-    mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
-    packet: QueuedDatagram,
+    packet: &QueuedDatagram,
     first: bool,
+    now: u32,
 ) -> Result<(), PacketSendFailure> {
-    let started = first.then(Instant::now);
-    if packet.expired(QUEUED_PACKET_MAX_AGE) {
+    if packet.expired_at(now, QUEUED_PACKET_MAX_AGE) {
         if first {
             stats.record_udp_first_send_failure();
         }
@@ -897,15 +889,35 @@ async fn send_one(
             QUEUED_PACKET_EXPIRED,
         )));
     }
-    if let Err(error) = endpoint.begin_send_attempt(first) {
+    endpoint.begin_send_attempt(first).map_err(|error| {
         if is_auxiliary_retirement(&error) {
-            return Err(PacketSendFailure::Transport(error));
+            return PacketSendFailure::Transport(error);
         }
         endpoint
             .native
             .dropped("endpoint_retired", Some("send_cancelled"));
-        return Err(classify_send_error(endpoint, error));
+        classify_send_error(endpoint, error)
+    })
+}
+
+fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
+    if len != 0
+        && let Some(flow) = endpoint.native.flow()
+    {
+        flow.accepted_send();
     }
+}
+
+async fn send_one(
+    endpoint: &UdpEndpoint,
+    stats: &StatsManager,
+    outbound_tracker: &OutboundTracker,
+    mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
+    packet: QueuedDatagram,
+    first: bool,
+) -> Result<(), PacketSendFailure> {
+    let started = first.then(Instant::now);
+    prepare_send(endpoint, stats, &packet, first, queue_now())?;
     let mut attempt = endpoint.flow_transport().map(QuicSendAttempt::new);
     let source_admitted = endpoint.is_source().then(|| AtomicBool::new(false));
     let timeout = endpoint.send_timeout().max(Duration::from_millis(1));
@@ -920,11 +932,8 @@ async fn send_one(
             "UDP PacketTransport send timed out",
         )),
     };
-    if matches!(&sent, Ok(Ok(_)))
-        && !packet.data.is_empty()
-        && let Some(flow) = endpoint.native.flow()
-    {
-        flow.accepted_send();
+    if matches!(&sent, Ok(Ok(_))) {
+        accepted_send(endpoint, packet.data.len());
     }
     let timed_out = match &sent {
         Ok(Ok(_)) => false,
@@ -984,21 +993,44 @@ async fn send_one(
     {
         endpoint.fail_source(ScoreOutcome::from_io_error(error), error);
     }
+    settle_send(
+        endpoint,
+        stats,
+        outbound_tracker,
+        packet.data.len(),
+        first,
+        started,
+        result,
+        monotonic_nanos(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_send(
+    endpoint: &UdpEndpoint,
+    stats: &StatsManager,
+    outbound_tracker: &OutboundTracker,
+    length: usize,
+    first: bool,
+    started: Option<Instant>,
+    result: Result<Option<Instant>, PacketSendFailure>,
+    now: i64,
+) -> Result<(), PacketSendFailure> {
     if let Some(started) = started {
         stats.record_udp_first_send_latency(started.elapsed());
     }
     match result {
         Ok(started_at) => {
-            endpoint.refresh();
-            endpoint.tracker_upload(packet.data.len() as u64);
+            endpoint.refresh_at(now);
+            endpoint.tracker_upload(length as u64);
             endpoint.with_score(|reporter| {
                 if let Some(started_at) = started_at {
-                    reporter.tx_completed(packet.data.len() as u64, started_at);
+                    reporter.tx_completed(length as u64, started_at);
                 } else {
-                    reporter.tx(packet.data.len() as u64);
+                    reporter.tx(length as u64);
                 }
             });
-            outbound_tracker.add_bytes(packet.data.len() as u64, 0);
+            outbound_tracker.add_bytes(length as u64, 0);
             Ok(())
         }
         Err(failure) => {

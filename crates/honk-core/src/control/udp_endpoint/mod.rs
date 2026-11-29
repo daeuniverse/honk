@@ -513,13 +513,19 @@ impl UdpEndpoint {
     }
 
     pub fn refresh(&self) {
-        self.expires_at.store(
-            monotonic_nanos() + nanos_from_dur(DEFAULT_NAT_TIMEOUT),
-            Ordering::Relaxed,
-        );
+        self.refresh_at(monotonic_nanos());
+    }
+
+    fn refresh_at(&self, now: i64) {
+        self.expires_at
+            .store(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT), Ordering::Relaxed);
     }
 
     pub fn mark_reply(&self) {
+        self.mark_reply_at(monotonic_nanos());
+    }
+
+    fn mark_reply_at(&self, now: i64) {
         let first = !self.has_reply.swap(true, Ordering::Relaxed);
         if first && let Some(flow) = self.native.flow() {
             flow.transition(
@@ -529,7 +535,7 @@ impl UdpEndpoint {
                 Some(true),
             );
         }
-        self.refresh();
+        self.refresh_at(now);
         self.reply_epoch.fetch_add(1, Ordering::Release);
         self.reply_notify.notify_waiters();
     }
@@ -541,8 +547,7 @@ impl UdpEndpoint {
         (!self.first_reply_recorded.swap(true, Ordering::AcqRel)).then(|| self.created_at.elapsed())
     }
 
-    fn take_alive_report_slot(&self) -> bool {
-        let now = monotonic_nanos();
+    fn take_alive_report_slot_at(&self, now: i64) -> bool {
         if now < self.next_alive_report_at.load(Ordering::Relaxed) {
             return false;
         }
@@ -574,6 +579,11 @@ impl UdpEndpoint {
         }
         match &self.transport {
             EndpointTransport::Source(source) => source.retire(&self.dead, fence_peer),
+            #[cfg(target_os = "linux")]
+            EndpointTransport::Direct(socket) => {
+                self.dead.store(true, Ordering::Release);
+                socket.wake();
+            }
             _ => self.dead.store(true, Ordering::Release),
         }
     }
@@ -663,8 +673,8 @@ impl UdpEndpoint {
         let operation = async {
             match &self.transport {
                 #[cfg(target_os = "linux")]
-                EndpointTransport::Direct(socket) => {
-                    socket.send(data, &self.dead).await.map(|()| None)
+                EndpointTransport::Direct(_) => {
+                    unreachable!("queue-owned Direct has one synchronous sender")
                 }
                 EndpointTransport::Flow(transport) if confirmed => {
                     if let Some(evidence) = self

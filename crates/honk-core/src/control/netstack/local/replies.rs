@@ -1,5 +1,8 @@
 use super::*;
 
+mod direct;
+pub(in crate::control) use direct::DirectReplySink;
+
 pub(super) struct ReplyRoute {
     pub source: SocketAddr,
     pub client: SocketAddr,
@@ -44,6 +47,7 @@ pub(super) struct Replies {
     slots: Box<[Slot]>,
     free: Vec<u8>,
     fifo: VecDeque<u8>,
+    pub(super) room: Vec<(usize, Waker)>,
     live_bytes: usize,
     cached_bytes: usize,
     closed: bool,
@@ -51,7 +55,8 @@ pub(super) struct Replies {
 
 impl Replies {
     pub(super) fn metadata_bytes() -> Option<usize> {
-        UDP_FRAMES.checked_mul(size_of::<Slot>() + 2 * size_of::<u8>())
+        UDP_FRAMES
+            .checked_mul(size_of::<Slot>() + 2 * size_of::<u8>() + size_of::<(usize, Waker)>())
     }
 
     pub(super) fn new() -> Self {
@@ -60,10 +65,44 @@ impl Replies {
             slots: (0..UDP_FRAMES).map(|_| Slot::default()).collect(),
             free: (0..=u8::MAX).rev().collect(),
             fifo: VecDeque::with_capacity(UDP_FRAMES),
+            room: Vec::with_capacity(UDP_FRAMES),
             live_bytes: 0,
             cached_bytes: 0,
             closed: false,
         }
+    }
+
+    fn wait_for_room(&mut self, index: usize, waker: &Waker) {
+        if let Some((_, old)) = self.room.iter_mut().find(|(i, _)| *i == index) {
+            old.clone_from(waker);
+        } else {
+            debug_assert!(self.room.len() < UDP_FRAMES);
+            self.room.push((index, waker.clone()));
+        }
+    }
+
+    fn poll_receipt(
+        &mut self,
+        shared: &LocalShared,
+        id: ReplyId,
+        cx: &Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        let slot = &mut self.slots[usize::from(id.index)];
+        Poll::Ready(if slot.generation != id.generation {
+            Err(shared.reply_closed())
+        } else if matches!(slot.phase, Phase::Done(_)) {
+            let Phase::Done(result) = std::mem::take(&mut slot.phase) else {
+                unreachable!()
+            };
+            self.free.push(id.index);
+            result
+        } else if self.closed {
+            self.cancel(shared, id);
+            Err(shared.reply_closed())
+        } else {
+            register(&mut slot.waiter, cx.waker());
+            return Poll::Pending;
+        })
     }
 
     fn enqueue(
@@ -288,7 +327,11 @@ impl PacketScope {
         }
         let more = batch.count != 0 && !batch.replies.fifo.is_empty();
         let count = batch.count;
+        let room = count != 0 && !batch.replies.room.is_empty();
         drop(batch);
+        if room {
+            shared.wake_room();
+        }
         let mut outcome = Ok(());
         for waker in wakes[..count].iter_mut().filter_map(Option::take) {
             outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| waker.wake())));
@@ -452,40 +495,45 @@ impl Future for ReplyWait<'_> {
         let shared = self.shared;
         let id = self.id.expect("live reply waiter");
         let mut replies = shared.replies.lock();
-        let closed = replies.closed;
-        let slot = &mut replies.slots[usize::from(id.index)];
-        let result = if slot.generation != id.generation {
-            Err(shared.reply_closed())
-        } else if matches!(slot.phase, Phase::Done(_)) {
-            let Phase::Done(result) = std::mem::take(&mut slot.phase) else {
-                unreachable!()
-            };
-            replies.free.push(id.index);
-            result
-        } else if closed {
-            replies.cancel(shared, id);
-            Err(shared.reply_closed())
-        } else {
-            register(&mut slot.waiter, cx.waker());
-            return Poll::Pending;
-        };
-        self.id = None;
-        Poll::Ready(result)
+        let result = replies.poll_receipt(shared, id, cx);
+        if result.is_ready() {
+            self.id = None;
+            let room = !replies.room.is_empty();
+            drop(replies);
+            if room {
+                shared.wake_room();
+            }
+        }
+        result
     }
 }
 
 impl Drop for ReplyWait<'_> {
     fn drop(&mut self) {
-        let wake = self
-            .id
-            .is_some_and(|id| self.shared.replies.lock().cancel(self.shared, id));
-        if wake {
-            self.shared.wake.wake();
+        if let Some(id) = self.id {
+            let mut replies = self.shared.replies.lock();
+            let wake = replies.cancel(self.shared, id);
+            let room = !replies.room.is_empty();
+            drop(replies);
+            if room {
+                self.shared.wake_room();
+            }
+            if wake {
+                self.shared.wake.wake();
+            }
         }
     }
 }
 
 impl LocalShared {
+    pub(super) fn wake_room(&self) {
+        loop {
+            let next = self.replies.lock().room.pop();
+            let Some((_, waker)) = next else { break };
+            waker.wake();
+        }
+    }
+
     fn reply_closed(&self) -> io::Error {
         if self.failed() {
             worker_failed()
@@ -496,6 +544,7 @@ impl LocalShared {
 
     pub(super) fn close_replies(&self) {
         let waiters = self.replies.lock().close(self);
+        self.wake_room();
         let mut outcome = Ok(());
         for waker in waiters.into_iter().flatten() {
             outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| waker.wake())));

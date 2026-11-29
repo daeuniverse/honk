@@ -1,32 +1,58 @@
-//! One bounded set of scalar UDP jobs on the device queue's existing epoll descriptor.
+//! Private Direct sockets are serviced synchronously by the device queue that owns their epoll.
 use super::*;
 use crate::control::netstack::{DirectRelayFence, DirectRelayLease, PacketScope};
 use crate::xdp::worker::epoll::{BudgetedEpollFd, WATCH_BYTES};
-use futures::future::{AbortRegistration, Abortable};
+use driver::{DirectUdpFlow, DriverLaunch};
+use futures::future::Abortable;
 use futures::task::AtomicWaker;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::direct::DirectUdpCandidate;
+use std::borrow::BorrowMut;
 use std::collections::VecDeque;
-use std::future::poll_fn;
 use std::os::fd::AsRawFd;
-use std::pin::Pin;
+use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
-use std::sync::{OnceLock, Weak};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Wake, Waker};
 
 pub(crate) const UDP_INDEX_BIT: u64 = 1 << 31;
-const TURN: usize = 32;
+pub(super) const TURN: usize = honk_netstack::MAX_TX_BURST;
 const TURN_BYTES: usize = 256 << 10;
-const BUFFERS: usize = 4;
-const READ: u8 = 1;
-const WRITE: u8 = 2;
+pub(super) const BUFFERS: usize = 4;
+pub(super) const READ: u8 = 1;
+pub(super) const WRITE: u8 = 2;
 
-type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub(super) struct Turn {
+    pub now: Instant,
+    pub ns: i64,
+    pub packets: usize,
+    pub bytes: usize,
+}
+
+pub(super) struct Buffer {
+    pub data: Box<[u8]>,
+    pub len: usize,
+    pub peer: SocketAddr,
+}
+pub(super) struct Buffers {
+    pub free: Vec<Buffer>,
+    pub waiting: Vec<Waker>,
+}
+impl Buffers {
+    pub fn recycle(&mut self, buffer: Buffer) {
+        self.free.push(buffer);
+        for waker in self.waiting.drain(..) {
+            waker.wake();
+        }
+    }
+}
 #[derive(Default)]
 struct Slot {
     generation: u32,
     signal: Weak<Signal>,
-    job: Option<Job>,
+    // Keep the transitive endpoint/pool graph out of callers' Send proofs.
+    // The queue borrows the concrete state once per turn, not once per datagram.
+    flow: Option<Box<dyn BorrowMut<DirectUdpFlow> + Send>>,
+    deadline: Option<Instant>,
     queued: bool,
 }
 struct Table {
@@ -35,6 +61,7 @@ struct Table {
     ready: VecDeque<usize>,
     closed: bool,
     buffer_credit: Option<MemoryReservation>,
+    buffers: Option<Buffers>,
 }
 
 pub(crate) struct Queue {
@@ -43,23 +70,23 @@ pub(crate) struct Queue {
     fence: Arc<DirectRelayFence>,
     budget: Arc<MemoryBudget>,
     wake: AtomicWaker,
-    stopping: Notify,
-    runtime: OnceLock<tokio::runtime::Handle>,
-    buffers: Mutex<Vec<Box<[u8]>>>,
     table: Mutex<Table>,
-    buffer_slots: Semaphore,
     occupied: AtomicUsize,
-    attempts: AtomicUsize,
-    bytes: AtomicUsize,
     _memory: MemoryReservation,
 }
 
-pub(crate) struct DirectUdpReactor(Arc<Queue>);
+pub(crate) struct DirectUdpReactor {
+    queue: Arc<Queue>,
+    buffers: Option<Buffers>,
+    deadline: Option<Instant>,
+}
 struct Signal {
     queue: Weak<Queue>,
     index: usize,
     generation: u32,
     interest: AtomicU8,
+    stopped: AtomicBool,
+    aborted: AtomicBool,
 }
 impl Signal {
     fn schedule(&self) {
@@ -101,6 +128,7 @@ impl Drop for Watch {
         let i = self.signal.index;
         let slot = &mut table.slots[i];
         slot.signal = Weak::new();
+        slot.deadline = None;
         if std::mem::take(&mut slot.queued) {
             table.ready.retain(|&v| v != i);
         }
@@ -110,10 +138,9 @@ impl Drop for Watch {
         self.queue.occupied.fetch_sub(1, Ordering::Release);
     }
 }
-struct Start {
-    joined: oneshot::Sender<()>,
-    abort: AbortRegistration,
+pub(super) struct Start {
     _fence: DirectRelayLease,
+    _joined: oneshot::Sender<()>,
 }
 
 pub(in crate::control) struct Socket {
@@ -122,30 +149,18 @@ pub(in crate::control) struct Socket {
     start: Mutex<Option<Start>>,
     watch: Watch,
 }
-async fn tracked<F: Future<Output = ()>>(future: F, start: Start) {
-    let _ = Abortable::new(future, start.abort).await;
-    drop(start._fence);
-    drop(start.joined);
-}
-
-pub(super) fn job_bytes<A, F: Future<Output = ()>>(_: fn(A) -> F) -> usize {
-    fn size<F, T>(_: fn(F, Start) -> T) -> usize {
-        size_of::<T>()
-    }
-    size(tracked::<F>)
-}
-
 impl Queue {
     pub(in crate::control) fn register(
         self: &Arc<Self>,
         candidate: DirectUdpCandidate,
         pool: &UdpEndpointPool,
+        _terminal: Option<&observation::SharedTerminal>,
     ) -> Result<Arc<Socket>, DirectUdpCandidate> {
         let Some(fence) = self.fence.try_join_lease() else {
             return Err(candidate);
         };
         let Some(memory) = self.budget.reserve(
-            driver::direct_job_bytes()
+            DirectUdpFlow::memory_bytes()
                 + size_of::<Socket>()
                 + size_of::<Signal>()
                 + WATCH_BYTES
@@ -154,7 +169,6 @@ impl Queue {
             return Err(candidate);
         };
         let (joined, wait) = oneshot::channel();
-        let mut abort = None;
         let mut drivers = pool.drivers.lock();
         while let Some(result) = drivers.try_join_next() {
             if let Err(error) = result {
@@ -166,7 +180,10 @@ impl Queue {
             return Err(candidate);
         };
         let buffer_credit = if table.buffer_credit.is_none() {
-            let Some(credit) = self.budget.reserve(BUFFERS * budget::RECEIVE_BYTES) else {
+            let Some(credit) = self.budget.reserve(
+                BUFFERS * (budget::RECEIVE_BYTES + size_of::<Buffer>())
+                    + table.slots.len() * size_of::<Waker>(),
+            ) else {
                 return Err(candidate);
             };
             Some(credit)
@@ -176,14 +193,38 @@ impl Queue {
         let generation = table.slots[index].generation + 1;
         let token = self.tag | (u64::from(generation) << 32) | UDP_INDEX_BIT | index as u64;
         let events = (libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET) as u32;
+        let signal = Arc::new(Signal {
+            queue: Arc::downgrade(self),
+            index,
+            generation,
+            interest: AtomicU8::new(READ | WRITE),
+            stopped: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+        });
+        let control = signal.clone();
+        let stop = self.fence.clone();
         if drivers
             .try_spawn_scoped_with(
                 |registration| {
                     self.epoll
                         .add(candidate.socket().as_raw_fd(), events, token)?;
-                    abort = Some(registration);
+                    #[cfg(feature = "native-api")]
+                    let terminal = _terminal.cloned();
                     Ok(async move {
-                        let _ = wait.await;
+                        let completed = async {
+                            #[cfg(feature = "native-api")]
+                            super::observation::observe_packet_drops(terminal.as_ref(), std::pin::pin!(async { let _ = wait.await; })).await;
+                            #[cfg(not(feature = "native-api"))]
+                            let _ = wait.await;
+                        };
+                        let mut completed = std::pin::pin!(completed);
+                        let joined = Abortable::new(async { tokio::select! { () = &mut completed => true, () = stop.wait_closed() => false } }, registration).await;
+                        if !matches!(joined, Ok(true)) {
+                            control.aborted.store(joined.is_err(), Ordering::Release);
+                            control.stopped.store(true, Ordering::Release);
+                            control.schedule();
+                            completed.await;
+                        }
                     })
                 },
                 128,
@@ -195,27 +236,26 @@ impl Queue {
         drop(drivers);
         if let Some(credit) = buffer_credit {
             table.buffer_credit = Some(credit);
-            self.buffers
-                .lock()
-                .extend((0..BUFFERS).map(|_| vec![0; budget::RECEIVE_BYTES].into_boxed_slice()));
+            table.buffers = Some(Buffers {
+                free: (0..BUFFERS)
+                    .map(|_| Buffer {
+                        data: vec![0; budget::RECEIVE_BYTES].into_boxed_slice(),
+                        len: 0,
+                        peer: SocketAddr::from(([0; 4], 0)),
+                    })
+                    .collect(),
+                waiting: Vec::with_capacity(table.slots.len()),
+            });
         }
-        let signal = Arc::new(Signal {
-            queue: Arc::downgrade(self),
-            index,
-            generation,
-            interest: AtomicU8::new(READ | WRITE),
-        });
         table.free.pop();
         table.slots[index].generation = generation;
         table.slots[index].signal = Arc::downgrade(&signal);
-        self.runtime.get_or_init(tokio::runtime::Handle::current);
         self.occupied.fetch_add(1, Ordering::Release);
         drop(table);
         Ok(Arc::new(Socket {
             candidate,
             start: Mutex::new(Some(Start {
-                joined,
-                abort: abort.expect("admitted join"),
+                _joined: joined,
                 _fence: fence,
             })),
             watch: Watch {
@@ -230,143 +270,74 @@ impl Socket {
     pub(super) fn target(&self) -> SocketAddr {
         source::normalize_socket_addr(self.candidate.target())
     }
-    pub(super) async fn closed(&self) {
-        let queue = &self.watch.queue;
-        let stop = queue.stopping.notified();
-        if queue.table.lock().closed {
-            return;
-        }
-        tokio::select! { _ = stop => {}, _ = queue.fence.wait_closed() => {} }
+    pub(super) fn fd(&self) -> &std::net::UdpSocket {
+        self.candidate.socket()
+    }
+    pub(super) fn destination(&self) -> SocketAddr {
+        self.candidate.target()
+    }
+    pub(super) fn interested(&self, mask: u8) -> bool {
+        self.watch.signal.interest.load(Ordering::Relaxed) & mask != 0
+    }
+    pub(super) fn stopped(&self) -> bool {
+        self.watch.signal.stopped.load(Ordering::Acquire)
+    }
+    pub(super) fn aborted(&self) -> bool {
+        self.watch.signal.aborted.load(Ordering::Acquire)
     }
 
-    pub(super) fn launch<F: Future<Output = ()> + Send + 'static>(
+    pub(super) fn wake(&self) {
+        self.watch.signal.schedule();
+    }
+    pub(super) fn retry(
         &self,
-        create: impl FnOnce() -> F,
-    ) -> io::Result<()> {
-        let start = self
-            .start
-            .lock()
-            .take()
-            .ok_or(io::ErrorKind::AlreadyExists)?;
-        let signal = &self.watch.signal;
-        let mut table = self.watch.queue.table.lock();
-        if table.closed {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        }
-        table.slots[signal.index].job = Some(Box::pin(tracked(create(), start)));
-        drop(table);
-        signal.schedule();
-        Ok(())
-    }
-
-    async fn ready(&self, mask: u8, minimum_bytes: usize) {
-        poll_fn(|cx| {
-            let q = &self.watch.queue;
-            if self.watch.signal.interest.load(Ordering::Relaxed) & mask == 0 {
-                return Poll::Pending;
-            }
-            let attempts = q.attempts.load(Ordering::Relaxed);
-            if attempts == 0 || q.bytes.load(Ordering::Relaxed) < minimum_bytes {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            q.attempts.store(attempts - 1, Ordering::Relaxed);
-            Poll::Ready(())
-        })
-        .await
-    }
-    async fn retry(&self, error: io::Error, mask: u8) -> io::Result<()> {
+        error: io::Error,
+        mask: u8,
+        now: Instant,
+    ) -> io::Result<Option<Instant>> {
         match error.kind() {
             io::ErrorKind::WouldBlock => {
                 self.watch
                     .signal
                     .interest
                     .fetch_and(!mask, Ordering::Relaxed);
+                Ok(None)
             }
-            io::ErrorKind::Interrupted => {}
+            io::ErrorKind::Interrupted => {
+                self.wake();
+                Ok(None)
+            }
             _ if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                tokio::time::sleep(Duration::from_millis(1)).await
+                Ok(Some(now + Duration::from_millis(1)))
             }
-            _ => return Err(error),
+            _ => Err(error),
         }
+    }
+
+    pub(super) fn launch(self: &Arc<Self>, launch: DriverLaunch) -> io::Result<()> {
+        let start = self
+            .start
+            .lock()
+            .take()
+            .ok_or(io::ErrorKind::AlreadyExists)?;
+        let signal = &self.watch.signal;
+        let flow = Box::new(DirectUdpFlow::new(
+            launch,
+            self.clone(),
+            start,
+            signal.index,
+            Waker::from(signal.clone()),
+        )?);
+        let mut table = self.watch.queue.table.lock();
+        if table.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        table.slots[signal.index].flow = Some(flow);
+        drop(table);
+        signal.schedule();
         Ok(())
     }
-    pub(super) async fn send(&self, data: &[u8], dead: &AtomicBool) -> io::Result<()> {
-        loop {
-            self.ready(WRITE, data.len()).await;
-            if dead.load(Ordering::Acquire) {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            match self
-                .candidate
-                .socket()
-                .send_to(data, self.candidate.target())
-            {
-                Ok(n) if n == data.len() => {
-                    self.watch.queue.bytes.fetch_sub(n, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Ok(_) => return Err(io::Error::other("short Direct UDP send")),
-                Err(error) => self.retry(error, WRITE).await?,
-            }
-        }
-    }
-    pub(super) async fn recv(&self) -> io::Result<(Received<'_>, SocketAddr)> {
-        let queue = self.watch.queue.as_ref();
-        loop {
-            self.ready(READ, budget::RECEIVE_BYTES).await;
-            let permit = queue
-                .buffer_slots
-                .acquire()
-                .await
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            let mut buffer = Received {
-                bytes: queue.buffers.lock().pop(),
-                len: 0,
-                queue,
-                _permit: permit,
-            };
-            match self
-                .candidate
-                .socket()
-                .recv_from(buffer.bytes.as_mut().expect("funded receive buffer"))
-            {
-                Ok((n, peer)) => {
-                    buffer.len = n;
-                    queue.bytes.store(
-                        queue.bytes.load(Ordering::Relaxed).saturating_sub(n),
-                        Ordering::Relaxed,
-                    );
-                    return Ok((buffer, source::normalize_socket_addr(peer)));
-                }
-                Err(error) => {
-                    drop(buffer);
-                    self.retry(error, READ).await?;
-                }
-            }
-        }
-    }
 }
-pub(super) struct Received<'a> {
-    bytes: Option<Box<[u8]>>,
-    len: usize,
-    queue: &'a Queue,
-    _permit: tokio::sync::SemaphorePermit<'a>,
-}
-impl AsRef<[u8]> for Received<'_> {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes.as_ref().expect("live receive buffer")[..self.len]
-    }
-}
-impl Drop for Received<'_> {
-    fn drop(&mut self) {
-        self.queue
-            .buffers
-            .lock()
-            .push(self.bytes.take().expect("live receive buffer"));
-    }
-}
-
 impl DirectUdpReactor {
     pub(crate) fn new(
         scope: &PacketScope,
@@ -379,9 +350,7 @@ impl DirectUdpReactor {
         let n = slots.min(256);
         let bytes = n
             .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
-            .checked_add(
-                BUFFERS * size_of::<Box<[u8]>>() + size_of::<Queue>() + 2 * size_of::<usize>(),
-            )?;
+            .checked_add(size_of::<Queue>() + 2 * size_of::<usize>())?;
         let memory = budget.reserve(bytes)?;
         let queue = Arc::new(Queue {
             epoll,
@@ -394,29 +363,28 @@ impl DirectUdpReactor {
                 ready: VecDeque::with_capacity(n),
                 closed: false,
                 buffer_credit: None,
+                buffers: None,
             }),
             wake: AtomicWaker::new(),
-            stopping: Notify::new(),
-            runtime: OnceLock::new(),
-            buffers: Mutex::new(Vec::with_capacity(BUFFERS)),
-            buffer_slots: Semaphore::new(BUFFERS),
             occupied: 0.into(),
-            attempts: 0.into(),
-            bytes: 0.into(),
             _memory: memory,
         });
-        scope.install_udp_queue(&queue).then(|| Self(queue))
+        scope.install_udp_queue(&queue).then(|| Self {
+            queue,
+            buffers: None,
+            deadline: None,
+        })
     }
     pub(crate) fn occupied(&self) -> bool {
-        self.0.occupied.load(Ordering::Acquire) != 0
+        self.queue.occupied.load(Ordering::Acquire) != 0
     }
     pub(crate) fn socket_ready(&self, token: u64, events: u32) {
         let index = (token as u32 & !(UDP_INDEX_BIT as u32)) as usize;
         let signal = {
-            let table = self.0.table.lock();
+            let table = self.queue.table.lock();
             table.slots.get(index).and_then(|slot| {
                 (token
-                    == self.0.tag
+                    == self.queue.tag
                         | (u64::from(slot.generation) << 32)
                         | UDP_INDEX_BIT
                         | index as u64)
@@ -439,51 +407,89 @@ impl DirectUdpReactor {
             signal.schedule();
         }
     }
-    pub(crate) fn service(&mut self, cx: &mut Context<'_>) -> bool {
-        let q = &self.0;
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+    pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        let q = &self.queue;
         q.wake.register(cx.waker());
         if !self.occupied() {
+            self.deadline = None;
             return false;
         }
-        let Some(runtime) = q.runtime.get() else {
+        let mut table = q.table.lock();
+        if self.buffers.is_none() {
+            self.buffers = table.buffers.take();
+        }
+        let Some(buffers) = self.buffers.as_mut() else {
             return false;
         };
-        let _enter = runtime.enter();
-        q.attempts.store(TURN, Ordering::Relaxed);
-        q.bytes.store(TURN_BYTES, Ordering::Relaxed);
-        let count = q.table.lock().ready.len().min(TURN);
-        for _ in 0..count {
-            let (i, mut job, signal) = {
-                let mut t = q.table.lock();
-                let Some(i) = t.ready.pop_front() else { break };
-                let slot = &mut t.slots[i];
-                slot.queued = false;
-                let Some(job) = slot.job.take() else { continue };
-                (i, job, slot.signal.upgrade().expect("job owns socket"))
-            };
-            let waker = Waker::from(signal);
-            if job
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_pending()
-            {
-                q.table.lock().slots[i].job = Some(job);
+        if self.deadline.is_some_and(|due| due <= now) {
+            self.deadline = None;
+            for i in 0..table.slots.len() {
+                let slot = &mut table.slots[i];
+                if let Some(at) = slot.deadline {
+                    if at <= now {
+                        slot.deadline = None;
+                        if !std::mem::replace(&mut slot.queued, true) {
+                            table.ready.push_back(i);
+                        }
+                    } else {
+                        self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
+                    }
+                }
             }
         }
-        !q.table.lock().ready.is_empty()
+        let count = table.ready.len().min(TURN);
+        if count == 0 {
+            return false;
+        }
+        let mut turn = Turn {
+            now,
+            ns: monotonic_nanos(),
+            packets: TURN,
+            bytes: TURN_BYTES,
+        };
+        for _ in 0..count {
+            if turn.packets == 0 {
+                break;
+            }
+            let Some(i) = table.ready.pop_front() else {
+                break;
+            };
+            let slot = &mut table.slots[i];
+            slot.queued = false;
+            let Some(mut flow) = slot.flow.take() else {
+                continue;
+            };
+            drop(table);
+            let state = flow.as_mut().borrow_mut();
+            if state.service(buffers, &mut turn) {
+                let at = state.deadline();
+                if let Some(at) = at {
+                    self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
+                }
+                table = q.table.lock();
+                table.slots[i].deadline = at;
+                table.slots[i].flow = Some(flow);
+            } else {
+                state.recycle(buffers);
+                drop(flow);
+                table = q.table.lock();
+            }
+        }
+        !table.ready.is_empty()
     }
 }
 impl Drop for DirectUdpReactor {
     fn drop(&mut self) {
-        let q = &self.0;
+        let q = &self.queue;
         q.table.lock().closed = true;
-        q.stopping.notify_waiters();
-        let _enter = q.runtime.get().map(|r| r.enter());
         let slots = q.table.lock().slots.len();
         for i in 0..slots {
-            let job = q.table.lock().slots[i].job.take();
-            if let Some(mut job) = job {
-                let _ = job.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            let flow = q.table.lock().slots[i].flow.take();
+            if let Some(mut flow) = flow {
+                flow.as_mut().borrow_mut().cancel();
             }
         }
     }

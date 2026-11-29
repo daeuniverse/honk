@@ -249,7 +249,7 @@ impl PacketDriver {
                 DirectStep::Finished(_, terminal) => terminal.publish(),
             }
         }
-        let udp = reactor.service_udp(cx);
+        let udp = reactor.service_udp(cx, now);
         Ok(reactor.poll_ready(cx)? || turn.worked || udp)
     }
 }

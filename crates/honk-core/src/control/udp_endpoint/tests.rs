@@ -23,12 +23,11 @@ async fn first_reply_metric_and_alive_reporting_are_throttled() {
 
     assert!(endpoint.take_first_reply_metric().is_some());
     assert!(endpoint.take_first_reply_metric().is_none());
-    assert!(endpoint.take_alive_report_slot());
-    assert!(!endpoint.take_alive_report_slot());
-    endpoint
-        .next_alive_report_at
-        .store(monotonic_nanos().saturating_sub(1), Ordering::Relaxed);
-    assert!(endpoint.take_alive_report_slot());
+    let now = monotonic_nanos();
+    assert!(endpoint.take_alive_report_slot_at(now));
+    let next = now + nanos_from_dur(TRAFFIC_ALIVE_REPORT_INTERVAL);
+    assert!(!endpoint.take_alive_report_slot_at(next - 1));
+    assert!(endpoint.take_alive_report_slot_at(next));
 }
 
 #[tokio::test]

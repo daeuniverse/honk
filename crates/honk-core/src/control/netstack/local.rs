@@ -32,6 +32,7 @@ const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
 mod replies;
+pub(in crate::control) use replies::DirectReplySink;
 pub(crate) use replies::ReplyBatch;
 use replies::{Replies, ReplyRoute};
 
@@ -978,7 +979,7 @@ impl PacketDriver {
                 }
                 publish();
             }
-            owner.direct.service_udp(cx) || turn.worked
+            owner.direct.service_udp(cx, now) || turn.worked
         } else {
             false
         };
@@ -1190,8 +1191,12 @@ impl LocalOwner {
                 self.inner.release_unused_local_peer(route.client.ip());
             }
             let waiter = replies.finish(id, result);
+            let room = !replies.room.is_empty();
             drop(_source_update);
             drop(replies);
+            if room {
+                shared.wake_room();
+            }
             if let Some(waiter) = waiter {
                 waiter.wake();
             }

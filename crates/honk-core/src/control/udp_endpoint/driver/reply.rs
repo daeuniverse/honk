@@ -25,50 +25,17 @@ pub(super) async fn receive_loop(
     stats: Arc<StatsManager>,
     outbound_tracker: Arc<OutboundTracker>,
 ) -> io::Result<()> {
-    let ipver = endpoint.health_family;
-    let transport = endpoint.flow_transport();
-    #[cfg(target_os = "linux")]
-    let (client_addr, client_dst) = if matches!(&endpoint.transport, EndpointTransport::Direct(_)) {
-        (
-            source::normalize_socket_addr(client_addr),
-            source::normalize_socket_addr(client_dst),
-        )
-    } else {
-        (client_addr, client_dst)
-    };
-    // Private Direct borrows a funded queue buffer only while it holds a received packet.
-    let mut buf = vec![
-        0;
-        if transport.is_some() {
-            super::super::budget::RECEIVE_BYTES
-        } else {
-            0
-        }
-    ];
+    let transport = endpoint.flow_transport().expect("private flow transport");
+    let mut buf = vec![0; super::super::budget::RECEIVE_BYTES];
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
         reply_idle_timeout
             .as_mut()
             .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
-        #[cfg(target_os = "linux")]
-        let mut loan = None;
-        let recv = async {
-            #[cfg(target_os = "linux")]
-            if let EndpointTransport::Direct(socket) = &endpoint.transport {
-                let (buffer, peer) = socket.recv().await?;
-                let n = buffer.as_ref().len();
-                loan = Some(buffer);
-                return Ok((n, peer));
-            }
-            transport
-                .expect("private transport")
-                .recv_packet(&mut buf)
-                .await
-        };
         let received = tokio::select! {
             biased;
-            packet = recv => Some(packet),
+            packet = transport.recv_packet(&mut buf) => Some(packet),
             _ = reply_idle_timeout.as_mut() => None,
         };
         let (n, source) = match received {
@@ -78,42 +45,9 @@ pub(super) async fn receive_loop(
                 return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
             }
         };
-        let accepts = match transport {
-            Some(transport) => {
-                source == endpoint.relay_addr
-                    || transport.allows_full_cone_replies()
-                    || endpoint.validate_reply_peer(source)
-            }
-            None => endpoint.validate_reply_peer(source),
-        };
-        if !accepts {
-            endpoint.native.dropped("unexpected_reply_peer", None);
-            debug!(
-                "UDP endpoint driver rejecting unexpected reply peer {}",
-                source
-            );
+        let Some(source) = endpoint.accept_reply(source, client_addr, client_dst)? else {
             continue;
-        }
-        endpoint.native.reply_received();
-        // Remote DNS may choose another address or family for the same logical peer.
-        let source = if endpoint.target_is_domain {
-            client_dst
-        } else {
-            source
         };
-        if source.is_ipv4() != client_addr.is_ipv4() {
-            endpoint
-                .native
-                .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
-            endpoint.native.finish(UdpTerminal::ReplyFamilyMismatch);
-            return Err(local_reply_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "UDP reply source {} and client {} use different address families",
-                    source, client_addr
-                ),
-            )));
-        }
         let foreign;
         let reply_socket = if source == client_dst {
             reply_socket.as_ref()
@@ -142,39 +76,78 @@ pub(super) async fn receive_loop(
                 }
             }
         };
-        #[cfg(target_os = "linux")]
-        let data = loan.as_ref().map_or_else(|| &buf[..n], AsRef::as_ref);
-        #[cfg(not(target_os = "linux"))]
-        let data = &buf[..n];
-        let delivered = reply_socket.send_to(data, client_addr).await;
-        if delivered
-            .as_ref()
-            .is_err_and(|error| !is_auxiliary_retirement(error))
+        let delivered = reply_socket.send_to(&buf[..n], client_addr).await;
+        delivered.map_err(|error| endpoint.delivery_error(error))?;
+        endpoint.delivered(n, &alive_set, &stats, &outbound_tracker, monotonic_nanos());
+    }
+}
+
+impl UdpEndpoint {
+    pub(in crate::control::udp_endpoint) fn accept_reply(
+        &self,
+        source: SocketAddr,
+        client: SocketAddr,
+        dst: SocketAddr,
+    ) -> io::Result<Option<SocketAddr>> {
+        if !self
+            .flow_transport()
+            .is_some_and(|t| source == self.relay_addr || t.allows_full_cone_replies())
+            && !self.validate_reply_peer(source)
         {
-            endpoint
-                .native
-                .dropped("client_delivery_failed", Some("client_send_failed"));
-            endpoint.native.finish(UdpTerminal::ClientDeliveryFailed);
+            self.native.dropped("unexpected_reply_peer", None);
+            return Ok(None);
         }
-        delivered.map_err(local_reply_error)?;
-        endpoint.mark_reply();
-        if let Some(elapsed) = endpoint.take_first_reply_metric() {
+        self.native.reply_received();
+        let source = if self.target_is_domain { dst } else { source };
+        if source.is_ipv4() != client.is_ipv4() {
+            self.native
+                .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
+            self.native.finish(UdpTerminal::ReplyFamilyMismatch);
+            return Err(local_reply_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "UDP reply source {source} and client {client} use different address families"
+                ),
+            )));
+        }
+        Ok(Some(source))
+    }
+
+    pub(in crate::control::udp_endpoint) fn delivery_error(&self, error: io::Error) -> io::Error {
+        if !is_auxiliary_retirement(&error) {
+            self.native
+                .dropped("client_delivery_failed", Some("client_send_failed"));
+            self.native.finish(UdpTerminal::ClientDeliveryFailed);
+        }
+        local_reply_error(error)
+    }
+
+    pub(in crate::control::udp_endpoint) fn delivered(
+        &self,
+        n: usize,
+        alive: &honk_outbound::alive::AliveDialerSet,
+        stats: &StatsManager,
+        outbound: &OutboundTracker,
+        now: i64,
+    ) {
+        self.mark_reply_at(now);
+        if let Some(elapsed) = self.take_first_reply_metric() {
             stats.record_udp_first_reply_latency(elapsed);
         }
-        endpoint.tracker_download(n as u64);
-        endpoint.score_reply(n as u64);
-        outbound_tracker.add_bytes(0, n as u64);
-        if endpoint.take_alive_report_slot() {
-            if let Some(evidence) = &endpoint.evidence {
+        self.tracker_download(n as u64);
+        self.score_reply(n as u64);
+        outbound.add_bytes(0, n as u64);
+        if self.take_alive_report_slot_at(now) {
+            if let Some(evidence) = &self.evidence {
                 evidence.report_reply();
                 if evidence.is_route() {
-                    continue;
+                    return;
                 }
             }
-            alive_set.report_available_traffic(
-                endpoint.node_id,
+            alive.report_available_traffic(
+                self.node_id,
                 honk_outbound::alive::ProbeDomain::DataUdp,
-                ipver,
+                self.health_family,
             );
         }
     }

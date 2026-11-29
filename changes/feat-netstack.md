@@ -57,3 +57,4 @@ Added
 - Reuse bounded UDP reply slots on physical XDP and encode eligible single-frame replies directly in UMEM. Confirm these sends only after publishing their TX descriptors; return frame credit on completion.
 - Let plain TUN offload checksums for unfragmented UDP replies. Eligible plain TUN and XDP Endpoint queues drive private Direct UDP sockets on their existing epoll descriptor, preserving the original socket on refusal and keeping proxies and shared sources on their existing drivers.
 - Select the private Direct UDP queue by the final unsniffed route, not by the payload's first byte.
+- Drive private Direct UDP on the TUN or XDP queue without a per-flow async pump. TUN credits only funded replies; physical XDP credits only published descriptors.
