@@ -191,10 +191,14 @@ boring-sys = { git = "https://github.com/Glassyiris/boring-sys", rev = "3beb573b
 quinn = { git = "https://github.com/Glassyiris/quinn", rev = "d98acc02b8c26417a84180a366e1eb5b22af2b24" }
 quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "d98acc02b8c26417a84180a366e1eb5b22af2b24" }
 
-# Optimize packet-processing crates without increasing the whole engine's size profile.
+# Packet-processing crates use O3, honk-core uses O2, and other crates keep workspace Os.
+# Cargo 1.100.0 needs explicit symbol stripping on the honk-core package override.
 [profile.release.package.honk-netstack]
 opt-level = 3
 [profile.release.package.honk-xsk]
 opt-level = 3
 [profile.release.package.honk-datapath]
 opt-level = 3
+[profile.release.package.honk-core]
+opt-level = 2
+strip = "symbols"

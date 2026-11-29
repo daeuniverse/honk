@@ -53,3 +53,4 @@ Added
 - Apply current gateway policy to opening TCP connections whose previous conntrack generation has ended.
 - Report TUN dispatch locality, inbox and shared pool refusals, and peak occupancy per queue and device at shutdown.
 - Relay eligible plain TUN Direct TCP connections on their owning queues and retain the connected socket on registration refusal.
+- Build release versions of `honk-core` with `opt-level = 2` and stripped symbols.
