@@ -97,7 +97,7 @@ async fn document(
                 json!({"kind":kind,"id":id,"name":secrets.mask_borrowed(name.unwrap_or_else(|| target.name())),"available":name.is_some()}),
             )
         }
-        _ => None,
+        Selection::Name(_) | Selection::Target(None) => None,
     };
     Json(json!({"mode":mode.api_mode(),"source":mode.source,"revision":mode.revision(),"writable":writable,"target":target})).into_response()
 }

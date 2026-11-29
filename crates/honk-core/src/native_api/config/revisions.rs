@@ -13,15 +13,20 @@ struct Import {
     replace: bool,
 }
 
+enum ExportKind {
+    Portable,
+    Archive,
+}
+
 pub(in crate::native_api) async fn export(
     state: &NativeState,
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     let query = parse_query(uri, &["kind"], id)?;
-    let archive = match query.get("kind").map(String::as_str) {
-        None | Some("portable") => false,
-        Some("archive") => true,
+    let kind = match query.get("kind").map(String::as_str) {
+        None | Some("portable") => ExportKind::Portable,
+        Some("archive") => ExportKind::Archive,
         Some(_) => return Err(super::super::invalid_query(id)),
     };
     let config = state.config.read().await;
@@ -34,10 +39,9 @@ pub(in crate::native_api) async fn export(
             id,
         )
     })?;
-    let body = if archive {
-        archive_body(service, &accepted.update.sources)?
-    } else {
-        portable_body(service, &accepted, &config)?
+    let body = match kind {
+        ExportKind::Archive => archive_body(service, &accepted.update.sources)?,
+        ExportKind::Portable => portable_body(service, &accepted, &config)?,
     };
     let store = service.store_value();
     let filename = match store["revision"].as_i64() {
@@ -69,15 +73,28 @@ fn portable_body(
     accepted: &Accepted,
     config: &Config,
 ) -> Result<String, ApiError> {
-    let mut omitted = matches!(*service.store.read(), Some(SourceStore::Db(_)))
-        && !(config.experimental.native_api.secret.is_empty()
-            && config.experimental.clash_api.secret.is_empty());
-    let mut sources = accepted.update.sources.clone();
-    for source in &mut sources {
-        let stripped = strip_listener_secrets(&source.content).map_err(|_| unavailable())?;
-        omitted |= stripped != source.content.as_ref();
-        source.content = Arc::from(stripped);
-    }
+    let db_has_secret = matches!(*service.store.read(), Some(SourceStore::Db(_)))
+        && (!config.experimental.native_api.secret.is_empty()
+            || !config.experimental.clash_api.secret.is_empty());
+    let (sources, omitted) = accepted.update.sources.iter().try_fold(
+        (
+            Vec::with_capacity(accepted.update.sources.len()),
+            db_has_secret,
+        ),
+        |(mut sources, omitted), source| {
+            let stripped = strip_listener_secrets(&source.content).map_err(|_| unavailable())?;
+            let changed = stripped != source.content.as_ref();
+            sources.push(if changed {
+                SourceSnapshot {
+                    content: Arc::from(stripped),
+                    ..source.clone()
+                }
+            } else {
+                source.clone()
+            });
+            Ok::<_, ApiError>((sources, omitted || changed))
+        },
+    )?;
     let inlined = inline_sources(&sources).map_err(|_| unavailable())?;
     let (inlined, _) = service
         .secrets(Some(accepted))
@@ -158,15 +175,33 @@ impl ConfigService {
         let number = number.parse::<i64>().map_err(|_| not_found())?;
         let secrets = self.current_secrets();
         tokio::task::spawn_blocking(move || {
-            let (row, files) = store.revision_detail(number).map_err(|_| storage_error())?.ok_or_else(not_found)?;
+            let (row, files) = store
+                .revision_detail(number)
+                .map_err(|_| storage_error())?
+                .ok_or_else(not_found)?;
             let mut value = metadata(&row, &secrets);
-            value["files"] = Value::Array(files.into_iter().map(|file| {
-                let mut value = json!({"path":secrets.mask_borrowed(&file.name), "parent":file.parent, "sha256":file.sha256});
-                value["content"] = Value::String(if secrets.contains(&file.content) { secrets.mask(&file.content).0 } else { file.content });
-                value
-            }).collect());
+            value["files"] = Value::Array(
+                files
+                    .into_iter()
+                    .map(|file| {
+                        let content = if secrets.contains(&file.content) {
+                            secrets.mask(&file.content).0
+                        } else {
+                            file.content
+                        };
+                        json!({
+                            "path": secrets.mask_borrowed(&file.name),
+                            "parent": file.parent,
+                            "sha256": file.sha256,
+                            "content": content,
+                        })
+                    })
+                    .collect(),
+            );
             Ok::<_, ApiError>(Json(value).into_response())
-        }).await.map_err(|_| storage_error())?
+        })
+        .await
+        .map_err(|_| storage_error())?
     }
 
     pub(in crate::native_api) async fn rename_revision(
@@ -239,9 +274,7 @@ pub(in crate::native_api) async fn import(
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
     let service = &state.observation.configuration;
-    let Some(SourceStore::Db(store)) = service.store.read().clone() else {
-        return Err(unsupported());
-    };
+    let store = service.revision_store()?;
     if let Some(reason) = service.write_refusal() {
         return Err(denied().with_reason(reason));
     }
@@ -277,9 +310,7 @@ pub(in crate::native_api) async fn activate(
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
     let service = &state.observation.configuration;
-    let Some(SourceStore::Db(store)) = service.store.read().clone() else {
-        return Err(unsupported());
-    };
+    let store = service.revision_store()?;
     if let Some(reason) = service.write_refusal() {
         return Err(denied().with_reason(reason));
     }
@@ -312,7 +343,7 @@ pub(in crate::native_api) async fn activate(
         let error = match exists {
             Ok(true) => None,
             Ok(false) => Some(not_found()),
-            Err(_) => Some(unavailable().with_details(json!({"stage":"store"}))),
+            Err(_) => Some(storage_error()),
         };
         match error {
             None => service.enqueue(Work::ActivateRevision {

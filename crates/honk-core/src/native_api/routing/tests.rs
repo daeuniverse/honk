@@ -37,7 +37,6 @@ fn rules(router: &Router) -> RuleList {
         router,
         "instance",
         7,
-        &vec![(0, 0); router.route_count() + 1],
         Instant::now() + TIMEOUT,
         &RequestId("test".into()),
     )

@@ -18,8 +18,8 @@ fn traffic(at: SystemTime, rate: Option<u64>) -> TrafficSummary {
         },
         rates: rate.map(|value| TrafficRates {
             window_seconds: 1.0,
-            upload_bytes_per_second: Some(value.to_string()),
-            download_bytes_per_second: Some((value * 2).to_string()),
+            upload_bytes_per_second: Some(value),
+            download_bytes_per_second: Some(value * 2),
         }),
     }
 }
@@ -35,10 +35,10 @@ fn histories_preserve_gaps_nulls_and_newest_anchored_thinning() {
         if seconds == 1 {
             let rates = sample.rates.as_mut().unwrap();
             rates.upload_bytes_per_second = None;
-            rates.download_bytes_per_second = Some((u64::MAX - 1).to_string());
+            rates.download_bytes_per_second = Some(u64::MAX - 1);
         } else if seconds == 8 {
             let rates = sample.rates.as_mut().unwrap();
-            rates.upload_bytes_per_second = Some(u64::MAX.to_string());
+            rates.upload_bytes_per_second = Some(u64::MAX);
             rates.download_bytes_per_second = None;
         }
         telemetry.record(

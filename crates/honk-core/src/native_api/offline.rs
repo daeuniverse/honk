@@ -165,7 +165,11 @@ fn capture_inner(
     config.validate_detailed().map_err(|mut error| {
         let origin = &error.diagnostic.source;
         if !source.same_table(origin)
-            && origin.sources().metadata()[origin.index()].path.is_none()
+            && origin
+                .sources()
+                .metadata()
+                .get(origin.index())
+                .is_some_and(|meta| meta.path.is_none())
             && error.diagnostic.line.is_none()
             && error.diagnostic.span.is_none()
             && let Some(declared) = validated_subscription(&config, &error)
@@ -417,7 +421,7 @@ fn declaring_source<'a>(
         return Some(&snapshot.source);
     }
     let metadata = declared.sources().metadata();
-    let path = metadata[declared.index()].path.as_ref()?;
+    let path = metadata.get(declared.index())?.path.as_ref()?;
     sources
         .iter()
         .find(|snapshot| &snapshot.path == path)

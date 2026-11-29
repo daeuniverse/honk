@@ -174,21 +174,12 @@ impl Provider {
                     })
                     .or_else(|| rejection_details(load.rejection)),
             }),
-            download: None,
+            download: Some(
+                super::geodata::Route::from_detour(&subscription.download_detour)
+                    .unwrap_or_default()
+                    .json(&group_id),
+            ),
         }
-    }
-
-    fn routed(
-        mut self,
-        subscription: &Subscription,
-        group_id: impl Fn(&str) -> Option<String>,
-    ) -> Self {
-        self.download = Some(
-            super::geodata::Route::from_detour(&subscription.download_detour)
-                .unwrap_or_default()
-                .json(group_id),
-        );
-        self
     }
 
     fn mask_listener_secrets(
@@ -282,6 +273,7 @@ impl pages::Snapshot for Snapshot {
 
 pub(crate) struct ProviderApi {
     supervisor: RwLock<Option<SubscriptionSupervisorHandle>>,
+    /// Kept `pub(crate)` for `lib.rs` startup wiring; native API code uses the methods below.
     pub(crate) auto_update: RwLock<Option<Arc<AtomicBool>>>,
     snapshots: Pages<Snapshot>,
 }
@@ -292,6 +284,33 @@ impl ProviderApi {
             supervisor: RwLock::new(None),
             auto_update: RwLock::new(None),
             snapshots: Pages::default(),
+        }
+    }
+
+    pub(crate) fn has_auto_update(&self) -> bool {
+        self.auto_update.read().is_some()
+    }
+
+    pub(crate) fn init_auto_update(&self, flag: Arc<AtomicBool>) {
+        self.auto_update.write().get_or_insert(flag);
+    }
+
+    pub(crate) fn auto_update(&self) -> Option<bool> {
+        self.auto_update
+            .read()
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_auto_update(&self, enabled: bool) {
+        if let Some(current) = self.auto_update.read().as_ref() {
+            current.store(enabled, Ordering::Release);
+            return;
+        }
+        let mut flag = self.auto_update.write();
+        match flag.as_ref() {
+            Some(current) => current.store(enabled, Ordering::Release),
+            None => *flag = Some(Arc::new(AtomicBool::new(enabled))),
         }
     }
 
@@ -390,7 +409,6 @@ pub(super) async fn list(
             .unwrap_or_default();
         let group_id = |name: &str| identity.groups.get(name).cloned();
         let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
-            .routed(subscription, group_id)
             .mask_listener_secrets(&config, Some(&state.observation.configuration));
         bytes += row.retained_bytes();
         if bytes > MAX_SNAPSHOT_BYTES {
@@ -456,8 +474,7 @@ pub(super) fn provider_value(
         .filter(|node| node.subscription_id == Some(provider_id))
         .count();
     serde_json::to_value(
-        Provider::observed(subscription, load, count, &group_id)
-            .routed(subscription, group_id)
+        Provider::observed(subscription, load, count, group_id)
             .mask_listener_secrets(config, sources),
     )
     .ok()
@@ -526,7 +543,6 @@ pub(super) async fn refresh(
             let group_id =
                 |name: &str| super::geodata::group_id(&state.observation.core.catalog, name);
             let display = Provider::observed(&subscription, ProviderLoad::default(), 0, group_id)
-                .routed(&subscription, group_id)
                 .mask_listener_secrets(&config, Some(&state.observation.configuration));
             Ok((subscription, supervisor, display))
         }

@@ -147,6 +147,10 @@ pub(crate) fn located(
     )
 }
 
+fn decimal_u64<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct RoutingRule {
     pub(crate) rule_id: String,
@@ -154,8 +158,10 @@ pub(crate) struct RoutingRule {
     pub(crate) expression: String,
     pub(crate) outbound: String,
     pub(crate) must: bool,
-    pub(crate) upload_bytes: String,
-    pub(crate) download_bytes: String,
+    #[serde(serialize_with = "decimal_u64")]
+    pub(crate) upload_bytes: u64,
+    #[serde(serialize_with = "decimal_u64")]
+    pub(crate) download_bytes: u64,
     pub(crate) source: Option<RuleSource>,
     pub(crate) kind: &'static str,
 }
@@ -287,15 +293,7 @@ pub(super) async fn rules(
         let config = state.config.read().await;
         let generation = state.diagnostics.read().generation;
         let slot_count = router.route_count() + 1;
-        let zeros = vec![(0u64, 0u64); slot_count];
-        let mut result = dictionary(
-            &router,
-            &state.instance_id,
-            generation,
-            &zeros,
-            deadline,
-            id,
-        )?;
+        let mut result = dictionary(&router, &state.instance_id, generation, deadline, id)?;
         let source = |index| {
             state
                 .observation
@@ -347,8 +345,8 @@ pub(super) async fn rules(
     .map_err(|_| snapshot_unavailable(id))?
     .ok_or_else(|| snapshot_unavailable(id))?;
     for (rule, (up, down)) in result.rules.iter_mut().zip(bytes) {
-        rule.upload_bytes = up.to_string();
-        rule.download_bytes = down.to_string();
+        rule.upload_bytes = up;
+        rule.download_bytes = down;
     }
     Ok(Json(super::config::administrative_projection(
         state,
@@ -361,35 +359,32 @@ fn dictionary(
     router: &Router,
     instance: &str,
     generation: u64,
-    bytes: &[(u64, u64)],
     deadline: Instant,
     id: &RequestId,
 ) -> Result<RuleList, ApiError> {
     let mut rules = Vec::with_capacity(router.route_count() + 1);
     for (index, rule) in router.compiled_routes().iter().enumerate() {
         check_deadline(deadline, id)?;
-        let (up, down) = bytes[index];
         rules.push(RoutingRule {
             rule_id: rule_id(instance, generation, Some(rule.id)),
             index,
             expression: rule.expression.clone(),
             outbound: rule.action.outbound.clone(),
             must: rule.action.must,
-            upload_bytes: up.to_string(),
-            download_bytes: down.to_string(),
+            upload_bytes: 0,
+            download_bytes: 0,
             source: None,
             kind: "rule",
         });
     }
-    let (up, down) = bytes[rules.len()];
     rules.push(RoutingRule {
         rule_id: rule_id(instance, generation, None),
         index: rules.len(),
         expression: crate::observe::rules::fallback_expression(router),
         outbound: router.fallback().outbound.clone(),
         must: router.fallback().must,
-        upload_bytes: up.to_string(),
-        download_bytes: down.to_string(),
+        upload_bytes: 0,
+        download_bytes: 0,
         source: None,
         kind: "fallback",
     });

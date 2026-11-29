@@ -317,9 +317,9 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 )
                 .delete(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let action = management::Action::Delete(management::Mutation::DeleteNode(
+                        let action = management::Action::DeleteNode(
                             path_id(request.uri().path()).to_owned(),
-                        ));
+                        );
                         respond(management::mutate(&state, action, request, &id).await, id)
                     },
                 ),
@@ -331,15 +331,13 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             resource(
                 get(
                     |State(state): App, Extension(id): Id, uri: Uri| async move {
-                        let node_id = uri
-                            .path()
-                            .rsplit('/')
-                            .nth(1)
-                            .expect("matched node share path");
-                        respond(
-                            catalog::node_share_link(&state, node_id, &uri, &id).await,
-                            id,
-                        )
+                        let result = match node_share_link_id(uri.path(), &id) {
+                            Ok(node_id) => {
+                                catalog::node_share_link(&state, node_id, &uri, &id).await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        respond(result, id)
                     },
                 ),
                 &["GET"],
@@ -383,10 +381,9 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 )
                 .delete(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let action =
-                            management::Action::Delete(management::Mutation::DeleteProvider(
-                                path_id(request.uri().path()).to_owned(),
-                            ));
+                        let action = management::Action::DeleteProvider(
+                            path_id(request.uri().path()).to_owned(),
+                        );
                         respond(management::mutate(&state, action, request, &id).await, id)
                     },
                 ),
@@ -801,6 +798,21 @@ fn config_group_id(path: &str) -> &str {
         path.strip_suffix("/config")
             .expect("matched group config path"),
     )
+}
+
+/// The node segment of `/api/v1/x-honk/nodes/{node_id}/share-link`.
+fn node_share_link_id<'a>(path: &'a str, id: &RequestId) -> Result<&'a str, ApiError> {
+    path.strip_suffix("/share-link")
+        .and_then(|rest| rest.rsplit('/').next())
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::ResourceNotFound,
+                "Resource not found",
+                id,
+            )
+        })
 }
 
 async fn unsupported(Extension(id): Id) -> Response {

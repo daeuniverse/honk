@@ -65,7 +65,7 @@ struct TrafficPoint {
     connections: Option<u64>,
 }
 
-fn decimal_rate<S: serde::Serializer>(
+pub(super) fn decimal_rate<S: serde::Serializer>(
     value: &Option<u64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -154,12 +154,14 @@ impl Telemetry {
                         recorded: now,
                         value: TrafficPoint {
                             sampled_at: sampled_at.clone(),
-                            upload_bytes_per_second: traffic.rates.as_ref().and_then(|rates| {
-                                rates.upload_bytes_per_second.as_deref()?.parse().ok()
-                            }),
-                            download_bytes_per_second: traffic.rates.as_ref().and_then(|rates| {
-                                rates.download_bytes_per_second.as_deref()?.parse().ok()
-                            }),
+                            upload_bytes_per_second: traffic
+                                .rates
+                                .as_ref()
+                                .and_then(|rates| rates.upload_bytes_per_second),
+                            download_bytes_per_second: traffic
+                                .rates
+                                .as_ref()
+                                .and_then(|rates| rates.download_bytes_per_second),
                             connections: traffic
                                 .connections
                                 .total

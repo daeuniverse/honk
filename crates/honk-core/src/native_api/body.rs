@@ -19,6 +19,13 @@ pub(super) async fn buffered(body: Body) -> Bytes {
         .expect("the HTTP boundary buffers every API body")
 }
 
+/// Distinguishes a present JSON field from an omitted one under `#[serde(default)]`.
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Decodes a JSON body into `T`, or returns the caller's `invalid` error with details.
 pub(super) fn decode<T: DeserializeOwned>(
     bytes: &[u8],

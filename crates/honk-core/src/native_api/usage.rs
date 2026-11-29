@@ -3,7 +3,7 @@
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, types::RequestId,
 };
-use crate::state::cache::{CacheDb, CacheDbError, UsageHours};
+use crate::state::cache::{CacheDb, CacheDbError, UsageFlushMode, UsageHours};
 use axum::{
     Json,
     http::{StatusCode, Uri},
@@ -88,20 +88,21 @@ impl Counters {
 
     // Leave the receiver in the owner while awaiting it: cancelling GET or shutdown
     // cannot erase the outcome of a transaction already queued at SQLite.
-    async fn settle(&mut self, wait: bool) -> Result<(), CacheDbError> {
+    async fn settle(&mut self, mode: UsageFlushMode) -> Result<(), CacheDbError> {
         let Some(flush) = &mut self.writing else {
             return Ok(());
         };
-        let result = if wait {
-            (&mut flush.ack).await.unwrap_or(Err(CacheDbError::Closed))
-        } else {
-            match flush.ack.try_recv() {
+        let result = match mode {
+            UsageFlushMode::Blocking => (&mut flush.ack).await.unwrap_or(Err(CacheDbError::Closed)),
+            UsageFlushMode::NonBlocking => match flush.ack.try_recv() {
                 Ok(result) => result,
                 Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
                 Err(oneshot::error::TryRecvError::Closed) => Err(CacheDbError::Closed),
-            }
+            },
         };
-        let flush = self.writing.take().expect("observed flush");
+        let Some(flush) = self.writing.take() else {
+            return result;
+        };
         if result.is_ok() {
             self.confirmed_at = flush.at;
             self.confirmed_hour = flush.hour;
@@ -118,7 +119,7 @@ impl Counters {
         db: &CacheDb,
         hour: i64,
         at: Instant,
-        wait: bool,
+        mode: UsageFlushMode,
     ) -> Result<(), CacheDbError> {
         if self.pending.is_empty() || self.writing.is_some() {
             return Ok(());
@@ -129,7 +130,7 @@ impl Counters {
         } else {
             cutoff(hour)
         };
-        match db.queue_usage(Arc::clone(&rows), prune_before, wait) {
+        match db.queue_usage(Arc::clone(&rows), prune_before, mode) {
             Ok(ack) => {
                 self.writing = Some(Flush {
                     rows,
@@ -140,7 +141,7 @@ impl Counters {
                 Ok(())
             }
             Err(error) => {
-                self.pending = Arc::try_unwrap(rows).expect("refused usage batch");
+                self.pending = Arc::try_unwrap(rows).unwrap_or_else(|arc| (*arc).clone());
                 Err(error)
             }
         }
@@ -181,11 +182,11 @@ impl Usage {
         let hour = hour_of(seconds);
         let mut state = self.counters.lock().await;
         state.record(totals, hour, at);
-        state.settle(false).await?;
+        state.settle(UsageFlushMode::NonBlocking).await?;
         if hour != state.confirmed_hour
             || at.saturating_duration_since(state.confirmed_at) >= FLUSH_INTERVAL
         {
-            state.submit(&self.db, hour, at, false)?;
+            state.submit(&self.db, hour, at, UsageFlushMode::NonBlocking)?;
         }
         Ok(())
     }
@@ -200,14 +201,14 @@ impl Usage {
         let mut state = self.counters.lock().await;
         state.record(totals, hour, at);
         // A previously failed batch is back in pending and gets one final write.
-        let _ = state.settle(true).await;
-        state.submit(&self.db, hour, at, true)?;
-        state.settle(true).await
+        let _ = state.settle(UsageFlushMode::Blocking).await;
+        state.submit(&self.db, hour, at, UsageFlushMode::Blocking)?;
+        state.settle(UsageFlushMode::Blocking).await
     }
 
     async fn hours(&self, hour: i64) -> anyhow::Result<UsageHours> {
         let mut state = self.counters.lock().await;
-        let _ = state.settle(true).await;
+        let _ = state.settle(UsageFlushMode::Blocking).await;
         let db = Arc::clone(&self.db);
         let mut hours =
             tokio::task::spawn_blocking(move || db.usage_hours(cutoff(hour), hour)).await??;
@@ -229,6 +230,29 @@ pub(super) async fn get(
     query(state.usage.as_ref(), uri, id, Utc::now()).await
 }
 
+#[derive(Clone, Copy)]
+enum Granularity {
+    Day,
+    Hour,
+}
+
+impl Granularity {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "day" => Some(Self::Day),
+            "hour" => Some(Self::Hour),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Hour => "hour",
+        }
+    }
+}
+
 async fn query(
     usage: Option<&Usage>,
     uri: &Uri,
@@ -236,10 +260,10 @@ async fn query(
     observed_at: DateTime<Utc>,
 ) -> Result<Response, ApiError> {
     let query = parse_query(uri, &["granularity", "tz_offset_minutes"], id)?;
-    let granularity = query.get("granularity").map_or("day", String::as_str);
-    if !matches!(granularity, "day" | "hour") {
-        return Err(invalid_query(id));
-    }
+    let granularity = query
+        .get("granularity")
+        .map_or(Some(Granularity::Day), |value| Granularity::parse(value))
+        .ok_or_else(|| invalid_query(id))?;
     let minutes = query
         .get("tz_offset_minutes")
         .map_or(Ok(0), |s| s.parse::<i32>())
@@ -268,28 +292,38 @@ async fn query(
         .await
         .map_err(|_| unavailable())?;
     let offset = i64::from(minutes) * 60;
-    let daily = granularity == "day";
-    let grouped = if daily {
-        let mut days = UsageHours::new();
-        for (hour, delta) in hours {
-            let midnight = (hour + offset).div_euclid(DAY) * DAY - offset;
-            add(days.entry(midnight).or_default(), delta);
-        }
-        days
-    } else {
-        hours
+    let grouped = match granularity {
+        Granularity::Day => hours
+            .into_iter()
+            .fold(UsageHours::new(), |mut days, (hour, delta)| {
+                let midnight = (hour + offset).div_euclid(DAY) * DAY - offset;
+                add(days.entry(midnight).or_default(), delta);
+                days
+            }),
+        Granularity::Hour => hours,
     };
-    let mut buckets = Vec::with_capacity(grouped.len());
-    for (seconds, (up, down)) in grouped {
-        let start = DateTime::from_timestamp(seconds, 0).ok_or_else(unavailable)?;
-        let date = daily.then(|| (start + chrono::Duration::seconds(offset)).date_naive());
-        buckets.push(
-            json!({"bucket_start":start.to_rfc3339_opts(SecondsFormat::Millis, true), "date":date,
-            "upload_bytes":up.to_string(), "download_bytes":down.to_string()}),
-        );
-    }
-    Ok(Json(json!({"observed_at":observed_at.to_rfc3339_opts(SecondsFormat::Millis, true),"granularity":granularity,
-        "tz_offset_minutes":minutes,"retention_days":RETENTION_DAYS,"buckets":buckets})).into_response())
+    let buckets = grouped
+        .into_iter()
+        .map(|(seconds, (up, down))| {
+            let start = DateTime::from_timestamp(seconds, 0).ok_or_else(unavailable)?;
+            let date = matches!(granularity, Granularity::Day)
+                .then(|| (start + chrono::Duration::seconds(offset)).date_naive());
+            Ok(json!({
+                "bucket_start": start.to_rfc3339_opts(SecondsFormat::Millis, true),
+                "date": date,
+                "upload_bytes": up.to_string(),
+                "download_bytes": down.to_string(),
+            }))
+        })
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    Ok(Json(json!({
+        "observed_at": observed_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "granularity": granularity.as_str(),
+        "tz_offset_minutes": minutes,
+        "retention_days": RETENTION_DAYS,
+        "buckets": buckets,
+    }))
+    .into_response())
 }
 
 #[cfg(test)]

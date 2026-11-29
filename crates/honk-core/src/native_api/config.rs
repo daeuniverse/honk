@@ -104,6 +104,7 @@ enum Work {
     },
     GroupPatch {
         patch: Box<super::groups::GroupPatch>,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     },
     Replace {
@@ -235,7 +236,7 @@ impl ConfigService {
     }
 
     /// The refusal `/nodes` and `/providers` writes get while the main source cannot take them.
-    pub(super) fn manage_admission(&self) -> Result<(), ApiError> {
+    pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
             return Err(super::management::unsupported().with_reason(reason));
@@ -249,7 +250,7 @@ impl ConfigService {
         if self.store_blocked() {
             return Err(super::management::unsupported());
         }
-        Ok(())
+        Ok(accepted)
     }
 
     pub(super) async fn manage(
@@ -422,10 +423,12 @@ impl ConfigService {
     pub(super) fn enqueue_group_patch(
         &self,
         patch: super::groups::GroupPatch,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     ) -> Result<(), ApiError> {
         self.enqueue(Work::GroupPatch {
             patch: Box::new(patch),
+            catalog,
             reservation,
         })
     }
@@ -800,18 +803,17 @@ fn diagnostic_span(
         (Some(start), Some(end)) => (start, end),
         _ => {
             let bytes = source?.content.as_bytes();
-            let advance = |mut pos: (usize, usize), bytes: &[u8]| {
-                for &byte in bytes {
+            let advance = |pos: (usize, usize), slice: &[u8]| {
+                slice.iter().fold(pos, |(line, col), &byte| {
                     if byte == b'\n' {
-                        pos = (pos.0 + 1, 1);
+                        (line + 1, 1)
                     } else {
-                        pos.1 += 1;
+                        (line, col + 1)
                     }
-                }
-                pos
+                })
             };
-            let start = advance((1, 1), &bytes[..range.start]);
-            (start, advance(start, &bytes[range.clone()]))
+            let start = advance((1, 1), bytes.get(..range.start)?);
+            (start, advance(start, bytes.get(range.clone())?))
         }
     };
     Some(ConfigDiagnosticSpan {
@@ -835,7 +837,7 @@ fn project_diagnostic(
         fallback?;
         let origin = &diagnostic.source;
         let metadata = origin.sources().metadata();
-        ids.get(metadata[origin.index()].path.as_ref()?)
+        ids.get(metadata.get(origin.index())?.path.as_ref()?)
     });
     let source_id = mapped
         .map(String::as_str)

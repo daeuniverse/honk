@@ -147,9 +147,7 @@ impl SourceStore {
         if let Self::Db(db) = self {
             let pending = db.stage(candidate, principal, db::Origin::Write)?;
             recheck()?;
-            for (pin, _, _) in &pins {
-                pin.recheck()?;
-            }
+            pins.iter().try_for_each(|(pin, _, _)| pin.recheck())?;
             return Ok(Committed::Pending(pending));
         }
         let mut staged =
@@ -169,13 +167,10 @@ impl SourceStore {
         while let Some(next) = staged.pop_front() {
             let result = next.replace(|| {
                 recheck()?;
-                for file in &staged {
-                    file.recheck()?;
-                }
-                for file in &installed {
-                    file.recheck()?;
-                }
-                Ok(())
+                staged
+                    .iter()
+                    .try_for_each(super::config_write::StagedFile::recheck)?;
+                installed.iter().try_for_each(SourceFile::recheck)
             });
             match result {
                 Ok(file) if file.durability_confirmed => installed.push(file.file),
@@ -190,9 +185,10 @@ impl SourceStore {
                 Err(_) => return Err(WriteError::PartialReplacement),
             }
         }
-        for file in installed {
-            file.recheck().map_err(|_| WriteError::PartialReplacement)?;
-        }
+        installed
+            .iter()
+            .try_for_each(SourceFile::recheck)
+            .map_err(|_| WriteError::PartialReplacement)?;
         Ok(Committed::Written)
     }
 

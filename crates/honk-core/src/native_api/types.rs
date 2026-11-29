@@ -204,6 +204,10 @@ impl ApiError {
         self
     }
 
+    pub(super) fn reason(&self) -> Option<WriteRefusal> {
+        self.reason
+    }
+
     pub(crate) fn message(&self) -> &'static str {
         self.error.message
     }
@@ -344,8 +348,10 @@ pub(super) struct TrafficBytes {
 #[derive(Clone, Serialize)]
 pub(super) struct TrafficRates {
     pub(super) window_seconds: f64,
-    pub(super) upload_bytes_per_second: Option<String>,
-    pub(super) download_bytes_per_second: Option<String>,
+    #[serde(serialize_with = "super::telemetry::decimal_rate")]
+    pub(super) upload_bytes_per_second: Option<u64>,
+    #[serde(serialize_with = "super::telemetry::decimal_rate")]
+    pub(super) download_bytes_per_second: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -476,19 +482,22 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     let config = &state.observation.configuration;
     let telemetry = &state.observation.telemetry;
     let kinds = super::events::kind_names();
-    let active_config = state.config.read().await;
-    let mut providers = state
-        .observation
-        .providers
-        .capability(&active_config.assets);
-    if let Some(ua) = providers
-        .pointer_mut("/create_options/user_agent")
-        .and_then(|value| value.as_str().map(str::to_owned))
-    {
-        let secrets = config.secrets_with(&active_config);
-        providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
-    }
-    drop(active_config);
+    let (mut providers, dns_rules) = {
+        let active_config = state.config.read().await;
+        let mut providers = state
+            .observation
+            .providers
+            .capability(&active_config.assets);
+        if let Some(ua) = providers
+            .pointer_mut("/create_options/user_agent")
+            .and_then(|value| value.as_str().map(str::to_owned))
+        {
+            let secrets = config.secrets_with(&active_config);
+            providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
+        }
+        let dns_rules = super::dns::rules_capability(&active_config.dns.routing);
+        (providers, dns_rules)
+    };
     providers["can_manage"] = json!(config.can_manage());
     providers["create_unfetched"] = json!(true);
     let geodata = super::geodata::capability(state).await;
@@ -499,7 +508,6 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             super::routing::rules_capability(&router),
         )
     };
-    let dns_rules = super::dns::rules_capability(&state.config.read().await.dns.routing);
     let revisions = config.revisions_capability();
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),

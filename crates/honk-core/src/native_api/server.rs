@@ -48,7 +48,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                     let up = up.checked_sub(old_up)?;
                     let down = down.checked_sub(old_down)?;
                     if elapsed.is_zero() { return None; }
-                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok().map(|value| value.to_string());
+                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok();
                     Some(TrafficRates { window_seconds: elapsed.as_secs_f64(), upload_bytes_per_second: rate(up), download_bytes_per_second: rate(down) })
                 });
                 let (mut tcp, mut udp) = (0u64, 0u64);

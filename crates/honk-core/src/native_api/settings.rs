@@ -1,7 +1,6 @@
 //! One transition owner for runtime-only native recorder settings.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::subscription::SubscriptionSettings;
 use tokio::time::{Duration, Instant};
@@ -584,9 +583,10 @@ pub(super) async fn get(
 }
 
 fn with_stored_settings(state: &NativeState, mut value: Value, active: &Config) -> Value {
-    if state.subscription_db.is_some() {
-        let flag = state.observation.providers.auto_update.read();
-        value["subscriptions"] = json!({"auto_update": flag.as_ref().expect("subscription settings loaded").load(Ordering::Acquire)});
+    if state.subscription_db.is_some()
+        && let Some(auto_update) = state.observation.providers.auto_update()
+    {
+        value["subscriptions"] = json!({"auto_update": auto_update});
     }
     if let Some(sources) = state.geodata.as_ref() {
         let secrets = state.observation.configuration.secrets_with(active);
@@ -640,13 +640,7 @@ pub(super) async fn patch(
             let mut patch = super::geodata::SourcesPatch::parse(patch, || invalid(id))?;
             let groups = state.observation.core.catalog.snapshot();
             let current = patch.as_mut().is_none_or(|patch| {
-                patch.resolve_group(|id| {
-                    groups
-                        .groups
-                        .iter()
-                        .find(|(_, group_id)| group_id.as_str() == id)
-                        .map(|(name, _)| name.clone())
-                })
+                patch.resolve_group(|id| groups.group_name(id).map(str::to_owned))
             });
             Ok((patch, current))
         })
@@ -723,31 +717,19 @@ pub(super) async fn patch(
                     error
                 }
             })?;
-            owner
-                .providers
-                .auto_update
-                .read()
-                .as_ref()
-                .expect("subscription settings loaded")
-                .store(patch.auto_update, Ordering::Release);
+            owner.providers.set_auto_update(patch.auto_update);
         }
         match staged {
             Some(patch) => owner
                 .settings
                 .land(&owner, &config, patch, &request_id)
-                .map_err(|error| {
-                    let mut details = json!({});
-                    if geodata_stored {
-                        details["geodata_stored"] = json!(true);
-                    }
-                    if subscriptions_stored {
-                        details["subscriptions_stored"] = json!(true);
-                    }
-                    if geodata_stored || subscriptions_stored {
-                        error.with_details(details)
-                    } else {
-                        error
-                    }
+                .map_err(|error| match (geodata_stored, subscriptions_stored) {
+                    (false, false) => error,
+                    (true, false) => error.with_details(json!({"geodata_stored": true})),
+                    (false, true) => error.with_details(json!({"subscriptions_stored": true})),
+                    (true, true) => error.with_details(
+                        json!({"geodata_stored": true, "subscriptions_stored": true}),
+                    ),
                 }),
             None => Ok(owner.settings.snapshot()),
         }

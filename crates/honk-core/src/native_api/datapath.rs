@@ -138,104 +138,102 @@ pub(super) fn summary(
     instance: &str,
     healthy: bool,
 ) -> DatapathSummary {
-    let kind = match observation.kind {
-        DatapathKind::Real => "ebpf",
-        DatapathKind::Mock => "mock",
-        DatapathKind::PacketUserspace => "userspace",
-        DatapathKind::Unknown => "unknown",
-    };
-    if observation.kind == DatapathKind::PacketUserspace {
-        let state = if !healthy || !observation.errors.is_empty() {
-            "degraded"
-        } else if observation.admission == Some(false) {
-            "disabled"
-        } else if observation.admission == Some(true)
-            && observation.routing == DatapathCheck::Verified
-            && observation.routing_generation.is_some()
-        {
-            "active"
-        } else {
-            "unknown"
-        };
-        return DatapathSummary {
-            kind,
-            state,
-            visibility: "partial",
-            ebpf: None,
-        };
-    }
-    if observation.kind != DatapathKind::Real {
-        return DatapathSummary {
-            kind,
-            state: if observation.kind == DatapathKind::Mock {
-                "disabled"
-            } else {
-                "unknown"
-            },
+    match observation.kind {
+        DatapathKind::Mock => DatapathSummary {
+            kind: "mock",
+            state: "disabled",
             visibility: "none",
             ebpf: None,
-        };
-    }
-    let verified = healthy
-        && observation.programs == DatapathCheck::Verified
-        && observation.hooks == DatapathCheck::Verified
-        && observation.routing == DatapathCheck::Verified
-        && observation.routing_generation.is_some()
-        && observation.admission == Some(true)
-        && observation.listeners_published == Some(true)
-        && observation.conn_state_capacity.is_some()
-        && observation.errors.is_empty();
-    let state = if !healthy || !observation.errors.is_empty() {
-        "degraded"
-    } else if observation.programs == DatapathCheck::Absent
-        || observation.hooks == DatapathCheck::Absent
-    {
-        "detached"
-    } else if observation.admission == Some(false) {
-        "disabled"
-    } else if verified {
-        "active"
-    } else {
-        "unknown"
-    };
-    DatapathSummary {
-        kind,
-        state,
-        visibility: "partial",
-        ebpf: Some(EbpfSummary {
-            backend: "real",
-            programs: match observation.programs {
-                DatapathCheck::Verified => "loaded",
-                DatapathCheck::Absent => "not_loaded",
-                DatapathCheck::Error => "error",
-                DatapathCheck::Unknown => "unknown",
-            },
-            hooks: match observation.hooks {
-                DatapathCheck::Verified => "attached",
-                DatapathCheck::Absent => "detached",
-                _ if observation
-                    .attachments
-                    .iter()
-                    .any(|attachment| attachment.state == DatapathCheck::Absent) =>
-                {
-                    "partially_attached"
-                }
-                _ => "unknown",
-            },
-            routing: RoutingSummary::observed(observation, instance),
-            health: if verified {
-                "healthy"
-            } else if state == "degraded" {
+        },
+        DatapathKind::Unknown => DatapathSummary {
+            kind: "unknown",
+            state: "unknown",
+            visibility: "none",
+            ebpf: None,
+        },
+        DatapathKind::PacketUserspace => {
+            let state = if !healthy || !observation.errors.is_empty() {
                 "degraded"
+            } else if observation.admission == Some(false) {
+                "disabled"
+            } else if observation.admission == Some(true)
+                && observation.routing == DatapathCheck::Verified
+                && observation.routing_generation.is_some()
+            {
+                "active"
             } else {
                 "unknown"
-            },
-            last_error: observation
-                .errors
-                .last()
-                .map(|error| safe_error(*error).code),
-            checked_at: timestamp(observation.checked_at),
-        }),
+            };
+            DatapathSummary {
+                kind: "userspace",
+                state,
+                visibility: "partial",
+                ebpf: None,
+            }
+        }
+        DatapathKind::Real => {
+            let verified = healthy
+                && observation.programs == DatapathCheck::Verified
+                && observation.hooks == DatapathCheck::Verified
+                && observation.routing == DatapathCheck::Verified
+                && observation.routing_generation.is_some()
+                && observation.admission == Some(true)
+                && observation.listeners_published == Some(true)
+                && observation.conn_state_capacity.is_some()
+                && observation.errors.is_empty();
+            let state = if !healthy || !observation.errors.is_empty() {
+                "degraded"
+            } else if observation.programs == DatapathCheck::Absent
+                || observation.hooks == DatapathCheck::Absent
+            {
+                "detached"
+            } else if observation.admission == Some(false) {
+                "disabled"
+            } else if verified {
+                "active"
+            } else {
+                "unknown"
+            };
+            DatapathSummary {
+                kind: "ebpf",
+                state,
+                visibility: "partial",
+                ebpf: Some(EbpfSummary {
+                    backend: "real",
+                    programs: match observation.programs {
+                        DatapathCheck::Verified => "loaded",
+                        DatapathCheck::Absent => "not_loaded",
+                        DatapathCheck::Error => "error",
+                        DatapathCheck::Unknown => "unknown",
+                    },
+                    hooks: match observation.hooks {
+                        DatapathCheck::Verified => "attached",
+                        DatapathCheck::Absent => "detached",
+                        _ if observation
+                            .attachments
+                            .iter()
+                            .any(|attachment| attachment.state == DatapathCheck::Absent) =>
+                        {
+                            "partially_attached"
+                        }
+                        _ => "unknown",
+                    },
+                    routing: RoutingSummary::observed(observation, instance),
+                    health: if verified {
+                        "healthy"
+                    } else if state == "degraded" {
+                        "degraded"
+                    } else {
+                        "unknown"
+                    },
+                    last_error: observation
+                        .errors
+                        .last()
+                        .map(|error| safe_error(*error).code),
+                    checked_at: timestamp(observation.checked_at),
+                }),
+            }
+        }
     }
 }
 

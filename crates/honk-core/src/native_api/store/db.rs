@@ -270,16 +270,17 @@ impl DbStore {
         let rows = statement
             .query_map([i64::MIN, i64::MAX], RevisionInfo::read)
             .map_err(sql)?;
-        let mut revisions = Vec::new();
-        for row in rows {
-            let (mut info, sources) = row.map_err(sql)?;
-            let sources = checked_sources(&sources, &info.content_sha256, info.bytes)?;
-            info.sources = sources
-                .into_iter()
-                .map(|source| (source.name, source.sha256))
-                .collect();
-            revisions.push(info);
-        }
+        let revisions = rows
+            .map(|row| {
+                let (mut info, sources) = row.map_err(sql)?;
+                let sources = checked_sources(&sources, &info.content_sha256, info.bytes)?;
+                info.sources = sources
+                    .into_iter()
+                    .map(|source| (source.name, source.sha256))
+                    .collect();
+                Ok(info)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         Ok((active, revisions))
     }
 
@@ -771,19 +772,19 @@ fn revision_detail(
     connection: &Connection,
     number: i64,
 ) -> Result<Option<(RevisionInfo, Vec<StoredSource>)>, StoreError> {
-    let Some((mut info, text)) = connection
+    connection
         .query_row(REVISION_ROWS, [number, number], RevisionInfo::read)
         .optional()
         .map_err(sql)?
-    else {
-        return Ok(None);
-    };
-    let files = checked_sources(&text, &info.content_sha256, info.bytes)?;
-    info.sources = files
-        .iter()
-        .map(|file| (file.name.clone(), file.sha256.clone()))
-        .collect();
-    Ok(Some((info, files)))
+        .map(|(mut info, text)| {
+            let files = checked_sources(&text, &info.content_sha256, info.bytes)?;
+            info.sources = files
+                .iter()
+                .map(|file| (file.name.clone(), file.sha256.clone()))
+                .collect();
+            Ok((info, files))
+        })
+        .transpose()
 }
 
 fn revision(

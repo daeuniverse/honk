@@ -154,11 +154,14 @@ impl Worker {
                     .await;
                 let _ = response.send(result);
             }
-            Work::GroupPatch { patch, reservation } => {
+            Work::GroupPatch {
+                patch,
+                catalog,
+                reservation,
+            } => {
                 let id = reservation.id.clone();
                 let group_id = patch.id.clone();
                 let revision = patch.revision.clone();
-                let catalog = Arc::clone(&patch.catalog);
                 match self
                     .prepare_group_patch(*patch, &reservation.principal)
                     .await

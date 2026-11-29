@@ -1,6 +1,6 @@
 //! Source-owned restricted RFC 6902 group edits; selection remains runtime state.
 
-use crate::observe::catalog::{Catalog, CatalogIdentity};
+use crate::observe::catalog::CatalogIdentity;
 use axum::{
     extract::Request,
     http::StatusCode,
@@ -25,49 +25,91 @@ use super::{
 
 pub(super) const MAX_PATCH_OPERATIONS: usize = 32;
 
-/// Patchable settings: wire field name, JSON pointer and source edit, indexed by the constants below.
-pub(super) const FIELDS: [(&str, &str, Option<GroupField>); 10] = [
-    ("policy", "/policy", Some(GroupField::Policy)),
-    (
-        "default_member_id",
-        "/config/default_member_id",
-        Some(GroupField::Default),
-    ),
-    (
-        "final_outbound",
-        "/config/final_outbound",
-        Some(GroupField::Final),
-    ),
-    (
-        "tolerance",
-        "/config/tolerance",
-        Some(GroupField::Tolerance),
-    ),
-    (
-        "idle_timeout",
-        "/config/idle_timeout",
-        Some(GroupField::IdleTimeout),
-    ),
-    (
-        "interrupt_connections",
-        "/config/interrupt_connections",
-        Some(GroupField::InterruptConnections),
-    ),
-    ("check_url", "/config/check_url", Some(GroupField::CheckUrl)),
-    ("exit", "/config/exit", Some(GroupField::Exit)),
-    ("name", "/name", None),
-    ("member_ids", "/config/member_ids", None),
-];
-const POLICY: usize = 0;
-const DEFAULT: usize = 1;
-const FINAL: usize = 2;
-const TOLERANCE: usize = 3;
-const IDLE_TIMEOUT: usize = 4;
-const INTERRUPT: usize = 5;
-const CHECK_URL: usize = 6;
-const EXIT: usize = 7;
-const NAME: usize = 8;
-const MEMBERS: usize = 9;
+/// Patchable group settings, their wire names, JSON pointers and source edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum PatchField {
+    Policy = 0,
+    Default = 1,
+    Final = 2,
+    Tolerance = 3,
+    IdleTimeout = 4,
+    Interrupt = 5,
+    CheckUrl = 6,
+    Exit = 7,
+    Name = 8,
+    Members = 9,
+}
+
+impl PatchField {
+    pub(super) const ALL: [Self; 10] = [
+        Self::Policy,
+        Self::Default,
+        Self::Final,
+        Self::Tolerance,
+        Self::IdleTimeout,
+        Self::Interrupt,
+        Self::CheckUrl,
+        Self::Exit,
+        Self::Name,
+        Self::Members,
+    ];
+
+    pub(super) const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::Default => "default_member_id",
+            Self::Final => "final_outbound",
+            Self::Tolerance => "tolerance",
+            Self::IdleTimeout => "idle_timeout",
+            Self::Interrupt => "interrupt_connections",
+            Self::CheckUrl => "check_url",
+            Self::Exit => "exit",
+            Self::Name => "name",
+            Self::Members => "member_ids",
+        }
+    }
+
+    const fn pointer(self) -> &'static str {
+        match self {
+            Self::Policy => "/policy",
+            Self::Default => "/config/default_member_id",
+            Self::Final => "/config/final_outbound",
+            Self::Tolerance => "/config/tolerance",
+            Self::IdleTimeout => "/config/idle_timeout",
+            Self::Interrupt => "/config/interrupt_connections",
+            Self::CheckUrl => "/config/check_url",
+            Self::Exit => "/config/exit",
+            Self::Name => "/name",
+            Self::Members => "/config/member_ids",
+        }
+    }
+
+    const fn source_field(self) -> Option<GroupField> {
+        match self {
+            Self::Policy => Some(GroupField::Policy),
+            Self::Default => Some(GroupField::Default),
+            Self::Final => Some(GroupField::Final),
+            Self::Tolerance => Some(GroupField::Tolerance),
+            Self::IdleTimeout => Some(GroupField::IdleTimeout),
+            Self::Interrupt => Some(GroupField::InterruptConnections),
+            Self::CheckUrl => Some(GroupField::CheckUrl),
+            Self::Exit => Some(GroupField::Exit),
+            Self::Name | Self::Members => None,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    fn from_pointer(pointer: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|field| field.pointer() == pointer)
+    }
+}
+
 const MAX_CHECK_URL_BYTES: usize = 2048;
 
 pub(super) struct GroupPatch {
@@ -79,8 +121,7 @@ pub(super) struct GroupPatch {
     members: Vec<(String, String)>,
     active: Arc<Config>,
     identity: Arc<CatalogIdentity>,
-    pub(super) catalog: Arc<Catalog>,
-    operations: Result<Vec<(usize, PatchOp)>, ApiError>,
+    operations: Result<Vec<(PatchField, PatchOp)>, ApiError>,
 }
 
 #[derive(Debug)]
@@ -141,17 +182,17 @@ impl StaticMembers<'_> {
                 })
         });
         if actual_default.as_ref() != self.default.as_ref().map(|(key, _)| key) {
-            return Err(unsupported_value(DEFAULT));
+            return Err(unsupported_value(PatchField::Default));
         }
         Ok(())
     }
 }
 
 pub(super) fn member_error() -> ApiError {
-    unsupported_value(MEMBERS)
+    unsupported_value(PatchField::Members)
 }
 pub(super) fn rename_error() -> ApiError {
-    unsupported_value(NAME)
+    unsupported_value(PatchField::Name)
 }
 pub(super) fn protected_reference() -> ApiError {
     unsupported(
@@ -190,35 +231,35 @@ fn unsupported(message: &'static str, details: Value) -> ApiError {
     .with_details(details)
 }
 
-fn unsupported_value(index: usize) -> ApiError {
+fn unsupported_value(field: PatchField) -> ApiError {
     unsupported(
         "Group patch value is unsupported",
-        json!({"field": FIELDS[index].0}),
+        json!({"field": field.wire_name()}),
     )
 }
 
 fn tolerance_not_urltest() -> ApiError {
     unsupported(
         "Group tolerance applies only to URLTest groups",
-        json!({"field": FIELDS[TOLERANCE].0}),
+        json!({"field": PatchField::Tolerance.wire_name()}),
     )
 }
 
-/// The index of the supported path held by the operation's `key` pointer.
-fn field(operation: &serde_json::Map<String, Value>, key: &'static str) -> Result<usize, ApiError> {
+/// The supported field named by the operation's `key` pointer.
+fn field(
+    operation: &serde_json::Map<String, Value>,
+    key: &'static str,
+) -> Result<PatchField, ApiError> {
     let pointer = operation
         .get(key)
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    FIELDS
-        .iter()
-        .position(|(_, path, _)| *path == pointer)
-        .ok_or_else(|| {
-            unsupported(
-                "Group patch path is unsupported",
-                json!({"field": key, "allowed": FIELDS.map(|(_, path, _)| path)}),
-            )
-        })
+    PatchField::from_pointer(pointer).ok_or_else(|| {
+        unsupported(
+            "Group patch path is unsupported",
+            json!({"field": key, "allowed": PatchField::ALL.map(PatchField::pointer)}),
+        )
+    })
 }
 
 fn integer(value: &Value) -> Option<u64> {
@@ -238,9 +279,9 @@ fn integer(value: &Value) -> Option<u64> {
 }
 
 /// The stored form of a supported value, as GET reports it.
-fn normalized(index: usize, value: &Value) -> Option<Value> {
-    let valid = match index {
-        POLICY => value.as_object().is_some_and(|policy| {
+fn normalized(field: PatchField, value: &Value) -> Option<Value> {
+    let valid = match field {
+        PatchField::Policy => value.as_object().is_some_and(|policy| {
             policy.len() == 2
                 && policy
                     .get("kind")
@@ -250,10 +291,10 @@ fn normalized(index: usize, value: &Value) -> Option<Value> {
                             && policy.get("native").and_then(Value::as_str) == Some(kind)
                     })
         }),
-        NAME => value
+        PatchField::Name => value
             .as_str()
             .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_control)),
-        MEMBERS => value.as_array().is_some_and(|ids| {
+        PatchField::Members => value.as_array().is_some_and(|ids| {
             let mut unique = HashSet::with_capacity(ids.len());
             !ids.is_empty()
                 && ids.iter().all(|v| {
@@ -261,20 +302,23 @@ fn normalized(index: usize, value: &Value) -> Option<Value> {
                         .is_some_and(|id| !id.is_empty() && unique.insert(id))
                 })
         }),
-        DEFAULT | FINAL => value.is_null() || value.as_str().is_some_and(|value| !value.is_empty()),
-        EXIT => {
+        PatchField::Default | PatchField::Final => {
+            value.is_null() || value.as_str().is_some_and(|value| !value.is_empty())
+        }
+        PatchField::Exit => {
             value.is_null()
                 || value
                     .as_str()
                     .is_some_and(|name| !name.is_empty() && !name.chars().any(char::is_control))
         }
-        TOLERANCE | IDLE_TIMEOUT if !value.is_null() => return integer(value).map(Value::from),
-        INTERRUPT => value.is_null() || value.is_boolean(),
-        CHECK_URL if !value.is_null() => {
+        PatchField::Tolerance | PatchField::IdleTimeout if !value.is_null() => {
+            return integer(value).map(Value::from);
+        }
+        PatchField::Interrupt => value.is_null() || value.is_boolean(),
+        PatchField::CheckUrl if !value.is_null() => {
             return value.as_str().and_then(check_url).map(Value::from);
         }
-        TOLERANCE | IDLE_TIMEOUT | CHECK_URL => true,
-        _ => false,
+        PatchField::Tolerance | PatchField::IdleTimeout | PatchField::CheckUrl => true,
     };
     valid.then(|| value.clone())
 }
@@ -305,14 +349,14 @@ enum PatchOp {
     Replace(Value),
     Test(Value),
     Remove,
-    Copy(usize),
-    Move(usize),
+    Copy(PatchField),
+    Move(PatchField),
 }
 
 /// The body checks that precede the `If-Match` comparison: a non-empty array
 /// within the operation limit whose operations name a known `op`, their
 /// required members and supported paths.
-fn operation_list(value: Value) -> Result<Vec<(usize, PatchOp)>, ApiError> {
+fn operation_list(value: Value) -> Result<Vec<(PatchField, PatchOp)>, ApiError> {
     let Value::Array(operations) = value else {
         return Err(invalid());
     };
@@ -424,9 +468,37 @@ impl GroupPatch {
             members.filters.push(filter);
         }
         if default.is_some() && members.default.is_none() {
-            return Err(unsupported_value(DEFAULT));
+            return Err(unsupported_value(PatchField::Default));
         }
         Ok(members)
+    }
+
+    fn resolve_default_member(&self, value: &Value) -> Result<String, ApiError> {
+        let id = value.as_str().ok_or_else(invalid)?;
+        let (_, name) = self
+            .members
+            .iter()
+            .find(|(member, _)| member == id)
+            .ok_or_else(|| {
+                unsupported(
+                    "Group default member is not a direct member",
+                    json!({"field": PatchField::Default.wire_name()}),
+                )
+            })?;
+        // Dae defaults are names: reject identities shadowed by an earlier same-name member.
+        if self
+            .members
+            .iter()
+            .find(|(_, member)| member == name)
+            .map(|(member, _)| member.as_str())
+            != Some(id)
+        {
+            return Err(unsupported(
+                "Group default member shares its name with an earlier member",
+                json!({"field": PatchField::Default.wire_name()}),
+            ));
+        }
+        Ok(name.clone())
     }
 
     pub(super) fn changes(&self) -> Result<GroupChanges<'_>, ApiError> {
@@ -457,14 +529,16 @@ impl GroupPatch {
         let mut values = initial.clone().map(Some);
         let operations = self.operations.as_ref().map_err(Clone::clone)?;
         let mut materialize = false;
-        let rejected = |op: &PatchOp, path: usize| {
+        let rejected = |op: &PatchOp, path: PatchField| {
             // Without a policy write the group cannot become URLTest, so any
             // tolerance write fails on the policy rule whatever its value.
             let never_urltest = || {
-                initial[POLICY]["kind"] != "urltest"
-                    && !operations.iter().any(|(path, _)| *path == POLICY)
+                initial[PatchField::Policy.index()]["kind"] != "urltest"
+                    && !operations
+                        .iter()
+                        .any(|(path, _)| *path == PatchField::Policy)
             };
-            if path == TOLERANCE && !matches!(op, PatchOp::Test(_)) && never_urltest() {
+            if path == PatchField::Tolerance && !matches!(op, PatchOp::Test(_)) && never_urltest() {
                 tolerance_not_urltest()
             } else {
                 unsupported_value(path)
@@ -472,15 +546,15 @@ impl GroupPatch {
         };
         for (path, op) in operations {
             let path = *path;
-            materialize |= path == MEMBERS && !matches!(op, PatchOp::Test(_));
+            materialize |= path == PatchField::Members && !matches!(op, PatchOp::Test(_));
             match op {
                 PatchOp::Add(value) | PatchOp::Replace(value) | PatchOp::Test(value) => {
                     let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
-                    if !matches!(op, PatchOp::Add(_)) && values[path].is_none() {
+                    if !matches!(op, PatchOp::Add(_)) && values[path.index()].is_none() {
                         return Err(invalid());
                     }
                     if matches!(op, PatchOp::Test(_)) {
-                        if values[path].as_ref() != Some(&value) {
+                        if values[path.index()].as_ref() != Some(&value) {
                             return Err(ApiError::new(
                                 StatusCode::CONFLICT,
                                 ErrorCode::StateConflict,
@@ -489,14 +563,14 @@ impl GroupPatch {
                             ));
                         }
                     } else {
-                        values[path] = Some(value);
+                        values[path.index()] = Some(value);
                     }
                 }
                 PatchOp::Remove => {
-                    if matches!(path, NAME | MEMBERS) {
+                    if matches!(path, PatchField::Name | PatchField::Members) {
                         return Err(unsupported_value(path));
                     }
-                    if values[path].take().is_none() {
+                    if values[path.index()].take().is_none() {
                         return Err(invalid());
                     }
                 }
@@ -504,31 +578,33 @@ impl GroupPatch {
                     let from = *from;
                     if matches!(op, PatchOp::Move(_))
                         && from != path
-                        && matches!(from, NAME | MEMBERS)
+                        && matches!(from, PatchField::Name | PatchField::Members)
                     {
                         return Err(unsupported_value(from));
                     }
-                    let value = values[from].as_ref().ok_or_else(invalid)?;
+                    let value = values[from.index()].as_ref().ok_or_else(invalid)?;
                     let value = normalized(path, value).ok_or_else(|| rejected(op, path))?;
                     if matches!(op, PatchOp::Move(_)) {
-                        values[from] = None;
+                        values[from.index()] = None;
                     }
-                    values[path] = Some(value);
+                    values[path.index()] = Some(value);
                 }
             }
         }
-        let urltest = values[POLICY]
+        let urltest = values[PatchField::Policy.index()]
             .as_ref()
             .and_then(|policy| policy["kind"].as_str())
             == Some("urltest");
         if !urltest
-            && values[TOLERANCE]
+            && values[PatchField::Tolerance.index()]
                 .as_ref()
-                .is_some_and(|value| !value.is_null() && *value != initial[TOLERANCE])
+                .is_some_and(|value| {
+                    !value.is_null() && *value != initial[PatchField::Tolerance.index()]
+                })
         {
             return Err(tolerance_not_urltest());
         }
-        let final_name = values[NAME]
+        let final_name = values[PatchField::Name.index()]
             .as_ref()
             .and_then(Value::as_str)
             .ok_or_else(rename_error)?;
@@ -545,71 +621,49 @@ impl GroupPatch {
         let members = if materialize {
             Some(
                 self.static_members(
-                    values[MEMBERS]
+                    values[PatchField::Members.index()]
                         .as_ref()
                         .and_then(Value::as_array)
                         .ok_or_else(member_error)?,
-                    values[DEFAULT].as_ref().and_then(Value::as_str),
+                    values[PatchField::Default.index()]
+                        .as_ref()
+                        .and_then(Value::as_str),
                 )?,
             )
         } else {
             None
         };
-        let mut changes = Vec::new();
-        for (index, value) in values.iter().enumerate() {
-            let Some(field) = FIELDS[index].2 else {
-                continue;
-            };
-            if value.as_ref() == Some(&initial[index]) {
-                continue;
-            }
-            let value = match value.as_ref().filter(|value| !value.is_null()) {
-                None => None,
-                Some(value) if index == POLICY => {
-                    Some(value["kind"].as_str().ok_or_else(invalid)?.to_owned())
+        let fields = PatchField::ALL
+            .into_iter()
+            .filter_map(|patch_field| {
+                let source_field = patch_field.source_field()?;
+                let index = patch_field.index();
+                let value = &values[index];
+                if value.as_ref() == Some(&initial[index]) {
+                    return None;
                 }
-                Some(_) if index == DEFAULT && members.is_some() => members
-                    .as_ref()
-                    .and_then(|m| m.default.as_ref())
-                    .map(|(_, name)| name.clone()),
-                Some(value) if index == DEFAULT => {
-                    let id = value.as_str().ok_or_else(invalid)?;
-                    let (_, name) = self
-                        .members
-                        .iter()
-                        .find(|(member, _)| member == id)
-                        .ok_or_else(|| {
-                            unsupported(
-                                "Group default member is not a direct member",
-                                json!({"field": FIELDS[DEFAULT].0}),
-                            )
-                        })?;
-                    // Dae defaults are names: reject identities shadowed by an earlier same-name member.
-                    if self
-                        .members
-                        .iter()
-                        .find(|(_, member)| member == name)
-                        .map(|(member, _)| member.as_str())
-                        != Some(id)
-                    {
-                        return Err(unsupported(
-                            "Group default member shares its name with an earlier member",
-                            json!({"field": FIELDS[DEFAULT].0}),
-                        ));
-                    }
-                    Some(name.clone())
-                }
-                Some(value) => Some(
-                    value
+                let mapped = match value.as_ref().filter(|value| !value.is_null()) {
+                    None => Ok(None),
+                    Some(value) if patch_field == PatchField::Policy => value["kind"]
                         .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string()),
-                ),
-            };
-            changes.push((field, value));
-        }
+                        .map(|kind| Some(kind.to_owned()))
+                        .ok_or_else(invalid),
+                    Some(value) if patch_field == PatchField::Default => match &members {
+                        Some(members) => Ok(members.default.as_ref().map(|(_, name)| name.clone())),
+                        None => self.resolve_default_member(value).map(Some),
+                    },
+                    Some(value) => Ok(Some(
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string()),
+                    )),
+                };
+                Some(mapped.map(|value| (source_field, value)))
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
         Ok(GroupChanges {
-            fields: changes,
+            fields,
             rename,
             members,
         })
@@ -669,19 +723,14 @@ pub(super) async fn patch(
         let captured = async {
             let config = state.config.read().await;
             let identity = state.observation.core.catalog.snapshot();
-            let name = identity
-                .groups
-                .iter()
-                .find(|(_, value)| value.as_str() == group_id)
-                .map(|(name, _)| name)
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::NOT_FOUND,
-                        ErrorCode::ResourceNotFound,
-                        "Group was not found",
-                        None,
-                    )
-                })?;
+            let name = identity.group_name(group_id).ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    ErrorCode::ResourceNotFound,
+                    "Group was not found",
+                    None,
+                )
+            })?;
             let manager = state.group_manager.read().clone();
             let group = manager.group(name).ok_or_else(invalid)?.clone();
             let members = manager
@@ -694,22 +743,26 @@ pub(super) async fn patch(
                         .map(|id| (id.clone(), group.name.clone())),
                 })
                 .collect();
+            let name = name.to_owned();
             Ok::<_, ApiError>(GroupPatch {
                 id: group_id.to_owned(),
-                name: name.clone(),
+                name,
                 revision: service.sources.revision().ok_or_else(invalid)?,
                 expected,
                 group,
                 members,
                 active: Arc::clone(&config),
                 identity,
-                catalog: Arc::clone(&state.observation.core.catalog),
                 operations: operation_list(operations),
             })
         }
         .await;
         match captured {
-            Ok(patch) => service.enqueue_group_patch(patch, reservation)?,
+            Ok(patch) => service.enqueue_group_patch(
+                patch,
+                Arc::clone(&state.observation.core.catalog),
+                reservation,
+            )?,
             Err(error) => {
                 state.observation.operations.reject(&reservation.id, error);
             }
@@ -843,10 +896,11 @@ impl From<NetworkChoice> for honk_outbound::group::SelectorNetworks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::observe::catalog::Catalog;
 
     fn request(operations: Value) -> GroupPatch {
         let active = Arc::new(Config::default());
-        let catalog = Arc::new(Catalog::new(&active));
+        let catalog = Catalog::new(&active);
         GroupPatch {
             id: "group".into(),
             name: "G".into(),
@@ -863,7 +917,6 @@ mod tests {
             members: vec![("node".into(), "A".into())],
             active,
             identity: catalog.snapshot(),
-            catalog,
             operations: operation_list(operations),
         }
     }
@@ -938,7 +991,8 @@ mod tests {
             ("first".into(), "PRIVATE".into()),
             ("second".into(), "PRIVATE".into()),
         ];
-        let allowed = |field| json!({"field":field,"allowed":FIELDS.map(|(_, path, _)| path)});
+        let allowed =
+            |field| json!({"field":field,"allowed":PatchField::ALL.map(PatchField::pointer)});
         for (patch, message, details) in [
             (
                 request(json!([{"op":"replace","path":"/config/PRIVATE","value":1}])),

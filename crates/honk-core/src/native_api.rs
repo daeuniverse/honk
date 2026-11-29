@@ -145,9 +145,10 @@ impl NativeState {
                 );
             }
         }
+        let state_db = control.state_db();
         // Password mode needs its record before the listener answers anything.
         let auth = if settings.password_auth {
-            let db = control.state_db();
+            let db = state_db.clone();
             Some(Arc::new(
                 tokio::task::spawn_blocking(move || {
                     let db = match db {
@@ -171,17 +172,15 @@ impl NativeState {
         } else {
             None
         };
-        let subscription_db = control.state_db();
-        if subscription_db.is_some() && observation.providers.auto_update.read().is_none() {
+        let subscription_db = state_db.clone();
+        if let Some(db) = subscription_db.as_ref()
+            && !observation.providers.has_auto_update()
+        {
             let flag =
-                crate::subscription::SubscriptionSettings::load(subscription_db.clone()).await?;
-            observation
-                .providers
-                .auto_update
-                .write()
-                .get_or_insert(flag);
+                crate::subscription::SubscriptionSettings::load(Some(Arc::clone(db))).await?;
+            observation.providers.init_auto_update(flag);
         }
-        let geodata = match control.state_db() {
+        let geodata = match state_db.clone() {
             Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
                 Ok(sources) => Some(Arc::new(sources)),
                 Err(error @ geodata::SourcesError::ScheduleUnavailable) => return Err(error.into()),
@@ -195,7 +194,7 @@ impl NativeState {
             },
             None => None,
         };
-        let cache = match (control.state_db(), control.cache_db()) {
+        let cache = match (state_db, control.cache_db()) {
             (Some(_), Some(cache)) => Some(cache),
             (Some(db), None) => {
                 match tokio::task::spawn_blocking(move || crate::state::cache::CacheDb::open(db))

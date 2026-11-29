@@ -67,6 +67,13 @@ pub(crate) type DnsRow = (String, u64, Vec<u8>);
 #[cfg(feature = "native-api")]
 pub(crate) type UsageHours = std::collections::BTreeMap<i64, (u64, u64)>;
 
+#[cfg(feature = "native-api")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageFlushMode {
+    NonBlocking,
+    Blocking,
+}
+
 /// What became of a DNS batch that did not fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DnsWrite {
@@ -708,12 +715,12 @@ impl CacheDb {
         &self,
         rows: Arc<UsageHours>,
         cutoff: i64,
-        wait: bool,
+        mode: UsageFlushMode,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), CacheDbError>>, CacheDbError> {
         let (ack, result) = tokio::sync::oneshot::channel();
         match self.writer.try_send(Write::Usage(rows, cutoff, ack)) {
             Ok(()) => {}
-            Err(mpsc::TrySendError::Full(work)) if wait => {
+            Err(mpsc::TrySendError::Full(work)) if mode == UsageFlushMode::Blocking => {
                 let writer = self.writer.clone();
                 tokio::task::spawn_blocking(move || {
                     let _ = writer.send(work);
