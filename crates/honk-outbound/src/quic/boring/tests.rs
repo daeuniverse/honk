@@ -1,6 +1,7 @@
 //! Interop: BoringSSL QUIC client ↔ rustls QUIC server (the same servers
 //! the protocol handlers are tested against).
 use super::*;
+use base64::Engine as _;
 use honk_config::node::Node;
 
 fn quic_node() -> Node {
@@ -10,7 +11,7 @@ fn quic_node() -> Node {
     }
 }
 
-fn skip_verify_node() -> Node {
+pub(super) fn skip_verify_node() -> Node {
     let mut node = quic_node();
     node.tls_mut().unwrap().skip_cert_verify = true;
     node
@@ -726,5 +727,3 @@ fn cross_impl_initial_keys_match_rustls() {
         assert_eq!(buf, original, "{name} HP roundtrip");
     }
 }
-
-use base64::Engine as _;
