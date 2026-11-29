@@ -78,7 +78,7 @@ pub enum ScoreTrialSource {
     Recovery,
 }
 
-/// Read-only evidence for the immediate member that represented this leaf in a verification decision.
+/// Read-only verification evidence for a candidate leaf and any immediate subgroups routing to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScoreMemberCoverage {
     pub node_id: Uuid,

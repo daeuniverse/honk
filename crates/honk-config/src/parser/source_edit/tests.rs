@@ -11,6 +11,18 @@ fn managed_source(content: &str) -> super::super::LoadedConfig {
     .unwrap()
 }
 
+fn edit_first_subscription(
+    loaded: &super::super::LoadedConfig,
+    edit: &SubscriptionEdit<'_>,
+) -> Result<Option<(String, crate::subscription::Subscription)>, SourceEditError> {
+    edit_subscription_source(
+        &loaded.sources[0],
+        &loaded.config.subscriptions[0],
+        &loaded.config.assets,
+        edit,
+    )
+}
+
 #[test]
 fn splices_keep_insertions_at_the_same_offset_in_request_order() {
     let mut edits = Splices::default();
@@ -44,14 +56,7 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
         update_interval: Some(0),
         cache: Some(false),
     };
-    let (output, target) = edit_subscription_source(
-        &loaded.sources[0],
-        &loaded.config.subscriptions[0],
-        &loaded.config.assets,
-        &edit,
-    )
-    .unwrap()
-    .unwrap();
+    let (output, target) = edit_first_subscription(&loaded, &edit).unwrap().unwrap();
     assert_eq!(target.user_agent.as_deref(), Some("inherited"));
     let expected = source
         .replace("old: {", "'new name': {")
@@ -64,10 +69,8 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
     assert_eq!(output, expected);
     let scalar = "subscription {\r\n  feed: 'https://a.test/'('agent:A')# keep\r\n}\r\n";
     let loaded = managed_source(scalar);
-    let (renamed, _) = edit_subscription_source(
-        &loaded.sources[0],
-        &loaded.config.subscriptions[0],
-        &loaded.config.assets,
+    let (renamed, _) = edit_first_subscription(
+        &loaded,
         &SubscriptionEdit {
             name: Some("renamed"),
             ..Default::default()
@@ -76,10 +79,8 @@ fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
     .unwrap()
     .unwrap();
     assert_eq!(renamed, scalar.replace("feed:", "renamed:"));
-    let (output, _) = edit_subscription_source(
-        &loaded.sources[0],
-        &loaded.config.subscriptions[0],
-        &loaded.config.assets,
+    let (output, _) = edit_first_subscription(
+        &loaded,
         &SubscriptionEdit {
             cache: Some(true),
             ..Default::default()
@@ -101,14 +102,12 @@ fn subscription_edits_require_unique_owned_declaration() {
     ] {
         let loaded = managed_source(text);
         assert!(
-            edit_subscription_source(
-                &loaded.sources[0],
-                &loaded.config.subscriptions[0],
-                &loaded.config.assets,
+            edit_first_subscription(
+                &loaded,
                 &SubscriptionEdit {
                     name: Some("updated"),
                     ..Default::default()
-                }
+                },
             )
             .is_err()
         );
@@ -129,14 +128,12 @@ fn subscription_edits_require_unique_owned_declaration() {
     )
     .unwrap();
     assert!(
-        edit_subscription_source(
-            &loaded.sources[0],
-            &loaded.config.subscriptions[0],
-            &loaded.config.assets,
+        edit_first_subscription(
+            &loaded,
             &SubscriptionEdit {
                 user_agent: Some(Some("ua")),
                 ..Default::default()
-            }
+            },
         )
         .unwrap()
         .is_none()
@@ -461,16 +458,13 @@ fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole(
             .is_err()
     );
     let existing = managed_source("subscription {\n    sub: 'https://example.test/sub'\n}\n");
-    let blank_name = SubscriptionEdit {
-        name: Some("   "),
-        ..Default::default()
-    };
     assert!(
-        edit_subscription_source(
-            &existing.sources[0],
-            &existing.config.subscriptions[0],
-            &existing.config.assets,
-            &blank_name,
+        edit_first_subscription(
+            &existing,
+            &SubscriptionEdit {
+                name: Some("   "),
+                ..Default::default()
+            },
         )
         .is_err()
     );
@@ -1022,61 +1016,53 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
     .unwrap();
     let index = source_indices(&loaded.sources).unwrap().1;
     assert_eq!(index.rules.len(), loaded.config.routing.rules.len());
-    assert_eq!(
+    fn summary(loc: &RuleSourceLocation) -> (usize, usize, usize, &str) {
         (
-            index.rules[0].source_index,
-            index.rules[0].line,
-            index.rules[0].column,
-        ),
-        (0, 3, 2)
-    );
-    assert_eq!(index.rules[0].expression, "domain( 'example.test')");
+            loc.source_index,
+            loc.line,
+            loc.column,
+            loc.expression.as_str(),
+        )
+    }
     assert_eq!(
-        (
-            index.rules[1].source_index,
-            index.rules[1].line,
-            index.rules[1].column,
-        ),
-        (1, 3, 2)
+        summary(&index.rules[0]),
+        (0, 3, 2, "domain( 'example.test')")
     );
-    assert_eq!(index.rules[1].expression, "dport(443)");
-    let fallback = index.fallback.as_ref().unwrap();
+    assert_eq!(summary(&index.rules[1]), (1, 3, 2, "dport(443)"));
     assert_eq!(
-        (fallback.source_index, fallback.line, fallback.column),
-        (1, 4, 2)
+        summary(index.fallback.as_ref().unwrap()),
+        (1, 4, 2, "fallback: block")
     );
-    assert_eq!(fallback.expression, "fallback: block");
 }
 
 #[test]
 fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
     assert!(GroupRename::new("old", "a'\"b").is_err());
-    let content = "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must\n )\n fallback: old\n}\n";
-    let loaded = managed_source(content);
-    let renamed = GroupRename::new("old", "fresh")
-        .unwrap()
-        .edit(&loaded.sources[0])
-        .unwrap()
-        .unwrap();
-    let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
-    assert_eq!(reparsed.groups[0].name, "fresh");
-    assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
-    assert!(reparsed.routing.rules[0].must);
-    assert_eq!(reparsed.routing.default_outbound, "fresh");
-
-    let commented = "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must # (comment)\n )\n fallback: old(must # (tail)\n )\n}\n";
-    let loaded = managed_source(commented);
-    let renamed = GroupRename::new("old", "fresh")
-        .unwrap()
-        .edit(&loaded.sources[0])
-        .unwrap()
-        .unwrap();
-    assert!(renamed.content.contains("# (comment)"));
-    assert!(renamed.content.contains("# (tail)"));
-    let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
-    assert_eq!(reparsed.groups[0].name, "fresh");
-    assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
-    assert!(reparsed.routing.rules[0].must);
-    assert_eq!(reparsed.routing.default_outbound, "fresh");
-    assert!(reparsed.routing.default_must);
+    let rename = GroupRename::new("old", "fresh").unwrap();
+    for (content, default_must, kept) in [
+        (
+            "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must\n )\n fallback: old\n}\n",
+            false,
+            &[][..],
+        ),
+        (
+            "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must # (comment)\n )\n fallback: old(must # (tail)\n )\n}\n",
+            true,
+            &["# (comment)", "# (tail)"][..],
+        ),
+    ] {
+        let renamed = rename
+            .edit(&managed_source(content).sources[0])
+            .unwrap()
+            .unwrap();
+        for fragment in kept {
+            assert!(renamed.content.contains(fragment));
+        }
+        let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
+        assert_eq!(reparsed.groups[0].name, "fresh");
+        assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
+        assert!(reparsed.routing.rules[0].must);
+        assert_eq!(reparsed.routing.default_outbound, "fresh");
+        assert_eq!(reparsed.routing.default_must, default_must);
+    }
 }

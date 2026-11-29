@@ -2621,6 +2621,7 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
     }
     let standard = &base64::engine::general_purpose::STANDARD;
     let key = standard.encode([0xfb; 32]);
+    let encoded_key = key.replace('/', "%2F").replace('+', "%2B");
     let public = standard.encode([2; 32]);
     let preshared = standard.encode([3; 32]);
     let reality = "jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc";
@@ -2675,7 +2676,7 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
         format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=t-pin&ech_config=t-ech"),
         format!("juicity://{UUID_A}:j%3A%25%40@ju.example:443?mtu=1420&sni=j.example&allow_insecure=1&pinSHA256=j-pin&ech=1"),
         "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=a-pin&ech_config=a-ech".into(),
-        format!("wireguard://{}@[2001:db8::7]:51820?publickey={public}&presharedkey={preshared}&address=10.0.0.4,fd00::4&allowedips=192.0.2.0/24,2001:db8::/32&reserved=1,2,255&mtu=1450&keepalive=21&udp=0", key.replace('/', "%2F").replace('+', "%2B")),
+        format!("wireguard://{encoded_key}@[2001:db8::7]:51820?publickey={public}&presharedkey={preshared}&address=10.0.0.4,fd00::4&allowedips=192.0.2.0/24,2001:db8::/32&reserved=1,2,255&mtu=1450&keepalive=21&udp=0"),
     ];
     for link in &links {
         let mut node = Node::from_share_link(link).unwrap();
@@ -2709,101 +2710,109 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
     combined.shadowsocks_mut().unwrap().plugin_opts = Some("conflicting-option".into());
     assert!(combined.to_share_link().is_err());
 
-    let reject = |n: Node| assert!(n.to_share_link().is_err(), "{}", n.protocol().as_str());
-    reject(Config::builtin_direct_node());
-    reject(Config::builtin_block_node());
-    reject(Node::chain("chain", vec!["a".into(), "b".into()]));
-    let mut plain_trojan = Node::from_share_link("trojan://p@proxy.example:443").unwrap();
-    plain_trojan.tls_mut().unwrap().enabled = false;
-    reject(plain_trojan);
+    fn with(base: &Node, f: impl FnOnce(&mut Node)) -> Node {
+        let mut node = base.clone();
+        f(&mut node);
+        node
+    }
+    fn with_link(link: &str, f: impl FnOnce(&mut Node)) -> Node {
+        with(&Node::from_share_link(link).unwrap(), f)
+    }
     let ws = Node::from_share_link("trojan://p@proxy.example:443?type=ws").unwrap();
-    let mut node = ws.clone();
-    node.transport_mut()
-        .unwrap()
-        .ws_headers
-        .insert("x-test".into(), "value".into());
-    reject(node);
-    let mut node = ws.clone();
-    node.tls_mut().unwrap().ech_config_path = Some("/secret/ech".into());
-    reject(node);
-    let mut node = Node::from_share_link("trojan://p@n:443").unwrap();
-    node.tls_mut().unwrap().alpn = vec!["h2".into()];
-    reject(node);
-    let mut node = ws.clone();
-    node.trojan_mut().unwrap().network = Some("tcp".into());
-    reject(node);
-    let mut node = json_node.clone();
-    node.vmess_mut().unwrap().network = Some("tcp".into());
-    reject(node);
-    let mut node = Node::from_share_link("anytls://p@n:443").unwrap();
-    node.anytls_mut().unwrap().network = Some("tcp".into());
-    reject(node);
-    let mut node = Node::from_share_link(&format!("tuic://{UUID_A}:p@n:443")).unwrap();
-    node.tls_mut().unwrap().alpn = vec!["h3".into()];
-    reject(node);
-    xhttp
-        .transport_mut()
-        .unwrap()
-        .xhttp
-        .as_mut()
-        .unwrap()
-        .download
-        .as_mut()
-        .unwrap()
-        .x_padding_bytes = XhttpRange { min: 123, max: 234 };
-    reject(xhttp);
-    let mut node = ws.clone();
-    node.tls_mut().unwrap().reality_short_id = Some("01".into());
-    reject(node);
-    let mut node = ws.clone();
-    node.tls_mut().unwrap().reality_public_key = Some("invalid".into());
-    reject(node);
-    let mut node = ws.clone();
-    node.tls_mut().unwrap().reality_public_key = Some(reality.into());
-    node.tls_mut().unwrap().reality_short_id = Some("xyz".into());
-    reject(node);
-    let mut node = Node::from_share_link("hy2://pw@n:443").unwrap();
-    node.tls_mut().unwrap().reality_public_key = Some(reality.into());
-    reject(node);
-    let mut node = json_node;
-    node.vmess_mut().unwrap().uuid = Some("invalid".into());
-    node.tls_mut().unwrap().skip_cert_verify = true;
-    reject(node);
-    let mut node = ws.clone();
-    node.host.clear();
-    node.address.clear();
-    reject(node);
-    let mut node = ws.clone();
-    node.port = 0;
-    reject(node);
-    let mut node = ws.clone();
-    node.trojan_mut().unwrap().password = None;
-    reject(node);
-    let mut node = ws;
-    node.mark = Some(256);
-    reject(node);
+    for node in [
+        Config::builtin_direct_node(),
+        Config::builtin_block_node(),
+        Node::chain("chain", vec!["a".into(), "b".into()]),
+        with_link("trojan://p@proxy.example:443", |n| {
+            n.tls_mut().unwrap().enabled = false
+        }),
+        with(&ws, |n| {
+            n.transport_mut()
+                .unwrap()
+                .ws_headers
+                .insert("x-test".into(), "value".into());
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().ech_config_path = Some("/secret/ech".into())
+        }),
+        with_link("trojan://p@n:443", |n| {
+            n.tls_mut().unwrap().alpn = vec!["h2".into()]
+        }),
+        with(&ws, |n| {
+            n.trojan_mut().unwrap().network = Some("tcp".into())
+        }),
+        with(&json_node, |n| {
+            n.vmess_mut().unwrap().network = Some("tcp".into())
+        }),
+        with_link("anytls://p@n:443", |n| {
+            n.anytls_mut().unwrap().network = Some("tcp".into())
+        }),
+        with_link(&format!("tuic://{UUID_A}:p@n:443"), |n| {
+            n.tls_mut().unwrap().alpn = vec!["h3".into()]
+        }),
+        with(&xhttp, |n| {
+            n.transport_mut()
+                .unwrap()
+                .xhttp
+                .as_mut()
+                .unwrap()
+                .download
+                .as_mut()
+                .unwrap()
+                .x_padding_bytes = XhttpRange { min: 123, max: 234 };
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().reality_short_id = Some("01".into())
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().reality_public_key = Some("invalid".into())
+        }),
+        with(&ws, |n| {
+            let tls = n.tls_mut().unwrap();
+            tls.reality_public_key = Some(reality.into());
+            tls.reality_short_id = Some("xyz".into());
+        }),
+        with_link("hy2://pw@n:443", |n| {
+            n.tls_mut().unwrap().reality_public_key = Some(reality.into())
+        }),
+        with(&json_node, |n| {
+            n.vmess_mut().unwrap().uuid = Some("invalid".into());
+            n.tls_mut().unwrap().skip_cert_verify = true;
+        }),
+        with(&ws, |n| {
+            n.host.clear();
+            n.address.clear();
+        }),
+        with(&ws, |n| n.port = 0),
+        with(&ws, |n| n.trojan_mut().unwrap().password = None),
+        with(&ws, |n| n.mark = Some(256)),
+    ] {
+        assert!(
+            node.to_share_link().is_err(),
+            "{}",
+            node.protocol().as_str()
+        );
+    }
 
-    // Valid REALITY VLESS with tls.enabled=false and WireGuard tcp,udp round-trip.
-    let mut vless_reality = Node::from_share_link(&format!(
-        "vless://{UUID_A}@reality.example:443?security=reality&pbk={reality}&sid=01ab&sni=cdn.example#vr"
-    ))
-    .unwrap();
-    vless_reality.tls_mut().unwrap().enabled = false;
-    let encoded = vless_reality.to_share_link().unwrap();
-    assert_eq!(
-        Node::from_share_link(&encoded).unwrap().derive_id(),
-        vless_reality.derive_id()
-    );
-
-    let mut wg = Node::from_share_link(&format!(
-        "wireguard://{}@wg.example:51820?publickey={public}&address=10.0.0.2/32#wg",
-        key.replace('/', "%2F").replace('+', "%2B")
-    ))
-    .unwrap();
-    wg.wireguard_mut().unwrap().network = Some("tcp,udp".into());
-    let encoded = wg.to_share_link().unwrap();
-    assert_eq!(
-        Node::from_share_link(&encoded).unwrap().derive_id(),
-        wg.derive_id()
-    );
+    // Equivalent spellings whose normalized outbound differs in memory still keep the same ID.
+    for node in [
+        with_link(
+            &format!(
+                "vless://{UUID_A}@reality.example:443?security=reality&pbk={reality}&sid=01ab&sni=cdn.example#vr"
+            ),
+            |n| n.tls_mut().unwrap().enabled = false,
+        ),
+        with_link(
+            &format!(
+                "wireguard://{encoded_key}@wg.example:51820?publickey={public}&address=10.0.0.2/32#wg"
+            ),
+            |n| n.wireguard_mut().unwrap().network = Some("tcp,udp".into()),
+        ),
+    ] {
+        let encoded = node.to_share_link().unwrap();
+        assert_eq!(
+            Node::from_share_link(&encoded).unwrap().derive_id(),
+            node.derive_id()
+        );
+    }
 }
