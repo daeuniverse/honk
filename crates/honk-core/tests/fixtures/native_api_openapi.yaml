@@ -1821,9 +1821,10 @@ paths:
         - Runtime
       summary: Read bounded traffic history
       description: |
-        Reads a bounded in-memory ring of visible traffic samples without
-        starting sampling on GET. This is the only traffic history the native
-        API serves; SSE does not replay it. Requires resources.traffic_history.available.
+        Reads visible traffic samples from an in-memory ring over a 1–3600 second
+        window. GET reads existing samples. SSE does not replay them. Requires
+        resources.traffic_history.available. For 90 days of persistent hourly byte
+        totals, use /api/v1/x-honk/runtime/usage.
         A query above either advertised limit returns 400 invalid_request,
         never a silently clamped window or point limit.
       x-permission: observe

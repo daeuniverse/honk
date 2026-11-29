@@ -1,4 +1,4 @@
-//! Export, import and the revision list of the configuration db.
+//! Portable and archive configuration exports, import, and stored revision listing, detail, naming and activation.
 
 use axum::http::{HeaderValue, header};
 use honk_config::parser::source_edit::{
