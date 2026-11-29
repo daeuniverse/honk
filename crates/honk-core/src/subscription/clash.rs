@@ -161,6 +161,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
                 "pin_sha256",
                 "fingerprint",
                 "reality-opts",
+                "ech-opts",
             ],
         )
     {
@@ -555,6 +556,56 @@ fn apply_reality(
     Ok(())
 }
 
+fn apply_ech(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
+    let Some(value) = yaml_value(mapping, "ech-opts") else {
+        return Ok(());
+    };
+    if matches!(value, serde_yaml::Value::Null) {
+        return Ok(());
+    }
+    let opts = value.as_mapping().ok_or("ech-opts must be a mapping")?;
+    match yaml_value(opts, "enable") {
+        None | Some(serde_yaml::Value::Null | serde_yaml::Value::Bool(false)) => return Ok(()),
+        Some(serde_yaml::Value::Bool(true)) => {}
+        Some(_) => return Err("ech-opts.enable must be boolean"),
+    }
+    if !node.tls().is_some_and(|tls| tls.enabled) {
+        return Err("ECH conflicts with tls=false");
+    }
+    for (key, value) in opts {
+        let known = matches!(
+            key.as_str(),
+            Some("enable" | "config" | "query-server-name")
+        );
+        if !known && yaml_active(value) {
+            return Err("unsupported Clash ech-opts setting");
+        }
+    }
+    let config = match yaml_value(opts, "config") {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(serde_yaml::Value::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err("ech-opts.config must be a string"),
+    };
+    let query_server_name = match yaml_value(opts, "query-server-name") {
+        None | Some(serde_yaml::Value::Null) => None,
+        Some(serde_yaml::Value::String(value)) => {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        Some(_) => return Err("ech-opts.query-server-name must be a string"),
+    };
+    if config.is_none() && query_server_name.is_some() {
+        return Err("unsupported Clash ech-opts query-server-name");
+    }
+    let tls = node.tls_mut().ok_or("ECH requires TLS")?;
+    tls.ech_enabled = true;
+    tls.ech_config = config;
+    Ok(())
+}
+
 fn apply_tls(
     mapping: &Mapping,
     node: &mut Node,
@@ -580,7 +631,8 @@ fn apply_tls(
             tls.alpn = fields::alpn_list(alpn)?;
         }
     }
-    apply_reality(mapping, node, protocol, tls_explicit)
+    apply_reality(mapping, node, protocol, tls_explicit)?;
+    apply_ech(mapping, node)
 }
 
 fn apply_quic(

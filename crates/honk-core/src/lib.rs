@@ -139,6 +139,10 @@ pub(crate) mod test_support {
         let via = Node::chain_from_nodes("via", &[&front, &land]).unwrap();
         [via, front, land]
     }
+
+    /// Minimal RFC 9849 (`0xfe0d`) ECHConfigList accepted by both `honk-config` and BoringSSL.
+    pub(crate) const VALID_ECH_CONFIG_B64: &str =
+        "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
 }
 
 pub use honk_outbound::alive as outbound;

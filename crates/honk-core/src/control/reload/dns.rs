@@ -146,7 +146,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let ech_path = temp.path().join("ech-config");
-        std::fs::write(&ech_path, "AA==").unwrap();
+        std::fs::write(&ech_path, crate::test_support::VALID_ECH_CONFIG_B64).unwrap();
 
         let mut node = Node {
             name: "ech-node".into(),
