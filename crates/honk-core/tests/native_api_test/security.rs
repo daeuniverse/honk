@@ -111,18 +111,14 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
     let resources =
         response_json(app.get("/api/v1/capabilities").send().await.unwrap()).await["resources"]
             .take();
-    for key in [
-        "config_export",
-        "config_import",
-        "config_revisions",
-        "config_revision",
-        "node_share_link",
-        "provider_edit",
-        "runtime_usage",
-        "runtime_mode",
-    ] {
+    for key in full["links"]["x-honk"].as_object().unwrap().keys() {
         assert!(resources.get(key).is_none(), "{key}");
-        assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
+        if !matches!(
+            key.as_str(),
+            "node_share_link" | "runtime_mode" | "runtime_usage"
+        ) {
+            assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
+        }
     }
     assert_eq!(
         resources["x-honk"]["node_share_link"],
