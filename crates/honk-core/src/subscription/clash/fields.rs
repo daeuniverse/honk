@@ -292,5 +292,15 @@ pub(super) fn active_for_key(key: &str, value: &Value) -> bool {
             _ => active(value),
         };
     }
+    if key == "ech-opts" {
+        return match value {
+            Value::Null => false,
+            Value::Mapping(map) => !matches!(
+                yaml_value(map, "enable"),
+                None | Some(Value::Null | Value::Bool(false))
+            ),
+            _ => true,
+        };
+    }
     active(value)
 }

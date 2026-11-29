@@ -257,6 +257,19 @@ impl Node {
             .effective_reality_public_key()
             .map_err(|message| ValidationFailure::new(Some("reality_public_key"), message))?
             .is_some();
+        if !self.uses_tls()
+            && !reality
+            && (tls.ech_enabled || tls.ech_config.is_some() || tls.ech_config_path.is_some())
+        {
+            return Err(ValidationFailure::new(
+                Some("ech_config"),
+                "ECH requires enabled TLS",
+            ));
+        }
+        if let Some(encoded) = tls.ech_config.as_deref() {
+            super::decode_and_validate_ech_config_list(encoded)
+                .map_err(|msg| ValidationFailure::new(Some("ech_config"), msg))?;
+        }
         if self.is_xhttp() {
             if let Some(view) = self.xhttp_download_view() {
                 // REALITY's auto mode would also need Xray's stream-up switch for download peers.

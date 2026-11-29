@@ -6,8 +6,8 @@
 //! ECH: when a node carries an ECHConfigList (`ech_config` / `ech_config_path`)
 //! the connector offers real ECH via `SSL_set1_ech_config_list`; `ech_enabled`
 //! without a static config triggers DNS HTTPS-RR discovery (RFC 9460) at
-//! connect time; without either, Chrome mode sends ECH GREASE like a real
-//! browser.
+//! connect time; when no supported ECHConfig is selected, Chrome mode sends
+//! ECH GREASE like a real browser.
 //!
 //! Controlled by global config: tls_implementation ("tls"|"utls"), utls_imitate
 //! (only the Chrome profile exists; other values warn and fall back).
@@ -17,8 +17,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
-use base64::Engine;
-use base64::engine::general_purpose;
 use boring::error::ErrorStack;
 use boring::ssl::{
     CertificateCompressionAlgorithm, CertificateCompressor, ConnectConfiguration, SslConnector,
@@ -27,7 +25,9 @@ use boring::ssl::{
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
-use honk_config::node::{Node, ech_discovery_name};
+use honk_config::node::{
+    Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
+};
 
 /// TLS client stream produced by [`TlsConnector::connect`].
 pub type TlsStream<S> = tokio_boring::SslStream<S>;
@@ -192,20 +192,19 @@ impl TlsConnector {
     /// Per-connection `Ssl` configuration: applies the parts of the Chrome
     /// profile that only exist per-SSL (permuted extensions, key shares,
     /// ALPS, ECH) — BoringSSL has no ctx-level API for these.
-    fn configuration(&self, ech: Option<Arc<Vec<u8>>>) -> anyhow::Result<ConnectConfiguration> {
+    fn configuration(&self, ech: Option<&[u8]>) -> anyhow::Result<ConnectConfiguration> {
         let mut cfg = self.connector.configure()?;
         if self.chrome {
             cfg.set_permute_extensions(true);
             set_chrome_key_shares_ssl_ref(&cfg)?;
+            // BoringSSL sends ECH GREASE only when no supported ECHConfig is selected.
+            cfg.set_enable_ech_grease(true);
             if self.alps {
                 add_chrome_alps(&mut cfg)?;
             }
         }
-        match ech {
-            Some(list) => cfg.set_ech_config_list(&list)?,
-            // Real Chrome always GREASEs ECH when it holds no ECH keys.
-            None if self.chrome => cfg.set_enable_ech_grease(true),
-            None => {}
+        if let Some(list) = ech {
+            cfg.set_ech_config_list(list)?;
         }
         Ok(cfg)
     }
@@ -231,15 +230,17 @@ impl TlsConnector {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let ech = match &self.ech_config_list {
-            Some(list) => Some(list.clone()),
-            None if self.ech_discovery => discover_ech_config(domain).await.map(Arc::new),
-            None => None,
+        let (cfg, has_ech) = match &self.ech_config_list {
+            Some(list) => (self.configuration(Some(list.as_slice()))?, true),
+            None if self.ech_discovery => {
+                let ech = discover_ech_config(domain).await;
+                (self.configuration(ech.as_deref())?, ech.is_some())
+            }
+            None => (self.configuration(None)?, false),
         };
-        let cfg = self.configuration(ech.clone())?;
         match tokio_boring::connect(cfg, domain, stream).await {
             Ok(stream) => {
-                if ech.is_some() {
+                if has_ech {
                     tracing::debug!(
                         ech_accepted = stream.ssl().ech_accepted(),
                         sni = domain,
@@ -333,22 +334,6 @@ fn build_root_store() -> Result<boring::x509::store::X509Store, ErrorStack> {
     Ok(builder.build())
 }
 
-/// Decode a base64 ECHConfigList (standard or URL-safe, padded or not).
-fn decode_ech_config_list(encoded: &str) -> anyhow::Result<Vec<u8>> {
-    let trimmed = encoded.trim();
-    for engine in [
-        &general_purpose::STANDARD,
-        &general_purpose::URL_SAFE,
-        &general_purpose::URL_SAFE_NO_PAD,
-        &general_purpose::STANDARD_NO_PAD,
-    ] {
-        if let Ok(bytes) = engine.decode(trimmed) {
-            return Ok(bytes);
-        }
-    }
-    anyhow::bail!("invalid base64 ECHConfigList")
-}
-
 /// Resolve the node's ECHConfigList, if any. Explicit `ech_config` wins over
 /// `ech_config_path`. `ech_enabled` without configs is handled separately at
 /// connect time via DNS HTTPS-RR discovery ([`discover_ech_config`]).
@@ -370,13 +355,15 @@ fn load_ech_config_list_with_reader(
         return Ok(None);
     };
     if let Some(encoded) = &tls.ech_config {
-        return decode_ech_config_list(encoded)
+        return decode_and_validate_ech_config_list(encoded)
+            .map_err(anyhow::Error::msg)
             .map(Some)
             .with_context(|| format!("node {}: ech_config", node.name));
     }
     if let Some(path) = &tls.ech_config_path {
         let contents = read(path)?;
-        return decode_ech_config_list(&contents)
+        return decode_and_validate_ech_config_list(&contents)
+            .map_err(anyhow::Error::msg)
             .map(Some)
             .with_context(|| format!("node {}: ech_config_path", node.name));
     }
@@ -494,7 +481,16 @@ pub async fn discover_ech_config(domain: &str) -> Option<Vec<u8>> {
     )
     .await
     {
-        Ok(Ok(Some((ech, ttl)))) => (Some(ech), ttl.clamp(60, 86400)),
+        Ok(Ok(Some((ech, ttl)))) => match validate_ech_config_list(&ech) {
+            Ok(()) => (Some(ech), ttl.clamp(60, 86400)),
+            Err(_) => {
+                tracing::debug!(
+                    domain = %key,
+                    "ignoring malformed ECHConfigList from DNS HTTPS RR"
+                );
+                (None, 300)
+            }
+        },
         _ => (None, 300),
     };
     if config.is_some() {
@@ -747,6 +743,9 @@ pub fn build_http_probe_connector(skip_cert_verify: bool) -> anyhow::Result<TlsC
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ech_tests;
 
 #[cfg(test)]
 mod pin_tests;

@@ -8,6 +8,8 @@ use super::{
     NodeResult, NormalizedEntry, move_credential_strings, move_strings, put, take_optional_string,
 };
 
+mod ech;
+
 pub(super) fn normalize(value: Value) -> NodeResult {
     let Value::Mapping(mut source) = value else {
         return Err("sing-box outbound must be an object");
@@ -539,6 +541,7 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
     let insecure = take_bool(&mut tls, "insecure")?.unwrap_or(false);
     let reality = tls.remove("reality");
     let alpn = tls.remove("alpn");
+    let ech = tls.remove("ech");
     if let Some(engine) = take_optional_string(&mut tls, "engine")?
         && !matches!(engine.as_str(), "" | "go")
     {
@@ -551,7 +554,8 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
         && (server_name.is_some()
             || insecure
             || reality.as_ref().is_some_and(active)
-            || alpn.as_ref().is_some_and(active))
+            || alpn.as_ref().is_some_and(active)
+            || ech.as_ref().is_some_and(ech::active))
     {
         return Err("disabled sing-box TLS has active TLS-only settings");
     }
@@ -570,6 +574,9 @@ fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'stat
     if let Some(alpn) = alpn.filter(|value| !value.is_null()) {
         validate_alpn(&alpn)?;
         put(proxy, "alpn", alpn);
+    }
+    if enabled && let Some(ech) = ech {
+        ech::normalize(ech, proxy)?;
     }
     Ok(())
 }

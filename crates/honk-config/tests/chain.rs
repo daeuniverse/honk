@@ -465,7 +465,10 @@ mod assembled {
                 false,
             ),
             ("trojan://p@land.test:443?ech=1&sni=127.0.0.1", true),
-            ("trojan://p@land.test:443?ech_config=QUJDMTIz", true),
+            (
+                "trojan://p@land.test:443?ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA",
+                true,
+            ),
         ] {
             let nodes = format!(" peer: '{link}'\n socks: '{SOCKS}'\n");
             let (front, _) = parse(&format!("{nodes} via: peer -> socks\n")).unwrap();

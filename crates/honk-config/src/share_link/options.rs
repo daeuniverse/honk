@@ -79,8 +79,24 @@ pub(super) fn parse_query(
     let legacy = |error| DetailedConfigError::from_legacy(error, source.clone());
     let shadowrocket_vmess = shadowrocket && protocol == NodeProtocol::VMess;
     let mut query = Query(Vec::new(), super::xhttp::is_xhttp_link(url));
-    for (key, value) in url.query_pairs() {
-        let key = key.into_owned();
+    for segment in url.query().unwrap_or("").split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = segment.split_once('=').unwrap_or((segment, ""));
+        let key = String::from_utf8_lossy(&super::form_decode_bytes(raw_key)).into_owned();
+        let value = if matches!(key.as_str(), "ech" | "ech_config" | "echconfig") {
+            String::from_utf8(super::percent_decode_bytes(raw_val)).map_err(|_| {
+                query_error(
+                    source,
+                    &["ech_config"],
+                    "invalid-config-value",
+                    "ECH query parameter must be valid UTF-8",
+                )
+            })?
+        } else {
+            String::from_utf8_lossy(&super::form_decode_bytes(raw_val)).into_owned()
+        };
         if shadowrocket_vmess
             && !(query.1 && super::xhttp::is_xhttp_parameter(&key))
             && !matches!(
@@ -113,7 +129,7 @@ pub(super) fn parse_query(
                 "VLESS vless_mode was removed; use packetEncoding and mux",
             ));
         }
-        query.push(key, value.into_owned());
+        query.push(key, value);
     }
     if protocol != NodeProtocol::VLess
         && (query.contains_key("vless_mode")
@@ -285,12 +301,7 @@ pub(super) fn apply_tls(
             .get("pinSHA256")
             .or_else(|| query.get("pin_sha256"))
             .cloned();
-        if let Some(value) = query.get("ech_config").or_else(|| query.get("echconfig")) {
-            tls.ech_enabled = true;
-            tls.ech_config = Some(value.clone());
-        } else if let Some(value) = query.get("ech") {
-            tls.ech_enabled = value == "1" || value.eq_ignore_ascii_case("true");
-        }
+        super::ech::apply_ech(tls, query, source)?;
         if reality {
             tls.enabled = true;
             tls.reality_public_key = query.get("pbk").cloned();

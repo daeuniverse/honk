@@ -1,4 +1,6 @@
 use super::*;
+use base64::Engine as _;
+use base64::engine::general_purpose;
 use boring::pkey::PKey;
 
 #[test]
@@ -108,7 +110,7 @@ use std::net::TcpListener;
 use std::thread;
 
 /// rcgen self-signed server cert (PEM) for loopback handshakes.
-fn server_cert() -> (String, String) {
+pub(super) fn server_cert() -> (String, String) {
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     params.distinguished_name = rcgen::DistinguishedName::new();
     let key = rcgen::KeyPair::generate().unwrap();
@@ -116,7 +118,7 @@ fn server_cert() -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
+pub(super) fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
         .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
@@ -140,7 +142,7 @@ fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u
     (port, handle)
 }
 
-async fn loopback_connect(
+pub(super) async fn loopback_connect(
     node: &Node,
     chrome: bool,
     port: u16,
@@ -151,7 +153,7 @@ async fn loopback_connect(
     connector.connect("localhost", tcp).await
 }
 
-fn test_node() -> Node {
+pub(super) fn test_node() -> Node {
     Node {
         outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
             tls: honk_config::node::TlsOptions {
@@ -534,63 +536,19 @@ async fn probe_connector_negotiates_h2_and_http1() {
 
 #[test]
 fn decode_ech_base64_variants() {
-    let raw = b"\xff\x00abc";
+    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
     for encoded in [
-        general_purpose::STANDARD.encode(raw),
-        general_purpose::URL_SAFE.encode(raw),
-        general_purpose::URL_SAFE_NO_PAD.encode(raw),
+        general_purpose::STANDARD.encode(ECH_CONFIG_LIST),
+        general_purpose::STANDARD_NO_PAD.encode(ECH_CONFIG_LIST),
+        general_purpose::URL_SAFE.encode(ECH_CONFIG_LIST),
+        general_purpose::URL_SAFE_NO_PAD.encode(ECH_CONFIG_LIST),
     ] {
-        assert_eq!(decode_ech_config_list(&encoded).unwrap(), raw);
+        assert_eq!(
+            decode_and_validate_ech_config_list(&encoded).unwrap(),
+            ECH_CONFIG_LIST
+        );
     }
-    assert!(decode_ech_config_list("!!!not-base64!!!").is_err());
-}
-
-/// DNS response with one HTTPS answer carrying the given ech SvcParam
-/// (`None` → NODATA), for the discovery stub server.
-fn https_response(query: &[u8], ech: Option<&[u8]>, ttl: u32) -> Vec<u8> {
-    let mut resp = query.to_vec();
-    resp[2] = 0x81;
-    resp[3] = 0x80;
-    let Some(ech) = ech else {
-        resp[6] = 0;
-        resp[7] = 0;
-        return resp;
-    };
-    resp[6] = 0;
-    resp[7] = 1;
-    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer to question
-    resp.extend_from_slice(&65u16.to_be_bytes()); // TYPE HTTPS
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&ttl.to_be_bytes());
-    let mut rdata = vec![0, 1, 0]; // ServiceMode priority 1, root target name
-    rdata.extend_from_slice(&5u16.to_be_bytes()); // SvcParam key ech
-    rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
-    rdata.extend_from_slice(ech);
-    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    resp.extend_from_slice(&rdata);
-    resp
-}
-
-/// Stub UDP DNS server answering every query with the canned HTTPS
-/// response, counting queries. Installed via the bootstrap resolver.
-async fn spawn_https_dns(
-    ech: Option<Vec<u8>>,
-    ttl: u32,
-) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
-    use std::sync::atomic::AtomicUsize;
-    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    let count = Arc::new(AtomicUsize::new(0));
-    let count2 = count.clone();
-    tokio::spawn(async move {
-        let mut buf = [0u8; 1024];
-        while let Ok((n, peer)) = server.recv_from(&mut buf).await {
-            count2.fetch_add(1, Ordering::SeqCst);
-            let resp = https_response(&buf[..n], ech.as_deref(), ttl);
-            server.send_to(&resp, peer).await.ok();
-        }
-    });
-    (addr, count)
+    assert!(decode_and_validate_ech_config_list("!!!not-base64!!!").is_err());
 }
 
 #[tokio::test]
@@ -603,18 +561,20 @@ async fn discover_ech_config_caches_positive_and_negative() {
     }
 
     // Positive: two lookups for the same name cost one DNS query.
-    let (addr, count) = spawn_https_dns(Some(b"\x00\x01ech-bytes".to_vec()), 120).await;
+    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
+    let (addr, count) =
+        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
     let first = discover_ech_config("ech-pos-unique.test").await;
     let second = discover_ech_config("ech-pos-unique.test").await;
-    assert_eq!(first.as_deref(), Some(b"\x00\x01ech-bytes".as_slice()));
+    assert_eq!(first.as_deref(), Some(ECH_CONFIG_LIST));
     assert_eq!(second, first);
     assert_eq!(count.load(AOrd::SeqCst), 1, "second lookup must hit cache");
 
     // Negative: NODATA is cached too.
-    let (addr, count) = spawn_https_dns(None, 120).await;
+    let (addr, count) = crate::test_support::spawn_https_dns(None, 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
@@ -640,7 +600,8 @@ async fn ech_discovery_end_to_end() {
         return;
     }
 
-    let (addr, _count) = spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 300).await;
+    let (addr, _count) =
+        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 300).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
@@ -747,14 +708,16 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
         }
     }
 
-    let (addr, count) = spawn_https_dns(Some(b"\x00\x01ech".to_vec()), 120).await;
+    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
+    let (addr, count) =
+        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
 
     assert_eq!(
         discover_ech_config("fresh.test").await.as_deref(),
-        Some(b"\x00\x01ech".as_slice())
+        Some(ECH_CONFIG_LIST)
     );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES - 1);
     assert!(!has("expired-1.test") && !has("expired-2.test") && has("tie-a.test"));

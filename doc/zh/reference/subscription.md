@@ -256,7 +256,7 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、注释和 Shadowrocket 的 `REMARKS=`、`STATUS=` 元信息行，honk 会忽略，也不产生节点 warning。其余每行交给 `Node::from_share_link` 解析；不支持或格式错误的行会跳过并记 warning。honk 不执行代理插件，所以带非空插件值的分享链接也跳过。正文里没有一个受支持的节点 URI 时，包括只有元信息的正文，honk 拒绝整个正文。规范的分享链接字段和协议见[节点参考](./nodes.md)。
+空行、注释和 Shadowrocket 的 `REMARKS=`、`STATUS=` 元信息行，honk 会忽略，也不产生节点 warning。其余每行交给 `Node::from_share_link` 解析；不支持或格式错误的行会跳过并记 warning，格式错误或不受支持的 ECH 条目（例如无效的 Base64/RFC 9849 载荷、冲突的 ECH 查询参数或不受支持的 `ech=` 解析器 URL）会逐条跳过（`malformed-subscription-entry`），不会拒绝同一订阅中的正常节点。honk 不执行代理插件，所以带非空插件值的分享链接也跳过。正文里没有一个受支持的节点 URI 时，包括只有元信息的正文，honk 拒绝整个正文。规范的分享链接字段和协议见[节点参考](./nodes.md)。
 
 ### Clash YAML 与 JSON
 
@@ -280,6 +280,7 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `skip-cert-verify`、`skip_cert_verify`、`insecure` | `skip_cert_verify` | 须使用原生布尔值；已提供的别名必须一致。 |
 | `fingerprint`、`pin-sha256`、`pin_sha256` | `tls_pin_sha256` | 叶证书 SHA-256 固定值，十六进制，忽略冒号和空白；它取代 PKI 与主机名校验。所有 TLS 协议都会导入 Clash 的 `fingerprint`，不带 TLS 的协议则跳过该条目。已提供的别名必须一致。 |
 | `alpn` | `tls_alpn` | raw TCP TLS 的有序字符串列表或逗号分隔字符串；XHTTP 只接受 H2，省略时规范化为 `["h2"]`。QUIC 保留下文的协议专属规则。 |
+| `ech-opts` | `ech_enabled`、`ech_config` | 包含布尔值 `enable`、可选静态 Base64 `config`（省略或为空时开启 DNS 发现）与 `query-server-name` 的映射。关闭或 null 的块即使出现在非 TLS 协议上也会被忽略。活跃的 `enable: true` 会拒绝非 TLS 协议、未知的活跃子键以及仅用于发现的 `query-server-name`（`unsupported-subscription-entry`；静态 `config` 优先于 `query-server-name`），并拒绝 `tls: false` 或无效的类型／`config`（`malformed-subscription-entry`）。 |
 | `disable-sni`, `disable_sni` | — | `true` 时跳过该条目；`false` 可以接受。 |
 
 #### 协议专属选项
@@ -407,6 +408,7 @@ TLS/SNI、REALITY、WebSocket/gRPC 升级 header、VLESS 数据包选项，以�
 | gRPC 服务名为空或省略 | 保留 sing-box 的空服务名，不使用 honk 的 `GunService` 默认值。 |
 | Hysteria2 提供 `server_ports`，未提供 `server_port` | 以第一个跳跃端口作为名义 endpoint。 |
 | Hysteria2、TUIC 或 Juicity 的 `disable_path_mtu_discovery` / `disable_mtu_discovery` | 可选；提供时任选一个键并填写布尔值。`true` 关闭路径 MTU 发现。同时提供两个键（即使值相同），或填写 `null` 等非布尔值时，honk 会跳过该条目。 |
+| `tls.ech` | 包含布尔值 `enabled`、可选 `config`（单个 `-----BEGIN ECH CONFIGS-----` PEM 字符串或行数组；省略或为空时开启 DNS 发现）、`config_path` 与 `query_server_name` 的对象。非活跃块（`enabled` 缺失、`null` 或 `false`）会被忽略。`tls.enabled: false` 与活跃 `ech.enabled: true` 的组合、活跃的 `config_path`、仅用于发现的 `query_server_name`（静态 `config` 优先）、非 `ECH CONFIGS`／多块／带头行／尾部多余内容的 PEM、无效的 Base64/RFC 9849 载荷以及未知的活跃 ECH 子字段都会以 `malformed-subscription-entry` 跳过该条目。 |
 | 节点级 uTLS 指纹提示 | 不覆盖 honk 的进程级 TLS 选择。 |
 
 不支持的链式代理、wire feature 或认证要求，honk 会报错，不会直接忽略。
@@ -441,7 +443,7 @@ Surge 的 `server-cert-fingerprint-sha256` 映射到 honk 的叶证书 pin，两
 
 honk 在赋值前比较记录里的 `skip-cert-verify`、`allow-insecure`、`insecure`，以及取反后的 `tls-verification`。`tls-verification=false,insecure=true` 算一致；`tls-verification=true,insecure=true` 时，honk 拒绝该条目。记录文本只接受不区分大小写的 `true/yes/1/on` 和 `false/no/0/off`；空文本和 `t/y/f/n` 仍是无效值。证书固定规则的限制不变。
 
-Quantumult X 里有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定证书设置，honk 会拒绝：honk 的叶证书 pin 替代 PKI，不能替换一个尚未确认等价的外部验证约定。显式设置 `tls-verification=false` 时，QX 会忽略这两类 pin，导入后保留这种禁用验证的行为。有效的 QX REALITY 会按[官方配置](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自定义的 `tls-alpn` 和 session-ticket 设置；普通 TLS 没有这个例外。旧 VMess `aead=false`、启用的 Shadowsocks UoT/SSR、不支持的 TLS ALPN，以及禁用 TLS session 复用，honk 都会拒绝，不会直接忽略。
+Quantumult X 里有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定证书设置，honk 会拒绝：honk 的叶证书 pin 替代 PKI，不能替换一个尚未确认等价的外部验证约定。显式设置 `tls-verification=false` 时，QX 会忽略这两类 pin，导入后保留这种禁用验证的行为。有效的 QX REALITY 会按[官方配置](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自定义的 `tls-alpn` 和 session-ticket 设置；普通 TLS 没有这个例外。旧 VMess `aead=false`、启用的 Shadowsocks UoT/SSR、不支持的 TLS ALPN，以及禁用 TLS session 复用，honk 都会拒绝，不会直接忽略。客户端记录不支持 ECH；活跃的 ECH 选项仍会拒绝该记录。
 
 ## 离线解析与探测
 

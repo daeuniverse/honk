@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
+pub(super) fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
     let text = format!(
         "global {{ data_dir: '{}'\n nfqueue_enable: false\n dial_mode: ip }}\nrouting {{ fallback: direct }}\n{extra}",
@@ -17,7 +17,10 @@ fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     .unwrap()
 }
 
-fn admit(loaded: LoadedConfig, active: &Config) -> Result<ValidatedConfig, DetailedConfigError> {
+pub(super) fn admit(
+    loaded: LoadedConfig,
+    active: &Config,
+) -> Result<ValidatedConfig, DetailedConfigError> {
     admit_with_limits(loaded, active, SourceLimits::default())
 }
 
@@ -472,63 +475,6 @@ fn external_hosts_require_active_authorization_including_symlink_targets() {
     assert_eq!(
         admitted.dependencies[0].path,
         fs::canonicalize(external).unwrap()
-    );
-}
-
-#[test]
-fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut loaded = fixture(
-        temp.path(),
-        "node { tls: 'trojan://credential@127.0.0.1:443#tls' }",
-    );
-    let ech = temp.path().join("private.ech");
-    let tls = loaded.config.nodes[0].tls_mut().unwrap();
-    tls.ech_config_path = Some(ech.to_string_lossy().into_owned());
-    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
-    let active = loaded.config.clone();
-    assert_eq!(
-        admit(loaded.clone(), &active)
-            .err()
-            .unwrap()
-            .diagnostic
-            .code,
-        "missing-offline-dependency"
-    );
-    fs::write(&ech, "not base64!!").unwrap();
-    let error = admit(loaded.clone(), &active).err().unwrap();
-    assert_eq!(error.diagnostic.code, "invalid-tls-config");
-    assert!(!error.to_string().contains("credential"));
-    assert!(!error.to_string().contains("private.ech"));
-    fs::write(&ech, "AA==\n").unwrap();
-    let admitted = admit(loaded.clone(), &active).unwrap();
-    assert_eq!(admitted.dependencies[0].bytes, 5);
-    assert_eq!(
-        admitted.dependencies,
-        admitted
-            .recapture_dependencies(
-                &active,
-                Path::new(&active.global.data_dir),
-                SourceLimits::default(),
-                &[],
-            )
-            .unwrap()
-    );
-    fs::remove_file(&ech).unwrap();
-    loaded.config.nodes[0].tls_mut().unwrap().ech_config = Some("AA==".into());
-    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
-    let admitted = admit(loaded, &active).unwrap();
-    assert!(admitted.dependencies.is_empty());
-    assert!(
-        admitted
-            .recapture_dependencies(
-                &active,
-                Path::new(&active.global.data_dir),
-                SourceLimits::default(),
-                &[],
-            )
-            .unwrap()
-            .is_empty()
     );
 }
 

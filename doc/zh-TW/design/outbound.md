@@ -436,7 +436,7 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 - h2 ALPS 使用歷史 `0x4469` codepoint；本次核對的[uTLS Chrome_133
   profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   使用 `0x44cd`；
-- 沒有真實 ECHConfigList 時的 ECH GREASE。
+- 正交啟用的 ECH GREASE（未選中真實 ECHConfig 時由 BoringSSL 傳送 GREASE，包括有效 `ECHConfigList` 不含受支援參數的情況）。
 
 其他 `utls_imitate` 名稱會記錄 warning，並使用這個 profile。
 `tls_implementation = "tls"` 保持普通的 BoringSSL ClientHello。兩者都不承諾完整
@@ -444,13 +444,9 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 
 ### ECH 與證書 pin
 
-節點可以內聯提供靜態 ECHConfigList，也可以透過檔案提供。顯式設定無效時，registry
-建置會失敗。伺服器返回 `ECH_REJECTED` 時 fail-closed；伺服器提供的 retry config
-會記錄日誌，但不持久化。
+節點可以內聯（`ech_config`）或透過檔案（`ech_config_path`）提供靜態 Base64 編碼的 RFC 9849 `ECHConfigList`。`honk-config` 在 `Node` admission 階段對內聯值執行 Base64 解碼（解碼後最多 65,537 位元組）與零分配的 RFC 9849 結構化驗證，其語義與 BoringSSL 的 `ssl_is_valid_ech_config_list` 一致；TCP TLS 與 QUIC 在檔案載入與 registry 預檢（`Node::uses_tls()`，涵蓋 QUIC、AnyTLS 與一般非 REALITY TLS，REALITY 忽略一般 TLS pin 與 ECH）時共用同一驗證器。在 QUIC crypto 路徑上，`BoringQuicClientConfig::new` 會在 `SslContextBuilder` 之前先以零分配結構化驗證器快速拒絕非法清單，再透過 BoringSSL 做權威驗證，確保所有呼叫方在 `start_session` 前對格式錯誤位元組 fail-closed。伺服器端返回 `ECH_REJECTED` 時 fail-closed；伺服器端提供的 retry config 會記錄日誌，但不持久化。
 
-只啟用 ECH discovery 時，connector 會在連線期間透過 bootstrap 路徑查詢 DNS HTTPS
-記錄。正結果採用受限的記錄 TTL，負結果快取五分鐘。discovery 是 best-effort，採用
-fail-open：查詢失敗時，這條連線不使用真實 ECH，Chrome 模式仍可傳送 ECH GREASE。
+只啟用 ECH discovery 時（TCP TLS 與 QUIC 共用 `uses_ech_discovery()` 與 `node.tls_server_name()`），connector 會在連線期間透過 bootstrap 路徑查詢 DNS HTTPS 記錄。正結果在依受限的記錄 TTL 快取前先經過結構化驗證；格式錯誤的 HTTPS RR `ech` 酬載在 `DEBUG` 層級忽略並負快取五分鐘，與查詢未命中一致。discovery 是 best-effort，採用 fail-open：查詢失敗或記錄格式錯誤時，這條連線不使用真實 ECH。在 Chrome（`utls`）模式下，TCP TLS 與 QUIC 均與 `set_ech_config_list` 正交地啟用 ECH GREASE，因此在未發現設定或有效 `ECHConfigList` 不含受支援參數時，BoringSSL 仍會傳送 GREASE。
 
 `pinSHA256`，對應 `tls_pin_sha256`，會比較葉證書的 SHA-256 digest，並替代 PKI
 chain 檢查碼主機名稱校驗。無效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
