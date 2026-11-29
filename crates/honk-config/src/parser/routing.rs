@@ -167,17 +167,41 @@ impl<'p, 'd, 'a> Expression<'p, 'd, 'a> {
     }
 }
 
+pub(super) enum IndexedRoute<'p, 'd, 'a, 'o> {
+    Rule {
+        ordinal: usize,
+        statement: Expression<'p, 'd, 'a>,
+        condition: Expression<'p, 'd, 'a>,
+        target: Expression<'p, 'd, 'a>,
+        outbound: &'o str,
+        must: bool,
+    },
+    Fallback {
+        statement: Expression<'p, 'd, 'a>,
+        target: Expression<'p, 'd, 'a>,
+        outbound: &'o str,
+        must: bool,
+    },
+}
+
+struct ParsedRoutingRule<'p, 'd, 'a> {
+    rule: RoutingRule,
+    complex_source: Option<String>,
+    condition: Expression<'p, 'd, 'a>,
+    target: Expression<'p, 'd, 'a>,
+}
+
 pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<RoutingConfig, super::ParseFailure> {
-    parse_section_indexed(section, diagnostics, |_, _, _, _| {})
+    parse_section_indexed(section, diagnostics, |_| {})
 }
 
 pub(super) fn parse_section_indexed(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
-    mut location: impl FnMut(Option<usize>, Expression<'_, '_, '_>, &str, bool),
+    mut location: impl FnMut(IndexedRoute<'_, '_, '_, '_>),
 ) -> Result<RoutingConfig, super::ParseFailure> {
     let mut config = RoutingConfig::default();
     let lines = read::statements(section, diagnostics, super::cursor::BodySyntax::Expressions);
@@ -221,24 +245,31 @@ pub(super) fn parse_section_indexed(
                 error.diagnostic.setting = SettingPath::new("routing").field("fallback");
                 error
             })?;
-            location(None, statement, &outbound, must);
+            location(IndexedRoute::Fallback {
+                statement,
+                target: value,
+                outbound: &outbound,
+                must,
+            });
             // A later merged fallback replaces the whole action, including must/mark.
             config.default_outbound = outbound;
             config.default_must = must;
             config.default_mark = mark;
         } else {
             match parse_routing_rule(statement, config.rules.len(), ordinal, diagnostics) {
-                Ok(Some((rule, source))) => {
-                    if let Some(source) = source {
-                        config.record_complex_rule_source(rule.name.clone(), source);
+                Ok(Some(parsed)) => {
+                    if let Some(source) = parsed.complex_source {
+                        config.record_complex_rule_source(parsed.rule.name.clone(), source);
                     }
-                    location(
-                        Some(config.rules.len()),
+                    location(IndexedRoute::Rule {
+                        ordinal: config.rules.len(),
                         statement,
-                        rule.outbound.as_str(),
-                        rule.must,
-                    );
-                    config.rules.push(rule);
+                        condition: parsed.condition,
+                        target: parsed.target,
+                        outbound: parsed.rule.outbound.as_str(),
+                        must: parsed.rule.must,
+                    });
+                    config.rules.push(parsed.rule);
                 }
                 Ok(None) => anchor.notice(
                     diagnostics,
@@ -258,12 +289,12 @@ pub(super) fn parse_section_indexed(
     Ok(config)
 }
 
-fn parse_routing_rule(
-    statement: Expression<'_, '_, '_>,
+fn parse_routing_rule<'p, 'd, 'a>(
+    statement: Expression<'p, 'd, 'a>,
     index: usize,
     ordinal: usize,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Result<Option<(RoutingRule, Option<String>)>, DetailedConfigError> {
+) -> Result<Option<ParsedRoutingRule<'p, 'd, 'a>>, DetailedConfigError> {
     let Some(arrow) = statement.find("->") else {
         return Ok(None);
     };
@@ -296,7 +327,12 @@ fn parse_routing_rule(
         must,
         mark,
     };
-    Ok(Some((rule, complex.then(|| statement.display()))))
+    Ok(Some(ParsedRoutingRule {
+        rule,
+        complex_source: complex.then(|| statement.display()),
+        condition: left,
+        target: right,
+    }))
 }
 
 pub(super) fn parse_condition(

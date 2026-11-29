@@ -1,18 +1,18 @@
 //! Exact source edits use the same structural cursor and scalar spans as admission.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 
-use super::cursor::{BodySyntax, Document};
-use super::lexer::Source;
+use super::cursor::{BodySyntax, Document, Segment};
+use super::lexer::{Source, Span};
 use super::read::{self, Text};
+use super::routing::IndexedRoute;
 use super::sources::SourceSnapshot;
 use crate::diagnostic::Severity;
 
 mod group_rename;
 mod subscription;
 
-use group_rename::Splices;
 pub use group_rename::{GroupRename, RenamedSource};
 pub use subscription::{
     SubscriptionEdit, SubscriptionOptions, append_subscription_source, edit_subscription_source,
@@ -46,40 +46,125 @@ impl GroupField {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SourceEditKind {
+    #[default]
+    Unrepresentable,
+    SizeLimit,
+}
+
 #[derive(Debug, Default, thiserror::Error)]
 #[error("source cannot represent the requested edit")]
 pub struct SourceEditError {
     /// Static parser/admission reason when the requested entry itself was rejected.
     pub reason: Option<&'static str>,
-    size_limit: bool,
+    kind: SourceEditKind,
 }
 
 impl SourceEditError {
+    fn with_reason(reason: Option<&'static str>) -> Self {
+        Self {
+            reason,
+            kind: SourceEditKind::Unrepresentable,
+        }
+    }
+
     fn size_limit() -> Self {
         Self {
             reason: Some("edited source exceeds the source byte limit"),
-            size_limit: true,
+            kind: SourceEditKind::SizeLimit,
         }
     }
+
     pub fn is_size_limit(&self) -> bool {
-        self.size_limit
+        self.kind == SourceEditKind::SizeLimit
+    }
+}
+
+#[derive(Default)]
+struct Splices {
+    replacements: Vec<(Range<usize>, String)>,
+    bytes: usize,
+}
+
+impl Splices {
+    fn is_empty(&self) -> bool {
+        self.replacements.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.replacements.len()
+    }
+
+    fn push(&mut self, edit: (Range<usize>, String)) -> Result<(), SourceEditError> {
+        self.bytes = self.bytes.saturating_add(edit.1.len());
+        if self.bytes > super::SourceLimits::DEFAULT.max_bytes {
+            return Err(SourceEditError::size_limit());
+        }
+        self.replacements.push(edit);
+        Ok(())
+    }
+
+    fn apply(mut self, content: &str) -> Result<String, SourceEditError> {
+        self.replacements
+            .sort_by_key(|(range, _)| (range.start, range.end));
+        let (end, retained) =
+            self.replacements
+                .iter()
+                .try_fold((0usize, self.bytes), |(end, len), (span, _)| {
+                    if span.end < span.start {
+                        return Err(SourceEditError::default());
+                    }
+                    let gap = span
+                        .start
+                        .checked_sub(end)
+                        .ok_or_else(SourceEditError::default)?;
+                    let len = len
+                        .checked_add(gap)
+                        .ok_or_else(SourceEditError::size_limit)?;
+                    Ok((span.end, len))
+                })?;
+        let tail = content
+            .len()
+            .checked_sub(end)
+            .ok_or_else(SourceEditError::default)?;
+        let len = retained
+            .checked_add(tail)
+            .ok_or_else(SourceEditError::size_limit)?;
+        if len > super::SourceLimits::DEFAULT.max_bytes {
+            return Err(SourceEditError::size_limit());
+        }
+        let mut output = String::with_capacity(len);
+        let mut start = 0;
+        for (span, text) in self.replacements {
+            let prefix = content
+                .get(start..span.start)
+                .ok_or_else(SourceEditError::default)?;
+            output.push_str(prefix);
+            output.push_str(&text);
+            start = span.end;
+        }
+        let suffix = content.get(start..).ok_or_else(SourceEditError::default)?;
+        output.push_str(suffix);
+        Ok(output)
     }
 }
 
 fn group_source_indices(documents: &[Document<'_>]) -> HashMap<String, usize> {
-    let mut result = HashMap::new();
-    for (index, document) in documents.iter().enumerate() {
-        for root in document.sections().filter(|root| root.header() == "group") {
-            if let Some(body) = root.body_with(BodySyntax::Declarations) {
-                for group in body {
-                    if let Some(name) = read::block_header(&group) {
-                        result.insert(name.raw().to_owned(), index);
-                    }
-                }
-            }
-        }
-    }
-    result
+    documents
+        .iter()
+        .enumerate()
+        .flat_map(|(index, document)| {
+            document
+                .sections()
+                .filter(|root| root.header() == "group")
+                .filter_map(|root| root.body_with(BodySyntax::Declarations))
+                .flatten()
+                .filter_map(move |group| {
+                    read::block_header(&group).map(|name| (name.raw().to_owned(), index))
+                })
+        })
+        .collect()
 }
 
 /// An exact predicate, never a caller-supplied dae expression.
@@ -135,23 +220,8 @@ pub fn edit_group_source(
         .ok_or_else(SourceEditError::default)?;
     let mut edits = Splices::default();
     let mut additions = String::new();
-    let newline = if source.content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let line_start = source.content[..group.header_span().start]
-        .rfind('\n')
-        .map_or(0, |offset| offset + 1);
-    let prefix = &source.content[line_start..group.header_span().start];
-    let indent = if prefix
-        .chars()
-        .all(|character| character == ' ' || character == '\t')
-    {
-        prefix
-    } else {
-        ""
-    };
+    let newline = line_ending(&source.content);
+    let indent = line_indent(&source.content, group.header_span().start);
     for (index, (field, replacement)) in changes.iter().enumerate() {
         if changes[..index]
             .iter()
@@ -159,16 +229,9 @@ pub fn edit_group_source(
         {
             return Err(SourceEditError::default());
         }
-        let fields: Vec<_> = group
-            .body()
-            .into_iter()
-            .flatten()
-            .filter(|statement| !statement.is_block() && !statement.is_ignored())
-            .filter_map(|statement| {
-                let text = Text::segment(&statement);
-                let (key, value) = text.kv()?;
-                (key.raw().trim() == field.key()).then_some((text, value.trim()))
-            })
+        let fields: Vec<_> = scalar_statements(&group)
+            .filter(|(_, key, _)| key.raw() == field.key())
+            .map(|(text, _, value)| (text, value))
             .collect();
         match replacement {
             Some(value) => {
@@ -178,19 +241,23 @@ pub fn edit_group_source(
                     .filter(|quote| matches!(quote, '\'' | '"'));
                 let encoded = match field {
                     GroupField::Exit => quote_dae_scalar(value),
-                    _ => quote_scalar(value, preferred),
+                    GroupField::Policy
+                    | GroupField::Default
+                    | GroupField::Final
+                    | GroupField::Tolerance
+                    | GroupField::IdleTimeout
+                    | GroupField::InterruptConnections
+                    | GroupField::CheckUrl => quote_scalar(value, preferred),
                 }?;
                 if let Some((_, value)) = fields.last() {
                     edits.push((value.span.start..value.span.end, encoded))?;
                 } else {
-                    if !additions.is_empty() {
-                        additions.push_str(newline);
-                    }
                     additions.push_str(indent);
                     additions.push_str("    ");
                     additions.push_str(field.key());
                     additions.push_str(": ");
                     additions.push_str(&encoded);
+                    additions.push_str(newline);
                 }
             }
             None => {
@@ -209,19 +276,9 @@ pub fn edit_group_source(
         }
         let mut members = members.iter();
         let mut filter_indent = None;
-        for child in group
-            .body()
-            .into_iter()
-            .flatten()
-            .filter(|s| !s.is_block() && !s.is_ignored())
+        for (text, key, value) in
+            scalar_statements(&group).filter(|(_, key, _)| key.raw() == "filter")
         {
-            let text = Text::segment(&child);
-            let Some((key, value)) = text.kv() else {
-                continue;
-            };
-            if key.raw() != "filter" {
-                continue;
-            }
             filter_indent = filter_indent.or_else(|| {
                 own_line_start(&source.content, key.span.start)
                     .map(|start| &source.content[start..key.span.start])
@@ -236,9 +293,6 @@ pub fn edit_group_source(
             }
         }
         for member in members {
-            if !additions.is_empty() {
-                additions.push_str(newline);
-            }
             if let Some(indent) = filter_indent {
                 additions.push_str(indent);
             } else {
@@ -247,20 +301,20 @@ pub fn edit_group_source(
             }
             additions.push_str("filter: ");
             additions.push_str(&member.expression()?);
+            additions.push_str(newline);
             if additions.len() > super::SourceLimits::DEFAULT.max_bytes {
                 return Err(SourceEditError::size_limit());
             }
         }
     }
     if !additions.is_empty() {
-        let close = group.span().end - 1;
-        match own_line_start(&source.content, close) {
-            Some(line_start) => edits.push((line_start..line_start, additions + newline))?,
-            None => edits.push((
-                close..close,
-                format!("{newline}{additions}{newline}{indent}"),
-            ))?,
-        }
+        edits.push(insert_before_close(
+            &source.content,
+            group.span().end,
+            additions,
+            newline,
+            indent,
+        ))?;
     }
     edits.apply(&source.content)
 }
@@ -294,13 +348,11 @@ pub fn append_chain_node_source(
     name: &str,
     hops: &[String],
 ) -> Result<String, SourceEditError> {
-    let mut value = String::new();
-    for hop in hops {
-        if !value.is_empty() {
-            value.push_str(" -> ");
-        }
-        value.push_str(&quote_dae_scalar(hop)?);
-    }
+    let value = hops
+        .iter()
+        .map(|hop| quote_dae_scalar(hop))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(" -> ");
     append_node_entry(source, name, &value, Some(hops))
 }
 
@@ -379,15 +431,65 @@ fn remove_node_matching(
     if duplicate {
         return Err(SourceEditError::default());
     }
-    Ok(target.map(|range| {
-        let mut output = source.content.to_string();
-        output.replace_range(line_of(&source.content, range), "");
-        output
-    }))
+    Ok(target.map(|range| remove_declaration(&source.content, range)))
 }
 
 fn is_blank(byte: &u8) -> bool {
     matches!(byte, b' ' | b'\t')
+}
+
+fn line_ending(content: &str) -> &'static str {
+    if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn line_indent(content: &str, offset: usize) -> &str {
+    own_line_start(content, offset).map_or("", |start| &content[start..offset])
+}
+
+fn insert_before_close(
+    content: &str,
+    block_end: usize,
+    lines: String,
+    newline: &str,
+    indent: &str,
+) -> (Range<usize>, String) {
+    let close = block_end - 1;
+    match own_line_start(content, close) {
+        Some(start) => (start..start, lines),
+        None => (close..close, format!("{newline}{lines}{indent}")),
+    }
+}
+
+fn scalar_statements<'d, 'a>(
+    block: &Segment<'d, 'a>,
+) -> impl Iterator<Item = (Text<'d, 'a>, Text<'d, 'a>, Text<'d, 'a>)> {
+    block
+        .body()
+        .into_iter()
+        .flatten()
+        .filter(|statement| !statement.is_block() && !statement.is_ignored())
+        .filter_map(|statement| {
+            let text = Text::segment(&statement);
+            let (key, value) = text.kv()?;
+            Some((text, key, value))
+        })
+}
+
+fn remove_declaration(content: &str, declaration: Range<usize>) -> String {
+    let mut output = content.to_owned();
+    output.replace_range(line_of(content, declaration), "");
+    output
+}
+
+fn is_bare_key(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
 }
 
 /// The whole line, newline included, when nothing but blanks shares it with
@@ -438,10 +540,7 @@ fn managed_entry(
         return Err(SourceEditError::default());
     }
     let quoted = quote_scalar(name, None).map_err(|_| SourceEditError::default())?;
-    let bare = name
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-        .then(|| name.to_owned());
+    let bare = is_bare_key(name).then(|| name.to_owned());
     // A bare key that the section reads back differently (`mux`) keeps its quotes.
     let mut reason = None;
     for key in bare.into_iter().chain([quoted]) {
@@ -488,27 +587,23 @@ fn managed_entry(
             Err(error) => reason = Some(error.diagnostic.message),
         }
     }
-    Err(SourceEditError {
-        reason,
-        ..Default::default()
-    })
+    Err(SourceEditError::with_reason(reason))
 }
 
 fn append_entry(document: &Document<'_>, section: &str, entry: &str) -> String {
     let content = document.source().text();
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = line_ending(content);
     let entry = entry.replace('\n', newline);
     let mut output = content.to_owned();
     if let Some(root) = document.sections().rfind(|root| root.header() == section) {
-        let close = root.span().end - 1;
-        match own_line_start(content, close) {
-            Some(line_start) => output.insert_str(line_start, &format!("    {entry}{newline}")),
-            None => output.insert_str(close, &format!("{newline}    {entry}{newline}")),
-        }
+        let (at, text) = insert_before_close(
+            content,
+            root.span().end,
+            format!("    {entry}{newline}"),
+            newline,
+            "",
+        );
+        output.insert_str(at.start, &text);
     } else {
         if !content.is_empty() && !content.ends_with('\n') {
             output.push_str(newline);
@@ -605,11 +700,7 @@ pub fn restore_listener_secrets(
     if super::sources::contains_api_secret(&document) {
         return Err(SourceEditError::default());
     }
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
+    let newline = line_ending(content);
     let blocks = listener_blocks(&document);
     let mut edits = Vec::new();
     for (api, value) in [("native_api", native_api), ("clash_api", clash_api)] {
@@ -687,7 +778,6 @@ fn listener_blocks<'d, 'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleSourceLocation {
     pub source_index: usize,
-    pub bytes: Range<usize>,
     pub line: usize,
     pub column: usize,
     /// Comment-free condition display, or the whole fallback statement.
@@ -695,19 +785,46 @@ pub struct RuleSourceLocation {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct RuleSourceIndex {
+pub struct RuleSourceList {
     pub rules: Vec<RuleSourceLocation>,
     pub fallback: Option<RuleSourceLocation>,
-    pub dns_request: DnsRuleSources,
-    pub dns_response: DnsRuleSources,
+}
+
+impl RuleSourceList {
+    fn record(&mut self, ordinal: Option<usize>, location: RuleSourceLocation) {
+        match ordinal {
+            Some(ordinal) => {
+                debug_assert_eq!(self.rules.len(), ordinal);
+                self.rules.push(location);
+            }
+            None => self.fallback = Some(location),
+        }
+    }
 }
 
 /// One DNS rule list; `expression` holds the whole statement as written,
 /// including its action.
+pub type DnsRuleSources = RuleSourceList;
+
 #[derive(Debug, Clone, Default)]
-pub struct DnsRuleSources {
-    pub rules: Vec<RuleSourceLocation>,
-    pub fallback: Option<RuleSourceLocation>,
+pub struct RuleSourceIndex {
+    pub routing: RuleSourceList,
+    pub dns_request: DnsRuleSources,
+    pub dns_response: DnsRuleSources,
+}
+
+impl Deref for RuleSourceIndex {
+    type Target = RuleSourceList;
+
+    fn deref(&self) -> &Self::Target {
+        &self.routing
+    }
+}
+
+impl DerefMut for RuleSourceIndex {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.routing
+    }
 }
 
 /// Index the runtime's last group declarations and the real rule parser's
@@ -739,36 +856,32 @@ pub fn source_indices(
     };
     let mut diagnostics =
         super::diagnostics::ParserDiagnostics::new(&mut notices, source.source.clone());
-    super::routing::parse_section_indexed(
-        &sections,
-        &mut diagnostics,
-        |ordinal, statement, _, _| {
-            let span = statement.span;
-            if let Some(index) = sources
-                .iter()
-                .position(|source| source.source.index() == span.source)
-            {
-                let (line, column) = documents[index].source().location(span.start);
-                let location = RuleSourceLocation {
-                    source_index: index,
-                    bytes: span.start..span.end,
-                    line,
-                    column,
-                    expression: match ordinal {
-                        Some(_) => statement.sub(span.start, statement.find("->").unwrap()),
-                        None => statement,
-                    }
-                    .trim()
-                    .display(),
-                };
-                if ordinal.is_some() {
-                    result.rules.push(location);
-                } else {
-                    result.fallback = Some(location);
-                }
-            }
-        },
-    )
+    let location_of = |span: Span, expression: String| {
+        let source_index = sources
+            .iter()
+            .position(|source| source.source.index() == span.source)?;
+        let (line, column) = documents[source_index].source().location(span.start);
+        Some(RuleSourceLocation {
+            source_index,
+            line,
+            column,
+            expression,
+        })
+    };
+    super::routing::parse_section_indexed(&sections, &mut diagnostics, |route| {
+        let (statement, expression, ordinal) = match route {
+            IndexedRoute::Rule {
+                ordinal,
+                statement,
+                condition,
+                ..
+            } => (statement, condition, Some(ordinal)),
+            IndexedRoute::Fallback { statement, .. } => (statement, statement, None),
+        };
+        if let Some(location) = location_of(statement.span, expression.display()) {
+            result.routing.record(ordinal, location);
+        }
+    })
     .map_err(|_| SourceEditError::default())?;
     let dns = documents
         .iter()
@@ -776,29 +889,15 @@ pub fn source_indices(
         .filter(|section| section.header() == "dns")
         .collect::<Vec<_>>();
     super::dns::parse_routing_indexed(&dns, &mut diagnostics, |response, index, line| {
-        let Some(source_index) = sources
-            .iter()
-            .position(|source| source.source.index() == line.span.source)
-        else {
+        let Some(location) = location_of(line.span, line.trim().raw().to_owned()) else {
             return;
-        };
-        let (line_number, column) = documents[source_index].source().location(line.span.start);
-        let location = RuleSourceLocation {
-            source_index,
-            bytes: line.span.start..line.span.end,
-            line: line_number,
-            column,
-            expression: line.trim().raw().to_owned(),
         };
         let list = if response {
             &mut result.dns_response
         } else {
             &mut result.dns_request
         };
-        match index {
-            Some(_) => list.rules.push(location),
-            None => list.fallback = Some(location),
-        }
+        list.record(index, location);
     });
     Ok((groups, result))
 }

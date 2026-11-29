@@ -32,18 +32,47 @@ fn component(out: &mut String, text: &str) {
     }
 }
 
-fn pair(out: &mut String, key: &str, value: Option<&str>) {
-    if let Some(value) = value {
-        out.push_str(key);
-        out.push('=');
-        component(out, value);
-        out.push('&');
-    }
+struct QueryBuf<'a> {
+    out: &'a mut String,
+    started: bool,
 }
 
-fn number(out: &mut String, key: &str, value: Option<impl std::fmt::Display>) {
-    if let Some(value) = value {
-        write!(out, "{key}={value}&").unwrap();
+impl<'a> QueryBuf<'a> {
+    fn new(out: &'a mut String) -> Self {
+        Self {
+            out,
+            started: false,
+        }
+    }
+
+    fn separator(&mut self) {
+        self.out.push(if self.started { '&' } else { '?' });
+        self.started = true;
+    }
+
+    fn pair(&mut self, key: &str, value: Option<&str>) {
+        if let Some(value) = value {
+            self.separator();
+            self.out.push_str(key);
+            self.out.push('=');
+            component(self.out, value);
+        }
+    }
+
+    fn number(&mut self, key: &str, value: Option<impl std::fmt::Display>) {
+        if let Some(value) = value {
+            self.separator();
+            let _ = write!(self.out, "{key}={value}");
+        }
+    }
+
+    fn list(&mut self, key: &str, values: impl IntoIterator<Item = impl std::fmt::Display>) {
+        let raw = values
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.pair(key, Some(&raw));
     }
 }
 
@@ -166,60 +195,58 @@ fn vmess_json(node: &Node, vmess: &VmessConfig, host: &str) -> Result<String, Co
 }
 
 fn stream_query(
-    out: &mut String,
+    query: &mut QueryBuf<'_>,
     stream: &StreamTransportOptions,
     tls: &TlsOptions,
 ) -> Result<(), ConfigError> {
-    pair(out, "type", Some(&stream.transport));
+    query.pair("type", Some(&stream.transport));
     if let Some(x) = &stream.xhttp {
-        pair(out, "host", x.host.as_deref());
-        pair(out, "path", Some(&x.path));
-        pair(out, "mode", Some(x.mode.as_str()));
+        query.pair("host", x.host.as_deref());
+        query.pair("path", Some(&x.path));
+        query.pair("mode", Some(x.mode.as_str()));
         if let Some(extra) = xhttp_extra(x)? {
-            pair(out, "extra", Some(&extra.to_string()));
+            query.pair("extra", Some(&extra.to_string()));
         }
-        pair(out, "alpn", Some(&tls.alpn.join(",")));
+        query.pair("alpn", Some(&tls.alpn.join(",")));
     } else {
-        pair(out, "host", stream.ws_host.as_deref());
-        pair(out, "path", stream.ws_path.as_deref());
-        pair(out, "serviceName", stream.grpc_service.as_deref());
+        query.pair("host", stream.ws_host.as_deref());
+        query.pair("path", stream.ws_path.as_deref());
+        query.pair("serviceName", stream.grpc_service.as_deref());
     }
     Ok(())
 }
 
-fn tls_query(out: &mut String, tls: &TlsOptions, insecure_key: &str) {
-    pair(out, "sni", tls.sni.as_deref());
+fn tls_query(query: &mut QueryBuf<'_>, tls: &TlsOptions, insecure_key: &str) {
+    query.pair("sni", tls.sni.as_deref());
     if tls.skip_cert_verify {
-        pair(out, insecure_key, Some("1"));
+        query.pair(insecure_key, Some("1"));
     }
-    pair(out, "pinSHA256", tls.pin_sha256.as_deref());
+    query.pair("pinSHA256", tls.pin_sha256.as_deref());
     if tls.ech_enabled {
-        pair(out, "ech", Some("1"));
+        query.pair("ech", Some("1"));
     }
-    pair(out, "ech_config", tls.ech_config.as_deref());
-    if tls.reality_public_key.is_some() {
-        pair(out, "security", Some("reality"));
-        pair(out, "pbk", tls.reality_public_key.as_deref());
-        pair(out, "sid", tls.reality_short_id.as_deref());
-        pair(out, "spx", tls.reality_spider_x.as_deref());
+    query.pair("ech_config", tls.ech_config.as_deref());
+    if let Some(pbk) = tls.reality_public_key.as_deref() {
+        query.pair("security", Some("reality"));
+        query.pair("pbk", Some(pbk));
+        query.pair("sid", tls.reality_short_id.as_deref());
+        query.pair("spx", tls.reality_spider_x.as_deref());
     }
 }
 
-fn vless_query(out: &mut String, cfg: &VlessConfig) {
+fn vless_query(query: &mut QueryBuf<'_>, cfg: &VlessConfig) {
     if cfg.tls.reality_public_key.is_none() {
-        pair(
-            out,
+        query.pair(
             "security",
             Some(if cfg.tls.enabled { "tls" } else { "none" }),
         );
     }
-    pair(out, "encryption", cfg.encryption.as_deref());
-    pair(out, "flow", cfg.flow.as_deref());
+    query.pair("encryption", cfg.encryption.as_deref());
+    query.pair("flow", cfg.flow.as_deref());
     if !cfg.udp_enabled() {
-        pair(out, "udp", Some("0"));
+        query.pair("udp", Some("0"));
     }
-    pair(
-        out,
+    query.pair(
         "packetEncoding",
         Some(if cfg.udp_encoding == VlessUdpEncoding::Native {
             "none"
@@ -228,20 +255,15 @@ fn vless_query(out: &mut String, cfg: &VlessConfig) {
         }),
     );
     match cfg.multiplex {
-        VlessMultiplex::Off => pair(out, "mux", Some("off")),
+        VlessMultiplex::Off => query.pair("mux", Some("off")),
         VlessMultiplex::H2 { padding } => {
-            pair(out, "mux", Some("h2mux"));
-            number(out, "padding", Some(padding));
+            query.pair("mux", Some("h2mux"));
+            query.number("padding", Some(padding));
         }
         VlessMultiplex::Xray { tcp, udp, udp443 } => {
-            pair(out, "mux", Some("xray"));
-            number(
-                out,
-                "concurrency",
-                Some(tcp.map_or(-1, |n| i32::from(n.get()))),
-            );
-            number(
-                out,
+            query.pair("mux", Some("xray"));
+            query.number("concurrency", Some(tcp.map_or(-1, |n| i32::from(n.get()))));
+            query.number(
                 "xudpConcurrency",
                 Some(match udp {
                     VlessUdpMux::Protocol => -1,
@@ -249,8 +271,7 @@ fn vless_query(out: &mut String, cfg: &VlessConfig) {
                     VlessUdpMux::Separate(n) => i32::from(n.get()),
                 }),
             );
-            pair(
-                out,
+            query.pair(
                 "xudpProxyUDP443",
                 Some(match udp443 {
                     Udp443Policy::Reject => "reject",
@@ -262,43 +283,29 @@ fn vless_query(out: &mut String, cfg: &VlessConfig) {
     }
 }
 
-fn wireguard_query(out: &mut String, wg: &WireGuardConfig) {
-    pair(
-        out,
-        "publickey",
-        Some(&STANDARD.encode(wg.public_key_bytes())),
-    );
+fn wireguard_query(query: &mut QueryBuf<'_>, wg: &WireGuardConfig) {
+    query.pair("publickey", Some(&STANDARD.encode(wg.public_key_bytes())));
     if let Some(key) = wg.preshared_key_bytes() {
-        pair(out, "presharedkey", Some(&STANDARD.encode(key)));
+        query.pair("presharedkey", Some(&STANDARD.encode(key)));
     }
     let local = wg
         .local_v4
         .map(std::net::IpAddr::V4)
         .into_iter()
         .chain(wg.local_v6.map(std::net::IpAddr::V6));
-    fn list(out: &mut String, key: &str, values: impl IntoIterator<Item = impl std::fmt::Display>) {
-        let mut raw = String::new();
-        for value in values {
-            if !raw.is_empty() {
-                raw.push(',');
-            }
-            write!(raw, "{value}").unwrap();
-        }
-        pair(out, key, Some(&raw));
-    }
-    list(out, "address", local);
-    list(out, "allowedips", &wg.allowed_ips);
+    query.list("address", local);
+    query.list("allowedips", &wg.allowed_ips);
     if let Some(reserved) = wg.reserved {
-        list(out, "reserved", reserved);
+        query.list("reserved", reserved);
     }
-    number(out, "mtu", Some(wg.mtu));
-    number(out, "keepalive", wg.persistent_keepalive);
+    query.number("mtu", Some(wg.mtu));
+    query.number("keepalive", wg.persistent_keepalive);
     if wg
         .network
         .as_deref()
         .is_some_and(|net| packet_network(net) == Ok(Some(false)))
     {
-        pair(out, "udp", Some("0"));
+        query.pair("udp", Some("0"));
     }
 }
 
@@ -358,7 +365,7 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
         }
     }
     if node.vmess().is_none() {
-        write!(out, "{host}:{}", node.port).unwrap();
+        let _ = write!(out, "{host}:{}", node.port);
     }
     if node
         .shadowsocks()
@@ -366,80 +373,71 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
     {
         out.push('/');
     }
-    out.push('?');
-    if let Some(tls) = node.tls() {
-        let key = match node.outbound {
-            Hysteria2(_) | AnyTls(_) => "insecure",
-            Tuic(_) | Juicity(_) => "allow_insecure",
-            _ => "allowInsecure",
-        };
-        tls_query(&mut out, tls, key);
+    let mut query = QueryBuf::new(&mut out);
+    let tls_query_key = match &node.outbound {
+        Hysteria2(c) => Some((&c.quic.tls, "insecure")),
+        AnyTls(c) => Some((&c.tls, "insecure")),
+        Tuic(c) => Some((&c.quic.tls, "allow_insecure")),
+        Juicity(c) => Some((&c.quic.tls, "allow_insecure")),
+        Trojan(c) => Some((&c.tls, "allowInsecure")),
+        Vmess(c) => Some((&c.tls, "allowInsecure")),
+        Vless(c) => Some((&c.tls, "allowInsecure")),
+        Shadowsocks(_) | Socks5(_) | WireGuard(_) | Direct | Block | Chain(_) => None,
+    };
+    if let Some((tls, key)) = tls_query_key {
+        tls_query(&mut query, tls, key);
         if let Some(stream) = node.transport() {
-            stream_query(&mut out, stream, tls)?;
+            stream_query(&mut query, stream, tls)?;
         }
     }
     match &node.outbound {
         Shadowsocks(c) => match (c.plugin.as_deref(), c.plugin_opts.as_deref()) {
             (Some(plugin), Some(opts)) if !opts.is_empty() && !plugin.contains(';') => {
-                pair(&mut out, "plugin", Some(&format!("{plugin};{opts}")))
+                query.pair("plugin", Some(&format!("{plugin};{opts}")))
             }
             (plugin, opts) => {
-                pair(&mut out, "plugin", plugin);
-                pair(&mut out, "plugin-opts", opts);
+                query.pair("plugin", plugin);
+                query.pair("plugin-opts", opts);
             }
         },
         Vmess(c) => {
-            pair(&mut out, "tls", Some(if c.tls.enabled { "1" } else { "0" }));
-            pair(&mut out, "scy", c.encryption.as_deref());
+            query.pair("tls", Some(if c.tls.enabled { "1" } else { "0" }));
+            query.pair("scy", c.encryption.as_deref());
         }
-        Vless(c) => vless_query(&mut out, c),
+        Vless(c) => vless_query(&mut query, c),
         Hysteria2(c) => {
-            pair(&mut out, "mport", c.port_hopping.as_deref());
-            number(&mut out, "mhop", c.hop_interval);
+            query.pair("mport", c.port_hopping.as_deref());
+            query.number("mhop", c.hop_interval);
             if let Some(password) = &c.obfs {
-                pair(&mut out, "obfs", Some("salamander"));
-                pair(&mut out, "obfs-password", Some(password));
+                query.pair("obfs", Some("salamander"));
+                query.pair("obfs-password", Some(password));
             }
-            number(&mut out, "upmbps", c.up_mbps);
-            number(&mut out, "downmbps", c.down_mbps);
-            number(
-                &mut out,
-                "initStreamReceiveWindow",
-                c.init_stream_recv_window,
-            );
-            number(&mut out, "initConnReceiveWindow", c.init_conn_recv_window);
-            number(
-                &mut out,
+            query.number("upmbps", c.up_mbps);
+            query.number("downmbps", c.down_mbps);
+            query.number("initStreamReceiveWindow", c.init_stream_recv_window);
+            query.number("initConnReceiveWindow", c.init_conn_recv_window);
+            query.number(
                 "disablePathMTUDiscovery",
                 c.disable_mtu_discovery.map(u8::from),
             );
-            number(&mut out, "mtu", c.quic.mtu);
+            query.number("mtu", c.quic.mtu);
         }
         Tuic(c) => {
-            pair(&mut out, "congestion_control", c.congestion.as_deref());
-            pair(&mut out, "alpn", c.alpn.as_deref());
-            number(
-                &mut out,
-                "initStreamReceiveWindow",
-                c.init_stream_recv_window,
-            );
-            number(&mut out, "initConnReceiveWindow", c.init_conn_recv_window);
-            number(&mut out, "mtu", c.quic.mtu);
+            query.pair("congestion_control", c.congestion.as_deref());
+            query.pair("alpn", c.alpn.as_deref());
+            query.number("initStreamReceiveWindow", c.init_stream_recv_window);
+            query.number("initConnReceiveWindow", c.init_conn_recv_window);
+            query.number("mtu", c.quic.mtu);
         }
-        Juicity(c) => number(&mut out, "mtu", c.quic.mtu),
+        Juicity(c) => query.number("mtu", c.quic.mtu),
         AnyTls(c) => {
-            number(
-                &mut out,
-                "idle_session_check_interval",
-                c.idle_session_check_interval,
-            );
-            number(&mut out, "idle_session_timeout", c.idle_session_timeout);
-            number(&mut out, "min_idle_session", c.min_idle_session);
+            query.number("idle_session_check_interval", c.idle_session_check_interval);
+            query.number("idle_session_timeout", c.idle_session_timeout);
+            query.number("min_idle_session", c.min_idle_session);
         }
-        WireGuard(c) => wireguard_query(&mut out, c),
-        _ => {}
+        WireGuard(c) => wireguard_query(&mut query, c),
+        Socks5(_) | Trojan(_) | Direct | Block | Chain(_) => {}
     }
-    out.pop(); // The empty '?' or the last pair's '&'.
     out.push('#');
     component(&mut out, &node.name);
     Ok(out)
@@ -447,8 +445,12 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
 
 // These spellings have identical dial behavior but different in-memory representations.
 fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
+    use OutboundConfig::*;
     if *original == imported {
         return true;
+    }
+    if std::mem::discriminant(original) != std::mem::discriminant(&imported) {
+        return false;
     }
     let restore_network = |from: &Option<String>, to: &mut Option<String>| {
         if from
@@ -464,9 +466,10 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
             b.enabled = a.enabled;
         }
     };
-    match (original, &mut imported) {
-        (OutboundConfig::Shadowsocks(a), OutboundConfig::Shadowsocks(b)) => {
-            if let Some((name, opts)) = a.plugin.as_deref().and_then(|p| p.split_once(';'))
+    let always_tls = match original {
+        Shadowsocks(a) => {
+            if let Shadowsocks(b) = &mut imported
+                && let Some((name, opts)) = a.plugin.as_deref().and_then(|p| p.split_once(';'))
                 && b.plugin.as_deref() == Some(name)
                 && (opts.is_empty()
                     || a.plugin_opts
@@ -480,37 +483,47 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
                 b.plugin.clone_from(&a.plugin);
                 b.plugin_opts.clone_from(&a.plugin_opts);
             }
+            false
         }
-        (OutboundConfig::Vmess(a), OutboundConfig::Vmess(b)) => {
-            restore_network(&a.network, &mut b.network);
-            if a.encryption.is_none() && b.encryption.as_deref() == Some("auto") {
-                b.encryption = None;
+        Vmess(a) => {
+            if let Vmess(b) = &mut imported {
+                restore_network(&a.network, &mut b.network);
+                if a.encryption.is_none() && b.encryption.as_deref() == Some("auto") {
+                    b.encryption = None;
+                }
             }
+            false
         }
-        (OutboundConfig::Trojan(a), OutboundConfig::Trojan(b)) => {
-            restore_network(&a.network, &mut b.network);
-            normalize_reality(&a.tls, &mut b.tls);
+        Trojan(a) => {
+            if let Trojan(b) = &mut imported {
+                restore_network(&a.network, &mut b.network);
+                normalize_reality(&a.tls, &mut b.tls);
+            }
+            false
         }
-        (OutboundConfig::Vless(a), OutboundConfig::Vless(b)) => {
-            normalize_reality(&a.tls, &mut b.tls);
+        Vless(a) => {
+            if let Vless(b) = &mut imported {
+                normalize_reality(&a.tls, &mut b.tls);
+            }
+            false
         }
-        (OutboundConfig::WireGuard(a), OutboundConfig::WireGuard(b)) => {
-            restore_network(&a.network, &mut b.network);
+        WireGuard(a) => {
+            if let WireGuard(b) = &mut imported {
+                restore_network(&a.network, &mut b.network);
+            }
+            false
         }
-        (OutboundConfig::AnyTls(a), OutboundConfig::AnyTls(b)) => {
-            restore_network(&a.network, &mut b.network);
-            b.tls.enabled = a.tls.enabled;
+        AnyTls(a) => {
+            if let AnyTls(b) = &mut imported {
+                restore_network(&a.network, &mut b.network);
+            }
+            true
         }
-        (OutboundConfig::Hysteria2(a), OutboundConfig::Hysteria2(b)) => {
-            b.quic.tls.enabled = a.quic.tls.enabled
-        }
-        (OutboundConfig::Tuic(a), OutboundConfig::Tuic(b)) => {
-            b.quic.tls.enabled = a.quic.tls.enabled
-        }
-        (OutboundConfig::Juicity(a), OutboundConfig::Juicity(b)) => {
-            b.quic.tls.enabled = a.quic.tls.enabled
-        }
-        _ => {}
+        Hysteria2(_) | Tuic(_) | Juicity(_) => true,
+        Socks5(_) | Direct | Block | Chain(_) => false,
+    };
+    if always_tls && let (Some(a), Some(b)) = (original.tls(), imported.tls_mut()) {
+        b.enabled = a.enabled;
     }
     *original == imported
 }

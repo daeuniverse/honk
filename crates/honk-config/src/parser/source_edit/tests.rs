@@ -14,10 +14,24 @@ fn managed_source(content: &str) -> super::super::LoadedConfig {
 #[test]
 fn splices_keep_insertions_at_the_same_offset_in_request_order() {
     let mut edits = Splices::default();
+    assert!(edits.is_empty());
     for (span, text) in [(1..2, "new"), (1..1, "first "), (1..1, "second ")] {
         edits.push((span, text.into())).unwrap();
     }
+    assert!(!edits.is_empty());
     assert_eq!(edits.apply("(x)").unwrap(), "(first second new)");
+
+    for invalid in [
+        vec![(Range { start: 2, end: 1 }, "inverted")],
+        vec![(0..2, "a"), (1..3, "b")],
+        vec![(0..4, "past-end")],
+    ] {
+        let mut edits = Splices::default();
+        for (span, text) in invalid {
+            edits.push((span, text.into())).unwrap();
+        }
+        assert!(edits.apply("(x)").is_err());
+    }
 }
 
 #[test]
@@ -994,14 +1008,29 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
     .unwrap();
     let index = source_indices(&loaded.sources).unwrap().1;
     assert_eq!(index.rules.len(), loaded.config.routing.rules.len());
-    assert_eq!((index.rules[0].source_index, index.rules[0].line), (0, 3));
     assert_eq!(
-        &first[index.rules[0].bytes.clone()],
-        "domain(\r\n 'example.test'\r\n ) -> direct"
+        (
+            index.rules[0].source_index,
+            index.rules[0].line,
+            index.rules[0].column,
+        ),
+        (0, 3, 2)
     );
-    assert_eq!((index.rules[1].source_index, index.rules[1].line), (1, 3));
-    let fallback = index.fallback.unwrap();
-    assert_eq!(fallback.source_index, 1);
+    assert_eq!(index.rules[0].expression, "domain( 'example.test')");
+    assert_eq!(
+        (
+            index.rules[1].source_index,
+            index.rules[1].line,
+            index.rules[1].column,
+        ),
+        (1, 3, 2)
+    );
+    assert_eq!(index.rules[1].expression, "dport(443)");
+    let fallback = index.fallback.as_ref().unwrap();
+    assert_eq!(
+        (fallback.source_index, fallback.line, fallback.column),
+        (1, 4, 2)
+    );
     assert_eq!(fallback.expression, "fallback: block");
 }
 

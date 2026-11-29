@@ -1,6 +1,7 @@
 use super::{
-    SourceEditError, Splices, append_entry, line_of, managed_document, managed_entry,
-    own_line_start, plain_document, quote_dae_scalar, quote_scalar,
+    SourceEditError, Splices, append_entry, insert_before_close, is_bare_key, line_ending,
+    line_indent, line_of, managed_document, managed_entry, plain_document, quote_dae_scalar,
+    quote_scalar, remove_declaration,
 };
 use crate::{
     assets::AssetsConfig,
@@ -31,6 +32,12 @@ pub fn append_subscription_source(
     url: &str,
     options: &SubscriptionOptions<'_>,
 ) -> Result<String, SourceEditError> {
+    if url::Url::parse(url)
+        .ok()
+        .is_none_or(|parsed| parsed.host_str().is_none())
+    {
+        return Err(SourceEditError::default());
+    }
     let quote = |value: &str| quote_scalar(value, None);
     let mut fields = Vec::new();
     if let Some(user_agent) = options.user_agent {
@@ -53,9 +60,6 @@ pub fn append_subscription_source(
         || subscription.update_interval
             != options.update_interval.unwrap_or(defaults.update_interval)
         || subscription.cache != options.cache.unwrap_or(defaults.cache)
-        || url::Url::parse(url)
-            .ok()
-            .is_none_or(|url| url.host_str().is_none())
     {
         return Err(SourceEditError::default());
     }
@@ -90,11 +94,7 @@ pub fn remove_subscription_source(
     let range = subscription_range(&document, assets, |row| {
         subscription_matches(row, subscription)
     })?;
-    Ok(range.map(|range| {
-        let mut output = source.content.to_string();
-        output.replace_range(line_of(&source.content, range), "");
-        output
-    }))
+    Ok(range.map(|range| remove_declaration(&source.content, range)))
 }
 
 fn subscription_matches(row: &Subscription, target: &Subscription) -> bool {
@@ -159,7 +159,7 @@ fn entry_at<'d, 'a>(segment: Segment<'d, 'a>, start: usize) -> Option<Segment<'d
 
 pub(super) fn option_spans<'d, 'a>(
     entry: &Segment<'d, 'a>,
-    key: &str,
+    keys: &[&str],
     legacy: bool,
     fields: &mut Vec<(Text<'d, 'a>, Text<'d, 'a>)>,
 ) {
@@ -175,10 +175,10 @@ pub(super) fn option_spans<'d, 'a>(
             {
                 continue;
             }
-            option_spans(&child, key, legacy, fields);
+            option_spans(&child, keys, legacy, fields);
         } else if !child.is_ignored()
             && let Some((field, value)) = text.kv()
-            && field.raw() == key
+            && keys.contains(&field.raw())
         {
             fields.push((text, value));
         }
@@ -219,19 +219,10 @@ pub fn edit_subscription_source(
     }
 
     let content = &source.content;
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let indent =
-        own_line_start(content, range.start).map_or("", |start| &content[start..range.start]);
+    let newline = line_ending(content);
+    let indent = line_indent(content, range.start);
     let tag = |name: &str| {
-        if !name.is_empty()
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-        {
+        if is_bare_key(name) {
             Ok(name.to_owned())
         } else {
             quote_scalar(name, None)
@@ -283,7 +274,7 @@ pub fn edit_subscription_source(
     ] {
         let Some(replacement) = change else { continue };
         let mut fields = Vec::new();
-        option_spans(&entry, key, legacy, &mut fields);
+        option_spans(&entry, &[key], legacy, &mut fields);
         if let Some(encoded) = replacement {
             if let Some((_, value)) = fields.last() {
                 edits.push((value.span.start..value.span.end, encoded))?;
@@ -301,11 +292,9 @@ pub fn edit_subscription_source(
     }
     if !additions.is_empty() {
         if entry.is_block() {
-            let close = range.end - 1;
-            match own_line_start(content, close) {
-                Some(start) => edits.push((start..start, additions)),
-                None => edits.push((close..close, format!("{newline}{additions}{indent}"))),
-            }?;
+            edits.push(insert_before_close(
+                content, range.end, additions, newline, indent,
+            ))?;
         } else {
             // A closing brace must be its own token, even when the scalar had a glued comment.
             let separator = if content[range.end..].starts_with('#') {

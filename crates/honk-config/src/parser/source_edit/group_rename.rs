@@ -1,5 +1,6 @@
 use super::{
-    SourceEditError, managed_document, quote_scalar, subgroup_name, subscription::option_spans,
+    SourceEditError, Splices, managed_document, quote_scalar, scalar_statements, subgroup_name,
+    subscription::option_spans,
 };
 use crate::{
     assets::AssetsConfig,
@@ -9,55 +10,10 @@ use crate::{
         diagnostics::ParserDiagnostics,
         dns, entries, groups,
         read::{self, Text},
-        routing,
+        routing::{self, IndexedRoute},
         sources::SourceSnapshot,
     },
 };
-use std::ops::Range;
-
-#[derive(Default)]
-pub(super) struct Splices {
-    replacements: Vec<(Range<usize>, String)>,
-    bytes: usize,
-}
-
-impl Splices {
-    pub(super) fn push(&mut self, edit: (Range<usize>, String)) -> Result<(), SourceEditError> {
-        self.bytes = self.bytes.saturating_add(edit.1.len());
-        if self.bytes > SourceLimits::DEFAULT.max_bytes {
-            return Err(SourceEditError::size_limit());
-        }
-        self.replacements.push(edit);
-        Ok(())
-    }
-
-    pub(super) fn apply(mut self, content: &str) -> Result<String, SourceEditError> {
-        self.replacements
-            .sort_by_key(|(range, _)| (range.start, range.end));
-        let mut end = 0;
-        let mut len = self.bytes;
-        for (span, _) in &self.replacements {
-            if span.start < end {
-                return Err(SourceEditError::default());
-            }
-            len += span.start - end;
-            end = span.end;
-        }
-        len += content.len() - end;
-        if len > SourceLimits::DEFAULT.max_bytes {
-            return Err(SourceEditError::size_limit());
-        }
-        let mut output = String::with_capacity(len);
-        let mut start = 0;
-        for (span, text) in self.replacements {
-            output.push_str(&content[start..span.start]);
-            output.push_str(&text);
-            start = span.end;
-        }
-        output.push_str(&content[start..]);
-        Ok(output)
-    }
-}
 
 /// All references in this source, including declarations hidden by later sources.
 pub struct RenamedSource {
@@ -100,19 +56,9 @@ fn rename_field(
     new: &str,
     edits: &mut Splices,
 ) -> Result<(), SourceEditError> {
-    for child in block
-        .body()
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_block() && !s.is_ignored())
-    {
-        if let Some((field, value)) = Text::segment(&child).kv()
-            && field.raw() == key
-        {
-            rename_scalar(value, old, new, edits)?;
-        }
-    }
-    Ok(())
+    scalar_statements(block)
+        .filter(|(_, field, _)| field.raw() == key)
+        .try_for_each(|(_, _, value)| rename_scalar(value, old, new, edits))
 }
 
 fn rename_subgroups(
@@ -128,29 +74,39 @@ fn rename_subgroups(
     {
         let argument = argument.trim();
         let raw = argument.unquote().raw();
-        if !raw.split([',', '|']).any(|part| part.trim() == old) {
-            continue;
+        let (changed, matched) = raw.split_inclusive([',', '|']).try_fold(
+            (String::with_capacity(raw.len()), false),
+            |(mut out, matched), part| {
+                let (body, sep) = match part.strip_suffix([',', '|']) {
+                    Some(body) => (body, &part[body.len()..]),
+                    None => (part, ""),
+                };
+                let trimmed_start = body.trim_start();
+                let trimmed = trimmed_start.trim_end();
+                let matched = if trimmed == old {
+                    subgroup_name(new)?;
+                    out.push_str(&body[..body.len() - trimmed_start.len()]);
+                    out.push_str(new);
+                    out.push_str(&trimmed_start[trimmed.len()..]);
+                    out.push_str(sep);
+                    true
+                } else {
+                    out.push_str(part);
+                    matched
+                };
+                if matched && out.len() > SourceLimits::DEFAULT.max_bytes {
+                    return Err(SourceEditError::size_limit());
+                }
+                Ok((out, matched))
+            },
+        )?;
+        if matched {
+            found = true;
+            edits.push((
+                argument.span.start..argument.span.end,
+                scalar_spelling(argument, &changed)?,
+            ))?;
         }
-        subgroup_name(new)?;
-        found = true;
-        let mut changed = String::with_capacity(raw.len());
-        for part in raw.split_inclusive([',', '|']) {
-            if part.trim_end_matches([',', '|']).trim() == old {
-                let start = part.find(old).expect("matched subgroup");
-                changed.push_str(&part[..start]);
-                changed.push_str(new);
-                changed.push_str(&part[start + old.len()..]);
-            } else {
-                changed.push_str(part);
-            }
-            if changed.len() > SourceLimits::DEFAULT.max_bytes {
-                return Err(SourceEditError::size_limit());
-            }
-        }
-        edits.push((
-            argument.span.start..argument.span.end,
-            scalar_spelling(argument, &changed)?,
-        ))?;
     }
     Ok(found)
 }
@@ -169,11 +125,13 @@ fn rename_subscription_entries(
         let legacy = Text::segment(block)
             .kv()
             .is_some_and(|(_, v)| v.raw().is_empty());
+        let keys: &[&str] = if legacy {
+            &["route", "download_detour"]
+        } else {
+            &["route"]
+        };
         let mut fields = Vec::new();
-        option_spans(block, "route", legacy, &mut fields);
-        if legacy {
-            option_spans(block, "download_detour", true, &mut fields);
-        }
+        option_spans(block, keys, legacy, &mut fields);
         for (_, value) in fields {
             rename_scalar(value, old, new, edits)?;
         }
@@ -200,18 +158,11 @@ fn rename_in_group(
         edits.push((header.span.start..header.span.end, new.to_owned()))?;
     }
     let mut has_subgroup = false;
-    for child in group
-        .body()
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_block() && !s.is_ignored())
-    {
-        if let Some((key, value)) = Text::segment(&child).kv() {
-            match key.raw() {
-                "filter" => has_subgroup |= rename_subgroups(value, old, new, edits)?,
-                "final" | "exit" => rename_scalar(value, old, new, edits)?,
-                _ => {}
-            }
+    for (_, key, value) in scalar_statements(group) {
+        match key.raw() {
+            "filter" => has_subgroup |= rename_subgroups(value, old, new, edits)?,
+            "final" | "exit" => rename_scalar(value, old, new, edits)?,
+            _ => {}
         }
     }
     if has_subgroup {
@@ -335,7 +286,7 @@ impl<'a> GroupRename<'a> {
                     for block in root.body().into_iter().flatten().filter(Segment::is_block) {
                         match block.header() {
                             "native_api" => {
-                                let count = edits.replacements.len();
+                                let count = edits.len();
                                 rename_field(
                                     &block,
                                     "geodata_download_detour",
@@ -343,7 +294,7 @@ impl<'a> GroupRename<'a> {
                                     new,
                                     &mut edits,
                                 )?;
-                                native_settings_changed |= edits.replacements.len() != count;
+                                native_settings_changed |= edits.len() != count;
                             }
                             "clash_api" => rename_field(
                                 &block,
@@ -360,42 +311,46 @@ impl<'a> GroupRename<'a> {
             }
         }
         let mut result = Ok(());
-        routing::parse_section_indexed(
-            &routing,
-            &mut diagnostics,
-            |ordinal, stmt, outbound, must| {
-                if result.is_err() || outbound != old {
-                    return;
+        routing::parse_section_indexed(&routing, &mut diagnostics, |route| {
+            let (target, outbound, must) = match route {
+                IndexedRoute::Rule {
+                    target,
+                    outbound,
+                    must,
+                    ..
                 }
-                let start = if ordinal.is_some() {
-                    stmt.find("->").unwrap() + 2
-                } else {
-                    stmt.find(":").unwrap() + 1
+                | IndexedRoute::Fallback {
+                    target,
+                    outbound,
+                    must,
+                    ..
+                } => (target, outbound, must),
+            };
+            if result.is_err() || outbound != old {
+                return;
+            }
+            let token = if must {
+                let Some(open) = source.content[target.span.start..target.span.end].rfind('(')
+                else {
+                    result = Err(SourceEditError::default());
+                    return;
                 };
-                let target = stmt.sub(start, stmt.span.end).trim();
-                let token = if must {
-                    let Some(open) = source.content[target.span.start..target.span.end].rfind('(')
-                    else {
-                        result = Err(SourceEditError::default());
-                        return;
-                    };
-                    target
-                        .sub(target.span.start, target.span.start + open)
-                        .trim()
-                } else {
-                    target
-                };
-                let span = token.span.start..token.span.end;
-                result = if &source.content[span.clone()] == old {
-                    edits.push((span, new.to_owned()))
-                } else {
-                    Err(SourceEditError::default())
-                };
-            },
-        )
+                target
+                    .sub(target.span.start, target.span.start + open)
+                    .trim()
+            } else {
+                target
+            };
+            let span = token.span.start..token.span.end;
+            result = if &source.content[span.clone()] == old {
+                edits.push((span, new.to_owned()))
+            } else {
+                Err(SourceEditError::default())
+            };
+        })
         .map_err(|_| SourceEditError::default())?;
         result?;
-        if edits.replacements.is_empty() {
+        if edits.is_empty() {
             return Ok(None);
         }
         Ok(Some(RenamedSource {
