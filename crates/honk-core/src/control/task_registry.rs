@@ -212,7 +212,7 @@ impl TaskRegistry {
             |completed| {
                 let future = create();
                 let completed = Completed(completed);
-                (future.map(move |()| drop(completed)), None)
+                Ok((future.map(move |()| drop(completed)), None))
             },
             buffers,
             Some(size_of::<F>() + size_of::<Completed>()),
@@ -229,6 +229,17 @@ impl TaskRegistry {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.try_spawn_scoped_with(|registration| Ok(create(registration)), buffers)
+    }
+
+    pub(super) fn try_spawn_scoped_with<F>(
+        &mut self,
+        create: impl FnOnce(AbortRegistration) -> io::Result<F>,
+        buffers: usize,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         self.check_open()?;
         let buffers = buffers
             .checked_add(ABORT_PAIR_MEMORY)
@@ -236,9 +247,9 @@ impl TaskRegistry {
         self.spawn_accounted(
             |completed| {
                 let (abort, registration) = AbortHandle::new_pair();
-                let future = create(registration);
+                let future = create(registration)?;
                 let completed = Completed(completed);
-                (future.map(move |()| drop(completed)), Some(abort))
+                Ok((future.map(move |()| drop(completed)), Some(abort)))
             },
             buffers,
             None,
@@ -258,7 +269,7 @@ impl TaskRegistry {
 
     fn spawn_accounted<F>(
         &mut self,
-        create: impl FnOnce(Arc<AtomicUsize>) -> (F, Option<AbortHandle>),
+        create: impl FnOnce(Arc<AtomicUsize>) -> io::Result<(F, Option<AbortHandle>)>,
         buffers: usize,
         ordinary_future_bytes: Option<usize>,
     ) -> io::Result<Option<tokio::task::AbortHandle>>
@@ -280,7 +291,7 @@ impl TaskRegistry {
         let runtime = charges
             .runtime
             .get_or_insert_with(tokio::runtime::Handle::current);
-        let (future, scoped_abort) = create(Arc::clone(&charges.completed));
+        let (future, scoped_abort) = create(Arc::clone(&charges.completed))?;
         let task = self.tasks.spawn_on(future, runtime);
         let (state, exposed) = match scoped_abort {
             Some(handle) => (TaskState::Scoped(task.id(), handle), None),

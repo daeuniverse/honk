@@ -789,7 +789,11 @@ fn single_udp_checksum_uses_only_transparent_udp_family_capability() {
         ] {
             let mut stack = Stack::new(cfg, Instant::now());
             let mut bytes = [0; 1500];
-            for data in [&[][..], b"odd-sized", &[0x45; 1372]] {
+            let len = 10u16;
+            let seed = pseudo_seed(src.ip(), dst.ip(), PROTO_UDP, usize::from(len));
+            let header = [src.port(), dst.port(), len, seed].map(u16::to_be_bytes);
+            let mangled = (!sum16(header.as_flattened(), 0)).to_be_bytes();
+            for data in [&[][..], b"odd-sized", &[0x45; 1372], &mangled] {
                 let tx = stack
                     .udp_send_from_with(src, dst, data, caps, &mut bytes)
                     .unwrap();
@@ -810,8 +814,15 @@ fn single_udp_checksum_uses_only_transparent_udp_family_capability() {
                         pseudo_seed(src.ip(), dst.ip(), PROTO_UDP, data.len() + 8)
                     );
                     complete_checksum(&mut bytes[..tx.len], start, 6);
+                    // Linux skb_checksum_help represents a computed UDP zero as all ones.
+                    if bytes[start + 6..start + 8] == [0, 0] {
+                        bytes[start + 6..start + 8].fill(0xff);
+                    }
                 } else {
                     assert_eq!(tx.csum, TxCsum::Full);
+                }
+                if data == mangled {
+                    assert_eq!(&bytes[start + 6..start + 8], &[0xff, 0xff]);
                 }
                 assert!(wire::udp::verify_checksum(
                     src.ip(),

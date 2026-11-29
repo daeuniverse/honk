@@ -911,6 +911,11 @@ impl PacketDriver {
     ) -> io::Result<()> {
         if let Some(owner) = &mut self.local {
             owner.direct.bind_worker_epoll(epoll, realm_index)?;
+            if owner.generated_udp
+                && let Ok(fence) = DirectRelayFence::new(&self.scope.0.budget)
+            {
+                owner.direct.enable_udp(&self.scope, fence);
+            }
         }
         Ok(())
     }
@@ -973,7 +978,7 @@ impl PacketDriver {
                 }
                 publish();
             }
-            turn.worked
+            owner.direct.service_udp(cx) || turn.worked
         } else {
             false
         };

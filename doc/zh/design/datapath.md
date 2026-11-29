@@ -170,6 +170,8 @@ Endpoint 的本机地址集合包含命名空间所有有效地址，包括 depr
 
 TUN 使用独立 watcher：无关 link/address/route/rule 变化触发依赖复查，不关闭 TUN；自有 link、地址、路由或规则变化以及畸形或丢失通知仍为致命错误。
 
+只有数值目标、未嗅探且实际选中内置 Direct 时，队列才接手私有 UDP socket。DNS（包括原始 UDP/53）、HostFacts、辅助捕获、代理链和共享源仍由原驱动处理。发送由本地 socket 接受后才计数，回复由输出端接受后才计数。XDP 先发布 TX 前缀再确认直接生成的回复；CQ 到达才归还所有者。两种执行器均在成功收发后刷新 30 秒 NAT 时间戳；单凭时间戳过期不会淘汰仍被驱动持有的映射。活跃接收器的无回复超时仍为 120 秒。
+
 Endpoint 回复身份以逻辑 scope 和源 IP 为键，共用 4096 项表。只有不再被协议状态、
 TIME_WAIT、initializer/source receiver、DNS 工作及排队/已导出输出持有的条目才可
 回收。冲突的 MAC/VLAN 声明不能替换活跃 owner，陌生 RST 不能学习或毒化 peer；

@@ -1,0 +1,399 @@
+use super::*;
+use crate::control::netstack::{
+    CAPTURE_MEMORY, DatagramSender, PacketDriver, PacketOwner, capture_tun_realm,
+};
+use crate::xdp::worker::epoll::WorkerEpoll;
+use honk_datapath::buffer::TxClass;
+use honk_netstack::{TxCaps, TxCsum, wire};
+use tokio::net::UdpSocket;
+
+#[derive(Debug)]
+struct Reply(DatagramSender, SocketAddr);
+impl UdpReplySocketFactory for Reply {
+    fn uses_fd(&self) -> bool {
+        false
+    }
+    fn create(
+        &self,
+        scope: ScopeId,
+        source: SocketAddr,
+        _: Option<&SourceWork>,
+    ) -> io::Result<ReplySocketFd> {
+        assert_eq!(source, self.1, "unregistered peer reached the reply sink");
+        assert_eq!(scope, self.0.scope());
+        Ok(ReplySocketFd::Packet(self.0.clone()))
+    }
+}
+struct Device {
+    epoll: Option<WorkerEpoll>,
+    index: usize,
+    drivers: Vec<PacketDriver>,
+    scopes: Vec<PacketScope>,
+    owners: Vec<PacketOwner>,
+}
+impl Device {
+    fn new(queues: usize, client: SocketAddr, dst: SocketAddr) -> (Self, DatagramSender) {
+        if queues == 0 {
+            let path = crate::xdp::ReturnPath {
+                realm: 1,
+                device: 0,
+                mac: [2, 0, 0, 0, 0, 1],
+                vlan_tci: [0; 2],
+                vlan_proto: [0; 2],
+                vlan_count: 0,
+            };
+            let (scope, owner, mut driver, sender) =
+                PacketScope::udp_reply_fixture(client, dst, path);
+            let epoll = WorkerEpoll::new(&scope.budget(), 0).unwrap();
+            driver.enable_generated_udp();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            (
+                Self {
+                    epoll: Some(epoll),
+                    index: 0,
+                    drivers: vec![driver],
+                    scopes: vec![scope],
+                    owners: vec![owner],
+                },
+                sender,
+            )
+        } else {
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, owners) = capture_tun_realm(
+                1500,
+                queues,
+                TxCaps {
+                    udp_csum4: true,
+                    udp_csum6: true,
+                    ..TxCaps::NONE
+                },
+                &budget,
+            )
+            .unwrap();
+            let index = realm.worker_for_udp(client);
+            let scopes = realm.owners().to_vec();
+            let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
+            PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+                .unwrap()
+                .unwrap();
+            let sender = scopes[index]
+                .datagram_sender_for(dst, scopes[index].hold_udp_source(client).unwrap())
+                .unwrap();
+            (
+                Self {
+                    epoll: None,
+                    index,
+                    drivers,
+                    scopes,
+                    owners,
+                },
+                sender,
+            )
+        }
+    }
+    fn tick(&mut self) {
+        let driver = &mut self.drivers[self.index];
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Some(poll) = &self.epoll {
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+            let n = poll.poll_nonblocking(&mut events).unwrap();
+            for e in &events[..n] {
+                driver.direct_socket_ready(e.u64, e.events);
+            }
+            driver.poll_local_io_sync(&mut cx, Instant::now()).unwrap();
+        } else {
+            driver.service_tun_direct(&mut cx, Instant::now()).unwrap();
+        }
+    }
+    async fn until(&mut self, mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                self.tick();
+                if ready() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bound device turn must make progress");
+    }
+    async fn stop(self) {
+        for scope in &self.scopes {
+            scope.shutdown(true);
+        }
+        for mut driver in self.drivers {
+            driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+        }
+        for owner in self.owners {
+            owner.run().await;
+        }
+    }
+}
+async fn exchange(queues: usize) {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = peer.local_addr().unwrap();
+    let client = "192.0.2.1:41832".parse().unwrap();
+    let (mut device, sender) = Device::new(queues, client, dst);
+    let scope = device.scopes[device.index].clone();
+    let budget = scope.budget();
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
+            .unwrap(),
+    );
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let direct = honk_outbound::group::OwnedTarget::node(
+        config
+            .nodes
+            .into_iter()
+            .find(|n| n.protocol() == honk_config::types::NodeProtocol::Direct)
+            .unwrap(),
+    );
+    let candidate = honk_outbound::ProxyRegistry::default_resolver()
+        .unwrap()
+        .prepare_direct_udp(generation, &direct, dst, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = scope
+        .direct_udp_queue()
+        .unwrap()
+        .register(candidate, &pool)
+        .ok()
+        .expect("funded Direct watch");
+    let endpoint = Arc::new(UdpEndpoint::new_direct(
+        socket.clone(),
+        direct.node.id,
+        honk_outbound::alive::IpVersion::V4,
+        None,
+    ));
+    let stats = Arc::new(StatsManager::new());
+    let enqueue = |data: &[u8]| {
+        pool.reserve_or_enqueue_at(
+            scope.scope(),
+            client,
+            dst,
+            data,
+            None,
+            UdpFlowOwner::packet(),
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+        )
+    };
+    let EndpointReservation::Initializing(mut lease) = enqueue(b"first") else {
+        panic!("no initializer")
+    };
+    assert!(matches!(
+        enqueue(b"follower"),
+        EndpointReservation::Enqueued
+    ));
+    let mut rx = lease.take_queue_receiver().unwrap();
+    let follower = rx.try_recv().unwrap();
+    let reply = Arc::new(pool.create_reply_socket(scope.scope(), dst, None).unwrap());
+    let mut handle = pool.spawn_driver(
+        scope.scope(),
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        endpoint.clone(),
+        rx,
+        reply,
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        stats.clone(),
+        stats.outbound_tracker("direct", crate::stats::OutboundKind::Node),
+    );
+    device.tick();
+    handle.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(endpoint.clone()));
+    let flags = &socket.watch.signal.interest;
+    socket
+        .retry(io::ErrorKind::WouldBlock.into(), WRITE)
+        .await
+        .unwrap();
+    handle
+        .start_with_followers(lease.take_first().unwrap(), vec![follower])
+        .unwrap();
+    drop(lease);
+    assert!(matches!(enqueue(b""), EndpointReservation::Enqueued));
+    let mut ack = std::pin::pin!(handle.wait_first_ack());
+    assert!(futures::poll!(&mut ack).is_pending());
+    assert_eq!(endpoint.byte_counters().0.load(Ordering::Relaxed), 0);
+    {
+        let retry = socket.retry(io::Error::from_raw_os_error(libc::ENOBUFS), WRITE);
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        retry.await.unwrap();
+    }
+    // The real initial writable edge may already have been consumed when the driver announced Ready.
+    flags.fetch_or(WRITE, Ordering::Relaxed);
+    socket.watch.signal.schedule();
+    device
+        .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 13)
+        .await;
+    ack.await.unwrap();
+    let mut buf = [0; 64];
+    let mut addr = None;
+    for expected in [b"first".as_slice(), b"follower", b""] {
+        let (n, source) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], expected);
+        assert_eq!(*addr.get_or_insert(source), source);
+    }
+    let addr = addr.unwrap();
+    foreign.send_to(b"wrong", addr).await.unwrap();
+    peer.send_to(b"real", addr).await.unwrap();
+    if queues == 0 {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                device.tick();
+                if device.drivers[0].pending_udp_scope().is_some() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !endpoint.has_reply(),
+            "unpublished XDP reply must not supply first_reply"
+        );
+        assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 0);
+        let mut retained = None;
+        let mut packet = [0; 1500];
+        scope.with_udp_replies(|batch| {
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
+                        retained = Some((n, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = retained.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        assert_eq!(&packet[ip.payload.start + 8..n], b"real");
+        device.until(|| endpoint.has_reply()).await;
+        assert!(device.drivers[0].complete_local(&mut owner));
+    } else {
+        device.until(|| endpoint.has_reply()).await;
+        device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Bulk, |hdr, _, tx| {
+                assert_eq!(&hdr[28..], b"real");
+                assert_eq!(
+                    tx.csum,
+                    TxCsum::Partial {
+                        start: 20,
+                        offset: 6
+                    }
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+    endpoint.expire_for_test();
+    assert_eq!(
+        pool.janitor_cycle(),
+        0,
+        "live receiver still owns its 30s-expired mapping"
+    );
+    assert!(matches!(enqueue(b"again"), EndpointReservation::Enqueued));
+    device
+        .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 18)
+        .await;
+    let (n, same) = peer.recv_from(&mut buf).await.unwrap();
+    assert_eq!((&buf[..n], same), (b"again".as_slice(), addr));
+    if queues != 0 {
+        let prepare = device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Control, |_, _, _| {
+                panic!("no TCP input yet")
+            })
+            .unwrap();
+        assert!(matches!(
+            prepare,
+            crate::control::netstack::TunOutput::Progress
+                | crate::control::netstack::TunOutput::Idle
+        ));
+        let mut challenge = [0; 80];
+        let n = wire::tcp::emit_packet(
+            &mut challenge,
+            client.ip(),
+            dst.ip(),
+            &wire::tcp::Header {
+                src_port: client.port(),
+                dst_port: dst.port(),
+                seq: 3,
+                ack: 73,
+                flags: wire::tcp::ACK,
+                window: 512,
+                urgent: 0,
+                options: Default::default(),
+            },
+            [&[], &[]],
+        )
+        .unwrap();
+        assert_eq!(
+            scope.receive(&challenge[..n], Instant::now()),
+            honk_netstack::Rx::Dropped(honk_netstack::DropReason::NoFlow)
+        );
+        for i in 0..40u8 {
+            assert!(matches!(enqueue(&[i]), EndpointReservation::Enqueued));
+        }
+        device.tick();
+        let sent = endpoint.byte_counters().0.load(Ordering::Relaxed) - 18;
+        assert!(
+            (1..=32).contains(&sent),
+            "UDP exceeded its turn or made no progress: {sent}"
+        );
+        let output = device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Control, |header, _, _| {
+                let ip = wire::parse_ip(header).unwrap();
+                let (tcp, _) = wire::tcp::parse(&header[ip.payload]).unwrap();
+                assert_ne!(tcp.flags & wire::tcp::RST, 0);
+                assert_eq!(tcp.seq, 73);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            output,
+            crate::control::netstack::TunOutput::Packet(_)
+        ));
+        device
+            .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 58)
+            .await;
+        for i in 0..40u8 {
+            let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], from), (&[i][..], addr));
+        }
+    }
+    let (tx, mut removed) = mpsc::channel(1);
+    pool.set_remove_sink(tx);
+    assert!(pool.close_exact(scope.scope(), client, dst, 0, 1, None));
+    device.until(|| endpoint.ref_count() == 0).await;
+    drop((socket, endpoint));
+    let removal = removed.recv().await.unwrap();
+    assert!(pool.wait_removal_io(&removal).await);
+    pool.finish_removal(&removal, true);
+    assert!(pool.shutdown().await.joined);
+    drop((pool, scope));
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+}
+#[tokio::test]
+async fn xdp_direct_only_credits_registered_peer_after_publication() {
+    exchange(0).await;
+}
+#[tokio::test]
+async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
+    for queues in [1, 4] {
+        exchange(queues).await;
+    }
+}

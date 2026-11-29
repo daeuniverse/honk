@@ -26,20 +26,49 @@ pub(super) async fn receive_loop(
     outbound_tracker: Arc<OutboundTracker>,
 ) -> io::Result<()> {
     let ipver = endpoint.health_family;
-    let transport = endpoint
-        .flow_transport()
-        .expect("ordinary UDP receive loop requires a PacketTransport");
-    // Heap, not inline: an inline array adds 64 KiB to every endpoint task.
-    let mut buf = vec![0u8; super::super::budget::RECEIVE_BYTES];
+    let transport = endpoint.flow_transport();
+    #[cfg(target_os = "linux")]
+    let (client_addr, client_dst) = if matches!(&endpoint.transport, EndpointTransport::Direct(_)) {
+        (
+            source::normalize_socket_addr(client_addr),
+            source::normalize_socket_addr(client_dst),
+        )
+    } else {
+        (client_addr, client_dst)
+    };
+    // Private Direct borrows a funded queue buffer only while it holds a received packet.
+    let mut buf = vec![
+        0;
+        if transport.is_some() {
+            super::super::budget::RECEIVE_BYTES
+        } else {
+            0
+        }
+    ];
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
         reply_idle_timeout
             .as_mut()
             .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+        #[cfg(target_os = "linux")]
+        let mut loan = None;
+        let recv = async {
+            #[cfg(target_os = "linux")]
+            if let EndpointTransport::Direct(socket) = &endpoint.transport {
+                let (buffer, peer) = socket.recv().await?;
+                let n = buffer.as_ref().len();
+                loan = Some(buffer);
+                return Ok((n, peer));
+            }
+            transport
+                .expect("private transport")
+                .recv_packet(&mut buf)
+                .await
+        };
         let received = tokio::select! {
             biased;
-            packet = transport.recv_packet(&mut buf) => Some(packet),
+            packet = recv => Some(packet),
             _ = reply_idle_timeout.as_mut() => None,
         };
         let (n, source) = match received {
@@ -49,10 +78,15 @@ pub(super) async fn receive_loop(
                 return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
             }
         };
-        if source != endpoint.relay_addr
-            && !transport.allows_full_cone_replies()
-            && !endpoint.validate_reply_peer(source)
-        {
+        let accepts = match transport {
+            Some(transport) => {
+                source == endpoint.relay_addr
+                    || transport.allows_full_cone_replies()
+                    || endpoint.validate_reply_peer(source)
+            }
+            None => endpoint.validate_reply_peer(source),
+        };
+        if !accepts {
             endpoint.native.dropped("unexpected_reply_peer", None);
             debug!(
                 "UDP endpoint driver rejecting unexpected reply peer {}",
@@ -108,7 +142,11 @@ pub(super) async fn receive_loop(
                 }
             }
         };
-        let delivered = reply_socket.send_to(&buf[..n], client_addr).await;
+        #[cfg(target_os = "linux")]
+        let data = loan.as_ref().map_or_else(|| &buf[..n], AsRef::as_ref);
+        #[cfg(not(target_os = "linux"))]
+        let data = &buf[..n];
+        let delivered = reply_socket.send_to(data, client_addr).await;
         if delivered
             .as_ref()
             .is_err_and(|error| !is_auxiliary_retirement(error))

@@ -118,6 +118,8 @@ impl UdpTerminal {
 
 mod admission;
 mod budget;
+#[cfg(target_os = "linux")]
+pub(crate) mod direct;
 mod evidence;
 mod foreign_reply;
 #[cfg_attr(not(feature = "native-api"), path = "observation/inert.rs")]
@@ -194,6 +196,8 @@ pub(crate) const MAX_ENDPOINTS: usize = 32_768;
 pub(in crate::control) const MAX_REPLY_SOCKETS_PER_ENDPOINT: usize = 8;
 enum EndpointTransport {
     Flow(Arc<dyn honk_outbound::proxy::PacketTransport>),
+    #[cfg(target_os = "linux")]
+    Direct(Arc<direct::Socket>),
     Source(SourceEndpoint),
 }
 
@@ -347,12 +351,32 @@ impl UdpEndpoint {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn new_direct(
+        socket: Arc<direct::Socket>,
+        node: uuid::Uuid,
+        family: honk_outbound::alive::IpVersion,
+        score: Option<ScoreReporter>,
+    ) -> Self {
+        let peer = socket.target();
+        let endpoint = Self::new_inner(
+            EndpointTransport::Direct(socket),
+            peer,
+            false,
+            node,
+            family,
+            score,
+        );
+        endpoint.record_pending_reply_peer(peer);
+        endpoint
+    }
+
     pub(in crate::control) fn packet_source(&self) -> Option<&SourceWork> {
         self.packet_source
             .as_ref()
             .or_else(|| match &self.transport {
                 EndpointTransport::Source(source) => source.packet_source(),
-                EndpointTransport::Flow(_) => None,
+                _ => None,
             })
     }
 
@@ -549,8 +573,8 @@ impl UdpEndpoint {
             return;
         }
         match &self.transport {
-            EndpointTransport::Flow(_) => self.dead.store(true, Ordering::Release),
             EndpointTransport::Source(source) => source.retire(&self.dead, fence_peer),
+            _ => self.dead.store(true, Ordering::Release),
         }
     }
 
@@ -577,36 +601,48 @@ impl UdpEndpoint {
     fn flow_transport(&self) -> Option<&dyn honk_outbound::proxy::PacketTransport> {
         match &self.transport {
             EndpointTransport::Flow(transport) => Some(transport.as_ref()),
-            EndpointTransport::Source(_) => None,
+            _ => None,
         }
     }
 
     fn is_source(&self) -> bool {
-        match &self.transport {
-            EndpointTransport::Flow(_) => false,
-            EndpointTransport::Source(_) => true,
-        }
+        matches!(&self.transport, EndpointTransport::Source(_))
     }
 
     fn send_timeout(&self) -> Duration {
         match &self.transport {
             EndpointTransport::Flow(transport) => transport.send_timeout(),
             EndpointTransport::Source(source) => source.send_timeout(),
+            #[cfg(target_os = "linux")]
+            EndpointTransport::Direct(_) => driver::TRANSPORT_SEND_TIMEOUT,
         }
     }
 
     fn send_timeout_is_congestion(&self) -> bool {
-        self.packet_transport().send_timeout_is_congestion()
+        self.packet_transport()
+            .is_none_or(|p| p.send_timeout_is_congestion())
     }
 
     fn quic_path_stalled(&self) -> bool {
-        self.packet_transport().quic_path_stalled()
+        self.packet_transport()
+            .is_some_and(|p| p.quic_path_stalled())
     }
 
-    fn packet_transport(&self) -> &dyn honk_outbound::proxy::PacketTransport {
+    fn packet_transport(&self) -> Option<&dyn honk_outbound::proxy::PacketTransport> {
         match &self.transport {
-            EndpointTransport::Flow(transport) => transport.as_ref(),
-            EndpointTransport::Source(source) => source.packet_transport(),
+            EndpointTransport::Flow(transport) => Some(transport.as_ref()),
+            EndpointTransport::Source(source) => Some(source.packet_transport()),
+            #[cfg(target_os = "linux")]
+            EndpointTransport::Direct(_) => None,
+        }
+    }
+
+    pub(in crate::control) fn executor_name(&self) -> &'static str {
+        match self.transport {
+            EndpointTransport::Flow(_) => "flow_driver",
+            EndpointTransport::Source(_) => "shared_source",
+            #[cfg(target_os = "linux")]
+            EndpointTransport::Direct(_) => "queue_direct",
         }
     }
 
@@ -626,6 +662,10 @@ impl UdpEndpoint {
     ) -> io::Result<Option<Instant>> {
         let operation = async {
             match &self.transport {
+                #[cfg(target_os = "linux")]
+                EndpointTransport::Direct(socket) => {
+                    socket.send(data, &self.dead).await.map(|()| None)
+                }
                 EndpointTransport::Flow(transport) if confirmed => {
                     if let Some(evidence) = self
                         .evidence
@@ -678,8 +718,8 @@ impl UdpEndpoint {
 
     fn source_uplink_stall(&self) -> Option<&UplinkStall> {
         match &self.transport {
-            EndpointTransport::Flow(_) => None,
             EndpointTransport::Source(source) => Some(source.uplink_stall()),
+            _ => None,
         }
     }
 
@@ -693,14 +733,14 @@ impl UdpEndpoint {
     fn source_owner_id(&self) -> Option<u64> {
         match &self.transport {
             EndpointTransport::Source(source) => Some(source.owner_id()),
-            EndpointTransport::Flow(_) => None,
+            _ => None,
         }
     }
 
     fn commit_source_binding(&self, endpoint_permit: OwnedSemaphorePermit) -> bool {
         match &self.transport {
             EndpointTransport::Source(source) => source.commit_binding(endpoint_permit),
-            EndpointTransport::Flow(_) => {
+            _ => {
                 drop(endpoint_permit);
                 false
             }
@@ -710,14 +750,14 @@ impl UdpEndpoint {
     fn begin_source_reply(&self, owner_id: u64) -> bool {
         match &self.transport {
             EndpointTransport::Source(source) => source.reply_admitted(owner_id),
-            EndpointTransport::Flow(_) => false,
+            _ => false,
         }
     }
 
     fn source_reply_socket(&self) -> &Arc<ReplySocket> {
         match &self.transport {
             EndpointTransport::Source(source) => source.reply_socket(),
-            EndpointTransport::Flow(_) => panic!("ordinary UDP endpoint has no source reply lease"),
+            _ => panic!("private UDP endpoint has no source reply lease"),
         }
     }
 

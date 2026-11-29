@@ -433,6 +433,95 @@ impl UdpEndpoint {
     }
 }
 
+struct DriverLaunch {
+    pool: Arc<UdpEndpointPool>,
+    key: EndpointKey,
+    generation: u64,
+    decision_token: u32,
+    ready_tx: oneshot::Sender<()>,
+    start_rx: oneshot::Receiver<UdpDriverStart>,
+    first_ack_tx: oneshot::Sender<io::Result<()>>,
+    context: UdpDriverContext,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn direct_job_bytes() -> usize {
+    direct::job_bytes(DriverLaunch::run)
+}
+
+impl DriverLaunch {
+    fn run(self) -> impl Future<Output = ()> + Send {
+        let Self {
+            pool,
+            key,
+            generation,
+            decision_token,
+            ready_tx,
+            start_rx,
+            first_ack_tx,
+            context,
+        } = self;
+        let endpoint = Arc::clone(&context.endpoint);
+        let mut io = endpoint.retirement.0.start_driver();
+        async move {
+            let mut cleanup = UdpDriverCleanupGuard::new(
+                pool,
+                key,
+                generation,
+                decision_token,
+                Arc::clone(&endpoint),
+            );
+            let mut first_ack = Some(first_ack_tx);
+            let (client, dst) = (context.client_addr, context.client_dst);
+            let run = async {
+                let _ = ready_tx.send(());
+                let Ok(initial) = start_rx.await else { return };
+                let operation = run_endpoint_driver(context, initial, |result| {
+                    let _ = first_ack
+                        .take()
+                        .expect("one first-send acknowledgement")
+                        .send(result);
+                });
+                #[cfg(all(target_os = "linux", feature = "native-api"))]
+                let operation = std::pin::pin!(operation);
+                #[cfg(all(target_os = "linux", feature = "native-api"))]
+                let operation =
+                    super::observation::observe_packet_drops(endpoint.native.terminal(), operation);
+                let UdpDriverResult { result, outcome } = operation.await;
+                cleanup.set_outcome(outcome);
+                if let Err(error) = result {
+                    debug!(%client, %dst, %error, "UDP endpoint driver stopped");
+                }
+            };
+            let ran = {
+                let mut run = std::pin::pin!(run);
+                #[cfg(target_os = "linux")]
+                let ran = if let EndpointTransport::Direct(socket) = &endpoint.transport {
+                    tokio::select! { biased; _ = socket.closed() => false, () = run.as_mut() => true }
+                } else {
+                    run_while_bound(endpoint.packet_source(), run.as_mut()).await
+                };
+                #[cfg(not(target_os = "linux"))]
+                let ran = run_while_bound(endpoint.packet_source(), run.as_mut()).await;
+                ran
+            };
+            if !ran {
+                endpoint.kill(true);
+                endpoint.native.finish(UdpTerminal::IntentionalRetirement);
+                if let Some(ack) = first_ack {
+                    let _ = ack.send(Err(retired_send(
+                        endpoint.packet_source(),
+                        "capture owner closed",
+                    )));
+                }
+            }
+            drop(cleanup);
+            io.completed = true;
+            drop(io);
+        }
+    }
+}
+
 impl UdpEndpointPool {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::control) fn spawn_driver(
@@ -487,77 +576,48 @@ impl UdpEndpointPool {
                 task: None,
             };
         }
-        let future = move || {
-            let mut io = endpoint.retirement.0.start_driver();
-            async move {
-                let mut cleanup = UdpDriverCleanupGuard::new(
-                    Arc::clone(&pool),
-                    key,
-                    generation,
-                    decision_token,
-                    Arc::clone(&endpoint),
-                );
-                let mut first_ack = Some(first_ack_tx);
-                let run = async {
-                    let _ = ready_tx.send(());
-                    let initial = match start_rx.await {
-                        Ok(initial) => initial,
-                        Err(_) => return,
-                    };
-                    let operation = run_endpoint_driver(
-                        UdpDriverContext {
-                            endpoint: Arc::clone(&endpoint),
-                            queue_rx,
-                            reply_socket,
-                            foreign_replies: Arc::clone(&pool.foreign_replies),
-                            client_addr,
-                            client_dst,
-                            alive_set,
-                            stats,
-                            outbound_tracker,
-                            health_family: endpoint.health_family,
-                        },
-                        initial,
-                        |result| {
-                            let ack = first_ack.take().expect("one first-send acknowledgement");
-                            let _ = ack.send(result);
-                        },
-                    );
-                    #[cfg(all(target_os = "linux", feature = "native-api"))]
-                    let operation = std::pin::pin!(operation);
-                    #[cfg(all(target_os = "linux", feature = "native-api"))]
-                    let operation = super::observation::observe_packet_drops(
-                        endpoint.native.terminal(),
-                        operation,
-                    );
-                    let driver_result = operation.await;
-                    let UdpDriverResult { result, outcome } = driver_result;
-                    cleanup.set_outcome(outcome);
-                    if let Err(error) = result {
-                        debug!(
-                            "UDP endpoint driver {} -> {} stopped: {}",
-                            client_addr, client_dst, error
-                        );
-                    }
-                };
-                if !run_while_bound(endpoint.packet_source(), run).await {
-                    endpoint.kill(true);
-                    endpoint.native.finish(UdpTerminal::IntentionalRetirement);
-                    if let Some(ack) = first_ack {
-                        let _ = ack.send(Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            AuxiliaryBindingRetired,
-                        )));
-                    }
-                }
-                drop(cleanup);
-                io.completed = true;
-                drop(io);
-            }
+        #[cfg(target_os = "linux")]
+        let direct = match &endpoint.transport {
+            EndpointTransport::Direct(socket) => Some(Arc::clone(socket)),
+            _ => None,
         };
-        let (task, admission_error) = match drivers.spawn_with(future, super::budget::RECEIVE_BYTES)
-        {
-            Ok(task) => (Some(task), None),
+        let future = move || {
+            DriverLaunch {
+                pool: Arc::clone(&pool),
+                key,
+                generation,
+                decision_token,
+                ready_tx,
+                start_rx,
+                first_ack_tx,
+                context: UdpDriverContext {
+                    endpoint: Arc::clone(&endpoint),
+                    queue_rx,
+                    reply_socket,
+                    foreign_replies: Arc::clone(&pool.foreign_replies),
+                    client_addr,
+                    client_dst,
+                    alive_set,
+                    stats,
+                    outbound_tracker,
+                    health_family: endpoint.health_family,
+                },
+            }
+            .run()
+        };
+        #[cfg(target_os = "linux")]
+        let spawned = match direct {
+            Some(socket) => socket.launch(future).map(|()| None),
+            None => drivers
+                .spawn_with(future, super::budget::RECEIVE_BYTES)
+                .map(Some),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let spawned = drivers
+            .spawn_with(future, super::budget::RECEIVE_BYTES)
+            .map(Some);
+        let (task, admission_error) = match spawned {
+            Ok(task) => (task, None),
             Err(_) => (
                 None,
                 Some(io::Error::new(

@@ -28,6 +28,8 @@ fn kernel_enforcement(
 
 enum CommittedEndpointTransport {
     Flow(Arc<dyn honk_outbound::proxy::PacketTransport>),
+    #[cfg(target_os = "linux")]
+    Direct(Arc<crate::control::udp_endpoint::direct::Socket>),
     Source(crate::control::udp_endpoint::SourceAttachment),
 }
 
@@ -710,11 +712,10 @@ impl ControlPlaneHandle {
         let scheduler_ipver = plan.health_family;
         observation.udp_preparing();
         #[cfg(target_os = "linux")]
-        let plain_numeric = skip_sniff
+        let plain_numeric = dial::plain_first_packet(skip_sniff, original_dst, &data)
             && sniffed_followers.is_empty()
             && quic_domain.is_none()
             && raw_dns_route.is_none()
-            && original_dst.port() != 53
             && lease.decision_token() == 0
             && !lease.owner().has_kernel_capture()
             && lease
@@ -852,14 +853,23 @@ impl ControlPlaneHandle {
                     "UDP transport preparation exceeded its overall deadline"
                 ));
             }
-            result = async move {
-                let operation = async move { match prepared_transport {
+            result = async {
+                let operation = async { match prepared_transport {
                     PreparedEndpointTransport::Flow(prepared) => prepared
                         .commit()
                         .await
                         .map(CommittedEndpointTransport::Flow),
                     #[cfg(target_os = "linux")]
-                    PreparedEndpointTransport::Direct(candidate) => Ok(CommittedEndpointTransport::Flow(candidate.into_transport()?)),
+                    PreparedEndpointTransport::Direct(candidate) => {
+                        let queue = lease.still_initializing().then(|| lease.packet_source()?.udp_queue(client_addr)).flatten();
+                        match queue {
+                            Some(queue) if candidate.verified_for(&runtime_generation) && candidate.target() == original_dst => match queue.register(candidate, &source_pool) {
+                                Ok(socket) => Ok(CommittedEndpointTransport::Direct(socket)),
+                                Err(candidate) => Ok(CommittedEndpointTransport::Flow(candidate.into_transport()?)),
+                            },
+                            _ => Ok(CommittedEndpointTransport::Flow(candidate.into_transport()?)),
+                        }
+                    }
                     PreparedEndpointTransport::Source(prepared) => prepared
                         .commit(&source_pool)
                         .await
@@ -950,6 +960,10 @@ impl ControlPlaneHandle {
                 );
                 endpoint.record_pending_reply_peer(relay_addr);
                 endpoint
+            }
+            #[cfg(target_os = "linux")]
+            CommittedEndpointTransport::Direct(socket) => {
+                UdpEndpoint::new_direct(socket, health_id, scheduler_ipver, score_reporter)
             }
             CommittedEndpointTransport::Source(attachment) => UdpEndpoint::new_source_scored(
                 attachment,
@@ -1112,6 +1126,7 @@ impl ControlPlaneHandle {
         }
         debug!(
             network = "udp",
+            udp_executor = endpoint.executor_name(),
             outbound = %outbound_name,
             dialer = %node.name,
             sniffed = quic_domain.as_deref().unwrap_or(""),

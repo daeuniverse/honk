@@ -28,7 +28,7 @@ pub(in crate::xdp) fn direct_epoll_due(turns: usize, realms: &[crate::xdp::Realm
 
 // Direct pays for its socket watches separately at slot admission. Fixed worker watches use
 // the same 256-byte epitem allowance. Each anonymous fd also has kernel and Arc storage.
-pub(super) const WATCH_BYTES: usize = 256;
+pub(crate) const WATCH_BYTES: usize = 256;
 const FD_BYTES: usize = 1024;
 
 const RUNNING: u8 = 0;
@@ -42,6 +42,26 @@ pub(crate) struct BudgetedEpollFd {
 }
 
 impl BudgetedEpollFd {
+    pub(super) fn new(fd: OwnedFd, credit: MemoryReservation) -> Self {
+        Self {
+            fd,
+            credit: parking_lot::Mutex::new(credit),
+        }
+    }
+
+    pub(super) fn notification_fd(&self) -> io::Result<OwnedFd> {
+        self.fd.try_clone()
+    }
+
+    pub(crate) fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events, u64: token };
+        // SAFETY: epoll_ctl copies the initialized event before returning.
+        Errno::result(unsafe {
+            libc::epoll_ctl(self.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event)
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn retain_watch_credit(&self, credit: MemoryReservation) {
         self.credit.lock().absorb(credit);
     }
@@ -183,11 +203,11 @@ impl WorkerEpoll {
         // SAFETY: epoll_create1 takes only flags and returns a fresh owned fd.
         let fd = Errno::result(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
         let worker = Self {
-            fd: Arc::new(BudgetedEpollFd {
-                // SAFETY: the successful epoll_create1 result has no other owner.
-                fd: unsafe { OwnedFd::from_raw_fd(fd) },
-                credit: parking_lot::Mutex::new(credit),
-            }),
+            // SAFETY: the successful epoll_create1 result has no other owner.
+            fd: Arc::new(BudgetedEpollFd::new(
+                unsafe { OwnedFd::from_raw_fd(fd) },
+                credit,
+            )),
             wake: Arc::new(WakeFd::new(budget)?),
             free_watches: Cell::new(watches),
         };
@@ -201,11 +221,7 @@ impl WorkerEpoll {
             .get()
             .checked_sub(1)
             .ok_or(io::ErrorKind::OutOfMemory)?;
-        let mut event = libc::epoll_event { events, u64: token };
-        // SAFETY: epoll_ctl copies the initialized event before returning.
-        Errno::result(unsafe {
-            libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event)
-        })?;
+        self.fd.add(fd, events, token)?;
         self.free_watches.set(remaining);
         Ok(())
     }

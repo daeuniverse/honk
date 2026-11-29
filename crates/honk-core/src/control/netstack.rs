@@ -266,6 +266,8 @@ struct Shared {
     owner_wake: Notify,
     #[cfg(target_os = "linux")]
     direct_relay_runtime: OnceLock<DirectRelayOwner>,
+    #[cfg(target_os = "linux")]
+    udp_queue: Mutex<std::sync::Weak<super::udp_endpoint::direct::Queue>>,
     #[cfg(all(test, feature = "native-api"))]
     startup_pause: Mutex<
         Option<(
@@ -755,6 +757,8 @@ impl PacketScope {
             local: OnceLock::new(),
             #[cfg(target_os = "linux")]
             direct_relay_runtime: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            udp_queue: Mutex::default(),
             #[cfg(all(test, feature = "native-api"))]
             startup_pause: Mutex::new(None),
             _metadata: metadata,
@@ -831,6 +835,26 @@ impl PacketScope {
 
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn install_udp_queue(
+        &self,
+        queue: &Arc<super::udp_endpoint::direct::Queue>,
+    ) -> bool {
+        let mut slot = self.0.udp_queue.lock();
+        if slot.strong_count() != 0 {
+            return false;
+        }
+        *slot = Arc::downgrade(queue);
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn direct_udp_queue(
+        &self,
+    ) -> Option<Arc<super::udp_endpoint::direct::Queue>> {
+        self.0.udp_queue.lock().upgrade()
     }
 
     #[cfg(target_os = "linux")]

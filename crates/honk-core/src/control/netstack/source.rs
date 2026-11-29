@@ -733,12 +733,38 @@ impl SourceWork {
         {
             return false;
         }
+        let inner = self.scope.0.inner.lock();
+        if inner.closing
+            || inner.aborted
+            || inner.finished
+            || inner.rights != Rights::Driven
+            || inner
+                .capture_admission
+                .as_ref()
+                .is_some_and(|gate| !gate.load(Ordering::Acquire))
+        {
+            return false;
+        }
         match self.origin {
-            SourceOrigin::Plain => self.scope.0.inner.lock().tun_direct.is_some(),
+            SourceOrigin::Plain => inner.tun_direct.is_some(),
             SourceOrigin::Physical(_) => self.scope.0.local.get().is_some(),
             #[cfg(any(test, feature = "packet-ebpf"))]
             SourceOrigin::Gateway { .. } => false,
         }
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn udp_queue(
+        &self,
+        client: SocketAddr,
+    ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
+        if !self.direct_udp_owner(client)
+            || self
+                .peer()
+                .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
+        {
+            return None;
+        }
+        self.scope.direct_udp_queue()
     }
     #[cfg(feature = "native-api")]
     pub(in crate::control) fn memory_budget(&self) -> &Arc<MemoryBudget> {

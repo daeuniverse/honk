@@ -30,6 +30,12 @@ pub(super) fn standalone_udp_target(target: &OwnedTarget) -> bool {
     target.node.chain_hops().is_none() && !target.uses_route_evidence()
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn plain_first_packet(skipped_sniff: bool, dst: SocketAddr, data: &[u8]) -> bool {
+    // A long-header first flight stays on the ordinary driver even in IP-only dial mode.
+    skipped_sniff && dst.port() != 53 && data.first().is_none_or(|byte| byte & 0xc0 != 0xc0)
+}
+
 /// The registry decides which protocols share one association per source: a
 /// protocol joins by registering a shared-source slot, not by a core list.
 pub(super) fn source_path(

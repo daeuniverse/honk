@@ -82,7 +82,16 @@ impl PacketDriver {
             Ok(fence)
         };
         match prepare() {
-            Ok(fence) => Ok(Some(fence)),
+            Ok(fence) => {
+                for driver in drivers {
+                    driver
+                        .tun_pump
+                        .as_mut()
+                        .unwrap()
+                        .enable_udp(&driver.scope, fence.clone());
+                }
+                Ok(Some(fence))
+            }
             Err(e) => {
                 for d in drivers {
                     d.close_tun_direct();
@@ -240,7 +249,8 @@ impl PacketDriver {
                 DirectStep::Finished(_, terminal) => terminal.publish(),
             }
         }
-        Ok(reactor.poll_ready(cx)? || turn.worked)
+        let udp = reactor.service_udp(cx);
+        Ok(reactor.poll_ready(cx)? || turn.worked || udp)
     }
 }
 

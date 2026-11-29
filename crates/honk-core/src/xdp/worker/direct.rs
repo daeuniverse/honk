@@ -6,6 +6,7 @@ pub(crate) use observation::{DirectAttach, DirectObserver, DirectOutcome, Direct
 use pump::Pump;
 
 use super::epoll::{BudgetedEpollFd, TOKEN_DIRECT_BIT, WATCH_BYTES};
+use crate::control::udp_endpoint::direct::{DirectUdpReactor, UDP_INDEX_BIT};
 use crate::relay::{RelayStats, splice::DRAIN_DEADLINE};
 use honk_netstack::{FlowId, MemoryReservation, Stack};
 use nix::errno::Errno;
@@ -98,10 +99,9 @@ struct Timer {
 
 enum ReactorEpoll {
     Owned {
-        epoll: OwnedFd,
+        epoll: Arc<BudgetedEpollFd>,
         notification: Option<AsyncFd<OwnedFd>>,
         kernel_ready: bool,
-        _credit: MemoryReservation,
     },
     Shared {
         epoll: Arc<BudgetedEpollFd>,
@@ -163,6 +163,7 @@ pub(crate) struct ServiceTurn {
 
 pub(crate) struct DirectReactor {
     epoll: ReactorEpoll,
+    udp: Option<DirectUdpReactor>,
     epoll_waiters: usize,
     slots: Vec<Slot>,
     free: Vec<usize>,
@@ -185,7 +186,7 @@ impl DirectReactor {
             .checked_mul(per)
             .and_then(|bytes| bytes.checked_add(size_of::<Self>()));
         let credit = bytes
-            .filter(|_| max_slots != 0 && u32::try_from(max_slots).is_ok())
+            .filter(|_| max_slots != 0 && max_slots <= UDP_INDEX_BIT as usize)
             .and_then(&mut reserve)
             .ok_or(io::ErrorKind::OutOfMemory)?;
         let watch_credit = max_slots
@@ -203,11 +204,11 @@ impl DirectReactor {
         let epoll = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self {
             epoll: ReactorEpoll::Owned {
-                epoll,
+                epoll: Arc::new(BudgetedEpollFd::new(epoll, epoll_credit)),
                 notification: None,
                 kernel_ready: false,
-                _credit: epoll_credit,
             },
+            udp: None,
             epoll_waiters: 0,
             slots: (0..max_slots).map(|_| Slot::default()).collect(),
             free: (0..max_slots).rev().collect(),
@@ -218,6 +219,26 @@ impl DirectReactor {
             _credit: credit,
             watch_credit: Some(watch_credit),
         })
+    }
+
+    pub(crate) fn enable_udp(
+        &mut self,
+        scope: &crate::control::netstack::PacketScope,
+        fence: Arc<crate::control::netstack::DirectRelayFence>,
+    ) {
+        let (epoll, tag) = match &self.epoll {
+            ReactorEpoll::Owned { epoll, .. } => (epoll, 0),
+            ReactorEpoll::Shared { epoll, realm_tag } => (epoll, *realm_tag),
+        };
+        if let Some(reactor) =
+            DirectUdpReactor::new(scope, epoll.clone(), tag, self.slots.len(), fence)
+        {
+            self.udp = Some(reactor);
+        }
+    }
+
+    pub(crate) fn service_udp(&mut self, cx: &mut Context<'_>) -> bool {
+        self.udp.as_mut().is_some_and(|udp| udp.service(cx))
     }
 
     pub(crate) fn bind_worker_epoll(
@@ -248,7 +269,7 @@ impl DirectReactor {
     }
 
     pub(crate) fn epoll_waiters(&self) -> usize {
-        self.epoll_waiters
+        self.epoll_waiters + usize::from(self.udp.as_ref().is_some_and(DirectUdpReactor::occupied))
     }
 
     /// The owner admits only one binding for each original flow.
@@ -328,7 +349,7 @@ impl DirectReactor {
             self.epoll_waiters += 1;
         } else {
             self.epoll_waiters -= 1;
-            if self.epoll_waiters == 0
+            if self.epoll_waiters() == 0
                 && let ReactorEpoll::Owned { kernel_ready, .. } = &mut self.epoll
             {
                 *kernel_ready = false;
@@ -363,6 +384,12 @@ impl DirectReactor {
     }
 
     pub(crate) fn socket_ready(&mut self, token: u64, events: u32) {
+        if token & UDP_INDEX_BIT != 0 {
+            if let Some(udp) = &self.udp {
+                udp.socket_ready(token, events);
+            }
+            return;
+        }
         if let Some((index, pump)) = self.watched_pump(token) {
             pump.socket_ready(events);
             self.sync_epoll_waiter(index);
@@ -372,6 +399,7 @@ impl DirectReactor {
 
     // Bind to the runtime polling this owner, not to the startup/coordinator runtime.
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        let waiters = self.epoll_waiters();
         let ReactorEpoll::Owned {
             epoll,
             notification,
@@ -382,13 +410,13 @@ impl DirectReactor {
             return Ok(self.has_pending_work());
         };
         if notification.is_none() {
-            let fd = epoll.try_clone()?;
+            let fd = epoll.notification_fd()?;
             // SAFETY: this owned duplicate has a stable fd for the registration's lifetime.
             let registered = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
                 .map_err(|error| error.into_parts().1)?;
             *notification = Some(registered);
         }
-        if self.epoll_waiters != 0
+        if waiters != 0
             && let Poll::Ready(guard) = notification
                 .as_ref()
                 .expect("registered epoll")
@@ -535,6 +563,7 @@ impl DirectReactor {
 
     pub(crate) fn close(&mut self) {
         if !std::mem::replace(&mut self.closed, true) {
+            self.udp.take();
             self.close_pumps(true);
         }
     }

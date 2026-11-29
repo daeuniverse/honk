@@ -23,6 +23,8 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 未啟用 HostFacts 時，TUN 可從共用擷取預算為每個佇列配置一個 Direct TCP reactor，容量等於該佇列設定的 TCP 槽位數。只有內建 Direct 獲選且嗅探緩衝區為空時，佇列才接手已連線的上游通訊端。註冊遭拒時，共用中繼會沿用同一個通訊端。當預算無法涵蓋所有佇列時，整個裝置使用共用中繼。啟用 HostFacts 時，兩個 scope 都使用共用中繼。
 
+一般 TUN 啟用 `udp_csum4` 與 `udp_csum6`：未分片 UDP 回覆在偏移 6 的檢查碼欄位填入虛擬標頭總和，不請求分段。分片、HostFacts 的兩個範圍、XDP、WireGuard 與 `udp_send_from` 仍使用完整檢查碼。一般 TUN 或能直接產生輸出的 XDP Endpoint 佇列使用既有的 epoll 驅動符合條件的私有 Direct 通訊端，各流量共用佇列的接收緩衝區。註冊遭拒時，一般驅動程式沿用同一個帶標記的未連線通訊端，不重送已接受的資料包。
+
 實體 XDP 與多佇列 TUN 都按用戶端的標準化 IP 位址和 UDP 來源埠選擇擁有者。同一用戶端來源埠送往不同目的地時，封包和回覆都由同一擁有者處理。
 
 單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。獨立 DNS 在 plain scope 學習，多佇列分片共用同一個 plain DNS 範圍。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。

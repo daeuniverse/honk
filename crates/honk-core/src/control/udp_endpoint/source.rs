@@ -76,7 +76,7 @@ impl SourceScope {
     }
 }
 
-fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+pub(super) fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V6(addr) => addr
             .ip()

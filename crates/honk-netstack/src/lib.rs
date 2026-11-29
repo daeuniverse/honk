@@ -143,6 +143,8 @@
 //! capabilities, and every `poll_transmit` call, keep the ordinary single-packet behavior.
 //! Transparent drivers can request a partial TCP checksum for a single packet through
 //! `TxCaps::csum4` or `csum6`, independently of segmentation.
+//! [`Stack::udp_send_from_with`] uses `udp_csum4` or `udp_csum6` only for an unfragmented
+//! transparent UDP datagram; existing length-only sends always finish the checksum.
 //!
 //! # Memory and datagrams
 //!

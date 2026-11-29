@@ -55,3 +55,4 @@ Added
 - Relay eligible plain TUN Direct TCP connections on their owning queues and retain the connected socket on registration refusal.
 - Build release versions of `honk-core` with `opt-level = 2` and stripped symbols.
 - Reuse bounded UDP reply slots on physical XDP and encode eligible single-frame replies directly in UMEM. Confirm these sends only after publishing their TX descriptors; return frame credit on completion.
+- Let plain TUN offload checksums for unfragmented UDP replies. Eligible plain TUN and XDP Endpoint queues drive private Direct UDP sockets on their existing epoll descriptor, preserving the original socket on refusal and keeping proxies and shared sources on their existing drivers.
