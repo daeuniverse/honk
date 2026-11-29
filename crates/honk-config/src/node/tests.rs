@@ -683,3 +683,144 @@ fn tunneled_udp_follows_the_exit_protocol_and_vless_path() {
         );
     }
 }
+
+#[test]
+fn uses_tls_covers_quic_tls_reality_plaintext_and_non_tls() {
+    let link = |uri: &str| Node::from_share_link(uri).unwrap();
+    for uri in [
+        "hysteria2://secret@example.com:443",
+        "tuic://00000000-0000-0000-0000-000000000001:pass@example.com:443",
+        "juicity://00000000-0000-0000-0000-000000000001:pass@example.com:443",
+        "trojan://secret@example.com:443",
+        "anytls://secret@example.com:443",
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443",
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=tls",
+        VMESS_GOLDEN_LINK,
+    ] {
+        let mut node = link(uri);
+        assert!(node.uses_tls(), "{uri}");
+        if node.quic().is_some() {
+            assert!(!node.tls().unwrap().enabled);
+            node.tls_mut().unwrap().enabled = true;
+            assert!(node.uses_tls(), "{uri} with tls=true");
+        }
+    }
+
+    let mut flat_anytls = link("anytls://secret@example.com:443");
+    flat_anytls.tls_mut().unwrap().enabled = false;
+    assert!(flat_anytls.uses_tls());
+
+    for uri in [
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=none",
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=none",
+    ] {
+        let mut plain = link(uri);
+        assert!(!plain.uses_tls(), "{uri}");
+        plain.tls_mut().unwrap().alpn = vec!["h2".into()];
+        assert!(!plain.uses_tls(), "{uri} with alpn");
+    }
+
+    let mut plain_vmess = link(VMESS_GOLDEN_LINK);
+    plain_vmess.tls_mut().unwrap().enabled = false;
+    assert!(!plain_vmess.uses_tls());
+    plain_vmess.tls_mut().unwrap().alpn = vec!["h2".into()];
+    assert!(!plain_vmess.uses_tls());
+
+    for uri in [
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality&pbk=AAA",
+        "trojan://secret@example.com:443?security=reality&pbk=AAA",
+    ] {
+        let mut reality = link(uri);
+        assert!(reality.tls().unwrap().enabled);
+        assert!(!reality.uses_tls(), "{uri} with tls=true");
+        reality.tls_mut().unwrap().enabled = false;
+        assert!(!reality.uses_tls(), "{uri} with tls=false");
+    }
+
+    for non_tls in [
+        link("ss://YWVzLTEyOC1nY206cGFzcw@example.com:8388"),
+        link("socks5://example.com:1080"),
+        crate::Config::builtin_direct_node(),
+        crate::Config::builtin_block_node(),
+        Node::chain("via", vec!["a".into(), "b".into()]),
+    ] {
+        assert!(!non_tls.uses_tls(), "{:?}", non_tls.protocol());
+    }
+}
+
+#[test]
+fn ech_validation_enforces_tls_and_structural_list_rules() {
+    const VALID_ECH: &str = "ABb+DQASAQAgAAKquwAEAAEAASABYQAA";
+
+    let plain_vless = Node::from_share_link(
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=none",
+    )
+    .unwrap();
+    let mut plain_vmess = Node::from_share_link(VMESS_GOLDEN_LINK).unwrap();
+    plain_vmess.tls_mut().unwrap().enabled = false;
+    let plain_xhttp = Node::from_share_link(
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=none",
+    )
+    .unwrap();
+
+    let mutators: [fn(&mut TlsOptions); 3] = [
+        |tls| tls.ech_enabled = true,
+        |tls| tls.ech_config = Some(VALID_ECH.into()),
+        |tls| tls.ech_config_path = Some("/etc/honk/ech.b64".into()),
+    ];
+    for base in [plain_vless, plain_vmess, plain_xhttp] {
+        for apply in mutators {
+            let mut node = base.clone();
+            apply(node.tls_mut().unwrap());
+            let error = node.validate_detailed().unwrap_err();
+            assert_eq!(error.diagnostic.setting.to_string(), "nodes.ech_config");
+            assert_eq!(error.diagnostic.message, "ECH requires enabled TLS");
+        }
+    }
+
+    for uri in [
+        "trojan://secret@example.com:443",
+        "hysteria2://secret@example.com:443",
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=tls",
+    ] {
+        let mut with_path = Node::from_share_link(uri).unwrap();
+        with_path.tls_mut().unwrap().ech_config_path = Some("/etc/honk/ech.b64".into());
+        assert!(with_path.validate_detailed().is_ok(), "{uri}");
+
+        let mut valid_inline = Node::from_share_link(uri).unwrap();
+        valid_inline.tls_mut().unwrap().ech_config = Some(VALID_ECH.into());
+        assert!(valid_inline.validate_detailed().is_ok(), "{uri}");
+
+        for bad in ["", "AA==", "not-base64!"] {
+            let mut invalid_inline = Node::from_share_link(uri).unwrap();
+            invalid_inline.tls_mut().unwrap().ech_config = Some(bad.into());
+            let error = invalid_inline.validate_detailed().unwrap_err();
+            assert_eq!(
+                error.diagnostic.setting.to_string(),
+                "nodes.ech_config",
+                "{uri}: {bad}"
+            );
+        }
+    }
+
+    let mut flat_anytls = Node::from_share_link("anytls://secret@example.com:443").unwrap();
+    flat_anytls.tls_mut().unwrap().enabled = false;
+    flat_anytls.tls_mut().unwrap().ech_enabled = true;
+    flat_anytls.tls_mut().unwrap().ech_config_path = Some("/etc/honk/ech.b64".into());
+    assert!(flat_anytls.validate_detailed().is_ok());
+    flat_anytls.tls_mut().unwrap().ech_config = Some(VALID_ECH.into());
+    assert!(flat_anytls.validate_detailed().is_ok());
+    flat_anytls.tls_mut().unwrap().ech_config = Some("AA==".into());
+    let error = flat_anytls.validate_detailed().unwrap_err();
+    assert_eq!(error.diagnostic.setting.to_string(), "nodes.ech_config");
+
+    let mut reality = Node::from_share_link(
+        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality&pbk=AAA",
+    )
+    .unwrap();
+    reality.tls_mut().unwrap().enabled = false;
+    reality.tls_mut().unwrap().ech_enabled = true;
+    assert!(reality.validate_detailed().is_ok());
+    reality.tls_mut().unwrap().ech_config = Some("AA==".into());
+    assert!(reality.validate_detailed().is_err());
+}

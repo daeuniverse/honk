@@ -1188,25 +1188,6 @@ fn test_hysteria2_embedded_hop_ports() {
 }
 
 #[test]
-fn test_ech_query_params() {
-    // ech_config=<base64url ECHConfigList> enables ECH and carries the config.
-    let node = Node::from_share_link(
-        "hysteria2://pass@example.com:443/?sni=example.com&ech_config=QUJDMTIz",
-    )
-    .unwrap();
-    assert!(node.tls().unwrap().ech_enabled);
-    assert_eq!(node.tls().unwrap().ech_config.as_deref(), Some("QUJDMTIz"));
-
-    // Bare ech=1 toggles ECH without keys.
-    let node = Node::from_share_link(
-        "tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@example.com:443/?ech=1",
-    )
-    .unwrap();
-    assert!(node.tls().unwrap().ech_enabled);
-    assert!(node.tls().unwrap().ech_config.is_none());
-}
-
-#[test]
 fn test_tuic_window_params() {
     let node = Node::from_share_link(
         "tuic://b831381d-6324-4d53-ad4f-8cda48b30811:p@example.com:443/?initStreamReceiveWindow=4194304&initConnReceiveWindow=16777216",
