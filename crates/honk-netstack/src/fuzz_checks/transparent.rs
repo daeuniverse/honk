@@ -188,12 +188,21 @@ fn check_transmit(tx: &Transmit, packet: &[u8]) {
             assert_eq!(u16::from_be_bytes([l4[field], l4[field + 1]]), seed);
         }
         (None, TxCsum::Partial { start, offset }) => {
-            assert_eq!(ip.proto, wire::PROTO_TCP);
             assert_eq!(usize::from(start), ip.payload.start);
-            assert_eq!(offset, 16);
-            tcp::parse(l4).expect("well-formed TCP header");
+            let field = match ip.proto {
+                wire::PROTO_TCP => {
+                    tcp::parse(l4).expect("well-formed TCP header");
+                    16
+                }
+                wire::PROTO_UDP => {
+                    wire::udp::parse(l4).expect("well-formed UDP header");
+                    6
+                }
+                _ => panic!("unexpected partial checksum protocol"),
+            };
+            assert_eq!(usize::from(offset), field);
             let seed = wire::checksum::Checksum::pseudo(ip.src, ip.dst, ip.proto, l4.len()).fold();
-            assert_eq!(u16::from_be_bytes([l4[16], l4[17]]), seed);
+            assert_eq!(u16::from_be_bytes([l4[field], l4[field + 1]]), seed);
         }
         (None, TxCsum::Full) => match ip.proto {
             wire::PROTO_TCP => assert!(tcp::verify_checksum(ip.src, ip.dst, l4)),
@@ -866,8 +875,11 @@ fn step(w: &mut World, r: &mut Reader) {
                     assert_eq!(tx.source, Some(source));
                     check_transmit(&tx, &reply[..tx.len]);
                 }
-            } else if let Ok(n) = w.stack.udp_send_from(d, c, &payload, &mut reply) {
-                assert!(wire::parse_ip(&reply[..n]).is_ok());
+            } else if let Ok(tx) = w
+                .stack
+                .udp_send_from_with(d, c, &payload, w.caps, &mut reply)
+            {
+                check_transmit(&tx, &reply[..tx.len]);
             }
             w.drain();
         }
@@ -879,6 +891,8 @@ fn step(w: &mut World, r: &mut Reader) {
                 tso6: mask & 2 != 0,
                 csum4: mask & 16 != 0,
                 csum6: mask & 16 != 0,
+                udp_csum4: mask & 32 != 0,
+                udp_csum6: mask & 64 != 0,
                 uso4: mask & 4 != 0,
                 uso6: mask & 8 != 0,
             };

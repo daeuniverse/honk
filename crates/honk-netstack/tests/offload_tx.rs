@@ -772,17 +772,76 @@ fn max_mss_caps_each_segment_not_the_super_packet() {
 }
 
 #[test]
+fn single_udp_checksum_uses_only_transparent_udp_family_capability() {
+    for (src, dst) in [(addr(DST), addr(CLIENT)), (addr(DST6), addr(CLIENT6))] {
+        let v6 = dst.is_ipv6();
+        let family = |own| TxCaps {
+            csum4: true,
+            csum6: true,
+            udp_csum4: own != v6,
+            udp_csum6: own == v6,
+            ..TxCaps::NONE
+        };
+        for (cfg, caps, partial) in [
+            (transparent(), family(true), true),
+            (transparent(), family(false), false),
+            (Config::new([9; 32]), TxCaps::ALL, false),
+        ] {
+            let mut stack = Stack::new(cfg, Instant::now());
+            let mut bytes = [0; 1500];
+            for data in [&[][..], b"odd-sized", &[0x45; 1372]] {
+                let tx = stack
+                    .udp_send_from_with(src, dst, data, caps, &mut bytes)
+                    .unwrap();
+                let ip = wire::parse_ip(&bytes[..tx.len]).unwrap();
+                let start = ip.payload.start;
+                assert_eq!(&bytes[start + 8..tx.len], data);
+                assert_eq!((tx.gso, tx.flow, tx.source), (None, None, None));
+                if partial {
+                    assert_eq!(
+                        tx.csum,
+                        TxCsum::Partial {
+                            start: start as u16,
+                            offset: 6
+                        }
+                    );
+                    assert_eq!(
+                        u16::from_be_bytes([bytes[start + 6], bytes[start + 7]]),
+                        pseudo_seed(src.ip(), dst.ip(), PROTO_UDP, data.len() + 8)
+                    );
+                    complete_checksum(&mut bytes[..tx.len], start, 6);
+                } else {
+                    assert_eq!(tx.csum, TxCsum::Full);
+                }
+                assert!(wire::udp::verify_checksum(
+                    src.ip(),
+                    dst.ip(),
+                    &bytes[ip.payload]
+                ));
+                let n = stack.udp_send_from(src, dst, data, &mut bytes).unwrap();
+                assert!(wire::udp::verify_checksum(
+                    src.ip(),
+                    dst.ip(),
+                    &bytes[start..n]
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn plain_udp_fragments_never_adopt_offload_metadata() {
     for (src, dst) in [(addr(DST), addr(CLIENT)), (addr(DST6), addr(CLIENT6))] {
         let now = Instant::now();
         let mut stack = Stack::new(transparent(), now);
         let mut packet = [0; 2000];
         let first = stack
-            .udp_send_from(src, dst, &pattern(5000, 17), &mut packet)
+            .udp_send_from_with(src, dst, &pattern(5000, 17), TxCaps::ALL, &mut packet)
             .unwrap();
-        assert!(first <= 1420);
+        assert_eq!(first, plain(first.len, None));
+        assert!(first.len <= 1420);
         assert_eq!(
-            wire::parse_ip(&packet[..first]),
+            wire::parse_ip(&packet[..first.len]),
             Err(wire::ParseError::Fragment)
         );
         let mut fragments = 1;

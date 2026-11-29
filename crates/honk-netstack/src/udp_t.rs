@@ -188,10 +188,10 @@ impl UdpTx {
     pub(crate) fn send_from(
         &mut self,
         mtu: usize,
-        src: SocketAddr,
-        dst: SocketAddr,
+        (src, dst): (SocketAddr, SocketAddr),
         payload: &[u8],
         source: Option<SourceContext>,
+        partial: bool,
         out: &mut [u8],
     ) -> Result<Transmit, UdpError> {
         if src.is_ipv4() != dst.is_ipv4() {
@@ -210,11 +210,12 @@ impl UdpTx {
             if out.len() < packet {
                 return Err(UdpError::BufferTooSmall);
             }
-            let n = Self::whole(src, dst, payload, id, out, packet)?;
+            let csum = Self::whole((src, dst), payload, id, out, ip_len, partial)?;
             self.ident = self.ident.wrapping_add(1);
             return Ok(Transmit {
                 source,
-                ..Transmit::plain(n)
+                csum,
+                ..Transmit::plain(packet)
             });
         }
         let frag_extra = if v6 { ipv6::FRAGMENT_HEADER_LEN } else { 0 };
@@ -265,15 +266,14 @@ impl UdpTx {
 
     /// An unfragmented datagram: no DF, identification set, like a kernel UDP socket.
     fn whole(
-        src: SocketAddr,
-        dst: SocketAddr,
+        (src, dst): (SocketAddr, SocketAddr),
         payload: &[u8],
         id: u32,
         out: &mut [u8],
-        packet: usize,
-    ) -> Result<usize, UdpError> {
+        ip_len: usize,
+        partial: bool,
+    ) -> Result<TxCsum, UdpError> {
         let udp_len = UDP_HEADER + payload.len();
-        let ip_len = packet - udp_len;
         match (src.ip(), dst.ip()) {
             (IpAddr::V4(s), IpAddr::V4(d)) => {
                 ipv4::emit_fragment(out, s, d, wire::PROTO_UDP, udp_len, (id as u16, 0, false))
@@ -281,9 +281,18 @@ impl UdpTx {
             _ => wire::emit_ip_header(out, src.ip(), dst.ip(), wire::PROTO_UDP, udp_len),
         }
         .ok_or(UdpError::BufferTooSmall)?;
-        wire::udp::emit_datagram(&mut out[ip_len..], src, dst, payload)
-            .ok_or(UdpError::BufferTooSmall)?;
-        Ok(packet)
+        if partial {
+            wire::udp::emit_datagram_partial(&mut out[ip_len..], src, dst, payload)
+                .ok_or(UdpError::BufferTooSmall)?;
+            Ok(TxCsum::Partial {
+                start: ip_len as u16,
+                offset: 6,
+            })
+        } else {
+            wire::udp::emit_datagram(&mut out[ip_len..], src, dst, payload)
+                .ok_or(UdpError::BufferTooSmall)?;
+            Ok(TxCsum::Full)
+        }
     }
 
     /// One USO packet: a single IP header and UDP header over `payload` cut into `size`-byte
@@ -424,8 +433,28 @@ impl Stack {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, UdpError> {
-        self.send_udp_from(src, dst, payload, None, out)
+        self.udp_send_from_with(src, dst, payload, TxCaps::NONE, out)
             .map(|tx| tx.len)
+    }
+
+    /// Sends one UDP datagram. Only transparent drivers advertising the destination family's
+    /// UDP checksum capability may receive a partial checksum; fragments always carry `Full`.
+    pub fn udp_send_from_with(
+        &mut self,
+        src: SocketAddr,
+        dst: SocketAddr,
+        payload: &[u8],
+        caps: TxCaps,
+        out: &mut [u8],
+    ) -> Result<Transmit, UdpError> {
+        self.send_udp_from(
+            src,
+            dst,
+            payload,
+            None,
+            self.transparent() && caps.udp_csum(dst.is_ipv6()),
+            out,
+        )
     }
 
     /// Sends a reply with its original immutable source on the first and all later fragments.
@@ -441,7 +470,7 @@ impl Stack {
         if !self.table.has_sources() {
             return Err(UdpError::Busy);
         }
-        self.send_udp_from(src, dst, payload, Some(source), out)
+        self.send_udp_from(src, dst, payload, Some(source), false, out)
     }
 
     fn send_udp_from(
@@ -450,11 +479,17 @@ impl Stack {
         dst: SocketAddr,
         payload: &[u8],
         source: Option<SourceContext>,
+        partial: bool,
         out: &mut [u8],
     ) -> Result<Transmit, UdpError> {
-        let tx =
-            self.udp_tx
-                .send_from(usize::from(self.cfg.mtu), src, dst, payload, source, out)?;
+        let tx = self.udp_tx.send_from(
+            usize::from(self.cfg.mtu),
+            (src, dst),
+            payload,
+            source,
+            partial,
+            out,
+        )?;
         self.counters.tx_packets += 1;
         if self.udp_tx.pending() {
             self.tx_wakeup = true;
@@ -943,7 +978,7 @@ mod tests {
             let mut out = [0; 1280];
             for (size, id) in [(3000, 1), (1800, 2)] {
                 let payload = Rng::new(id).bytes(size);
-                s.send_udp_from(src, dst, &payload, Some(source(id)), &mut out)
+                s.send_udp_from(src, dst, &payload, Some(source(id)), false, &mut out)
                     .unwrap();
                 reference
                     .udp_send_from(src, dst, &payload, &mut out)

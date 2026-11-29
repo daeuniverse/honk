@@ -287,6 +287,27 @@ async fn output(scope: &PacketScope) -> OutputLease {
 }
 
 #[tokio::test]
+async fn standalone_plain_udp_lease_carries_vnet_checksum_to_writer() {
+    for (caps, header) in [
+        (STANDALONE_TX_CAPS, [1, 0, 0, 0, 0, 0, 20, 0, 6, 0]),
+        (HOST_FACTS_TX_CAPS, [0; VNET_BYTES]),
+        (TxCaps::NONE, [0; VNET_BYTES]),
+    ] {
+        let (scope, owner, budget) = scope_with_caps(caps);
+        let lease = output(&scope).await;
+        assert_eq!(
+            vnet_header(lease.packet(), lease.transmit()).unwrap(),
+            header
+        );
+        drop(lease);
+        scope.shutdown(false);
+        owner.run().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
 async fn writable_readiness_retries_the_same_lease_without_new_input() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (scope, owner, budget) = scope();

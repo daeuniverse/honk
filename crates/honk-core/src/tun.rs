@@ -41,15 +41,17 @@ pub(crate) const RX_BYTES: usize = VNET_BYTES + MAX_IP_BYTES + 1;
 pub(crate) const TX_CAPS: TxCaps = TxCaps {
     tso4: true,
     tso6: true,
-    csum4: false,
-    csum6: false,
-    uso4: false,
-    uso6: false,
+    ..TxCaps::NONE
 };
-const STANDALONE_TX_CAPS: TxCaps = TxCaps {
+const HOST_FACTS_TX_CAPS: TxCaps = TxCaps {
     csum4: true,
     csum6: true,
     ..TX_CAPS
+};
+const STANDALONE_TX_CAPS: TxCaps = TxCaps {
+    udp_csum4: true,
+    udp_csum6: true,
+    ..HOST_FACTS_TX_CAPS
 };
 const TURN_BYTES: usize = 1 << 20;
 const TURN_TIME: Duration = Duration::from_millis(1);
@@ -1121,7 +1123,11 @@ async fn run_owned(
             realms,
             128,
             u16::MAX as usize,
-            STANDALONE_TX_CAPS,
+            if tun.host_facts {
+                HOST_FACTS_TX_CAPS
+            } else {
+                STANDALONE_TX_CAPS
+            },
             &budget,
         )?;
         let plain_scope = pair.0.scope();
@@ -1132,7 +1138,7 @@ async fn run_owned(
                 realms,
                 128,
                 u16::MAX as usize,
-                STANDALONE_TX_CAPS,
+                HOST_FACTS_TX_CAPS,
                 &budget,
             )?;
             let scope = pair.0.scope();

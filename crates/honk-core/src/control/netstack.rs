@@ -1490,15 +1490,7 @@ impl Inner {
         let result = if let Some(context) = context {
             stack.udp_send_from_with_context(source, client, payload, context, out)
         } else {
-            stack
-                .udp_send_from(source, client, payload, out)
-                .map(|len| Transmit {
-                    len,
-                    gso: None,
-                    csum: honk_netstack::TxCsum::Full,
-                    flow: None,
-                    source: None,
-                })
+            stack.udp_send_from_with(source, client, payload, self.cpu_tx_caps, out)
         };
         match result {
             Ok(tx) => {

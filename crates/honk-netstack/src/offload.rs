@@ -109,6 +109,10 @@ pub struct TxCaps {
     pub csum4: bool,
     /// Whether the driver can complete a TCP checksum on a single IPv6 packet.
     pub csum6: bool,
+    /// Complete an unfragmented IPv4 UDP checksum without segmentation.
+    pub udp_csum4: bool,
+    /// Complete an unfragmented IPv6 UDP checksum without segmentation.
+    pub udp_csum6: bool,
     pub uso4: bool,
     pub uso6: bool,
 }
@@ -121,6 +125,8 @@ impl TxCaps {
         tso6: false,
         csum4: false,
         csum6: false,
+        udp_csum4: false,
+        udp_csum6: false,
         uso4: false,
         uso6: false,
     };
@@ -129,6 +135,8 @@ impl TxCaps {
         tso6: true,
         csum4: true,
         csum6: true,
+        udp_csum4: true,
+        udp_csum6: true,
         uso4: true,
         uso6: true,
     };
@@ -139,6 +147,10 @@ impl TxCaps {
 
     pub(crate) fn csum(&self, v6: bool) -> bool {
         if v6 { self.csum6 } else { self.csum4 }
+    }
+
+    pub(crate) fn udp_csum(&self, v6: bool) -> bool {
+        if v6 { self.udp_csum6 } else { self.udp_csum4 }
     }
 
     pub(crate) fn uso(&self, v6: bool) -> bool {
