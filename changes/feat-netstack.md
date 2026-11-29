@@ -54,3 +54,4 @@ Added
 - Report TUN dispatch locality, inbox and shared pool refusals, and peak occupancy per queue and device at shutdown.
 - Relay eligible plain TUN Direct TCP connections on their owning queues and retain the connected socket on registration refusal.
 - Build release versions of `honk-core` with `opt-level = 2` and stripped symbols.
+- Reuse bounded UDP reply slots on physical XDP and encode eligible single-frame replies directly in UMEM. Confirm these sends only after publishing their TX descriptors; return frame credit on completion.

@@ -80,3 +80,57 @@ async fn local_tcp_admission_reclaims_idle_chunks_once() {
         owner.run().await;
     }
 }
+
+#[tokio::test]
+async fn udp_first_fragment_retries_after_idle_chunk_refund() {
+    let client = "192.0.2.1:45001".parse().unwrap();
+    let destination = "203.0.113.2:443".parse().unwrap();
+    let (scope, owner, mut driver, sender) =
+        PacketScope::udp_reply_fixture(client, destination, path());
+    let shared = scope.0.local.get().unwrap();
+    let budget = scope.budget();
+    let now = Instant::now();
+    let authority = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let (flow, _) = accept(&mut driver, &authority, client, destination, now);
+    let (mut writer, mut reader) = remote::pair(
+        flow.flow_id(),
+        &budget,
+        &shared.pool,
+        Waker::noop().clone(),
+        Arc::new(0.into()),
+        None,
+    )
+    .unwrap();
+    let seed = [7; 2 * remote::BULK_CHUNK];
+    assert_eq!(writer.push_rx(&[IoSlice::new(&seed)]), seed.len());
+    let mut read = [0; 2 * remote::BULK_CHUNK];
+    reader.read_exact(&mut read).await.unwrap();
+    assert_eq!(read, seed);
+    let drains = shared.pool.drains();
+    {
+        let payload = [3; 3000];
+        let mut send = pin!(sender.send_to(&payload, client));
+        assert!(
+            send.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let occupied = budget.reserve(budget.limit() - budget.used()).unwrap();
+        scope.with_udp_replies(|batch| {
+            assert!(
+                batch
+                    .emit(&mut driver, None, |_, _| panic!("fragment bypassed CPU"))
+                    .unwrap()
+            )
+        });
+        assert_eq!(send.await.unwrap(), payload.len());
+        assert_eq!(shared.pool.drains(), drains + 1);
+        drop(occupied);
+    }
+    drop((sender, writer, reader, authority, flow));
+    scope.shutdown(true);
+    drop(driver);
+    owner.run().await;
+    drop(scope);
+    assert_eq!(budget.used(), 0);
+}

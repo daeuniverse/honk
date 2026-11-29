@@ -120,6 +120,18 @@ impl PeerHold {
     pub(crate) fn original_path(&self) -> ReturnPath {
         self.path
     }
+    pub(crate) fn current_reply_path(&self, scope: ScopeId, client: IpAddr) -> Option<ReturnPath> {
+        if !self.learned() || self.address != client {
+            return None;
+        }
+        let peers = self.pin.authority.slots.lock();
+        let peer = peers.get(self.pin.slot)?;
+        (peer.scope == scope
+            && peer.generation == self.generation
+            && peer.path == self.path
+            && peer.conflict.is_none())
+        .then_some(peer.path)
+    }
     pub(crate) fn reserve_pins(&self, count: usize) -> Option<FundedPins> {
         if count == 0 || !self.learned() {
             return None;

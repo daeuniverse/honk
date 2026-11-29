@@ -231,6 +231,215 @@ impl Replies {
     }
 }
 
+pub(crate) struct ReplyBatch<'a> {
+    scope: &'a PacketScope,
+    shared: &'a LocalShared,
+    replies: MutexGuard<'a, Replies>,
+    receipts: [Option<(ReplyId, io::Result<usize>)>; honk_netstack::MAX_TX_BURST],
+    count: usize,
+}
+
+impl PacketDriver {
+    pub(crate) fn enable_generated_udp(&mut self) {
+        self.local
+            .as_mut()
+            .expect("physical local driver")
+            .generated_udp = true;
+    }
+
+    pub(crate) fn pending_udp_scope(&self) -> Option<PacketScope> {
+        let owner = self.local.as_ref()?;
+        if !owner.generated_udp
+            || owner.inner.closing
+            || owner.inner.finished
+            || !self
+                .scope
+                .0
+                .local
+                .get()?
+                .has_replies
+                .load(Ordering::Acquire)
+            || owner.inner.queue_offset(Some(TxClass::Bulk)).is_some()
+            || owner.inner.stack.as_ref()?.has_udp_fragments()
+        {
+            return None;
+        }
+        Some(self.scope.clone())
+    }
+}
+
+impl PacketScope {
+    // The producer frontier and its receipts share one transaction with cancellation and close.
+    pub(crate) fn with_udp_replies<T>(&self, work: impl FnOnce(&mut ReplyBatch<'_>) -> T) -> T {
+        let shared = self.0.local.get().expect("local output scope");
+        let mut batch = ReplyBatch {
+            scope: self,
+            shared,
+            replies: shared.replies.lock(),
+            receipts: [const { None }; honk_netstack::MAX_TX_BURST],
+            count: 0,
+        };
+        // GeneratedTx closes and publishes its completed prefix before unwinding here.
+        let result = catch_unwind(AssertUnwindSafe(|| work(&mut batch)));
+        let mut wakes = [const { None }; honk_netstack::MAX_TX_BURST];
+        for (wake, receipt) in wakes.iter_mut().zip(&mut batch.receipts[..batch.count]) {
+            let (id, result) = receipt.take().expect("resolved prefix");
+            *wake = batch.replies.finish(id, result);
+        }
+        let more = batch.count != 0 && !batch.replies.fifo.is_empty();
+        let count = batch.count;
+        drop(batch);
+        let mut outcome = Ok(());
+        for waker in wakes[..count].iter_mut().filter_map(Option::take) {
+            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| waker.wake())));
+        }
+        if more {
+            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| shared.wake.wake())));
+        }
+        let value = result.unwrap_or_else(|panic| resume_unwind(panic));
+        resume_wake_panic(outcome);
+        value
+    }
+}
+
+impl ReplyBatch<'_> {
+    pub(crate) fn queued(&self) -> usize {
+        self.replies.fifo.len()
+    }
+
+    pub(crate) fn head(
+        &self,
+        driver: &PacketDriver,
+    ) -> io::Result<(crate::xdp::ReturnPath, bool, usize)> {
+        let index = *self.replies.fifo.front().expect("queued reply");
+        let slot = &self.replies.slots[usize::from(index)];
+        let route = slot.route.as_ref().expect("queued route");
+        let addr = route.client.ip();
+        let owner = driver.local.as_ref().expect("local UDP driver");
+        let path = route
+            .peer
+            .as_ref()
+            .or_else(|| owner.inner.peer_hold_at(addr))
+            .and_then(|peer| peer.current_reply_path(self.scope.scope(), addr))
+            .ok_or_else(|| invalid("UDP reply lost its admitted physical peer"))?;
+        Ok((
+            path,
+            addr.is_ipv6(),
+            honk_netstack::wire::ip_header_len(addr.is_ipv6()) + 8 + slot.payload.len(),
+        ))
+    }
+
+    fn record(&mut self, id: ReplyId, result: io::Result<usize>) {
+        self.receipts[self.count] = Some((id, result));
+        self.count += 1;
+    }
+
+    pub(crate) fn reject(&mut self, error: io::Error) {
+        let id = self.replies.claim(self.shared).expect("rejected head");
+        self.record(id, Err(error));
+    }
+
+    pub(crate) fn emit(
+        &mut self,
+        driver: &mut PacketDriver,
+        l3: Option<&mut [u8]>,
+        publish: impl FnOnce(usize, OutputOwner) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let owner = driver.local.as_mut().expect("local UDP driver");
+        let lease = match owner.inner.ledger.reserve_tx(TxClass::Bulk) {
+            Ok(lease) => lease,
+            Err(
+                honk_datapath::buffer::LedgerError::NoFrame
+                | honk_datapath::buffer::LedgerError::NoDescriptor,
+            ) => return Ok(false),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        let id = self.replies.claim(self.shared).expect("funded reply head");
+        let (route, payload) = self.replies.packet(id);
+        let _update = self.shared.source_update(Some(route.client.ip()));
+        let result = if let Some(frame) = l3 {
+            match owner.encode_udp_reply(self.scope, lease, route, payload, frame) {
+                Ok((n, receipt)) => {
+                    if let Err(error) = publish(n, receipt) {
+                        self.record(
+                            id,
+                            Err(io::Error::other("UDP descriptor could not be submitted")),
+                        );
+                        return Err(error);
+                    }
+                    Ok(payload.len())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            owner.send_cpu_reply(self.shared, lease, route, payload)
+        };
+        if result.is_err() {
+            owner.inner.release_unused_local_peer(route.client.ip());
+        }
+        let accepted = result.is_ok();
+        self.record(id, result);
+        Ok(accepted)
+    }
+}
+
+impl LocalOwner {
+    fn encode_udp_reply(
+        &mut self,
+        scope: &PacketScope,
+        lease: FrameLease,
+        route: &ReplyRoute,
+        payload: &[u8],
+        frame: &mut [u8],
+    ) -> io::Result<(usize, OutputOwner)> {
+        let remembered = self.remember_reply_peer(route);
+        let mut grant = OutputReservation {
+            inner: &mut self.inner,
+            lease: Some(lease),
+        };
+        remembered?;
+        let state = &mut *grant.inner;
+        let index = state.index(lease);
+        let n = state
+            .stack
+            .as_mut()
+            .expect("live UDP stack")
+            .udp_send_from(route.source, route.client, payload, frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let queued = state.install(
+            lease,
+            index,
+            Transmit {
+                len: n,
+                flow: None,
+                source: None,
+                csum: honk_netstack::TxCsum::Full,
+                gso: None,
+            },
+            TxClass::Bulk,
+            OutputTarget {
+                slot: None,
+                address: route.client.ip(),
+            },
+            None,
+        )?;
+        grant.lease = None;
+        let pin = grant.inner.output_peer_holds[index]
+            .take()
+            .expect("validated physical reply peer")
+            .into_pin();
+        Ok((
+            n,
+            OutputOwner {
+                scope: scope.clone(),
+                queued: Some(queued.into()),
+                bytes: None,
+                local_peer: Some(pin),
+            },
+        ))
+    }
+}
+
 struct ReplyWait<'a> {
     shared: &'a LocalShared,
     id: Option<ReplyId>,

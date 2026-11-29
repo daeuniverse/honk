@@ -1029,6 +1029,58 @@ fn receive_defers_rx_until_fill_consumer_publication_and_counts_only_deliveries(
 }
 
 #[test]
+fn udp_prefix_visible_before_confirmation_and_failed_kick() {
+    let budget = MemoryBudget::new(1 << 20);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut port = fake(config(), &budget);
+    port.rings.tx.set_wakeup();
+    let ((), kick) = port.transmit_batch(|port| {
+        port.transmit_published_burst(TxClass::Bulk, 64, 1, |frames, sink| {
+            frames[0][..42].fill(7);
+            sink.publish(42, Retained::new(&drops))
+        })
+        .unwrap();
+        // Use the mapped producer itself; Port::rings() would publish as a side effect.
+        assert_eq!(
+            port.rings.tx.producer(),
+            1,
+            "waiter confirmation requires an irrevocable producer"
+        );
+        let d = port.rings.tx.read(0);
+        assert_eq!(port.umem.frame(d.addr, 42).unwrap(), &[7; 42]);
+        let blocked = port
+            .transmit_published_burst(TxClass::Bulk, 64, 1, |_, _| -> io::Result<()> {
+                panic!("consumed a credit-blocked reply")
+            })
+            .unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+    });
+    assert_eq!(kick.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        (port.counters().submitted, port.counters().completed),
+        (1, 0)
+    );
+    port.rings.tx.publish_consumer(1);
+    assert_eq!(
+        port.complete(|owners| assert!(owners.is_empty())).unwrap(),
+        0
+    );
+    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.cq.publish_producer(1);
+    assert_eq!(
+        port.complete(|owners| assert_eq!(owners.iter().flatten().count(), 1))
+            .unwrap(),
+        1
+    );
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        (port.counters().submitted, port.counters().completed),
+        (1, 1)
+    );
+}
+
+#[test]
 fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));

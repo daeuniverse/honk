@@ -199,6 +199,8 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
                 .await
                 .unwrap();
             let (plane, _health) = local_plane_with(|config| {
+                // The peer's FIFO is the oracle for this application's two destinations.
+                config.global.udp_check_dns = Some(Vec::new());
                 config.nodes.push(peer.node.clone());
                 config.groups.push(honk_config::node::Group {
                     name: "eim".into(),

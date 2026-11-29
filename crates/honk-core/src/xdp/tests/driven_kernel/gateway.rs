@@ -462,6 +462,28 @@ async fn gateway_g17_real_veth_transmit_cq_and_early_release() -> anyhow::Result
 }
 
 #[tokio::test]
+#[ignore = "requires the guarded disposable guest and a physical veth AF_XDP TX/CQ"]
+async fn udp_slots_resume_only_after_real_cq() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut fixture = Fixture::start(DirectProfile::Endpoint).await?;
+        let device = fixture
+            .runtime
+            .devices
+            .iter_mut()
+            .find(|d| d.info.name == "dut0")
+            .context("dut0")?;
+        super::super::retention::udp_replies::real_cq(
+            device.queues[0].io.get_mut(),
+            device.info.ifindex,
+        )
+        .await?;
+        fixture.finish().await
+    })
+    .await
+    .context("bounded UDP slot CQ fixture")?
+}
+
+#[tokio::test]
 #[ignore = "requires the daemon smoke's private disposable-VM namespaces and real Endpoint AF_XDP"]
 async fn gateway_close_detaches_links_after_backend_unregister_timeout() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {

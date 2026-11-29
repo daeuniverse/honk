@@ -413,6 +413,9 @@ impl Runtime {
             .filter(|r| eligible(r))
         {
             realm.driver.make_local(total_pools)?;
+            if realm.generated.is_some() {
+                realm.driver.enable_generated_udp();
+            }
         }
         Ok(())
     }

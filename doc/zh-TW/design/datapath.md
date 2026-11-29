@@ -19,6 +19,8 @@
 
 IPv4 與 IPv6 的原方向初始 TCP SYN 在相符連線已進入 `TIME_WAIT` 或 `CLOSE` 時重新套用目前策略。回覆、引用封包及進行中的連線保留原有歸屬。
 
+在單成員 realm 中，若 `14 + 4 * vlan_count + logical_mtu.max(1280) <= FRAME_SIZE`，本機 UDP 回覆可在先前的 bulk 輸出與分片之後直接寫入已保留的 UMEM 訊框。空資料包也適用；回程路徑須通過驗證，完整封包不得超過 MTU。發布 TX 生產者索引後才確認傳送，實際 CQ 才歸還訊框。多成員及 jumbo realm 維持 CPU 輸出；過大的資料包仍由 CPU 產生首片。
+
 ## 網路名稱空間與 hook 架構
 
 需要代理的封包由 honk 重新導向到隔離的網路名稱空間，主機端不需要 TPROXY 規則：

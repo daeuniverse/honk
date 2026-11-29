@@ -3,6 +3,7 @@ use crate::control::netstack::{FlowIo, PacketDriver, PacketOwner, RuntimeLimits}
 use honk_netstack::wire::tcp;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+pub(super) mod udp_replies;
 
 fn path() -> ReturnPath {
     ReturnPath {

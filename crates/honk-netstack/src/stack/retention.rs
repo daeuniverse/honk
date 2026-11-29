@@ -113,6 +113,11 @@ impl Stack {
         self.pending_sources().any(|source| source == address)
     }
 
+    /// True until the last fragment of an accepted outgoing datagram has been pulled.
+    pub fn has_udp_fragments(&self) -> bool {
+        self.udp_tx.pending()
+    }
+
     /// Constant-time hint for [`Self::visit_pending_sources`]. Fragment tombstones can keep
     /// this true without yielding addresses.
     pub fn has_pending_sources(&self) -> bool {

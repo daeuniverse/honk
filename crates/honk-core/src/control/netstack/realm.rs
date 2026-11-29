@@ -136,6 +136,70 @@ impl PacketRealm {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl PacketScope {
+    pub(crate) fn udp_reply_fixture(
+        client: SocketAddr,
+        remote: SocketAddr,
+        path: crate::xdp::ReturnPath,
+    ) -> (PacketScope, PacketOwner, PacketDriver, DatagramSender) {
+        let now = Instant::now();
+        let budget = MemoryBudget::new(32 << 20);
+        let resources = RealmResources::new(&budget, now, 128, 1, 0).unwrap();
+        let mut cfg = Config::new([37; 32]);
+        cfg.mode = Mode::Transparent {
+            exclude: Default::default(),
+        };
+        cfg.mtu = 1280;
+        cfg.max_flows = 8;
+        cfg.memory_limit = 2 << 20;
+        let (scope, owner) = PacketScope::new_partition(
+            cfg,
+            Arc::clone(&budget),
+            RuntimeLimits {
+                max_slots: 8,
+                max_waiters: 8,
+                control_frames: 2,
+                bulk_frames: 2,
+            },
+            now,
+            TxCaps::NONE,
+            1280,
+            ScopeId::allocate().unwrap(),
+            0,
+            1,
+            Some(resources),
+            true,
+            None,
+        )
+        .unwrap();
+        let mut driver = owner.hand_off();
+        driver.make_local(1).unwrap();
+        let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &budget)
+            .unwrap()
+            .retain(
+                scope.scope(),
+                honk_netstack::ValidatedSource {
+                    src: client,
+                    dst: remote,
+                    protocol: 17,
+                    tcp_flags: None,
+                },
+                path,
+                now,
+                false,
+            )
+            .unwrap();
+        let source = scope
+            .local_source_work(client)
+            .unwrap()
+            .unwrap()
+            .with_peer(peer);
+        let sender = scope.datagram_sender_for(remote, source).unwrap();
+        (scope, owner, driver, sender)
+    }
+}
+
 pub(super) struct RealmResources {
     half_open: Mutex<HalfOpen>,
     directory: Option<OwnershipDir>,

@@ -32,6 +32,7 @@ const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
 mod replies;
+pub(crate) use replies::ReplyBatch;
 use replies::{Replies, ReplyRoute};
 
 type Returned = (QueuedOwner, Option<Box<[u8]>>);
@@ -168,6 +169,7 @@ pub(super) enum LocalTurn {
 pub(crate) struct LocalOwner {
     pub(super) inner: Inner,
     pub(super) turn: LocalTurn,
+    generated_udp: bool,
     direct: DirectReactor,
     bindings: Box<[Option<Binding>]>,
     tuples: HashMap<(SocketAddr, SocketAddr), FlowId>,
@@ -715,6 +717,7 @@ impl PacketDriver {
         self.local = Some(Box::new(LocalOwner {
             inner,
             turn: LocalTurn::Idle,
+            generated_udp: false,
             direct,
             bindings: (0..slots).map(|_| None).collect(),
             tuples: HashMap::with_capacity(slots),
@@ -1109,7 +1112,7 @@ impl LocalOwner {
             shared.has_returns.store(false, Ordering::Release);
         }
         self.advance(shared, now, true);
-        if !self.inner.closing {
+        if !self.inner.closing && !self.generated_udp {
             self.reply_turn(shared);
         }
     }
@@ -1199,15 +1202,12 @@ impl LocalOwner {
         route: &ReplyRoute,
         payload: &[u8],
     ) -> io::Result<usize> {
-        if let Some(peer) = &route.peer {
-            if peer.learned() && self.inner.peer_cell(peer.address()).is_none() {
-                self.inner
-                    .ledger
-                    .cancel_tx(lease)
-                    .expect("original reply credit");
-                return Err(capacity());
-            }
-            self.inner.remember_peer(peer);
+        if let Err(error) = self.remember_reply_peer(route) {
+            self.inner
+                .ledger
+                .cancel_tx(lease)
+                .expect("original reply credit");
+            return Err(error);
         }
         let result = self
             .inner
@@ -1230,6 +1230,15 @@ impl LocalOwner {
         } else {
             result
         }
+    }
+    fn remember_reply_peer(&mut self, route: &ReplyRoute) -> io::Result<()> {
+        if let Some(peer) = &route.peer {
+            if peer.learned() && self.inner.peer_cell(peer.address()).is_none() {
+                return Err(capacity());
+            }
+            self.inner.remember_peer(peer);
+        }
+        Ok(())
     }
     fn abort(&mut self, shared: &LocalShared) {
         shared.pool.close();

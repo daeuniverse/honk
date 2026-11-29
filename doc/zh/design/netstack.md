@@ -141,7 +141,7 @@ TCP 退役观察者和等待发送额度的 UDP 发送者共用 scope 的有界�
 
 对于已准入的 XDP realm，仅当经过溢出检查的完整长度 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才在最终单个 UMEM frame 内生成输出；既有物理端口最大长度限制继续生效。Stack 使用完整 scope L3 容量和 `TxCaps::NONE`，不能缩短容量以强行满足资格。符合资格的 driver 只禁用 CPU 拉取：timer、pending close、event、唤醒注册、退休和真实 finish 继续运行。有界直接输出轮次结束后才刷新最终 deadline/event/reap/finish 状态，包括无输出和本地处置的结果。普通 owner、显式时钟 CPU drive 及不符合资格/jumbo realm 继续 CPU 物化，包括控制输出和 SG 提交。
 
-应用 UDP 的首包或首分片仍由 CPU 生成并计费，包括未分片、零长度数据报和控制器 DNS 回复。每个类别内，先发送暂存的队头和已导出的 CPU 包。物理 driver 没有暂存队头时可直接尝试生成：在 scope 锁内、拉取 Stack 之前检查同类的旧 CPU 输出。发现旧输出就先发送它；阻塞的前缀只阻塞本类别。
+每个物理本地 owner 有 256 个可复用 UDP 回复槽，在途载荷上限为 2 MiB。取消尚未领取的发送立即退还额度；领取后取消不会重放。有确切回程路径的 Direct 和代理回复（包括空载荷）可直接写入单个 UMEM 帧。驱动先检查暂存队头、较早的 bulk 帧和待发 UDP 分片。超 MTU 数据报仍在已计费的 CPU 帧中生成首片。只有发布 TX 生产者索引后才确认直写发送；此后的 kick 错误不能撤回确认，也不能提前归还由 CQ 持有的资源。
 
 Stack 发包前，Port 与 scope 均先预留 frame 和 descriptor credit；无输出、错误或 unwind 时取消未发布预留。driver 在 scope 锁内安装原始 `Transmit::flow`、peer 和 slot 所有权，并从已持有的 peer 取得物理回程路径快照与报文地址族。随后由同一回调在锁外校验设备、VLAN 并填写以太网头，中间不 await 或处理 RX。没有 peer 所有权则处置输出，不重放；头部或长度不符是错误。后续 QoS 变更不能改动已发布字节。
 

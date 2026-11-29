@@ -122,6 +122,82 @@ impl Realm {
         Ok(true)
     }
 
+    pub(super) fn udp_reply_scope(&self) -> Option<PacketScope> {
+        self.generated?;
+        if self.pending[1].is_some() {
+            return None;
+        }
+        self.driver.pending_udp_scope()
+    }
+
+    pub(super) fn generate_udp_head(
+        &mut self,
+        batch: &mut crate::control::netstack::local::ReplyBatch<'_>,
+        ifindex: u32,
+        frame: &mut [u8],
+        publish: impl FnOnce(usize, Retained) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let (l2_len, max_length) = self.generated.expect("single-frame physical realm");
+        let (header, len) = match batch
+            .head(&self.driver)
+            .and_then(|(path, ipv6, len)| Ok((self.output_header(path, ifindex, ipv6)?, len)))
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                batch.reject(error);
+                return Ok(false);
+            }
+        };
+        if frame.len() != max_length || header.len() != l2_len {
+            return Err(io::Error::other("UDP reply frame extent changed"));
+        }
+        if len > self.link.mtu as usize || len > max_length - l2_len {
+            batch.emit(&mut self.driver, None, |_, _| unreachable!("CPU output"))?;
+            return Ok(false);
+        }
+        let (l2, l3) = frame.split_at_mut(l2_len);
+        batch.emit(&mut self.driver, Some(l3), |n, owner| {
+            l2.copy_from_slice(&header);
+            publish(l2_len + n, Retained::Endpoint(owner))
+        })
+    }
+
+    pub(super) fn transmit_udp_replies(
+        &mut self,
+        port: &mut Port<Retained>,
+        ifindex: u32,
+        limit: usize,
+    ) -> io::Result<(usize, bool)> {
+        let Some(scope) = self.udp_reply_scope() else {
+            return Ok((0, false));
+        };
+        let (_, max_length) = self.generated.expect("eligible reply scope");
+        scope.with_udp_replies(|batch| {
+            let want = batch.queued().min(limit);
+            if want == 0 {
+                return Ok((0, false));
+            }
+            let result =
+                port.transmit_published_burst(TxClass::Bulk, max_length, want, |frames, sink| {
+                    let mut sent = 0;
+                    for frame in frames {
+                        if !self.generate_udp_head(batch, ifindex, frame, |n, owner| {
+                            sink.publish(n, owner)
+                        })? {
+                            break;
+                        }
+                        sent += 1;
+                    }
+                    Ok(sent)
+                });
+            match result {
+                Ok(sent) => Ok((sent, false)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok((0, true)),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     pub(super) fn generate_output(
         &mut self,
         now: Instant,
@@ -191,6 +267,17 @@ pub(super) fn service_generated_output(
     while serviced < BATCH {
         let mut no_credit = false;
         if realm.pending[class_index].is_none() {
+            if class == TxClass::Bulk {
+                let (sent, blocked) =
+                    realm.transmit_udp_replies(port, ifindex, BATCH - serviced)?;
+                serviced += sent;
+                if blocked {
+                    return Ok((serviced, true));
+                }
+                if sent != 0 {
+                    continue;
+                }
+            }
             if class == TxClass::Bulk
                 && BATCH - serviced >= 2
                 && let Some(target) = realm.driver.bulk_target()

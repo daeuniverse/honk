@@ -403,6 +403,21 @@ impl<L> Port<L> {
         ring::distance(self.tx_producer, consumer, size)
     }
 
+    /// Generate a bounded prefix within an active TX batch and publish its producer before
+    /// returning, including on a later generator error. The outer batch still owns the kick.
+    pub fn transmit_published_burst<R>(
+        &mut self,
+        class: TxClass,
+        max_length: usize,
+        limit: usize,
+        generate: impl FnOnce(&mut [&mut [u8]], &mut GeneratedTx<'_, L>) -> io::Result<R>,
+    ) -> io::Result<R> {
+        assert!(self.tx_batch_active, "publication before batch kick");
+        let work = self.transmit_generated_burst(class, max_length, limit, generate);
+        self.publish_tx_prefix();
+        work
+    }
+
     pub(super) fn publish_tx_prefix(&self) {
         if self.tx_unpublished.get() {
             self.rings.tx.publish_producer(self.tx_producer);

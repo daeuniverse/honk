@@ -226,7 +226,7 @@ SG/multi-buffer 能力通告和 bind 成功都不等于 jumbo 实测。手动 ve
 jumbo 用例还要求在客户端接口的收发两个方向观察到大于 4096 字节、完整且
 未分片的 IP 包。物理 NIC zero-copy、jumbo 性能与 DMA 释放仍需各自证据。
 
-仅符合条件的单成员 realm 且经检查的 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才直接在已预留 UMEM frame 内生成输出。多成员、jumbo 和其他不符合条件的 realm 继续使用 CPU 输出和整链 SG，包括控制包。应用 UDP 首包/首分片、未分片和零长度数据报及控制器 DNS 回复仍为计费的 CPU 输出；后续直接分片不能越过更早 CPU 前缀。
+单成员 realm 满足 `14 + 4 * vlan_count + logical_mtu.max(1280) <= FRAME_SIZE` 时，Endpoint 可在已预留的单个 UMEM 帧中生成输出。本地 UDP 回复（包括空数据报）须有已验证的回程路径，完整包不超过 MTU，且不越过较早的 bulk 输出和分片。发布 TX 生产者索引后才确认发送；准备描述符不是确认，也不必等待 NIC 完成。多成员和 jumbo realm 仍使用 CPU 输出和整链 SG；符合直写条件的 realm 遇到超 MTU 数据报时，仍先在已计费的 CPU 帧中生成首片。
 
 `Port::transmit_generated(class, max_length, generate)` 先预留真实单帧/ring/sidecar 容量，再调用同步 generator；scope credit 也早于 Stack emitter 预留。私有 guard 在无输出、错误或 panic 时取消未发布预留。原始 FlowId 持有先在 scope mutex 内安装，随后在锁外完成精确 peer/header，中间不 await 或服务 RX。只按实际长度补零到以太网最小帧，并以未偏移的 frame base 发布；后续错误不释放已发布 owner，仍须真实 CQ。CPU 与直接 Endpoint owner 共用按精确 scope 混合归还的 CQ batch。既有每 realm 每类别 32 个候选输出、64 个 CQ descriptor 的上限、相互独立的 ACK/重传/CQ 生命周期、E3.1 handoff 及进程生命周期 UMEM 计费不变。符合资格的 driver 轮次只跳过 CPU 拉取，在直接输出后完成 timer/event/close/deadline 收尾，不增加 busy polling。只移除一次中间 Endpoint CPU-IP-frame 到 UMEM 的复制，TCP payload/校验和与 relay 复制仍存在；这不是通用 UDP zero-copy、常驻内存减少或已测收益。
 
