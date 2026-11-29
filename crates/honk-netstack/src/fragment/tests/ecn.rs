@@ -1,5 +1,4 @@
 use super::*;
-use crate::transit::Transit;
 use crate::wire::PacketView;
 
 const DSCP: [u8; 3] = [45, 3, 61];
@@ -73,23 +72,25 @@ fn ecn_reassembly_merges_all_codepoint_combinations_in_every_fragment_order() {
                     let packets = fragments(&whole, 0x1234_5678, ecn);
                     for order in ORDERS {
                         let budget = MemoryBudget::new(16 << 20);
-                        let mut transit = Transit::new(Arc::clone(&budget), limits).unwrap();
+                        let mut reasm =
+                            Reassembler::new(limits).with_budget(Some(Arc::clone(&budget)));
                         let baseline = budget.used();
                         let mut seen = 0;
                         for (arrival, index) in order.into_iter().enumerate() {
                             seen |= 1 << ecn[index];
                             let invalid = seen & 1 != 0 && seen != 1;
-                            let result = transit.reassemble(
+                            let result = dispatch(
+                                &mut reasm,
                                 now + Duration::from_millis(arrival as u64),
                                 &packets[index],
                             );
                             if invalid {
                                 assert_eq!(result, Err(DropReason::Fragment), "{ecn:?} {order:?}");
-                                assert_eq!(transit.fragment_obligations().count(), 0);
+                                assert_eq!(reasm.obligations().count(), 0);
                                 assert_eq!(budget.used(), baseline + ENTRY_OVERHEAD);
                             } else if arrival != 2 {
                                 assert!(result.unwrap().is_none());
-                                let domains = transit.fragment_obligations();
+                                let domains = reasm.obligations();
                                 assert_eq!(
                                     domains.clone().collect::<Vec<_>>(),
                                     [(src, dst, wire::PROTO_UDP)]
@@ -116,41 +117,38 @@ fn ecn_reassembly_merges_all_codepoint_combinations_in_every_fragment_order() {
                                         u32::from_be_bytes(packet[..4].try_into().unwrap());
                                     assert_eq!(prefix & 0xFFFFF, FLOW_LABEL[0]);
                                     assert_eq!((packet[6], packet[40]), (60, wire::PROTO_UDP));
-                                    assert_eq!(
-                                        packet.ipv6_fragment(),
-                                        Some(Ipv6Fragment {
-                                            id: 0x1234_5678,
-                                            max_size: packets[0].len() - PADDING,
-                                        })
-                                    );
                                 } else {
                                     assert_eq!(&packet[4..8], &[0x56, 0x78, 0, 0]);
                                 }
-                                assert!(transit.is_quiescent());
+                                assert!(reasm.is_quiescent());
                                 assert_eq!(budget.used(), baseline + packet.len());
                                 drop(packet);
                                 assert_eq!(budget.used(), baseline);
                             }
                             if arrival != 2 || invalid {
-                                assert_eq!(transit.poll_timeout(), Some(deadline));
+                                assert_eq!(reasm.poll_timeout(), Some(deadline));
                             }
                         }
                         if seen & 1 != 0 && seen != 1 {
                             for packet in &packets {
                                 assert_eq!(
-                                    transit.reassemble(deadline - Duration::from_millis(1), packet),
+                                    dispatch(
+                                        &mut reasm,
+                                        deadline - Duration::from_millis(1),
+                                        packet
+                                    ),
                                     Err(DropReason::Fragment)
                                 );
                             }
-                            assert_eq!(transit.poll_timeout(), Some(deadline));
-                            assert!(!transit.is_quiescent());
-                            transit.expire(deadline);
-                            assert!(transit.poll_expired_quote().is_none());
+                            assert_eq!(reasm.poll_timeout(), Some(deadline));
+                            assert!(!reasm.is_quiescent());
+                            reasm.expire(deadline);
+                            assert!(!reasm.pending_icmp());
                         }
-                        assert!(transit.is_quiescent());
-                        assert_eq!(transit.poll_timeout(), None);
+                        assert!(reasm.is_quiescent());
+                        assert_eq!(reasm.poll_timeout(), None);
                         assert_eq!(budget.used(), baseline);
-                        drop(transit);
+                        drop(reasm);
                         assert_eq!(budget.used(), 0);
                     }
                 }
@@ -168,63 +166,60 @@ fn ecn_timeout_quotes_and_overlap_keep_original_ownership_and_deadline() {
         let whole = datagram(src, dst, 13, 20);
         let packets = fragments(&whole, 7, [2, 2, 3]);
         let budget = MemoryBudget::new(16 << 20);
-        let mut transit = Transit::new(Arc::clone(&budget), limits).unwrap();
+        let mut reasm = Reassembler::new(limits).with_budget(Some(Arc::clone(&budget)));
         let baseline = budget.used();
-        assert!(transit.reassemble(now, &packets[2]).unwrap().is_none());
+        assert!(dispatch(&mut reasm, now, &packets[2]).unwrap().is_none());
         assert!(
-            transit
-                .reassemble(now + Duration::from_secs(1), &packets[0])
+            dispatch(&mut reasm, now + Duration::from_secs(1), &packets[0])
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(transit.poll_timeout(), Some(deadline));
-        transit.expire(deadline);
+        assert_eq!(reasm.poll_timeout(), Some(deadline));
+        reasm.expire(deadline);
         assert_eq!(
-            transit.fragment_obligations().collect::<Vec<_>>(),
+            reasm.obligations().collect::<Vec<_>>(),
             [(src, dst, wire::PROTO_UDP)]
         );
-        let quote = transit
-            .poll_expired_quote()
-            .expect("fragment zero permits timeout quote");
-        assert_eq!(quote.as_ref(), &packets[0][..packets[0].len() - PADDING]);
-        assert_eq!(traffic_class(&quote), DSCP[0] << 2 | 2);
-        assert!(transit.is_quiescent());
-        assert_eq!(transit.fragment_obligations().count(), 0);
-        assert_eq!(budget.used(), baseline + quote.len());
-        drop(quote);
+        expect_timeout(
+            &mut reasm,
+            deadline,
+            &packets[0][..packets[0].len() - PADDING],
+        );
+        assert!(reasm.is_quiescent());
+        assert_eq!(reasm.obligations().count(), 0);
         assert_eq!(budget.used(), baseline);
 
         let start = deadline + Duration::from_secs(1);
-        assert!(transit.reassemble(start, &packets[0]).unwrap().is_none());
+        assert!(dispatch(&mut reasm, start, &packets[0]).unwrap().is_none());
         let mut duplicate = packets[0].clone();
         mark(&mut duplicate, DSCP[0] << 2 | 3, FLOW_LABEL[0], 31);
         assert_eq!(
-            transit.reassemble(start + Duration::from_secs(1), &duplicate),
+            dispatch(&mut reasm, start + Duration::from_secs(1), &duplicate),
             Err(DropReason::Fragment)
         );
-        assert_eq!(transit.fragment_obligations().count(), 0);
-        assert_eq!(transit.poll_timeout(), Some(start + limits.timeout));
+        assert_eq!(reasm.obligations().count(), 0);
+        assert_eq!(reasm.poll_timeout(), Some(start + limits.timeout));
         assert_eq!(budget.used(), baseline + ENTRY_OVERHEAD);
         for packet in &packets[1..] {
             assert_eq!(
-                transit.reassemble(start + Duration::from_secs(2), packet),
+                dispatch(&mut reasm, start + Duration::from_secs(2), packet),
                 Err(DropReason::Fragment)
             );
         }
-        transit.expire(start + limits.timeout);
-        assert!(transit.poll_expired_quote().is_none());
-        assert!(transit.is_quiescent());
+        reasm.expire(start + limits.timeout);
+        assert!(!reasm.pending_icmp());
+        assert!(reasm.is_quiescent());
         assert_eq!(budget.used(), baseline);
 
         let retry = start + limits.timeout;
-        assert!(transit.reassemble(retry, &packets[2]).unwrap().is_none());
-        assert!(transit.reassemble(retry, &packets[0]).unwrap().is_none());
-        let packet = transit.reassemble(retry, &packets[1]).unwrap().unwrap();
+        assert!(dispatch(&mut reasm, retry, &packets[2]).unwrap().is_none());
+        assert!(dispatch(&mut reasm, retry, &packets[0]).unwrap().is_none());
+        let packet = dispatch(&mut reasm, retry, &packets[1]).unwrap().unwrap();
         PacketView::from_slice(&packet)
             .validate_transport()
             .unwrap();
         assert_eq!(traffic_class(&packet), DSCP[0] << 2 | 3);
-        assert!(transit.is_quiescent());
+        assert!(reasm.is_quiescent());
         drop(packet);
         assert_eq!(budget.used(), baseline);
     }
@@ -238,29 +233,29 @@ fn ipv6_atomic_ecn_does_not_merge_with_same_id_pending_fragments() {
     for last_ecn in [2, 3] {
         let packets = fragments(&whole, 9, [2, 2, last_ecn]);
         let budget = MemoryBudget::new(16 << 20);
-        let mut transit = Transit::new(budget, FragmentLimits::default()).unwrap();
-        assert!(transit.reassemble(now, &packets[2]).unwrap().is_none());
-        let deadline = transit.poll_timeout();
+        let mut reasm = Reassembler::default().with_budget(Some(budget));
+        assert!(dispatch(&mut reasm, now, &packets[2]).unwrap().is_none());
+        let deadline = reasm.poll_timeout();
         for ecn in [0, 3] {
             let mut atomic = split(&whole, 9, whole.len()).pop().unwrap();
             mark(&mut atomic, DSCP[0] << 2 | ecn, FLOW_LABEL[0], 31);
-            let complete = transit.reassemble(now, &atomic).unwrap().unwrap();
+            let complete = dispatch(&mut reasm, now, &atomic).unwrap().unwrap();
             PacketView::from_slice(&complete)
                 .validate_transport()
                 .unwrap();
             assert_eq!(traffic_class(&complete), DSCP[0] << 2 | ecn);
-            assert_eq!(transit.poll_timeout(), deadline);
+            assert_eq!(reasm.poll_timeout(), deadline);
             assert_eq!(
-                transit.fragment_obligations().collect::<Vec<_>>(),
+                reasm.obligations().collect::<Vec<_>>(),
                 [(src, dst, wire::PROTO_UDP)]
             );
         }
-        assert!(transit.reassemble(now, &packets[0]).unwrap().is_none());
-        let complete = transit.reassemble(now, &packets[1]).unwrap().unwrap();
+        assert!(dispatch(&mut reasm, now, &packets[0]).unwrap().is_none());
+        let complete = dispatch(&mut reasm, now, &packets[1]).unwrap().unwrap();
         PacketView::from_slice(&complete)
             .validate_transport()
             .unwrap();
         assert_eq!(traffic_class(&complete), DSCP[0] << 2 | last_ecn);
-        assert!(transit.is_quiescent());
+        assert!(reasm.is_quiescent());
     }
 }

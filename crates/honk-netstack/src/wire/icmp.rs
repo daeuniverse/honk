@@ -13,9 +13,7 @@ pub struct Quote {
     pub source: IpAddr,
     pub destination: IpAddr,
     pub protocol: u8,
-    pub traffic_class: u8,
     pub ports: Option<(u16, u16)>,
-    pub header_len: usize,
 }
 
 /// Decode retained fragment-zero bytes with the ICMP error suppression rules.

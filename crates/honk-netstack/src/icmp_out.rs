@@ -31,8 +31,6 @@ pub(crate) enum Reject {
     AdminProhibited,
     /// Fragment reassembly timeout: v4 11/1, v6 3/1.
     TimeExceeded,
-    /// Transit TTL/hop-limit exhaustion: v4 11/0, v6 3/0.
-    HopLimitExceeded,
     /// Frag-needed (v4 3/4) / Packet Too Big (v6 2/0); exempt from rate limits.
     PacketTooBig { mtu: u32 },
 }
@@ -143,18 +141,7 @@ impl IcmpOut {
         quoted: &[u8],
         out: &mut [u8],
     ) -> IcmpEmit {
-        self.emit_from(now, kind, quoted, None, out)
-    }
-
-    pub(crate) fn emit_from(
-        &mut self,
-        now: Instant,
-        kind: Reject,
-        quoted: &[u8],
-        source: Option<IpAddr>,
-        out: &mut [u8],
-    ) -> IcmpEmit {
-        let (packet, update) = match self.prepare(now, kind, quoted, source, out.len()) {
+        let (packet, update) = match self.prepare(now, kind, quoted, out.len()) {
             Ok(prepared) => prepared,
             Err(result) => return result,
         };
@@ -182,7 +169,7 @@ impl IcmpOut {
         mut tx: Transmit,
         emit: &mut impl FnMut(&[u8], &[&[u8]], Transmit) -> Result<(), E>,
     ) -> Result<Option<IcmpEmit>, E> {
-        let (packet, update) = match self.prepare(now, kind, quoted, None, max_len) {
+        let (packet, update) = match self.prepare(now, kind, quoted, max_len) {
             Ok(prepared) => prepared,
             Err(result) => return Ok(Some(result)),
         };
@@ -210,7 +197,6 @@ impl IcmpOut {
         now: Instant,
         kind: Reject,
         quoted: &'a [u8],
-        source: Option<IpAddr>,
         max_len: usize,
     ) -> Result<(ErrorPacket<'a>, Option<LimiterUpdate>), IcmpEmit> {
         let Some(orig) = inspect(quoted) else {
@@ -224,8 +210,7 @@ impl IcmpOut {
         let v6 = orig.src.is_ipv6();
         let ip_len = wire::ip_header_len(v6);
         let quote = &quoted[..quoted.len().min(quote_limit(v6))];
-        let source = source.unwrap_or(orig.dst);
-        if max_len < ip_len + icmp::HEADER_LEN + quote.len() || source.is_ipv6() != v6 {
+        if max_len < ip_len + icmp::HEADER_LEN + quote.len() {
             return Err(IcmpEmit::TooSmall);
         }
         let ((ty, code), rest) = match (kind, v6) {
@@ -237,8 +222,6 @@ impl IcmpOut {
             (Reject::AdminProhibited, true) => ((1, V6_ADMIN_PROHIBITED), [0; 4]),
             (Reject::TimeExceeded, false) => ((11, 1), [0; 4]),
             (Reject::TimeExceeded, true) => ((3, 1), [0; 4]),
-            (Reject::HopLimitExceeded, false) => ((11, 0), [0; 4]),
-            (Reject::HopLimitExceeded, true) => ((3, 0), [0; 4]),
             (Reject::PacketTooBig { mtu }, false) => {
                 let [hi, lo] = u16::try_from(mtu).unwrap_or(u16::MAX).to_be_bytes();
                 ((3, 4), [0, 0, hi, lo])
@@ -258,7 +241,7 @@ impl IcmpOut {
         };
         Ok((
             ErrorPacket {
-                src: source,
+                src: orig.dst,
                 dst: orig.src,
                 kind: (ty, code),
                 rest,
@@ -556,12 +539,6 @@ pub(crate) fn quote_metadata(packet: &[u8]) -> Option<wire::icmp::Quote> {
         destination: original.dst,
         protocol: original.proto,
         ports,
-        traffic_class: if original.src.is_ipv4() {
-            packet[1]
-        } else {
-            (packet[0] & 15) << 4 | packet[1] >> 4
-        },
-        header_len: packet.len() - original.l4.len(),
     })
 }
 

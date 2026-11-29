@@ -54,12 +54,10 @@ fn large_expiry_quotes_are_truncated_and_stay_within_the_shared_budget() {
 }
 
 #[test]
-fn expired_quotes_transfer_their_charge_with_no_budget_headroom() {
+fn expiry_emits_the_funded_quote_without_budget_headroom() {
     for (src, dst) in families() {
         let budget = MemoryBudget::new(20 * 1024);
-        let mut r = Reassembler::default()
-            .for_transit()
-            .with_budget(Some(Arc::clone(&budget)));
+        let mut r = Reassembler::default().with_budget(Some(Arc::clone(&budget)));
         let now = Instant::now();
         let late = now + Duration::from_secs(30);
         let original = datagram(src, dst, 1000, 1);
@@ -71,32 +69,19 @@ fn expired_quotes_transfer_their_charge_with_no_budget_headroom() {
         let packets = split(&original, 2, 400);
         pending(push(&mut r, late, &packets[0]));
         assert_eq!(r.expired.len(), 2);
-        let expected = r.expired.front().unwrap().bytes.clone();
-        let charged = r.expired.front().unwrap().bytes.capacity();
-        assert_eq!(charged, expected.len());
-        let retained = r.bytes() - charged;
+        let first = split(&original, 0, 400);
+        let quoted = if src.is_ipv4() { 20 + 8 } else { 40 + 8 + 8 };
+        let retained = r.bytes() - quoted;
         let other = budget.reserve(budget.limit() - budget.used()).unwrap();
         assert_eq!(budget.used(), budget.limit());
-
-        let quote = r
-            .take_expired()
-            .expect("the queued quote is already funded");
-        assert_eq!(quote.as_ref(), expected.as_slice());
-        assert!(quote.charged_to(&budget));
-        assert_eq!(quote.ipv6_fragment(), None);
-        assert_eq!(quote._reservation.as_ref().unwrap().bytes(), charged);
-        assert_eq!(budget.used(), budget.limit());
+        let fragment = expect_timeout(&mut r, late, &first[0][..quoted]);
+        assert_eq!(fragment.identity.id, 0);
+        assert_eq!(budget.used(), budget.limit() - quoted);
         assert_eq!(r.bytes(), retained);
         r.check();
-        let quote = Arc::new(quote);
-        let final_owner = Arc::clone(&quote);
         drop(r);
-        assert_eq!(budget.used(), other.bytes() + charged);
+        assert_eq!(budget.used(), other.bytes());
         drop(other);
-        assert_eq!(budget.used(), charged);
-        drop(quote);
-        assert_eq!(budget.used(), charged);
-        drop(final_owner);
         assert_eq!(budget.used(), 0);
     }
 }
@@ -183,7 +168,7 @@ fn expiry_never_answers_icmpv6_behind_fragment_and_destination_options() {
 }
 
 #[test]
-fn transit_receive_enforces_the_reassembly_deadline_without_a_timer_poll() {
+fn fragment_receive_enforces_the_reassembly_deadline_without_a_timer_poll() {
     let now = Instant::now();
     let limits = FragmentLimits::default();
     let tick = Duration::from_nanos(1);
@@ -199,42 +184,31 @@ fn transit_receive_enforces_the_reassembly_deadline_without_a_timer_poll() {
                 limits.timeout * 2,
             ] {
                 let budget = MemoryBudget::new(16 << 20);
-                let mut transit =
-                    crate::transit::Transit::new(Arc::clone(&budget), limits).unwrap();
+                let mut reasm = Reassembler::new(limits).with_budget(Some(Arc::clone(&budget)));
                 let baseline = budget.used();
-                assert!(transit.reassemble(now, &packets[first]).unwrap().is_none());
-                assert_eq!(transit.poll_timeout(), Some(now + limits.timeout));
+                assert!(
+                    dispatch(&mut reasm, now, &packets[first])
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(reasm.poll_timeout(), Some(now + limits.timeout));
                 let arrival = now + delay;
-                let received = transit.reassemble(arrival, &packets[1 - first]).unwrap();
+                let received = dispatch(&mut reasm, arrival, &packets[1 - first]).unwrap();
                 let packet = if delay < limits.timeout {
-                    assert!(transit.poll_expired_quote().is_none());
+                    assert!(!reasm.pending_icmp());
                     received.expect("the old assembly is live just before its deadline")
                 } else {
                     assert!(received.is_none(), "the expired assembly cannot complete");
-                    assert_eq!(transit.poll_timeout(), Some(arrival + limits.timeout));
-                    assert_eq!(
-                        transit.fragment_obligations().count(),
-                        1 + usize::from(first == 0)
-                    );
+                    assert_eq!(reasm.poll_timeout(), Some(arrival + limits.timeout));
+                    assert_eq!(reasm.obligations().count(), 1 + usize::from(first == 0));
                     let retained = budget.used();
-                    let quote = transit.poll_expired_quote();
+                    assert_eq!(reasm.pending_icmp(), first == 0);
                     if first == 0 {
-                        let quote = quote.expect("expiry retains the original fragment-zero quote");
-                        assert_eq!(quote.as_ref(), packets[0].as_slice());
-                        let quote_len = quote.len();
-                        assert!(quote.charged_to(&budget));
-                        assert_eq!(budget.used(), retained);
-                        drop(quote);
-                        assert_eq!(budget.used(), retained - quote_len);
-                    } else {
-                        assert!(
-                            quote.is_none(),
-                            "a non-first fragment cannot originate a quote"
-                        );
+                        expect_timeout(&mut reasm, arrival, &packets[0]);
+                        assert_eq!(budget.used(), retained - packets[0].len());
                     }
-                    assert_eq!(transit.fragment_obligations().count(), 1);
-                    transit
-                        .reassemble(arrival + tick, &packets[first])
+                    assert_eq!(reasm.obligations().count(), 1);
+                    dispatch(&mut reasm, arrival + tick, &packets[first])
                         .unwrap()
                         .expect(
                             "the arriving fragment can begin a new independently timed assembly",
@@ -245,14 +219,14 @@ fn transit_receive_enforces_the_reassembly_deadline_without_a_timer_poll() {
                     .unwrap();
                 let original_ip = wire::parse_ip(&original).unwrap();
                 assert_eq!(&packet[ip.payload], &original[original_ip.payload]);
-                assert!(transit.is_quiescent());
-                assert_eq!(transit.fragment_obligations().count(), 0);
-                assert_eq!(transit.poll_timeout(), None);
-                assert!(transit.poll_expired_quote().is_none());
+                assert!(reasm.is_quiescent());
+                assert_eq!(reasm.obligations().count(), 0);
+                assert_eq!(reasm.poll_timeout(), None);
+                assert!(!reasm.pending_icmp());
                 assert_eq!(budget.used(), baseline + packet.len());
                 drop(packet);
                 assert_eq!(budget.used(), baseline);
-                drop(transit);
+                drop(reasm);
                 assert_eq!(budget.used(), 0);
             }
         }
@@ -269,27 +243,26 @@ fn handoff_uses_the_minimum_original_ingress_before_completing_or_expiring() {
         for first in [0, 1] {
             for expired in [false, true] {
                 let budget = MemoryBudget::new(16 << 20);
-                let mut transit =
-                    crate::transit::Transit::new(Arc::clone(&budget), limits).unwrap();
+                let mut reasm = Reassembler::new(limits).with_budget(Some(Arc::clone(&budget)));
                 let baseline = budget.used();
                 let later_ingress = now + Duration::from_secs(10);
                 assert!(
-                    transit
-                        .reassemble_at(later_ingress, later_ingress, &packets[first])
+                    dispatch(&mut reasm, later_ingress, &packets[first])
                         .unwrap()
                         .is_none()
                 );
                 let service = now + limits.timeout - Duration::from_nanos(u64::from(!expired));
-                let result = transit.reassemble_at(now, service, &packets[1 - first]);
+                let result = reasm
+                    .push_for_dispatch_at(now, service, frag::parse(&packets[1 - first]).unwrap())
+                    .map(|report| report.packet)
+                    .map_err(|error| error.reason);
                 if expired {
                     assert_eq!(result.unwrap_err(), DropReason::Fragment);
-                    assert_eq!(transit.poll_timeout(), None);
-                    let quote = transit.poll_expired_quote();
-                    assert_eq!(quote.is_some(), first == 0);
-                    if let Some(quote) = quote {
-                        assert!(quote.charged_to(&budget));
-                        assert_eq!(quote.fragment_info().original_ingress, now);
-                        assert_eq!(quote.as_ref(), packets[0].as_slice());
+                    assert_eq!(reasm.poll_timeout(), None);
+                    assert_eq!(reasm.pending_icmp(), first == 0);
+                    if first == 0 {
+                        let fragment = expect_timeout(&mut reasm, service, &packets[0]);
+                        assert_eq!(fragment.original_ingress, now);
                     }
                 } else {
                     let packet = result
@@ -302,9 +275,9 @@ fn handoff_uses_the_minimum_original_ingress_before_completing_or_expiring() {
                     let original_ip = wire::parse_ip(&original).unwrap();
                     assert_eq!(&packet[ip.payload], &original[original_ip.payload]);
                 }
-                assert!(transit.is_quiescent());
+                assert!(reasm.is_quiescent());
                 assert_eq!(budget.used(), baseline);
-                drop(transit);
+                drop(reasm);
                 assert_eq!(budget.used(), 0);
             }
         }
@@ -392,11 +365,8 @@ fn fragment_error_receipt_preserves_earlier_ingress_on_overlap_and_timeout() {
                 assert_eq!(reasm.bytes(), ENTRY_OVERHEAD);
                 reasm.expire(now + Duration::from_secs(30));
             } else {
-                let quote = reasm.take_expired().unwrap();
-                assert_eq!(quote.fragment_info(), updated);
-                assert_eq!(quote.as_ref(), packets[0].as_slice());
+                assert_eq!(expect_timeout(&mut reasm, service, &packets[0]), updated);
                 assert!(!reasm.retains_fragment(updated));
-                drop(quote);
             }
             reasm.assert_idle();
             assert_eq!(budget.used(), 0);
@@ -438,10 +408,9 @@ fn fragment_incarnations_distinguish_identical_key_and_minimum_quotes() {
         assert_eq!(shortened.incarnation, fresh.incarnation);
         assert!(reasm.retains_fragment(old));
         assert!(reasm.retains_fragment(fresh));
-        let old_quote = reasm.take_expired().unwrap();
-        let fresh_quote = reasm.take_expired().unwrap();
-        assert_eq!(old_quote.fragment_info(), old);
-        assert_eq!(fresh_quote.fragment_info(), shortened);
+        let service = now + Duration::from_secs(35);
+        assert_eq!(expect_timeout(&mut reasm, service, &packets[0]), old);
+        assert_eq!(expect_timeout(&mut reasm, service, &packets[0]), shortened);
         assert!(!reasm.retains_fragment(old));
         assert!(!reasm.retains_fragment(fresh));
         let stale = reasm
@@ -477,11 +446,8 @@ fn fragment_incarnations_distinguish_identical_key_and_minimum_quotes() {
         assert!(!reasm.retains_fragment(next));
         reasm.check();
         drop(reasm);
-        assert_eq!(
-            budget.used(),
-            old_quote.len() + fresh_quote.len() + complete.len()
-        );
-        drop((old_quote, fresh_quote, complete));
+        assert_eq!(budget.used(), complete.len());
+        drop(complete);
         assert_eq!(budget.used(), 0);
     }
 }
@@ -533,9 +499,11 @@ fn fragment_incarnation_exhaustion_preserves_existing_and_atomic_progress() {
     assert_eq!(completed.fragment.incarnation, first.incarnation);
     let completed = completed.packet.unwrap();
     reasm.expire(now + Duration::from_secs(30));
-    let quote = reasm.take_expired().unwrap();
-    assert_eq!(quote.fragment_info(), second);
+    assert_eq!(
+        expect_timeout(&mut reasm, now + Duration::from_secs(30), &other[0]),
+        second
+    );
     reasm.assert_idle();
-    drop((completed, quote));
+    drop(completed);
     assert_eq!(budget.used(), 0);
 }

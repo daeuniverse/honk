@@ -190,7 +190,6 @@
 
 #![forbid(unsafe_code)]
 
-pub mod transit;
 pub mod wire;
 
 mod accept;

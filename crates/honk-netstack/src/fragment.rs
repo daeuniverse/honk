@@ -53,14 +53,6 @@ impl Default for FragmentLimits {
     }
 }
 
-/// Fragmentation provenance retained only for a completed IPv6 datagram.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ipv6Fragment {
-    pub id: u32,
-    /// Largest received fragment, including IPv6/extension/Fragment headers, without padding.
-    pub max_size: usize,
-}
-
 /// One IP datagram within its caller's exact ingress/realm identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FragmentIdentity {
@@ -116,7 +108,6 @@ impl From<DropReason> for FragmentError {
 #[derive(Debug)]
 pub struct OwnedPacket {
     bytes: Box<[u8]>,
-    ipv6_fragment: Option<Ipv6Fragment>,
     fragment: FragmentInfo,
     completion_ingress: Instant,
     _reservation: Option<MemoryReservation>,
@@ -128,18 +119,8 @@ impl OwnedPacket {
         self.completion_ingress
     }
 
-    /// Original IP fragment identity, including on an exported timeout quote.
-    pub fn fragment_identity(&self) -> FragmentIdentity {
-        self.fragment.identity
-    }
-
     pub fn fragment_info(&self) -> FragmentInfo {
         self.fragment
-    }
-
-    /// Original IPv6 fragmentation facts; timeout quotes and IPv4 completions have none.
-    pub fn ipv6_fragment(&self) -> Option<Ipv6Fragment> {
-        self.ipv6_fragment
     }
 
     /// Whether these retained bytes are funded by this exact shared budget.
@@ -252,7 +233,6 @@ struct Live {
     total: Option<usize>,
     /// Fragment 0's headers as received.
     head: Vec<u8>,
-    max_fragment_size: usize,
     /// Bitset of received ECN codepoints, independent of fragment arrival order.
     ecn: u8,
 }
@@ -303,12 +283,10 @@ struct ExpiredQuote {
     bytes: Vec<u8>,
     source: Option<SourceContext>,
     fragment: FragmentInfo,
-    latest_ingress: Instant,
 }
 
 pub(crate) struct Reassembler {
     limits: FragmentLimits,
-    transit_quotes: bool,
     /// Arrival order; age follows each datagram's earliest original ingress.
     entries: Vec<Entry>,
     bytes: usize,
@@ -353,15 +331,9 @@ impl Drop for Reassembler {
 }
 
 impl Reassembler {
-    pub(crate) fn for_transit(mut self) -> Self {
-        self.transit_quotes = true;
-        self
-    }
-
     pub(crate) fn new(limits: FragmentLimits) -> Reassembler {
         Reassembler {
             limits,
-            transit_quotes: false,
             entries: Vec::new(),
             bytes: 0,
             budget: None,
@@ -477,10 +449,6 @@ impl Reassembler {
         }
         if !f.more && f.offset == 0 {
             // RFC 6946: an atomic fragment is a whole datagram carrying a useless header.
-            let provenance = f.is_v6().then_some(Ipv6Fragment {
-                id: f.id,
-                max_size: f.head.len() + f.data.len(),
-            });
             let fragment = FragmentInfo {
                 identity: FragmentIdentity::from_fragment(&f),
                 original_ingress: ingress_at,
@@ -492,7 +460,7 @@ impl Reassembler {
             return self.finish(
                 f.head,
                 f.data,
-                provenance,
+                f.is_v6(),
                 false,
                 source,
                 (fragment, ingress_at),
@@ -560,7 +528,6 @@ impl Reassembler {
                         ranges: Vec::new(),
                         total: None,
                         head: Vec::new(),
-                        max_fragment_size: 0,
                         ecn: 0,
                     }),
                     charged: ENTRY_OVERHEAD,
@@ -683,7 +650,6 @@ impl Reassembler {
                 .into_vec();
         }
         live.total = total;
-        live.max_fragment_size = live.max_fragment_size.max(f.head.len() + f.data.len());
         live.ecn = ecn;
         if f.offset == 0 {
             live.head = f.head.to_vec();
@@ -700,14 +666,10 @@ impl Reassembler {
             let entry = self.entries.remove(idx);
             let charged = entry.charged;
             let live = entry.live.expect("live entry");
-            let provenance = f.is_v6().then_some(Ipv6Fragment {
-                id: entry.key.id,
-                max_size: live.max_fragment_size,
-            });
             let result = self.finish(
                 &live.head,
                 &live.data,
-                provenance,
+                f.is_v6(),
                 live.ecn & (1 << 3) != 0,
                 entry.source,
                 (
@@ -730,12 +692,11 @@ impl Reassembler {
         &mut self,
         head: &[u8],
         data: &[u8],
-        ipv6_fragment: Option<Ipv6Fragment>,
+        v6: bool,
         ce: bool,
         source: Option<SourceContext>,
         (fragment, completion_ingress): (FragmentInfo, Instant),
     ) -> Push {
-        let v6 = ipv6_fragment.is_some();
         let Some(len) = frag::reassembled_len(head.len(), v6, data.len()) else {
             self.stats.invalid += 1;
             return Push::Dropped(DropReason::Fragment);
@@ -757,7 +718,6 @@ impl Reassembler {
             source,
             packet: OwnedPacket {
                 bytes,
-                ipv6_fragment,
                 fragment,
                 completion_ingress,
                 _reservation: reservation,
@@ -858,7 +818,7 @@ impl Reassembler {
                     .first()
                     .filter(|range| range.0 == 0)
                     .map_or(0, |range| range.1);
-                let l4 = (if self.transit_quotes { 20 } else { QUOTE_L4 })
+                let l4 = QUOTE_L4
                     .min(live.data.len())
                     .min(prefix)
                     .min(cap.saturating_sub(live.head.len()));
@@ -875,29 +835,10 @@ impl Reassembler {
                         original_ingress: entry.created,
                         incarnation: Some(entry.incarnation),
                     },
-                    latest_ingress: entry.latest_ingress,
                 });
             }
             self.shrink(entry.charged - retained);
         }
-    }
-
-    /// Transfers a queued quote's existing charge; exporting it needs no extra budget headroom.
-    pub(crate) fn take_expired(&mut self) -> Option<OwnedPacket> {
-        let quote = self.expired.pop_front()?;
-        let charged = quote.bytes.capacity();
-        let reservation = self
-            .budget
-            .as_ref()
-            .map(|budget| MemoryReservation::from_charged(Arc::clone(budget), charged));
-        self.bytes -= charged;
-        Some(OwnedPacket {
-            bytes: quote.bytes.into_boxed_slice(),
-            ipv6_fragment: None,
-            fragment: quote.fragment,
-            completion_ingress: quote.latest_ingress,
-            _reservation: reservation,
-        })
     }
 
     /// Emits queued Time Exceeded errors, one packet per call.
@@ -992,7 +933,6 @@ impl Reassembler {
         assert!(self.bytes <= self.limits.max_bytes);
         assert!(self.expired.len() <= MAX_PENDING_ICMP);
         for (index, quote) in self.expired.iter().enumerate() {
-            assert!(quote.fragment.original_ingress <= quote.latest_ingress);
             let incarnation = quote
                 .fragment
                 .incarnation
@@ -1123,6 +1063,33 @@ mod tests {
 
     fn families() -> [(IpAddr, IpAddr); 2] {
         [(v4(10, 0, 0, 2), v4(198, 51, 100, 7)), (v6(2), v6(7))]
+    }
+
+    fn dispatch(
+        r: &mut Reassembler,
+        at: Instant,
+        packet: &[u8],
+    ) -> Result<Option<OwnedPacket>, DropReason> {
+        r.push_for_dispatch_at(at, at, frag::parse(packet).unwrap())
+            .map(|report| report.packet)
+            .map_err(|error| error.reason)
+    }
+
+    fn expect_timeout(r: &mut Reassembler, now: Instant, original: &[u8]) -> FragmentInfo {
+        let mut out = [0; 1280];
+        let (Output::Sent(n), Some(fragment)) = r.poll_icmp_with_fragment(
+            now,
+            &mut IcmpOut::default(),
+            &mut out,
+            &mut Transmit::plain(0),
+        ) else {
+            panic!("missing fragment timeout output")
+        };
+        let ip = wire::parse_ip(&out[..n]).unwrap();
+        let icmp = &out[ip.payload];
+        assert_eq!(&icmp[..2], &[if ip.src.is_ipv4() { 11 } else { 3 }, 1]);
+        assert_eq!(&icmp[wire::icmp::HEADER_LEN..], original);
+        fragment
     }
 
     fn complete(r: Push) -> Vec<u8> {
