@@ -2,6 +2,57 @@
 
 use super::*;
 
+const EXPORT: &str = "/api/v1/x-honk/config/export";
+const IMPORT: &str = "/api/v1/x-honk/config/import";
+const REVISIONS: &str = "/api/v1/x-honk/config/revisions";
+
+fn main_edit(fixture: &Fixture) -> String {
+    fixture.originals["main.dae"].replace("fallback: direct", "fallback: block")
+}
+
+async fn import_request(fixture: &Fixture, key: &str, replace: bool) -> Response {
+    fixture
+        .request(Method::POST, IMPORT)
+        .header("idempotency-key", key)
+        .json(&json!({"replace":replace}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn operation(fixture: &Fixture, path: &str, key: &str, body: Value) -> Value {
+    let response = fixture
+        .request(Method::POST, path)
+        .header("idempotency-key", key)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let operation = accepted(response).await;
+    fixture.terminal(&operation).await
+}
+
+async fn download_export(request: reqwest::RequestBuilder, filename: &str) -> (String, String) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    headers(&response);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        response.headers()["content-disposition"],
+        format!("attachment; filename=\"{filename}\"")
+    );
+    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
+    let bytes = response.bytes().await.unwrap();
+    assert_eq!(
+        etag,
+        format!("\"{}\"", crate::configuration::digest(&bytes))
+    );
+    (String::from_utf8(bytes.into()).unwrap(), etag)
+}
+
 /// `(number, parent, principal, origin)` of every revision, oldest first.
 fn revisions(fixture: &Fixture) -> Vec<(i64, Option<i64>, String, String)> {
     let path = fixture.path("state/state/honk.db");
@@ -43,7 +94,7 @@ async fn main_source_write_records_a_revision_after_the_tree_is_deleted() {
 
     let before = fixture.get(CONFIG).await;
     let main = source(&before, &fixture.originals["main.dae"]);
-    let candidate = fixture.originals["main.dae"].replace("fallback: direct", "fallback: block");
+    let candidate = main_edit(&fixture);
     let operation = accepted(fixture.replace(main, &candidate).send().await.unwrap()).await;
     let terminal = fixture.terminal(&operation).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
@@ -71,7 +122,7 @@ async fn rejected_reload_leaves_the_db_head_alone() {
     let before = fixture.get(CONFIG).await;
     let main = source(&before, &fixture.originals["main.dae"]);
     assert_eq!(main["writable"], true);
-    let candidate = fixture.originals["main.dae"].replace("fallback: direct", "fallback: block");
+    let candidate = main_edit(&fixture);
     let operation = accepted(fixture.replace(main, &candidate).send().await.unwrap()).await;
     let terminal = fixture.terminal(&operation).await;
     assert_eq!(terminal["status"], "failed", "{terminal}");
@@ -108,15 +159,8 @@ async fn restart_only_changes_are_refused_before_recording() {
         && row["message"] == "Changing global.log_level requires restarting honk"));
 
     std::fs::write(fixture.path("etc/main.dae"), &candidate).unwrap();
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/import")
-        .header("idempotency-key", "restart")
-        .json(&json!({"replace":true}))
-        .send()
-        .await
-        .unwrap();
     let failure = error(
-        response,
+        import_request(&fixture, "restart", true).await,
         StatusCode::UNPROCESSABLE_ENTITY,
         "unsupported_value",
     )
@@ -196,14 +240,12 @@ async fn import_from_another_entry_than_the_recorded_tree_is_refused() {
             .unwrap();
     })
     .await;
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/import")
-        .header("idempotency-key", "moved")
-        .json(&json!({"replace":true}))
-        .send()
-        .await
-        .unwrap();
-    let refused = error(response, StatusCode::FORBIDDEN, "permission_denied").await;
+    let refused = error(
+        import_request(&fixture, "moved", true).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
     assert_eq!(
         refused["error"]["details"],
         json!({"reason":"import_entry_changed"})
@@ -211,52 +253,25 @@ async fn import_from_another_entry_than_the_recorded_tree_is_refused() {
     fixture.shutdown().await;
 }
 
-async fn operation(fixture: &Fixture, path: &str, key: &str, body: Value) -> Value {
-    let response = fixture
-        .request(Method::POST, path)
-        .header("idempotency-key", key)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    let operation = accepted(response).await;
-    fixture.terminal(&operation).await
-}
-
 #[tokio::test]
 async fn file_mode_has_export_but_no_import_or_revisions() {
     let fixture = Fixture::new(Access::Admin, false).await;
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/import")
-        .header("idempotency-key", "import")
-        .json(&json!({"replace":true}))
-        .send()
-        .await
-        .unwrap();
-    error(response, StatusCode::NOT_FOUND, "capability_not_supported").await;
-    let response = fixture
-        .request(Method::GET, "/api/v1/x-honk/config/revisions")
-        .send()
-        .await
-        .unwrap();
-    error(response, StatusCode::NOT_FOUND, "capability_not_supported").await;
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/revisions/1/activate")
-        .send()
-        .await
-        .unwrap();
-    error(response, StatusCode::NOT_FOUND, "capability_not_supported").await;
-    let response = fixture
-        .request(Method::GET, "/api/v1/x-honk/config/export")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["content-disposition"],
-        "attachment; filename=\"honk.dae\""
-    );
-    let body = response.text().await.unwrap();
+    for request in [
+        fixture
+            .request(Method::POST, IMPORT)
+            .header("idempotency-key", "import")
+            .json(&json!({"replace":true})),
+        fixture.request(Method::GET, REVISIONS),
+        fixture.request(Method::POST, &format!("{REVISIONS}/1/activate")),
+    ] {
+        error(
+            request.send().await.unwrap(),
+            StatusCode::NOT_FOUND,
+            "capability_not_supported",
+        )
+        .await;
+    }
+    let (body, _) = download_export(fixture.request(Method::GET, EXPORT), "honk.dae").await;
     assert!(body.starts_with("# listener secrets omitted\n"));
     assert!(!body.contains(SECRET));
     let config = fixture.get(CONFIG).await;
@@ -272,29 +287,6 @@ async fn file_mode_has_export_but_no_import_or_revisions() {
         false
     );
     fixture.shutdown().await;
-}
-
-const EXPORT: &str = "/api/v1/x-honk/config/export";
-
-async fn download_export(request: reqwest::RequestBuilder, filename: &str) -> (String, String) {
-    let response = request.send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    headers(&response);
-    assert_eq!(
-        response.headers()["content-type"],
-        "text/plain; charset=utf-8"
-    );
-    assert_eq!(
-        response.headers()["content-disposition"],
-        format!("attachment; filename=\"{filename}\"")
-    );
-    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
-    let bytes = response.bytes().await.unwrap();
-    assert_eq!(
-        etag,
-        format!("\"{}\"", crate::configuration::digest(&bytes))
-    );
-    (String::from_utf8(bytes.into()).unwrap(), etag)
 }
 
 #[tokio::test]
@@ -473,8 +465,7 @@ async fn archive_requires_credentials_for_effective_and_shadowed_listener_secret
 
 #[tokio::test]
 async fn revision_rename_and_content_preserve_head_and_secrets() {
-    const LIST: &str = "/api/v1/x-honk/config/revisions";
-    let path = format!("{LIST}/1");
+    let path = format!("{REVISIONS}/1");
     let mut fixture = Fixture::new_db(Access::Admin).await;
     let store = fixture.database.as_ref().unwrap();
     let config = fixture.get(CONFIG).await;
@@ -511,7 +502,7 @@ async fn revision_rename_and_content_preserve_head_and_secrets() {
     let name = "名".repeat(128);
     let renamed = ok(patch(json!({"name": name})).await.unwrap()).await;
     assert_eq!(renamed["name"], name);
-    let list = fixture.get(LIST).await;
+    let list = fixture.get(REVISIONS).await;
     assert_eq!(list["active"], 2);
     assert_eq!(list["revisions"][1], renamed);
     assert!(renamed["bytes"].is_number() && renamed.get("files").is_none());
@@ -566,7 +557,7 @@ async fn revision_rename_and_content_preserve_head_and_secrets() {
     )
     .await;
     fixture.coordinator.take().unwrap().shutdown().await;
-    let current = format!("{LIST}/2");
+    let current = format!("{REVISIONS}/2");
     let refused = error(
         fixture
             .request(Method::PATCH, &current)
@@ -653,7 +644,7 @@ async fn import_preserves_subscription_declarations() {
     std::fs::write(fixture.path("etc/main.dae"), &edited).unwrap();
     let terminal = operation(
         &fixture,
-        "/api/v1/x-honk/config/import",
+        IMPORT,
         "subscription-import",
         json!({"replace":true}),
     )
@@ -694,47 +685,22 @@ async fn import_export_and_activate_record_revisions() {
         json!({"available":true,"can_activate":true,"max_revisions":50})
     );
 
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/import")
-        .header("idempotency-key", "first")
-        .json(&json!({"replace":false}))
-        .send()
-        .await
-        .unwrap();
-    error(response, StatusCode::CONFLICT, "state_conflict").await;
-
-    let edited = fixture.originals["main.dae"].replace("fallback: direct", "fallback: block");
-    std::fs::write(fixture.path("etc/main.dae"), &edited).unwrap();
-    let terminal = operation(
-        &fixture,
-        "/api/v1/x-honk/config/import",
-        "replace",
-        json!({"replace":true}),
+    error(
+        import_request(&fixture, "first", false).await,
+        StatusCode::CONFLICT,
+        "state_conflict",
     )
     .await;
+
+    let edited = main_edit(&fixture);
+    std::fs::write(fixture.path("etc/main.dae"), &edited).unwrap();
+    let terminal = operation(&fixture, IMPORT, "replace", json!({"replace":true})).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
     assert_eq!(store.head(), Ok(Some(2)));
     let config = fixture.get(CONFIG).await;
     source(&config, &edited);
 
-    let response = fixture
-        .request(Method::GET, "/api/v1/x-honk/config/export")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        response.headers()["content-type"],
-        "text/plain; charset=utf-8"
-    );
-    assert_eq!(
-        response.headers()["content-disposition"],
-        "attachment; filename=\"honk-r2.dae\""
-    );
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let etag = response.headers()["etag"].to_str().unwrap().to_owned();
-    let body = response.text().await.unwrap();
-    assert_eq!(etag, format!("\"{}\"", sha256(&body)));
+    let (body, _) = download_export(fixture.request(Method::GET, EXPORT), "honk-r2.dae").await;
     assert!(body.starts_with("# listener secrets omitted\n"));
     assert!(!body.contains(SECRET) && !body.contains("include {"));
     let stored = store.load(&HashMap::new(), &mut Vec::new()).unwrap();
@@ -764,7 +730,7 @@ async fn import_export_and_activate_record_revisions() {
 
     let terminal = operation(
         &fixture,
-        "/api/v1/x-honk/config/revisions/1/activate",
+        &format!("{REVISIONS}/1/activate"),
         "rollback",
         json!({}),
     )
@@ -774,13 +740,13 @@ async fn import_export_and_activate_record_revisions() {
     let config = fixture.get(CONFIG).await;
     source(&config, &fixture.originals["main.dae"]);
     let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/revisions/9/activate")
+        .request(Method::POST, &format!("{REVISIONS}/9/activate"))
         .send()
         .await
         .unwrap();
     error(response, StatusCode::NOT_FOUND, "resource_not_found").await;
 
-    let list = fixture.get("/api/v1/x-honk/config/revisions").await;
+    let list = fixture.get(REVISIONS).await;
     assert_eq!(list["active"], 3);
     assert_eq!(list["max_revisions"], 50);
     let rows: Vec<_> = list["revisions"]
@@ -806,10 +772,6 @@ async fn import_export_and_activate_record_revisions() {
     assert!(list["revisions"][0]["sources"][0]["path"] == "main.dae");
     assert!(!list.to_string().contains("origin_sha256") && !list.to_string().contains("content\""));
     fixture.shutdown().await;
-}
-
-fn main_edit(fixture: &Fixture) -> String {
-    fixture.originals["main.dae"].replace("fallback: direct", "fallback: block")
 }
 
 async fn hold_database(
@@ -862,16 +824,8 @@ async fn pending_record_keeps_http_responsive_and_serializes_the_next_work() {
         active["x-honk"]["store"],
         json!({"kind":"db","revision":1,"parent":null,"recorded":false})
     );
-    let export = fixture
-        .request(Method::GET, "/api/v1/x-honk/config/export")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        export.headers()["content-disposition"],
-        "attachment; filename=\"honk.dae\""
-    );
-    assert!(export.text().await.unwrap().contains("fallback: block"));
+    let (export, _) = download_export(fixture.request(Method::GET, EXPORT), "honk.dae").await;
+    assert!(export.contains("fallback: block"));
     assert_eq!(
         fixture.get(admitted["href"].as_str().unwrap()).await["status"],
         "running"
@@ -949,19 +903,13 @@ async fn disconnected_management_and_shutdown_retain_pending_record() {
 async fn activation_replay_outlives_the_pruned_revision() {
     let fixture = Fixture::new_db(Access::Admin).await;
     let store = Arc::clone(fixture.database.as_ref().unwrap());
-    let edited = fixture.originals["main.dae"].replace("fallback: direct", "fallback: block");
+    let edited = main_edit(&fixture);
     std::fs::write(fixture.path("etc/main.dae"), &edited).unwrap();
-    let terminal = operation(
-        &fixture,
-        "/api/v1/x-honk/config/import",
-        "replace",
-        json!({"replace":true}),
-    )
-    .await;
+    let terminal = operation(&fixture, IMPORT, "replace", json!({"replace":true})).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
     let activate = || {
         fixture
-            .request(Method::POST, "/api/v1/x-honk/config/revisions/1/activate")
+            .request(Method::POST, &format!("{REVISIONS}/1/activate"))
             .header("idempotency-key", "rollback")
             .json(&json!({}))
             .send()
@@ -1016,15 +964,7 @@ async fn failed_record_blocks_writes_until_head_is_activated_again() {
         capabilities["resources"]["x-honk"]["config_revisions"]["can_activate"],
         true
     );
-    let response = fixture
-        .request(Method::GET, "/api/v1/x-honk/config/export")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        response.headers()["content-disposition"],
-        "attachment; filename=\"honk.dae\""
-    );
+    download_export(fixture.request(Method::GET, EXPORT), "honk.dae").await;
     let running = source(&config, &candidate);
     assert_eq!(running["writable"], false);
     assert!(
@@ -1048,7 +988,7 @@ async fn failed_record_blocks_writes_until_head_is_activated_again() {
     let reloads = fixture.reloads.load(Ordering::SeqCst);
     let terminal = operation(
         &fixture,
-        "/api/v1/x-honk/config/revisions/1/activate",
+        &format!("{REVISIONS}/1/activate"),
         "resync",
         json!({}),
     )
@@ -1132,12 +1072,7 @@ async fn db_mode_never_returns_or_keeps_listener_secret_values() {
     assert_eq!(stored.config.experimental.clash_api.secret, CLASH);
     assert!(stored.sources.iter().all(|source| !leaked(&source.content)));
     assert!(!leaked(&fixture.get(CONFIG).await.to_string()));
-    assert!(!leaked(
-        &fixture
-            .get("/api/v1/x-honk/config/revisions")
-            .await
-            .to_string()
-    ));
+    assert!(!leaked(&fixture.get(REVISIONS).await.to_string()));
     let bare = fixture.path("bare.dae");
     crate::native_api::store::db::export_to(&fixture.path("state"), &bare, false).unwrap();
     assert!(!leaked(&std::fs::read_to_string(&bare).unwrap()));
@@ -1148,15 +1083,8 @@ async fn db_mode_never_returns_or_keeps_listener_secret_values() {
         fixture.originals["main.dae"]
     );
     std::fs::write(fixture.path("etc/main.dae"), &copied).unwrap();
-    let response = fixture
-        .request(Method::POST, "/api/v1/x-honk/config/import")
-        .header("idempotency-key", "copy")
-        .json(&json!({"replace":true}))
-        .send()
-        .await
-        .unwrap();
     error(
-        response,
+        import_request(&fixture, "copy", true).await,
         StatusCode::UNPROCESSABLE_ENTITY,
         "unsupported_value",
     )

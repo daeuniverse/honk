@@ -1759,12 +1759,44 @@ async fn generated_reassembly_error_keeps_scoped_nat_and_funding_through_complet
     }
 }
 
-#[tokio::test]
-async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
+fn ip_mode_config() -> honk_config::Config {
     let mut config = honk_config::Config::default();
     config.ensure_builtin_nodes();
     config.global.dial_mode = "ip".into();
-    let mut plane = crate::control::tests::support::control_plane(config);
+    config
+}
+
+fn synced_core_and_route(
+    authority: RoutingAuthority,
+    budget: &Arc<MemoryBudget>,
+) -> (RoutedCore, Route) {
+    use std::os::fd::AsFd;
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    let ingress = Ingress {
+        scope: honk_datapath::ScopeId::allocate().unwrap(),
+        namespace: socket_namespace(socket.as_fd()).unwrap(),
+        ifindex: 2,
+        attachment: 1,
+        mark: MarkProvenance::BeforeSkb,
+    };
+    let mut core = unsynchronized_core(authority, &[ingress], budget, None);
+    core.fib.synchronize().unwrap();
+    let route = Route {
+        generation: core.fib.generation(),
+        ifindex: 2,
+        l2: honk_datapath::forward::LinkPath::untagged(2),
+        mtu: 1500,
+        next_hop: "192.0.2.2".parse().unwrap(),
+        preferred_source: None,
+        source_mac: [2; 6],
+        destination_mac: [4; 6],
+    };
+    (core, route)
+}
+
+#[tokio::test]
+async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
+    let mut plane = crate::control::tests::support::control_plane(ip_mode_config());
     let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
         "Rule", "direct",
     )));
@@ -1777,28 +1809,8 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
         .await
         .unwrap();
     let admitted = authority.generation(Some(&mode.read()));
-    use std::os::fd::AsFd;
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-    let ingress = Ingress {
-        scope: honk_datapath::ScopeId::allocate().unwrap(),
-        namespace: socket_namespace(socket.as_fd()).unwrap(),
-        ifindex: 2,
-        attachment: 1,
-        mark: MarkProvenance::BeforeSkb,
-    };
     let budget = MemoryBudget::new(16 << 20);
-    let mut core = unsynchronized_core(authority.clone(), &[ingress], &budget, None);
-    core.fib.synchronize().unwrap();
-    let mut route = Route {
-        generation: core.fib.generation(),
-        ifindex: 2,
-        l2: honk_datapath::forward::LinkPath::untagged(2),
-        mtu: 1500,
-        next_hop: "192.0.2.2".parse().unwrap(),
-        preferred_source: None,
-        source_mac: [2; 6],
-        destination_mac: [4; 6],
-    };
+    let (mut core, mut route) = synced_core_and_route(authority.clone(), &budget);
     assert_eq!(
         core.submit(&authority.read_policy().await, route, admitted, || Ok(
             Some(7)
@@ -1845,10 +1857,7 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
         Some(9)
     );
     // Readers are bound to this registration, and a held publication is waited for.
-    let mut other = honk_config::Config::default();
-    other.ensure_builtin_nodes();
-    other.global.dial_mode = "ip".into();
-    let other = crate::control::tests::support::control_plane(other);
+    let other = crate::control::tests::support::control_plane(ip_mode_config());
     let foreign = other
         .core_forward_policy(Execution::MixedEndpoints)
         .await
@@ -1876,9 +1885,7 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
 
 #[tokio::test]
 async fn core_forward_policy_acquired_before_packet_endpoints_sees_runtime_mode_switches() {
-    let mut config = honk_config::Config::default();
-    config.ensure_builtin_nodes();
-    config.global.dial_mode = "ip".into();
+    let config = ip_mode_config();
     let plane = crate::control::tests::support::control_plane(config.clone());
     assert!(plane.mode_state.is_none());
     let flags_cell = Arc::clone(&plane.datapath_flags);
@@ -1916,36 +1923,19 @@ async fn core_forward_policy_acquired_before_packet_endpoints_sees_runtime_mode_
         .get()
         .expect("PacketEndpoints::new installs datapath flags coordinator")
         .clone();
-    let before = authority.generation(
-        authority
-            .0
-            .mode_state()
-            .map(|state| state.read())
-            .as_deref(),
-    );
+    let current_gen = || {
+        authority.generation(
+            authority
+                .0
+                .mode_state()
+                .map(|state| state.read())
+                .as_deref(),
+        )
+    };
+    let before = current_gen();
     assert!(authority.0.mode_state().is_some());
 
-    use std::os::fd::AsFd;
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-    let ingress = Ingress {
-        scope: honk_datapath::ScopeId::allocate().unwrap(),
-        namespace: socket_namespace(socket.as_fd()).unwrap(),
-        ifindex: 2,
-        attachment: 1,
-        mark: MarkProvenance::BeforeSkb,
-    };
-    let mut core = unsynchronized_core(authority.clone(), &[ingress], &budget, None);
-    core.fib.synchronize().unwrap();
-    let route = Route {
-        generation: core.fib.generation(),
-        ifindex: 2,
-        l2: honk_datapath::forward::LinkPath::untagged(2),
-        mtu: 1500,
-        next_hop: "192.0.2.2".parse().unwrap(),
-        preferred_source: None,
-        source_mac: [2; 6],
-        destination_mac: [4; 6],
-    };
+    let (mut core, route) = synced_core_and_route(authority.clone(), &budget);
     assert_eq!(
         core.submit(&authority.read_policy().await, route, before, || Ok(Some(
             3
@@ -1961,13 +1951,7 @@ async fn core_forward_policy_acquired_before_packet_endpoints_sees_runtime_mode_
         .unwrap();
     #[cfg(not(feature = "native-api"))]
     flags.set_mode("Direct").await.unwrap();
-    let after = authority.generation(
-        authority
-            .0
-            .mode_state()
-            .map(|state| state.read())
-            .as_deref(),
-    );
+    let after = current_gen();
     assert_ne!(after.mode, before.mode);
     assert!(
         core.submit(

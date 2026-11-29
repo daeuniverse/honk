@@ -482,10 +482,8 @@ mod tests {
             .unwrap();
         assert_eq!(db.usage_hours(oldest - HOUR, next).unwrap(), stored);
 
-        // A transient live forward jump > 7 days must neither evict unflushed pending buckets
-        // nor wipe 90 days of persisted history across repeated flushes.
+        // Transient live forward jump >7d must neither evict pending buckets nor wipe 90d history.
         let jumped = Usage::new(Arc::clone(&db), Some((100, 200)), next, at(74));
-        // Hold a real unflushed delta in `pending` before the RTC jumps forward.
         jumped.sample(Some((110, 220)), next, at(75)).await.unwrap();
         let far_future = next + 120 * DAY;
         jumped
@@ -497,7 +495,6 @@ mod tests {
             db.usage_hours(far_future, far_future).unwrap()[&far_future],
             (15, 30)
         );
-        // Verify the pending bucket from `next` survived `record()` during the forward jump.
         let before_jump = Usage::new(Arc::clone(&db), Some((0, 0)), base, at(77));
         before_jump
             .sample(Some((10, 20)), base, at(78))
@@ -512,27 +509,29 @@ mod tests {
             (75, 126),
             "unflushed bucket before a >7d forward jump must survive and persist"
         );
-        // Second flush >= 60s later while still at far_future must still refuse to prune 90d history.
         jumped
             .flush(Some((145, 290)), far_future, at(140))
             .await
             .unwrap();
-        assert_eq!(db.usage_hours(oldest, oldest).unwrap()[&oldest], (1, 1));
+        assert_eq!(
+            db.usage_hours(oldest, oldest).unwrap()[&oldest],
+            (1, 1),
+            "second flush >= 60s later at far_future must still retain 90d history"
+        );
         assert_eq!(
             db.usage_hours(far_future, far_future).unwrap()[&far_future],
             (40, 80)
         );
-        // Sampling 1s later inside the same jumped hour must not busy-flush every tick.
         jumped
             .sample(Some((150, 300)), far_future, at(141))
             .await
             .unwrap();
         assert_eq!(
             db.usage_hours(far_future, far_future).unwrap()[&far_future],
-            (40, 80)
+            (40, 80),
+            "sampling 1s later inside the jumped hour must not busy-flush"
         );
 
-        // Backward clock jump drops future pending buckets without unbounded growth.
         let mut counters = Counters {
             previous: Some((0, 0)),
             sampled_at: at(0),
@@ -550,6 +549,13 @@ mod tests {
 
         let now = DateTime::from_timestamp(next, 0).unwrap();
         let id = RequestId("usage".into());
+        let err_status = async |target: Option<&Usage>, uri: &str| {
+            query(target, &uri.parse().unwrap(), &id, now)
+                .await
+                .unwrap_err()
+                .into_response()
+                .status()
+        };
         for invalid in [
             "granularity=week",
             "tz_offset_minutes=-841",
@@ -558,24 +564,12 @@ mod tests {
             "granularity=day&granularity=hour",
             "other=1",
         ] {
-            let uri = format!("{PATH}?{invalid}").parse().unwrap();
             assert_eq!(
-                query(Some(&usage), &uri, &id, now)
-                    .await
-                    .unwrap_err()
-                    .into_response()
-                    .status(),
+                err_status(Some(&usage), &format!("{PATH}?{invalid}")).await,
                 StatusCode::BAD_REQUEST
             );
         }
-        assert_eq!(
-            query(None, &PATH.parse().unwrap(), &id, now)
-                .await
-                .unwrap_err()
-                .into_response()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        assert_eq!(err_status(None, PATH).await, StatusCode::NOT_FOUND);
 
         let small = tempfile::tempdir().unwrap();
         let db =

@@ -1451,15 +1451,31 @@ async fn x_honk_mode_and_usage_match_openapi_contract() {
             .unwrap(),
     );
     let url = |path: &str| format!("http://{addr}{path}");
-    let get = |path: &str| client.get(url(path)).bearer_auth(SECRET);
-    let put = |path: &str, body: Value| {
-        client
-            .request(Method::PUT, url(path))
-            .bearer_auth(SECRET)
-            .json(&body)
+    let get = async |path: &str| {
+        response_json(
+            client
+                .get(url(path))
+                .bearer_auth(SECRET)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+    };
+    let put = async |path: &str, body: Value| {
+        response_json(
+            client
+                .request(Method::PUT, url(path))
+                .bearer_auth(SECRET)
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
     };
 
-    let caps = response_json(get("/api/v1/capabilities").send().await.unwrap()).await;
+    let caps = get("/api/v1/capabilities").await;
     assert_eq!(
         caps["resources"]["x-honk"]["runtime_mode"]["available"],
         true
@@ -1469,21 +1485,12 @@ async fn x_honk_mode_and_usage_match_openapi_contract() {
         true
     );
 
-    let usage = response_json(
-        get("/api/v1/x-honk/runtime/usage?granularity=day&tz_offset_minutes=480")
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let usage = get("/api/v1/x-honk/runtime/usage?granularity=day&tz_offset_minutes=480").await;
     assert_eq!(usage["granularity"], "day");
 
-    let groups = response_json(get("/api/v1/groups").send().await.unwrap()).await;
+    let groups = get("/api/v1/groups").await;
     let group_id = groups[0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        response_json(get("/api/v1/x-honk/runtime/mode").send().await.unwrap()).await["mode"],
-        "rule"
-    );
+    assert_eq!(get("/api/v1/x-honk/runtime/mode").await["mode"], "rule");
     for (body, expected) in [
         (json!({"mode":"direct"}), "direct"),
         (
@@ -1497,19 +1504,10 @@ async fn x_honk_mode_and_usage_match_openapi_contract() {
         (json!({"mode":"rule"}), "rule"),
     ] {
         assert_eq!(
-            response_json(
-                put("/api/v1/x-honk/runtime/mode", body)
-                    .send()
-                    .await
-                    .unwrap()
-            )
-            .await["mode"],
+            put("/api/v1/x-honk/runtime/mode", body).await["mode"],
             expected
         );
-        assert_eq!(
-            response_json(get("/api/v1/runtime").send().await.unwrap()).await["mode"],
-            expected
-        );
+        assert_eq!(get("/api/v1/runtime").await["mode"], expected);
     }
     endpoints.close();
     owner.run().await.unwrap();

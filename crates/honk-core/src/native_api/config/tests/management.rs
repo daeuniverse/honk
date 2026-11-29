@@ -429,20 +429,21 @@ async fn managed_chain_create_delete_and_exit_patch_use_assembled_identity() {
     assert_eq!(refused["error"]["details"]["chains"], json!([chain["id"]]));
     assert_eq!(disk(fixture.directory.path()), before);
 
-    let group = &fixture.get("/api/v1/groups").await[0];
-    for invalid in ["", "front\neast", "missing", "via"] {
-        let body = json!([{"op":"replace", "path":"/config/exit", "value":invalid}]);
-        let response = super::groups::patch(
+    let patch_exit = async |group: &Value, exit: Value| {
+        super::groups::patch(
             &fixture,
             group,
             group["config_revision"].as_str().unwrap(),
-            &body,
+            &json!([{"op":"replace","path":"/config/exit","value":exit}]),
         )
         .send()
         .await
-        .unwrap();
+        .unwrap()
+    };
+    let group = &fixture.get("/api/v1/groups").await[0];
+    for invalid in ["", "front\neast", "missing", "via"] {
         error(
-            response,
+            patch_exit(group, json!(invalid)).await,
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported_value",
         )
@@ -452,17 +453,7 @@ async fn managed_chain_create_delete_and_exit_patch_use_assembled_identity() {
 
     let set_exit = async |exit: Option<&str>| {
         let group = &fixture.get("/api/v1/groups").await[0];
-        let body = json!([{"op":"replace","path":"/config/exit","value":exit}]);
-        let response = super::groups::patch(
-            &fixture,
-            group,
-            group["config_revision"].as_str().unwrap(),
-            &body,
-        )
-        .send()
-        .await
-        .unwrap();
-        let operation = accepted(response).await;
+        let operation = accepted(patch_exit(group, json!(exit)).await).await;
         assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
         let document = fixture
             .get(&format!(
