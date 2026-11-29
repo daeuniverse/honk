@@ -39,8 +39,7 @@ impl PendingEndpointAdmission {
         let mode = self
             .authority
             .0
-            .mode_state
-            .as_ref()
+            .mode_state()
             .map(|state| state.try_read().ok_or_else(stale))
             .transpose()?;
         if !Arc::ptr_eq(read.registration, &self.authority.0)

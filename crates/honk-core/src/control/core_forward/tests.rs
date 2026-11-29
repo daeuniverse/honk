@@ -273,7 +273,7 @@ async fn endpoint_handoff_retains_matched_rule_and_native_generation() {
     );
     assert!(snapshot.final_before_sniff());
     #[cfg(feature = "native-api")]
-    let captured = snapshot.native.as_ref().unwrap().0;
+    let captured = snapshot.native().unwrap().0;
     *plane.router.write().await = crate::routing::Router::new(&[], "block").unwrap();
     plane.diagnostics.write().generation += 1;
     assert_eq!(
@@ -722,11 +722,8 @@ fn routed_only_rejects_implicit_requirements_and_marked_or_proxy_policy() {
     assert!(validate_policy(&routing).is_err());
 }
 
-#[test]
-fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
-    let mut config = honk_config::Config::default();
-    config.ensure_builtin_nodes();
-    let query = RouteQuery {
+fn execution_query() -> RouteQuery {
+    RouteQuery {
         ingress: Ingress {
             scope: honk_datapath::ScopeId::HOST,
             namespace: 1,
@@ -739,7 +736,14 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         protocol: 6,
         ports: Some((40000, 443)),
         traffic_class: 0,
-    };
+    }
+}
+
+#[test]
+fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let query = execution_query();
     for (state, routed, must, expected) in [
         (
             crate::mode::ModeState::new("Rule", "block"),
@@ -794,7 +798,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         );
         assert_eq!(
             disposition(
-                &selected.name,
+                selected.builtin_outbound(),
                 must,
                 false,
                 query,
@@ -805,7 +809,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         );
     }
     assert_eq!(
-        disposition("proxy", false, false, query, Execution::RoutedOnly, false),
+        disposition(None, false, false, query, Execution::RoutedOnly, false),
         Disposition::Drop
     );
     let dns = RouteQuery {
@@ -815,7 +819,7 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
     };
     assert_eq!(
         disposition(
-            "direct",
+            Some(OutboundIndex::Direct),
             false,
             false,
             dns,
@@ -825,23 +829,23 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         Disposition::Endpoint
     );
     assert_eq!(
-        disposition("direct", true, false, dns, Execution::MixedEndpoints, false),
-        Disposition::Core
-    );
-    assert_eq!(
         disposition(
-            "proxy",
+            Some(OutboundIndex::Direct),
+            true,
             false,
-            false,
-            query,
+            dns,
             Execution::MixedEndpoints,
-            true
+            false
         ),
         Disposition::Core
     );
     assert_eq!(
+        disposition(None, false, false, query, Execution::MixedEndpoints, true),
+        Disposition::Core
+    );
+    assert_eq!(
         disposition(
-            "block",
+            Some(OutboundIndex::Block),
             false,
             false,
             query,
@@ -851,9 +855,87 @@ fn final_execution_uses_shared_mode_and_preserves_must_and_block() {
         Disposition::Drop
     );
     assert_eq!(
-        disposition("block", true, false, query, Execution::MixedEndpoints, true),
+        disposition(
+            Some(OutboundIndex::Block),
+            true,
+            false,
+            query,
+            Execution::MixedEndpoints,
+            true
+        ),
         Disposition::Drop
     );
+}
+
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn mixed_core_preserves_global_target_identity_for_reserved_display_names() {
+    use crate::control::{
+        client::NativeModeTarget, reload::OutboundConstraint, tests::support::control_plane,
+    };
+    use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
+
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    for name in ["direct", "block"] {
+        config.groups.push(honk_config::node::Group {
+            name: name.into(),
+            nodes: vec![DIRECT_NODE_ID],
+            ..Default::default()
+        });
+    }
+    let catalog = crate::observe::catalog::Catalog::new(&config).snapshot();
+    let mut plane = control_plane(config.clone());
+    let flags = plane.ensure_datapath_flags_coordinator().unwrap();
+    flags.initialize(false, false).await.unwrap();
+    let select = async |target: NativeModeTarget| {
+        flags
+            .set_native_mode("global", Some(&target), &config, &catalog.groups)
+            .await
+            .unwrap()
+    };
+    let execute = |decision: ModeDecision, must| {
+        disposition(
+            decision.builtin_outbound(),
+            must,
+            false,
+            execution_query(),
+            Execution::MixedEndpoints,
+            false,
+        )
+    };
+    for name in ["direct", "block"] {
+        let state = select(NativeModeTarget::Group {
+            id: catalog.groups[name].clone(),
+        })
+        .await;
+        for (route, must, expected) in [
+            ("proxy", false, Disposition::Endpoint),
+            ("direct", true, Disposition::Core),
+            ("block", false, Disposition::Drop),
+        ] {
+            let decision = mode_decision(Some(&state), &config, Some(&catalog), route.into(), must);
+            assert_eq!(
+                execute(decision, must),
+                expected,
+                "pinned group {name}, route {route}"
+            );
+        }
+        let user_node = ModeDecision {
+            name: name.into(),
+            constraint: OutboundConstraint::Node(uuid::Uuid::from_u128(123)),
+            group_id: None,
+        };
+        assert_eq!(execute(user_node, false), Disposition::Endpoint);
+    }
+    for (id, expected) in [
+        (DIRECT_NODE_ID, Disposition::Core),
+        (BLOCK_NODE_ID, Disposition::Drop),
+    ] {
+        let state = select(NativeModeTarget::Node { id: id.to_string() }).await;
+        let decision = mode_decision(Some(&state), &config, Some(&catalog), "proxy".into(), false);
+        assert_eq!(execute(decision, false), expected);
+    }
 }
 
 #[tokio::test]
@@ -1677,12 +1759,44 @@ async fn generated_reassembly_error_keeps_scoped_nat_and_funding_through_complet
     }
 }
 
-#[tokio::test]
-async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
+fn ip_mode_config() -> honk_config::Config {
     let mut config = honk_config::Config::default();
     config.ensure_builtin_nodes();
     config.global.dial_mode = "ip".into();
-    let mut plane = crate::control::tests::support::control_plane(config);
+    config
+}
+
+fn synced_core_and_route(
+    authority: RoutingAuthority,
+    budget: &Arc<MemoryBudget>,
+) -> (RoutedCore, Route) {
+    use std::os::fd::AsFd;
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    let ingress = Ingress {
+        scope: honk_datapath::ScopeId::allocate().unwrap(),
+        namespace: socket_namespace(socket.as_fd()).unwrap(),
+        ifindex: 2,
+        attachment: 1,
+        mark: MarkProvenance::BeforeSkb,
+    };
+    let mut core = unsynchronized_core(authority, &[ingress], budget, None);
+    core.fib.synchronize().unwrap();
+    let route = Route {
+        generation: core.fib.generation(),
+        ifindex: 2,
+        l2: honk_datapath::forward::LinkPath::untagged(2),
+        mtu: 1500,
+        next_hop: "192.0.2.2".parse().unwrap(),
+        preferred_source: None,
+        source_mac: [2; 6],
+        destination_mac: [4; 6],
+    };
+    (core, route)
+}
+
+#[tokio::test]
+async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
+    let mut plane = crate::control::tests::support::control_plane(ip_mode_config());
     let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
         "Rule", "direct",
     )));
@@ -1695,28 +1809,8 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
         .await
         .unwrap();
     let admitted = authority.generation(Some(&mode.read()));
-    use std::os::fd::AsFd;
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-    let ingress = Ingress {
-        scope: honk_datapath::ScopeId::allocate().unwrap(),
-        namespace: socket_namespace(socket.as_fd()).unwrap(),
-        ifindex: 2,
-        attachment: 1,
-        mark: MarkProvenance::BeforeSkb,
-    };
     let budget = MemoryBudget::new(16 << 20);
-    let mut core = unsynchronized_core(authority.clone(), &[ingress], &budget, None);
-    core.fib.synchronize().unwrap();
-    let mut route = Route {
-        generation: core.fib.generation(),
-        ifindex: 2,
-        l2: honk_datapath::forward::LinkPath::untagged(2),
-        mtu: 1500,
-        next_hop: "192.0.2.2".parse().unwrap(),
-        preferred_source: None,
-        source_mac: [2; 6],
-        destination_mac: [4; 6],
-    };
+    let (mut core, mut route) = synced_core_and_route(authority.clone(), &budget);
     assert_eq!(
         core.submit(&authority.read_policy().await, route, admitted, || Ok(
             Some(7)
@@ -1763,10 +1857,7 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
         Some(9)
     );
     // Readers are bound to this registration, and a held publication is waited for.
-    let mut other = honk_config::Config::default();
-    other.ensure_builtin_nodes();
-    other.global.dial_mode = "ip".into();
-    let other = crate::control::tests::support::control_plane(other);
+    let other = crate::control::tests::support::control_plane(ip_mode_config());
     let foreign = other
         .core_forward_policy(Execution::MixedEndpoints)
         .await
@@ -1790,6 +1881,98 @@ async fn submit_refuses_mode_generation_and_aba_without_router_reload() {
         core.submit(&read, route, current, || Ok(Some(11))).unwrap(),
         Some(11)
     );
+}
+
+#[tokio::test]
+async fn core_forward_policy_acquired_before_packet_endpoints_sees_runtime_mode_switches() {
+    let config = ip_mode_config();
+    let plane = crate::control::tests::support::control_plane(config.clone());
+    assert!(plane.mode_state.is_none());
+    let flags_cell = Arc::clone(&plane.datapath_flags);
+    let authority = plane
+        .core_forward_policy(Execution::MixedEndpoints)
+        .await
+        .unwrap();
+
+    let budget = MemoryBudget::new(16 << 20);
+    let mut stack = honk_netstack::Config::new([19; 32]);
+    stack.mode = honk_netstack::Mode::Transparent {
+        exclude: honk_netstack::ExcludeSet::default(),
+    };
+    stack.mtu = 1280;
+    stack.max_flows = 8;
+    stack.memory_limit = 2 << 20;
+    let (scope, scope_owner) = crate::control::netstack::PacketScope::new(
+        stack,
+        Arc::clone(&budget),
+        crate::control::netstack::RuntimeLimits {
+            max_slots: 8,
+            control_frames: 2,
+            bulk_frames: 2,
+            max_waiters: 8,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    let (endpoints, owner) =
+        crate::control::packet_endpoint::PacketEndpoints::new(plane, vec![(scope, scope_owner)], 1)
+            .await
+            .unwrap();
+
+    let flags = flags_cell
+        .get()
+        .expect("PacketEndpoints::new installs datapath flags coordinator")
+        .clone();
+    let current_gen = || {
+        authority.generation(
+            authority
+                .0
+                .mode_state()
+                .map(|state| state.read())
+                .as_deref(),
+        )
+    };
+    let before = current_gen();
+    assert!(authority.0.mode_state().is_some());
+
+    let (mut core, route) = synced_core_and_route(authority.clone(), &budget);
+    assert_eq!(
+        core.submit(&authority.read_policy().await, route, before, || Ok(Some(
+            3
+        )))
+        .unwrap(),
+        Some(3)
+    );
+
+    #[cfg(feature = "native-api")]
+    flags
+        .set_native_mode("direct", None, &config, &std::collections::HashMap::new())
+        .await
+        .unwrap();
+    #[cfg(not(feature = "native-api"))]
+    flags.set_mode("Direct").await.unwrap();
+    let after = current_gen();
+    assert_ne!(after.mode, before.mode);
+    assert!(
+        core.submit(
+            &authority.read_policy().await,
+            route,
+            before,
+            || -> io::Result<Option<()>> {
+                panic!("pre-endpoints policy ignored runtime mode switch");
+            }
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        core.submit(&authority.read_policy().await, route, after, || Ok(Some(5)))
+            .unwrap(),
+        Some(5)
+    );
+
+    endpoints.shutdown().await.unwrap();
+    owner.run().await.unwrap();
 }
 
 mod endpoint;

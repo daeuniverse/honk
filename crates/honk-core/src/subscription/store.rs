@@ -21,7 +21,7 @@ use nix::sys::stat::Mode;
 use rusqlite::{Connection, MAIN_DB, OptionalExtension as _, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 
-use super::{SUBSCRIPTION_STORE_DIR, parse_subscription_content_with_diagnostics};
+use super::{ParsedSubscription, SUBSCRIPTION_STORE_DIR, parse_subscription};
 use crate::state::{StateDb, effective_uid};
 
 /// All stored bodies together.
@@ -83,6 +83,17 @@ impl SubscriptionStore {
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Option<Vec<Node>>> {
+        Ok(self
+            .load_parsed(sub, diagnostics)
+            .await?
+            .map(|parsed| parsed.nodes))
+    }
+
+    pub(super) async fn load_parsed(
+        &self,
+        sub: &Subscription,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> anyhow::Result<Option<ParsedSubscription>> {
         if !sub.cache {
             return Ok(None);
         }
@@ -95,7 +106,7 @@ impl SubscriptionStore {
             return Ok(None);
         };
         let content = String::from_utf8(body).context("stored subscription body is not UTF-8")?;
-        parse_subscription_content_with_diagnostics(sub, &content, diagnostics)
+        parse_subscription(sub, &content, diagnostics)
             .map(Some)
             .map_err(|error| anyhow::anyhow!(error.to_string()))
     }

@@ -17,8 +17,8 @@ pub use feedback::{
 };
 pub(in crate::group) use pressure::TransportQualitySource;
 pub use verification::{
-    ScoreChallenger, ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreRelation, ScoreTrialSource,
-    ScoreValidationAction, ScoreVerificationCounters, ScoreVerificationSnapshot,
+    ScoreChallenger, ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreMemberCoverage, ScoreRelation,
+    ScoreTrialSource, ScoreValidationAction, ScoreVerificationCounters, ScoreVerificationSnapshot,
     ScoreVerificationState, ScoreWaitReason,
 };
 

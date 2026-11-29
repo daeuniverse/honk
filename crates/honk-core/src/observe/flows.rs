@@ -265,6 +265,7 @@ impl FlowStore {
                 domain: None,
                 domain_source: None,
                 pid: None,
+                uid: None,
                 process_path: (),
                 src_mac: None,
                 ingress: (),
@@ -306,6 +307,12 @@ impl FlowStore {
             replied: AtomicBool::new(false),
             sent: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn set_uid(&self, id: &Uuid, uid: u32) {
+        if uid != crate::connection_tracker::NO_UID {
+            self.mutate(id, |record| record.input.uid.replace(uid) != Some(uid));
+        }
     }
 
     pub(crate) fn connection_evidence(&self, flow_id: &str) -> Option<ConnectionEvidence> {

@@ -77,7 +77,7 @@ experimental {
 | `allowed_hosts` | `省略` | 额外放行的 HTTP Host 地址。见 [`native_api.allowed_hosts`](#native_apiallowed_hosts)。 |
 | `ui` | `""` | 本地面板目录或内嵌静态资源。见 [`native_api.ui`](#native_apiui)。 |
 | `record_flows` | `true` | 在流诊断需求或显式运行时设置下，允许记录有界的用户态流。 |
-| `record_traffic` | `true` | 即使没有客户端，也保留 600 秒内的 600 个流量采样点。 |
+| `record_traffic` | `true` | 即使没有客户端，也保留 3600 秒（1 小时）内的 3600 个流量采样点。 |
 | `record_memory` | `true` | 即使没有客户端，也保留 600 秒内的 600 个内存采样点。 |
 | `record_logs` | `true` | 在获准的 `/logs` SSE 需求或显式运行时设置下，允许保留 60 秒内的 512 条结构化日志。 |
 | `record_dns_log` | `true` | 在成功的 `/dns/log` GET 或显式运行时设置下，允许记录客户端 DNS 历史，最多 512 条、8 MiB。 |
@@ -209,13 +209,13 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 
 流、日志和 DNS 日志三种自动捕获各有独立的 60 秒宽限期。普通 events 请求只打开事件捕获。成功的流读取或显式的流事件过滤器打开流捕获；`/logs` SSE 打开日志捕获；成功的 `/dns/log` GET 打开 DNS 日志捕获。其他 API 请求、配置校验、失败的 GET 和 HEAD 都不会打开诊断捕获；运行时的 On/Off 和配置禁止按[用户态记录流](./api.md#用户态记录流)的契约处理。
 
-`PATCH /api/v1/runtime/settings` 可以临时调整已支持的日志、DNS 日志和流的上限，以及原生日志级别，但不能打开已关闭的 recorder。合并后的完整设置在通过校验后原子生效。已接受的显式激活（哪怕只是 no-op）会恢复配置值；provider 刷新或网络刷新则保留临时值。激活恢复语义见 [原生日志与运行时设置](./api.md#原生日志与运行时设置)。
+`PATCH /api/v1/runtime/settings` 可以临时调整已支持的日志、DNS 日志和流的上限以及原生日志级别（不能打开已关闭的 recorder），也可由已认证调用方持久化 `geodata` 来源与 `subscriptions.auto_update` 到状态数据库。合并后的完整设置在通过校验后原子生效。已接受的显式激活（哪怕只是 no-op）会恢复临时配置值（持久化项保留）；provider 刷新或网络刷新则保留全部覆盖值。激活恢复语义见 [原生日志与运行时设置](./api.md#原生日志与运行时设置)。
 
 ### 配置管理的信任边界
 
 只有在启动时真正加载 `.dae` 文件，才能捕获配置来源。程序里构造的配置和 serde 加载都没有这种来源快照。
 
-- 读取操作返回已接受的正文，只遮蔽声明过的 listener secret 值。重复声明的、已被覆盖的，以及同一值在别处出现的，也一并遮蔽。通过检查的匿名 loopback 请求和 Bearer 认证请求读到的是同一份数据。
+- 读取操作返回已接受的正文，只遮蔽声明过的 listener secret 值。重复声明的、已被覆盖的，以及同一值在别处出现的，也一并遮蔽。通过检查的匿名 loopback 请求和 Bearer 认证请求读到的是同一份已遮蔽数据；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已认证凭据。
 - 含凭据的源文件保持只读，hash 仍按原始字节计算。
 - 源的 `path` 是相对入口目录的名字，`absolute_path` 给出规范化后的绝对路径。
 - 如果主文件要通过 API 编辑，先在本地把凭据移进一个专用的只读 `include`，然后重启。API 无法修改或迁移 API 凭据和原生设置，这些只能由管理员在本地改完重启。
@@ -306,7 +306,7 @@ experimental {
 
 `enabled` 决定状态数据库保存哪些运行时缓存表。省略时保存 Selector 选择和延迟样本；`true` 还会保存 Clash 模式和 GLOBAL 选择，并允许 `store_dns`；`false` 什么都不存。
 
-升级提示：想保存 Clash 模式和 GLOBAL 选择，要把 `enabled` 显式设为 `true`；DNS 应答还要另外打开 `store_dns: true`。显式写 `false` 会关掉这些运行时缓存存储，但配置、凭据和订阅各自的存储不受影响。
+升级提示：想保存 Clash 模式和 GLOBAL 选择，要把 `enabled` 显式设为 `true`；DNS 应答还要另外打开 `store_dns: true`。显式写 `false` 会关掉这些运行时缓存存储，但配置、凭据、订阅以及原生按小时流量用量存储不受影响。
 
 ```dae
 experimental {

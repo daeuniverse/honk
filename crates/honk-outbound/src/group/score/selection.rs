@@ -1313,24 +1313,35 @@ impl super::GroupManager {
                 ..Default::default()
             },
         );
-        let mut unique = Vec::with_capacity(candidates.len());
-        for candidate in &candidates {
-            if !unique
-                .iter()
-                .any(|existing: &&super::Candidate<'_>| existing.node.id == candidate.node.id)
-            {
-                unique.push(candidate);
-            }
-        }
+        let mut seen = HashSet::with_capacity(candidates.len());
+        let unique: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| seen.insert(candidate.node.id))
+            .collect();
         let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
         let names: Vec<_> = unique.iter().map(|candidate| candidate.tag()).collect();
-        let (index, snapshot) = self.score_state.verification_selection(
+        let (index, mut snapshot) = self.score_state.verification_selection(
             group_name,
             &context,
             &nodes,
             &names,
             &candidates,
         )?;
+        let positions: HashMap<Uuid, usize> = unique
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| (candidate.node.id, index))
+            .collect();
+        for candidate in &candidates {
+            if let Some(via) = candidate.via
+                && let Some(&pos) = positions.get(&candidate.node.id)
+            {
+                let groups = &mut snapshot.members[pos].via_groups;
+                if !groups.iter().any(|name| name == &via.name) {
+                    groups.push(via.name.clone());
+                }
+            }
+        }
         Some((names[index].to_owned(), snapshot))
     }
 

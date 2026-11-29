@@ -1647,17 +1647,14 @@ impl EndpointRuntime {
                 }
             }
             let egress_mark = config.required_socket_mark();
-            let authorizations = if configured_packet {
+            let authorizations =
                 match crate::subscription::SubscriptionAuthorizations::new(&config.subscriptions) {
                     Ok(authorizations) => Some(authorizations),
                     Err(error) => {
                         failure = Some(error);
                         None
                     }
-                }
-            } else {
-                None
-            };
+                };
             let endpoint = if configured_packet {
                 config.dns.bind_endpoint().map_err(anyhow::Error::from)
             } else {
@@ -1668,12 +1665,11 @@ impl EndpointRuntime {
             (false, None, None, Ok(None))
         };
         let fact_scope = self.standalone_dns_scope;
-        if configured_packet
-            && failure.is_none()
-            && !self.shared.is_closing()
-            && let Err(error) = self.plane.initialize_datapath_flags(false, false).await
-        {
-            failure = Some(error);
+        if failure.is_none() && !self.shared.is_closing() {
+            failure = match self.plane.ensure_datapath_flags_coordinator() {
+                Ok(flags) => flags.ensure_initialized(false, false).await.err(),
+                Err(error) => Some(error),
+            };
         }
         let mut dns_listener = None;
         if configured_packet && failure.is_none() && !self.shared.is_closing() {
@@ -2132,7 +2128,7 @@ impl EndpointRuntime {
                 finish_packet_dns(packet_observation.as_ref().unwrap(), None);
                 return;
             }
-            if snapshot.mode.name == "block" {
+            if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block) {
                 #[cfg(feature = "native-api")]
                 if let Some(mut observation) = packet_observation.take() {
                     observation.routed(&mut snapshot.decision);
@@ -2313,18 +2309,21 @@ impl EndpointRuntime {
                 }
                 return;
             }
-            raw_route = Some(if snapshot.mode.name == "direct" {
-                let mark = snapshot.decision.mark.unwrap_or(0);
-                if snapshot.decision.must {
-                    RawDnsRoute::Direct(mark)
+            raw_route = Some(
+                if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Direct)
+                {
+                    let mark = snapshot.decision.mark.unwrap_or(0);
+                    if snapshot.decision.must {
+                        RawDnsRoute::Direct(mark)
+                    } else {
+                        RawDnsRoute::FallbackDirect(mark)
+                    }
+                } else if snapshot.decision.must {
+                    RawDnsRoute::Group(snapshot.mode.name.clone())
                 } else {
-                    RawDnsRoute::FallbackDirect(mark)
-                }
-            } else if snapshot.decision.must {
-                RawDnsRoute::Group(snapshot.mode.name.clone())
-            } else {
-                RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
-            });
+                    RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
+                },
+            );
             packet_routing = Some(snapshot);
         }
         if pool

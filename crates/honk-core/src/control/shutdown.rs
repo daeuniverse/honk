@@ -32,6 +32,10 @@ impl ControlPlane {
     }
 
     pub(in crate::control) async fn finalize_userspace_shutdown(&mut self) -> anyhow::Result<()> {
+        if let Some(worker) = &mut self.uid_worker {
+            worker.stop().await;
+            self.uid_worker.take();
+        }
         let state_tick = self.state_tick.stop_and_join().await;
         info!("shutdown: stopping DNS controller");
         self.dns_controller.shutdown(STAGE_TIMEOUT).await;

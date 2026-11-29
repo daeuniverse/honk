@@ -412,6 +412,9 @@ async fn patch_configs(State(s): State<Arc<ClashState>>, body: Bytes) -> Respons
                 .await
             {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(crate::control::client::ControlError::Unsupported) => {
+                    error_response(StatusCode::BAD_REQUEST, "mode target is unsupported")
+                }
                 Err(_) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mode transition failed"),
             };
         }

@@ -305,6 +305,7 @@ async fn refresh_queue_refusal_wakes_idempotent_waiters_and_shutdown_settles_acc
             Box::new(RefreshOperation {
                 display_name: authorized.subscription.name.clone(),
                 display_url: authorized.subscription.url.clone(),
+                display_user_agent: None,
                 display_download: None,
                 reservation,
                 operations: Arc::clone(&operations),
@@ -359,6 +360,7 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
         .load = ProviderLoad {
         updated_at: Some(accepted_at),
         userinfo: SubscriptionUserinfo::default(),
+        format: Some(SubscriptionFormat::Uri),
         cached: true,
         error: Some("cache_load_failed"),
         rejection: None,
@@ -440,7 +442,13 @@ fn shutdown_joins_queued_blocking_persistence() {
             }
             FetchCompletion {
                 authorized: fetched,
-                result: Some(Ok((Vec::new(), SubscriptionUserinfo::default()))),
+                result: Some(Ok((
+                    ParsedSubscription {
+                        nodes: Vec::new(),
+                        format: SubscriptionFormat::Uri,
+                    },
+                    SubscriptionUserinfo::default(),
+                ))),
                 diagnostics,
             }
         });
@@ -517,6 +525,7 @@ async fn shutdown_cancels_periodic_and_explicit_fetches_without_losing_replay() 
             Box::new(RefreshOperation {
                 display_name: subscription.subscription.name.clone(),
                 display_url: subscription.subscription.url.clone(),
+                display_user_agent: None,
                 display_download: None,
                 reservation,
                 operations: Arc::clone(&operations),
@@ -956,6 +965,7 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
         .load = ProviderLoad {
         updated_at: None,
         userinfo: SubscriptionUserinfo::default(),
+        format: None,
         cached: true,
         error: Some("publication_rejected"),
         rejection: Some("duplicate-node-id"),

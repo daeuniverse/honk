@@ -1,6 +1,8 @@
 //! One transition owner for runtime-only native recorder settings.
 
 use std::sync::Arc;
+
+use crate::subscription::SubscriptionSettings;
 use tokio::time::{Duration, Instant};
 
 use axum::{
@@ -544,10 +546,8 @@ struct FlowPatch {
     retention_seconds: Option<u64>,
 }
 
-pub(super) fn capability(
-    settings: &honk_config::experimental::NativeApiConfig,
-    geodata: bool,
-) -> Value {
+pub(super) fn capability(state: &NativeState) -> Value {
+    let settings = &state.settings;
     let mut fields = vec!["record_flows", "record_logs", "record_dns_log"];
     if settings.record_logs {
         fields.extend(["log.level", "log.buffered_records"]);
@@ -558,8 +558,11 @@ pub(super) fn capability(
     if settings.record_flows {
         fields.extend(["flows.max_flows", "flows.retention_seconds"]);
     }
-    if geodata {
+    if state.geodata.is_some() {
         fields.push("geodata");
+    }
+    if state.subscription_db.is_some() {
+        fields.push("subscriptions.auto_update");
     }
     json!({"available":true,"fields":fields})
 }
@@ -571,7 +574,7 @@ pub(super) async fn get(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     let active = state.config.read().await;
-    Ok(Json(with_geodata(
+    Ok(Json(with_stored_settings(
         state,
         state.observation.settings.snapshot(),
         &active,
@@ -579,8 +582,12 @@ pub(super) async fn get(
     .into_response())
 }
 
-/// Adds the geodata sources, URLs as written apart from listener secrets.
-fn with_geodata(state: &NativeState, mut value: Value, active: &Config) -> Value {
+fn with_stored_settings(state: &NativeState, mut value: Value, active: &Config) -> Value {
+    if state.subscription_db.is_some()
+        && let Some(auto_update) = state.observation.providers.auto_update()
+    {
+        value["subscriptions"] = json!({"auto_update": auto_update});
+    }
     if let Some(sources) = state.geodata.as_ref() {
         let secrets = state.observation.configuration.secrets_with(active);
         value["geodata"] = sources.effective().json(
@@ -600,43 +607,51 @@ pub(super) async fn patch(
     super::config::json_type(&request)?;
     let bytes = super::body::buffered(request.into_body()).await;
     let mut value = super::body::value(&bytes, || invalid(id))?;
-    let geodata = value
-        .as_object_mut()
-        .and_then(|object| object.remove("geodata"))
-        .map(|patch| {
-            if !state.settings.credentialed() {
-                return Err(super::error(
-                    StatusCode::FORBIDDEN,
-                    ErrorCode::PermissionDenied,
-                    "Geodata sources need an authenticated caller",
+    let object = value.as_object_mut().ok_or_else(|| invalid(id))?;
+    if (object.contains_key("geodata") || object.contains_key("subscriptions"))
+        && !state.settings.credentialed()
+    {
+        return Err(super::error(
+            StatusCode::FORBIDDEN,
+            ErrorCode::PermissionDenied,
+            "Persistent settings need an authenticated caller",
+            id,
+        ));
+    }
+    let subscriptions = object
+        .remove("subscriptions")
+        .map(|patch| -> Result<_, ApiError> {
+            let patch: SubscriptionSettings =
+                super::body::decode_value(patch, "subscriptions", || invalid(id))?;
+            let db = state.subscription_db.clone().ok_or_else(|| {
+                super::error(
+                    StatusCode::NOT_FOUND,
+                    ErrorCode::CapabilityNotSupported,
+                    "Subscription settings require a state database",
                     id,
-                ));
-            }
+                )
+            })?;
+            Ok((db, patch))
+        })
+        .transpose()?;
+    let geodata = object
+        .remove("geodata")
+        .map(|patch| -> Result<_, ApiError> {
             let mut patch = super::geodata::SourcesPatch::parse(patch, || invalid(id))?;
             let groups = state.observation.core.catalog.snapshot();
             let current = patch.as_mut().is_none_or(|patch| {
-                patch.resolve_group(|id| {
-                    groups
-                        .groups
-                        .iter()
-                        .find(|(_, group_id)| group_id.as_str() == id)
-                        .map(|(name, _)| name.clone())
-                })
+                patch.resolve_group(|id| groups.group_name(id).map(str::to_owned))
             });
             Ok((patch, current))
         })
         .transpose()?;
-    let others = value.as_object().is_some_and(|object| !object.is_empty());
-    if value
-        .as_object()
-        .is_none_or(|object| object.values().any(Value::is_null))
-        || value.as_object().is_some_and(|object| {
-            object
-                .values()
-                .filter_map(Value::as_object)
-                .any(|object| object.values().any(Value::is_null))
-        })
-        || (!others && geodata.is_none())
+    let others = !object.is_empty();
+    if object.values().any(Value::is_null)
+        || object
+            .values()
+            .filter_map(Value::as_object)
+            .any(|object| object.values().any(Value::is_null))
+        || (!others && geodata.is_none() && subscriptions.is_none())
     {
         return Err(invalid(id));
     }
@@ -677,7 +692,7 @@ pub(super) async fn patch(
         super::error(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::TemporarilyUnavailable,
-            "Geodata settings could not be stored",
+            "Persistent runtime settings could not be stored",
             id,
         )
     };
@@ -692,16 +707,29 @@ pub(super) async fn patch(
                 super::geodata::SourcesError::Storage(_) => unavailable(&request_id),
             })?;
         }
+        let subscriptions_stored = subscriptions.is_some();
+        if let Some((db, patch)) = subscriptions {
+            patch.store(&db).map_err(|_| {
+                let error = unavailable(&request_id);
+                if geodata_stored {
+                    error.with_details(json!({"geodata_stored":true}))
+                } else {
+                    error
+                }
+            })?;
+            owner.providers.set_auto_update(patch.auto_update);
+        }
         match staged {
             Some(patch) => owner
                 .settings
                 .land(&owner, &config, patch, &request_id)
-                .map_err(|error| {
-                    if geodata_stored {
-                        error.with_details(json!({"geodata_stored":true}))
-                    } else {
-                        error
-                    }
+                .map_err(|error| match (geodata_stored, subscriptions_stored) {
+                    (false, false) => error,
+                    (true, false) => error.with_details(json!({"geodata_stored": true})),
+                    (false, true) => error.with_details(json!({"subscriptions_stored": true})),
+                    (true, true) => error.with_details(
+                        json!({"geodata_stored": true, "subscriptions_stored": true}),
+                    ),
                 }),
             None => Ok(owner.settings.snapshot()),
         }
@@ -709,7 +737,7 @@ pub(super) async fn patch(
     .await
     .map_err(|_| unavailable(id))??;
     let active = state.config.read().await;
-    Ok(Json(with_geodata(state, settings, &active)).into_response())
+    Ok(Json(with_stored_settings(state, settings, &active)).into_response())
 }
 
 fn invalid(id: &RequestId) -> ApiError {

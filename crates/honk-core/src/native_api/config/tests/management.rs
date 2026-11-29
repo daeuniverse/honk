@@ -1,5 +1,189 @@
 use super::*;
 
+async fn patch_provider(fixture: &Fixture, id: &str, body: Value) -> Response {
+    fixture
+        .request(Method::PATCH, &format!("/api/v1/x-honk/providers/{id}"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn provider_patch_returns_committed_identity_and_nodes_cleared() {
+    let origin =
+        AssetServer::new(Vec::new(), b"socks5://127.0.0.1:11081#live".to_vec(), false).await;
+    let fixture = Fixture::new_with_state(Access::Admin, |root, files| {
+        std::fs::create_dir(root.join("state")).unwrap();
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace("store_subscribe: false", "store_subscribe: true");
+        main.push_str("assets {\n route: direct\n subscription { ua: 'asset-agent' }\n}\n");
+    })
+    .await;
+    ok(patch_settings(&fixture, json!({"subscriptions":{"auto_update":false}})).await).await;
+    let url = format!("http://{}/feed", origin.address);
+    let first = created(
+        fixture
+            .request(Method::POST, PROVIDERS)
+            .json(&json!({"kind":"subscription","name":"first","url":url}))
+            .send()
+            .await
+            .unwrap(),
+        "providers",
+    )
+    .await;
+    let id = first["id"].as_str().unwrap();
+    let refresh = |id: &str| {
+        fixture
+            .request(Method::POST, &format!("{PROVIDERS}/{id}/refresh"))
+            .send()
+    };
+    let op = accepted(refresh(id).await.unwrap()).await;
+    assert_eq!(fixture.terminal(&op).await["result"]["node_count"], 1);
+    let kept = ok(patch_provider(
+        &fixture,
+        id,
+        json!({"name":"renamed","update_interval":0,"cache":false}),
+    )
+    .await)
+    .await;
+    assert_eq!(kept["provider"]["id"], id);
+    assert_eq!(kept["provider"]["name"], "renamed");
+    assert_eq!(kept["provider"]["node_count"], 1);
+    assert_eq!(kept["nodes_cleared"], false);
+    assert_eq!(
+        kept["provider"],
+        fixture.get(&format!("{PROVIDERS}/{id}")).await
+    );
+    let main = std::fs::read_to_string(fixture.path("main.dae")).unwrap();
+    assert!(main.contains("interval: 0s") && main.contains("cache: false"));
+
+    let replaced = ok(patch_provider(
+        &fixture,
+        id,
+        json!({"user_agent":"another-agent","cache":true}),
+    )
+    .await)
+    .await;
+    let second = replaced["provider"]["id"].as_str().unwrap();
+    assert_ne!(second, id);
+    assert_eq!(replaced["provider"]["node_count"], 0);
+    assert_eq!(replaced["nodes_cleared"], true);
+    assert_eq!(
+        replaced["provider"],
+        fixture.get(&format!("{PROVIDERS}/{second}")).await
+    );
+    error(
+        patch_provider(&fixture, id, json!({"cache":true})).await,
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
+    let op = accepted(refresh(second).await.unwrap()).await;
+    assert_eq!(fixture.terminal(&op).await["result"]["node_count"], 1);
+
+    let state = fixture.state.upgrade().unwrap();
+    let store = crate::subscription::SubscriptionStore::new(state.subscription_db.clone().unwrap());
+    drop(state);
+    store
+        .store_content(
+            &honk_config::subscription::Subscription {
+                url: url.clone(),
+                user_agent: Some("asset-agent".into()),
+                ..Default::default()
+            },
+            "socks5://127.0.0.1:11082#restored".into(),
+        )
+        .await
+        .unwrap();
+    let restored = ok(patch_provider(&fixture, second, json!({"user_agent":null})).await).await;
+    let third = restored["provider"]["id"].as_str().unwrap();
+    assert_ne!(third, second);
+    assert_eq!(restored["provider"]["user_agent"], "asset-agent");
+    assert_eq!(restored["provider"]["node_count"], 1);
+    assert_eq!(restored["nodes_cleared"], false);
+    assert!(
+        fixture.get(NODES).await["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["provider_id"] == third && node["name"] == "restored")
+    );
+    assert_eq!(origin.requests.load(Ordering::SeqCst), 2);
+    for body in [
+        json!({}),
+        json!({"url":url}),
+        json!({"name":null}),
+        json!({"name":"   "}),
+        json!({"cache":null}),
+        json!({"name":"no\n"}),
+        json!({"user_agent":"é"}),
+        json!({"update_interval":31_536_001}),
+    ] {
+        error(
+            patch_provider(&fixture, third, body).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    error(
+        patch_provider(&fixture, "inline", json!({"name":"other"})).await,
+        StatusCode::NOT_FOUND,
+        "capability_not_supported",
+    )
+    .await;
+    std::fs::write(
+        fixture.path("locked.dae"),
+        format!("subscription {{\n included: '{url}/other'\n other-agent: '{url}'('taken')\n}}\n"),
+    )
+    .unwrap();
+    reload(&fixture).await;
+    let rows = fixture.get(PROVIDERS).await;
+    let included = rows["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "included")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let before = std::fs::read(fixture.path("main.dae")).unwrap();
+    error(
+        patch_provider(&fixture, included, json!({"name":"outside"})).await,
+        StatusCode::NOT_FOUND,
+        "capability_not_supported",
+    )
+    .await;
+    error(
+        patch_provider(&fixture, third, json!({"name":"included"})).await,
+        StatusCode::CONFLICT,
+        "state_conflict",
+    )
+    .await;
+    error(
+        patch_provider(&fixture, third, json!({"user_agent":"taken"})).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    assert_eq!(std::fs::read(fixture.path("main.dae")).unwrap(), before);
+    std::fs::write(
+        fixture.path("locked.dae"),
+        format!("subscription {{ alias: '{url}' }}\n"),
+    )
+    .unwrap();
+    reload(&fixture).await;
+    error(
+        patch_provider(&fixture, third, json!({"name":"ambiguous"})).await,
+        StatusCode::NOT_FOUND,
+        "capability_not_supported",
+    )
+    .await;
+    fixture.shutdown().await;
+    origin.close().await;
+}
+
 #[tokio::test]
 async fn created_nodes_list_only_canonical_configured_stream_transport() {
     let fixture = Fixture::new(Access::Admin, false).await;
@@ -44,7 +228,7 @@ async fn created_nodes_list_only_canonical_configured_stream_transport() {
             "creating node {name}: {}",
             response.text().await.unwrap()
         );
-        let node = created(response, "nodes").await;
+        let mut node = created(response, "nodes").await;
         assert_eq!(node["protocol"], protocol);
         assert_eq!(node.get("stream_transport"), Some(&json!(transport)));
         assert!(
@@ -56,6 +240,10 @@ async fn created_nodes_list_only_canonical_configured_stream_transport() {
         for field in ["password", "host", "path", "extra", "link", "transport"] {
             assert!(node.get(field).is_none(), "{field}");
         }
+        assert_eq!(
+            node.as_object_mut().unwrap().remove("server"),
+            Some(json!("127.0.0.1"))
+        );
         let encoded = node.to_string();
         for private in [
             "private-password",
@@ -202,57 +390,108 @@ async fn node_management_commits_disk_catalog_and_generation_before_success() {
 }
 
 #[tokio::test]
-async fn deleting_a_bound_chain_keeps_the_managed_source_unchanged() {
+async fn managed_chain_create_delete_and_exit_patch_use_assembled_identity() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
         originals.get_mut("main.dae").unwrap().push_str(
-            "node {\n via: front -> land\n front: 'socks5://127.0.0.1:1080'\n land: 'socks5://127.0.0.1:1081'\n}\ngroup { pool { filter: name(via) } }\n",
+            "node {\n 'front: east': 'socks5://127.0.0.1:1080'\n 'land -> west': 'socks5://127.0.0.1:1081'\n}\ngroup { pool { filter: name('front: east', via) } }\n",
         );
     })
     .await;
-    let before = fixture.get(CONFIG).await;
-    let catalog = fixture.get(NODES).await;
-    let node = catalog["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|node| node["name"] == "via")
-        .unwrap();
-    let id = node["id"].as_str().unwrap();
-    let id_value = uuid::Uuid::parse_str(id).unwrap();
-    {
-        let active = fixture.active.read().await;
-        let via = active
-            .nodes
-            .iter()
-            .find(|node| node.id == id_value)
-            .unwrap();
-        assert!(!id_value.is_nil());
-        assert_eq!(via.derive_id(), id_value);
-        assert!(via.resolved_chain_hops().is_some());
-    }
-    error(
+    let hops = ["front: east", "land -> west"];
+    let chain = created(
         fixture
-            .request(Method::DELETE, &format!("{NODES}/{id}"))
+            .request(Method::POST, NODES)
+            .json(&json!({"name":"via", "hops":hops}))
             .send()
             .await
             .unwrap(),
-        StatusCode::NOT_FOUND,
-        "capability_not_supported",
+        "nodes",
     )
     .await;
+    let path = format!("{NODES}/{}", chain["id"].as_str().unwrap());
+    assert_eq!(fixture.get(&path).await, chain);
+    assert_eq!(chain["hops"], json!(hops));
+    let active = fixture.active.read().await.clone();
+    let via = active.nodes.iter().find(|node| node.name == "via").unwrap();
+    let bound = via.resolved_chain_hops().unwrap();
+    assert!(!via.id.is_nil());
+    assert_eq!(chain["id"], via.derive_id().to_string());
+    let delete_hop = async |index: usize| {
+        fixture
+            .request(Method::DELETE, &format!("{NODES}/{}", bound[index]))
+            .send()
+            .await
+            .unwrap()
+    };
+    let before = disk(fixture.directory.path());
+    let refused = error(delete_hop(0).await, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(refused["error"]["details"]["written"], false);
+    assert_eq!(refused["error"]["details"]["chains"], json!([chain["id"]]));
+    assert_eq!(disk(fixture.directory.path()), before);
+
+    let patch_exit = async |group: &Value, exit: Value| {
+        super::groups::patch(
+            &fixture,
+            group,
+            group["config_revision"].as_str().unwrap(),
+            &json!([{"op":"replace","path":"/config/exit","value":exit}]),
+        )
+        .send()
+        .await
+        .unwrap()
+    };
+    let group = &fixture.get("/api/v1/groups").await[0];
+    for invalid in ["", "front\neast", "missing", "via"] {
+        error(
+            patch_exit(group, json!(invalid)).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+    }
+    assert_eq!(disk(fixture.directory.path()), before);
+
+    let set_exit = async |exit: Option<&str>| {
+        let group = &fixture.get("/api/v1/groups").await[0];
+        let operation = accepted(patch_exit(group, json!(exit)).await).await;
+        assert_eq!(fixture.terminal(&operation).await["status"], "succeeded");
+        let document = fixture
+            .get(&format!(
+                "/api/v1/groups/{}/config",
+                group["id"].as_str().unwrap()
+            ))
+            .await;
+        assert_eq!(document["config"].get("exit"), Some(&json!(exit)));
+    };
+    set_exit(Some(hops[1])).await;
     assert_eq!(
-        std::fs::read_to_string(fixture.path("main.dae")).unwrap(),
-        fixture.originals["main.dae"]
+        ok(fixture.request(Method::DELETE, &path).send().await.unwrap()).await,
+        json!({"deleted":1})
     );
-    let after = fixture.get(CONFIG).await;
-    assert_eq!(after["revision"], before["revision"]);
-    assert_eq!(after["generation_id"], before["generation_id"]);
+    assert!(
+        !std::fs::read_to_string(fixture.path("main.dae"))
+            .unwrap()
+            .contains("via:")
+    );
+    let before = disk(fixture.directory.path());
+    let refused = error(delete_hop(1).await, StatusCode::CONFLICT, "state_conflict").await;
+    assert_eq!(refused["error"]["details"]["written"], false);
+    assert_eq!(refused["error"]["details"]["groups"], json!([group["id"]]));
+    assert_eq!(disk(fixture.directory.path()), before);
+    set_exit(None).await;
+    assert_eq!(ok(delete_hop(1).await).await, json!({"deleted":1}));
+    error(
+        fixture.request(Method::GET, &path).send().await.unwrap(),
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+    )
+    .await;
     fixture.shutdown().await;
 }
 
 #[tokio::test]
 async fn queued_delete_cannot_change_committed_creation_response() {
-    use crate::native_api::management::{Mutation, NodeCreate};
+    use crate::native_api::management::{Mutation, NodeSource};
 
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
         originals.insert(
@@ -279,10 +518,10 @@ async fn queued_delete_cannot_change_committed_creation_response() {
                 .unwrap();
             wait
         };
-        let creation = enqueue(Mutation::CreateNode(NodeCreate {
+        let creation = enqueue(Mutation::CreateNode {
             name: "managed-node".into(),
-            link: LINK.into(),
-        }));
+            source: NodeSource::Link(LINK.into()),
+        });
         let deletion = enqueue(Mutation::DeleteNode(node_id.to_string()));
 
         // Leave the create receipt unread until the next mutation has committed.
@@ -397,6 +636,10 @@ async fn management_rejects_duplicate_invalid_and_foreign_source_entries_without
         json!({"name":"n".repeat(65),"link":LINK}),
         json!({"name":"bounded","link":""}),
         json!({"name":"bounded","link":"x".repeat(8193)}),
+        json!({"name":"missing"}),
+        json!({"name":"both","link":LINK,"hops":["a","b"]}),
+        json!({"name":"null-hops","link":LINK,"hops":null}),
+        json!({"name":"null-link","link":null,"hops":["a","b"]}),
     ] {
         error(
             fixture
@@ -513,9 +756,9 @@ async fn management_rejects_duplicate_invalid_and_foreign_source_entries_without
 }
 
 #[tokio::test]
-async fn deleting_a_chain_from_the_main_source_is_refused_without_writing() {
+async fn deleting_a_chain_from_an_included_source_is_refused_without_writing() {
     let fixture = Fixture::new_custom(Access::Admin, false, |_, originals| {
-        originals.get_mut("main.dae").unwrap().push_str(
+        originals.get_mut("editable.dae").unwrap().push_str(
             "node {\n front: 'socks5://127.0.0.1:11081'\n land: 'socks5://127.0.0.1:11082'\n via: front -> land\n}\n",
         );
     })
@@ -839,5 +1082,63 @@ async fn db_store_degraded_management_reports_recorded_write() {
     assert_eq!(details["committed"], true);
     assert!(details["active_generation_id"].is_string(), "{details}");
     assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(2)));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn management_preserves_403_for_secrets_and_validates_provider_cache_and_empty_hops() {
+    let fixture = Fixture::new(Access::Admin, false).await;
+    error(
+        fixture
+            .request(Method::POST, NODES)
+            .json(&json!({"name":"bad-chain","hops":["a",""]}))
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    error(
+        create_node(
+            &fixture,
+            "leak",
+            &format!("socks5://127.0.0.1:1080#{SECRET}"),
+        )
+        .send()
+        .await
+        .unwrap(),
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
+    let feed = created(
+        fixture
+            .request(Method::POST, PROVIDERS)
+            .json(&json!({"kind":"subscription","name":"feed","url":"http://127.0.0.1:9/sub"}))
+            .send()
+            .await
+            .unwrap(),
+        "providers",
+    )
+    .await;
+    let feed_id = feed["id"].as_str().unwrap();
+    error(
+        patch_provider(&fixture, feed_id, json!({"cache":true})).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    error(
+        patch_provider(
+            &fixture,
+            feed_id,
+            json!({"user_agent":format!("ua-{SECRET}")}),
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    )
+    .await;
     fixture.shutdown().await;
 }

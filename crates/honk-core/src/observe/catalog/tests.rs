@@ -49,6 +49,12 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
     assert_ne!(catalog.snapshot().revision, original.revision);
     assert_eq!(catalog.snapshot().groups, original.groups);
 
+    let before_exit = catalog.snapshot().revision.clone();
+    config.groups[0].exit = Some("child".into());
+    catalog.install(&config);
+    assert_ne!(catalog.snapshot().revision, before_exit);
+    assert_eq!(catalog.snapshot().groups, original.groups);
+
     let removed = config.groups.remove(0);
     catalog.install(&config);
     assert!(!catalog.snapshot().groups.contains_key(&removed.name));

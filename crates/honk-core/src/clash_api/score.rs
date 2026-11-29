@@ -37,6 +37,7 @@ fn snapshot(
         question: ScoreEvidenceQuestion::None,
         wait_reason: ScoreWaitReason::None,
         challengers: Vec::new(),
+        members: Vec::new(),
         candidate_count: 0,
         evaluated_count: 0,
         pending_count: 0,

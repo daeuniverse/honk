@@ -193,6 +193,10 @@ impl ControlPlane {
         publish_group_connectivity(ebpf.as_mut(), &snapshot)?;
         let initial_generation = ebpf.routing_policy_generation();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
+        let diagnostics = crate::config_diagnostics::ActiveDiagnostics::default();
+        let connection_tracker = Arc::new(ConnectionTracker::new());
+        #[cfg(feature = "native-api")]
+        connection_tracker.reset_rule_traffic(diagnostics.generation, router.route_count() + 1);
         let router_arc = Arc::new(RwLock::new(router));
         let interrupt_groups = config.groups.clone();
         #[cfg(target_os = "linux")]
@@ -265,9 +269,7 @@ impl ControlPlane {
         let control_plane = Self {
             dns_audit: dns_audit_worker,
             config: config_arc,
-            diagnostics: std::sync::Arc::new(parking_lot::RwLock::new(
-                crate::config_diagnostics::ActiveDiagnostics::default(),
-            )),
+            diagnostics: Arc::new(parking_lot::RwLock::new(diagnostics)),
             reload_lock: tokio::sync::Mutex::new(()),
             log_files: LogFiles {
                 cli_override: None,
@@ -298,7 +300,8 @@ impl ControlPlane {
             connection_pool: Arc::new(ConnectionPool::with_capacity_limit(
                 resource_budget.tcp_pool_entries,
             )),
-            connection_tracker: Arc::new(ConnectionTracker::new()),
+            connection_tracker,
+            uid_worker: None,
             tcp_flow_pins: Arc::new(TcpFlowPins::default()),
             retirement: Arc::new(retirement_worker::RetirementPort::default()),
             cache_db: None,
@@ -331,7 +334,7 @@ impl ControlPlane {
             selector_warm_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             selector_bare_warm: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             mode_state: None,
-            datapath_flags: None,
+            datapath_flags: Arc::default(),
             #[cfg(feature = "legacy-tc")]
             pending_udp_verdicts: None,
             datapath_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),

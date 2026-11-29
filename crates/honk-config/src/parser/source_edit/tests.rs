@@ -11,6 +11,135 @@ fn managed_source(content: &str) -> super::super::LoadedConfig {
     .unwrap()
 }
 
+fn edit_first_subscription(
+    loaded: &super::super::LoadedConfig,
+    edit: &SubscriptionEdit<'_>,
+) -> Result<Option<(String, crate::subscription::Subscription)>, SourceEditError> {
+    edit_subscription_source(
+        &loaded.sources[0],
+        &loaded.config.subscriptions[0],
+        &loaded.config.assets,
+        edit,
+    )
+}
+
+#[test]
+fn splices_keep_insertions_at_the_same_offset_in_request_order() {
+    let mut edits = Splices::default();
+    assert!(edits.is_empty());
+    for (span, text) in [(1..2, "new"), (1..1, "first "), (1..1, "second ")] {
+        edits.push((span, text.into())).unwrap();
+    }
+    assert!(!edits.is_empty());
+    assert_eq!(edits.apply("(x)").unwrap(), "(first second new)");
+
+    for invalid in [
+        vec![(Range { start: 2, end: 1 }, "inverted")],
+        vec![(0..2, "a"), (1..3, "b")],
+        vec![(0..4, "past-end")],
+    ] {
+        let mut edits = Splices::default();
+        for (span, text) in invalid {
+            edits.push((span, text.into())).unwrap();
+        }
+        assert!(edits.apply("(x)").is_err());
+    }
+}
+
+#[test]
+fn subscription_edits_preserve_other_fields_comments_and_inherited_defaults() {
+    let source = "assets { subscription { ua: 'inherited' } }\r\nsubscription {\r\n  old: {\r\n    url: 'https://example.test/feed'\r\n    ua: 'shadow'\r\n    ua: 'last' # keep the note\r\n    download_detour: direct\r\n    headers { X-Token: 'keep' }\r\n    enabled: true\r\n  }\r\n  next: 'https://other.test/' # sibling\r\n}\r\n";
+    let loaded = managed_source(source);
+    let edit = SubscriptionEdit {
+        name: Some("new name"),
+        user_agent: Some(None),
+        update_interval: Some(0),
+        cache: Some(false),
+    };
+    let (output, target) = edit_first_subscription(&loaded, &edit).unwrap().unwrap();
+    assert_eq!(target.user_agent.as_deref(), Some("inherited"));
+    let expected = source
+        .replace("old: {", "'new name': {")
+        .replace("    ua: 'shadow'\r\n", "")
+        .replace("ua: 'last'", "")
+        .replace(
+            "    enabled: true\r\n",
+            "    enabled: true\r\n      interval: 0s\r\n      cache: false\r\n",
+        );
+    assert_eq!(output, expected);
+    let scalar = "subscription {\r\n  feed: 'https://a.test/'('agent:A')# keep\r\n}\r\n";
+    let loaded = managed_source(scalar);
+    let (renamed, _) = edit_first_subscription(
+        &loaded,
+        &SubscriptionEdit {
+            name: Some("renamed"),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(renamed, scalar.replace("feed:", "renamed:"));
+    let (output, _) = edit_first_subscription(
+        &loaded,
+        &SubscriptionEdit {
+            cache: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        output,
+        "subscription {\r\n  feed: 'https://a.test/' {\r\n      ua: 'agent:A'\r\n      cache: true\r\n  } # keep\r\n}\r\n"
+    );
+}
+
+#[test]
+fn subscription_edits_require_unique_owned_declaration() {
+    for text in [
+        "subscription {\n a: 'https://one.test/'\n a: 'https://one.test/'\n}",
+        "subscription {\n a: b: { url: 'https://example.test/sub' }\n}",
+    ] {
+        let loaded = managed_source(text);
+        assert!(
+            edit_first_subscription(
+                &loaded,
+                &SubscriptionEdit {
+                    name: Some("updated"),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+    }
+    let loaded = parse_dae_sources(
+        &[
+            (
+                PathBuf::from("main.dae"),
+                Arc::from("include { 'child.dae' }"),
+            ),
+            (
+                PathBuf::from("child.dae"),
+                Arc::from("subscription { child: 'https://one.test/' }"),
+            ),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(
+        edit_first_subscription(
+            &loaded,
+            &SubscriptionEdit {
+                user_agent: Some(Some("ua")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
 #[test]
 fn managed_appends_use_last_roots_and_preserve_literal_names_and_crlf() {
     let text = "include { 'child.dae' }\r\nnode {} # first\r\nsubscription {} # first\r\nnode {} # last\r\nsubscription {} # last\r\n# untouched\r\n";
@@ -230,6 +359,46 @@ fn managed_node_deletion_uses_normalized_identity_and_keeps_nested_siblings() {
 }
 
 #[test]
+fn managed_chains_keep_order_and_remove_only_the_unique_declaration() {
+    let text = "node {\r\n    old: a -> b # keep\r\n}\r\n";
+    let loaded = managed_source(text);
+    let source = &loaded.sources[0];
+    let hops = ["front: east".into(), "land -> west".into()];
+    assert!(append_chain_node_source(source, "old", &hops).is_err());
+    assert!(append_chain_node_source(source, "", &hops).is_err());
+    assert!(append_chain_node_source(source, "via", &hops[..1]).is_err());
+    let five_hops = ["a", "b", "c", "d", "e"].map(String::from);
+    assert!(append_chain_node_source(source, "via", &five_hops).is_err());
+    let invalid_hops = ["a".into(), "b\n}".into()];
+    assert!(append_chain_node_source(source, "via", &invalid_hops).is_err());
+    let edited = append_chain_node_source(source, "via", &hops).unwrap();
+    let loaded = managed_source(&edited);
+    let node = loaded
+        .config
+        .nodes
+        .iter()
+        .find(|node| node.name == "via")
+        .unwrap();
+    assert_eq!(node.chain_hops(), Some(hops.as_slice()));
+    let source = &loaded.sources[0];
+    assert!(
+        remove_chain_node_source(source, "old", &hops)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        remove_chain_node_source(source, "via", &hops)
+            .unwrap()
+            .as_deref(),
+        Some(text)
+    );
+    let doubled = managed_source("node {\n via: a -> b\n via: a -> b\n}\n");
+    assert!(
+        remove_chain_node_source(&doubled.sources[0], "via", &["a".into(), "b".into()]).is_err()
+    );
+}
+
+#[test]
 fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole() {
     for newline in ["\n", "\r\n"] {
         let text =
@@ -287,6 +456,17 @@ fn managed_subscription_options_write_a_block_that_reads_back_and_deletes_whole(
     assert!(
         append_subscription_source(&loaded.sources[0], "d", "https://example.test/d", &control)
             .is_err()
+    );
+    let existing = managed_source("subscription {\n    sub: 'https://example.test/sub'\n}\n");
+    assert!(
+        edit_first_subscription(
+            &existing,
+            &SubscriptionEdit {
+                name: Some("   "),
+                ..Default::default()
+            },
+        )
+        .is_err()
     );
 }
 
@@ -508,6 +688,7 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
             (GroupField::Tolerance, None),
             (GroupField::Final, Some("block".into())),
         ],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -531,6 +712,7 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
         &empty.sources[0],
         "G",
         &[(GroupField::Final, Some("block".into()))],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -538,6 +720,36 @@ fn exact_group_edit_preserves_crlf_comments_includes_and_last_winners() {
             .final_outbound
             .as_deref(),
         Some("block")
+    );
+
+    let text = "# Old is data\r\ngroup {\r\n Old {}\r\n Parent {\r\n  filter: group('east, Old | west', Old) # Old stays\r\n  default: 'Old'\r\n  final: Old\r\n  exit: \"Old\"\r\n }\r\n Other {\r\n  filter: name('Old')\r\n  default: Old\r\n }\r\n}\r\nrouting {\r\n domain(full:Old) -> Old(must) # Old\r\n dport(53) -> direct(mark: 1, must)\r\n fallback: Old\r\n}\r\ndns { upstream { Old: 'udp://127.0.0.1:53' outbound: 'Old' } }\r\nsubscription { feed: 'https://example.test/Old' { route: Old } }\r\n";
+    assert!(GroupRename::new("Old", "incomplete {").is_err());
+    let rewritten = GroupRename::new("Old", "New")
+        .unwrap()
+        .edit(&managed_source(text).sources[0])
+        .unwrap()
+        .unwrap();
+    let expected = text
+        .replace(" Old {}", " New {}")
+        .replace("'east, Old | west', Old)", "'east, New | west', New)")
+        .replace("default: 'Old'", "default: 'New'")
+        .replace("final: Old", "final: New")
+        .replace("exit: \"Old\"", "exit: \"New\"")
+        .replace("-> Old(must)", "-> New(must)")
+        .replace("fallback: Old", "fallback: New")
+        .replace("outbound: 'Old'", "outbound: 'New'")
+        .replace("route: Old", "route: New");
+    assert_eq!(rewritten.content, expected);
+    assert!(!rewritten.native_settings_changed);
+    let marked = "group { direct(mark: 7) {} }\nrouting { dport(81) -> direct(mark: 7) }\n";
+    let changed = GroupRename::new("direct(mark: 7)", "renamed")
+        .unwrap()
+        .edit(&managed_source(marked).sources[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        changed.content,
+        "group { renamed {} }\nrouting { dport(81) -> direct(mark: 7) }\n"
     );
 }
 
@@ -562,6 +774,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(empty).sources[0],
         "G",
         &[(GroupField::CheckUrl, Some(url.into()))],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -576,6 +789,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(quoted).sources[0],
         "G",
         &[(GroupField::CheckUrl, Some(apostrophe.into()))],
+        None,
     )
     .unwrap();
     assert_eq!(replaced, quoted.replace("http://old.test/", apostrophe));
@@ -584,6 +798,7 @@ fn group_check_url_edits_add_replace_and_remove_quoted_values() {
         &parse(quoted).sources[0],
         "G",
         &[(GroupField::CheckUrl, None)],
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -801,13 +1016,53 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
     .unwrap();
     let index = source_indices(&loaded.sources).unwrap().1;
     assert_eq!(index.rules.len(), loaded.config.routing.rules.len());
-    assert_eq!((index.rules[0].source_index, index.rules[0].line), (0, 3));
+    fn summary(loc: &RuleSourceLocation) -> (usize, usize, usize, &str) {
+        (
+            loc.source_index,
+            loc.line,
+            loc.column,
+            loc.expression.as_str(),
+        )
+    }
     assert_eq!(
-        &first[index.rules[0].bytes.clone()],
-        "domain(\r\n 'example.test'\r\n ) -> direct"
+        summary(&index.rules[0]),
+        (0, 3, 2, "domain( 'example.test')")
     );
-    assert_eq!((index.rules[1].source_index, index.rules[1].line), (1, 3));
-    let fallback = index.fallback.unwrap();
-    assert_eq!(fallback.source_index, 1);
-    assert_eq!(fallback.expression, "fallback: block");
+    assert_eq!(summary(&index.rules[1]), (1, 3, 2, "dport(443)"));
+    assert_eq!(
+        summary(index.fallback.as_ref().unwrap()),
+        (1, 4, 2, "fallback: block")
+    );
+}
+
+#[test]
+fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
+    assert!(GroupRename::new("old", "a'\"b").is_err());
+    let rename = GroupRename::new("old", "fresh").unwrap();
+    for (content, default_must, kept) in [
+        (
+            "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must\n )\n fallback: old\n}\n",
+            false,
+            &[][..],
+        ),
+        (
+            "group {\n old { filter: name(n) }\n}\nrouting {\n dport(443) -> old(must # (comment)\n )\n fallback: old(must # (tail)\n )\n}\n",
+            true,
+            &["# (comment)", "# (tail)"][..],
+        ),
+    ] {
+        let renamed = rename
+            .edit(&managed_source(content).sources[0])
+            .unwrap()
+            .unwrap();
+        for fragment in kept {
+            assert!(renamed.content.contains(fragment));
+        }
+        let reparsed = crate::parser::parse_dae_config(&renamed.content).unwrap();
+        assert_eq!(reparsed.groups[0].name, "fresh");
+        assert_eq!(reparsed.routing.rules[0].outbound.as_str(), "fresh");
+        assert!(reparsed.routing.rules[0].must);
+        assert_eq!(reparsed.routing.default_outbound, "fresh");
+        assert_eq!(reparsed.routing.default_must, default_must);
+    }
 }

@@ -18,8 +18,8 @@ fn traffic(at: SystemTime, rate: Option<u64>) -> TrafficSummary {
         },
         rates: rate.map(|value| TrafficRates {
             window_seconds: 1.0,
-            upload_bytes_per_second: Some(value.to_string()),
-            download_bytes_per_second: Some((value * 2).to_string()),
+            upload_bytes_per_second: Some(value),
+            download_bytes_per_second: Some(value * 2),
         }),
     }
 }
@@ -29,48 +29,95 @@ fn histories_preserve_gaps_nulls_and_newest_anchored_thinning() {
     let telemetry = Telemetry::new(true, true);
     let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
     let start = Instant::now();
-    for (index, seconds) in [0, 1, 4, 5, 8, 9, 10].into_iter().enumerate() {
+    for (index, seconds) in [0, 1, 8, 5, 4, 9, 10].into_iter().enumerate() {
         let at = base + Duration::from_secs(seconds);
+        let mut sample = traffic(at, (seconds != 5).then_some(index as u64 + 1));
+        if seconds == 1 {
+            let rates = sample.rates.as_mut().unwrap();
+            rates.upload_bytes_per_second = None;
+            rates.download_bytes_per_second = Some(u64::MAX - 1);
+        } else if seconds == 8 {
+            let rates = sample.rates.as_mut().unwrap();
+            rates.upload_bytes_per_second = Some(u64::MAX);
+            rates.download_bytes_per_second = None;
+        }
         telemetry.record(
-            &traffic(at, (index != 3).then_some(index as u64 + 1)),
+            &sample,
             MemoryReading::default(),
             at,
-            start + Duration::from_secs(seconds),
+            start + Duration::from_secs(index as u64),
         );
     }
     let samples = telemetry.state.lock();
     let ring = samples.traffic.as_ref().unwrap();
     let observed = base + Duration::from_secs(10);
-    let (stride, all) = history(ring, observed, 20, 600);
-    assert_eq!(stride, 1);
+    let history = |at, seconds, points| {
+        traffic_window(ring, at, start + Duration::from_secs(10), seconds, points)
+    };
+    let all = history(observed, 20, 600);
+    assert_eq!(all["sampled_every_seconds"], 1);
     assert_eq!(
-        all.iter()
-            .map(|point| point.sampled_at.clone())
+        all["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["sampled_at"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [0, 1, 4, 5, 8, 9, 10].map(|second| timestamp(base + Duration::from_secs(second)))
     );
-    let (stride, thinned) = history(ring, observed, 20, 3);
-    assert_eq!(stride, 3);
+    let thinned = history(observed, 20, 3);
+    assert_eq!(thinned["sampled_every_seconds"], 3);
     assert_eq!(
-        thinned
+        thinned["samples"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|point| point.upload_bytes_per_second.as_deref())
+            .map(|p| p["upload_bytes_per_second"].as_str())
             .collect::<Vec<_>>(),
         [Some("1"), None, Some("7")]
     );
-    assert_eq!(thinned[1].connections, None);
-    let (_, one) = history(ring, observed, 20, 1);
-    assert_eq!(one[0].sampled_at, timestamp(observed));
-    let (_, exclusive) = history(ring, observed, 2, 600);
+    assert!(thinned["samples"][1]["connections"].is_null());
     assert_eq!(
-        exclusive
+        thinned["peak_upload_bytes_per_second"],
+        u64::MAX.to_string()
+    );
+    assert_eq!(
+        thinned["peak_download_bytes_per_second"],
+        (u64::MAX - 1).to_string()
+    );
+    let newest = history(observed, 20, 1);
+    assert_eq!(newest["samples"][0]["sampled_at"], timestamp(observed));
+    let exclusive = history(observed, 2, 600);
+    assert_eq!(
+        exclusive["samples"]
+            .as_array()
+            .unwrap()
             .iter()
-            .map(|point| point.sampled_at.clone())
+            .map(|p| p["sampled_at"].as_str().unwrap())
             .collect::<Vec<_>>(),
         [9, 10].map(|second| timestamp(base + Duration::from_secs(second)))
     );
-    let (_, before_sampling) = history(ring, base - Duration::from_secs(1), 20, 600);
-    assert!(before_sampling.is_empty());
+    assert_eq!(exclusive["peak_upload_bytes_per_second"], "7");
+    assert_eq!(exclusive["peak_download_bytes_per_second"], "14");
+    let down_only = history(base + Duration::from_secs(1), 1, 1);
+    assert!(down_only["peak_upload_bytes_per_second"].is_null());
+    assert_eq!(
+        down_only["peak_download_bytes_per_second"],
+        (u64::MAX - 1).to_string()
+    );
+    for (at, count) in [
+        (base + Duration::from_secs(5), 1),
+        (base - Duration::from_secs(1), 0),
+    ] {
+        let empty_rates = history(at, 1, 600);
+        assert_eq!(empty_rates["samples"].as_array().unwrap().len(), count);
+        for key in [
+            "peak_upload_bytes_per_second",
+            "peak_download_bytes_per_second",
+        ] {
+            assert_eq!(empty_rates.get(key), Some(&serde_json::Value::Null));
+        }
+    }
 }
 
 #[test]
@@ -78,13 +125,13 @@ fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
     let telemetry = Telemetry::new(true, true);
     let now = Instant::now();
     let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-    for index in 0..=600 {
+    for index in 0..=3600 {
         let at = base + Duration::from_millis(index);
         telemetry.record(&traffic(at, Some(index)), MemoryReading::default(), at, now);
     }
     {
-        let mut samples = telemetry.state.lock();
-        assert_eq!(samples.traffic.as_ref().unwrap().len(), 600);
+        let samples = telemetry.state.lock();
+        assert_eq!(samples.traffic.as_ref().unwrap().len(), 3600);
         assert_eq!(samples.memory.as_ref().unwrap().len(), 600);
         assert_eq!(
             samples
@@ -97,10 +144,43 @@ fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
                 .sampled_at,
             timestamp(base + Duration::from_millis(1))
         );
-        prune(samples.traffic.as_mut().unwrap(), now + RETENTION);
-        prune(samples.memory.as_mut().unwrap(), now + RETENTION);
-        assert!(samples.traffic.as_ref().unwrap().is_empty());
-        assert!(samples.memory.as_ref().unwrap().is_empty());
+        let observed = base + Duration::from_millis(3600);
+        let ring = samples.traffic.as_ref().unwrap();
+        let memory = samples.memory.as_ref().unwrap();
+        assert_eq!(
+            memory.front().unwrap().at,
+            base + Duration::from_millis(3001)
+        );
+        let aged = now + Duration::from_secs(600);
+        assert!(window_samples(memory, observed, 600, aged, MEMORY_RETENTION).is_empty());
+        assert_eq!(
+            window_samples(ring, observed, 3600, aged, TRAFFIC_RETENTION).len(),
+            3600
+        );
+        let expired = traffic_window(ring, observed, now + Duration::from_secs(3600), 3600, 600);
+        assert_eq!(expired["samples"], json!([]));
+        assert_eq!(ring.len(), 3600, "GET must not retire samples");
+    }
+    telemetry.record(
+        &traffic(base, Some(0)),
+        MemoryReading::default(),
+        base,
+        now + Duration::from_secs(3600),
+    );
+    {
+        let samples = telemetry.state.lock();
+        assert_eq!(samples.traffic.as_ref().unwrap().len(), 1);
+        assert_eq!(samples.memory.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            traffic_window(
+                samples.traffic.as_ref().unwrap(),
+                base,
+                now + Duration::from_secs(3600),
+                1,
+                1
+            )["peak_upload_bytes_per_second"],
+            "0"
+        );
     }
     let disabled = Telemetry::new(false, false);
     disabled.record(
@@ -125,32 +205,50 @@ fn histories_bound_capacity_age_and_allocate_nothing_when_disabled() {
 #[test]
 fn history_queries_reject_unknown_duplicate_and_excess_limits() {
     let id = RequestId("test".into());
+    let query = |text: &str, retention| history_query(&text.parse().unwrap(), &id, retention);
+    assert_eq!(query("/history", TRAFFIC_RETENTION).unwrap(), (3600, 600));
+    assert_eq!(query("/history", MEMORY_RETENTION).unwrap(), (600, 600));
     assert_eq!(
-        history_query(&"/history".parse().unwrap(), &id).unwrap(),
-        (600, 600)
-    );
-    assert_eq!(
-        history_query(
-            &"/history?window_seconds=1&max_points=2".parse().unwrap(),
-            &id
+        query(
+            "/history?window_seconds=3600&max_points=2",
+            TRAFFIC_RETENTION
         )
         .unwrap(),
-        (1, 2)
+        (3600, 2)
+    );
+    assert_eq!(
+        query("/history?window_seconds=1", MEMORY_RETENTION).unwrap(),
+        (1, 600)
+    );
+    assert_eq!(
+        query("/history?window_seconds=601", MEMORY_RETENTION)
+            .unwrap_err()
+            .status,
+        StatusCode::BAD_REQUEST
     );
     for query in [
         "max_points=0",
         "max_points=601",
-        "window_seconds=601",
+        "window_seconds=3601",
         "window_seconds=-1",
         "window_seconds=1.5",
         "max_points=%2B1",
         "max_points=1&max_points=2",
         "unknown=1",
     ] {
-        assert!(
-            history_query(&format!("/history?{query}").parse().unwrap(), &id).is_err(),
-            "{query}"
-        );
+        for retention in [TRAFFIC_RETENTION, MEMORY_RETENTION] {
+            assert_eq!(
+                history_query(
+                    &format!("/history?{query}").parse().unwrap(),
+                    &id,
+                    retention
+                )
+                .unwrap_err()
+                .status,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
     }
 }
 

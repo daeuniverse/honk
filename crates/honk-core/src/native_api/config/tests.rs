@@ -194,9 +194,17 @@ impl Fixture {
         };
         config.validate_detailed().unwrap();
         config.ensure_builtin_nodes();
-        let mut subscriptions = SubscriptionSupervisor::prepare(&mut config, None, diagnostics)
-            .await
-            .unwrap();
+        let opened_state_db = state_db.then(|| {
+            Arc::new(crate::state::StateDb::open(&directory.path().join("state")).unwrap())
+        });
+        let sub_store = opened_state_db
+            .as_ref()
+            .filter(|_| config.global.store_subscribe)
+            .map(|db| crate::subscription::SubscriptionStore::new(Arc::clone(db)));
+        let mut subscriptions =
+            SubscriptionSupervisor::prepare(&mut config, sub_store, diagnostics)
+                .await
+                .unwrap();
         let requirements = crate::routing::GeoRequirements::for_traffic(&config.routing.rules)
             .union(&DnsRouter::geo_requirements(&config.dns));
         let geo = crate::routing::GeoSourceSet::load_captured(
@@ -228,9 +236,8 @@ impl Fixture {
         control_plane
             .install_startup_diagnostics(subscriptions.take_startup_diagnostics())
             .await;
-        if state_db {
-            let db = crate::state::StateDb::open(&directory.path().join("state")).unwrap();
-            control_plane.init_cache_db(Some(Arc::new(db)), None).await;
+        if let Some(db) = opened_state_db {
+            control_plane.init_cache_db(Some(db), None).await;
         }
         let state = Arc::new(
             NativeState::new(&mut control_plane, addr, SystemTime::now(), Instant::now())
@@ -665,6 +672,7 @@ fn source_content(row: &Value) -> Value {
     let mut row = row.clone();
     let object = row.as_object_mut().unwrap();
     assert!(object.remove("writable").is_some() && object.remove("loaded_at").is_some());
+    assert!(object.remove("parent_source_id").is_some());
     object.remove("read_only_reason");
     row
 }

@@ -14,6 +14,7 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
 ) -> ConnectionEntry {
     ConnectionEntry {
         id: id.parse().unwrap(),
+        owner_uid: crate::connection_tracker::NO_UID.into(),
         source: client,
         destination: dst,
         proxy: "direct".into(),
@@ -21,12 +22,15 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
         routed_outbound: None,
         #[cfg(feature = "native-api")]
         native_flow_id: None,
+        #[cfg(feature = "native-api")]
+        rule_traffic: None,
         rule: String::new(),
         rule_payload: String::new(),
         chains: Vec::new(),
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: Instant::now(),
+        started_at: std::time::SystemTime::now(),
         domain: None,
         network: "udp",
         process: None,

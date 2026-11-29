@@ -2,13 +2,17 @@ use crate::config_diagnostics::DiagnosticBuckets;
 use honk_config::{Config, node::Node, subscription::Subscription};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use super::route::FetchFailure;
-use super::{SubscriptionManager, SubscriptionStore, SubscriptionUserinfo};
+use super::{
+    ParsedSubscription, SubscriptionFormat, SubscriptionManager, SubscriptionStore,
+    SubscriptionUserinfo,
+};
 use crate::control::ControlCommand;
 use crate::control::ReloadOutcome;
 use schedule::{Provider, ProviderSchedule};
@@ -29,6 +33,7 @@ pub(crate) struct SubscriptionMergeReply {
 #[derive(Clone, Default)]
 pub(crate) struct ProviderLoad {
     pub(crate) updated_at: Option<SystemTime>,
+    pub(crate) format: Option<SubscriptionFormat>,
     pub(crate) userinfo: SubscriptionUserinfo,
     pub(crate) cached: bool,
     pub(crate) error: Option<&'static str>,
@@ -231,7 +236,7 @@ pub(crate) fn drop_nodes_published_elsewhere(
 
 struct FetchCompletion {
     authorized: AuthorizedSubscription,
-    result: Option<anyhow::Result<(Vec<Node>, SubscriptionUserinfo)>>,
+    result: Option<anyhow::Result<(ParsedSubscription, SubscriptionUserinfo)>>,
     diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
 }
 
@@ -252,7 +257,7 @@ async fn fetch_once(
         }
     };
     let result = match fetched {
-        Some(Ok((nodes, content, userinfo))) => {
+        Some(Ok((parsed, content, userinfo))) => {
             // Once a blocking cache write starts, its owner must join it even on pause/shutdown.
             SubscriptionManager::persist_content(
                 &authorized.subscription,
@@ -262,7 +267,7 @@ async fn fetch_once(
                 0,
             )
             .await;
-            Some(Ok((nodes, userinfo)))
+            Some(Ok((parsed, userinfo)))
         }
         Some(Err(error)) => Some(Err(error)),
         None => None,
@@ -277,6 +282,7 @@ async fn fetch_once(
 struct Flight {
     authorized: AuthorizedSubscription,
     userinfo: SubscriptionUserinfo,
+    format: Option<SubscriptionFormat>,
     failure: Option<FetchFailure>,
     #[cfg(feature = "native-api")]
     operation: Option<Box<dyn RefreshReport>>,
@@ -284,6 +290,7 @@ struct Flight {
 
 struct SupervisorState {
     manager: Arc<SubscriptionManager>,
+    auto_update: Arc<AtomicBool>,
     store: Option<SubscriptionStore>,
     observations: Observations,
     providers: HashMap<uuid::Uuid, Provider>,
@@ -298,9 +305,19 @@ struct SupervisorState {
 }
 
 impl SupervisorState {
+    #[cfg(test)]
     fn new(manager: Arc<SubscriptionManager>, store: Option<SubscriptionStore>) -> Self {
+        Self::with_auto_update(manager, store, Arc::new(AtomicBool::new(true)))
+    }
+
+    fn with_auto_update(
+        manager: Arc<SubscriptionManager>,
+        store: Option<SubscriptionStore>,
+        auto_update: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             manager,
+            auto_update,
             store,
             observations: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             providers: HashMap::new(),
@@ -316,6 +333,12 @@ impl SupervisorState {
     }
 
     fn schedule(&mut self, id: uuid::Uuid) {
+        if self.auto_update.load(Ordering::Acquire) {
+            self.enqueue_automatic(id);
+        }
+    }
+
+    fn enqueue_automatic(&mut self, id: uuid::Uuid) {
         let Some(provider) = self.providers.get(&id) else {
             return;
         };
@@ -331,6 +354,7 @@ impl SupervisorState {
             Flight {
                 authorized: provider.authorized.clone(),
                 userinfo: SubscriptionUserinfo::default(),
+                format: None,
                 failure: None,
                 #[cfg(feature = "native-api")]
                 operation: None,
@@ -345,6 +369,11 @@ impl SupervisorState {
                 break;
             };
             let flight = &self.flights[&id];
+            #[cfg(feature = "native-api")]
+            if flight.operation.is_none() && !self.auto_update.load(Ordering::Acquire) {
+                self.flights.remove(&id);
+                continue;
+            }
             #[cfg(feature = "native-api")]
             if let Some(operation) = &flight.operation {
                 operation.running();
@@ -457,6 +486,7 @@ impl SupervisorState {
                 );
                 observed.load.updated_at = Some(SystemTime::now());
                 observed.load.userinfo = flight.userinfo;
+                observed.load.format = flight.format;
                 observed.load.cached = false;
                 observed.load.error =
                     matches!(reply.outcome, ReloadOutcome::CommittedDegraded { .. })
@@ -482,6 +512,7 @@ impl SupervisorState {
                 fallback = ProviderLoad {
                     updated_at: Some(SystemTime::now()),
                     userinfo: flight.userinfo,
+                    format: flight.format,
                     cached: false,
                     error: matches!(reply.outcome, ReloadOutcome::CommittedDegraded { .. })
                         .then_some("publication_degraded"),
@@ -518,8 +549,10 @@ impl SupervisorState {
     fn fetched(&mut self, completion: FetchCompletion, command_tx: &mpsc::Sender<ControlCommand>) {
         let id = completion.authorized.subscription.id;
         match completion.result {
-            Some(Ok((nodes, userinfo))) => {
-                self.flights.get_mut(&id).unwrap().userinfo = userinfo;
+            Some(Ok((ParsedSubscription { nodes, format }, userinfo))) => {
+                let flight = self.flights.get_mut(&id).unwrap();
+                flight.userinfo = userinfo;
+                flight.format = Some(format);
                 let command_tx = command_tx.clone();
                 let task = self.publications.spawn(async move {
                     let (result, wait) = oneshot::channel();
@@ -600,6 +633,7 @@ impl SupervisorState {
             Flight {
                 authorized: provider.authorized.clone(),
                 userinfo: SubscriptionUserinfo::default(),
+                format: None,
                 failure: None,
                 operation: Some(operation),
             },
@@ -763,6 +797,7 @@ impl SupervisorState {
                     None => {}
                 },
                 _ = ticks.tick() => {
+                    if !self.auto_update.load(Ordering::Acquire) { continue; }
                     let now = Instant::now();
                     let due: Vec<_> = self.providers.iter_mut().filter_map(|(id, provider)| {
                         match provider.schedule {
@@ -773,7 +808,7 @@ impl SupervisorState {
                             _ => None,
                         }
                     }).collect();
-                    for id in due { self.schedule(id); }
+                    for id in due { self.enqueue_automatic(id); }
                 }
             }
         }
@@ -810,6 +845,8 @@ enum SupervisorCommand {
 #[derive(Clone)]
 pub(crate) struct SubscriptionSupervisorHandle {
     command_tx: mpsc::Sender<SupervisorCommand>,
+    #[cfg(feature = "native-api")]
+    pub(crate) auto_update: Arc<AtomicBool>,
     #[cfg(feature = "native-api")]
     observations: Observations,
     /// A subscription store is open, so `cache` has an effect.
@@ -906,16 +943,34 @@ pub(crate) struct SubscriptionSupervisor {
     #[cfg(feature = "native-api")]
     observations: Observations,
     #[cfg(feature = "native-api")]
+    auto_update: Arc<AtomicBool>,
+    #[cfg(feature = "native-api")]
     caches: bool,
     command_tx: Option<mpsc::Sender<SupervisorCommand>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl SubscriptionSupervisor {
+    #[cfg(test)]
     pub(crate) async fn prepare(
         config: &mut Config,
         store: Option<SubscriptionStore>,
         static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+    ) -> anyhow::Result<Self> {
+        Self::prepare_with_auto_update(
+            config,
+            store,
+            static_diagnostics,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_with_auto_update(
+        config: &mut Config,
+        store: Option<SubscriptionStore>,
+        static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+        auto_update: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
         let authorizations = SubscriptionAuthorizations::new(&config.subscriptions)?;
         let initial = authorizations.committed(&config.subscriptions);
@@ -927,13 +982,15 @@ impl SubscriptionSupervisor {
         };
         #[cfg(not(feature = "native-api"))]
         let manager = SubscriptionManager::new()?;
-        let mut state = SupervisorState::new(Arc::new(manager), store);
+        let mut state = SupervisorState::with_auto_update(Arc::new(manager), store, auto_update);
         state.reconcile(initial);
         let startup_diagnostics = state.prepare_startup(config, static_diagnostics).await;
 
         Ok(Self {
             #[cfg(feature = "native-api")]
             observations: Arc::clone(&state.observations),
+            #[cfg(feature = "native-api")]
+            auto_update: Arc::clone(&state.auto_update),
             #[cfg(feature = "native-api")]
             caches: state.store.is_some(),
             prepared: Some(state),
@@ -979,6 +1036,8 @@ impl SubscriptionSupervisor {
         SubscriptionSupervisorHandle {
             #[cfg(feature = "native-api")]
             observations: Arc::clone(&self.observations),
+            #[cfg(feature = "native-api")]
+            auto_update: Arc::clone(&self.auto_update),
             #[cfg(feature = "native-api")]
             caches: self.caches,
             command_tx: self

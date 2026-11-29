@@ -41,7 +41,7 @@ pub(crate) enum ControlCommand {
             Result<super::client::SelectionResult, super::client::ControlError>,
         >,
     },
-    #[cfg(all(feature = "native-api", feature = "clash-api"))]
+    #[cfg(feature = "native-api")]
     SetRuntimeMode {
         request: super::client::ModeRequest,
         reply: tokio::sync::oneshot::Sender<

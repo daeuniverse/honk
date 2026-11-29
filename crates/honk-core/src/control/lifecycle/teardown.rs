@@ -299,7 +299,7 @@ impl ControlPlane {
             })
             .await,
         );
-        if let Some(flags) = &self.datapath_flags {
+        if let Some(flags) = self.datapath_flags.get() {
             retain_error(&mut fatal, flags.disable().await);
         }
         retain_error(&mut fatal, self.finalize_shutdown().await);

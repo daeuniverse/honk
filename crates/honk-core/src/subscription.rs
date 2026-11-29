@@ -19,8 +19,11 @@ mod json;
 mod network;
 mod records;
 mod route;
+mod settings;
 mod store;
 mod supervisor;
+
+pub(crate) use settings::SubscriptionSettings;
 
 #[cfg(feature = "native-api")]
 pub(crate) use store::StoredBodies;
@@ -49,6 +52,33 @@ const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
 
 /// How long a whole subscription fetch, its redirects included, may take.
 const SUBSCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SubscriptionFormat {
+    Clash,
+    SingBox,
+    Sip008,
+    Uri,
+    Records,
+}
+
+#[cfg(feature = "native-api")]
+impl SubscriptionFormat {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Clash => "clash",
+            Self::SingBox => "sing_box",
+            Self::Sip008 => "sip008",
+            Self::Uri => "uri",
+            Self::Records => "records",
+        }
+    }
+}
+
+struct ParsedSubscription {
+    nodes: Vec<Node>,
+    format: SubscriptionFormat,
+}
 
 /// One source entry retained only until the common admission pass consumes it.
 #[derive(Debug)]
@@ -238,6 +268,7 @@ impl<'a> AdmissionOwner<'a> {
                     diagnostic.entry_index = Some(ordinal);
                     diagnostic.line = line;
                     diagnostic.span = None;
+                    diagnostic.span_end = None;
                     diagnostic.byte_column = None;
                     self.diagnostics.push(diagnostic);
                 }
@@ -558,16 +589,16 @@ impl SubscriptionManager {
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Vec<Node>> {
         let start = diagnostics.len();
-        let (nodes, content, _) = self.fetch_content(sub, diagnostics).await?;
+        let (parsed, content, _) = self.fetch_content(sub, diagnostics).await?;
         Self::persist_content(sub, store, content, diagnostics, start).await;
-        Ok(nodes)
+        Ok(parsed.nodes)
     }
 
     async fn fetch_content(
         &self,
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> anyhow::Result<(Vec<Node>, String, SubscriptionUserinfo)> {
+    ) -> anyhow::Result<(ParsedSubscription, String, SubscriptionUserinfo)> {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
                 SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
@@ -593,8 +624,8 @@ impl SubscriptionManager {
             }),
             diagnostics,
         )?;
-        let nodes = parse_subscription_content_with_diagnostics(sub, &content, diagnostics)?;
-        Ok((nodes, content, userinfo))
+        let parsed = parse_subscription(sub, &content, diagnostics)?;
+        Ok((parsed, content, userinfo))
     }
 
     async fn persist_content(
@@ -636,6 +667,14 @@ pub fn parse_subscription_content_with_diagnostics(
     content: &str,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<Vec<Node>, DetailedConfigError> {
+    parse_subscription(sub, content, diagnostics).map(|parsed| parsed.nodes)
+}
+
+fn parse_subscription(
+    sub: &Subscription,
+    content: &str,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<ParsedSubscription, DetailedConfigError> {
     let source = DiagnosticSources::new(None).root();
     let result = parse_subscription_content_attempt(sub, content, &source, diagnostics);
     finish_attempt(result, diagnostics)
@@ -646,7 +685,7 @@ fn parse_subscription_content_attempt(
     content: &str,
     source: &honk_config::diagnostic::SourceRef,
     diagnostics: &mut Vec<DetailedDiagnostic>,
-) -> Result<Vec<Node>, DetailedConfigError> {
+) -> Result<ParsedSubscription, DetailedConfigError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let decoded = if matches!(
         sub.sub_type,
@@ -674,16 +713,20 @@ fn parse_subscription_content_attempt(
         }
         SubscriptionType::Clash => {
             parse_clash_subscription(content, Some(sub.id), |outcome| owner.emit(outcome))
+                .map(|()| SubscriptionFormat::Clash)
         }
         SubscriptionType::Simple | SubscriptionType::Custom => {
             parse_auto_subscription(content, Some(sub.id), |outcome| owner.emit(outcome))
         }
     };
-    if result.is_err() {
+    let format = result.map_err(|_| {
         owner.finish_diagnostics();
-        return Err(subscription_error(source, "invalid-subscription-body"));
-    }
-    owner.finish()
+        subscription_error(source, "invalid-subscription-body")
+    })?;
+    Ok(ParsedSubscription {
+        nodes: owner.finish()?,
+        format,
+    })
 }
 
 fn subscription_error(
@@ -724,7 +767,7 @@ fn parse_sip008_subscription(
     content: &str,
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     let value = parse_structured_value(content)?;
     match &value {
         serde_yaml::Value::Sequence(_) => {
@@ -752,12 +795,12 @@ fn parse_auto_subscription(
     text: &str,
     subscription_id: Option<uuid::Uuid>,
     mut emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     if text.trim().is_empty() {
         anyhow::bail!("empty subscription body");
     }
-    if parse_structured_subscription(text, subscription_id, &mut emit)? {
-        return Ok(());
+    if let Some(format) = parse_structured_subscription(text, subscription_id, &mut emit)? {
+        return Ok(format);
     }
     let has_uri = text.lines().map(str::trim).any(|line| {
         line.split_once("://").is_some_and(|(scheme, _)| {
@@ -768,9 +811,10 @@ fn parse_auto_subscription(
         })
     });
     if has_uri {
-        parse_uri_subscription(text, subscription_id, emit)
+        parse_uri_subscription(text, subscription_id, emit).map(|()| SubscriptionFormat::Uri)
     } else {
         records::parse_record_subscription(text, subscription_id, emit)
+            .map(|()| SubscriptionFormat::Records)
     }
 }
 
@@ -778,7 +822,7 @@ fn parse_structured_subscription(
     text: &str,
     subscription_id: Option<uuid::Uuid>,
     emit: &mut impl FnMut(IndexedOutcome),
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<SubscriptionFormat>> {
     let Ok(value) = parse_structured_value(text) else {
         let first = text
             .lines()
@@ -804,20 +848,19 @@ fn parse_structured_subscription(
         {
             anyhow::bail!("malformed structured subscription");
         }
-        return Ok(false);
+        return Ok(None);
     };
     if let serde_yaml::Value::Mapping(root) = &value
         && let Some(proxies) = yaml_value(root, "proxies").and_then(serde_yaml::Value::as_sequence)
     {
         emit_clash_proxies(proxies, subscription_id, &mut *emit);
-        return Ok(true);
+        return Ok(Some(SubscriptionFormat::Clash));
     }
     match value {
         serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_) => {
-            json::emit_json_subscription(value, subscription_id, &mut *emit)?;
-            Ok(true)
+            json::emit_json_subscription(value, subscription_id, &mut *emit).map(Some)
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 fn parse_uri_subscription(

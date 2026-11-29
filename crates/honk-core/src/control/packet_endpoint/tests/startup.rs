@@ -864,6 +864,121 @@ async fn driven_task_admission_failure_keeps_unspawned_owner_until_output_return
     .expect("unfunded scope startup must keep and finish real ownership");
 }
 
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn embedded_packet_reload_authorizes_only_current_subscription_revision() {
+    use crate::control::{
+        ControlCommand, EnginePhase, ReloadOutcome, tests::support::canonical_socks5,
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut plane, _health) = local_plane().await;
+        *plane.ebpf.write().await = Box::new(crate::ebpf::userspace::UserspaceBackend::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(parking_lot::RwLock::new(
+                crate::ebpf::PnameSupport::Unavailable,
+            )),
+        ));
+        plane.tc_kernel = None;
+        let config = plane.config_handle();
+        let commands = plane.command_sender();
+        let phase = plane.observe_phase();
+        let mut candidate = (**config.read().await).clone();
+        assert!(candidate.datapath.is_none() && candidate.global.nfqueue_enable);
+        let (endpoints, owner) =
+            PacketEndpoints::new(plane, vec![scope(&MemoryBudget::new(32 << 20))], 1)
+                .await
+                .unwrap();
+        assert_eq!(*phase.borrow(), EnginePhase::Running);
+
+        let subscription = honk_config::subscription::Subscription {
+            name: "embedded-provider".into(),
+            url: "http://127.0.0.1:9".into(),
+            update_interval: 0,
+            ..Default::default()
+        };
+        let id = subscription.id;
+        candidate.subscriptions.push(subscription);
+        let reload = async |candidate| {
+            let (result, reply) = tokio::sync::oneshot::channel();
+            commands
+                .send(ControlCommand::ReloadConfig {
+                    request_id: 1,
+                    config: Box::new(candidate),
+                    diagnostics: Vec::new(),
+                    sources: None,
+                    expected_group_revision: None,
+                    result,
+                })
+                .await
+                .unwrap();
+            let reply = reply.await.unwrap();
+            assert!(
+                matches!(reply.outcome, ReloadOutcome::Committed { .. }),
+                "{:?}",
+                reply.outcome
+            );
+            assert_eq!(reply.authorized.len(), 1);
+            assert_eq!(reply.authorized[0].subscription.id, id);
+            reply.authorized[0].revision
+        };
+        let previous = reload(candidate.clone()).await;
+        candidate.subscriptions[0].update_interval = 60;
+        let current = reload(candidate).await;
+        assert_ne!(previous, current);
+        assert_eq!(config.read().await.subscriptions[0].update_interval, 60);
+
+        let node = canonical_socks5("embedded-node", "127.0.0.1", 1080, Some(id));
+        let merge = |revision| {
+            let (result, reply) = tokio::sync::oneshot::channel();
+            (
+                ControlCommand::MergeSubscription {
+                    subscription_id: id,
+                    revision,
+                    nodes: vec![node.clone()],
+                    diagnostics: Vec::new(),
+                    result,
+                },
+                reply,
+            )
+        };
+        for revision in [previous, current] {
+            let (command, reply) = merge(revision);
+            commands.send(command).await.unwrap();
+            let accepted = revision == current;
+            assert_eq!(reply.await.unwrap().outcome.accepted(), accepted);
+            assert_eq!(
+                config.read().await.nodes.iter().any(|n| n.id == node.id),
+                accepted
+            );
+        }
+        let permit = commands.reserve().await.unwrap();
+        endpoints.close();
+        let (command, reply) = merge(current);
+        permit.send(command);
+        assert_eq!(reply.await.unwrap().outcome, ReloadOutcome::Rejected);
+        owner.run().await.unwrap();
+    })
+    .await
+    .expect("embedded packet control must publish and close");
+}
+
+#[tokio::test]
+async fn embedded_packet_startup_reuses_initialized_flags() {
+    let (mut plane, _health) = local_plane().await;
+    let backend = plane.policy_backend_handle();
+    let flags = plane.ensure_datapath_flags_coordinator().unwrap();
+    flags.initialize(false, false).await.unwrap();
+    let writes = backend.read().await.datapath_flags_write_log();
+    let (endpoints, owner) =
+        PacketEndpoints::new(plane, vec![scope(&MemoryBudget::new(32 << 20))], 1)
+            .await
+            .unwrap();
+    assert_eq!(backend.read().await.datapath_flags_write_log(), writes);
+    endpoints.close();
+    owner.run().await.unwrap();
+}
+
 #[tokio::test]
 async fn configured_packet_reload_authorizes_subscription_workers() {
     use crate::control::{ControlCommand, commands::ReloadOutcome};

@@ -12,16 +12,27 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{ApiError, ErrorCode, NativeState, config, parse_query, types::RequestId};
+use super::{
+    ApiError, ErrorCode, NativeState, config, parse_query,
+    types::{RequestId, WriteRefusal},
+};
 
 /// One year, the contract's ceiling for `update_interval`.
 const MAX_UPDATE_INTERVAL: u64 = 365 * 24 * 60 * 60;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct NodeCreate {
-    pub(super) name: String,
-    pub(super) link: String,
+struct NodeCreate {
+    name: String,
+    #[serde(default, deserialize_with = "super::body::present")]
+    link: Option<String>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    hops: Option<Vec<String>>,
+}
+
+pub(super) enum NodeSource {
+    Link(String),
+    Hops(Vec<String>),
 }
 
 #[derive(Deserialize)]
@@ -45,23 +56,97 @@ impl ProviderCreate {
     }
 }
 
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderPatch {
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) name: Option<String>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) user_agent: Option<Option<String>>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) update_interval: Option<u64>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    pub(super) cache: Option<bool>,
+}
+
+fn provider_field_error(message: &'static str, field: &str) -> ApiError {
+    invalid_value(message, json!({"resource":"/providers", "field":field}))
+}
+
+fn validate_provider_options(
+    name: Option<&str>,
+    user_agent: Option<&str>,
+    interval: Option<u64>,
+    url: Option<&str>,
+    cache: Option<bool>,
+    caches: bool,
+) -> Result<(), ApiError> {
+    if name.is_some_and(|name| {
+        name.trim().is_empty()
+            || !(1..=64).contains(&name.chars().count())
+            || name.chars().any(char::is_control)
+    }) {
+        return Err(provider_field_error(
+            "Provider name must be 1 to 64 characters without control characters",
+            "name",
+        ));
+    }
+    if interval.is_some_and(|seconds| seconds > MAX_UPDATE_INTERVAL) {
+        return Err(provider_field_error(
+            "Provider update interval must be at most one year in seconds",
+            "update_interval",
+        ));
+    }
+    if user_agent.is_some_and(|agent| {
+        !(1..=256).contains(&agent.len())
+            || !agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    }) {
+        return Err(provider_field_error(
+            "Provider user agent must be 1 to 256 printable ASCII characters",
+            "user_agent",
+        ));
+    }
+    if let Some(url) = url {
+        if !(1..=4096).contains(&url.chars().count()) {
+            return Err(provider_field_error(
+                "Provider URL must be 1 to 4096 characters",
+                "url",
+            ));
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || reqwest::Url::parse(url)
+                .ok()
+                .is_none_or(|parsed| parsed.host_str().is_none())
+        {
+            return Err(unsupported_value(
+                "Provider URL must be an HTTP(S) URL with a host",
+                json!({"resource":"/providers","field":"url"}),
+            ));
+        }
+    }
+    if cache.is_some() && !caches {
+        return Err(unsupported_value(
+            "Provider cache requires global.store_subscribe",
+            json!({"resource":"/providers","field":"cache"}),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) enum Action {
     CreateNode,
     CreateProvider,
-    Delete(Mutation),
-}
-
-pub(super) enum Mutation {
-    CreateNode(NodeCreate),
-    CreateProvider(ProviderCreate),
+    EditProvider(String),
     DeleteNode(String),
     DeleteProvider(String),
 }
 
-impl Mutation {
-    pub(super) fn deleting(&self) -> bool {
-        matches!(self, Self::DeleteNode(_) | Self::DeleteProvider(_))
-    }
+pub(super) enum Mutation {
+    CreateNode { name: String, source: NodeSource },
+    CreateProvider(ProviderCreate),
+    EditProvider { id: String, patch: ProviderPatch },
+    DeleteNode(String),
+    DeleteProvider(String),
 }
 
 pub(super) enum Completion {
@@ -69,6 +154,10 @@ pub(super) enum Completion {
         collection: &'static str,
         id: Uuid,
         value: serde_json::Value,
+    },
+    EditedProvider {
+        value: serde_json::Value,
+        nodes_cleared: bool,
     },
     Deleted(u8),
 }
@@ -86,6 +175,10 @@ impl Completion {
                 Json(value),
             )
                 .into_response(),
+            Self::EditedProvider {
+                value,
+                nodes_cleared,
+            } => Json(json!({"provider":value,"nodes_cleared":nodes_cleared})).into_response(),
             Self::Deleted(deleted) => Json(json!({"deleted":deleted})).into_response(),
         }
     }
@@ -140,14 +233,18 @@ pub(super) fn conflict() -> ApiError {
     )
 }
 
-pub(super) fn referenced(groups: &[&String]) -> ApiError {
+pub(super) fn referenced(groups: &[&String], chains: &[uuid::Uuid]) -> ApiError {
+    let mut details = json!({"groups": groups});
+    if !chains.is_empty() {
+        details["chains"] = json!(chains);
+    }
     ApiError::new(
         StatusCode::CONFLICT,
         ErrorCode::StateConflict,
-        "Groups still name this node as their final outbound",
+        "The node is still referenced by a group or proxy chain",
         None,
     )
-    .with_details(json!({"groups":groups}))
+    .with_details(details)
 }
 
 pub(super) fn activation_error(
@@ -187,21 +284,19 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
         StatusCode::NOT_FOUND => "capability",
         _ => "admission",
     };
-    if !matches!(
-        error.status,
+    let keep_status = match error.status {
         StatusCode::NOT_FOUND
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::CONFLICT
-            | StatusCode::PRECONDITION_FAILED
-    ) && (deleting
-        || !matches!(
-            error.status,
-            StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::BAD_REQUEST
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        ))
-    {
+        | StatusCode::SERVICE_UNAVAILABLE
+        | StatusCode::CONFLICT
+        | StatusCode::PRECONDITION_FAILED => true,
+        StatusCode::UNPROCESSABLE_ENTITY
+        | StatusCode::BAD_REQUEST
+        | StatusCode::PAYLOAD_TOO_LARGE
+        | StatusCode::UNSUPPORTED_MEDIA_TYPE => !deleting,
+        StatusCode::FORBIDDEN => !deleting && error.reason() != Some(WriteRefusal::UnsafePath),
+        _ => false,
+    };
+    if !keep_status {
         error.status = StatusCode::SERVICE_UNAVAILABLE;
         error.error.code = ErrorCode::TemporarilyUnavailable;
     }
@@ -221,7 +316,7 @@ pub(super) async fn mutate(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     state.observation.configuration.manage_admission()?;
-    let deleting = matches!(action, Action::Delete(_));
+    let deleting = matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
     parse_query(request.uri(), &[], id)?;
     if !deleting {
         config::json_type(&request)?;
@@ -232,7 +327,23 @@ pub(super) async fn mutate(
     }
     let result = async {
         let mutation = match action {
-            Action::Delete(mutation) => mutation,
+            Action::DeleteNode(id) => Mutation::DeleteNode(id),
+            Action::DeleteProvider(id) => Mutation::DeleteProvider(id),
+            Action::EditProvider(id) => {
+                let patch: ProviderPatch = super::body::decode(&body, invalid)?;
+                if patch == ProviderPatch::default() {
+                    return Err(invalid());
+                }
+                validate_provider_options(
+                    patch.name.as_deref(),
+                    patch.user_agent.as_ref().and_then(Option::as_deref),
+                    patch.update_interval,
+                    None,
+                    patch.cache,
+                    state.observation.providers.caches(),
+                )?;
+                Mutation::EditProvider { id, patch }
+            }
             Action::CreateNode => {
                 let input: NodeCreate = super::body::decode(&body, invalid)?;
                 if !(1..=64).contains(&input.name.chars().count()) {
@@ -241,74 +352,61 @@ pub(super) async fn mutate(
                         json!({"resource":"/nodes","field":"name"}),
                     ));
                 }
-                if !(1..=8192).contains(&input.link.chars().count()) {
-                    return Err(invalid_value(
-                        "Node share link must be 1 to 8192 characters",
-                        json!({"resource":"/nodes","field":"link"}),
-                    ));
+                let source = match (input.link, input.hops) {
+                    (Some(link), None) => {
+                        if !(1..=8192).contains(&link.chars().count()) {
+                            return Err(invalid_value(
+                                "Node share link must be 1 to 8192 characters",
+                                json!({"resource":"/nodes","field":"link"}),
+                            ));
+                        }
+                        NodeSource::Link(link)
+                    }
+                    (None, Some(hops)) => {
+                        if !(2..=honk_config::node::MAX_CHAIN_HOPS).contains(&hops.len())
+                            || hops.iter().any(String::is_empty)
+                        {
+                            return Err(invalid_value(
+                                "A proxy chain must have two to four nonempty hops",
+                                json!({"resource":"/nodes","field":"hops"}),
+                            ));
+                        }
+                        NodeSource::Hops(hops)
+                    }
+                    (None, None) => {
+                        return Err(invalid_value(
+                            "A share link or chain hops are required",
+                            json!({"field":"link","kind":"missing"}),
+                        ));
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(invalid_value(
+                            "Specify exactly one of link and hops",
+                            json!({"fields":["link","hops"]}),
+                        ));
+                    }
+                };
+                Mutation::CreateNode {
+                    name: input.name,
+                    source,
                 }
-                Mutation::CreateNode(input)
             }
             Action::CreateProvider => {
                 let input: ProviderCreate = super::body::decode(&body, invalid)?;
-                let rejected = |message, field: &str| {
-                    Err(invalid_value(
-                        message,
-                        json!({"resource":"/providers","field":field}),
-                    ))
-                };
                 if input.kind != "subscription" {
                     return Err(invalid_value(
                         "Provider kind must be subscription",
                         json!({"resource":"/providers","field":"kind","allowed":["subscription"]}),
                     ));
                 }
-                // The writer quotes any other name it can hold, and rejects the rest.
-                if !(1..=64).contains(&input.name.chars().count())
-                    || input.name.chars().any(char::is_control)
-                {
-                    return rejected(
-                        "Provider name must be 1 to 64 characters without control characters",
-                        "name",
-                    );
-                }
-                if !(1..=4096).contains(&input.url.chars().count()) {
-                    return rejected("Provider URL must be 1 to 4096 characters", "url");
-                }
-                if !(input.url.starts_with("http://") || input.url.starts_with("https://"))
-                    || reqwest::Url::parse(&input.url)
-                        .ok()
-                        .is_none_or(|url| url.host_str().is_none())
-                {
-                    return Err(unsupported_value(
-                        "Provider URL must be an HTTP(S) URL with a host",
-                        json!({"resource":"/providers","field":"url"}),
-                    ));
-                }
-                if input
-                    .update_interval
-                    .is_some_and(|seconds| seconds > MAX_UPDATE_INTERVAL)
-                {
-                    return rejected(
-                        "Provider update interval must be at most one year in seconds",
-                        "update_interval",
-                    );
-                }
-                if input.user_agent.as_ref().is_some_and(|agent| {
-                    !(1..=256).contains(&agent.len())
-                        || !agent.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-                }) {
-                    return rejected(
-                        "Provider user agent must be 1 to 256 printable ASCII characters",
-                        "user_agent",
-                    );
-                }
-                if input.cache.is_some() && !state.observation.providers.caches() {
-                    return Err(unsupported_value(
-                        "Provider cache requires global.store_subscribe",
-                        json!({"resource":"/providers","field":"cache"}),
-                    ));
-                }
+                validate_provider_options(
+                    Some(&input.name),
+                    input.user_agent.as_deref(),
+                    input.update_interval,
+                    Some(&input.url),
+                    input.cache,
+                    state.observation.providers.caches(),
+                )?;
                 Mutation::CreateProvider(input)
             }
         };

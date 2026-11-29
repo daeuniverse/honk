@@ -16,6 +16,15 @@ pub(crate) struct CatalogIdentity {
     pub(crate) groups: HashMap<String, String>,
 }
 
+impl CatalogIdentity {
+    pub(crate) fn group_name(&self, group_id: &str) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|(_, id)| id.as_str() == group_id)
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 pub(crate) struct Catalog {
     identity: RwLock<Arc<CatalogIdentity>>,
 }
@@ -144,6 +153,7 @@ fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
                 filters,
                 group.default,
                 group.final_outbound,
+                group.exit,
                 check_url(group),
                 group.check_interval,
                 tolerance(group),

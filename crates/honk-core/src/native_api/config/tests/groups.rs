@@ -1,6 +1,6 @@
 use super::*;
 
-fn patch(
+pub(super) fn patch(
     fixture: &Fixture,
     group: &Value,
     revision: &str,
@@ -191,8 +191,9 @@ async fn group_config_document_carries_the_etag_that_patch_compares() {
     let document: Value = document.json().await.unwrap();
     assert_eq!(
         document,
-        json!({"policy": detail["policy"], "config": detail["config"]})
+        json!({"name": detail["name"], "policy": detail["policy"], "config": detail["config"]})
     );
+    assert_eq!(document["config"].get("exit"), Some(&Value::Null));
     let body = json!([{"op":"replace","path":"/config/final_outbound","value":"block"}]);
     let legacy = fixture
         .request(Method::PATCH, &path)
@@ -670,4 +671,344 @@ async fn groups_list_in_declaration_order() {
         .map(|group| group["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["zeta", "mid", "alpha"]);
+}
+
+async fn named_group(fixture: &Fixture, name: &str) -> Value {
+    let rows = fixture.get("/api/v1/groups").await;
+    let id = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == name)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    fixture.get(&format!("/api/v1/groups/{id}")).await
+}
+
+async fn group_edit(fixture: &Fixture, group: &Value, body: Value) -> Response {
+    patch(
+        fixture,
+        group,
+        group["config_revision"].as_str().unwrap(),
+        &body,
+    )
+    .send()
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn static_member_ids_round_trip_duplicate_names_and_subgroups() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = origin.local_addr().unwrap();
+    let feed = tokio::spawn(async move {
+        let (mut s, _) = origin.accept().await.unwrap();
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(s.read_u8().await.unwrap());
+        }
+        let body = "socks5://127.0.0.1:11301#shared\nsocks5://127.0.0.1:11302#ambiguous\nsocks5://127.0.0.1:11303#ambiguous";
+        s.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    });
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        files.insert("editable.dae", format!("node {{\n shared: 'socks5://127.0.0.1:11300'\n anchor: 'socks5://127.0.0.1:11304'\n}}\nsubscription {{ feed: 'http://{address}/nodes' {{\n route: direct\n interval: 0s\n }} }}\ngroup {{\n Child {{ filter: name('anchor') }}\n Other|Child {{ filter: name('anchor') }}\n G {{\n  filter: subtag('feed') # keep\n  filter: name(regex: '^anchor$')\n  default: anchor\n }}\n}}\n"));
+    }).await;
+    timeout(WAIT, feed).await.unwrap().unwrap();
+    reload(&fixture).await;
+    let id = |port| {
+        honk_config::node::Node::from_share_link(&format!("socks5://127.0.0.1:{port}"))
+            .unwrap()
+            .id
+            .to_string()
+    };
+    let (inline, provider, ambiguous, anchor) = (id(11300), id(11301), id(11302), id(11304));
+    let direct = Config::builtin_direct_node().id.to_string();
+    let block = Config::builtin_block_node().id.to_string();
+    let g = named_group(&fixture, "G").await;
+    let child = named_group(&fixture, "Child").await["id"].take();
+    let unrepresentable = named_group(&fixture, "Other|Child").await["id"].take();
+    let ids = g["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(g["config"]["member_ids"], json!(ids));
+    assert_eq!(g["config"]["default_member_id"], anchor);
+    assert!(ids.contains(&json!(provider)) && ids.contains(&json!(ambiguous)));
+    for field in ["name", "member_ids"] {
+        assert!(
+            g["capabilities"]["mutable_config"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(field))
+        );
+    }
+    let set = |ids: Value| json!({"op":"replace","path":"/config/member_ids","value":ids});
+    let change_default =
+        |id: Value| json!({"op":"replace","path":"/config/default_member_id","value":id});
+    let original = disk(fixture.directory.path());
+    for ops in [
+        json!([set(json!([ambiguous, anchor]))]),
+        json!([set(json!([]))]),
+        json!([set(Value::Null)]),
+        json!([{"op":"remove","path":"/config/member_ids"}]),
+        json!([set(json!([direct, direct]))]),
+        json!([set(json!([g["id"]]))]),
+        json!([set(json!([uuid::Uuid::nil()]))]),
+        json!([set(json!([unrepresentable, anchor]))]),
+        json!([set(json!([child, direct]))]),
+    ] {
+        error(
+            group_edit(&fixture, &g, ops).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        )
+        .await;
+        assert_eq!(disk(fixture.directory.path()), original);
+    }
+    let requested = json!([child, block, provider, inline, direct]);
+    let operation = accepted(group_edit(&fixture, &g, json!([
+        {"op":"test","path":"/name","value":"G"}, {"op":"test","path":"/config/member_ids","value":ids},
+        change_default(json!(direct)), set(requested.clone()), {"op":"replace","path":"/name","value":"Static"}
+    ])).await).await;
+    let done = fixture.terminal(&operation).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let g = named_group(&fixture, "Static").await;
+    assert_eq!(done["result"]["group_id"], g["id"]);
+    assert_eq!(g["config"]["default_member_id"], direct);
+    let set_of = |ids: &Value| {
+        ids.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(set_of(&g["config"]["member_ids"]), set_of(&requested));
+    let text = std::fs::read_to_string(fixture.path("editable.dae")).unwrap();
+    let filters: Vec<_> = text
+        .split(" Static {")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("filter: "))
+        .collect();
+    assert_eq!(
+        filters,
+        [
+            "group('Child') # keep",
+            "name('block')",
+            "subtag('feed') && name('shared')",
+            "!subtag(regex: '.+') && name('shared')",
+            "name('direct')"
+        ]
+    );
+    let done = accepted(
+        group_edit(
+            &fixture,
+            &g,
+            json!([set(json!([provider])), change_default(Value::Null)]),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(fixture.terminal(&done).await["status"], "succeeded");
+    let final_group = named_group(&fixture, "Static").await;
+    assert_eq!(final_group["config"]["member_ids"], json!([provider]));
+    assert_eq!(final_group["config"]["default_member_id"], Value::Null);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn group_rename_fences_all_sources_and_returns_reachable_id() {
+    fn setup(_: &Path, files: &mut HashMap<&'static str, String>) {
+        let main = files.get_mut("main.dae").unwrap();
+        main.push_str("group { Old { filter: name('direct') } } # Old stays\nrouting {\n dport(81) -> Old(must) # Old stays\n fallback: Old\n}\nassets {\n route: Old\n geodata { route: direct }\n ui { route: direct }\n}\n");
+        files.insert("editable.dae", "group {\r\n Old { filter: name('block') }\r\n Other {}\r\n Parent {\r\n  filter: group('Other|Old') # Old stays\r\n  default: 'Old'\r\n  final: Old\r\n }\r\n}\r\n".into());
+        files.insert("locked.dae", "subscription { feed: {\n url: 'http://127.0.0.1:1/Old'\n download_detour: Old\n } }\ndns { upstream { default: 'udp://127.0.0.1:53' -> Old } }\n".into());
+    }
+    let rename = |name: &str| json!([{"op":"test","path":"/name","value":"Old"},{"op":"replace","path":"/name","value":name}]);
+    for db in [false, true] {
+        let fixture = if db {
+            Fixture::new_db_custom(Access::Admin, setup).await
+        } else {
+            Fixture::new_custom(Access::Admin, false, setup).await
+        };
+        let old = named_group(&fixture, "Old").await;
+        for invalid in ["direct", "block", "routing", "Parent", "", "x\ny", SECRET] {
+            error(
+                group_edit(&fixture, &old, rename(invalid)).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_value",
+            )
+            .await;
+        }
+        let op = accepted(group_edit(&fixture, &old, rename("New")).await).await;
+        let done = fixture.terminal(&op).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        let id = done["result"]["group_id"].as_str().unwrap();
+        assert_ne!(old["id"], id);
+        let group = fixture.get(&format!("/api/v1/groups/{id}")).await;
+        assert_eq!(group["name"], "New");
+        assert_eq!(group["config_revision"], done["result"]["config_revision"]);
+        let parent = named_group(&fixture, "Parent").await;
+        assert_eq!(parent["config"]["default_member_id"], id);
+        assert_eq!(parent["config"]["final_outbound"], "New");
+        error(
+            fixture
+                .request(
+                    Method::GET,
+                    &format!("/api/v1/groups/{}", old["id"].as_str().unwrap()),
+                )
+                .send()
+                .await
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+        )
+        .await;
+        let active = fixture.active.read().await;
+        assert!(active.groups.iter().all(|g| g.name != "Old"));
+        assert_eq!(active.groups.iter().filter(|g| g.name == "New").count(), 2);
+        assert_eq!(active.routing.default_outbound, "New");
+        assert_eq!(active.routing.rules[0].outbound.as_str(), "New");
+        assert!(active.routing.rules[0].must);
+        assert_eq!(active.assets.route, "New");
+        assert_eq!(active.subscriptions[0].download_detour, "New");
+        assert_eq!(active.dns.upstream[0].outbound.as_deref(), Some("New"));
+        drop(active);
+        let expected = [
+            (
+                "main.dae",
+                fixture.originals["main.dae"]
+                    .replace(" Old {", " New {")
+                    .replace("-> Old(must)", "-> New(must)")
+                    .replace("fallback: Old", "fallback: New")
+                    .replace("route: Old", "route: New"),
+            ),
+            (
+                "editable.dae",
+                fixture.originals["editable.dae"]
+                    .replace(" Old {", " New {")
+                    .replace("Other|Old", "Other|New")
+                    .replace("default: 'Old'", "default: 'New'")
+                    .replace("final: Old", "final: New"),
+            ),
+            (
+                "locked.dae",
+                fixture.originals["locked.dae"]
+                    .replace("download_detour: Old", "download_detour: New")
+                    .replace("-> Old", "-> New"),
+            ),
+        ];
+        if let Some(store) = &fixture.database {
+            assert_eq!(store.cached_head(), Some((2, Some(1))));
+            let loaded = store.load(&HashMap::new(), &mut Vec::new()).unwrap();
+            for (file, text) in expected {
+                let source = loaded
+                    .sources
+                    .iter()
+                    .find(|s| s.path.ends_with(file))
+                    .unwrap();
+                assert_eq!(source.content.as_ref(), text);
+                assert_eq!(
+                    std::fs::read_to_string(fixture.path("etc").join(file)).unwrap(),
+                    fixture.originals[file]
+                );
+            }
+        } else {
+            for (file, text) in expected {
+                assert_eq!(std::fs::read_to_string(fixture.path(file)).unwrap(), text);
+            }
+        }
+        fixture.shutdown().await;
+    }
+
+    let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
+        setup(root, files);
+        files
+            .get_mut("locked.dae")
+            .unwrap()
+            .push_str("experimental { clash_api { secret: 'short' } }\n");
+    })
+    .await;
+    let old = named_group(&fixture, "Old").await;
+    let original = disk(fixture.directory.path());
+    let denied = error(
+        group_edit(&fixture, &old, rename("New")).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    assert_eq!(
+        denied["error"]["details"]["reason"],
+        "listener_secret_source"
+    );
+    assert_eq!(disk(fixture.directory.path()), original);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+
+    let fixture = Fixture::new_custom(Access::Admin, false, |root, files| {
+        setup(root, files);
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace(" geodata { route: direct }\n", "");
+    })
+    .await;
+    let old = named_group(&fixture, "Old").await;
+    let original = disk(fixture.directory.path());
+    error(
+        group_edit(&fixture, &old, rename("New")).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unsupported_value",
+    )
+    .await;
+    assert_eq!(disk(fixture.directory.path()), original);
+    fixture.shutdown().await;
+
+    let fixture = Fixture::new_custom(Access::Admin, false, setup).await;
+    let old = named_group(&fixture, "Old").await;
+    let service = Arc::clone(&fixture.service);
+    let second = fixture.path("editable.dae");
+    *fixture.service.before_replace.lock() = Some(Box::new(move || {
+        *service.before_replace.lock() = Some(Box::new(move || {
+            std::fs::write(second, "# concurrent editor\n").unwrap()
+        }));
+    }));
+    let partial = group_edit(&fixture, &old, rename("New")).await;
+    assert!(partial.headers().get("retry-after").is_none());
+    let partial = error(
+        partial,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+    )
+    .await;
+    assert_eq!(
+        partial["error"]["details"],
+        json!({"stage":"partial_replace","written":true,"committed":false})
+    );
+    assert!(
+        std::fs::read_to_string(fixture.path("main.dae"))
+            .unwrap()
+            .contains("fallback: New")
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("editable.dae")).unwrap(),
+        "# concurrent editor\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.path("locked.dae")).unwrap(),
+        fixture.originals["locked.dae"]
+    );
+    assert_eq!(named_group(&fixture, "Old").await["id"], old["id"]);
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
 }

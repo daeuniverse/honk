@@ -91,7 +91,7 @@ impl Worker {
         &mut self,
         id: &str,
         request: ActivationRequest,
-        group: Option<&str>,
+        group: Option<(&crate::observe::catalog::Catalog, &str)>,
         committed: Committed,
     ) {
         self.begin_record(&committed);
@@ -122,6 +122,11 @@ impl Worker {
                 self.failed(id, code, message, Some(details));
                 return;
             }
+        };
+        let _publication = if group.is_some() {
+            Some(self.active.read().await)
+        } else {
+            None
         };
         self.publish_operation(id, completion, group, Some(stored));
     }
@@ -180,7 +185,7 @@ impl Worker {
         &self,
         id: &str,
         completion: ActivationCompletion,
-        group: Option<&str>,
+        group: Option<(&crate::observe::catalog::Catalog, &str)>,
         // Whether the store holds the change; `None` for a plain reload.
         written: Option<bool>,
     ) {
@@ -191,8 +196,11 @@ impl Worker {
                 self.failed(id, code, message, Some(details));
             }
             Ok(outcome) => {
-                let result = if let Some(group_id) = group {
-                    let Some(config_revision) = self.service.sources.revision() else {
+                let result = if let Some((catalog, name)) = group {
+                    let identity = catalog.snapshot();
+                    let (Some(config_revision), Some(group_id)) =
+                        (self.service.sources.revision(), identity.groups.get(name))
+                    else {
                         self.failed(
                             id,
                             "source_authority_lost",

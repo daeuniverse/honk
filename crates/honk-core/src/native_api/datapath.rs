@@ -32,6 +32,24 @@ struct RoutingSummary {
     epoch: Option<String>,
 }
 
+impl RoutingSummary {
+    fn observed(observation: &DatapathObservation, instance: &str) -> Self {
+        Self {
+            state: match observation.routing {
+                DatapathCheck::Verified => "published",
+                DatapathCheck::Absent => "not_published",
+                DatapathCheck::Error => "error",
+                DatapathCheck::Unknown => "unknown",
+            },
+            generation_id: observation
+                .routing_generation
+                .filter(|_| observation.routing == DatapathCheck::Verified)
+                .map(|generation| format!("{instance}:datapath:{generation}")),
+            epoch: None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Datapath {
     observed_at: String,
@@ -40,8 +58,8 @@ struct Datapath {
     visibility: &'static str,
     ebpf: Option<EbpfDetail>,
     errors: Vec<SafeError>,
-    #[serde(rename = "x-honk", skip_serializing_if = "Option::is_none")]
-    extension: Option<Value>,
+    #[serde(rename = "x-honk", skip_serializing_if = "serde_json::Map::is_empty")]
+    extension: serde_json::Map<String, Value>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the
@@ -120,101 +138,115 @@ pub(super) fn summary(
     instance: &str,
     healthy: bool,
 ) -> DatapathSummary {
-    let kind = match observation.kind {
-        DatapathKind::Real => "ebpf",
-        DatapathKind::Mock => "mock",
-        DatapathKind::PacketUserspace => "userspace",
-        DatapathKind::Unknown => "unknown",
-    };
-    if observation.kind != DatapathKind::Real {
-        return DatapathSummary {
-            kind,
-            state: if observation.kind == DatapathKind::Mock {
-                "disabled"
-            } else {
-                "unknown"
-            },
+    match observation.kind {
+        DatapathKind::Mock => DatapathSummary {
+            kind: "mock",
+            state: "disabled",
             visibility: "none",
             ebpf: None,
-        };
-    }
-    let verified = healthy
-        && observation.programs == DatapathCheck::Verified
-        && observation.hooks == DatapathCheck::Verified
-        && observation.routing == DatapathCheck::Verified
-        && observation.routing_generation.is_some()
-        && observation.admission == Some(true)
-        && observation.listeners_published == Some(true)
-        && observation.conn_state_capacity.is_some()
-        && observation.errors.is_empty();
-    let state = if !healthy || !observation.errors.is_empty() {
-        "degraded"
-    } else if observation.programs == DatapathCheck::Absent
-        || observation.hooks == DatapathCheck::Absent
-    {
-        "detached"
-    } else if observation.admission == Some(false) {
-        "disabled"
-    } else if verified {
-        "active"
-    } else {
-        "unknown"
-    };
-    DatapathSummary {
-        kind,
-        state,
-        visibility: "partial",
-        ebpf: Some(EbpfSummary {
-            backend: "real",
-            programs: match observation.programs {
-                DatapathCheck::Verified => "loaded",
-                DatapathCheck::Absent => "not_loaded",
-                DatapathCheck::Error => "error",
-                DatapathCheck::Unknown => "unknown",
-            },
-            hooks: match observation.hooks {
-                DatapathCheck::Verified => "attached",
-                DatapathCheck::Absent => "detached",
-                _ if observation
-                    .attachments
-                    .iter()
-                    .any(|attachment| attachment.state == DatapathCheck::Absent) =>
-                {
-                    "partially_attached"
-                }
-                _ => "unknown",
-            },
-            routing: RoutingSummary {
-                state: match observation.routing {
-                    DatapathCheck::Verified => "published",
-                    DatapathCheck::Absent => "not_published",
-                    DatapathCheck::Error => "error",
-                    DatapathCheck::Unknown => "unknown",
-                },
-                generation_id: observation
-                    .routing_generation
-                    .filter(|_| observation.routing == DatapathCheck::Verified)
-                    .map(|generation| format!("{instance}:datapath:{generation}")),
-                epoch: None,
-            },
-            health: if verified {
-                "healthy"
-            } else if state == "degraded" {
+        },
+        DatapathKind::Unknown => DatapathSummary {
+            kind: "unknown",
+            state: "unknown",
+            visibility: "none",
+            ebpf: None,
+        },
+        DatapathKind::PacketUserspace => {
+            let state = if !healthy || !observation.errors.is_empty() {
                 "degraded"
+            } else if observation.admission == Some(false) {
+                "disabled"
+            } else if observation.admission == Some(true)
+                && observation.routing == DatapathCheck::Verified
+                && observation.routing_generation.is_some()
+            {
+                "active"
             } else {
                 "unknown"
-            },
-            last_error: observation
-                .errors
-                .last()
-                .map(|error| safe_error(*error).code),
-            checked_at: timestamp(observation.checked_at),
-        }),
+            };
+            DatapathSummary {
+                kind: "userspace",
+                state,
+                visibility: "partial",
+                ebpf: None,
+            }
+        }
+        DatapathKind::Real => {
+            let verified = healthy
+                && observation.programs == DatapathCheck::Verified
+                && observation.hooks == DatapathCheck::Verified
+                && observation.routing == DatapathCheck::Verified
+                && observation.routing_generation.is_some()
+                && observation.admission == Some(true)
+                && observation.listeners_published == Some(true)
+                && observation.conn_state_capacity.is_some()
+                && observation.errors.is_empty();
+            let state = if !healthy || !observation.errors.is_empty() {
+                "degraded"
+            } else if observation.programs == DatapathCheck::Absent
+                || observation.hooks == DatapathCheck::Absent
+            {
+                "detached"
+            } else if observation.admission == Some(false) {
+                "disabled"
+            } else if verified {
+                "active"
+            } else {
+                "unknown"
+            };
+            DatapathSummary {
+                kind: "ebpf",
+                state,
+                visibility: "partial",
+                ebpf: Some(EbpfSummary {
+                    backend: "real",
+                    programs: match observation.programs {
+                        DatapathCheck::Verified => "loaded",
+                        DatapathCheck::Absent => "not_loaded",
+                        DatapathCheck::Error => "error",
+                        DatapathCheck::Unknown => "unknown",
+                    },
+                    hooks: match observation.hooks {
+                        DatapathCheck::Verified => "attached",
+                        DatapathCheck::Absent => "detached",
+                        _ if observation
+                            .attachments
+                            .iter()
+                            .any(|attachment| attachment.state == DatapathCheck::Absent) =>
+                        {
+                            "partially_attached"
+                        }
+                        _ => "unknown",
+                    },
+                    routing: RoutingSummary::observed(observation, instance),
+                    health: if verified {
+                        "healthy"
+                    } else if state == "degraded" {
+                        "degraded"
+                    } else {
+                        "unknown"
+                    },
+                    last_error: observation
+                        .errors
+                        .last()
+                        .map(|error| safe_error(*error).code),
+                    checked_at: timestamp(observation.checked_at),
+                }),
+            }
+        }
     }
 }
 
 fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full: bool) -> Datapath {
     let summary = summary(&observation, instance, healthy);
+    let mut extension = serde_json::Map::new();
+    if observation.kind == DatapathKind::PacketUserspace {
+        let routing = RoutingSummary::observed(&observation, instance);
+        extension.insert(
+            "routing".into(),
+            json!({"state": routing.state, "generation_id": routing.generation_id}),
+        );
+    }
     Datapath {
         observed_at: timestamp(SystemTime::now()),
         kind: summary.kind,
@@ -262,7 +294,7 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
             }),
         }),
         errors: observation.errors.into_iter().map(safe_error).collect(),
-        extension: None,
+        extension,
     }
 }
 
@@ -281,7 +313,9 @@ pub(super) async fn get(
         )
     };
     let mut datapath = detail(observation, &state.instance_id, healthy, full);
-    datapath.extension = Some(json!({"xdp": state.stats.xdp_json(full)}));
+    datapath
+        .extension
+        .insert("xdp".into(), state.stats.xdp_json(full));
     Ok(Json(datapath).into_response())
 }
 
@@ -309,6 +343,22 @@ mod tests {
         assert_eq!(body["visibility"], "none");
         assert!(body["ebpf"].is_null());
         assert!(backend.datapath_ready);
+    }
+
+    #[test]
+    fn userspace_routing_error_retains_degradation_without_a_stale_generation() {
+        let mut observation = DatapathObservation::unknown(DatapathKind::PacketUserspace);
+        observation.admission = Some(false);
+        observation.routing = DatapathCheck::Error;
+        observation.routing_generation = Some(9);
+        observation.record_error(DatapathObservationError::Routing);
+        let body = serde_json::to_value(detail(observation, "instance", true, true)).unwrap();
+        assert_eq!(body["state"], "degraded");
+        assert_eq!(body["errors"][0]["code"], "routing_observation_failed");
+        assert_eq!(
+            body["x-honk"]["routing"],
+            json!({"state":"error", "generation_id":null})
+        );
     }
 
     #[test]

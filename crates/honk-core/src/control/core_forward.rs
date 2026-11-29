@@ -5,7 +5,7 @@
 
 use super::ControlPlane;
 use super::connection::{
-    handoff::mode_decision,
+    handoff::{ModeDecision, mode_decision},
     routing::{PacketRoutingSnapshot, RoutingDecision},
 };
 pub use super::packet_endpoint::EndpointAdmission;
@@ -22,7 +22,7 @@ use honk_datapath::{
         CoreForward, ForwardError, Ingress, MarkProvenance, Packet, Prepared, Route, RouteQuery,
     },
 };
-use honk_ebpf_common::DomainRouting;
+use honk_ebpf_common::{DomainRouting, OutboundIndex};
 use honk_netstack::{MemoryBudget, MemoryReservation, transit::TransitError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -168,18 +168,21 @@ fn route_action<'a>(
 }
 
 fn disposition(
-    outbound: &str,
+    builtin: Option<OutboundIndex>,
     must: bool,
     marked: bool,
     query: RouteQuery,
     execution: Execution,
     retained: bool,
 ) -> Disposition {
-    if outbound == "block" {
+    if builtin == Some(OutboundIndex::Block) {
         return Disposition::Drop;
     }
     let dns = query.ports.is_some_and(|ports| ports.1 == 53);
-    if outbound == "direct" && !marked && (execution == Execution::RoutedOnly || !dns || must) {
+    if builtin == Some(OutboundIndex::Direct)
+        && !marked
+        && (execution == Execution::RoutedOnly || !dns || must)
+    {
         return Disposition::Core;
     }
     if execution == Execution::MixedEndpoints && matches!(query.protocol, 6 | 17) {
@@ -250,11 +253,21 @@ struct Registration {
     healthy: Arc<std::sync::atomic::AtomicBool>,
     execution: Execution,
     mode_state: Option<crate::mode::SharedModeState>,
+    datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
     group_manager: crate::group::SharedGroupManager,
     runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     projection: Arc<RoutingProjection>,
     #[cfg(feature = "native-api")]
     native: Option<Arc<crate::observe::Observation>>,
+}
+
+impl Registration {
+    pub(super) fn mode_state(&self) -> Option<&crate::mode::SharedModeState> {
+        self.datapath_flags
+            .get()
+            .map(crate::mode::DatapathFlagsHandle::mode_state)
+            .or(self.mode_state.as_ref())
+    }
 }
 
 impl RoutingAuthority {
@@ -347,7 +360,9 @@ impl RoutingAuthority {
             group_manager: self.0.group_manager.read().clone(),
             runtime: self.0.runtime_registry.read().clone(),
             #[cfg(feature = "native-api")]
-            native,
+            generation: routing_generation,
+            #[cfg(feature = "native-api")]
+            catalog: native.map(|(_, catalog)| catalog),
         }
     }
 }
@@ -403,6 +418,7 @@ impl ControlPlane {
             shutdown: Arc::clone(&self.shutdown_requested),
             healthy: Arc::clone(&self.datapath_healthy),
             mode_state: self.mode_state.clone(),
+            datapath_flags: Arc::clone(&self.datapath_flags),
             group_manager: self.group_manager.clone(),
             runtime_registry: self.runtime_registry.clone(),
             projection: self.dns_controller.routing_projection(),
@@ -705,7 +721,7 @@ impl RoutedCore {
         let Ok(_config) = self.authority.0.config.try_read() else {
             return Ok(CachedDecision::Cold);
         };
-        let mode = match &self.authority.0.mode_state {
+        let mode = match self.authority.0.mode_state() {
             Some(state) => match state.try_read() {
                 Some(mode) => Some(mode),
                 None => return Ok(CachedDecision::Cold),
@@ -761,7 +777,7 @@ impl RoutedCore {
             &action.outbound
         };
         match disposition(
-            outbound,
+            ModeDecision::named_builtin(outbound),
             action.must,
             action.mark.is_some_and(|mark| mark != 0),
             query,
@@ -855,12 +871,7 @@ impl RoutedCore {
         let (generation, epoch, policy, selected, admission) = {
             let router = &*read.router;
             let config = &*read.config;
-            let mode_state = self
-                .authority
-                .0
-                .mode_state
-                .as_ref()
-                .map(|state| state.read());
+            let mode_state = self.authority.0.mode_state().map(|state| state.read());
             #[cfg(feature = "native-api")]
             let native = self.authority.0.native.as_ref().map(|native| {
                 (
@@ -902,11 +913,12 @@ impl RoutedCore {
                 action.outbound.clone(),
                 action.must,
             );
+            let builtin = mode.builtin_outbound();
             let marked = action.outbound == "direct"
-                && mode.name == "direct"
+                && builtin == Some(OutboundIndex::Direct)
                 && action.mark.is_some_and(|mark| mark != 0);
             let selected = disposition(
-                &mode.name,
+                builtin,
                 action.must,
                 marked,
                 packet.query(),
@@ -1281,12 +1293,7 @@ impl RoutedCore {
     ) -> io::Result<Option<T>> {
         self.check_policy(read)?;
         let router = &*read.router;
-        let mode = self
-            .authority
-            .0
-            .mode_state
-            .as_ref()
-            .map(|state| state.read());
+        let mode = self.authority.0.mode_state().map(|state| state.read());
         if self.firewall.epoch() != router.security_epoch() {
             self.firewall.revoke(router.security_epoch());
         }

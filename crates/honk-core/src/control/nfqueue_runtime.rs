@@ -460,7 +460,7 @@ impl ControlPlane {
         if fenced_now {
             let flags = self
                 .datapath_flags
-                .as_ref()
+                .get()
                 .ok_or_else(|| anyhow::anyhow!("datapath flags writer is not initialized"))?;
             flags.fence_nfqueue().await?;
             runtime.sequence_ready = false;
@@ -484,7 +484,7 @@ impl ControlPlane {
             .map_err(anyhow::Error::new)?;
         runtime.pending.open_admission();
         self.datapath_flags
-            .as_ref()
+            .get()
             .ok_or_else(|| anyhow::anyhow!("datapath flags writer is not initialized"))?
             .reopen_nfqueue()
             .await?;

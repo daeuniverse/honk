@@ -79,12 +79,16 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
         routed_outbound: None,
         #[cfg(feature = "native-api")]
         native_flow_id: None,
+        #[cfg(feature = "native-api")]
+        rule_traffic: None,
         rule: "Fallback".to_string(),
         rule_payload: String::new(),
         chains: vec!["direct".to_string()],
         upload: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         download: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         start_time: std::time::Instant::now(),
+        started_at: std::time::SystemTime::now(),
+        owner_uid: crate::connection_tracker::NO_UID.into(),
         domain: None,
         network: "tcp",
         process: None,

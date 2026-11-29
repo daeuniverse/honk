@@ -175,12 +175,11 @@ impl ControlPlaneHandle {
             outbound,
             must: true,
             mark: (handoff.mark != 0).then_some(handoff.mark),
-            matched_rule: None,
-            reroute_by_sniffed_domain: false,
             native_route: RouteTraceSlot::kernel(
                 #[cfg(feature = "native-api")]
                 record_route,
             ),
+            ..Default::default()
         };
         drop(backend);
         Ok(PacketRoutingSnapshot {
@@ -201,12 +200,12 @@ impl ControlPlaneHandle {
             group_manager: self.group_manager.read().clone(),
             runtime: self.runtime_registry.read().clone(),
             #[cfg(feature = "native-api")]
-            native: self.native.as_ref().map(|native| {
-                (
-                    self.diagnostics.read().generation,
-                    native.catalog.snapshot(),
-                )
-            }),
+            generation: self
+                .native
+                .as_ref()
+                .map_or(0, |_| self.diagnostics.read().generation),
+            #[cfg(feature = "native-api")]
+            catalog: self.native.as_ref().map(|native| native.catalog.snapshot()),
         })
     }
 
@@ -497,9 +496,10 @@ impl ControlPlaneHandle {
                     );
                 }
                 if original_dst.port() == 53
-                    && !pinned_route
-                        .as_ref()
-                        .is_some_and(|route| route.decision.must || route.mode.name == "block")
+                    && !pinned_route.as_ref().is_some_and(|route| {
+                        route.decision.must
+                            || route.mode.builtin_outbound() == Some(OutboundIndex::Block)
+                    })
                     && !handoff
                         .as_ref()
                         .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8)
@@ -539,7 +539,7 @@ impl ControlPlaneHandle {
                     #[cfg(feature = "native-api")]
                     {
                         observation.pin_dial_mode(if let Some(snapshot) = &pinned_route {
-                            snapshot.native.as_ref().map(|(generation, _)| *generation)
+                            snapshot.catalog.as_ref().map(|_| snapshot.generation)
                         } else {
                             observation
                                 .is_recording()
@@ -632,47 +632,67 @@ impl ControlPlaneHandle {
                 #[cfg(feature = "native-api")]
                 let mut pinned_native = pinned_route
                     .as_ref()
-                    .and_then(|snapshot| snapshot.native.clone());
+                    .and_then(PacketRoutingSnapshot::native);
                 let mut admitted_mode = None;
                 let mut _routing_memory = None;
-                let (mut route, pinned_generation) = if let Some(mut snapshot) = pinned_route {
-                    if !flow.is_kernel() {
-                        self.route_packet_with_sniffed(
-                            &mut snapshot,
-                            dial_mode,
-                            &conn_info,
-                            domain_verified,
-                            #[cfg(feature = "native-api")]
-                            (observation.is_recording(), flow.packet_memory_budget()),
+                #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
+                let (mut route, rule_generation, pinned_generation) =
+                    if let Some(mut snapshot) = pinned_route {
+                        if !flow.is_kernel() {
+                            self.route_packet_with_sniffed(
+                                &mut snapshot,
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                #[cfg(feature = "native-api")]
+                                (observation.is_recording(), flow.packet_memory_budget()),
+                            )
+                            .await?;
+                        }
+                        #[cfg(feature = "native-api")]
+                        let rule_generation = snapshot.generation;
+                        #[cfg(not(feature = "native-api"))]
+                        let rule_generation = 0u64;
+                        admitted_mode = Some(snapshot.mode);
+                        _routing_memory = snapshot.memory;
+                        (
+                            snapshot.decision,
+                            rule_generation,
+                            Some((snapshot.config, snapshot.group_manager, snapshot.runtime)),
                         )
-                        .await?;
-                    }
-                    admitted_mode = Some(snapshot.mode);
-                    _routing_memory = snapshot.memory;
-                    (
-                        snapshot.decision,
-                        Some((snapshot.config, snapshot.group_manager, snapshot.runtime)),
-                    )
-                } else {
-                    (
-                        self.prepare_routing(
-                            dial_mode,
-                            &conn_info,
-                            domain_verified,
-                            handoff.as_ref(),
-                            None,
-                            #[cfg(feature = "native-api")]
-                            observation.is_recording(),
-                        )
-                        .await,
-                        None,
-                    )
-                };
+                    } else {
+                        #[cfg(feature = "native-api")]
+                        let (decision, rule_generation) = self
+                            .prepare_routing(
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                handoff.as_ref(),
+                                None,
+                                observation.is_recording(),
+                            )
+                            .await;
+                        #[cfg(not(feature = "native-api"))]
+                        let (decision, rule_generation) = (
+                            self.prepare_routing(
+                                dial_mode,
+                                &conn_info,
+                                domain_verified,
+                                handoff.as_ref(),
+                                None,
+                            )
+                            .await,
+                            0u64,
+                        );
+                        (decision, rule_generation, None)
+                    };
+                #[cfg(feature = "native-api")]
+                let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
                 let mode_decision = if let Some(mode) = admitted_mode {
-                    route.apply_final_outbound(Some(mode.name.clone()));
+                    route.apply_mode_decision(&mode);
                     mode
                 } else {
                     self.apply_mode_override(&mut route, OutboundConstraint::Any)
@@ -684,6 +704,7 @@ impl ControlPlaneHandle {
                         .is_none_or(|mark| !honk_ebpf_common::skb_mark_has_reserved_bits(mark)),
                     "direct rule mark uses a reserved datapath bit"
                 );
+                let mode_builtin = mode_decision.builtin_outbound();
                 let outbound_name = mode_decision.name;
                 let mode_constraint = mode_decision.constraint;
                 observation.mode_applied(&outbound_name);
@@ -810,10 +831,12 @@ impl ControlPlaneHandle {
                 }
                 // Domain targets are meaningful only for non-reserved proxy
                 // outbounds. Direct and block always use the original IP.
-                let target_domain = if matches!(
-                    outbound_name.as_str(),
-                    "direct" | "block" | "must_rules" | "control_plane_routing"
-                ) {
+                let target_domain = if mode_builtin.is_some()
+                    || (matches!(mode_constraint, OutboundConstraint::Any)
+                        && matches!(
+                            outbound_name.as_str(),
+                            "must_rules" | "control_plane_routing"
+                        )) {
                     None
                 } else {
                     domain.clone()
@@ -1000,7 +1023,7 @@ impl ControlPlaneHandle {
                                 #[cfg(feature = "native-api")]
                                 if terminal.is_none() {
                                     terminal = Some(
-                                        if outbound_name == "block"
+                                        if mode_builtin == Some(OutboundIndex::Block)
                                             || only_block_nodes(
                                                 candidates.iter().map(|target| &target.node),
                                             )
@@ -1052,7 +1075,7 @@ impl ControlPlaneHandle {
                 let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let outbound = self.stats.outbound_tracker(&outbound_name, outbound_kind);
-                if let Some(close) = &close_signal {
+                let tracker_id = if let Some(close) = &close_signal {
                     let groups = captured_groups(
                         selection_chains
                             .get(&target.key())
@@ -1071,12 +1094,13 @@ impl ControlPlaneHandle {
                             }
                         },
                     );
-                    if let Some(conn_id) = flow.track_if_enabled(
+                    flow.track_if_enabled(
                         |id| {
                             let (rule, rule_payload) = matched_rule
                                 .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
                             crate::connection_tracker::ConnectionEntry {
                                 id,
+                                owner_uid: crate::connection_tracker::NO_UID.into(),
                                 source: client_addr,
                                 destination: original_dst,
                                 proxy: node.name.clone(),
@@ -1087,6 +1111,8 @@ impl ControlPlaneHandle {
                                     .then(|| outbound_name.clone()),
                                 #[cfg(feature = "native-api")]
                                 native_flow_id: observation.flow().map(|flow| flow.id().to_owned()),
+                                #[cfg(feature = "native-api")]
+                                rule_traffic,
                                 rule,
                                 rule_payload,
                                 chains: connection_chains(
@@ -1098,6 +1124,7 @@ impl ControlPlaneHandle {
                                 upload: conn_upload.clone(),
                                 download: conn_download.clone(),
                                 start_time: std::time::Instant::now(),
+                                started_at: std::time::SystemTime::now(),
                                 domain: target_domain.clone(),
                                 network: "tcp",
                                 process: match packet_input {
@@ -1112,16 +1139,22 @@ impl ControlPlaneHandle {
                             action: CloseAction::Tcp,
                             groups,
                         },
-                    ) {
-                        if let Some(native) = observation.flow() {
-                            native.attach_connection(
-                                conn_id
-                                    .as_hyphenated()
-                                    .encode_lower(&mut uuid::Uuid::encode_buffer()),
-                            );
-                        }
-                        self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
+                    )
+                } else {
+                    None
+                };
+                if let Some(conn_id) = tracker_id {
+                    if let Some(native) = observation.flow() {
+                        native.attach_connection(
+                            conn_id
+                                .as_hyphenated()
+                                .encode_lower(&mut uuid::Uuid::encode_buffer()),
+                        );
                     }
+                    self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
+                }
+                if let Some(uid) = &self.uid {
+                    uid.submit(tracker_id, observation.flow(), 6, client_addr, original_dst);
                 }
 
                 debug!(
@@ -1442,6 +1475,10 @@ impl ControlPlaneHandle {
         result
     }
 }
+
+#[cfg(all(test, feature = "native-api"))]
+#[path = "tcp_rule_bytes_tests.rs"]
+mod rule_traffic_tests;
 
 #[cfg(test)]
 #[path = "tcp_score_tests.rs"]

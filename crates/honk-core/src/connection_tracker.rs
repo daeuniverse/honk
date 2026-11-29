@@ -5,11 +5,14 @@
 
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 
 use std::net::{IpAddr, SocketAddr};
 use tokio::sync::watch;
+
+/// Sentinel for an unknown connection UID; zero is a valid owner.
+pub const NO_UID: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloseOutcome {
@@ -179,6 +182,7 @@ pub(crate) fn captured_groups(
 #[derive(Debug, Clone)]
 pub struct ConnectionSnapshot {
     pub id: String,
+    pub owner_uid: Option<u32>,
     pub source: String,
     pub destination: String,
     pub proxy: String,
@@ -204,6 +208,7 @@ pub struct ConnectionSnapshot {
 /// Live per-connection entry, updated concurrently from the relay task.
 pub struct ConnectionEntry {
     pub id: uuid::Uuid,
+    pub owner_uid: AtomicU32,
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub proxy: String,
@@ -211,6 +216,9 @@ pub struct ConnectionEntry {
     pub routed_outbound: Option<String>,
     #[cfg(feature = "native-api")]
     pub native_flow_id: Option<String>,
+    /// Generation and evaluation-order slot of the userspace rule that actually ran.
+    #[cfg(feature = "native-api")]
+    pub rule_traffic: Option<(u64, u32)>,
     pub rule: String,
     pub rule_payload: String,
     pub chains: Vec<String>,
@@ -219,6 +227,7 @@ pub struct ConnectionEntry {
     pub upload: Arc<AtomicU64>,
     pub download: Arc<AtomicU64>,
     pub start_time: Instant,
+    pub started_at: SystemTime,
     pub domain: Option<String>,
     pub network: &'static str,
     /// Originating process name for locally-generated flows (cgroup cookie
@@ -230,10 +239,22 @@ pub struct ConnectionEntry {
 }
 
 impl ConnectionEntry {
+    #[cfg(feature = "native-api")]
+    fn rule_slot(&self, generation: u64) -> Option<usize> {
+        self.rule_traffic
+            .and_then(|(owner, index)| (owner == generation).then_some(index as usize))
+    }
+
+    pub fn owner_uid(&self) -> Option<u32> {
+        let uid = self.owner_uid.load(Ordering::Acquire);
+        (uid != NO_UID).then_some(uid)
+    }
+
     /// Create a read-only snapshot of the current entry state.
     pub fn snapshot(&self) -> ConnectionSnapshot {
         ConnectionSnapshot {
             id: self.id.to_string(),
+            owner_uid: self.owner_uid(),
             source: self.source.to_string(),
             destination: self.destination.to_string(),
             proxy: self.proxy.clone(),
@@ -251,13 +272,47 @@ impl ConnectionEntry {
     }
 }
 
+#[cfg(feature = "native-api")]
+#[derive(Default)]
+struct RuleTrafficTable {
+    generation: Option<u64>,
+    closed: Vec<(AtomicU64, AtomicU64)>,
+}
+
+#[cfg(feature = "native-api")]
+impl RuleTrafficTable {
+    fn flush(&self, entry: &ConnectionEntry) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let Some((up, down)) = entry
+            .rule_slot(generation)
+            .and_then(|slot| self.closed.get(slot))
+        else {
+            return;
+        };
+        for (total, live) in [(up, &entry.upload), (down, &entry.download)] {
+            let bytes = live.load(Ordering::Relaxed);
+            if bytes != 0 {
+                let _ = total.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(bytes))
+                });
+            }
+        }
+    }
+}
+
 /// Concurrent-safe tracking of all active connections.
-///
-/// Thread-safe by construction via [`DashMap`] — no external locks needed.
+/// When nested: consumer_transition → rule_accounting → entries. Relay byte updates need none of these locks.
 pub struct ConnectionTracker {
     entries: DashMap<uuid::Uuid, TrackedConnection>,
     consumers: AtomicU8,
+    #[cfg(feature = "native-api")]
+    consumer_transition: parking_lot::Mutex<usize>,
+    #[cfg(not(feature = "native-api"))]
     consumer_transition: parking_lot::Mutex<()>,
+    #[cfg(feature = "native-api")]
+    rule_accounting: parking_lot::RwLock<RuleTrafficTable>,
 }
 
 const API_CONSUMER: u8 = 1;
@@ -271,7 +326,9 @@ impl ConnectionTracker {
         Self {
             entries: DashMap::new(),
             consumers: AtomicU8::new(0),
-            consumer_transition: parking_lot::Mutex::new(()),
+            consumer_transition: Default::default(),
+            #[cfg(feature = "native-api")]
+            rule_accounting: Default::default(),
         }
     }
 
@@ -295,7 +352,7 @@ impl ConnectionTracker {
         let _transition = self.consumer_transition.lock();
         let previous = self.consumers.fetch_and(!API_CONSUMER, Ordering::AcqRel);
         if previous & !API_CONSUMER == 0 {
-            self.entries.clear();
+            self.clear_entries();
         }
     }
 
@@ -309,16 +366,26 @@ impl ConnectionTracker {
 
     #[cfg(feature = "native-api")]
     pub(crate) fn enable_native(&self) {
-        let _transition = self.consumer_transition.lock();
-        self.consumers.fetch_or(NATIVE_CONSUMER, Ordering::AcqRel);
+        let mut count = self.consumer_transition.lock();
+        *count += 1;
+        if *count == 1 {
+            self.consumers.fetch_or(NATIVE_CONSUMER, Ordering::AcqRel);
+        }
     }
 
     #[cfg(feature = "native-api")]
     pub(crate) fn disable_native(&self) {
-        let _transition = self.consumer_transition.lock();
+        let mut count = self.consumer_transition.lock();
+        if *count == 0 {
+            return;
+        }
+        *count -= 1;
+        if *count != 0 {
+            return;
+        }
         let previous = self.consumers.fetch_and(!NATIVE_CONSUMER, Ordering::AcqRel);
         if previous & !NATIVE_CONSUMER == 0 {
-            self.entries.clear();
+            self.clear_entries();
         }
     }
 
@@ -337,10 +404,7 @@ impl ConnectionTracker {
 
     /// Register a new connection and return its unique ID (UUID v4).
     pub fn register(&self, entry: ConnectionEntry) -> uuid::Uuid {
-        let id = entry.id;
-        self.entries
-            .insert(id, TrackedConnection { entry, owner: None });
-        id
+        self.insert(entry, None)
     }
 
     pub(crate) fn register_owned(
@@ -348,14 +412,16 @@ impl ConnectionTracker {
         entry: ConnectionEntry,
         owner: ConnectionOwner,
     ) -> uuid::Uuid {
+        self.insert(entry, Some(Arc::new(owner)))
+    }
+
+    fn insert(&self, entry: ConnectionEntry, owner: Option<Arc<ConnectionOwner>>) -> uuid::Uuid {
         let id = entry.id;
-        self.entries.insert(
-            id,
-            TrackedConnection {
-                entry,
-                owner: Some(Arc::new(owner)),
-            },
-        );
+        let _previous = self.entries.insert(id, TrackedConnection { entry, owner });
+        #[cfg(feature = "native-api")]
+        if let Some(previous) = _previous {
+            self.rule_accounting.read().flush(&previous.entry);
+        }
         id
     }
 
@@ -522,6 +588,14 @@ impl ConnectionTracker {
         }
     }
 
+    pub fn update_owner_uid(&self, id: &uuid::Uuid, uid: u32) {
+        if uid != NO_UID
+            && let Some(tracked) = self.entries.get(id)
+        {
+            tracked.entry.owner_uid.store(uid, Ordering::Release);
+        }
+    }
+
     /// Attach process metadata after registration. A missing entry means the
     /// flow closed before the blocking `/proc` lookup completed.
     pub fn update_process_path(&self, id: &uuid::Uuid, process_path: String) {
@@ -530,9 +604,80 @@ impl ConnectionTracker {
         }
     }
 
+    #[cfg(feature = "native-api")]
+    pub(crate) fn reset_rule_traffic(&self, generation: u64, slot_count: usize) {
+        let closed = (0..slot_count).map(|_| Default::default()).collect();
+        *self.rule_accounting.write() = RuleTrafficTable {
+            generation: Some(generation),
+            closed,
+        };
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn rule_traffic_snapshot(
+        &self,
+        generation: u64,
+        slot_count: usize,
+        deadline: Instant,
+    ) -> Option<Vec<(u64, u64)>> {
+        // A connection is either live or flushed, never both. Live counters are sampled independently.
+        let table = self.rule_accounting.try_write_until(deadline)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let mut totals = vec![(0u64, 0u64); slot_count];
+        match table.generation {
+            None => {}
+            Some(current) if current != generation => return None,
+            Some(_) => {
+                let length = slot_count.min(table.closed.len());
+                let slots = &mut totals[..length];
+                for (index, (slot, (up, down))) in slots.iter_mut().zip(&table.closed).enumerate() {
+                    if index.is_multiple_of(256) && Instant::now() >= deadline {
+                        return None;
+                    }
+                    *slot = (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
+                }
+                for (index, tracked) in self.entries.iter().enumerate() {
+                    if index.is_multiple_of(256) && Instant::now() >= deadline {
+                        return None;
+                    }
+                    let entry = &tracked.entry;
+                    if let Some((up, down)) =
+                        entry.rule_slot(generation).and_then(|i| slots.get_mut(i))
+                    {
+                        *up = up.saturating_add(entry.upload.load(Ordering::Relaxed));
+                        *down = down.saturating_add(entry.download.load(Ordering::Relaxed));
+                    }
+                }
+            }
+        }
+        (Instant::now() < deadline).then_some(totals)
+    }
+
+    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
+    fn clear_entries(&self) {
+        #[cfg(feature = "native-api")]
+        {
+            let table = self.rule_accounting.write();
+            self.entries.retain(|_, tracked| {
+                table.flush(&tracked.entry);
+                false
+            });
+        }
+        #[cfg(not(feature = "native-api"))]
+        self.entries.clear();
+    }
+
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &uuid::Uuid) {
-        self.entries.remove(id);
+        #[cfg(feature = "native-api")]
+        let table = self.rule_accounting.read();
+        let _removed = self.entries.remove(id);
+        #[cfg(feature = "native-api")]
+        if let Some((_, removed)) = _removed {
+            table.flush(&removed.entry);
+        }
     }
 
     /// Return a point-in-time snapshot of all active connections.
@@ -552,7 +697,7 @@ impl Default for ConnectionTracker {
 
 #[cfg(test)]
 mod tests {
-    use super::ConnectionTracker;
+    use super::*;
 
     #[test]
     fn interrupt_consumer_survives_api_shutdown() {
@@ -583,29 +728,108 @@ mod tests {
     }
 
     #[cfg(feature = "native-api")]
+    fn entry(id: &str) -> ConnectionEntry {
+        ConnectionEntry {
+            id: id.parse().unwrap(),
+            owner_uid: NO_UID.into(),
+            source: "127.0.0.1:1".parse().unwrap(),
+            destination: "127.0.0.1:2".parse().unwrap(),
+            proxy: "direct".into(),
+            routed_outbound: Some("direct".into()),
+            native_flow_id: None,
+            rule_traffic: None,
+            rule: String::new(),
+            rule_payload: String::new(),
+            chains: Vec::new(),
+            upload: Arc::new(AtomicU64::new(0)),
+            download: Arc::new(AtomicU64::new(0)),
+            start_time: Instant::now(),
+            started_at: SystemTime::now(),
+            domain: None,
+            network: "tcp",
+            process: None,
+            process_path: None,
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    #[test]
+    fn concurrent_rule_closes_preserve_each_slot_and_saturate() {
+        let tracker = ConnectionTracker::new();
+        tracker.reset_rule_traffic(7, 2);
+        let register = |id: u128, tag, up: u64, down: u64| {
+            let mut row = entry(&uuid::Uuid::from_u128(id).to_string());
+            row.rule_traffic = tag;
+            row.upload = Arc::new(up.into());
+            row.download = Arc::new(down.into());
+            tracker.register(row)
+        };
+        let ids: Vec<_> = (0..64)
+            .map(|n| register(n, Some((7, (n % 2) as u32)), n as u64 + 1, 1))
+            .collect();
+        assert!(
+            tracker
+                .rule_traffic_snapshot(7, 2, Instant::now())
+                .is_none()
+        );
+        let snapshot = |generation| {
+            tracker
+                .rule_traffic_snapshot(
+                    generation,
+                    2,
+                    Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .unwrap()
+        };
+        let expected = [(1024, 32), (1056, 32)];
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for chunk in ids.chunks(32) {
+                let (gate, tracker) = (&gate, &tracker);
+                scope.spawn(move || {
+                    gate.wait();
+                    for id in chunk {
+                        tracker.remove(id);
+                        tracker.remove(id);
+                    }
+                });
+            }
+            gate.wait();
+            for _ in 0..32 {
+                assert_eq!(snapshot(7), expected);
+            }
+        });
+        assert_eq!(snapshot(7), expected);
+        for (n, tag) in [None, Some((6, 0)), Some((7, u32::MAX))]
+            .into_iter()
+            .enumerate()
+        {
+            let id = register(n as u128, tag, 100, 400);
+            assert_eq!(snapshot(7), expected);
+            tracker.remove(&id);
+        }
+        let id = register(0, Some((7, 0)), u64::MAX, u64::MAX);
+        let saturated = [(u64::MAX, u64::MAX), expected[1]];
+        assert_eq!(snapshot(7), saturated);
+        tracker.remove(&id);
+        assert_eq!(snapshot(7), saturated);
+        assert_eq!(
+            ConnectionTracker::new()
+                .rule_traffic_snapshot(1, 2, Instant::now() + std::time::Duration::from_secs(5),)
+                .unwrap(),
+            [(0, 0); 2]
+        );
+        assert!(
+            tracker
+                .rule_traffic_snapshot(8, 2, Instant::now() + std::time::Duration::from_secs(5),)
+                .is_none(),
+            "mismatched generation after initialization must refuse to fabricate zeros"
+        );
+    }
+
+    #[cfg(feature = "native-api")]
     #[test]
     fn native_enable_cannot_overtake_last_consumer_clear() {
-        use super::*;
-        fn entry(id: &str) -> ConnectionEntry {
-            ConnectionEntry {
-                id: id.parse().unwrap(),
-                source: "127.0.0.1:1".parse().unwrap(),
-                destination: "127.0.0.1:2".parse().unwrap(),
-                proxy: "direct".into(),
-                routed_outbound: Some("direct".into()),
-                native_flow_id: None,
-                rule: String::new(),
-                rule_payload: String::new(),
-                chains: Vec::new(),
-                upload: Arc::new(AtomicU64::new(0)),
-                download: Arc::new(AtomicU64::new(0)),
-                start_time: Instant::now(),
-                domain: None,
-                network: "tcp",
-                process: None,
-                process_path: None,
-            }
-        }
         let tracker = Arc::new(ConnectionTracker::new());
         tracker.enable();
         tracker.register(entry("00000000-0000-0000-0000-000000000004"));

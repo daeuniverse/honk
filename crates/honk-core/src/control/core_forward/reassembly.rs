@@ -1,8 +1,8 @@
 //! Reassembly timeout control output on the same Core/FIB/policy owner.
 
 use super::{
-    Disposition, FirewallVerdict, PolicyGeneration, PolicyRead, Resolution, RoutedCore,
-    disposition, mode_decision, route_action,
+    Disposition, FirewallVerdict, OutboundIndex, PolicyGeneration, PolicyRead, Resolution,
+    RoutedCore, disposition, mode_decision, route_action,
 };
 use honk_datapath::{
     firewall::{FragmentLease, Tuple},
@@ -179,12 +179,7 @@ impl RoutedCore {
             let generation = {
                 let router = &*read.router;
                 let config = &*read.config;
-                let mode_state = self
-                    .authority
-                    .0
-                    .mode_state
-                    .as_ref()
-                    .map(|state| state.read());
+                let mode_state = self.authority.0.mode_state().map(|state| state.read());
                 let mut generation = self.authority.generation(mode_state.as_deref());
                 let bitmap = if router.domain_predicate_count() != 0 {
                     let mut facts = self.authority.0.projection.packet_facts();
@@ -218,11 +213,12 @@ impl RoutedCore {
                     action.outbound.clone(),
                     action.must,
                 );
+                let builtin = mode.builtin_outbound();
                 let marked = action.outbound == "direct"
-                    && mode.name == "direct"
+                    && builtin == Some(OutboundIndex::Direct)
                     && action.mark.is_some_and(|mark| mark != 0);
                 if disposition(
-                    &mode.name,
+                    builtin,
                     action.must,
                     marked,
                     query,

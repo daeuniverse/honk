@@ -289,10 +289,10 @@ async fn real_udp_outbound_replies_stay_in_their_original_scope() {
             .alive_set
             .set_direct_check_addr(health.local_addr().unwrap().to_string());
         let backend = Arc::clone(&plane.ebpf);
-        let backend_guard = backend.write().await;
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![first, second], 2)
             .await
             .unwrap();
+        let backend_guard = backend.write().await;
         let owner = tokio::spawn(owner.run());
         let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = upstream.local_addr().unwrap();
@@ -347,6 +347,7 @@ async fn real_udp_outbound_replies_stay_in_their_original_scope() {
                 .unwrap()
                 .is_none()
         );
+        drop(backend_guard);
         endpoints.close();
         drop(endpoints);
         owner.await.unwrap().unwrap();

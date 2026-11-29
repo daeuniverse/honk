@@ -22,7 +22,10 @@ use super::{
 };
 use crate::observe::MAX_SAFE_UINT;
 
-pub(super) const RETENTION: Duration = Duration::from_secs(600);
+pub(super) const TRAFFIC_RETENTION: Duration = Duration::from_secs(3600);
+pub(super) const MEMORY_RETENTION: Duration = Duration::from_secs(600);
+const TRAFFIC_CAPACITY: usize = 3600;
+const MEMORY_CAPACITY: usize = 600;
 pub(super) const MAX_POINTS: usize = 600;
 
 pub(crate) struct Telemetry {
@@ -52,15 +55,27 @@ struct Sample<T> {
     value: T,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 struct TrafficPoint {
     sampled_at: String,
-    upload_bytes_per_second: Option<String>,
-    download_bytes_per_second: Option<String>,
+    #[serde(serialize_with = "decimal_rate")]
+    upload_bytes_per_second: Option<u64>,
+    #[serde(serialize_with = "decimal_rate")]
+    download_bytes_per_second: Option<u64>,
     connections: Option<u64>,
 }
 
-#[derive(Clone, Serialize)]
+pub(super) fn decimal_rate<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(bytes) => serializer.collect_str(bytes),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Serialize)]
 struct MemoryPoint {
     sampled_at: String,
     rss_bytes: Option<String>,
@@ -127,12 +142,13 @@ impl Telemetry {
         let mut samples = self.state.lock();
         samples.learn(&reading);
         if let Some(ring) = &mut samples.traffic {
-            prune(ring, now);
+            prune(ring, now, TRAFFIC_RETENTION);
             if let Some(sampled_at) = &traffic.sampled_at
                 && let Ok(sample_time) = chrono::DateTime::parse_from_rfc3339(sampled_at)
             {
                 push(
                     ring,
+                    TRAFFIC_CAPACITY,
                     Sample {
                         at: sample_time.into(),
                         recorded: now,
@@ -141,11 +157,11 @@ impl Telemetry {
                             upload_bytes_per_second: traffic
                                 .rates
                                 .as_ref()
-                                .and_then(|rates| rates.upload_bytes_per_second.clone()),
+                                .and_then(|rates| rates.upload_bytes_per_second),
                             download_bytes_per_second: traffic
                                 .rates
                                 .as_ref()
-                                .and_then(|rates| rates.download_bytes_per_second.clone()),
+                                .and_then(|rates| rates.download_bytes_per_second),
                             connections: traffic
                                 .connections
                                 .total
@@ -156,9 +172,10 @@ impl Telemetry {
             }
         }
         if let Some(ring) = &mut samples.memory {
-            prune(ring, now);
+            prune(ring, now, MEMORY_RETENTION);
             push(
                 ring,
+                MEMORY_CAPACITY,
                 Sample {
                     at,
                     recorded: now,
@@ -179,49 +196,58 @@ impl Telemetry {
     }
 }
 
-fn prune<T>(ring: &mut VecDeque<Sample<T>>, now: Instant) {
+fn prune<T>(ring: &mut VecDeque<Sample<T>>, now: Instant, retention: Duration) {
     while ring
         .front()
-        .is_some_and(|sample| now.saturating_duration_since(sample.recorded) >= RETENTION)
+        .is_some_and(|sample| now.saturating_duration_since(sample.recorded) >= retention)
     {
         ring.pop_front();
     }
 }
 
-fn push<T>(ring: &mut VecDeque<Sample<T>>, sample: Sample<T>) {
-    if ring.len() == MAX_POINTS {
+fn push<T>(ring: &mut VecDeque<Sample<T>>, capacity: usize, sample: Sample<T>) {
+    if ring.len() == capacity {
         ring.pop_front();
     }
     ring.push_back(sample);
 }
 
-fn history<T: Clone>(
+fn window_samples<T>(
     ring: &VecDeque<Sample<T>>,
     observed_at: SystemTime,
     window: u64,
-    max_points: usize,
-) -> (usize, Vec<T>) {
+    now: Instant,
+    retention: Duration,
+) -> Vec<&Sample<T>> {
     let start = observed_at
         .checked_sub(Duration::from_secs(window))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut selected: Vec<_> = ring
         .iter()
-        .filter(|sample| sample.at > start && sample.at <= observed_at)
+        .filter(|sample| {
+            sample.at > start
+                && sample.at <= observed_at
+                && now.saturating_duration_since(sample.recorded) < retention
+        })
         .collect();
     // Wall-clock corrections must not invert the contract's oldest-first order.
     selected.sort_by_key(|sample| sample.at);
-    let stride = selected.len().div_ceil(max_points).max(1);
-    let mut values: Vec<_> = selected
+    selected
+}
+
+fn thin<T>(samples: Vec<&Sample<T>>, max_points: usize) -> (usize, Vec<&T>) {
+    let stride = samples.len().div_ceil(max_points).max(1);
+    let first = samples.len().saturating_sub(1) % stride;
+    let values = samples
         .into_iter()
-        .rev()
+        .skip(first)
         .step_by(stride)
-        .map(|sample| sample.value.clone())
+        .map(|sample| &sample.value)
         .collect();
-    values.reverse();
     (stride, values)
 }
 
-fn history_query(uri: &Uri, id: &RequestId) -> Result<(u64, usize), ApiError> {
+fn history_query(uri: &Uri, id: &RequestId, retention: Duration) -> Result<(u64, usize), ApiError> {
     let values = parse_query(uri, &["window_seconds", "max_points"], id)?;
     let number = |name: &str, max: usize| -> Result<usize, ApiError> {
         let Some(value) = values.get(name) else {
@@ -237,7 +263,7 @@ fn history_query(uri: &Uri, id: &RequestId) -> Result<(u64, usize), ApiError> {
         Ok(value)
     };
     Ok((
-        number("window_seconds", RETENTION.as_secs() as usize)? as u64,
+        number("window_seconds", retention.as_secs() as usize)? as u64,
         number("max_points", MAX_POINTS)?,
     ))
 }
@@ -256,17 +282,32 @@ pub(super) async fn traffic_history(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let telemetry = &state.observation.telemetry;
-    if !telemetry.record_traffic() {
-        return Err(disabled(id));
-    }
-    let (window, points) = history_query(uri, id)?;
-    let observed_at = SystemTime::now();
-    let mut samples = telemetry.state.lock();
-    let ring = samples.traffic.as_mut().ok_or_else(|| disabled(id))?;
-    prune(ring, Instant::now());
-    let (stride, values) = history(ring, observed_at, window, points);
-    Ok(Json(json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values})).into_response())
+    let samples = state.observation.telemetry.state.lock();
+    let ring = samples.traffic.as_ref().ok_or_else(|| disabled(id))?;
+    let (window, points) = history_query(uri, id, TRAFFIC_RETENTION)?;
+    let value = traffic_window(ring, SystemTime::now(), Instant::now(), window, points);
+    drop(samples);
+    Ok(Json(value).into_response())
+}
+
+fn traffic_window(
+    ring: &VecDeque<Sample<TrafficPoint>>,
+    observed_at: SystemTime,
+    now: Instant,
+    window: u64,
+    points: usize,
+) -> serde_json::Value {
+    let samples = window_samples(ring, observed_at, window, now, TRAFFIC_RETENTION);
+    let (upload, download) = samples.iter().fold((None, None), |(up, down), sample| {
+        (
+            up.max(sample.value.upload_bytes_per_second),
+            down.max(sample.value.download_bytes_per_second),
+        )
+    });
+    let (stride, values) = thin(samples, points);
+    json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride,
+        "peak_upload_bytes_per_second": upload.map(|value| value.to_string()),
+        "peak_download_bytes_per_second": download.map(|value| value.to_string()), "samples": values})
 }
 
 pub(super) async fn memory_history(
@@ -274,17 +315,17 @@ pub(super) async fn memory_history(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let telemetry = &state.observation.telemetry;
-    if !telemetry.record_memory() {
-        return Err(disabled(id));
-    }
-    let (window, points) = history_query(uri, id)?;
+    let samples = state.observation.telemetry.state.lock();
+    let ring = samples.memory.as_ref().ok_or_else(|| disabled(id))?;
+    let (window, points) = history_query(uri, id, MEMORY_RETENTION)?;
     let observed_at = SystemTime::now();
-    let mut samples = telemetry.state.lock();
-    let ring = samples.memory.as_mut().ok_or_else(|| disabled(id))?;
-    prune(ring, Instant::now());
-    let (stride, values) = history(ring, observed_at, window, points);
-    Ok(Json(json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values})).into_response())
+    let (stride, values) = thin(
+        window_samples(ring, observed_at, window, Instant::now(), MEMORY_RETENTION),
+        points,
+    );
+    let value = json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values});
+    drop(samples);
+    Ok(Json(value).into_response())
 }
 
 pub(super) async fn memory(

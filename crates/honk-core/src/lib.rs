@@ -1247,16 +1247,19 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         &degradations,
     );
     let state_db = claimed.state_db;
+    let auto_update = subscription::SubscriptionSettings::load(state_db.clone()).await?;
 
     // A valid stored body makes network refresh non-blocking for startup.
     // Missing subscriptions still get the bounded first-fetch grace period;
     // every fetch continues in the background after the control plane starts.
-    let mut subscription_supervisor = subscription::SubscriptionSupervisor::prepare(
-        &mut config,
-        claimed.subscriptions,
-        diagnostics,
-    )
-    .await?;
+    let mut subscription_supervisor =
+        subscription::SubscriptionSupervisor::prepare_with_auto_update(
+            &mut config,
+            claimed.subscriptions,
+            diagnostics,
+            auto_update.clone(),
+        )
+        .await?;
     let startup_diagnostics = subscription_supervisor.take_startup_diagnostics();
 
     config = config
@@ -1546,7 +1549,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     }
     #[cfg(feature = "native-api")]
     let native_observation = if native_enabled {
-        Some(native_api::observation::NativeObservation::attach(&mut control_plane).await)
+        let observation =
+            native_api::observation::NativeObservation::attach(&mut control_plane).await;
+        *observation.providers.auto_update.write() = Some(auto_update);
+        Some(observation)
     } else {
         None
     };

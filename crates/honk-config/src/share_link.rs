@@ -1,4 +1,4 @@
-//! Share-link parsing: build a [`Node`] from a proxy share URI.
+//! Share-link import and export for dialable proxy nodes.
 //!
 //! Supports the common `scheme://` share-link formats (socks5, ss,
 //! trojan, anytls, vmess, vless, hysteria2/hy2, tuic, juicity, wireguard/wg).
@@ -26,11 +26,17 @@ use crate::error::{ConfigError, DetailedConfigError, ErrorCategory};
 use crate::node::{Node, OutboundConfig, ShadowsocksConfig};
 use crate::options::vocab::{optional_text, vmess_cipher, xhttp_stream_transport};
 
+mod encode;
 mod options;
 mod wireguard;
 mod xhttp;
 
 impl Node {
+    /// Export a credential-bearing share URI, or fail if importing it would change the dial.
+    pub fn to_share_link(&self) -> Result<String, ConfigError> {
+        encode::encode(self)
+    }
+
     /// Parse a proxy share link (e.g. `ss://...`, `trojan://...`) into a [`Node`].
     /// A chain describes several hops; only the first is parsed.
     pub fn from_share_link(link: &str) -> Result<Node, ConfigError> {

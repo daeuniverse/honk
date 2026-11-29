@@ -1,5 +1,6 @@
 //! Provider observations and supervisor-owned refresh admission.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use axum::{
@@ -39,6 +40,8 @@ pub(crate) struct Provider {
     name: String,
     kind: &'static str,
     url_redacted: Option<String>,
+    format: Option<&'static str>,
+    user_agent: Option<String>,
     node_count: usize,
     updated_at: Option<String>,
     expires_at: Option<String>,
@@ -96,6 +99,8 @@ impl Provider {
             name: "inline".into(),
             kind: "inline",
             url_redacted: None,
+            format: None,
+            user_agent: None,
             node_count,
             updated_at: None,
             expires_at: None,
@@ -117,6 +122,12 @@ impl Provider {
             name: subscription.name.clone(),
             kind: "subscription",
             url_redacted: Some(subscription.url.clone()),
+            format: load
+                .format
+                .map(crate::subscription::SubscriptionFormat::as_str),
+            user_agent: Some(
+                crate::subscription::effective_subscription_user_agent(subscription).to_owned(),
+            ),
             node_count,
             updated_at: load.updated_at.map(timestamp),
             expires_at: load
@@ -163,21 +174,12 @@ impl Provider {
                     })
                     .or_else(|| rejection_details(load.rejection)),
             }),
-            download: None,
+            download: Some(
+                super::geodata::Route::from_detour(&subscription.download_detour)
+                    .unwrap_or_default()
+                    .json(&group_id),
+            ),
         }
-    }
-
-    fn routed(
-        mut self,
-        subscription: &Subscription,
-        group_id: impl Fn(&str) -> Option<String>,
-    ) -> Self {
-        self.download = Some(
-            super::geodata::Route::from_detour(&subscription.download_detour)
-                .unwrap_or_default()
-                .json(group_id),
-        );
-        self
     }
 
     fn mask_listener_secrets(
@@ -189,8 +191,13 @@ impl Provider {
             Some(sources) => sources.secrets_with(config),
             None => super::secrets::ListenerSecrets::from_config(config),
         };
-        for value in std::iter::once(&mut self.name).chain(self.url_redacted.iter_mut()) {
-            *value = secrets.mask(value).0;
+        for value in std::iter::once(&mut self.name)
+            .chain(self.url_redacted.iter_mut())
+            .chain(self.user_agent.iter_mut())
+        {
+            if secrets.contains(value) {
+                *value = secrets.mask(value).0;
+            }
         }
         if let Some(Value::Object(details)) = self
             .last_error
@@ -208,6 +215,7 @@ impl Provider {
             + self.id.capacity()
             + self.name.capacity()
             + self.url_redacted.as_ref().map_or(0, String::capacity)
+            + self.user_agent.as_ref().map_or(0, String::capacity)
             + self.updated_at.as_ref().map_or(0, String::capacity)
             + self.expires_at.as_ref().map_or(0, String::capacity)
             + self.traffic.as_ref().map_or(0, |traffic| {
@@ -265,6 +273,8 @@ impl pages::Snapshot for Snapshot {
 
 pub(crate) struct ProviderApi {
     supervisor: RwLock<Option<SubscriptionSupervisorHandle>>,
+    /// Kept `pub(crate)` for `lib.rs` startup wiring; native API code uses the methods below.
+    pub(crate) auto_update: RwLock<Option<Arc<AtomicBool>>>,
     snapshots: Pages<Snapshot>,
 }
 
@@ -272,11 +282,45 @@ impl ProviderApi {
     pub(crate) fn new() -> Self {
         Self {
             supervisor: RwLock::new(None),
+            auto_update: RwLock::new(None),
             snapshots: Pages::default(),
         }
     }
 
+    pub(crate) fn has_auto_update(&self) -> bool {
+        self.auto_update.read().is_some()
+    }
+
+    pub(crate) fn init_auto_update(&self, flag: Arc<AtomicBool>) {
+        self.auto_update.write().get_or_insert(flag);
+    }
+
+    pub(crate) fn auto_update(&self) -> Option<bool> {
+        self.auto_update
+            .read()
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_auto_update(&self, enabled: bool) {
+        if let Some(current) = self.auto_update.read().as_ref() {
+            current.store(enabled, Ordering::Release);
+            return;
+        }
+        let mut flag = self.auto_update.write();
+        match flag.as_ref() {
+            Some(current) => current.store(enabled, Ordering::Release),
+            None => *flag = Some(Arc::new(AtomicBool::new(enabled))),
+        }
+    }
+
     pub(crate) fn attach(&self, supervisor: SubscriptionSupervisorHandle) {
+        let mut flag = self.auto_update.write();
+        if let Some(previous) = flag.replace(Arc::clone(&supervisor.auto_update)) {
+            supervisor
+                .auto_update
+                .store(previous.load(Ordering::Acquire), Ordering::Release);
+        }
         *self.supervisor.write() = Some(supervisor);
     }
 
@@ -336,6 +380,9 @@ pub(super) async fn list(
                 .saturating_add(size_of::<Provider>() + 256)
                 .saturating_add(subscription.name.len())
                 .saturating_add(subscription.url.len())
+                .saturating_add(
+                    crate::subscription::effective_subscription_user_agent(subscription).len(),
+                )
         })
         >= MAX_SNAPSHOT_BYTES
     {
@@ -362,7 +409,6 @@ pub(super) async fn list(
             .unwrap_or_default();
         let group_id = |name: &str| identity.groups.get(name).cloned();
         let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
-            .routed(subscription, group_id)
             .mask_listener_secrets(&config, Some(&state.observation.configuration));
         bytes += row.retained_bytes();
         if bytes > MAX_SNAPSHOT_BYTES {
@@ -428,8 +474,7 @@ pub(super) fn provider_value(
         .filter(|node| node.subscription_id == Some(provider_id))
         .count();
     serde_json::to_value(
-        Provider::observed(subscription, load, count, &group_id)
-            .routed(subscription, group_id)
+        Provider::observed(subscription, load, count, group_id)
             .mask_listener_secrets(config, sources),
     )
     .ok()
@@ -498,7 +543,6 @@ pub(super) async fn refresh(
             let group_id =
                 |name: &str| super::geodata::group_id(&state.observation.core.catalog, name);
             let display = Provider::observed(&subscription, ProviderLoad::default(), 0, group_id)
-                .routed(&subscription, group_id)
                 .mask_listener_secrets(&config, Some(&state.observation.configuration));
             Ok((subscription, supervisor, display))
         }
@@ -512,6 +556,7 @@ pub(super) async fn refresh(
                     instance: state.observation.core.instance_id.clone(),
                     display_name: display.name,
                     display_url: display.url_redacted.expect("subscription URL is present"),
+                    display_user_agent: display.user_agent,
                     display_download: display.download,
                 }),
             )?,
@@ -530,6 +575,7 @@ pub(crate) struct RefreshOperation {
     pub(crate) instance: String,
     pub(crate) display_name: String,
     pub(crate) display_url: String,
+    pub(crate) display_user_agent: Option<String>,
     pub(crate) display_download: Option<Value>,
 }
 
@@ -559,9 +605,10 @@ impl RefreshReport for RefreshOperation {
                             Provider::observed(subscription, load, reply.node_count, |_| None);
                         provider.name = self.display_name;
                         provider.url_redacted = Some(self.display_url);
+                        provider.user_agent = self.display_user_agent;
                         provider.download = self.display_download;
                         self.operations
-                            .succeed(id, OperationResult::ProviderRefresh(provider));
+                            .succeed(id, OperationResult::ProviderRefresh(provider.into()));
                     }
                     ReloadOutcome::CommittedDegraded { generation } => {
                         self.operations.fail(id, "publication_degraded", "Provider nodes were committed but the runtime is degraded.", Some(json!({"committed": true, "active_generation_id": format!("{}:{generation}", self.instance), "datapath_generation_id": null})));
@@ -619,7 +666,7 @@ fn not_refreshable() -> ApiError {
         None,
     )
 }
-fn not_found() -> ApiError {
+pub(super) fn not_found() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         ErrorCode::ResourceNotFound,

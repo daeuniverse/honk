@@ -4743,7 +4743,7 @@ async fn reload_and_merge_never_touch_ebpf_hooks() {
         0,
         "reload/merge must never reconcile interface bindings"
     );
-    cp.datapath_flags.as_ref().unwrap().disable().await.unwrap();
+    cp.datapath_flags.get().unwrap().disable().await.unwrap();
 }
 
 /// Startup rollback skips connection grace even when waiting is enabled.
@@ -5468,7 +5468,7 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             #[cfg(feature = "native-api")]
             api_server.shutdown().await;
 
-            if let Some(flags) = control.datapath_flags.as_ref() {
+            if let Some(flags) = control.datapath_flags.get() {
                 let _ = flags.fence_nfqueue().await;
             }
             let _ = control.ebpf.write().await.set_datapath_ready(false);

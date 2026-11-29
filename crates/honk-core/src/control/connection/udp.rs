@@ -375,7 +375,8 @@ impl ControlPlaneHandle {
             .map(|owner| owner.name());
         let group_owner =
             handoff_group.is_some() || matches!(&raw_dns_route, Some(RawDnsRoute::Group(_)));
-        let mut route = if let Some(snapshot) = &mut packet_routing {
+        #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
+        let (mut route, rule_generation) = if let Some(snapshot) = &mut packet_routing {
             let mut input =
                 build_connection_info(quic_domain.clone(), original_dst, client_addr, "udp", None);
             input.dscp = lease.packet_dscp;
@@ -388,7 +389,11 @@ impl ControlPlaneHandle {
                 (observation.is_recording(), packet_route_budget.as_ref()),
             )
             .await?;
-            std::mem::take(&mut snapshot.decision)
+            #[cfg(feature = "native-api")]
+            let rule_generation = snapshot.generation;
+            #[cfg(not(feature = "native-api"))]
+            let rule_generation = 0u64;
+            (std::mem::take(&mut snapshot.decision), rule_generation)
         } else if let Some(raw_dns_route) = &raw_dns_route {
             let (outbound, mark) = match raw_dns_route {
                 RawDnsRoute::Group(name) => (name.to_string(), None),
@@ -397,14 +402,15 @@ impl ControlPlaneHandle {
                     anyhow::bail!("packet fallback identity requires captured routing")
                 }
             };
-            RoutingDecision {
-                outbound,
-                must: true,
-                mark,
-                matched_rule: None,
-                reroute_by_sniffed_domain: false,
-                native_route: Default::default(),
-            }
+            (
+                RoutingDecision {
+                    outbound,
+                    must: true,
+                    mark,
+                    ..Default::default()
+                },
+                0u64,
+            )
         } else {
             let conn_info = build_connection_info(
                 quic_domain.clone(),
@@ -413,17 +419,35 @@ impl ControlPlaneHandle {
                 "udp",
                 handoff.as_ref(),
             );
-            self.prepare_routing(
-                dial_mode,
-                &conn_info,
-                domain_verified,
-                handoff.as_ref(),
-                handoff_group,
-                #[cfg(feature = "native-api")]
-                observation.is_recording(),
-            )
-            .await
+            #[cfg(feature = "native-api")]
+            {
+                self.prepare_routing(
+                    dial_mode,
+                    &conn_info,
+                    domain_verified,
+                    handoff.as_ref(),
+                    handoff_group,
+                    observation.is_recording(),
+                )
+                .await
+            }
+            #[cfg(not(feature = "native-api"))]
+            {
+                (
+                    self.prepare_routing(
+                        dial_mode,
+                        &conn_info,
+                        domain_verified,
+                        handoff.as_ref(),
+                        handoff_group,
+                    )
+                    .await,
+                    0u64,
+                )
+            }
         };
+        #[cfg(feature = "native-api")]
+        let rule_traffic = route.rule_traffic(rule_generation);
         observation.routed(&mut route);
         #[cfg(feature = "legacy-tc")]
         let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
@@ -435,18 +459,21 @@ impl ControlPlaneHandle {
         };
         let mode_decision = if let Some(snapshot) = &packet_routing {
             let mode = snapshot.mode.clone();
-            route.apply_final_outbound(Some(mode.name.clone()));
+            route.apply_mode_decision(&mode);
             mode
         } else {
             self.apply_mode_override(&mut route, routed_constraint)
                 .await
         };
+        let mode_builtin = mode_decision.builtin_outbound();
         let outbound_name = mode_decision.name;
         let mode_constraint = mode_decision.constraint;
-        let target_domain = if matches!(
-            outbound_name.as_str(),
-            "direct" | "block" | "must_rules" | "control_plane_routing"
-        ) {
+        let target_domain = if mode_builtin.is_some()
+            || (matches!(mode_constraint, OutboundConstraint::Any)
+                && matches!(
+                    outbound_name.as_str(),
+                    "must_rules" | "control_plane_routing"
+                )) {
             None
         } else {
             quic_domain.as_deref().map(Arc::<str>::from)
@@ -463,8 +490,8 @@ impl ControlPlaneHandle {
             .record_udp_route_latency(route_started_at.elapsed());
         #[cfg(feature = "legacy-tc")]
         if let Some((verdicts, identity)) = &pending {
-            match outbound_name.as_str() {
-                "direct" if !matches!(mode_constraint, OutboundConstraint::Group) => {
+            match mode_builtin {
+                Some(honk_ebpf_common::OutboundIndex::Direct) => {
                     if let Some(owner) = original_group {
                         self.revalidate_udp_group(&self.group_manager.read(), &owner)?;
                     }
@@ -511,7 +538,7 @@ impl ControlPlaneHandle {
                     }
                     return Ok(());
                 }
-                "block" if !matches!(mode_constraint, OutboundConstraint::Group) => {
+                Some(honk_ebpf_common::OutboundIndex::Block) => {
                     verdicts.block(*identity, lease).await.inspect_err(|_| {
                         #[cfg(feature = "native-api")]
                         kernel_enforcement(observation, "drop", Some("block_failed"));
@@ -523,7 +550,10 @@ impl ControlPlaneHandle {
                     }
                     return Ok(());
                 }
-                _ => {}
+                Some(other) => {
+                    anyhow::bail!("unexpected built-in UDP mode target: {other:?}");
+                }
+                None => {}
             }
         }
         let requested_ipver = if original_dst.is_ipv6() {
@@ -558,7 +588,7 @@ impl ControlPlaneHandle {
                         )
                     })
                 },
-                |snapshot| snapshot.native.clone(),
+                |snapshot| snapshot.native(),
             );
             #[cfg(feature = "native-api")]
             let mode_constraint = if let Some(expected) = &mode_decision.group_id {
@@ -1073,6 +1103,7 @@ impl ControlPlaneHandle {
                     let (upload, download) = endpoint.byte_counters();
                     crate::connection_tracker::ConnectionEntry {
                         id,
+                        owner_uid: crate::connection_tracker::NO_UID.into(),
                         source: client_addr,
                         destination: original_dst,
                         proxy: node.name.clone(),
@@ -1081,6 +1112,8 @@ impl ControlPlaneHandle {
                             .connection_tracker
                             .native_enabled()
                             .then(|| outbound_name.clone()),
+                        #[cfg(feature = "native-api")]
+                        rule_traffic,
                         #[cfg(feature = "native-api")]
                         native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
                         rule,
@@ -1094,6 +1127,7 @@ impl ControlPlaneHandle {
                         upload,
                         download,
                         start_time: std::time::Instant::now(),
+                        started_at: std::time::SystemTime::now(),
                         domain: quic_domain.clone(),
                         network: "udp",
                         process: match packet_input {
@@ -1109,6 +1143,15 @@ impl ControlPlaneHandle {
             flow.attach_connection(
                 id.as_hyphenated()
                     .encode_lower(&mut uuid::Uuid::encode_buffer()),
+            );
+        }
+        if let Some(uid) = &self.uid {
+            uid.submit(
+                tracker_id,
+                endpoint.native.flow(),
+                17,
+                client_addr,
+                original_dst,
             );
         }
         let first = lease.take_first().ok_or_else(|| {

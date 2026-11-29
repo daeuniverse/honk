@@ -236,11 +236,11 @@ paths:
                       traffic_history:
                         available: true
                         max_window_seconds: 3600
-                        max_points: 360
+                        max_points: 600
                       memory_history:
                         available: true
-                        max_window_seconds: 3600
-                        max_points: 720
+                        max_window_seconds: 600
+                        max_points: 600
                       datapath:
                         available: true
                         kinds:
@@ -607,6 +607,7 @@ paths:
                       - id: source-main
                         path: api.dae
                         kind: main
+                        parent_source_id: null
                         content_sha256: '0000000000000000000000000000000000000000000000000000000000000000'
                         bytes: 60
                         writable: false
@@ -641,6 +642,7 @@ paths:
                       - id: source-main
                         path: config.dae
                         kind: main
+                        parent_source_id: null
                         content_sha256: d1f62f00c6da9ec33956e66b8cc3b4670f164556fc12453193904af23451dec1
                         bytes: 31
                         writable: true
@@ -1627,6 +1629,7 @@ paths:
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
                     instance_id: instance-7
+                    mode: rule
                     lifecycle:
                       state: running
                       started_at: '2026-08-15T08:00:00Z'
@@ -1820,9 +1823,10 @@ paths:
         - Runtime
       summary: Read bounded traffic history
       description: |
-        Reads a bounded in-memory ring of visible traffic samples without
-        starting sampling on GET. This is the only traffic history the native
-        API serves; SSE does not replay it. Requires resources.traffic_history.available.
+        Reads visible traffic samples from an in-memory ring over a 1–3600 second
+        window. GET reads existing samples. SSE does not replay them. Requires
+        resources.traffic_history.available. For 90 days of persistent hourly byte
+        totals, use /api/v1/x-honk/runtime/usage.
         A query above either advertised limit returns 400 invalid_request,
         never a silently clamped window or point limit.
       x-permission: observe
@@ -1862,6 +1866,8 @@ paths:
                     observed_at: '2026-08-15T10:00:00Z'
                     window_seconds: 60
                     sampled_every_seconds: 20
+                    peak_upload_bytes_per_second: '8192'
+                    peak_download_bytes_per_second: '32768'
                     samples:
                       - sampled_at: '2026-08-15T09:59:20Z'
                         upload_bytes_per_second: '2048'
@@ -2145,6 +2151,10 @@ paths:
                       - id: node-hk-01
                         name: hk-01
                         protocol: vless
+                        server: example.com
+                        port: 443
+                        tls: true
+                        hops: null
                         stream_transport: xhttp
                         subscription_tag: provider-a
                         provider_id: provider-a
@@ -2186,14 +2196,14 @@ paths:
       operationId: createNode
       tags:
         - Nodes
-      summary: Add an inline node from a share link
+      summary: Add an inline node from a share link or ordered chain hops
       description: |
         Requires resources.nodes.can_manage; otherwise returns 404
-        capability_not_supported. The engine parses the link with its own
-        share-link support, writes it into the node section of its managed main
-        source under the given name, advances the configuration revision and emits
-        generation.changed. The response does not echo the link; the source text
-        returns it as written (see Visibility in API Configuration). A link the engine
+        capability_not_supported. Supply exactly one of link or hops. The engine
+        parses the link or binds the ordered physical hop names against the assembled
+        configuration, writes the named declaration into its managed main source,
+        advances the revision and emits generation.changed. The source text retains
+        the submitted link (see Visibility in API Configuration). A link the engine
         cannot parse returns 422 unsupported_value with a sanitized reason in
         error.message. A name already in use, or a configuration change while the
         create is being admitted, returns 409 state_conflict. The node belongs to the
@@ -2241,6 +2251,10 @@ paths:
                     id: node-hk-03
                     name: hk-03
                     protocol: vless
+                    server: example.com
+                    port: 443
+                    tls: true
+                    hops: null
                     subscription_tag: null
                     provider_id: inline
                     group_ids:
@@ -2427,6 +2441,8 @@ paths:
                       - id: provider-a
                         name: provider-a
                         kind: subscription
+                        format: uri
+                        user_agent: honk/0.1.0
                         url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                         node_count: 1
                         updated_at: '2026-08-15T10:00:00Z'
@@ -2533,6 +2549,8 @@ paths:
                     id: provider-b
                     name: provider-b
                     kind: subscription
+                    format: null
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/sub?token=secret
                     node_count: 0
                     updated_at: null
@@ -2716,6 +2734,8 @@ paths:
                     id: provider-a
                     name: provider-a
                     kind: subscription
+                    format: uri
+                    user_agent: honk/0.1.0
                     url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                     node_count: 1
                     updated_at: '2026-08-15T10:00:00Z'
@@ -3008,6 +3028,10 @@ paths:
                     id: node-hk-03
                     name: hk-03
                     protocol: vless
+                    server: example.com
+                    port: 443
+                    tls: true
+                    hops: null
                     subscription_tag: null
                     provider_id: inline
                     group_ids:
@@ -3113,7 +3137,7 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
-          description: A group or the routing final outbound still names the node, or the configuration changed while the delete was being admitted (state_conflict); nothing is removed. Filter-matched membership is not a reference. After a concurrent change, read the node back and retry.
+          description: A group final or exit, another chain's hops, or the routing final outbound still references the node, or the configuration changed during deletion (state_conflict). Filter-matched membership permits deletion.
         '413':
           $ref: '#/components/responses/TooLarge'
         '503':
@@ -3155,6 +3179,7 @@ paths:
                 loaded:
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
+                    updating: false
                     assets:
                       - kind: geosite
                         sha256: 3f5a9c1e7b2d4c6a8e0f1b3d5a7c9e1f3b5d7a9c1e3f5a7b9d1c3e5f7a9b1d3c
@@ -3197,6 +3222,7 @@ paths:
                   summary: Files installed by a package, before any update
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
+                    updating: false
                     assets:
                       - kind: geosite
                         sha256: 3f5a9c1e7b2d4c6a8e0f1b3d5a7c9e1f3b5d7a9c1e3f5a7b9d1c3e5f7a9b1d3c
@@ -3384,6 +3410,7 @@ paths:
                     - id: group-proxy
                       name: proxy
                       icon: https://icons.example/proxy.png
+                      exit: null
                       config_revision: '17'
                       policy:
                         kind: urltest
@@ -3452,6 +3479,8 @@ paths:
                         name: jp
                         kind: group
                     config:
+                      member_ids: [node-hk-01, group-jp]
+                      exit: null
                       default_member_id: null
                       final_outbound: direct
                       check_url: null
@@ -3494,8 +3523,11 @@ paths:
                       supports_nested_groups: true
                       mutable_config:
                         - policy
+                        - name
+                        - member_ids
                         - default_member_id
                         - final_outbound
+                        - exit
                         - check_url
                         - check_interval
                         - tolerance
@@ -3525,9 +3557,9 @@ paths:
       operationId: getGroupConfig
       tags:
         - Groups
-      summary: Read the group's policy and configured options
+      summary: Read the group's name, policy and configured options
       description: |
-        Returns the group's policy and config, the same values GET
+        Returns the group's name, policy and config, the same values GET
         /groups/{group_id} embeds, as the target document of PATCH. The ETag is
         the configuration-wide revision in double quotes; it changes only with
         an accepted configuration change.
@@ -3553,10 +3585,13 @@ paths:
               examples:
                 current:
                   value:
+                    name: proxy
                     policy:
                       kind: urltest
                       native: urltest
                     config:
+                      member_ids: [node-hk-01, group-jp]
+                      exit: null
                       default_member_id: null
                       final_outbound: direct
                       check_url: null
@@ -3597,6 +3632,7 @@ paths:
         unsupported_value. Requires resources.groups.config_patch. If-Match carries the
         configuration-wide revision from the ETag of GET; see
         [Groups](/v0.1.0/en/docs/groups.html) for 412 and 409.
+        Replacing member_ids materializes the direct members as static filters. An empty selection or an inexpressible set is refused before writing. Renaming updates source references together; the group_update result identifies the newly published group.
       x-permission: control
       security:
         - bearerAuth: []
@@ -3716,8 +3752,14 @@ paths:
         '428':
           $ref: '#/components/responses/PreconditionRequired'
         '503':
-          $ref: '#/components/responses/Unavailable'
-          description: The change could not be queued (temporarily_unavailable); nothing is written. Retry after Retry-After.
+          description: A pre-write unavailability may be retried. If source replacement already began, details.written is true and committed is false; inspect the files instead of retrying automatically.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+            Retry-After: {description: Only when retry is safe., schema: {type: integer, minimum: 1}}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ErrorResponse'}
   /api/v1/groups/{group_id}/selection:
     parameters:
       - $ref: '#/components/parameters/GroupId'
@@ -4019,6 +4061,7 @@ paths:
                     tcp:
                       - id: tcp-01HZX4K8W5
                         flow_id: flow-23
+                        owner_uid: 10042
                         pname: curl
                         state: active
                         src: 192.168.1.100:12345
@@ -4043,6 +4086,7 @@ paths:
                     udp:
                       - id: udp-01HZX4K8W6
                         flow_id: null
+                        owner_uid: null
                         pname: null
                         state: unknown
                         src: 192.168.1.100:5353
@@ -4548,6 +4592,7 @@ paths:
                       domain: example.com
                       domain_source: tls_sni
                       pid: null
+                      uid: 10042
                       process_path: null
                       src_mac: null
                       ingress: wan
@@ -4681,6 +4726,7 @@ paths:
                       domain: example.com
                       domain_source: explicit
                       pid: null
+                      uid: null
                       process_path: null
                       src_mac: null
                       ingress: wan
@@ -5096,6 +5142,8 @@ paths:
                           line: 12
                           column: 5
                         kind: rule
+                        upload_bytes: '8192'
+                        download_bytes: '65536'
                       - rule_id: traffic:1
                         index: 1
                         expression: dip(198.51.100.0/24) -> proxy
@@ -5107,6 +5155,8 @@ paths:
                           line: 13
                           column: 5
                         kind: rule
+                        upload_bytes: '1024'
+                        download_bytes: '4096'
                       - rule_id: traffic:2
                         index: 2
                         expression: 'fallback: block'
@@ -5114,6 +5164,8 @@ paths:
                         must: false
                         source: null
                         kind: fallback
+                        upload_bytes: '0'
+                        download_bytes: '0'
                     fallback:
                       outbound: block
                       source: null
@@ -5481,7 +5533,11 @@ paths:
         until the process restarts or the next configuration activation resets it; it
         is not written to the configuration file.
 
-        geodata is the exception. It requires resources.geodata.configurable_sources,
+        subscriptions.auto_update requires a credential and a state database. An anonymous
+        loopback caller receives 403 and a credentialed caller without storage receives 404.
+        A successful change takes effect immediately and survives restart.
+
+        geodata requires resources.geodata.configurable_sources,
         control and a credential; an anonymous loopback caller gets 403
         permission_denied. The engine keeps a geodata patch as an override for as
         long as resources.geodata.lifecycle advertises and does not change the
@@ -6664,6 +6720,352 @@ paths:
           $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
+  /api/v1/x-honk/nodes/{node_id}/share-link:
+    parameters:
+      - $ref: '#/components/parameters/NodeId'
+    get:
+      operationId: getHonkNodeShareLink
+      tags: [Nodes]
+      summary: Export one accepted node as a credential-bearing share URI
+      description: Virtual nodes and settings the import dialect cannot preserve return 422. Listener secrets in display names are masked; secrets in dial parameters prevent export.
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: A share link for the accepted dial configuration
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [link]
+                properties:
+                  link: {type: string, minLength: 1}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+  /api/v1/x-honk/providers/{provider_id}:
+    patch:
+      operationId: editHonkProvider
+      tags: [Providers]
+      summary: Edit a subscription declaration in the writable main source
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - {$ref: '#/components/parameters/ProviderId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                name: {type: string, minLength: 1, maxLength: 64, not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}}
+                user_agent: {type: [string, 'null'], minLength: 1, maxLength: 256, pattern: '^[ -~]+$', description: Null restores the configured default.}
+                update_interval: {type: integer, minimum: 0, maximum: 31536000, description: Seconds between refreshes. Zero disables periodic refresh.}
+                cache: {type: boolean}
+      responses:
+        '200':
+          description: The committed provider. A changed fetch identity can receive a new ID.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider, nodes_cleared]
+                properties:
+                  provider: {$ref: '#/components/schemas/Provider'}
+                  nodes_cleared: {type: boolean, description: The previous identity had nodes and its replacement has none.}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/export:
+    get:
+      operationId: exportHonkConfig
+      summary: Download the accepted configuration as one inlined dae file
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema: {type: string, enum: [portable, archive], default: portable}
+          description: Portable strips listener secret declarations and masks copies. Archive preserves accepted file sources or restores the effective listener secrets stored with the configuration database. An archive containing listener secrets requires an authenticated administrator.
+      responses:
+        '200':
+          description: UTF-8 dae configuration with a strong SHA-256 ETag over the response body
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+            ETag: {$ref: '#/components/headers/ETag'}
+            Content-Disposition:
+              required: true
+              schema: {type: string, pattern: '^attachment; filename="honk(-r[0-9]+)?\.dae"$'}
+          content:
+            text/plain:
+              schema: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/import:
+    post:
+      operationId: importHonkConfig
+      summary: Re-import the startup configuration tree into the configuration database
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Required replay key for re-importing the startup configuration tree.
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [replace]
+              additionalProperties: false
+              properties:
+                replace: {type: boolean}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '428': {$ref: '#/components/responses/PreconditionRequired'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/revisions:
+    get:
+      operationId: listHonkRevisions
+      summary: List stored revisions from newest to oldest
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: Current head and revision metadata from one database snapshot
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevisionList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/revisions/{number}:
+    parameters:
+      - name: number
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    get:
+      operationId: getHonkRevision
+      summary: Read the stored files of one revision with listener secrets stripped
+      tags: [Configuration]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200':
+          description: Revision metadata and original files in loader preorder
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevisionDetail'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    patch:
+      operationId: renameHonkRevision
+      summary: Set or clear the display name of an existing revision
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              additionalProperties: false
+              properties:
+                name:
+                  oneOf:
+                    - {type: 'null'}
+                    - type: string
+                      minLength: 1
+                      maxLength: 128
+                      not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}
+      responses:
+        '200':
+          description: Updated metadata of the same revision
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkRevision'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/config/revisions/{number}/activate:
+    parameters:
+      - name: number
+        in: path
+        required: true
+        schema: {type: integer, minimum: 1}
+    post:
+      operationId: activateHonkRevision
+      summary: Validate and activate a stored configuration revision
+      tags: [Configuration]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - {$ref: '#/components/parameters/IdempotencyKey'}
+      responses:
+        '202': {$ref: '#/components/responses/OperationAccepted'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/runtime/mode:
+    get:
+      operationId: getHonkRuntimeMode
+      summary: Read the published mode and pinned Global target
+      tags: [Runtime]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/HonkRuntimeMode'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    put:
+      operationId: setHonkRuntimeMode
+      summary: Publish the mode and optional target together
+      tags: [Runtime]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: {$ref: '#/components/schemas/HonkMode'}
+                target:
+                  type: [object, 'null']
+                  description: An explicit target updates the pinned Global target in the same write even when switching to rule or direct. An omitted or null target retains the pin; Global without a previous pin selects the first available group, then the first node if there are no groups.
+                  additionalProperties: false
+                  required: [kind, id]
+                  properties:
+                    kind: {type: string, enum: [group, node]}
+                    id: {type: string, minLength: 1}
+      responses:
+        '200': {$ref: '#/components/responses/HonkRuntimeMode'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/runtime/usage:
+    get:
+      operationId: getHonkTrafficUsage
+      summary: Read visible userspace traffic usage from UTC hour buckets
+      tags: [Runtime]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      parameters:
+        - name: granularity
+          in: query
+          schema: {type: string, enum: [hour, day], default: day}
+        - name: tz_offset_minutes
+          in: query
+          description: A day contains each whole UTC hour whose start falls on that local date.
+          schema: {type: integer, minimum: -840, maximum: 840, default: 0}
+      responses:
+        '200':
+          description: Ascending nonempty buckets including pending samples
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HonkUsage'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
 components:
   securitySchemes:
     bearerAuth:
@@ -6891,6 +7293,29 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/OperationAccepted'
+    HonkRuntimeMode:
+      description: Published runtime mode and target identity
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+        X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [mode, source, revision, writable, target]
+            properties:
+              mode: {$ref: '#/components/schemas/HonkMode'}
+              source: {type: string, enum: [config, runtime]}
+              revision: {type: integer, minimum: 0}
+              writable: {type: boolean}
+              target:
+                type: [object, 'null']
+                required: [kind, id, name, available]
+                properties:
+                  kind: {type: string, enum: [group, node]}
+                  id: {type: string, minLength: 1}
+                  name: {type: string, description: Display name with listener secrets masked.}
+                  available: {type: boolean, description: The pinned identity exists in the active configuration.}
     BadRequest:
       description: Malformed parameters or request shape
       headers:
@@ -7206,6 +7631,73 @@ components:
                 Cache-Control: no-store
                 X-Content-Type-Options: nosniff
   schemas:
+    HonkRevision:
+      type: object
+      required: [revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources]
+      properties:
+        revision: {type: integer, minimum: 1}
+        parent: {type: [integer, 'null'], minimum: 1}
+        name: {type: [string, 'null']}
+        created_at: {$ref: '#/components/schemas/Timestamp'}
+        principal: {type: string}
+        origin: {type: string, enum: [import, write, activate]}
+        content_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        bytes: {$ref: '#/components/schemas/SafeUInt'}
+        sources:
+          type: array
+          items:
+            type: object
+            required: [path, sha256]
+            properties:
+              path: {type: string}
+              sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+    HonkRevisionList:
+      type: object
+      required: [active, max_revisions, revisions]
+      properties:
+        active: {type: [integer, 'null'], minimum: 1}
+        max_revisions: {type: integer, minimum: 1}
+        revisions:
+          type: array
+          items: {$ref: '#/components/schemas/HonkRevision'}
+    HonkRevisionDetail:
+      allOf:
+        - {$ref: '#/components/schemas/HonkRevision'}
+        - type: object
+          required: [files]
+          properties:
+            files:
+              type: array
+              minItems: 1
+              items:
+                allOf:
+                  - {$ref: '#/components/schemas/HonkRevision/properties/sources/items'}
+                  - type: object
+                    required: [parent, content]
+                    properties:
+                      parent: {type: [integer, 'null'], minimum: 0, description: Preorder index of the including file.}
+                      content: {type: string}
+    HonkMode:
+      type: string
+      enum: [rule, direct, global]
+    HonkUsage:
+      type: object
+      required: [observed_at, granularity, tz_offset_minutes, retention_days, buckets]
+      properties:
+        observed_at: {$ref: '#/components/schemas/Timestamp'}
+        granularity: {type: string, enum: [hour, day]}
+        tz_offset_minutes: {type: integer, minimum: -840, maximum: 840}
+        retention_days: {const: 90}
+        buckets:
+          type: array
+          items:
+            type: object
+            required: [bucket_start, date, upload_bytes, download_bytes]
+            properties:
+              bucket_start: {$ref: '#/components/schemas/Timestamp'}
+              date: {type: [string, 'null'], format: date}
+              upload_bytes: {$ref: '#/components/schemas/UInt64'}
+              download_bytes: {$ref: '#/components/schemas/UInt64'}
     EmptyObject:
       type: object
       additionalProperties: false
@@ -7354,6 +7846,34 @@ components:
             - operations
             - geodata
           properties:
+            x-honk:
+              type: object
+              required:
+                - config_export
+                - config_import
+                - config_revisions
+                - config_revision
+                - node_share_link
+                - provider_edit
+                - runtime_usage
+                - runtime_mode
+              properties:
+                config_export:
+                  const: /api/v1/x-honk/config/export
+                config_import:
+                  const: /api/v1/x-honk/config/import
+                config_revisions:
+                  const: /api/v1/x-honk/config/revisions
+                config_revision:
+                  const: /api/v1/x-honk/config/revisions/{number}
+                node_share_link:
+                  const: /api/v1/x-honk/nodes/{node_id}/share-link
+                provider_edit:
+                  const: /api/v1/x-honk/providers/{provider_id}
+                runtime_usage:
+                  const: /api/v1/x-honk/runtime/usage
+                runtime_mode:
+                  const: /api/v1/x-honk/runtime/mode
             version:
               type: string
               const: /api/v1/version
@@ -7624,6 +8144,56 @@ components:
               additionalProperties:
                 $ref: '#/components/schemas/AvailableResource'
           properties:
+            x-honk:
+              type: object
+              required:
+                - config_export
+                - config_import
+                - config_revisions
+                - config_revision
+                - node_share_link
+                - provider_edit
+                - runtime_usage
+                - runtime_mode
+              properties:
+                config_export:
+                  $ref: '#/components/schemas/AvailableResource'
+                config_import:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    replace_required: {type: boolean}
+                config_revisions:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    can_activate: {type: boolean}
+                    max_revisions: {$ref: '#/components/schemas/SafeUInt'}
+                config_revision:
+                  type: object
+                  required: [available]
+                  properties:
+                    available: {type: boolean}
+                    can_rename: {type: boolean}
+                node_share_link:
+                  $ref: '#/components/schemas/AvailableResource'
+                  description: The engine can export a share link for a representable node.
+                provider_edit:
+                  $ref: '#/components/schemas/AvailableResource'
+                runtime_usage:
+                  type: object
+                  required: [available, retention_days]
+                  properties:
+                    available: {type: boolean}
+                    retention_days: {$ref: '#/components/schemas/SafeUInt'}
+                runtime_mode:
+                  type: object
+                  required: [available, writable]
+                  properties:
+                    available: {type: boolean, description: A runtime mode owner is installed.}
+                    writable: {type: boolean, description: The running engine can currently accept a mode write.}
             config:
               type: object
               required:
@@ -8480,7 +9050,11 @@ components:
           required:
             - writable
             - loaded_at
+            - parent_source_id
           properties:
+            parent_source_id:
+              type: [string, 'null']
+              description: ID of the including source in this snapshot. Null for the main source.
             writable:
               type: boolean
               description: |
@@ -8784,6 +9358,7 @@ components:
       required:
         - observed_at
         - instance_id
+        - mode
         - lifecycle
         - generation
         - datapath
@@ -8796,6 +9371,10 @@ components:
         instance_id:
           type: string
           minLength: 1
+        mode:
+          oneOf:
+            - {$ref: '#/components/schemas/HonkMode'}
+            - {type: 'null'}
         lifecycle:
           type: object
           required:
@@ -9079,6 +9658,8 @@ components:
         - observed_at
         - window_seconds
         - sampled_every_seconds
+        - peak_upload_bytes_per_second
+        - peak_download_bytes_per_second
         - samples
       description: |
         Samples lie in (observed_at - window_seconds, observed_at], oldest first.
@@ -9099,6 +9680,12 @@ components:
           type: number
           exclusiveMinimum: 0
           description: Nominal interval between returned samples after thinning, or the recorder interval for an empty result; not the rate averaging interval.
+        peak_upload_bytes_per_second:
+          $ref: '#/components/schemas/NullableUInt64'
+          description: Highest non-null upload rate among all retained samples in the requested window, before thinning. Null when no upload rate was observed.
+        peak_download_bytes_per_second:
+          $ref: '#/components/schemas/NullableUInt64'
+          description: Highest non-null download rate among all retained samples in the requested window, before thinning. Null when no download rate was observed.
         samples:
           type: array
           description: At most max_points retained samples; missed intervals remain gaps, never fabricated zero traffic.
@@ -9310,6 +9897,12 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/SafeError'
+        x-honk:
+          type: object
+          properties:
+            routing:
+              description: Routing policy observed by the userspace packet backend.
+              $ref: '#/components/schemas/EbpfRoutingSummary'
     EbpfDetail:
       allOf:
         - $ref: '#/components/schemas/EbpfSummary'
@@ -9546,6 +10139,10 @@ components:
         - id
         - name
         - protocol
+        - server
+        - port
+        - tls
+        - hops
         - subscription_tag
         - group_ids
         - health
@@ -9560,6 +10157,21 @@ components:
           type:
             - string
             - 'null'
+        server:
+          type: [string, 'null']
+          description: Configured endpoint hostname or unbracketed IP literal.
+        port:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 65535
+        tls:
+          type: [boolean, 'null']
+          description: Whether the protocol uses TLS or REALITY. Null for built-ins and chains.
+        hops:
+          type: [array, 'null']
+          items:
+            type: string
+          description: Configured chain hop names in entry-to-exit order.
         stream_transport:
           type:
             - string
@@ -9615,6 +10227,8 @@ components:
         - name
         - kind
         - url_redacted
+        - format
+        - user_agent
         - node_count
         - updated_at
         - expires_at
@@ -9641,6 +10255,12 @@ components:
             - 'null'
           minLength: 1
           description: The configured source URL as written, with only listener-secret values masked; subscription credentials in it are returned. Null for file/inline sources. The wire name is kept for compatibility.
+        format:
+          enum: [clash, sing_box, sip008, uri, records, null]
+          description: Format of the last accepted subscription body, including a restored cached body.
+        user_agent:
+          type: [string, 'null']
+          description: Effective subscription User-Agent with listener secrets masked. Null for inline nodes.
         node_count:
           $ref: '#/components/schemas/SafeUInt'
         updated_at:
@@ -9824,7 +10444,9 @@ components:
       additionalProperties: false
       required:
         - name
-        - link
+      oneOf:
+        - required: [link]
+        - required: [hops]
       properties:
         name:
           type: string
@@ -9836,6 +10458,14 @@ components:
           minLength: 1
           maxLength: 8192
           description: A share link in a scheme the engine parses (for example vless, vmess, trojan, ss); stored in the managed main source, whose text returns it as written.
+        hops:
+          type: array
+          minItems: 2
+          maxItems: 4
+          items:
+            type: string
+            minLength: 1
+          description: Names of physical nodes in entry-to-exit order, resolved during activation.
     GeoAssetKind:
       type: string
       enum:
@@ -9894,9 +10524,13 @@ components:
       required:
         - observed_at
         - assets
+        - updating
       properties:
         observed_at:
           $ref: '#/components/schemas/Timestamp'
+        updating:
+          type: boolean
+          description: Whether a manual or scheduled geodata update is pending or running.
         assets:
           type: array
           items:
@@ -10186,13 +10820,23 @@ components:
           enum:
             - node
             - group
+        coverage:
+          type: object
+          description: Evidence for this immediate member in the Score group's reported aggregate verification snapshot. Absent for other policies.
+          required: [state, usable, question]
+          properties:
+            state: {type: string, enum: [evaluated, pending, unevaluated, excluded]}
+            usable: {type: boolean}
+            question: {type: string, enum: [none, availability, response, qualification, recovery]}
     GroupConfigDocument:
       type: object
-      description: The group's policy and configured options, the target document of PATCH /groups/{group_id}/config.
+      description: The group's name, policy and configured options, the target document of PATCH /groups/{group_id}/config.
       required:
+        - name
         - policy
         - config
       properties:
+        name: {type: string, minLength: 1}
         policy:
           $ref: '#/components/schemas/GroupPolicy'
         config:
@@ -10201,8 +10845,10 @@ components:
       type: object
       description: The group's own configured options, patched through PATCH /groups/{group_id}/config. For an option the engine supports, null means the group sets no value of its own and the engine's inheritance and defaults apply. Engine-only options go in a nested x-<engine> member, for example config["x-dae"].check_addresses; GET reports these members and they are not patch targets. Other unlisted keys are not allowed.
       required:
+        - member_ids
         - default_member_id
         - final_outbound
+        - exit
         - check_url
         - check_interval
         - tolerance
@@ -10214,6 +10860,11 @@ components:
           type: object
           description: The engine's own group options, keyed by name. GET reports them; PATCH does not address them.
       properties:
+        member_ids:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+          description: Direct node and subgroup IDs in runtime order. Writing this list replaces dynamic filters with explicit members.
         default_member_id:
           type:
             - string
@@ -10222,6 +10873,9 @@ components:
           type:
             - string
             - 'null'
+        exit:
+          type: [string, 'null']
+          description: Name of the group's configured exit node.
         check_url:
           description: The one health-check URL. Engines probe this URL only; there is no list of URLs. The value read back may be masked, so it is a MaskedHttpUrl rather than a SafeHttpUrl.
           oneOf:
@@ -10354,6 +11008,23 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/GroupHealthObservation'
+        score:
+          type: object
+          description: Score group detail only. Counters sum this group's TCP and UDP scopes; coverage counts distinct candidate leaves from TCP verification, or UDP if TCP has no snapshot.
+          required: [connections_started, trials_succeeded, trials_failed, trials_cancelled, coverage]
+          properties:
+            connections_started: {$ref: '#/components/schemas/UInt64', description: Original business starts plus trial starts.}
+            trials_succeeded: {$ref: '#/components/schemas/UInt64'}
+            trials_failed: {$ref: '#/components/schemas/UInt64'}
+            trials_cancelled: {$ref: '#/components/schemas/UInt64'}
+            coverage:
+              type: object
+              required: [candidates, evaluated, unevaluated, pending]
+              properties:
+                candidates: {$ref: '#/components/schemas/SafeUInt'}
+                evaluated: {$ref: '#/components/schemas/SafeUInt'}
+                unevaluated: {$ref: '#/components/schemas/SafeUInt'}
+                pending: {$ref: '#/components/schemas/SafeUInt'}
     GroupCapabilities:
       type: object
       required:
@@ -10378,8 +11049,11 @@ components:
             type: string
             enum:
               - policy
+              - name
+              - member_ids
               - default_member_id
               - final_outbound
+              - exit
               - check_url
               - check_interval
               - tolerance
@@ -10438,6 +11112,7 @@ components:
         - icon
         - config_revision
         - policy
+        - exit
         - member_count
         - selection
       properties:
@@ -10459,6 +11134,8 @@ components:
           description: Same opaque configuration revision as Group.config_revision; preserve without numeric parsing.
         policy:
           $ref: '#/components/schemas/GroupPolicy'
+        exit:
+          $ref: '#/components/schemas/GroupConfig/properties/exit'
         member_count:
           type: integer
           minimum: 0
@@ -10486,8 +11163,11 @@ components:
       items:
         oneOf:
           - $ref: '#/components/schemas/PolicyPatch'
+          - $ref: '#/components/schemas/GroupNamePatch'
+          - $ref: '#/components/schemas/GroupMembersPatch'
           - $ref: '#/components/schemas/MemberIdPatch'
           - $ref: '#/components/schemas/OutboundPatch'
+          - $ref: '#/components/schemas/ExitPatch'
           - $ref: '#/components/schemas/CheckUrlPatch'
           - $ref: '#/components/schemas/PositiveIntegerPatch'
           - $ref: '#/components/schemas/TolerancePatch'
@@ -10496,6 +11176,24 @@ components:
           - $ref: '#/components/schemas/RemovePatch'
           - $ref: '#/components/schemas/CopyMovePatch'
       description: RFC 6902 operations over the group's policy and config, applied in order. Bounded by resources.groups.max_patch_operations. Members an operation object does not define are ignored (RFC 6902 §4).
+    GroupNamePatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op: {enum: [add, replace, test]}
+        path: {const: /name}
+        value: {type: string, minLength: 1, not: {pattern: '[\u0000-\u001f\u007f-\u009f]'}}
+    GroupMembersPatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op: {enum: [add, replace, test]}
+        path: {const: /config/member_ids}
+        value:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: {type: string, minLength: 1}
     PolicyPatch:
       type: object
       required:
@@ -10554,6 +11252,22 @@ components:
           type:
             - string
             - 'null'
+    ExitPatch:
+      type: object
+      required: [op, path, value]
+      properties:
+        op:
+          type: string
+          enum: [add, replace, test]
+        path:
+          const: /config/exit
+        value:
+          oneOf:
+            - type: 'null'
+            - type: string
+              minLength: 1
+              not:
+                pattern: '[\u0000-\u001f\u007f-\u009f]'
     CheckUrlPatch:
       type: object
       required:
@@ -10663,8 +11377,11 @@ components:
       type: string
       enum:
         - /policy
+        - /name
+        - /config/member_ids
         - /config/default_member_id
         - /config/final_outbound
+        - /config/exit
         - /config/check_url
         - /config/check_interval
         - /config/tolerance
@@ -10680,6 +11397,7 @@ components:
           const: remove
         path:
           $ref: '#/components/schemas/MutableGroupPath'
+          not: {enum: [/name, /config/member_ids]}
     CopyMovePatch:
       type: object
       required:
@@ -10695,6 +11413,14 @@ components:
           $ref: '#/components/schemas/MutableGroupPath'
         from:
           $ref: '#/components/schemas/MutableGroupPath'
+      if:
+        properties:
+          op:
+            const: move
+      then:
+        properties:
+          from:
+            not: {enum: [/name, /config/member_ids]}
     GroupSelectionRequest:
       type: object
       additionalProperties: false
@@ -11018,6 +11744,7 @@ components:
       required:
         - id
         - flow_id
+        - owner_uid
         - pname
         - state
         - outbound
@@ -11042,6 +11769,8 @@ components:
           type:
             - string
             - 'null'
+        owner_uid:
+          $ref: '#/components/schemas/ConnectionOwnerUid'
         pname:
           type:
             - string
@@ -11182,6 +11911,11 @@ components:
         - complete
         - partial
         - disabled
+    ConnectionOwnerUid:
+      type: [integer, 'null']
+      minimum: 0
+      maximum: 4294967294
+      description: OS owner UID resolved for this original socket tuple; null when unknown.
     FlowInput:
       type: object
       required:
@@ -11190,6 +11924,7 @@ components:
         - domain
         - domain_source
         - pid
+        - uid
         - process_path
         - src_mac
         - ingress
@@ -11215,6 +11950,8 @@ components:
             - $ref: '#/components/schemas/DomainSource'
         pid:
           $ref: '#/components/schemas/NullableSafeUInt'
+        uid:
+          $ref: '#/components/schemas/ConnectionOwnerUid'
         process_path:
           type:
             - string
@@ -12645,6 +13382,8 @@ components:
         - must
         - source
         - kind
+        - upload_bytes
+        - download_bytes
       properties:
         rule_id:
           type: string
@@ -12670,6 +13409,12 @@ components:
           enum:
             - rule
             - fallback
+        upload_bytes:
+          $ref: '#/components/schemas/UInt64'
+          description: Visible tracked upload bytes attributed to this userspace rule or fallback in this generation. Excludes kernel decisions and fixed DNS routes.
+        download_bytes:
+          $ref: '#/components/schemas/UInt64'
+          description: Visible tracked download bytes under the same accounting scope as upload_bytes.
     RuleFallback:
       type: object
       required:
@@ -13417,6 +14162,15 @@ components:
         - record_logs
         - record_dns_log
         - geodata
+        - subscriptions.auto_update
+    HonkSubscriptionSettings:
+      type: object
+      additionalProperties: false
+      required: [auto_update]
+      properties:
+        auto_update:
+          type: boolean
+          description: Enables automatic subscription fetches. Manual refresh and offline cache restoration remain available.
     RuntimeSettings:
       type: object
       required:
@@ -13490,6 +14244,8 @@ components:
             grace_remaining_seconds:
               $ref: '#/components/schemas/SafeUInt'
               description: Seconds left in the engine's attachment grace after the last client left, 0 while a client is attached or once the grace has run out. Which recorders follow this grace is engine-defined, and a recorder may keep its own demand timer that this value does not count. Absent when the engine keeps no attachment grace.
+        subscriptions:
+          $ref: '#/components/schemas/HonkSubscriptionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettings'
           description: Geodata download sources and automatic updates. Present when resources.geodata.configurable_sources is true. URLs are returned as written, with only listener-secret values masked, to every admitted caller.
@@ -13533,6 +14289,8 @@ components:
             retention_seconds:
               $ref: '#/components/schemas/SafeUInt'
               minimum: 1
+        subscriptions:
+          $ref: '#/components/schemas/HonkSubscriptionSettings'
         geodata:
           $ref: '#/components/schemas/GeoDataSettingsPatch'
     RecorderMode:

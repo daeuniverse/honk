@@ -392,6 +392,7 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
     // A known path answers an unsupported method with 405 and its `Allow` list.
     for (method, path) in [
         (Method::POST, "/api/v1/runtime"),
+        (Method::POST, "/api/v1/x-honk/runtime/mode"),
         (Method::PUT, "/api/v1/config"),
         (Method::GET, "/api/v1/connections/live-id"),
     ] {
@@ -409,6 +410,9 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
         );
         // axum serves HEAD wherever it serves GET, so `Allow` names both.
         let listed: Vec<_> = allow.split(", ").collect();
+        if path == "/api/v1/x-honk/runtime/mode" {
+            assert!(listed.contains(&"PUT"));
+        }
         assert_eq!(
             listed.contains(&"GET"),
             listed.contains(&"HEAD"),
@@ -535,17 +539,20 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
 fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> ConnectionEntry {
     ConnectionEntry {
         id: id.parse().unwrap(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
         source: source.parse().unwrap(),
         destination: "198.51.100.10:443".parse().unwrap(),
         proxy: "current-leaf-must-not-be-used".into(),
         routed_outbound: Some("routed-group".into()),
         native_flow_id: None,
+        rule_traffic: None,
         rule: "private-legacy-rule".into(),
         rule_payload: "private-legacy-payload".into(),
         chains: vec!["private-legacy-chain".into()],
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: observed,
+        started_at: SystemTime::UNIX_EPOCH + Duration::from_secs(42),
         domain: None,
         network,
         process: None,

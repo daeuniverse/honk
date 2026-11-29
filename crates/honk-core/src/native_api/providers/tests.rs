@@ -41,12 +41,21 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
         ..Default::default()
     };
     let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    let inline = fixture.get("/api/v1/providers/inline").await;
+    for key in ["format", "user_agent"] {
+        assert_eq!(inline.get(key), Some(&Value::Null));
+    }
     for _ in 0..3 {
         let list = fixture.get("/api/v1/providers").await;
         let detail = fixture
             .get(&format!("/api/v1/providers/{}", subscription.id))
             .await;
         assert_eq!(detail["node_count"], 1);
+        assert_eq!(detail["format"], "uri");
+        assert_eq!(
+            detail["user_agent"],
+            crate::subscription::DEFAULT_SUBSCRIPTION_USER_AGENT
+        );
         assert_eq!(detail["status"], "ok");
         assert!(detail["updated_at"].is_string());
         assert_eq!(detail["url_redacted"], subscription.url);
@@ -73,6 +82,7 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
             .get(&format!("/api/v1/providers/{}", disabled.id))
             .await;
         assert_eq!(disabled["node_count"], 0);
+        assert_eq!(disabled.get("format"), Some(&Value::Null));
         assert_eq!(disabled["status"], "stale");
         assert!(disabled["updated_at"].is_null() && disabled["last_error"].is_null());
     }
@@ -81,6 +91,48 @@ async fn provider_get_is_safe_pure_and_counts_accepted_provenance_not_display_na
         1,
         "GET must never fetch"
     );
+    fixture.stop().await;
+    origin.stop().await;
+}
+
+#[tokio::test]
+async fn provider_format_follows_the_body_accepted_by_publication() {
+    let mut origin = Origin::new().await;
+    let subscription = origin.subscription();
+    let id = subscription.id;
+    let path = format!("/api/v1/providers/{id}");
+    let config = Config {
+        subscriptions: vec![subscription],
+        ..Default::default()
+    };
+    let mut fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    let mut previous = "uri";
+    for (format, body) in [
+        (
+            "clash",
+            "proxies:\n  - {name: c, type: socks5, server: 127.0.0.1, port: 1081}",
+        ),
+        (
+            "sing_box",
+            r#"{"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1082}]}"#,
+        ),
+        (
+            "sip008",
+            r#"{"version":1,"servers":[{"remarks":"ss","server":"127.0.0.1","server_port":1083,"method":"aes-128-gcm","password":"test"}]}"#,
+        ),
+        ("records", "[Proxy]\nr = socks5, 127.0.0.1, 1084\n"),
+    ] {
+        let operation: Value = fixture.refresh(id, format).await.json().await.unwrap();
+        respond(origin.next().await, body).await;
+        let merge = timeout(WAIT, fixture.merges.recv()).await.unwrap().unwrap();
+        assert_eq!(fixture.get(&path).await["format"], previous);
+        fixture.commands.send(merge).await.unwrap();
+        let done = fixture.terminal(&operation).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["format"], format);
+        assert_eq!(fixture.get(&path).await["format"], format);
+        previous = format;
+    }
     fixture.stop().await;
     origin.stop().await;
 }
@@ -265,6 +317,7 @@ async fn failed_fetch_and_failed_merge_preserve_previously_accepted_nodes() {
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(provider["updated_at"], after_fetch["updated_at"]);
+    assert_eq!(provider["format"], "uri");
     assert_eq!(provider["last_error"]["code"], "publication_rejected");
     assert_eq!(
         provider["last_error"]["details"],
@@ -293,6 +346,7 @@ async fn cache_load_is_stale_until_ack_and_startup_or_periodic_fetch_shares_api_
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(cached["status"], "stale");
+    assert_eq!(cached["format"], "uri");
     assert_eq!(cached["node_count"], 1);
     assert!(cached["updated_at"].is_string());
     assert_eq!(
@@ -414,6 +468,7 @@ async fn failed_initial_fetch_is_error_without_fabricated_success_time() {
         .get(&format!("/api/v1/providers/{}", subscription.id))
         .await;
     assert_eq!(provider["status"], "error");
+    assert_eq!(provider.get("format"), Some(&Value::Null));
     assert_eq!(provider["node_count"], 0);
     assert!(provider["updated_at"].is_null());
     assert_eq!(provider["last_error"]["code"], "fetch_failed");
@@ -759,6 +814,7 @@ async fn refresh_results_keep_full_urls_except_listener_values() {
     let mut origin = Origin::new().await;
     let mut subscription = origin.subscription();
     subscription.name.push_str("-provider-admin-token");
+    subscription.user_agent = Some("client/provider-admin-token".into());
     let mut config = Config::default();
     config.experimental.clash_api.secret = "private-query".into();
     config.subscriptions.push(subscription.clone());
@@ -772,6 +828,7 @@ async fn refresh_results_keep_full_urls_except_listener_values() {
         .await;
     assert_eq!(before["url_redacted"], expected_url);
     assert_eq!(before["name"], expected_name);
+    assert_eq!(before["user_agent"], "client/<redacted>");
     let accepted: Value = fixture
         .refresh(subscription.id, "masked-refresh")
         .await
@@ -785,6 +842,7 @@ async fn refresh_results_keep_full_urls_except_listener_values() {
     assert_eq!(terminal["result"]["id"], subscription.id.to_string());
     assert_eq!(terminal["result"]["url_redacted"], expected_url);
     assert_eq!(terminal["result"]["name"], expected_name);
+    assert_eq!(terminal["result"]["user_agent"], "client/<redacted>");
     fixture.stop().await;
     origin.stop().await;
 }
@@ -837,6 +895,7 @@ async fn degraded_refresh_reports_userspace_commit_without_a_kernel_generation()
         instance: state.instance_id.clone(),
         display_name: "provider".into(),
         display_url: "https://example.test/sub".into(),
+        display_user_agent: None,
         display_download: None,
     });
     operation.accept();
@@ -925,11 +984,12 @@ async fn refresh_publishes_configured_xhttp_transport_in_node_catalog() {
 fn retained_bytes_charge_the_owned_route_and_error_json() {
     let bare = Provider::inline(0);
     let mut owned = bare.clone();
+    owned.user_agent = Some("u".repeat(80));
     owned.download = Some(json!({"route": "group", "group_id": "g".repeat(64)}));
     owned.last_error = Some(ProviderError {
         code: "rejected",
         message: "rejected",
         details: Some(json!({"diagnostic_code": "d".repeat(100)})),
     });
-    assert!(owned.retained_bytes() >= bare.retained_bytes() + 64 + 100);
+    assert!(owned.retained_bytes() >= bare.retained_bytes() + 80 + 64 + 100);
 }

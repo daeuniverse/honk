@@ -439,7 +439,7 @@ fn reap_tcp(result: Option<Result<(), tokio::task::JoinError>>) -> EpochEvent {
 impl ControlPlane {
     async fn fence_runtime(&self) -> anyhow::Result<()> {
         let mut error = None;
-        if let Some(flags) = self.datapath_flags.as_ref() {
+        if let Some(flags) = self.datapath_flags.get() {
             retain_error(&mut error, flags.fence_nfqueue().await);
         }
         retain_error(

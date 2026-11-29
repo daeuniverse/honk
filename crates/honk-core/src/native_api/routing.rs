@@ -147,6 +147,10 @@ pub(crate) fn located(
     )
 }
 
+fn decimal_u64<S: serde::Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct RoutingRule {
     pub(crate) rule_id: String,
@@ -154,6 +158,10 @@ pub(crate) struct RoutingRule {
     pub(crate) expression: String,
     pub(crate) outbound: String,
     pub(crate) must: bool,
+    #[serde(serialize_with = "decimal_u64")]
+    pub(crate) upload_bytes: u64,
+    #[serde(serialize_with = "decimal_u64")]
+    pub(crate) download_bytes: u64,
     pub(crate) source: Option<RuleSource>,
     pub(crate) kind: &'static str,
 }
@@ -280,10 +288,11 @@ pub(super) async fn rules(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     let deadline = Instant::now() + TIMEOUT;
-    let result = tokio::time::timeout_at(deadline.into(), async {
+    let (mut result, generation, slot_count) = tokio::time::timeout_at(deadline.into(), async {
         let router = state.traffic_router.read().await;
         let config = state.config.read().await;
         let generation = state.diagnostics.read().generation;
+        let slot_count = router.route_count() + 1;
         let mut result = dictionary(&router, &state.instance_id, generation, deadline, id)?;
         let source = |index| {
             state
@@ -320,10 +329,25 @@ pub(super) async fn rules(
             }
         }
         result.fallback.source = result.rules.last().and_then(|rule| rule.source.clone());
-        Ok::<_, ApiError>(result)
+        Ok::<_, ApiError>((result, generation, slot_count))
     })
     .await
     .map_err(|_| snapshot_unavailable(id))??;
+    let tracker = std::sync::Arc::clone(&state.tracker);
+    let bytes = tokio::time::timeout_at(
+        deadline.into(),
+        tokio::task::spawn_blocking(move || {
+            tracker.rule_traffic_snapshot(generation, slot_count, deadline)
+        }),
+    )
+    .await
+    .map_err(|_| snapshot_unavailable(id))?
+    .map_err(|_| snapshot_unavailable(id))?
+    .ok_or_else(|| snapshot_unavailable(id))?;
+    for (rule, (up, down)) in result.rules.iter_mut().zip(bytes) {
+        rule.upload_bytes = up;
+        rule.download_bytes = down;
+    }
     Ok(Json(super::config::administrative_projection(
         state,
         json!(result),
@@ -347,6 +371,8 @@ fn dictionary(
             expression: rule.expression.clone(),
             outbound: rule.action.outbound.clone(),
             must: rule.action.must,
+            upload_bytes: 0,
+            download_bytes: 0,
             source: None,
             kind: "rule",
         });
@@ -357,6 +383,8 @@ fn dictionary(
         expression: crate::observe::rules::fallback_expression(router),
         outbound: router.fallback().outbound.clone(),
         must: router.fallback().must,
+        upload_bytes: 0,
+        download_bytes: 0,
         source: None,
         kind: "fallback",
     });

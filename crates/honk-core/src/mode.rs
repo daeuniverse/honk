@@ -14,7 +14,7 @@ pub struct ModeState {
     pub mode: String,
     pub(crate) selection: Selection,
     revision: u64,
-    #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+    #[cfg(feature = "native-api")]
     pub(crate) source: ModeSource,
 }
 
@@ -31,7 +31,6 @@ pub(crate) enum Selection {
 pub type SharedModeState = Arc<parking_lot::RwLock<ModeState>>;
 
 #[cfg(feature = "native-api")]
-#[cfg_attr(not(any(feature = "clash-api", test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModeTarget {
     Node { id: uuid::Uuid, name: String },
@@ -40,6 +39,34 @@ pub(crate) enum ModeTarget {
 
 #[cfg(feature = "native-api")]
 impl ModeTarget {
+    fn from_id(
+        target: &crate::control::client::NativeModeTarget,
+        config: &honk_config::Config,
+        groups: &std::collections::HashMap<String, String>,
+    ) -> Option<Self> {
+        use crate::control::client::NativeModeTarget;
+        match target {
+            NativeModeTarget::Node { id } => {
+                let id = uuid::Uuid::parse_str(id).ok()?;
+                let node = config.nodes.iter().find(|node| node.id == id)?;
+                Some(Self::Node {
+                    id,
+                    name: node.name.clone(),
+                })
+            }
+            NativeModeTarget::Group { id } => {
+                let group = config
+                    .groups
+                    .iter()
+                    .find(|group| groups.get(&group.name) == Some(id))?;
+                Some(Self::Group {
+                    id: id.clone(),
+                    name: group.name.clone(),
+                })
+            }
+        }
+    }
+
     #[cfg(any(feature = "clash-api", test))]
     pub(crate) fn from_name(
         name: &str,
@@ -65,39 +92,43 @@ impl ModeTarget {
         }
     }
 
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Node { name, .. } | Self::Group { name, .. } => name,
         }
     }
 
-    #[cfg(any(feature = "clash-api", test))]
-    fn present(
-        &self,
-        config: &honk_config::Config,
+    pub(crate) fn current_name<'a>(
+        &'a self,
+        config: &'a honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> bool {
+    ) -> Option<&'a str> {
         match self {
-            Self::Node { id, .. } => config.nodes.iter().any(|node| node.id == *id),
-            Self::Group { id, name } => groups.get(name) == Some(id),
+            Self::Node { id, .. } => config
+                .nodes
+                .iter()
+                .find(|node| node.id == *id)
+                .map(|node| node.name.as_str()),
+            Self::Group { id, name } => (groups.get(name) == Some(id)).then_some(name.as_str()),
         }
     }
 }
 
-#[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "native-api")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ModeSource {
     Config,
     Runtime,
 }
 
-#[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+#[cfg(feature = "native-api")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModeOverride {
     Unchanged,
     Direct,
     Block,
-    Node(uuid::Uuid),
+    Node { id: uuid::Uuid, name: String },
     Group(String),
 }
 
@@ -108,7 +139,7 @@ impl ModeState {
             mode: Self::normalize(mode).unwrap_or_else(|| "Rule".to_string()),
             selection: Selection::Name(global_selection.into()),
             revision: 0,
-            #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+            #[cfg(feature = "native-api")]
             source: ModeSource::Config,
         }
     }
@@ -141,7 +172,7 @@ impl ModeState {
 
     /// Call with the accepted config and catalog under the config read barrier.
     /// The returned node identity must remain typed through candidate selection.
-    #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+    #[cfg(feature = "native-api")]
     pub(crate) fn native_override(
         &self,
         outbound: &str,
@@ -158,14 +189,69 @@ impl ModeState {
         if self.is_direct() {
             return ModeOverride::Direct;
         }
-        match target
-            .as_ref()
-            .filter(|target| target.present(config, groups))
-        {
-            Some(ModeTarget::Node { id, .. }) => ModeOverride::Node(*id),
-            Some(ModeTarget::Group { name, .. }) => ModeOverride::Group(name.clone()),
+        match target.as_ref().and_then(|target| {
+            target
+                .current_name(config, groups)
+                .map(|name| (target, name))
+        }) {
+            Some((ModeTarget::Node { id, .. }, name)) => ModeOverride::Node {
+                id: *id,
+                name: name.to_owned(),
+            },
+            Some((ModeTarget::Group { .. }, name)) => ModeOverride::Group(name.to_owned()),
             None => ModeOverride::Block,
         }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn api_mode(&self) -> &'static str {
+        if self.is_global() {
+            "global"
+        } else if self.is_direct() {
+            "direct"
+        } else {
+            "rule"
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    fn choose_mode(
+        &mut self,
+        mode: String,
+        config: &honk_config::Config,
+        groups: &std::collections::HashMap<String, String>,
+    ) -> Result<(), crate::control::client::ControlError> {
+        if let Selection::Target(target) = &mut self.selection {
+            if mode == "Global" {
+                // A stale pin must not be replaced by a different identity.
+                if target.is_none() {
+                    *target = config
+                        .groups
+                        .iter()
+                        .find_map(|group| {
+                            groups.get(&group.name).map(|id| ModeTarget::Group {
+                                id: id.clone(),
+                                name: group.name.clone(),
+                            })
+                        })
+                        .or_else(|| {
+                            config.nodes.first().map(|node| ModeTarget::Node {
+                                id: node.id,
+                                name: node.name.clone(),
+                            })
+                        });
+                }
+                if !target
+                    .as_ref()
+                    .is_some_and(|pinned| pinned.current_name(config, groups).is_some())
+                {
+                    return Err(crate::control::client::ControlError::Unsupported);
+                }
+            }
+            self.source = ModeSource::Runtime;
+        }
+        self.mode = mode;
+        Ok(())
     }
 
     /// Normalize a mode string to canonical case (`"global"` → `"Global"`).
@@ -256,37 +342,30 @@ impl ModeState {
 }
 
 /// Apply a request under the command owner's reload lock and config read barrier.
-#[cfg(all(feature = "native-api", feature = "clash-api"))]
+#[cfg(feature = "native-api")]
 pub(crate) async fn apply_mode_request(
     config: &honk_config::Config,
     groups: &std::collections::HashMap<String, String>,
     flags: &DatapathFlagsHandle,
     request: crate::control::client::ModeRequest,
 ) -> Result<ModeState, crate::control::client::ControlError> {
-    use crate::control::client::{ControlError, ModeRequest};
+    use crate::control::client::ModeRequest;
 
     match request {
-        ModeRequest::ClashMode(mode) => {
-            if ModeState::normalize(&mode).is_none() {
-                return Err(ControlError::Unsupported);
-            }
-            flags.set_clash_mode(&mode, config, groups).await
+        ModeRequest::Native { mode, target } => {
+            flags
+                .set_native_mode(&mode, target.as_ref(), config, groups)
+                .await
         }
+        #[cfg(feature = "clash-api")]
+        ModeRequest::ClashMode(mode) => flags.set_clash_mode(&mode, config, groups).await,
+        #[cfg(feature = "clash-api")]
         ModeRequest::ClashSelection(selection) => {
-            if flags.snapshot().is_native()
-                && ModeTarget::from_name(&selection, config, groups).is_none()
-            {
-                return Err(ControlError::Unsupported);
-            }
             flags
                 .set_clash_global_selection(selection, config, groups)
                 .await
         }
     }
-    .map_err(|error| {
-        tracing::warn!(%error, "mode publication failed");
-        ControlError::Unavailable
-    })
 }
 
 #[cfg(all(test, feature = "native-api"))]
@@ -363,6 +442,74 @@ impl DatapathFlagsHandle {
         self.mode_state.read().clone()
     }
 
+    pub(crate) fn mode_state(&self) -> &SharedModeState {
+        &self.mode_state
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn api_mode(&self) -> &'static str {
+        self.mode_state.read().api_mode()
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) async fn initialized(&self) -> bool {
+        self.inner.lock().await.state.initialized
+    }
+
+    #[cfg(feature = "native-api")]
+    async fn update_control(
+        &self,
+        change: impl FnOnce(
+            &mut DatapathFlagsState,
+            &mut ModeState,
+        ) -> Result<Persistence, crate::control::client::ControlError>,
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        self.update(false, |state, current| {
+            change(state, current).map_err(anyhow::Error::new)
+        })
+        .await
+        .map_err(|error| {
+            if let Some(cause) = error.downcast_ref::<ControlError>() {
+                return *cause;
+            }
+            tracing::warn!(%error, "mode publication failed");
+            ControlError::Unavailable
+        })
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) async fn set_native_mode(
+        &self,
+        mode: &str,
+        target: Option<&crate::control::client::NativeModeTarget>,
+        config: &honk_config::Config,
+        groups: &std::collections::HashMap<String, String>,
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        self.update_control(|state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
+            }
+            let canonical = match mode {
+                "rule" => "Rule",
+                "direct" => "Direct",
+                "global" => "Global",
+                _ => return Err(ControlError::Unsupported),
+            };
+            if let Some(target) = target {
+                current.selection = Selection::Target(Some(
+                    ModeTarget::from_id(target, config, groups).ok_or(ControlError::Unsupported)?,
+                ));
+            } else if !current.is_native() {
+                current.selection = Selection::Target(None);
+            }
+            current.choose_mode(canonical.to_owned(), config, groups)?;
+            Ok(Persistence::None)
+        })
+        .await
+    }
+
     /// Clash participates in the same transient identity owner when native is enabled.
     #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
     pub(crate) async fn set_clash_mode(
@@ -370,40 +517,14 @@ impl DatapathFlagsHandle {
         mode: &str,
         config: &honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<ModeState> {
-        let mode = ModeState::normalize(mode).context("invalid clash mode")?;
-        self.update(false, move |state, current| {
-            anyhow::ensure!(state.initialized, "datapath flags are not initialized");
-            if let Selection::Target(target) = &mut current.selection {
-                if mode == "Global" {
-                    // Never replace a stale pinned identity by today's same-name object.
-                    if target.is_none() {
-                        *target = config
-                            .groups
-                            .iter()
-                            .find_map(|group| {
-                                groups.get(&group.name).map(|id| ModeTarget::Group {
-                                    id: id.clone(),
-                                    name: group.name.clone(),
-                                })
-                            })
-                            .or_else(|| {
-                                config.nodes.first().map(|node| ModeTarget::Node {
-                                    id: node.id,
-                                    name: node.name.clone(),
-                                })
-                            });
-                    }
-                    anyhow::ensure!(
-                        target
-                            .as_ref()
-                            .is_some_and(|target| target.present(config, groups)),
-                        "mode target is unavailable"
-                    );
-                }
-                current.source = ModeSource::Runtime;
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        let mode = ModeState::normalize(mode).ok_or(ControlError::Unsupported)?;
+        self.update_control(move |state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
             }
-            current.mode = mode;
+            current.choose_mode(mode, config, groups)?;
             Ok(Persistence::Mode)
         })
         .await
@@ -415,15 +536,17 @@ impl DatapathFlagsHandle {
         selection: String,
         config: &honk_config::Config,
         groups: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<ModeState> {
-        self.update(false, move |state, current| {
-            anyhow::ensure!(state.initialized, "datapath flags are not initialized");
+    ) -> Result<ModeState, crate::control::client::ControlError> {
+        use crate::control::client::ControlError;
+        self.update_control(move |state, current| {
+            if !state.initialized {
+                return Err(ControlError::Unavailable);
+            }
             current.selection = if current.is_native() {
+                let target = ModeTarget::from_name(&selection, config, groups)
+                    .ok_or(ControlError::Unsupported)?;
                 current.source = ModeSource::Runtime;
-                Selection::Target(Some(
-                    ModeTarget::from_name(&selection, config, groups)
-                        .context("unknown or ambiguous GLOBAL selection")?,
-                ))
+                Selection::Target(Some(target))
             } else {
                 Selection::Name(selection)
             };
@@ -446,6 +569,14 @@ impl DatapathFlagsHandle {
         change: impl FnOnce(&mut DatapathFlagsState, &mut ModeState) -> anyhow::Result<Persistence>,
     ) -> anyhow::Result<ModeState> {
         let mut inner = self.inner.lock().await;
+        Self::update_locked(&mut inner, quiesce, change).await
+    }
+
+    async fn update_locked(
+        inner: &mut DatapathFlagsInner,
+        quiesce: bool,
+        change: impl FnOnce(&mut DatapathFlagsState, &mut ModeState) -> anyhow::Result<Persistence>,
+    ) -> anyhow::Result<ModeState> {
         let mut state = inner.state.clone();
         let mut mode = inner.mode_state.read().clone();
         let persistence = change(&mut state, &mut mode)?;
@@ -504,8 +635,34 @@ impl DatapathFlagsHandle {
         nfqueue_enabled: bool,
         nfqueue_ready: bool,
     ) -> anyhow::Result<()> {
-        self.update(false, |state, _| {
-            anyhow::ensure!(!state.initialized, "datapath flags are already initialized");
+        anyhow::ensure!(
+            self.initialize_once(nfqueue_enabled, nfqueue_ready).await?,
+            "datapath flags are already initialized"
+        );
+        Ok(())
+    }
+
+    /// An initialized embedder retains its composed flags, including its NFQUEUE fence.
+    pub async fn ensure_initialized(
+        &self,
+        nfqueue_enabled: bool,
+        nfqueue_ready: bool,
+    ) -> anyhow::Result<()> {
+        self.initialize_once(nfqueue_enabled, nfqueue_ready)
+            .await
+            .map(drop)
+    }
+
+    async fn initialize_once(
+        &self,
+        nfqueue_enabled: bool,
+        nfqueue_ready: bool,
+    ) -> anyhow::Result<bool> {
+        let mut inner = self.inner.lock().await;
+        if inner.state.initialized {
+            return Ok(false);
+        }
+        Self::update_locked(&mut inner, false, |state, _| {
             state.nfqueue_enabled = nfqueue_enabled;
             state.nfqueue_ready = nfqueue_enabled && nfqueue_ready;
             state.initialized = true;
@@ -513,7 +670,7 @@ impl DatapathFlagsHandle {
             Ok(Persistence::None)
         })
         .await
-        .map(|_| ())
+        .map(|_| true)
     }
 
     /// Optional observation only: retain the applied state on write failure and

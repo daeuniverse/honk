@@ -2604,3 +2604,215 @@ fn detailed_share_link_validation_preserves_intrinsic_cause() {
             .contains("VLESS flow requires TLS or REALITY")
     );
 }
+
+#[test]
+fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
+    use honk_config::node::XhttpRange;
+    use serde_json::json;
+
+    fn round_trip(node: &Node) -> String {
+        let link = node.to_share_link().unwrap();
+        let imported = Node::from_share_link(&link).unwrap();
+        assert_eq!(imported.name, node.name);
+        assert_eq!((imported.host(), imported.port), (node.host(), node.port));
+        assert_eq!(imported.outbound, node.outbound);
+        assert_eq!(imported.derive_id(), node.derive_id());
+        link
+    }
+    let standard = &base64::engine::general_purpose::STANDARD;
+    let key = standard.encode([0xfb; 32]);
+    let encoded_key = key.replace('/', "%2F").replace('+', "%2B");
+    let public = standard.encode([2; 32]);
+    let preshared = standard.encode([3; 32]);
+    let reality = "jHkr1EmJCyQxjU0HXJlNblVdXB4Z7yODHJhgJ5lqmzc";
+    let encryption = "mlkem768x25519plus.native.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let pinned = b64(&format!("auto:{UUID_A}@[2001:db8::8]:8443"));
+    let mut xhttp = Node::from_share_link(&format!(
+        "vless://{UUID_A}@x.example:443?type=xhttp&path=%2Fup&host=h.example&mode=stream-up&alpn=h2"
+    ))
+    .unwrap();
+    xhttp.transport_mut().unwrap().xhttp = Some(serde_json::from_value(json!({
+        "path":"/up/?q=hello%20world", "host":"h.example", "mode":"stream-up", "headers":{"x-client":"a&b"},
+        "x_padding_bytes":"100-350", "no_grpc_header":true, "sc_max_each_post_bytes":70000, "sc_min_posts_interval_ms":"9-20",
+        "download":{"address":"down.example","port":8443,"server_name":"tls.example","host":"front.example","path":"/down/"}
+    })).unwrap());
+    let mut json_node = Node::from_share_link(&vmess_link(&json!({"id":UUID_A, "add":"2001:db8::6", "port":"443", "scy":"aes-128-gcm", "net":"xhttp", "mode":"stream-up", "tls":"tls", "sni":"peer.example", "alpn":"h2"}).to_string())).unwrap();
+    json_node
+        .transport_mut()
+        .unwrap()
+        .xhttp
+        .clone_from(&xhttp.transport().unwrap().xhttp);
+    let published = round_trip(&json_node);
+    let doc: serde_json::Value = serde_json::from_slice(
+        &standard
+            .decode(published.strip_prefix("vmess://").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc["add"], "2001:db8::6");
+    assert_eq!(
+        doc["extra"]["downloadSettings"]["tlsSettings"]["serverName"],
+        "tls.example"
+    );
+    round_trip(&xhttp);
+
+    let links = [
+        format!("ss://{}@[2001:db8::1]:1234/?plugin=obfs-local%3Bobfs%3Dhttp%3Bhost%3Da%26b", b64("aes-128-gcm:p%:a@ss")),
+        format!("ss://{}@ss.example:1234/?plugin-opts=standalone%3Bopt", b64("aes-256-gcm:k")),
+        "socks5://[2001:db8::2]:1080".into(), "socks5://%25%3A%40@node.example:1080".into(),
+        "socks5://:p%3A%40%25@node.example:1080".into(), "socks5://u%20%25%3A:p%40%25%3A@node.example:1080".into(),
+        format!("trojan://p%40%3A@[2001:db8::3]:443?security=reality&pbk={reality}&sid=ab01&spx=%2Fhome&type=ws&host=front.example&path=%2Fq%3Fx%3D%2525&sni=t.example&allowInsecure=1&pinSHA256=t-pin&ech_config=t-ech"),
+        "trojan://p@node.example:443?type=grpc&serviceName=grpc%2Fs&ech=1".into(),
+        format!("vmess://{pinned}?tls=1&scy=aes-128-gcm&type=grpc&serviceName=a%2Fb&sni=v.example&allowInsecure=1&pinSHA256=vm-pin&ech_config=vm-ech"),
+        format!("vless://{UUID_A}@v.example:443?security=reality&pbk={reality}&sid=01&spx=%2Fx&flow=xtls-rprx-vision&encryption={encryption}&type=ws&path=%2Fvision&host=front.example&udp=0"),
+        format!("vless://{UUID_A}@v.example:80?security=none&packetEncoding=none"),
+        format!("vless://{UUID_A}@v.example:443?packetEncoding=uot-v2&type=grpc&serviceName=svc"),
+        format!("vless://{UUID_A}@v.example:443?packetEncoding=xudp"),
+        format!("vless://{UUID_A}@v.example:443?mux=h2mux&padding=true"),
+        format!("vless://{UUID_A}@v.example:443?mux=xray&concurrency=12&xudpConcurrency=3&xudpProxyUDP443=skip"),
+        "hy2://:p%3A%25%3Aq@[2001:db8::4]:443?mport=443,5000-5004&mhop=22&obfs=salamander&obfs-password=ob%26fs&upmbps=17&downmbps=19&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&disablePathMTUDiscovery=0&mtu=1400&sni=h.example&insecure=1&pinSHA256=h-pin&ech=1".into(),
+        "hy2://user:p%3Aq%3Ar@hy.example:443?disablePathMTUDiscovery=1".into(),
+        "hy2://user%3A@hy.example:443".into(),
+        format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=t-pin&ech_config=t-ech"),
+        format!("juicity://{UUID_A}:j%3A%25%40@ju.example:443?mtu=1420&sni=j.example&allow_insecure=1&pinSHA256=j-pin&ech=1"),
+        "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=a-pin&ech_config=a-ech".into(),
+        format!("wireguard://{encoded_key}@[2001:db8::7]:51820?publickey={public}&presharedkey={preshared}&address=10.0.0.4,fd00::4&allowedips=192.0.2.0/24,2001:db8::/32&reserved=1,2,255&mtu=1450&keepalive=21&udp=0"),
+    ];
+    for link in &links {
+        let mut node = Node::from_share_link(link).unwrap();
+        node.name = "节点 %:+@# / -> &".into();
+        let result = round_trip(&node);
+        if node.vmess().is_some() {
+            let (payload, query) = result
+                .strip_prefix("vmess://")
+                .unwrap()
+                .split_once('?')
+                .unwrap();
+            assert_eq!(
+                standard.decode(payload).unwrap(),
+                format!("auto:{UUID_A}@[2001:db8::8]:8443").as_bytes()
+            );
+            assert!(query.contains("pinSHA256=vm-pin"));
+        }
+    }
+    let mut combined = Node::from_share_link(&links[0]).unwrap();
+    let c = combined.shadowsocks_mut().unwrap();
+    c.plugin = Some(format!(
+        "{};{}",
+        c.plugin.take().unwrap(),
+        c.plugin_opts.take().unwrap()
+    ));
+    let normalized = Node::from_share_link(&combined.to_share_link().unwrap()).unwrap();
+    assert_eq!(
+        normalized.outbound,
+        Node::from_share_link(&links[0]).unwrap().outbound
+    );
+    combined.shadowsocks_mut().unwrap().plugin_opts = Some("conflicting-option".into());
+    assert!(combined.to_share_link().is_err());
+
+    fn with(base: &Node, f: impl FnOnce(&mut Node)) -> Node {
+        let mut node = base.clone();
+        f(&mut node);
+        node
+    }
+    fn with_link(link: &str, f: impl FnOnce(&mut Node)) -> Node {
+        with(&Node::from_share_link(link).unwrap(), f)
+    }
+    let ws = Node::from_share_link("trojan://p@proxy.example:443?type=ws").unwrap();
+    for node in [
+        Config::builtin_direct_node(),
+        Config::builtin_block_node(),
+        Node::chain("chain", vec!["a".into(), "b".into()]),
+        with_link("trojan://p@proxy.example:443", |n| {
+            n.tls_mut().unwrap().enabled = false
+        }),
+        with(&ws, |n| {
+            n.transport_mut()
+                .unwrap()
+                .ws_headers
+                .insert("x-test".into(), "value".into());
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().ech_config_path = Some("/secret/ech".into())
+        }),
+        with_link("trojan://p@n:443", |n| {
+            n.tls_mut().unwrap().alpn = vec!["h2".into()]
+        }),
+        with(&ws, |n| {
+            n.trojan_mut().unwrap().network = Some("tcp".into())
+        }),
+        with(&json_node, |n| {
+            n.vmess_mut().unwrap().network = Some("tcp".into())
+        }),
+        with_link("anytls://p@n:443", |n| {
+            n.anytls_mut().unwrap().network = Some("tcp".into())
+        }),
+        with_link(&format!("tuic://{UUID_A}:p@n:443"), |n| {
+            n.tls_mut().unwrap().alpn = vec!["h3".into()]
+        }),
+        with(&xhttp, |n| {
+            n.transport_mut()
+                .unwrap()
+                .xhttp
+                .as_mut()
+                .unwrap()
+                .download
+                .as_mut()
+                .unwrap()
+                .x_padding_bytes = XhttpRange { min: 123, max: 234 };
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().reality_short_id = Some("01".into())
+        }),
+        with(&ws, |n| {
+            n.tls_mut().unwrap().reality_public_key = Some("invalid".into())
+        }),
+        with(&ws, |n| {
+            let tls = n.tls_mut().unwrap();
+            tls.reality_public_key = Some(reality.into());
+            tls.reality_short_id = Some("xyz".into());
+        }),
+        with_link("hy2://pw@n:443", |n| {
+            n.tls_mut().unwrap().reality_public_key = Some(reality.into())
+        }),
+        with(&json_node, |n| {
+            n.vmess_mut().unwrap().uuid = Some("invalid".into());
+            n.tls_mut().unwrap().skip_cert_verify = true;
+        }),
+        with(&ws, |n| {
+            n.host.clear();
+            n.address.clear();
+        }),
+        with(&ws, |n| n.port = 0),
+        with(&ws, |n| n.trojan_mut().unwrap().password = None),
+        with(&ws, |n| n.mark = Some(256)),
+    ] {
+        assert!(
+            node.to_share_link().is_err(),
+            "{}",
+            node.protocol().as_str()
+        );
+    }
+
+    // Equivalent spellings whose normalized outbound differs in memory still keep the same ID.
+    for node in [
+        with_link(
+            &format!(
+                "vless://{UUID_A}@reality.example:443?security=reality&pbk={reality}&sid=01ab&sni=cdn.example#vr"
+            ),
+            |n| n.tls_mut().unwrap().enabled = false,
+        ),
+        with_link(
+            &format!(
+                "wireguard://{encoded_key}@wg.example:51820?publickey={public}&address=10.0.0.2/32#wg"
+            ),
+            |n| n.wireguard_mut().unwrap().network = Some("tcp,udp".into()),
+        ),
+    ] {
+        let encoded = node.to_share_link().unwrap();
+        assert_eq!(
+            Node::from_share_link(&encoded).unwrap().derive_id(),
+            node.derive_id()
+        );
+    }
+}

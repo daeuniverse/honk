@@ -39,7 +39,7 @@ fn source_and_management_admission_share_disabled_and_unavailable_priority() {
         };
         assert_eq!(service.write_refusal(), Some(reason));
         assert_eq!(
-            service.manage_admission().unwrap_err().into_details(),
+            service.manage_admission().err().unwrap().into_details(),
             Some(json!({"reason":reason.as_str()}))
         );
     }
@@ -85,7 +85,7 @@ fn source_and_management_admission_agree_when_the_receiver_is_closed() {
         Some(WriteRefusal::ConfigurationUnavailable)
     );
     assert_eq!(
-        service.manage_admission().unwrap_err().into_details(),
+        service.manage_admission().err().unwrap().into_details(),
         Some(json!({"reason":"configuration_unavailable"}))
     );
 }

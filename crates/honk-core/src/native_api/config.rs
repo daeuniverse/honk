@@ -104,6 +104,7 @@ enum Work {
     },
     GroupPatch {
         patch: Box<super::groups::GroupPatch>,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     },
     Replace {
@@ -235,7 +236,7 @@ impl ConfigService {
     }
 
     /// The refusal `/nodes` and `/providers` writes get while the main source cannot take them.
-    pub(super) fn manage_admission(&self) -> Result<(), ApiError> {
+    pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
             return Err(super::management::unsupported().with_reason(reason));
@@ -249,7 +250,7 @@ impl ConfigService {
         if self.store_blocked() {
             return Err(super::management::unsupported());
         }
-        Ok(())
+        Ok(accepted)
     }
 
     pub(super) async fn manage(
@@ -422,10 +423,12 @@ impl ConfigService {
     pub(super) fn enqueue_group_patch(
         &self,
         patch: super::groups::GroupPatch,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     ) -> Result<(), ApiError> {
         self.enqueue(Work::GroupPatch {
             patch: Box::new(patch),
+            catalog,
             reservation,
         })
     }
@@ -512,9 +515,17 @@ impl ConfigService {
         let accepted = guard.as_ref()?;
         let secrets = self.secrets(Some(accepted));
         let mut secrets_redacted = false;
-        let sources = (0..accepted.update.sources.len())
-            .map(|index| {
-                let (value, redacted) = self.source_value(accepted, index, &secrets);
+        let snapshots = &accepted.update.sources;
+        let sources = snapshots
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let (mut value, redacted) = self.source_value(accepted, index, &secrets);
+                value["parent_source_id"] = json!(
+                    source
+                        .parent
+                        .map(|parent| &accepted.ids[&snapshots[parent].path])
+                );
                 secrets_redacted |= redacted;
                 value
             })
@@ -766,6 +777,53 @@ struct ValidationRequest {
     mode: String,
 }
 
+#[derive(serde::Serialize)]
+struct ConfigDiagnosticSpan {
+    start_line: usize,
+    start_column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+fn diagnostic_span(
+    diagnostic: &DetailedDiagnostic,
+    source: Option<&SourceSnapshot>,
+) -> Option<ConfigDiagnosticSpan> {
+    let range = diagnostic.span.as_ref()?;
+    if range.start > range.end {
+        return None;
+    }
+    if let Some(source) = source {
+        source.content.as_bytes().get(range.clone())?;
+    }
+    let (start, end) = match (
+        diagnostic.line.zip(diagnostic.byte_column),
+        diagnostic.span_end,
+    ) {
+        (Some(start), Some(end)) => (start, end),
+        _ => {
+            let bytes = source?.content.as_bytes();
+            let advance = |pos: (usize, usize), slice: &[u8]| {
+                slice.iter().fold(pos, |(line, col), &byte| {
+                    if byte == b'\n' {
+                        (line + 1, 1)
+                    } else {
+                        (line, col + 1)
+                    }
+                })
+            };
+            let start = advance((1, 1), bytes.get(..range.start)?);
+            (start, advance(start, bytes.get(range.clone())?))
+        }
+    };
+    Some(ConfigDiagnosticSpan {
+        start_line: start.0,
+        start_column: start.1,
+        end_line: end.0,
+        end_column: end.1,
+    })
+}
+
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
     sources: &[SourceSnapshot],
@@ -775,11 +833,11 @@ fn project_diagnostic(
     let source = sources
         .iter()
         .find(|source| source.source.same_source(&diagnostic.source));
-    let metadata = diagnostic.source.sources().metadata();
     let mapped = source.and_then(|source| ids.get(&source.path)).or_else(|| {
-        fallback
-            .and_then(|_| metadata.get(diagnostic.source.index())?.path.as_ref())
-            .and_then(|path| ids.get(path))
+        fallback?;
+        let origin = &diagnostic.source;
+        let metadata = origin.sources().metadata();
+        ids.get(metadata.get(origin.index())?.path.as_ref()?)
     });
     let source_id = mapped
         .map(String::as_str)
@@ -792,9 +850,18 @@ fn project_diagnostic(
         })
         .unwrap_or("source-1");
     let exact = mapped.is_some();
+    let span = mapped.and_then(|_| diagnostic_span(diagnostic, source));
+    let line = span
+        .as_ref()
+        .map(|position| position.start_line)
+        .or(diagnostic.line.filter(|_| exact));
+    let column = span
+        .as_ref()
+        .map(|position| position.start_column)
+        .or(diagnostic.byte_column.filter(|_| exact));
     json!({"level":match diagnostic.severity{Severity::Error=>"error",Severity::Warning=>"warning",Severity::Info=>"info"},
-        "source_id":source_id,"line":if exact{diagnostic.line}else{None},"column":if exact{diagnostic.byte_column}else{None},
-        "span":null,"code":diagnostic.code,"message":diagnostic.message})
+        "source_id":source_id,"line":line,"column":column,
+        "span":span,"code":diagnostic.code,"message":diagnostic.message})
 }
 
 /// A new source path as clients spell it: relative normal segments naming a `.dae` file.

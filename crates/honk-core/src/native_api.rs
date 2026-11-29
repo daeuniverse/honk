@@ -16,6 +16,7 @@ mod handlers;
 mod hashed_asset;
 pub(crate) mod logs;
 mod management;
+mod mode;
 pub(crate) mod observation;
 pub(crate) mod offline;
 pub(crate) mod operations;
@@ -32,6 +33,7 @@ pub(crate) mod store;
 pub(crate) mod telemetry;
 mod types;
 mod ui;
+mod usage;
 
 pub use server::NativeServer;
 pub(crate) use startup::NativeRuntime;
@@ -56,6 +58,16 @@ use crate::observe::timestamp;
 use crate::stats::StatsManager;
 use types::*;
 
+/// Keeps connection tracking and per-rule accounting active for this consumer.
+#[must_use = "dropping the guard stops native connection tracking"]
+pub struct ConnectionTrackingGuard(Arc<ConnectionTracker>);
+
+impl Drop for ConnectionTrackingGuard {
+    fn drop(&mut self) {
+        self.0.disable_native();
+    }
+}
+
 /// Process-owned handles; constructing a router never starts observers or I/O.
 pub struct NativeState {
     settings: NativeApiConfig,
@@ -64,6 +76,8 @@ pub struct NativeState {
     pub(crate) auth: Option<Arc<auth::Auth>>,
     /// Stored geodata sources and the update schedule; absent without a state db.
     pub(crate) geodata: Option<Arc<geodata::Sources>>,
+    usage: Option<usage::Usage>,
+    subscription_db: Option<Arc<crate::state::StateDb>>,
     ui: Option<ui::Ui>,
     instance_id: String,
     started_at: SystemTime,
@@ -78,7 +92,8 @@ pub struct NativeState {
     dns: crate::dns::DnsService,
     traffic_router: Arc<RwLock<crate::routing::Router>>,
     backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
+    datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
+    shutdown: Arc<crate::control::ShutdownIntent>,
     control_tx: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
     runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     proxy_registry: Arc<crate::proxy::ProxyRegistry>,
@@ -130,9 +145,10 @@ impl NativeState {
                 );
             }
         }
+        let state_db = control.state_db();
         // Password mode needs its record before the listener answers anything.
         let auth = if settings.password_auth {
-            let db = control.state_db();
+            let db = state_db.clone();
             Some(Arc::new(
                 tokio::task::spawn_blocking(move || {
                     let db = match db {
@@ -156,7 +172,15 @@ impl NativeState {
         } else {
             None
         };
-        let geodata = match control.state_db() {
+        let subscription_db = state_db.clone();
+        if let Some(db) = subscription_db.as_ref()
+            && !observation.providers.has_auto_update()
+        {
+            let flag =
+                crate::subscription::SubscriptionSettings::load(Some(Arc::clone(db))).await?;
+            observation.providers.init_auto_update(flag);
+        }
+        let geodata = match state_db.clone() {
             Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
                 Ok(sources) => Some(Arc::new(sources)),
                 Err(error @ geodata::SourcesError::ScheduleUnavailable) => return Err(error.into()),
@@ -170,6 +194,30 @@ impl NativeState {
             },
             None => None,
         };
+        let cache = match (state_db, control.cache_db()) {
+            (Some(_), Some(cache)) => Some(cache),
+            (Some(db), None) => {
+                match tokio::task::spawn_blocking(move || crate::state::cache::CacheDb::open(db))
+                    .await?
+                {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    Err(error) => {
+                        tracing::warn!(%error, "traffic usage storage is unavailable");
+                        None
+                    }
+                }
+            }
+            (None, _) => None,
+        };
+        let stats = control.stats_handle();
+        let usage = cache.map(|db| {
+            usage::Usage::new(
+                db,
+                stats.traffic_totals(),
+                chrono::Utc::now().timestamp(),
+                Instant::now(),
+            )
+        });
         observation.telemetry.discover().await;
         let phase = control.observe_phase();
         observation.configuration.attach_phase(phase.clone());
@@ -177,6 +225,8 @@ impl NativeState {
             security: security::Security::new(&settings, listen),
             auth,
             geodata,
+            subscription_db,
+            usage,
             ui: ui::load(&settings.ui).await?,
             settings,
             instance_id: observation.core.instance_id.clone(),
@@ -186,7 +236,8 @@ impl NativeState {
             dns: control.dns_service(),
             traffic_router: control.traffic_router(),
             backend: control.policy_backend_handle(),
-            datapath_flags: control.datapath_flags_handle(),
+            datapath_flags: Arc::clone(&control.datapath_flags),
+            shutdown: control.shutdown_intent(),
             control_tx: control.command_sender(),
             runtime_registry: control.runtime_registry(),
             proxy_registry: control.proxy_registry(),
@@ -194,7 +245,7 @@ impl NativeState {
             started,
             config,
             diagnostics: control.diagnostics_handle(),
-            stats: control.stats_handle(),
+            stats,
             tracker: control.connection_tracker(),
             phase,
             #[cfg(test)]
@@ -203,6 +254,42 @@ impl NativeState {
             sample: parking_lot::RwLock::new(None),
             cpu_percent: parking_lot::RwLock::new(None),
         })
+    }
+
+    /// Enable tracking without starting an HTTP listener. Each caller owns an independent guard.
+    pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
+        self.tracker.enable_native();
+        ConnectionTrackingGuard(Arc::clone(&self.tracker))
+    }
+
+    /// Sample visible traffic for an embedded runtime that drives its own timer.
+    pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .sample(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Capture the last delta and wait for the cache writer's commit acknowledgement.
+    pub async fn flush_usage(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .flush(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Who owns the operations this listener's callers start: the administrator when a credential protects the
@@ -393,6 +480,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     let full = full_detail(&query, id)?;
     let (
         generation,
+        mode,
         phase,
         healthy,
         reloading,
@@ -414,6 +502,10 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         let phase = *state.phase.borrow();
         (
             generation,
+            state
+                .datapath_flags
+                .get()
+                .map(crate::mode::DatapathFlagsHandle::api_mode),
             phase,
             state.healthy.load(Ordering::Acquire),
             state.observation.core.reloading(),
@@ -456,6 +548,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     Ok(Json(Runtime {
         observed_at: timestamp(SystemTime::now()),
         instance_id: state.instance_id.clone(),
+        mode,
         lifecycle: Lifecycle {
             state: lifecycle,
             started_at: Some(timestamp(state.started_at)),
@@ -493,6 +586,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
 
 struct Candidate {
     observed: Instant,
+    started_at: SystemTime,
     tcp: bool,
     value: Connection,
 }
@@ -516,39 +610,25 @@ impl Ord for Candidate {
     }
 }
 
-fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Connection {
-    let evidence = entry
-        .native_flow_id
-        .as_deref()
-        .and_then(|id| state.observation.core.flows.connection_evidence(id));
+fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
     Connection {
         id: entry.id.to_string(),
         flow_id: entry.native_flow_id.clone(),
+        owner_uid: entry.owner_uid(),
         pname: entry.process.clone(),
         state: "active",
         src: full.then(|| entry.source.to_string()),
         dst: full.then(|| entry.destination.to_string()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
-        chain: evidence
-            .as_ref()
-            .map(|value| value.chain.clone())
-            .unwrap_or_default(),
-        chain_source: evidence
-            .as_ref()
-            .map_or("unknown", |value| value.chain_source),
-        rule_id: evidence.as_ref().and_then(|value| value.rule_id.clone()),
-        rule_expression: evidence
-            .as_ref()
-            .and_then(|value| value.rule_expression.clone()),
-        rule_source: evidence
-            .as_ref()
-            .map_or(crate::observe::vocab::RuleSource::Unknown, |value| {
-                value.rule_source
-            }),
+        chain: Vec::new(),
+        chain_source: "unknown",
+        rule_id: None,
+        rule_expression: None,
+        rule_source: crate::observe::vocab::RuleSource::Unknown,
         ingress: None,
-        domain_source: evidence.as_ref().and_then(|value| value.domain_source),
-        started_at: evidence.map(|value| value.started_at),
+        domain_source: None,
+        started_at: None,
         observed_by: "userspace",
         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
         download_bytes: Some(entry.download.load(Ordering::Relaxed).to_string()),
@@ -606,14 +686,32 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         }
         selected.push(Candidate {
             observed: entry.start_time,
+            started_at: entry.started_at,
             tcp,
-            value: connection(state, entry, full),
+            value: connection(entry, full),
         });
     });
     let truncated = total_tcp + total_udp > selected.len() as u64;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for entry in selected.into_sorted_vec() {
+    for mut entry in selected.into_sorted_vec() {
+        // A tracker guard must be released before reading the flow recorder.
+        let value = &mut entry.value;
+        if let Some(evidence) = value
+            .flow_id
+            .as_deref()
+            .and_then(|id| state.observation.core.flows.connection_evidence(id))
+        {
+            value.chain = evidence.chain;
+            value.chain_source = evidence.chain_source;
+            value.rule_id = evidence.rule_id;
+            value.rule_expression = evidence.rule_expression;
+            value.rule_source = evidence.rule_source;
+            value.domain_source = evidence.domain_source;
+            value.started_at = Some(evidence.started_at);
+        } else {
+            value.started_at = Some(timestamp(entry.started_at));
+        }
         if entry.tcp {
             tcp.push(entry.value);
         } else {

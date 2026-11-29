@@ -46,6 +46,7 @@ async fn owner(
 
 #[tokio::test]
 async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
+    use crate::control::client::NativeModeTarget;
     use honk_ebpf_common::{
         DATAPATH_FLAG_NFQ_ENABLED as ENABLED, DATAPATH_FLAG_NFQ_READY as READY,
     };
@@ -54,7 +55,14 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
     let identity = catalog.snapshot();
     let (flags, backend) = owner(ModeState::native(), None).await;
     let first = flags
-        .set_clash_mode("Global", &config, &identity.groups)
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Group {
+                id: identity.groups["Proxy"].clone(),
+            }),
+            &config,
+            &identity.groups,
+        )
         .await
         .unwrap();
     assert!(first.is_global());
@@ -62,6 +70,8 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
         matches!(&first.selection, Selection::Target(Some(ModeTarget::Group { id, .. })) if *id == identity.groups["Proxy"])
     );
     assert_eq!(first.source, ModeSource::Runtime);
+    assert_eq!(first.revision(), 1);
+    flags.ensure_initialized(false, false).await.unwrap();
     assert_eq!(backend.read().await.datapath_flags_write_log().len(), 2);
     assert_eq!(
         backend.read().await.datapath_flags_write_log()[1],
@@ -75,14 +85,22 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
         .unwrap();
     assert!(
         flags
-            .set_clash_mode("Direct", &config, &identity.groups)
+            .set_native_mode(
+                "direct",
+                Some(&NativeModeTarget::Node {
+                    id: config.nodes[1].id.to_string()
+                }),
+                &config,
+                &identity.groups
+            )
             .await
             .is_err()
     );
-    let after = flags.snapshot();
-    assert_eq!(after.mode, before.mode);
-    assert_eq!(after.selection, before.selection);
-    assert_eq!(after.source, before.source);
+    assert_eq!(
+        flags.snapshot(),
+        before,
+        "failed flag publication changed the mode, source, target or revision"
+    );
     assert!(
         backend
             .read()
@@ -91,6 +109,41 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
             .last()
             .unwrap()
             .failed
+    );
+    assert_eq!(backend.read().await.datapath_flags_write_log().len(), 3);
+    let (unset, empty_backend) = owner(ModeState::native(), None).await;
+    let empty = Config::default();
+    assert!(matches!(
+        unset
+            .set_native_mode("global", None, &empty, &Default::default())
+            .await,
+        Err(crate::control::client::ControlError::Unsupported)
+    ));
+    assert_eq!(unset.snapshot(), ModeState::native());
+    assert_eq!(
+        empty_backend.read().await.datapath_flags_write_log().len(),
+        1
+    );
+    empty_backend
+        .write()
+        .await
+        .arm_datapath_flags_write_fault(1)
+        .unwrap();
+    assert!(matches!(
+        unset
+            .set_native_mode("global", None, &config, &identity.groups)
+            .await,
+        Err(crate::control::client::ControlError::Unavailable)
+    ));
+    assert_eq!(unset.snapshot(), ModeState::native());
+    let mut nodes_only = config.clone();
+    nodes_only.groups.clear();
+    let global = unset
+        .set_native_mode("global", None, &nodes_only, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(global.selection, Selection::Target(Some(ModeTarget::Node { id, .. })) if id == nodes_only.nodes[0].id)
     );
 }
 
@@ -171,7 +224,10 @@ async fn refresh_retains_identity_and_missing_or_recreated_targets_fail_closed()
         flags
             .snapshot()
             .native_override("direct", false, &config, &catalog.snapshot().groups),
-        ModeOverride::Node(chosen)
+        ModeOverride::Node {
+            id: chosen,
+            name: "chosen".into(),
+        }
     );
     config.nodes[1].name = "renamed".into();
     catalog.install(&config);
@@ -179,7 +235,10 @@ async fn refresh_retains_identity_and_missing_or_recreated_targets_fail_closed()
         flags
             .snapshot()
             .native_override("direct", false, &config, &catalog.snapshot().groups),
-        ModeOverride::Node(chosen)
+        ModeOverride::Node {
+            id: chosen,
+            name: "renamed".into(),
+        }
     );
     config.nodes.remove(1);
     catalog.install(&config);
@@ -216,12 +275,12 @@ async fn refresh_retains_identity_and_missing_or_recreated_targets_fail_closed()
             .native_override("direct", false, &config, &catalog.snapshot().groups),
         ModeOverride::Block
     );
-    assert!(
+    assert!(matches!(
         flags
             .set_clash_mode("Global", &config, &catalog.snapshot().groups)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(crate::control::client::ControlError::Unsupported)
+    ));
     for (outbound, must) in [("direct", true), ("Proxy", true), ("block", false)] {
         assert_eq!(
             flags
@@ -327,12 +386,12 @@ async fn unknown_mode_target_never_mutates_the_owner() {
     let config = config();
     let catalog = Catalog::new(&config);
     let (flags, backend) = owner(ModeState::native(), None).await;
-    assert!(
+    assert!(matches!(
         flags
             .set_clash_global_selection("missing".into(), &config, &catalog.snapshot().groups)
-            .await
-            .is_err()
-    );
+            .await,
+        Err(crate::control::client::ControlError::Unsupported)
+    ));
     assert_eq!(flags.snapshot().mode, "Rule");
     assert_eq!(flags.snapshot().source, ModeSource::Config);
     assert_eq!(backend.read().await.datapath_flags_write_log().len(), 1);

@@ -247,6 +247,10 @@ impl FlowGuard {
         &self.id
     }
 
+    pub(crate) fn uid_target(&self) -> (Uuid, std::sync::Weak<super::FlowStore>) {
+        (self.key, self.store.clone())
+    }
+
     /// Returns true only for the first observed reply; callers need not record every packet.
     pub(crate) fn first_reply(&self) -> bool {
         !self.replied.swap(true, Ordering::Relaxed)
@@ -359,6 +363,7 @@ impl FlowGuard {
                 domain,
                 domain_source: source,
                 pid,
+                uid: record.input.uid,
                 process_path: (),
                 src_mac,
                 ingress: (),

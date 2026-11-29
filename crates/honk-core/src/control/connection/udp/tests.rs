@@ -487,6 +487,18 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 },
                 ..Default::default()
             });
+            #[cfg(feature = "native-api")]
+            let (mut route, _) = handle
+                .prepare_routing(
+                    DialMode::Ip,
+                    &info,
+                    false,
+                    Some(&handoff),
+                    Some(name.as_str()),
+                    false,
+                )
+                .await;
+            #[cfg(not(feature = "native-api"))]
             let mut route = handle
                 .prepare_routing(
                     DialMode::Ip,
@@ -494,8 +506,6 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                     false,
                     Some(&handoff),
                     Some(name.as_str()),
-                    #[cfg(feature = "native-api")]
-                    false,
                 )
                 .await;
             let decision = handle
@@ -1005,9 +1015,7 @@ async fn udp_handoff_revalidates_the_original_group_after_a_mode_replacement() -
             outbound: proof.name().to_owned(),
             must: false,
             mark: None,
-            matched_rule: None,
-            reroute_by_sniffed_domain: false,
-            native_route: Default::default(),
+            ..Default::default()
         };
         handle
             .apply_mode_override(&mut route, OutboundConstraint::Group)

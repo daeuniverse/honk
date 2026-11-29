@@ -57,6 +57,7 @@ pub mod tcp_sniff;
 mod udp_dial;
 pub mod udp_endpoint;
 mod udp_ingress;
+mod uid;
 use crate::connection_tracker::ConnectionTracker;
 use crate::control::packet_sniffer::PacketSnifferPool;
 use crate::control::udp_endpoint::{EndpointReservation, UdpEndpointPool, UdpInitLease};
@@ -101,6 +102,7 @@ use tokio::net::TcpListener;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, trace, warn};
+pub use uid::UidResolver;
 
 mod commands;
 
@@ -162,6 +164,23 @@ pub(crate) enum EnginePhase {
     Running,
     Draining,
     Failed,
+}
+
+#[cfg(feature = "native-api")]
+impl EnginePhase {
+    pub(crate) fn mode_write_status(
+        self,
+        shutdown: &ShutdownIntent,
+        healthy: bool,
+    ) -> Result<(), client::ControlError> {
+        if self != Self::Running || shutdown.requested() {
+            return Err(client::ControlError::Conflict);
+        }
+        if !healthy {
+            return Err(client::ControlError::Unavailable);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -251,6 +270,7 @@ pub struct ControlPlane {
     alive_set: Arc<crate::outbound::AliveDialerSet>,
     connection_pool: Arc<ConnectionPool>,
     connection_tracker: Arc<ConnectionTracker>,
+    uid_worker: Option<uid::Worker>,
     tcp_flow_pins: Arc<TcpFlowPins>,
     retirement: Arc<retirement_worker::RetirementPort>,
     /// Persistent cache (selector choices, delay samples); opened by `run()`
@@ -297,7 +317,7 @@ pub struct ControlPlane {
     /// Startup mode snapshot shared by routing decisions and serialized flags updates.
     mode_state: Option<crate::mode::SharedModeState>,
     /// Sole writer for mode state and DATAPATH_FLAGS_MAP publication.
-    datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
+    pub(crate) datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
     #[cfg(feature = "legacy-tc")]
     pending_udp_verdicts: Option<Arc<nfqueue::PendingUdpVerdicts>>,
     datapath_healthy: Arc<std::sync::atomic::AtomicBool>,
@@ -370,31 +390,52 @@ impl ControlPlane {
     /// Install the startup mode snapshot before the flags writer starts.
     pub fn set_mode_state(&mut self, mode_state: crate::mode::SharedModeState) {
         assert!(
-            self.datapath_flags.is_none(),
+            self.datapath_flags.get().is_none(),
             "mode state cannot be replaced after datapath flags startup"
         );
         self.mode_state = Some(mode_state);
     }
 
-    /// Install the serialized flags writer after cache-backed mode restoration.
-    pub fn start_datapath_flags_coordinator(&mut self) -> anyhow::Result<()> {
-        if self.datapath_flags.is_some() {
-            anyhow::bail!("datapath flags writer already started");
-        }
+    fn start_flags_inner(&mut self) -> anyhow::Result<crate::mode::DatapathFlagsHandle> {
         let mode_state = self
             .mode_state
             .clone()
             .ok_or_else(|| anyhow::anyhow!("mode state is not initialized"))?;
-        self.datapath_flags = Some(crate::mode::DatapathFlagsHandle::new(
+        let handle = crate::mode::DatapathFlagsHandle::new(
             Arc::clone(&self.ebpf),
             mode_state,
             self.mode_db.clone(),
-        ));
-        Ok(())
+        );
+        self.datapath_flags
+            .set(handle.clone())
+            .map_err(|_| anyhow::anyhow!("datapath flags writer already started"))?;
+        Ok(handle)
+    }
+
+    /// Install the serialized flags writer after cache-backed mode restoration.
+    pub fn start_datapath_flags_coordinator(&mut self) -> anyhow::Result<()> {
+        self.start_flags_inner().map(drop)
+    }
+
+    /// Install or reuse the flags owner before sharing it with an embedded API or endpoint.
+    pub fn ensure_datapath_flags_coordinator(
+        &mut self,
+    ) -> anyhow::Result<crate::mode::DatapathFlagsHandle> {
+        if let Some(handle) = self.datapath_flags.get() {
+            return Ok(handle.clone());
+        }
+        if self.mode_state.is_none() {
+            #[cfg(feature = "native-api")]
+            let mode = crate::mode::ModeState::native();
+            #[cfg(not(feature = "native-api"))]
+            let mode = crate::mode::ModeState::new("Rule", "Proxy");
+            self.set_mode_state(Arc::new(parking_lot::RwLock::new(mode)));
+        }
+        self.start_flags_inner()
     }
 
     pub fn datapath_flags_handle(&self) -> Option<crate::mode::DatapathFlagsHandle> {
-        self.datapath_flags.clone()
+        self.datapath_flags.get().cloned()
     }
 
     async fn initialize_datapath_flags(
@@ -403,7 +444,7 @@ impl ControlPlane {
         nfqueue_ready: bool,
     ) -> anyhow::Result<()> {
         self.datapath_flags
-            .as_ref()
+            .get()
             .ok_or_else(|| anyhow::anyhow!("datapath flags writer is not running"))?
             .initialize(nfqueue_enabled, nfqueue_ready)
             .await
@@ -478,6 +519,21 @@ impl ControlPlane {
 
     pub fn connection_tracker(&self) -> Arc<ConnectionTracker> {
         self.connection_tracker.clone()
+    }
+
+    /// Installs a blocking UID resolver for subsequently created connection handlers.
+    /// Replacing or clearing it joins the old thread. A thread creation failure leaves attribution disabled.
+    pub fn set_uid_resolver(&mut self, resolver: Option<UidResolver>) {
+        self.uid_worker.take();
+        self.uid_worker = resolver.and_then(|resolver| {
+            match uid::Worker::start(resolver, Arc::clone(&self.connection_tracker)) {
+                Ok(worker) => Some(worker),
+                Err(error) => {
+                    warn!(%error, "connection UID attribution is unavailable");
+                    None
+                }
+            }
+        });
     }
 
     pub fn proxy_registry(&self) -> Arc<ProxyRegistry> {

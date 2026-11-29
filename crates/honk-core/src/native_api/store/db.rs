@@ -89,6 +89,7 @@ impl Origin {
 pub(crate) struct RevisionInfo {
     pub(crate) number: i64,
     pub(crate) parent: Option<i64>,
+    pub(crate) name: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) principal: String,
     pub(crate) origin: String,
@@ -96,6 +97,29 @@ pub(crate) struct RevisionInfo {
     pub(crate) bytes: i64,
     /// `(name, sha256)` in loader preorder.
     pub(crate) sources: Vec<(String, String)>,
+}
+
+const REVISION_ROWS: &str =
+    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources
+    FROM revision WHERE number BETWEEN ?1 AND ?2 ORDER BY number DESC";
+
+impl RevisionInfo {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, String)> {
+        Ok((
+            Self {
+                number: row.get(0)?,
+                parent: row.get(1)?,
+                name: row.get(2)?,
+                created_at: row.get(3)?,
+                principal: row.get(4)?,
+                origin: row.get(5)?,
+                content_sha256: row.get(6)?,
+                bytes: row.get(7)?,
+                sources: Vec::new(),
+            },
+            row.get(8)?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,11 +146,11 @@ pub(crate) struct Pending {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredSource {
-    name: String,
-    parent: Option<usize>,
-    content: String,
-    sha256: String,
+pub(crate) struct StoredSource {
+    pub(crate) name: String,
+    pub(crate) parent: Option<usize>,
+    pub(crate) content: String,
+    pub(crate) sha256: String,
 }
 
 struct Revision {
@@ -242,44 +266,53 @@ impl DbStore {
         let mut connection = self.state.strict();
         let transaction = connection.transaction().map_err(sql)?;
         let active = head(&transaction)?;
-        let mut statement = transaction
-            .prepare(
-                "SELECT number, parent, created_at, principal, origin, content_sha256, bytes, sources
-                 FROM revision ORDER BY number DESC",
-            )
-            .map_err(sql)?;
+        let mut statement = transaction.prepare_cached(REVISION_ROWS).map_err(sql)?;
         let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    RevisionInfo {
-                        number: row.get(0)?,
-                        parent: row.get(1)?,
-                        created_at: row.get(2)?,
-                        principal: row.get(3)?,
-                        origin: row.get(4)?,
-                        content_sha256: row.get(5)?,
-                        bytes: row.get(6)?,
-                        sources: Vec::new(),
-                    },
-                    row.get::<_, String>(7)?,
-                ))
-            })
+            .query_map([i64::MIN, i64::MAX], RevisionInfo::read)
             .map_err(sql)?;
-        let mut revisions = Vec::new();
-        for row in rows {
-            let (mut info, sources) = row.map_err(sql)?;
-            if digest(sources.as_bytes()) != info.content_sha256 {
-                return Err(StoreError::Corrupt);
-            }
-            let sources: Vec<StoredSource> =
-                serde_json::from_str(&sources).map_err(|_| StoreError::Corrupt)?;
-            info.sources = sources
-                .into_iter()
-                .map(|source| (source.name, source.sha256))
-                .collect();
-            revisions.push(info);
-        }
+        let revisions = rows
+            .map(|row| {
+                let (mut info, sources) = row.map_err(sql)?;
+                let sources = checked_sources(&sources, &info.content_sha256, info.bytes)?;
+                info.sources = sources
+                    .into_iter()
+                    .map(|source| (source.name, source.sha256))
+                    .collect();
+                Ok(info)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         Ok((active, revisions))
+    }
+
+    pub(crate) fn revision_detail(
+        &self,
+        number: i64,
+    ) -> Result<Option<(RevisionInfo, Vec<StoredSource>)>, StoreError> {
+        revision_detail(&self.state.strict(), number)
+    }
+
+    pub(crate) fn rename_revision(
+        &self,
+        number: i64,
+        name: Option<&str>,
+    ) -> Result<Option<RevisionInfo>, StoreError> {
+        let mut connection = self.state.strict();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        if tx
+            .execute(
+                "UPDATE revision SET name = ?1 WHERE number = ?2",
+                params![name, number],
+            )
+            .map_err(sql)?
+            == 0
+        {
+            return Ok(None);
+        }
+        let (info, _) = revision_detail(&tx, number)?.ok_or(StoreError::Corrupt)?;
+        tx.commit().map_err(sql)?;
+        Ok(Some(info))
     }
 
     /// Loads revision `number` as the loader sees it, secrets re-applied.
@@ -735,6 +768,25 @@ fn active_revision(
     Ok(Some((number, root, revision)))
 }
 
+fn revision_detail(
+    connection: &Connection,
+    number: i64,
+) -> Result<Option<(RevisionInfo, Vec<StoredSource>)>, StoreError> {
+    connection
+        .query_row(REVISION_ROWS, [number, number], RevisionInfo::read)
+        .optional()
+        .map_err(sql)?
+        .map(|(mut info, text)| {
+            let files = checked_sources(&text, &info.content_sha256, info.bytes)?;
+            info.sources = files
+                .iter()
+                .map(|file| (file.name.clone(), file.sha256.clone()))
+                .collect();
+            Ok((info, files))
+        })
+        .transpose()
+}
+
 fn revision(
     connection: &Connection,
     number: i64,
@@ -752,11 +804,20 @@ fn revision(
         return Ok(None);
     };
     let root = lexical(Path::new(&root)).map_err(|_| StoreError::Corrupt)?;
+    let sources = checked_sources(&sources, &content_sha256, bytes)?;
+    Ok(Some((root, Revision { sources })))
+}
+
+fn checked_sources(
+    sources: &str,
+    content_sha256: &str,
+    bytes: i64,
+) -> Result<Vec<StoredSource>, StoreError> {
     if digest(sources.as_bytes()) != content_sha256 {
         return Err(StoreError::Corrupt);
     }
     let sources: Vec<StoredSource> =
-        serde_json::from_str(&sources).map_err(|_| StoreError::Corrupt)?;
+        serde_json::from_str(sources).map_err(|_| StoreError::Corrupt)?;
     let total: usize = sources.iter().map(|source| source.content.len()).sum();
     if sources.is_empty()
         || sources.len() > MAX_SOURCES
@@ -772,7 +833,7 @@ fn revision(
     {
         return Err(StoreError::Corrupt);
     }
-    Ok(Some((root, Revision { sources })))
+    Ok(sources)
 }
 
 fn listener_secrets(connection: &Connection) -> Result<StoredSecrets, StoreError> {

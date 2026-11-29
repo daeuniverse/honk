@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodRouter, delete, get, post, put};
+use axum::routing::{MethodRouter, delete, get, patch, post, put};
 use axum::{Json, Router};
 
 use super::{
@@ -115,6 +115,36 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            "/api/v1/x-honk/config/revisions/{number}",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(
+                            state
+                                .observation
+                                .configuration
+                                .revision_detail(path_id(uri.path()), &uri, &id)
+                                .await,
+                            id,
+                        )
+                    },
+                )
+                .patch(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(
+                            state
+                                .observation
+                                .configuration
+                                .rename_revision(request, &id)
+                                .await,
+                            id,
+                        )
+                    },
+                ),
+                &["GET", "PATCH"],
+            ),
+        )
+        .route(
             "/api/v1/x-honk/config/revisions/{number}/activate",
             resource(
                 post(
@@ -168,6 +198,17 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
             ),
         )
         .route(
+            "/api/v1/x-honk/runtime/usage",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(super::usage::get(&state, &uri, &id).await, id)
+                    },
+                ),
+                &["GET"],
+            ),
+        )
+        .route(
             "/api/v1/runtime/memory",
             resource(
                 get(
@@ -213,7 +254,19 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
         )
         .route(
             "/api/v1/x-honk/runtime/mode",
-            resource(get(unsupported).put(unsupported), &["GET", "PUT"]),
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(super::mode::get(&state, &uri, &id).await, id)
+                    },
+                )
+                .put(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(super::mode::put(&state, request, &id).await, id)
+                    },
+                ),
+                &["GET", "PUT"],
+            ),
         )
         .route(
             "/api/v1/datapath",
@@ -264,13 +317,30 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 )
                 .delete(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let action = management::Action::Delete(management::Mutation::DeleteNode(
+                        let action = management::Action::DeleteNode(
                             path_id(request.uri().path()).to_owned(),
-                        ));
+                        );
                         respond(management::mutate(&state, action, request, &id).await, id)
                     },
                 ),
                 &["GET", "DELETE"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/nodes/{node_id}/share-link",
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        let result = match node_share_link_id(uri.path(), &id) {
+                            Ok(node_id) => {
+                                catalog::node_share_link(&state, node_id, &uri, &id).await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        respond(result, id)
+                    },
+                ),
+                &["GET"],
             ),
         )
         .route(
@@ -311,14 +381,27 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                 )
                 .delete(
                     |State(state): App, Extension(id): Id, request: Request| async move {
-                        let action =
-                            management::Action::Delete(management::Mutation::DeleteProvider(
-                                path_id(request.uri().path()).to_owned(),
-                            ));
+                        let action = management::Action::DeleteProvider(
+                            path_id(request.uri().path()).to_owned(),
+                        );
                         respond(management::mutate(&state, action, request, &id).await, id)
                     },
                 ),
                 &["GET", "DELETE"],
+            ),
+        )
+        .route(
+            "/api/v1/x-honk/providers/{provider_id}",
+            resource(
+                patch(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let action = management::Action::EditProvider(
+                            path_id(request.uri().path()).to_owned(),
+                        );
+                        respond(management::mutate(&state, action, request, &id).await, id)
+                    },
+                ),
+                &["PATCH"],
             ),
         )
         .route(
@@ -715,6 +798,21 @@ fn config_group_id(path: &str) -> &str {
         path.strip_suffix("/config")
             .expect("matched group config path"),
     )
+}
+
+/// The node segment of `/api/v1/x-honk/nodes/{node_id}/share-link`.
+fn node_share_link_id<'a>(path: &'a str, id: &RequestId) -> Result<&'a str, ApiError> {
+    path.strip_suffix("/share-link")
+        .and_then(|rest| rest.rsplit('/').next())
+        .filter(|segment| !segment.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::NOT_FOUND,
+                ErrorCode::ResourceNotFound,
+                "Resource not found",
+                id,
+            )
+        })
 }
 
 async fn unsupported(Extension(id): Id) -> Response {

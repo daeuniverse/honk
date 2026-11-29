@@ -82,6 +82,8 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
     let first = store.page(query.clone(), None).unwrap();
     assert_eq!(first["flows"][0]["id"], recent.id());
     let cursor = first["next_cursor"].as_str().unwrap();
+    store.set_uid(&old.key, 42);
+    assert_eq!(store.get(old.id()).unwrap()["input"]["uid"], 42);
     old.finish(
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
@@ -97,6 +99,7 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
     assert_eq!(second["observed_at"], first["observed_at"]);
     assert_eq!(second["flows"][0]["id"], old.id());
     assert_eq!(second["flows"][0]["state"], "active");
+    assert_eq!(second["flows"][0]["input"].get("uid"), Some(&Value::Null));
     assert!(second["next_cursor"].is_null());
     for changed in [
         filters("udp", "active", true, 1),

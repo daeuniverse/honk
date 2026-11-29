@@ -18,8 +18,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
-use super::{NativeState, Peer, router, timestamp};
-use crate::connection_tracker::ConnectionTracker;
+use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -37,6 +36,11 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                 state.observation.core.flows.maintain();
                 let now = Instant::now();
                 let totals = state.stats.traffic_totals();
+                if let Some(usage) = &state.usage
+                    && let Err(error) = usage.sample(totals, chrono::Utc::now().timestamp(), now).await
+                {
+                    crate::logging::warn_throttled!(%error, "traffic usage write deferred");
+                }
                 let rates = previous.and_then(|(instant, old)| {
                     let elapsed = now.duration_since(instant);
                     let (old_up, old_down) = old?;
@@ -44,7 +48,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                     let up = up.checked_sub(old_up)?;
                     let down = down.checked_sub(old_down)?;
                     if elapsed.is_zero() { return None; }
-                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok().map(|value| value.to_string());
+                    let rate = |bytes: u64| u64::try_from(u128::from(bytes) * 1_000_000_000 / elapsed.as_nanos()).ok();
                     Some(TrafficRates { window_seconds: elapsed.as_secs_f64(), upload_bytes_per_second: rate(up), download_bytes_per_second: rate(down) })
                 });
                 let (mut tcp, mut udp) = (0u64, 0u64);
@@ -70,7 +74,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
 /// Scheduling and publication/telemetry contention can delay that tick.
 /// A persistent failure repeats every tick; warn once per episode.
 async fn reconcile_kernel_trace(state: &NativeState, failing: &mut bool) {
-    let Some(flags) = &state.datapath_flags else {
+    let Some(flags) = state.datapath_flags.get() else {
         return;
     };
     match flags
@@ -142,13 +146,6 @@ impl Drop for PeerSlot {
     }
 }
 
-struct NativeConsumer(Arc<ConnectionTracker>);
-impl Drop for NativeConsumer {
-    fn drop(&mut self) {
-        self.0.disable_native();
-    }
-}
-
 /// Owns HTTP connections through bounded grace, then joins admitted credential work.
 pub struct NativeServer {
     stop: watch::Sender<bool>,
@@ -158,8 +155,7 @@ pub struct NativeServer {
 impl NativeServer {
     pub fn start(listener: TcpListener, state: Arc<NativeState>) -> Self {
         let (stop, receiver) = watch::channel(false);
-        state.tracker.enable_native();
-        let consumer = NativeConsumer(Arc::clone(&state.tracker));
+        let consumer = state.enable_connection_tracking();
         let supervisor = tokio::spawn(supervise(listener, state, receiver, consumer));
         Self { stop, supervisor }
     }
@@ -393,7 +389,7 @@ async fn supervise(
     listener: TcpListener,
     state: Arc<NativeState>,
     mut stop: watch::Receiver<bool>,
-    _consumer: NativeConsumer,
+    _consumer: ConnectionTrackingGuard,
 ) {
     let router = router(Arc::clone(&state));
     let observation = Arc::clone(&state.observation);
@@ -494,6 +490,9 @@ async fn supervise(
     let _ = sampler_stop.send(true);
     if sampler_running {
         let _ = sampler.await;
+    }
+    if let Err(error) = state.flush_usage().await {
+        tracing::warn!(%error, "final traffic usage flush failed");
     }
     reconcile_kernel_trace(&state, &mut false).await;
     let _ = schedule_stop.send(true);

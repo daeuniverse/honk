@@ -303,6 +303,7 @@ impl Worker {
             plan.sources.as_deref(),
             published,
             &self.service,
+            false,
             |name| geodata::group_id(&plan.catalog, name),
         )
     }

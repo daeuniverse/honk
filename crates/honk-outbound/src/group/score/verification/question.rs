@@ -274,7 +274,12 @@ pub(in crate::group::score) fn plan(
                 return (RankedSelection { index, reason }, Some(work));
             }
             Err(ScoreWaitReason::Budget) => break,
-            Err(_) => {}
+            Err(
+                ScoreWaitReason::None
+                | ScoreWaitReason::ComparableTraffic
+                | ScoreWaitReason::InFlight
+                | ScoreWaitReason::Backoff,
+            ) => {}
         }
     }
     (decision.ordinary, None)
@@ -291,16 +296,47 @@ pub(in crate::group::score) fn report(
 ) -> ScoreVerificationSnapshot {
     let unfinished = budget::unfinished(inner, group, context, nodes, now);
     let (candidates, order) = questions(decision, context, &unfinished, now);
-    let (next_action, question, mut wait_reason) = next_step(&candidates, &order);
+    let (next_action, question, default_wait) = next_step(&candidates, &order);
     let guarded = usable(&decision.evidence[decision.ordinary.index]);
-    if let Some(&index) = order.first() {
-        let question = candidates[index].question;
-        let node = nodes[index].id;
-        let wait = budget::wait_reason(inner, (group, context), node, question, guarded, now);
-        if wait != ScoreWaitReason::None {
-            wait_reason = wait;
-        }
-    }
+    let wait_reason = order
+        .first()
+        .map(|&index| {
+            budget::wait_reason(
+                inner,
+                (group, context),
+                nodes[index].id,
+                candidates[index].question,
+                guarded,
+                now,
+            )
+        })
+        .filter(|&wait| wait != ScoreWaitReason::None)
+        .unwrap_or(default_wait);
+    let members: Vec<_> = nodes
+        .iter()
+        .zip(candidates)
+        .zip(&decision.evidence)
+        .map(|((node, candidate), evidence)| ScoreMemberCoverage {
+            node_id: node.id,
+            via_groups: Vec::new(),
+            evaluated: candidate.evaluated,
+            pending: candidate.pending(),
+            usable: candidate.evaluated && !candidate.excluded && usable(evidence),
+            excluded: candidate.excluded,
+            question: if candidate.evaluated {
+                candidate.question
+            } else {
+                ScoreEvidenceQuestion::None
+            },
+        })
+        .collect();
+    let (evaluated_count, pending_count) =
+        members.iter().fold((0, 0), |(evaluated, pending), member| {
+            (
+                evaluated + usize::from(member.evaluated),
+                pending + usize::from(member.pending),
+            )
+        });
     ScoreVerificationSnapshot {
         state: if guarded {
             ScoreVerificationState::ObservedUsable
@@ -311,15 +347,10 @@ pub(in crate::group::score) fn report(
         question,
         wait_reason,
         challengers: challengers(decision, names, now),
+        members,
         candidate_count: decision.scores.len(),
-        evaluated_count: candidates
-            .iter()
-            .filter(|candidate| candidate.evaluated)
-            .count(),
-        pending_count: candidates
-            .iter()
-            .filter(|candidate| candidate.pending())
-            .count(),
+        evaluated_count,
+        pending_count,
         network: context.network,
         target_family: context.target_family,
         health_family: context.health_family,

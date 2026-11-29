@@ -81,7 +81,6 @@ fn parse_node_entry(
     if let Some(rest) = raw.strip_prefix("mux")
         && rest.trim_start().starts_with(['=', ':'])
     {
-        let (line, column) = text.source.location(text.span.start);
         let mut error = crate::error::DetailedConfigError::new(
             crate::error::ErrorCategory::Parse,
             "unsupported-node-mux",
@@ -89,9 +88,7 @@ fn parse_node_entry(
             crate::diagnostic::SettingPath::new("nodes").field("mux"),
             "standalone mux is unsupported; set mux on each VLESS share link",
         );
-        error.diagnostic.line = Some(line);
-        error.diagnostic.span = Some(text.span.start..text.span.end);
-        error.diagnostic.byte_column = Some(column);
+        text.source.locate(&mut error.diagnostic, text.span);
         return Err(super::ParseFailure::Detailed(error));
     }
     if text.has_error() {
@@ -429,7 +426,6 @@ fn parse_subscription_block<'d, 'a>(
     };
     collect_subscription_fields(segment, diagnostics, &mut fields, url.is_none());
     if let (Some(route), Some(_)) = (fields.route, fields.download_detour) {
-        let (line, column) = route.source.location(route.span.start);
         let mut error = crate::error::DetailedConfigError::new(
             crate::error::ErrorCategory::Parse,
             "conflicting-subscription-route",
@@ -441,9 +437,7 @@ fn parse_subscription_block<'d, 'a>(
         );
         error.diagnostic.value =
             crate::diagnostic::SafeValue::Fields(vec!["route", "download_detour"]);
-        error.diagnostic.line = Some(line);
-        error.diagnostic.span = Some(route.span.start..route.span.end);
-        error.diagnostic.byte_column = Some(column);
+        route.source.locate(&mut error.diagnostic, route.span);
         return Err(super::ParseFailure::Detailed(error));
     }
     if let Some(url) = fields.url {

@@ -393,7 +393,7 @@ UI 和 geodata 的生效設定裡，包含從 `assets.route` 繼承來的值。�
 
 TCP copy 成功讀取與 splice 成功寫入即時累加既有逐出站 atomics；成功接受的嗅探字首僅計一次，部分寫失敗也保留已寫位元組。Relay 關閉或取消不再次累加總量。既有統計與原生取樣共用這些計數，UDP 原逐包語義不變。Wire 契約、上限與未知欄位見 [API 參考](../reference/api.md#原生-api)。
 
-出站讀取保留共用計數的 `kind/name` 與完整 UInt64，reload 不重置計數生命週期。`telemetry.rs` 沿用唯一的一秒 sampler（Skip），無用戶端也保留各 600 點/600 秒的流量與記憶體歷史。關閉對應記錄開關並重啟後釋放緩衝，不插值或補零。記憶體讀取實際 RSS/cgroup v2 檔案，未知值為 null，未實作 kernel memory 核算。
+出站讀取保留共用計數的 `kind/name` 與完整 UInt64，reload 不重置計數生命週期。`telemetry.rs` 沿用唯一的一秒 sampler（Skip），無用戶端也保留最多 3600 點/3600 秒的流量歷史與 600 點/600 秒的記憶體歷史。關閉對應記錄開關並重啟後釋放緩衝，不插值或補零。記憶體讀取實際 RSS/cgroup v2 檔案，未知值為 null，未實作 kernel memory 核算。
 
 `configuration/accepted.rs` 持有啟動擷取的 `.dae` accepted 來源及發布 fence，`native_api/config.rs` 只投影權限與 HTTP。原生協調器在讀盤前序列化 API 寫入和 SIGHUP 載入，`configuration::Activation` 為 native 與 nonnative 呼叫方共用 reload、reply、訂閱 reconciliation 鏈。HTTP 斷開不取消 daemon-owned 任務，同 scope/key/body 重放共用結果；PUT 的 202 僅代表耐久寫入且真實 reload 已排隊。外部編輯器仍可能在最後檢查與 rename 間 race，rename 後目錄 fsync 失敗必須報告已寫但耐久性未確認，不能稱為復原。
 
@@ -419,7 +419,7 @@ Native cold/warm HTTP probe 與 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 顯式啟用已提交 routing/config 後，若 backend mode 重置失敗，保留先前的 mode/source，但各項設定已恢復為已接受的值。交易報告 committed-degraded 並關閉 admission，operation 失敗。這不表示 mode 已重置為 Rule，也不表示舊設定仍生效。
 
-原生 mode 資源暫緩提供：固定 PUT 契約無法表達生命週期衝突，也無法表達 owner/backend 不可用；同一 capability 覆蓋讀寫，所以 GET/HEAD/PUT 均傳回 `404 capability_not_supported`。內部臨時模式、Clash 控制與上述啟用 reset 不受影響。
+原生 `GET/PUT /api/v1/x-honk/runtime/mode` 透過共用的 `DatapathFlagsHandle` 讀寫 `rule`/`direct`/`global` 與具型別目標（含無 `clash-api` 建置），並明確回傳 `404`/`409`/`422`/`503` 失敗狀態。
 
 ### 終止所有權
 

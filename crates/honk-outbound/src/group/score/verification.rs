@@ -78,6 +78,18 @@ pub enum ScoreTrialSource {
     Recovery,
 }
 
+/// Read-only verification evidence for a candidate leaf and any immediate subgroups routing to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoreMemberCoverage {
+    pub node_id: Uuid,
+    pub via_groups: Vec<String>,
+    pub evaluated: bool,
+    pub pending: bool,
+    pub usable: bool,
+    pub excluded: bool,
+    pub question: ScoreEvidenceQuestion,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScoreVerificationSnapshot {
     pub state: ScoreVerificationState,
@@ -85,6 +97,8 @@ pub struct ScoreVerificationSnapshot {
     pub question: ScoreEvidenceQuestion,
     pub wait_reason: ScoreWaitReason,
     pub challengers: Vec<ScoreChallenger>,
+    /// One row per distinct candidate leaf, in the ordinary decision's order.
+    pub members: Vec<ScoreMemberCoverage>,
     pub candidate_count: usize,
     /// Members receiving comparisons; smaller than `candidate_count` when the set is bounded.
     pub evaluated_count: usize,
