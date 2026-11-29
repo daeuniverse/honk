@@ -254,7 +254,19 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
         )
         .route(
             "/api/v1/x-honk/runtime/mode",
-            resource(get(unsupported).put(unsupported), &["GET", "PUT"]),
+            resource(
+                get(
+                    |State(state): App, Extension(id): Id, uri: Uri| async move {
+                        respond(super::mode::get(&state, &uri, &id).await, id)
+                    },
+                )
+                .put(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        respond(super::mode::put(&state, request, &id).await, id)
+                    },
+                ),
+                &["GET", "PUT"],
+            ),
         )
         .route(
             "/api/v1/datapath",

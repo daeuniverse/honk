@@ -14,10 +14,24 @@ pub struct ControlClient {
     sender: mpsc::Sender<super::ControlCommand>,
 }
 
-#[cfg(all(feature = "native-api", feature = "clash-api"))]
+#[cfg(feature = "native-api")]
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum NativeModeTarget {
+    Group { id: String },
+    Node { id: String },
+}
+
+#[cfg(feature = "native-api")]
 #[derive(Debug)]
 pub(crate) enum ModeRequest {
+    Native {
+        mode: String,
+        target: Option<NativeModeTarget>,
+    },
+    #[cfg(feature = "clash-api")]
     ClashMode(String),
+    #[cfg(feature = "clash-api")]
     ClashSelection(String),
 }
 
@@ -60,9 +74,9 @@ pub(crate) struct SelectionResult {
 pub(crate) enum ControlError {
     #[error("resource not found")]
     NotFound,
-    #[error("selection is unsupported")]
+    #[error("unsupported control value")]
     Unsupported,
-    #[error("a selector has no override to clear")]
+    #[error("control request conflicts with the current state")]
     Conflict,
     #[error("control owner is unavailable")]
     Unavailable,
@@ -93,7 +107,7 @@ impl ControlClient {
         response.await.map_err(|_| ControlError::Unavailable)?
     }
 
-    #[cfg(all(feature = "native-api", feature = "clash-api"))]
+    #[cfg(feature = "native-api")]
     pub(crate) async fn mode(
         &self,
         request: ModeRequest,

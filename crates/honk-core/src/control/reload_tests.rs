@@ -2265,7 +2265,7 @@ async fn mode_reset_failure_still_restarts_warm_and_syncs_probes() {
 #[tokio::test]
 async fn fence_failure_rejects_reload_without_stranding_datapath() {
     let cp = test_cp().await;
-    assert!(cp.datapath_flags.is_some());
+    assert!(cp.datapath_flags.get().is_some());
     let first_revision = 1;
     assert!(
         cp.apply_runtime_config(
@@ -2979,7 +2979,7 @@ async fn canceled_auxiliary_reload_recovers_the_canonical_config_before_and_afte
         use crate::ebpf::userspace::GatewayReload;
 
         let current = cp.config.read().await.as_ref().clone();
-        let flags = cp.datapath_flags.as_ref().unwrap();
+        let flags = cp.datapath_flags.get().unwrap();
         *cp.mode_state.as_ref().unwrap().write() = crate::mode::ModeState::native();
         flags
             .set_clash_mode("Direct", &current, &Default::default())

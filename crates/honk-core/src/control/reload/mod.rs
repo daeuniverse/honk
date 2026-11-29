@@ -44,7 +44,7 @@ pub(in crate::control) enum OutboundConstraint {
     #[default]
     Any,
     Group,
-    #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+    #[cfg(feature = "native-api")]
     Node(uuid::Uuid),
     #[cfg(feature = "native-api")]
     Unavailable,
@@ -145,7 +145,6 @@ pub(super) fn resolve_outbound_plan_for_target(
     #[cfg(feature = "native-api")]
     if match constraint {
         OutboundConstraint::Unavailable => true,
-        #[cfg(any(feature = "clash-api", test))]
         OutboundConstraint::Node(id) => !config.nodes.iter().any(|node| node.id == id),
         OutboundConstraint::Any | OutboundConstraint::Group => false,
     } {
@@ -179,7 +178,7 @@ pub(super) fn resolve_outbound_plan_for_target(
     if let Some(node) = config.nodes.iter().find(|node| match constraint {
         OutboundConstraint::Any => node.name == outbound_name,
         OutboundConstraint::Group => false,
-        #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
+        #[cfg(feature = "native-api")]
         OutboundConstraint::Node(id) => node.id == id,
         #[cfg(feature = "native-api")]
         OutboundConstraint::Unavailable => false,

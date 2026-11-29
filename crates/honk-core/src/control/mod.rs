@@ -166,6 +166,23 @@ pub(crate) enum EnginePhase {
     Failed,
 }
 
+#[cfg(feature = "native-api")]
+impl EnginePhase {
+    pub(crate) fn mode_write_status(
+        self,
+        shutdown: &ShutdownIntent,
+        healthy: bool,
+    ) -> Result<(), client::ControlError> {
+        if self != Self::Running || shutdown.requested() {
+            return Err(client::ControlError::Conflict);
+        }
+        if !healthy {
+            return Err(client::ControlError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShutdownIntent {
     requested: std::sync::atomic::AtomicBool,
@@ -300,7 +317,7 @@ pub struct ControlPlane {
     /// Startup mode snapshot shared by routing decisions and serialized flags updates.
     mode_state: Option<crate::mode::SharedModeState>,
     /// Sole writer for mode state and DATAPATH_FLAGS_MAP publication.
-    datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
+    pub(crate) datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
     #[cfg(feature = "legacy-tc")]
     pending_udp_verdicts: Option<Arc<nfqueue::PendingUdpVerdicts>>,
     datapath_healthy: Arc<std::sync::atomic::AtomicBool>,
@@ -373,7 +390,7 @@ impl ControlPlane {
     /// Install the startup mode snapshot before the flags writer starts.
     pub fn set_mode_state(&mut self, mode_state: crate::mode::SharedModeState) {
         assert!(
-            self.datapath_flags.is_none(),
+            self.datapath_flags.get().is_none(),
             "mode state cannot be replaced after datapath flags startup"
         );
         self.mode_state = Some(mode_state);
@@ -381,26 +398,24 @@ impl ControlPlane {
 
     /// Install the serialized flags writer after cache-backed mode restoration.
     pub fn start_datapath_flags_coordinator(&mut self) -> anyhow::Result<()> {
-        if self.datapath_flags.is_some() {
-            anyhow::bail!("datapath flags writer already started");
-        }
         let mode_state = self
             .mode_state
             .clone()
             .ok_or_else(|| anyhow::anyhow!("mode state is not initialized"))?;
-        self.datapath_flags = Some(crate::mode::DatapathFlagsHandle::new(
-            Arc::clone(&self.ebpf),
-            mode_state,
-            self.mode_db.clone(),
-        ));
-        Ok(())
+        self.datapath_flags
+            .set(crate::mode::DatapathFlagsHandle::new(
+                Arc::clone(&self.ebpf),
+                mode_state,
+                self.mode_db.clone(),
+            ))
+            .map_err(|_| anyhow::anyhow!("datapath flags writer already started"))
     }
 
     /// Install or reuse the flags owner before sharing it with an embedded API or endpoint.
     pub fn ensure_datapath_flags_coordinator(
         &mut self,
     ) -> anyhow::Result<crate::mode::DatapathFlagsHandle> {
-        if let Some(handle) = &self.datapath_flags {
+        if let Some(handle) = self.datapath_flags.get() {
             return Ok(handle.clone());
         }
         if self.mode_state.is_none() {
@@ -417,7 +432,7 @@ impl ControlPlane {
     }
 
     pub fn datapath_flags_handle(&self) -> Option<crate::mode::DatapathFlagsHandle> {
-        self.datapath_flags.clone()
+        self.datapath_flags.get().cloned()
     }
 
     async fn initialize_datapath_flags(
@@ -426,7 +441,7 @@ impl ControlPlane {
         nfqueue_ready: bool,
     ) -> anyhow::Result<()> {
         self.datapath_flags
-            .as_ref()
+            .get()
             .ok_or_else(|| anyhow::anyhow!("datapath flags writer is not running"))?
             .initialize(nfqueue_enabled, nfqueue_ready)
             .await

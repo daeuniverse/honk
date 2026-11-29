@@ -19,7 +19,7 @@ pub(super) enum CommandReply {
     Selector(
         Reply<Result<super::super::client::SelectionResult, super::super::client::ControlError>>,
     ),
-    #[cfg(all(feature = "native-api", feature = "clash-api"))]
+    #[cfg(feature = "native-api")]
     Mode(Reply<Result<crate::mode::ModeState, super::super::client::ControlError>>),
 }
 
@@ -35,7 +35,7 @@ pub(super) fn separate_reply(command: &mut ControlCommand) -> Option<CommandRepl
         }
         #[cfg(any(feature = "native-api", feature = "clash-api"))]
         ControlCommand::SetSelector { reply, .. } => CommandReply::Selector(replace(reply)),
-        #[cfg(all(feature = "native-api", feature = "clash-api"))]
+        #[cfg(feature = "native-api")]
         ControlCommand::SetRuntimeMode { reply, .. } => CommandReply::Mode(replace(reply)),
         ControlCommand::NetworkChanged | ControlCommand::Shutdown => return None,
     })
@@ -62,7 +62,7 @@ impl CommandReply {
             Self::Subscription(reply) => forward(reply),
             #[cfg(any(feature = "native-api", feature = "clash-api"))]
             Self::Selector(reply) => forward(reply),
-            #[cfg(all(feature = "native-api", feature = "clash-api"))]
+            #[cfg(feature = "native-api")]
             Self::Mode(reply) => forward(reply),
         }
         true
@@ -92,9 +92,9 @@ pub(super) async fn handle_command(
             };
             let _ = reply.send(result);
         }
-        #[cfg(all(feature = "native-api", feature = "clash-api"))]
-        ControlCommand::SetRuntimeMode { reply, .. } => {
-            let _ = reply.send(Err(super::super::client::ControlError::Unsupported));
+        #[cfg(feature = "native-api")]
+        ControlCommand::SetRuntimeMode { request, reply } => {
+            let _ = reply.send(plane.apply_runtime_mode(request).await);
         }
         ControlCommand::ReloadConfig {
             request_id, result, ..
@@ -376,7 +376,7 @@ mod tests {
                         "direct".into(),
                     ))
                     .await,
-                Err(ControlError::Unsupported)
+                Err(ControlError::NotFound)
             ));
             client.shutdown().await.unwrap();
         };

@@ -267,6 +267,7 @@ pub(super) struct Admitted;
 pub(super) struct Runtime {
     pub(super) observed_at: String,
     pub(super) instance_id: String,
+    pub(super) mode: Option<&'static str>,
     pub(super) lifecycle: Lifecycle,
     pub(super) generation: Generation,
     pub(super) datapath: DatapathSummary,
@@ -450,6 +451,7 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
                 "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
                 "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
                 "runtime_usage": "/api/v1/x-honk/runtime/usage",
+                "runtime_mode": "/api/v1/x-honk/runtime/mode",
             },
         },
         "auth": {
@@ -508,7 +510,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
                 "node_share_link": {"available": true},
                 "provider_edit": {"available": config.can_manage()},
                 "runtime_usage": {"available": state.usage.is_some(), "retention_days": super::usage::RETENTION_DAYS},
-                "runtime_mode": {"available":false},
+                "runtime_mode": super::mode::capability(state).await,
             },
             "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},
             "runtime": {"available": true},

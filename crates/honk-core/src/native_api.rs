@@ -16,6 +16,7 @@ mod handlers;
 mod hashed_asset;
 pub(crate) mod logs;
 mod management;
+mod mode;
 pub(crate) mod observation;
 pub(crate) mod offline;
 pub(crate) mod operations;
@@ -91,7 +92,8 @@ pub struct NativeState {
     dns: crate::dns::DnsService,
     traffic_router: Arc<RwLock<crate::routing::Router>>,
     backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
+    datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
+    shutdown: Arc<crate::control::ShutdownIntent>,
     control_tx: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
     runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     proxy_registry: Arc<crate::proxy::ProxyRegistry>,
@@ -235,7 +237,8 @@ impl NativeState {
             dns: control.dns_service(),
             traffic_router: control.traffic_router(),
             backend: control.policy_backend_handle(),
-            datapath_flags: control.datapath_flags_handle(),
+            datapath_flags: Arc::clone(&control.datapath_flags),
+            shutdown: control.shutdown_intent(),
             control_tx: control.command_sender(),
             runtime_registry: control.runtime_registry(),
             proxy_registry: control.proxy_registry(),
@@ -478,6 +481,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     let full = full_detail(&query, id)?;
     let (
         generation,
+        mode,
         phase,
         healthy,
         reloading,
@@ -499,6 +503,10 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         let phase = *state.phase.borrow();
         (
             generation,
+            state
+                .datapath_flags
+                .get()
+                .map(crate::mode::DatapathFlagsHandle::api_mode),
             phase,
             state.healthy.load(Ordering::Acquire),
             state.observation.core.reloading(),
@@ -541,6 +549,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     Ok(Json(Runtime {
         observed_at: timestamp(SystemTime::now()),
         instance_id: state.instance_id.clone(),
+        mode,
         lifecycle: Lifecycle {
             state: lifecycle,
             started_at: Some(timestamp(state.started_at)),

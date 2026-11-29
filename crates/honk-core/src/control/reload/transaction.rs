@@ -475,7 +475,7 @@ impl ControlPlane {
                 }
                 let generation = self.diagnostics.read().generation;
                 #[cfg(feature = "native-api")]
-                let reset = self.datapath_flags.as_ref().filter(|_| replaces_sources);
+                let reset = self.datapath_flags.get().filter(|_| replaces_sources);
                 #[cfg(feature = "native-api")]
                 let needs_datapath = reset.is_some() || gateway_auxiliary;
                 #[cfg(all(not(feature = "native-api"), target_os = "linux"))]
@@ -801,7 +801,7 @@ impl ControlPlane {
         }
 
         let route_count = new_router.route_count();
-        let datapath_flags = if let Some(handle) = self.datapath_flags.clone() {
+        let datapath_flags = if let Some(handle) = self.datapath_flags_handle() {
             handle
         } else {
             if current_config.global.nfqueue_enable || new_config.global.nfqueue_enable {

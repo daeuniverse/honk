@@ -104,6 +104,7 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
             "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
             "runtime_usage": "/api/v1/x-honk/runtime/usage",
+            "runtime_mode": "/api/v1/x-honk/runtime/mode",
         })
     );
     assert!(full["links"].get("config_export").is_none());
@@ -126,6 +127,10 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
     assert_eq!(
         resources["x-honk"]["node_share_link"],
         serde_json::json!({"available": true})
+    );
+    assert_eq!(
+        resources["x-honk"]["runtime_mode"],
+        json!({"available":false,"writable":false})
     );
     assert_eq!(
         resources["x-honk"]["runtime_usage"],

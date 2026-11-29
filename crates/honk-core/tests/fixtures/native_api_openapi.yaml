@@ -1627,6 +1627,7 @@ paths:
                   value:
                     observed_at: '2026-08-15T10:00:00Z'
                     instance_id: instance-7
+                    mode: rule
                     lifecycle:
                       state: running
                       started_at: '2026-08-15T08:00:00Z'
@@ -6900,6 +6901,58 @@ paths:
         '422': {$ref: '#/components/responses/Unprocessable'}
         '429': {$ref: '#/components/responses/RateLimited'}
         '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/x-honk/runtime/mode:
+    get:
+      operationId: getHonkRuntimeMode
+      summary: Read the published mode and pinned Global target
+      tags: [Runtime]
+      x-permission: observe
+      security: [{bearerAuth: []}, {}]
+      responses:
+        '200': {$ref: '#/components/responses/HonkRuntimeMode'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+    put:
+      operationId: setHonkRuntimeMode
+      summary: Publish the mode and optional target together
+      tags: [Runtime]
+      x-permission: control
+      security: [{bearerAuth: []}, {}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: {$ref: '#/components/schemas/HonkMode'}
+                target:
+                  type: [object, 'null']
+                  description: An omitted or null target retains the pin. Global without a previous pin selects the first available group, then the first node if there are no groups.
+                  additionalProperties: false
+                  required: [kind, id]
+                  properties:
+                    kind: {type: string, enum: [group, node]}
+                    id: {type: string, minLength: 1}
+      responses:
+        '200': {$ref: '#/components/responses/HonkRuntimeMode'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/UnsupportedMediaType'}
+        '422': {$ref: '#/components/responses/Unprocessable'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /api/v1/x-honk/runtime/usage:
     get:
       operationId: getHonkTrafficUsage
@@ -7158,6 +7211,29 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/OperationAccepted'
+    HonkRuntimeMode:
+      description: Published runtime mode and target identity
+      headers:
+        Cache-Control: {$ref: '#/components/headers/NoStore'}
+        X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [mode, source, revision, writable, target]
+            properties:
+              mode: {$ref: '#/components/schemas/HonkMode'}
+              source: {type: string, enum: [config, runtime]}
+              revision: {type: integer, minimum: 0}
+              writable: {type: boolean}
+              target:
+                type: [object, 'null']
+                required: [kind, id, name, available]
+                properties:
+                  kind: {type: string, enum: [group, node]}
+                  id: {type: string, minLength: 1}
+                  name: {type: string, description: Display name with listener secrets masked.}
+                  available: {type: boolean, description: The pinned identity exists in the active configuration.}
     BadRequest:
       description: Malformed parameters or request shape
       headers:
@@ -7519,6 +7595,9 @@ components:
                     properties:
                       parent: {type: [integer, 'null'], minimum: 0, description: Preorder index of the including file.}
                       content: {type: string}
+    HonkMode:
+      type: string
+      enum: [rule, direct, global]
     HonkUsage:
       type: object
       required: [observed_at, granularity, tz_offset_minutes, retention_days, buckets]
@@ -7687,10 +7766,12 @@ components:
           properties:
             x-honk:
               type: object
-              required: [node_share_link]
+              required: [node_share_link, runtime_mode]
               properties:
                 node_share_link:
                   const: /api/v1/x-honk/nodes/{node_id}/share-link
+                runtime_mode:
+                  const: /api/v1/x-honk/runtime/mode
             version:
               type: string
               const: /api/v1/version
@@ -7963,10 +8044,17 @@ components:
           properties:
             x-honk:
               type: object
+              required: [runtime_mode]
               properties:
                 node_share_link:
                   $ref: '#/components/schemas/AvailableResource'
                   description: The engine can export a share link for a representable node.
+                runtime_mode:
+                  type: object
+                  required: [available, writable]
+                  properties:
+                    available: {type: boolean, description: A runtime mode owner is installed.}
+                    writable: {type: boolean, description: The running engine can currently accept a mode write.}
             config:
               type: object
               required:
@@ -9131,6 +9219,7 @@ components:
       required:
         - observed_at
         - instance_id
+        - mode
         - lifecycle
         - generation
         - datapath
@@ -9143,6 +9232,10 @@ components:
         instance_id:
           type: string
           minLength: 1
+        mode:
+          oneOf:
+            - {$ref: '#/components/schemas/HonkMode'}
+            - {type: 'null'}
         lifecycle:
           type: object
           required:

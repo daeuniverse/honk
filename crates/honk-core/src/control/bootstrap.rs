@@ -334,7 +334,7 @@ impl ControlPlane {
             selector_warm_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             selector_bare_warm: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             mode_state: None,
-            datapath_flags: None,
+            datapath_flags: Arc::default(),
             #[cfg(feature = "legacy-tc")]
             pending_udp_verdicts: None,
             datapath_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),

@@ -46,6 +46,7 @@ async fn owner(
 
 #[tokio::test]
 async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
+    use crate::control::client::NativeModeTarget;
     use honk_ebpf_common::{
         DATAPATH_FLAG_NFQ_ENABLED as ENABLED, DATAPATH_FLAG_NFQ_READY as READY,
     };
@@ -54,7 +55,14 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
     let identity = catalog.snapshot();
     let (flags, backend) = owner(ModeState::native(), None).await;
     let first = flags
-        .set_clash_mode("Global", &config, &identity.groups)
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Group {
+                id: identity.groups["Proxy"].clone(),
+            }),
+            &config,
+            &identity.groups,
+        )
         .await
         .unwrap();
     assert!(first.is_global());
@@ -62,6 +70,8 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
         matches!(&first.selection, Selection::Target(Some(ModeTarget::Group { id, .. })) if *id == identity.groups["Proxy"])
     );
     assert_eq!(first.source, ModeSource::Runtime);
+    assert_eq!(first.revision(), 1);
+    flags.ensure_initialized(false, false).await.unwrap();
     assert_eq!(backend.read().await.datapath_flags_write_log().len(), 2);
     assert_eq!(
         backend.read().await.datapath_flags_write_log()[1],
@@ -75,14 +85,22 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
         .unwrap();
     assert!(
         flags
-            .set_clash_mode("Direct", &config, &identity.groups)
+            .set_native_mode(
+                "direct",
+                Some(&NativeModeTarget::Node {
+                    id: config.nodes[1].id.to_string()
+                }),
+                &config,
+                &identity.groups
+            )
             .await
             .is_err()
     );
-    let after = flags.snapshot();
-    assert_eq!(after.mode, before.mode);
-    assert_eq!(after.selection, before.selection);
-    assert_eq!(after.source, before.source);
+    assert_eq!(
+        flags.snapshot(),
+        before,
+        "failed flag publication changed the mode, source, target or revision"
+    );
     assert!(
         backend
             .read()
@@ -91,6 +109,41 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
             .last()
             .unwrap()
             .failed
+    );
+    assert_eq!(backend.read().await.datapath_flags_write_log().len(), 3);
+    let (unset, empty_backend) = owner(ModeState::native(), None).await;
+    let empty = Config::default();
+    assert!(
+        unset
+            .set_native_mode("global", None, &empty, &Default::default())
+            .await
+            .is_err()
+    );
+    assert_eq!(unset.snapshot(), ModeState::native());
+    assert_eq!(
+        empty_backend.read().await.datapath_flags_write_log().len(),
+        1
+    );
+    empty_backend
+        .write()
+        .await
+        .arm_datapath_flags_write_fault(1)
+        .unwrap();
+    assert!(
+        unset
+            .set_native_mode("global", None, &config, &identity.groups)
+            .await
+            .is_err()
+    );
+    assert_eq!(unset.snapshot(), ModeState::native());
+    let mut nodes_only = config.clone();
+    nodes_only.groups.clear();
+    let global = unset
+        .set_native_mode("global", None, &nodes_only, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        matches!(global.selection, Selection::Target(Some(ModeTarget::Node { id, .. })) if id == nodes_only.nodes[0].id)
     );
 }
 

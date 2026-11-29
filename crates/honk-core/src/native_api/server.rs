@@ -74,7 +74,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
 /// Scheduling and publication/telemetry contention can delay that tick.
 /// A persistent failure repeats every tick; warn once per episode.
 async fn reconcile_kernel_trace(state: &NativeState, failing: &mut bool) {
-    let Some(flags) = &state.datapath_flags else {
+    let Some(flags) = state.datapath_flags.get() else {
         return;
     };
     match flags

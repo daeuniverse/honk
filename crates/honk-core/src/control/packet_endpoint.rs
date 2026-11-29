@@ -1496,12 +1496,10 @@ impl Drop for PacketEndpointOwner {
 
 impl EndpointRuntime {
     async fn initialize_packet_flags(&mut self) -> anyhow::Result<()> {
-        self.plane.ensure_datapath_flags_coordinator()?;
-        match self.plane.initialize_datapath_flags(false, false).await {
-            // An embedder may already have initialized the shared owner before starting ingress.
-            Err(error) if error.to_string() == "datapath flags are already initialized" => Ok(()),
-            result => result,
-        }
+        self.plane
+            .ensure_datapath_flags_coordinator()?
+            .ensure_initialized(false, false)
+            .await
     }
 
     async fn handle_command(

@@ -392,6 +392,7 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
     // A known path answers an unsupported method with 405 and its `Allow` list.
     for (method, path) in [
         (Method::POST, "/api/v1/runtime"),
+        (Method::POST, "/api/v1/x-honk/runtime/mode"),
         (Method::PUT, "/api/v1/config"),
         (Method::GET, "/api/v1/connections/live-id"),
     ] {
@@ -409,6 +410,9 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
         );
         // axum serves HEAD wherever it serves GET, so `Allow` names both.
         let listed: Vec<_> = allow.split(", ").collect();
+        if path == "/api/v1/x-honk/runtime/mode" {
+            assert!(listed.contains(&"PUT"));
+        }
         assert_eq!(
             listed.contains(&"GET"),
             listed.contains(&"HEAD"),

@@ -303,6 +303,32 @@ impl ControlPlane {
         disable_nfqueue_for_startup(Arc::make_mut(&mut config), enabled);
     }
 
+    #[cfg(feature = "native-api")]
+    pub(in crate::control) async fn apply_runtime_mode(
+        &self,
+        request: client::ModeRequest,
+    ) -> Result<crate::mode::ModeState, client::ControlError> {
+        let _reload = self.reload_lock.lock().await;
+        let flags = self
+            .datapath_flags
+            .get()
+            .ok_or(client::ControlError::NotFound)?;
+        let phase = self
+            .phase
+            .as_ref()
+            .ok_or(client::ControlError::Unavailable)?;
+        phase
+            .borrow()
+            .mode_write_status(&self.shutdown_requested, self.is_datapath_healthy())?;
+        let native = self
+            .native
+            .as_ref()
+            .ok_or(client::ControlError::Unavailable)?;
+        let config = self.config.read().await;
+        crate::mode::apply_mode_request(&config, &native.catalog.snapshot().groups, flags, request)
+            .await
+    }
+
     pub(in crate::control) async fn dispatch_control_command(
         &mut self,
         command: ControlCommand,
@@ -310,23 +336,9 @@ impl ControlPlane {
         subscription_authorizations: &mut crate::subscription::SubscriptionAuthorizations,
     ) -> bool {
         match command {
-            #[cfg(all(feature = "native-api", feature = "clash-api"))]
+            #[cfg(feature = "native-api")]
             ControlCommand::SetRuntimeMode { request, reply } => {
-                let _reload = self.reload_lock.lock().await;
-                let config = self.config.read().await;
-                let result =
-                    if let (Some(native), Some(flags)) = (&self.native, &self.datapath_flags) {
-                        crate::mode::apply_mode_request(
-                            &config,
-                            &native.catalog.snapshot().groups,
-                            flags,
-                            request,
-                        )
-                        .await
-                    } else {
-                        Err(super::client::ControlError::Unavailable)
-                    };
-                let _ = reply.send(result);
+                let _ = reply.send(self.apply_runtime_mode(request).await);
             }
             #[cfg(any(feature = "native-api", feature = "clash-api"))]
             ControlCommand::SetSelector { request, reply } => {
