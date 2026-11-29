@@ -255,6 +255,8 @@ async fn publication_case<T>(
             .wait_for(|state| {
                 state.polling.clock_error.is_none()
                     && state.polling.clock.is_some_and(|clock| clock.continuous)
+                    && (!matches!(interruption, Interruption::Offset)
+                        || state.clock_events.errors > closed.clock_events.errors)
             })
             .await?;
         if matches!(interruption, Interruption::Offset) {
