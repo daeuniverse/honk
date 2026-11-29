@@ -112,7 +112,8 @@ fn forward_datagram(
     egress: u32,
     now: Instant,
 ) -> Vec<(Vec<u8>, crate::forward::ForwardLease)> {
-    use crate::forward::{LinkPath, Prepared, Route};
+    use crate::forward::{Prepared, Route};
+    use crate::l2::LinkPath;
     let route = Route {
         generation: 1,
         ifindex: egress,

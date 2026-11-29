@@ -20,6 +20,31 @@ use nix::sys::socket::recvfrom;
 use nix::sys::socket::{MsgFlags, NetlinkAddr, bind, recv, send, setsockopt, sockopt};
 use nix::sys::time::TimeVal;
 
+pub(crate) fn namespace_cookie(fd: std::os::fd::RawFd) -> io::Result<u64> {
+    let mut cookie = 0u64;
+    let mut length = size_of::<u64>() as libc::socklen_t;
+    // SAFETY: getsockopt writes only the supplied live cookie buffer and length.
+    let result = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            71,
+            (&mut cookie as *mut u64).cast(),
+            &mut length,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length as usize != size_of::<u64>() || cookie == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid SO_NETNS_COOKIE",
+        ));
+    }
+    Ok(cookie)
+}
+
 pub(crate) mod fib;
 #[cfg(feature = "packet-ebpf")]
 mod links;

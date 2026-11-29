@@ -5,7 +5,8 @@
 //! NETLINK_PKTINFO distinguishes multicast invalidations from sequence-matched unicast replies.
 
 use super::*;
-use honk_datapath::forward::{LinkPath, MarkProvenance, Route, RouteQuery};
+use honk_datapath::forward::{MarkProvenance, Route, RouteQuery};
+use honk_datapath::l2::LinkPath;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -1333,28 +1334,6 @@ fn parse_address(bytes: &[u8]) -> io::Result<Option<Address>> {
         ip,
         preferred: preferred && flags & 32 == 0,
     }))
-}
-
-pub(crate) fn namespace_cookie(fd: std::os::fd::RawFd) -> io::Result<u64> {
-    let mut cookie = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: getsockopt writes only the supplied live cookie buffer and length.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            71,
-            (&mut cookie as *mut u64).cast(),
-            &mut length,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != size_of::<u64>() || cookie == 0 {
-        return Err(invalid("invalid SO_NETNS_COOKIE"));
-    }
-    Ok(cookie)
 }
 
 #[cfg(test)]

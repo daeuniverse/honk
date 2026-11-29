@@ -55,7 +55,7 @@ impl HostOutput {
         }
         // Stack only fragments generated UDP replies. Fragment zero may still expose its ports.
         let (destination, client) = wire::packet_addresses(packet).ok()?;
-        let ports = honk_netstack::transit::quote_metadata(packet)
+        let ports = wire::icmp::quote_metadata(packet)
             .and_then(|quote| quote.ports)
             .map(|(src, dst)| (dst, src));
         Some(Self {

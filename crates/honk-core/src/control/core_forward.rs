@@ -1418,7 +1418,7 @@ impl RoutedCore {
 /// Read actual socket namespace provenance for a capture adapter before constructing Core.
 pub fn socket_namespace(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
     use std::os::fd::AsRawFd;
-    crate::netlink::fib::namespace_cookie(fd.as_raw_fd())
+    crate::netlink::namespace_cookie(fd.as_raw_fd())
 }
 
 #[cfg(test)]

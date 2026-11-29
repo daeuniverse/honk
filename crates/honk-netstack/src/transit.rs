@@ -15,21 +15,12 @@ use crate::{
     wire::{self, ParseError},
 };
 
-/// Metadata actually retained from fragment zero, not a validated complete transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quote {
-    pub source: IpAddr,
-    pub destination: IpAddr,
-    pub protocol: u8,
-    pub traffic_class: u8,
-    pub ports: Option<(u16, u16)>,
-    pub header_len: usize,
-}
+pub use crate::wire::icmp::Quote;
 
 /// Reuses the error generator's truncated/first-fragment decoder and suppression rules.
 /// Missing TCP reset flags are not assumed clear.
 pub fn quote_metadata(packet: &[u8]) -> Option<Quote> {
-    crate::icmp_out::quote_metadata(packet)
+    wire::icmp::quote_metadata(packet)
 }
 
 /// Errors a router may originate; port refusal remains an Endpoint operation.

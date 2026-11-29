@@ -18,7 +18,7 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
         honk_outbound::util::set_mark_verified(&socket, mark).with_context(|| {
             format!("capture requires SO_MARK {mark:#x} on {label} sockets (CAP_NET_ADMIN)")
         })?;
-        cookie = crate::netlink::fib::namespace_cookie(socket.as_raw_fd())
+        cookie = crate::netlink::namespace_cookie(socket.as_raw_fd())
             .context("read SO_NETNS_COOKIE (Linux 5.14 or newer)")?;
     }
     Ok(cookie)

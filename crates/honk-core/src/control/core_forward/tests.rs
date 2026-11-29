@@ -123,7 +123,7 @@ async fn expired_reverse_tcp_is_silent_and_new_endpoint_is_admitted_without_reti
         let route = Route {
             generation: 1,
             ifindex: reply.ifindex,
-            l2: honk_datapath::forward::LinkPath::untagged(reply.ifindex),
+            l2: honk_datapath::l2::LinkPath::untagged(reply.ifindex),
             mtu: 1500,
             next_hop: destination,
             preferred_source: None,
@@ -1784,7 +1784,7 @@ fn synced_core_and_route(
     let route = Route {
         generation: core.fib.generation(),
         ifindex: 2,
-        l2: honk_datapath::forward::LinkPath::untagged(2),
+        l2: honk_datapath::l2::LinkPath::untagged(2),
         mtu: 1500,
         next_hop: "192.0.2.2".parse().unwrap(),
         preferred_source: None,

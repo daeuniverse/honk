@@ -357,7 +357,7 @@ pub(super) fn return_header(
     source: [u8; 6],
     physical_ifindex: u32,
     ipv6: bool,
-) -> io::Result<honk_datapath::forward::EthernetHeader> {
+) -> io::Result<honk_datapath::l2::EthernetHeader> {
     LinkPath {
         physical_ifindex,
         vlan_tci: path.vlan_tci,
@@ -365,5 +365,5 @@ pub(super) fn return_header(
         vlan_count: path.vlan_count,
     }
     .header(source, path.mac, ipv6)
-    .map_err(io::Error::other)
+    .ok_or_else(|| io::Error::other("invalid Ethernet return path"))
 }

@@ -71,7 +71,7 @@ impl Source {
             .context("TUN source loader memory budget exhausted")?;
         let layout = kernel::KernelLayout::probe(budget)?;
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-        let netns_cookie = crate::netlink::fib::namespace_cookie(socket.as_raw_fd())?;
+        let netns_cookie = crate::netlink::namespace_cookie(socket.as_raw_fd())?;
         let owner_epoch = honk_datapath::ScopeId::allocate()
             .context("TUN source owner incarnation exhausted")?
             .as_u64();

@@ -534,7 +534,7 @@ fn inspect(pkt: &[u8]) -> Option<Original<'_>> {
     }
 }
 
-pub(crate) fn quote_metadata(packet: &[u8]) -> Option<crate::transit::Quote> {
+pub(crate) fn quote_metadata(packet: &[u8]) -> Option<wire::icmp::Quote> {
     let original = inspect(packet)?;
     if original.suppressed()
         || original.l4.len() < 8
@@ -551,7 +551,7 @@ pub(crate) fn quote_metadata(packet: &[u8]) -> Option<crate::transit::Quote> {
         wire::PROTO_ICMPV6 if original.src.is_ipv6() => None,
         _ => return None,
     };
-    Some(crate::transit::Quote {
+    Some(wire::icmp::Quote {
         source: original.src,
         destination: original.dst,
         protocol: original.proto,
@@ -833,6 +833,20 @@ mod tests {
         }
         // A quote that cannot be decoded.
         assert_suppressed(&[0x45, 0, 0], "truncated header");
+    }
+
+    #[test]
+    fn retained_udp_quote_requires_all_eight_transport_bytes() {
+        for (src, dst) in family() {
+            let packet = udp_packet(src, dst, 20);
+            let header = wire::ip_header_len(src.is_ipv6());
+            let quote = wire::icmp::quote_metadata(&packet[..header + 8]).unwrap();
+            assert_eq!(
+                (quote.source, quote.destination, quote.ports),
+                (src, dst, Some((4000, 53)))
+            );
+            assert!(wire::icmp::quote_metadata(&packet[..header + 7]).is_none());
+        }
     }
 
     #[test]

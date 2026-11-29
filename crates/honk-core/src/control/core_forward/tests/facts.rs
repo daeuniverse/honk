@@ -155,7 +155,7 @@ async fn prepare_forward(
     let route = Route {
         generation: core.fib.generation(),
         ifindex: 3,
-        l2: honk_datapath::forward::LinkPath::untagged(3),
+        l2: honk_datapath::l2::LinkPath::untagged(3),
         mtu: 1500,
         next_hop: packet.query().destination,
         preferred_source: None,

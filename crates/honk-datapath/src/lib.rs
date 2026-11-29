@@ -8,6 +8,7 @@
 pub mod buffer;
 pub mod firewall;
 pub mod forward;
+pub mod l2;
 mod scope;
 
 pub use scope::ScopeId;

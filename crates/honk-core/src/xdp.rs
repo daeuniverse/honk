@@ -40,7 +40,7 @@ use crate::control::{
     ControlPlane,
     core_forward::{
         CachedDecision, Decision, Execution, GeneratedError, IngressBinding, PolicyGeneration,
-        PolicyRead, Requirements, RoutedCore, socket_namespace,
+        PolicyRead, Requirements, RoutedCore,
     },
     netstack::{
         CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput,
@@ -60,9 +60,8 @@ use honk_config::{
 use honk_datapath::{
     ScopeId,
     buffer::TxClass,
-    forward::{
-        ForwardLease, ForwardPacket, Ingress, LinkPath, MarkProvenance, Packet, Prepared, Route,
-    },
+    forward::{ForwardLease, ForwardPacket, Ingress, MarkProvenance, Packet, Prepared, Route},
+    l2::LinkPath,
 };
 use honk_ebpf_common::xdp::{CaptureAuthority, METADATA_LEN};
 use honk_ebpf_common::xdp_gateway::LocalAddressKey;
@@ -309,12 +308,7 @@ struct Realm {
     link: LogicalLink,
     driver: PacketDriver,
     generated: Option<(usize, usize)>,
-    reply_header: Option<(
-        ReturnPath,
-        u32,
-        bool,
-        honk_datapath::forward::EthernetHeader,
-    )>,
+    reply_header: Option<(ReturnPath, u32, bool, honk_datapath::l2::EthernetHeader)>,
     pending: [Option<(OutputLease, ReturnPath)>; 2],
 }
 

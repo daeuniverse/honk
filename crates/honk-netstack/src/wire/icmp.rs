@@ -7,6 +7,22 @@ use super::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ParseError, emit_ip_
 pub(crate) const HEADER_LEN: usize = 8;
 const MAX_QUOTE_LEN: usize = 64;
 
+/// Metadata actually retained from fragment zero, not a validated complete transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quote {
+    pub source: IpAddr,
+    pub destination: IpAddr,
+    pub protocol: u8,
+    pub traffic_class: u8,
+    pub ports: Option<(u16, u16)>,
+    pub header_len: usize,
+}
+
+/// Decode retained fragment-zero bytes with the ICMP error suppression rules.
+pub fn quote_metadata(packet: &[u8]) -> Option<Quote> {
+    crate::icmp_out::quote_metadata(packet)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IcmpKind {
     PacketTooBig { mtu: u32 },

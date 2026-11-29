@@ -40,7 +40,7 @@ impl Realm {
         path: ReturnPath,
         physical_ifindex: u32,
         ipv6: bool,
-    ) -> io::Result<honk_datapath::forward::EthernetHeader> {
+    ) -> io::Result<honk_datapath::l2::EthernetHeader> {
         let single = self.members.len() == 1;
         if single
             && let Some((saved, ifindex, family, header)) = self.reply_header
@@ -62,7 +62,7 @@ impl Realm {
         path: ReturnPath,
         physical_ifindex: u32,
         ipv6: bool,
-    ) -> io::Result<honk_datapath::forward::EthernetHeader> {
+    ) -> io::Result<honk_datapath::l2::EthernetHeader> {
         if path.realm != self.realm_id
             || !self.members.contains(&path.device)
             || (self.members.len() == 1 && physical_ifindex != self.link.path.physical_ifindex)

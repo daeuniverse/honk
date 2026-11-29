@@ -3,7 +3,10 @@
 //! Never feed transit TCP to `Stack`: validated bytes retain the original transport.
 //! A scope is an index, not proof of namespace, logical ingress, marks or capture ownership.
 
-use crate::ScopeId;
+use crate::{
+    ScopeId,
+    l2::{EthernetHeader, LinkPath},
+};
 use honk_netstack::{
     FragmentInfo, FragmentLimits, MemoryBudget, MemoryReservation, OwnedPacket,
     transit::{Ipv6Fragment, Transit, TransitError, unicast},
@@ -67,74 +70,6 @@ pub struct RouteQuery {
     pub ports: Option<(u16, u16)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LinkPath {
-    pub physical_ifindex: u32,
-    pub vlan_proto: [u16; 2],
-    pub vlan_tci: [u16; 2],
-    pub vlan_count: u8,
-}
-
-impl LinkPath {
-    pub const fn untagged(physical_ifindex: u32) -> Self {
-        Self {
-            physical_ifindex,
-            vlan_proto: [0; 2],
-            vlan_tci: [0; 2],
-            vlan_count: 0,
-        }
-    }
-
-    pub fn valid(self) -> bool {
-        self.physical_ifindex != 0
-            && self.vlan_count <= 2
-            && (0..2).all(|index| {
-                if index < usize::from(self.vlan_count) {
-                    matches!(self.vlan_proto[index], 0x8100 | 0x88a8)
-                        && self.vlan_tci[index] & 0x0fff != 0x0fff
-                } else {
-                    self.vlan_proto[index] == 0 && self.vlan_tci[index] == 0
-                }
-            })
-    }
-
-    pub fn header(
-        self,
-        source: [u8; 6],
-        destination: [u8; 6],
-        ipv6: bool,
-    ) -> Result<EthernetHeader, ForwardError> {
-        if !self.valid() {
-            return Err(ForwardError::Provenance);
-        }
-        let mut bytes = [0; 22];
-        bytes[..6].copy_from_slice(&destination);
-        bytes[6..12].copy_from_slice(&source);
-        let mut at = 12;
-        for index in 0..usize::from(self.vlan_count) {
-            bytes[at..at + 2].copy_from_slice(&self.vlan_proto[index].to_be_bytes());
-            bytes[at + 2..at + 4].copy_from_slice(&self.vlan_tci[index].to_be_bytes());
-            at += 4;
-        }
-        bytes[at..at + 2]
-            .copy_from_slice(&(if ipv6 { 0x86ddu16 } else { 0x0800u16 }).to_be_bytes());
-        Ok(EthernetHeader { bytes, len: at + 2 })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct EthernetHeader {
-    bytes: [u8; 22],
-    len: usize,
-}
-
-impl std::ops::Deref for EthernetHeader {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
 /// A parsed kernel result is not by itself an authorization: its provider generation must
 /// still be current under the adapter's submission fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +86,9 @@ pub struct Route {
 
 impl Route {
     pub fn ethernet_header(self, ipv6: bool) -> Result<EthernetHeader, ForwardError> {
-        self.l2.header(self.source_mac, self.destination_mac, ipv6)
+        self.l2
+            .header(self.source_mac, self.destination_mac, ipv6)
+            .ok_or(ForwardError::Provenance)
     }
 }
 

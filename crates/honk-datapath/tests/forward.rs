@@ -26,7 +26,7 @@ fn route(ipv6: bool, mtu: u32) -> Route {
         generation: 1,
         ifindex: 4,
         mtu,
-        l2: honk_datapath::forward::LinkPath::untagged(4),
+        l2: honk_datapath::l2::LinkPath::untagged(4),
         next_hop: if ipv6 { "fd00::2" } else { "192.0.2.2" }.parse().unwrap(),
         preferred_source: None,
         source_mac: [2, 0, 0, 0, 0, 1],
@@ -746,7 +746,7 @@ fn untrusted_tcp_close_cannot_shorten_cached_or_owned_execution_retention() {
         let reverse = validated.query();
         let reply_route = Route {
             ifindex: first.ifindex,
-            l2: honk_datapath::forward::LinkPath::untagged(first.ifindex),
+            l2: honk_datapath::l2::LinkPath::untagged(first.ifindex),
             next_hop: source,
             ..route(false, 1500)
         };

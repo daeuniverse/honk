@@ -38,7 +38,7 @@ fn core_output_lease_pins_translation_until_resource_return() {
         ifindex: 2,
         mtu: 1500,
         next_hop: original.destination,
-        l2: crate::forward::LinkPath::untagged(2),
+        l2: crate::l2::LinkPath::untagged(2),
         preferred_source: None,
         source_mac: [2, 0, 0, 0, 0, 1],
         destination_mac: [2, 0, 0, 0, 0, 2],
@@ -382,7 +382,8 @@ fn fragment_obligations_do_not_freeze_unrelated_bindings_or_restart_their_mdl() 
 
 #[test]
 fn revoked_grant_denies_lookup_rewrite_and_prepared_output() {
-    use crate::forward::{CoreForward, ForwardError, LinkPath, Prepared, Route};
+    use crate::forward::{CoreForward, ForwardError, Prepared, Route};
+    use crate::l2::LinkPath;
     let now = Instant::now();
     let budget = MemoryBudget::new(16 << 20);
     let mut core = CoreForward::new(&[ingress(1), ingress(2)], Arc::clone(&budget), 8).unwrap();
