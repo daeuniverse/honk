@@ -164,6 +164,7 @@ which an embedder must keep alive. There is no automatic FD reopen, resource
 adoption or TC/XDP fallback.
 
 The private UDP queue executor requires a numeric, unsniffed, stock Direct winner. DNS (including raw UDP/53), HostFacts, auxiliary capture, proxy chains and shared sources keep their original drivers. A socket send counts only after local acceptance, and a reply only after its sink accepts it. XDP publishes its TX prefix before confirming a generated reply; CQ releases its owner. Both executors refresh the 30-second NAT timestamp on accepted traffic; expiry alone cannot evict a referenced driver. A live receiver keeps its 120-second reply-idle timeout.
+When sniffing is skipped, the payload does not select the executor: even a QUIC Initial is an ordinary datagram on an eligible route.
 
 Stage 1 native tests cover ownership, startup and rollback. Validation of actual
 Linux multiqueue behavior and scaling at 1/2/4/8 queues requires the separate

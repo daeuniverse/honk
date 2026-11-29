@@ -185,6 +185,73 @@ async fn reply(scope: &PacketScope, source: SocketAddr, destination: SocketAddr,
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
+    use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use std::future::poll_fn;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (plane, _health) = local_plane_with(|config| {
+            config.routing.default_outbound = "direct".into();
+        })
+        .await;
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) =
+            capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let scope = realm.scope();
+        let (endpoints, mut owner, mut drivers) =
+            PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
+                .await
+                .unwrap();
+        let _fence = PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+            .unwrap()
+            .unwrap();
+        let driver = &mut drivers[0];
+        poll_fn(|cx| {
+            driver.service(cx, Instant::now());
+            owner.poll_ready(cx)
+        })
+        .await
+        .unwrap();
+        endpoints.capture_ready().unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = server.local_addr().unwrap();
+        let initial = crate::control::quic::test_utils::rfc9001_client_initial();
+        for (i, data) in [b"\xc8".as_slice(), &initial, b""].into_iter().enumerate() {
+            let client = SocketAddr::from(([192, 0, 2, 10], 41000 + i as u16));
+            endpoints
+                .receive(scope, &packet(client, dst, 0, data), Instant::now())
+                .unwrap();
+            let mut buf = [0; 1500];
+            let (n, _) = {
+                let mut rx = std::pin::pin!(server.recv_from(&mut buf));
+                poll_fn(|cx| {
+                    driver.service_tun_direct(cx, Instant::now()).unwrap();
+                    rx.as_mut().poll(cx)
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(&buf[..n], data);
+            let flow = endpoints.shared.udp_pool.get(scope, client, dst).unwrap();
+            assert_eq!(flow.executor_name(), "queue_direct");
+        }
+        driver.close_tun_direct();
+        endpoints.close();
+        let mut shutdown = std::pin::pin!(endpoints.shutdown());
+        poll_fn(|cx| {
+            driver.service_closing(cx, Instant::now());
+            shutdown.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        owner.run().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
     use crate::control::tests::support::{QuicUdpMode, QuicUdpPeer};

@@ -35,24 +35,6 @@ fn socks5_registry(shared: bool) -> ProxyRegistry {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn queue_direct_excludes_dns_and_initial_flights_without_port_guessing() {
-    let dst: SocketAddr = "127.0.0.1:443".parse().unwrap();
-    assert!(dial::plain_first_packet(true, dst, b""));
-    assert!(!dial::plain_first_packet(false, dst, b"plain"));
-    assert!(!dial::plain_first_packet(
-        true,
-        SocketAddr::new(dst.ip(), 53),
-        b"plain"
-    ));
-    assert!(!dial::plain_first_packet(
-        true,
-        SocketAddr::new(dst.ip(), 25000),
-        &crate::control::quic::test_utils::rfc9001_client_initial()
-    ));
-}
-
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn only_stock_direct_can_prepare_an_owned_udp_socket() {
     use honk_outbound::group::{ExitCollapse, OwnedTarget};

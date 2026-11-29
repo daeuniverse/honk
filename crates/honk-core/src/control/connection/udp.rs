@@ -742,7 +742,8 @@ impl ControlPlaneHandle {
         let scheduler_ipver = plan.health_family;
         observation.udp_preparing();
         #[cfg(target_os = "linux")]
-        let plain_numeric = dial::plain_first_packet(skip_sniff, original_dst, &data)
+        let plain_numeric = skip_sniff
+            && original_dst.port() != 53
             && sniffed_followers.is_empty()
             && quic_domain.is_none()
             && raw_dns_route.is_none()
