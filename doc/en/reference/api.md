@@ -425,7 +425,7 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `11cbaffa9c089b3c1ec4dfe3344eb34f60e967c8a95cbe32d4c358c83e622420`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `2bc965c91f5933e8d1b54b6b7274550a37017e26d29dfd9b6b7ffc17f5cd4ee7`.
 
 The fixture pin does not identify a published frontend release.
 

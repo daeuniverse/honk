@@ -56,7 +56,7 @@ TUN 和启用 Host 的 XDP 在捕获前准备 DNS bind 地址，并将候选交�
 
 物理 XDP Endpoint 策略重载先准备候选，逐成员替换 link，再发布软件 Router/config。已保留的流保持原 owner，重载面向新流；跨设备及与软件发布之间并非原子。策略更新期间同一新 tuple 的并发首包可能分别进入内核和 Endpoint；回滚不撤销窗口中建立的 hold 或 CT。UDP 没有 CT（包括 NOTRACK 或 CT 尚未确认）时，即使没有重载，DSCP/MAC 或策略变化也可能改变执行者。hold 收集器最后重读一个空闲、未保留条目后，XDP 可能命中并刷新，收集器仍将其删除：该新流首包进入 Endpoint，后续包可能进入内核。RX owner 或 worker 在 Endpoint 建立保留前停顿约 29 秒也可能丢失 hold。这些是已接受的窗口。
 
-TUN 的有效进程 mark 是 required：初始化存储一致的 `(mark, required)`，用真实 TCP/UDP socket 回读，并传播后续 mark 失败。独立 DNS 及两个管理 API listener 均在 bind/listen 前设置并回读 M，让握手期间的 accepted child 就已继承；TC 透明 accepted socket 清 mark 的规则不适用于这些普通 TUN 服务 socket。Clash bind/mark 失败报告 API unavailable，native API 失败拒绝启动；授权不变。`/configs.tun` 投影已接受的 backend/device/MTU/stack 及由 address6 决定的 IPv6，不证明 runtime 健康；native datapath summary 仍为 unknown，无内核可见性。
+TUN 的有效进程 mark 是 required：初始化存储一致的 `(mark, required)`，用真实 TCP/UDP socket 回读，并传播后续 mark 失败。独立 DNS 及两个管理 API listener 均在 bind/listen 前设置并回读 M，让握手期间的 accepted child 就已继承；TC 透明 accepted socket 清 mark 的规则不适用于这些普通 TUN 服务 socket。Clash bind/mark 失败报告 API unavailable，native API 失败拒绝启动；授权不变。`/configs.tun` 投影已接受的 backend/device/MTU/stack 及由 address6 决定的 IPv6，不证明 runtime 健康；`PacketUserspace` 原生 datapath 摘要报告 `kind: "userspace"`、`visibility: "partial"`、`ebpf: null` 与 `x-honk.routing`（`active`/`disabled`/`degraded`/`unknown`）。
 
 XDP 的可选轮询资源由进程启动点持有，与不可变的 `ResourceBudget` 尺寸值分开。唯一不可克隆的 publisher 派生共享 participant 句柄，普通 embedding 构造器不创建配额。reload、owner 替换或所有句柄被释放都不能重新初始化进程槽。有限 mutex 账本在整个进程最多允许一个同步 Busy 区间，持锁期间不访问设备/策略、不跨 await。按完整 BOOTTIME 时长计费，包括有用工作和调度停顿；结算未知时禁用 Busy，而不是退款。未结算活动区间跨过的补充边界作废，债务保留。
 
@@ -414,7 +414,7 @@ TUN startup、SIGHUP 和 native offline/save 共用 runtime-policy validator。`
 
 TCP copy 成功读取与 splice 成功写入实时累加既有逐出站 atomics；成功接受的嗅探前缀仅计一次，部分写失败也保留已写字节。Relay 关闭或取消不再次累加总量。既有统计与原生采样共用这些计数，UDP 原逐包语义不变。Wire 契约、上限与未知字段见 [API 参考](../reference/api.md#原生-api)。
 
-出站读取保留共用计数的 `kind/name` 与完整 UInt64，reload 不重置计数生命周期。`telemetry.rs` 复用唯一的一秒 sampler（Skip），无客户端也保留各 600 点/600 秒的流量与内存历史。关闭对应记录开关并重启后释放缓冲，不插值或补零。内存读取实际 RSS/cgroup v2 文件，未知值为 null，未实现 kernel memory 核算。
+出站读取保留共用计数的 `kind/name` 与完整 UInt64，reload 不重置计数生命周期。`telemetry.rs` 复用唯一的一秒 sampler（Skip），无客户端也保留最多 3600 点/3600 秒的流量历史与 600 点/600 秒的内存历史。关闭对应记录开关并重启后释放缓冲，不插值或补零。内存读取实际 RSS/cgroup v2 文件，未知值为 null，未实现 kernel memory 核算。
 
 `configuration/accepted.rs` 持有启动捕获的 `.dae` accepted 源及发布 fence，`native_api/config.rs` 只投影权限与 HTTP。原生协调器在读盘前串行化 API 写入和 SIGHUP 加载，`configuration::Activation` 为 native 与 nonnative 调用方共用 reload、reply、订阅 reconciliation 链。HTTP 断开不取消 daemon-owned 任务，同 scope/key/body 重放共用结果；PUT 的 202 仅代表耐久写入且真实 reload 已排队。外部编辑器仍可能在最后检查与 rename 间 race，rename 后目录 fsync 失败必须报告已写但耐久性未确认，不能称为回滚。
 
@@ -444,7 +444,7 @@ Native cold/warm HTTP probe 与 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 显式激活已提交 routing/config 后，若 backend mode 重置失败，保留先前 mode/source，但设置已恢复配置值。事务报告 committed-degraded 并关闭 admission，operation 失败。这不表示 mode 已重置为 Rule，也不表示旧配置仍 active。
 
-原生 mode 资源暂缓提供：固定 PUT 契约无法表达生命周期冲突，也无法表达 owner/backend 不可用；同一 capability 覆盖读写，所以 GET/HEAD/PUT 均返回 `404 capability_not_supported`。内部临时模式、Clash 控制与上述激活 reset 不受影响。
+原生 `GET/PUT /api/v1/x-honk/runtime/mode` 已开放，通过共享的 `DatapathFlagsHandle` 读写 `rule`/`direct`/`global` 与带类型目标（含无 `clash-api` 构建），并明确返回 `404`/`409`/`422`/`503` 失败状态。
 
 ### 终止所有权
 

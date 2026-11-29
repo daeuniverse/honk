@@ -77,7 +77,7 @@ experimental {
 | `allowed_hosts` | `省略` | 額外放行的 HTTP Host 位址。見 [`native_api.allowed_hosts`](#native_apiallowed_hosts)。 |
 | `ui` | `""` | 本機面板目錄或內嵌靜態資源。見 [`native_api.ui`](#native_apiui)。 |
 | `record_flows` | `true` | 在流診斷需求或明確的執行時設定下，允許記錄有界的使用者態流。 |
-| `record_traffic` | `true` | 即使沒有用戶端，也保留 600 秒內的 600 個流量取樣點。 |
+| `record_traffic` | `true` | 即使沒有用戶端，也保留 3600 秒（1 小時）內的 3600 個流量取樣點。 |
 | `record_memory` | `true` | 即使沒有用戶端，也保留 600 秒內的 600 個記憶體取樣點。 |
 | `record_logs` | `true` | 在獲准的 `/logs` SSE 需求或明確的執行時設定下，允許保留 60 秒內的 512 條結構化日誌。 |
 | `record_dns_log` | `true` | 在成功的 `/dns/log` GET 或明確的執行時設定下，允許記錄用戶端 DNS 歷史，最多 512 條、8 MiB。 |
@@ -209,13 +209,13 @@ Geodata 的下載 URL 和出口由 [`assets.geodata`](./assets.md) 設定。載�
 
 流、日誌和 DNS 日誌三種自動擷取各有獨立的 60 秒寬限期。普通 events 請求只開啟事件擷取。成功的流讀取或明確的流事件過濾器開啟流擷取；`/logs` SSE 開啟日誌擷取；成功的 `/dns/log` GET 開啟 DNS 日誌擷取。其他 API 請求、設定驗證、失敗的 GET 和 HEAD 都不會開啟診斷擷取；執行時的 On/Off 和設定禁止依[使用者態記錄流](./api.md#使用者態記錄流)的契約處理。
 
-`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限，以及原生日誌等級，但不能開啟已關閉的 recorder。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復設定值；provider 重新整理或網路重新整理則保留臨時值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
+`PATCH /api/v1/runtime/settings` 可以臨時調整已支援的日誌、DNS 日誌和流的上限以及原生日誌等級（不能開啟已關閉的 recorder），也可由已認證呼叫端持久化 `geodata` 來源與 `subscriptions.auto_update` 到狀態資料庫。合併後的完整設定在通過驗證後原子生效。已接受的明確啟用（哪怕只是 no-op）會恢復臨時設定值（持久化項保留）；provider 重新整理或網路重新整理則保留全部覆寫值。啟用恢復語意見 [原生日誌與執行時設定](./api.md#原生日誌與執行時設定)。
 
 ### 設定管理的信任邊界
 
 只有在啟動時真正載入 `.dae` 檔案，才能擷取設定來源。在程式碼裡建構的設定和 serde 載入都沒有這種來源快照。
 
-- 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份資料。
+- 讀取操作傳回已接受的內容，只遮蔽宣告過的 listener secret 值。重複宣告的、已被覆寫的，以及同一值在別處出現的，也一併遮蔽。透過檢查的匿名 loopback 請求和 Bearer 認證請求讀到的是同一份已遮蔽資料；但只要存在 listener secret，`GET /api/v1/x-honk/config/export?kind=archive` 仍要求已認證憑證。
 - 含認證資訊的來源檔案保持唯讀，hash 仍依原始位元組計算。
 - 來源的 `path` 是相對入口目錄的名稱，`absolute_path` 給出正規化後的絕對路徑。
 - 如果主檔案要透過 API 編輯，先在本機把認證資訊移進一個專用的唯讀 `include`，然後重新啟動。API 無法修改或遷移 API 認證資訊和原生設定，這些只能由管理員在本機改完重新啟動。
@@ -306,7 +306,7 @@ experimental {
 
 `enabled` 決定狀態資料庫儲存哪些執行時快取表。省略時儲存 Selector 選擇和延遲樣本；`true` 還會儲存 Clash 模式和 GLOBAL 選擇，並允許 `store_dns`；`false` 什麼都不存。
 
-升級提示：想儲存 Clash 模式和 GLOBAL 選擇，要把 `enabled` 明確設為 `true`；DNS 應答還要另外開啟 `store_dns: true`。明確寫 `false` 會關掉這些執行時快取儲存，但設定、認證資訊和訂閱各自的儲存不受影響。
+升級提示：想儲存 Clash 模式和 GLOBAL 選擇，要把 `enabled` 明確設為 `true`；DNS 應答還要另外開啟 `store_dns: true`。明確寫 `false` 會關掉這些執行時快取儲存，但設定、認證資訊、訂閱以及原生按小時流量用量儲存不受影響。
 
 ```dae
 experimental {

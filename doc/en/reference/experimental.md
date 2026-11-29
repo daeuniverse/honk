@@ -77,7 +77,7 @@ Boolean keys take `true` or `false`; the loader also accepts `yes`/`no`, `1`/`0`
 | `allowed_hosts` | `Omitted` | Additional HTTP Host authorities accepted. See [`native_api.allowed_hosts`](#native_apiallowed_hosts). |
 | `ui` | `""` | Local dashboard directory or embedded assets. See [`native_api.ui`](#native_apiui). |
 | `record_flows` | `true` | Permit bounded userspace flow recording under flow diagnostic demand or an explicit runtime pin. |
-| `record_traffic` | `true` | Keep up to 600 traffic samples for 600 seconds, even without clients. |
+| `record_traffic` | `true` | Keep up to 3600 traffic samples for 3600 seconds (1 hour), even without clients. |
 | `record_memory` | `true` | Keep up to 600 memory samples for 600 seconds, even without clients. |
 | `record_logs` | `true` | Permit up to 512 structured logs for 60 seconds under an admitted `/logs` SSE demand or an explicit runtime pin. |
 | `record_dns_log` | `true` | Permit client DNS history under a successful `/dns/log` GET or an explicit runtime pin, bounded to 512 records and 8 MiB. |
@@ -209,13 +209,13 @@ Traffic and memory histories share the one-second sampler. A missing sample stay
 
 Automatic flow, log and DNS-log capture each have their own 60-second grace. Ordinary events enable event capture only. A successful flow read or an explicit flow-event filter enables flow capture. `/logs` SSE enables log capture, and a successful `/dns/log` GET enables DNS-log capture. Other API requests, validation, failed GETs and HEAD never enable diagnostic capture; runtime On/Off and configuration prohibitions follow the [recorded userspace flows](./api.md#recorded-userspace-flows) contract.
 
-`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level, but cannot enable a disabled recorder. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured values, and a provider or network refresh preserves the overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
+`PATCH /api/v1/runtime/settings` can transiently adjust the supported log/DNS-log/flow limits and native log level (without enabling a disabled recorder), and can persist `geodata` sources and `subscriptions.auto_update` in the state db for authenticated callers. The merged settings take effect atomically after validation. An accepted explicit activation, including a no-op, restores the configured transient values (leaving persisted `geodata` and `subscriptions.auto_update` intact), and a provider or network refresh preserves all overrides. Activation reset behavior is described in [native logs and runtime settings](./api.md#native-logs-and-runtime-settings).
 
 ### Configuration management trust boundary
 
 Configuration metadata, validation and reload operations require a genuine `.dae` source snapshot captured at startup. Programmatic configs and compatibility serde loaders do not supply one.
 
-- Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same data as bearer-authenticated requests.
+- Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same masked data as bearer-authenticated requests, except that `GET /api/v1/x-honk/config/export?kind=archive` requires an authenticated credential whenever any listener secret exists.
 - Credential-bearing sources stay read-only and retain original-byte hashes.
 - Source `path` stays entry-directory-relative; `absolute_path` exposes the canonical absolute path.
 - To make the main source editable, move credentials to a dedicated read-only include locally, then restart. The API cannot change or move API credentials, or alter native settings; both require a local edit and restart.
@@ -306,7 +306,7 @@ With the native API enabled, both APIs share one transient mode owner. It does n
 
 `enabled` selects which runtime-cache tables the state db keeps. Omitting the key keeps Selector choices and delay samples; `true` also keeps the Clash mode and GLOBAL selection and allows `store_dns`; `false` keeps no runtime state.
 
-Upgrade note: set `enabled: true` to keep the Clash mode and GLOBAL selection, and `store_dns: true` separately to keep DNS answers. Explicit `false` disables these runtime-cache stores. It does not affect configuration, credential or subscription storage.
+Upgrade note: set `enabled: true` to keep the Clash mode and GLOBAL selection, and `store_dns: true` separately to keep DNS answers. Explicit `false` disables these runtime-cache stores. It does not affect configuration, credential, subscription or native hourly traffic-usage storage.
 
 ```dae
 experimental {
