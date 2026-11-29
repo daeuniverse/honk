@@ -31,34 +31,6 @@ pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
                 .all(|rule| rule.mark.unwrap_or(0) == 0),
         "XDP cannot execute traffic mark effects"
     );
-    let security_conditions = datapath
-        .firewall
-        .iter()
-        .flat_map(|firewall| {
-            firewall
-                .original
-                .rules
-                .iter()
-                .chain(&firewall.forward.rules)
-                .map(|rule| &rule.condition)
-        })
-        .chain(datapath.nat.prerouting.iter().map(|rule| &rule.condition))
-        .chain(datapath.nat.postrouting.iter().map(|rule| &rule.condition));
-    for condition in security_conditions {
-        ensure!(
-            condition.mac.is_empty()
-                && condition.not.mac.is_empty()
-                && condition.process_name.is_empty()
-                && condition.not.process_name.is_empty(),
-            "XDP firewall/NAT cannot bind process or original-datagram MAC facts across reassembly"
-        );
-    }
-    if datapath.direct == Some(DirectProfile::Core) {
-        ensure!(
-            config.global.dial_mode == "ip",
-            "Core Direct requires dial_mode: ip; TCP termination is not a Core forwarding fallback"
-        );
-    }
     Ok(())
 }
 
@@ -381,7 +353,7 @@ pub(super) async fn prepare(
             let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
             crate::netlink::namespace_cookie(socket.as_raw_fd())?
         };
-        let mut links = Fib::new(&budget, namespace)?;
+        let mut links = AddressObserver::new(&budget, namespace)?;
         links.synchronize()?;
         Ok((namespace, links))
     })();
@@ -397,15 +369,12 @@ pub(super) async fn prepare(
             + aux_count
                 * (size_of::<tcx_aux::PreparedAux>()
                     + size_of::<(PacketRealm, Vec<crate::control::netstack::PacketOwner>)>())
-            + PENDING * (size_of::<Waiting>() + size_of::<Pending>())
             + realm_count
                 * usize::from(datapath.effective_workers())
                 * (size_of::<Realm>()
                     + size_of::<RealmPlan>()
                     + size_of::<PacketDriver>()
-                    + size_of::<(PacketScope, crate::control::netstack::PacketOwner)>()
-                    + size_of::<Ingress>()
-                    + size_of::<IngressBinding>())
+                    + size_of::<(PacketScope, crate::control::netstack::PacketOwner)>())
             + infos.len() * size_of::<Device>()
             + infos
                 .iter()
@@ -492,26 +461,16 @@ pub(super) async fn prepare(
         }
     }
     let config_generation = plane.diagnostics_handle().read().generation;
-    let authority = if datapath.direct == Some(DirectProfile::Core) {
-        Some(plane.core_forward_policy(Execution::MixedEndpoints).await?)
-    } else {
-        None
-    };
-    let policy = if gateway_enabled {
-        let policy = GatewayPolicy::prepare(
-            &plane.active_routing_plan_handle().read().plan,
-            false,
-            has_host.then_some(false),
-        )?;
-        let charge = gateway::reserve_objects(&budget, policy.fact_fds())?;
-        Some((policy, charge))
-    } else {
-        None
-    };
+    let policy = GatewayPolicy::prepare(
+        &plane.active_routing_plan_handle().read().plan,
+        false,
+        has_host.then_some(false),
+    )?;
+    let policy_memory = gateway::reserve_objects(&budget, policy.fact_fds())?;
     let mut local_addresses: Vec<_> = links.local_addresses().map(LocalAddressKey::from).collect();
     local_addresses.sort_unstable_by_key(|key| (key.family, key.address));
     local_addresses.dedup();
-    let gateway_maps = if policy.is_some() {
+    let maps = {
         let maps = if auxiliary.is_empty() {
             honk_xsk::GatewayMaps::new(&realm_keys, &local_addresses)?
         } else {
@@ -530,21 +489,14 @@ pub(super) async fn prepare(
                 &hosts[..host_ports.len()],
             )?
         };
-        Some(Arc::new(maps.account(&budget)?))
-    } else {
-        None
+        Arc::new(maps.account(&budget)?)
     };
     let mut kernel_memory = Vec::new();
-    let mut local_memory = None;
-    if let Some(maps) = &gateway_maps {
-        let backend = plane.policy_backend_handle();
-        maps.set_mode_flags(backend.read().await.mode_flags()?)?;
-        local_memory = Some(
-            budget
-                .reserve(honk_xsk::kernel_memory_bytes(maps.local_map_fd()?.as_fd())?)
-                .context("gateway local map memory capacity")?,
-        );
-    }
+    let backend = plane.policy_backend_handle();
+    maps.set_mode_flags(backend.read().await.mode_flags()?)?;
+    let local_memory = budget
+        .reserve(honk_xsk::kernel_memory_bytes(maps.local_map_fd()?.as_fd())?)
+        .context("gateway local map memory capacity")?;
     if let Some(zones) = &mut zones {
         zones.revalidate(&budget)?;
     }
@@ -606,24 +558,22 @@ pub(super) async fn prepare(
             .context("XDP device has no RX queues")?
             .checked_add(1)
             .context("XDP queue identity overflow")?;
-        let programs = if let (Some((policy, _)), Some(maps), Some(ct)) =
-            (&policy, &gateway_maps, &conntrack)
-        {
-            Programs::load_general_gateway(
-                &capture,
-                queues,
-                topology.get_ref().ipv4_broadcasts(),
-                honk_xsk::GatewayLoad {
-                    routing: &policy.bytecode.insns,
-                    maps,
-                    conntrack: Some(ct),
-                    dns: None,
-                    arbitration: None,
-                },
-            )?
-        } else {
-            Programs::load_general(&capture, queues, topology.get_ref().ipv4_broadcasts())?
-        };
+        let programs = Programs::load_general_gateway(
+            &capture,
+            queues,
+            topology.get_ref().ipv4_broadcasts(),
+            honk_xsk::GatewayLoad {
+                routing: &policy.bytecode.insns,
+                maps: &maps,
+                conntrack: Some(
+                    conntrack
+                        .as_ref()
+                        .context("missing physical conntrack authority")?,
+                ),
+                dns: None,
+                arbitration: None,
+            },
+        )?;
         let objects = programs.object_fds();
         kernel_memory.push(gateway::reserve_objects(
             &budget,
@@ -698,7 +648,6 @@ pub(super) async fn prepare(
         let device = &devices[device_index];
         let (_, scope_bulk_frames) = device_sizing(device.info.mtu);
         let link = LogicalLink {
-            ifindex: logical.logical_ifindex,
             mtu: logical.mtu,
             mac: logical.mac,
             path: LinkPath {
@@ -707,13 +656,6 @@ pub(super) async fn prepare(
                 vlan_proto: logical.tpid,
                 vlan_count: u8::try_from(logical.vlan_count)?,
             },
-        };
-        let ingress = Ingress {
-            scope: routing_scope,
-            namespace,
-            ifindex: link.ifindex,
-            attachment: device.capture.authority.attachment_generation,
-            mark: MarkProvenance::BeforeSkb,
         };
         let worker_count = realm_worker_count(
             usize::from(datapath.effective_workers()),
@@ -740,14 +682,13 @@ pub(super) async fn prepare(
         )?;
         realm.install_admission_fence(Arc::clone(&admission))?;
         realm_scopes.insert(logical.realm_id, realm.scope());
-        realms.push((ingress, device_index, link, realm.scope()));
+        realms.push((device_index, link, realm.scope()));
         for member in members {
             let mut member_link = link;
             member_link.path.physical_ifindex = devices[member].info.ifindex;
             placements.entries.push(worker::Placement {
                 realm_id: logical.realm_id,
                 realm: realm.clone(),
-                ingress,
                 device: member,
                 link: member_link,
             });
@@ -767,37 +708,8 @@ pub(super) async fn prepare(
         .set(Arc::clone(&diagnostics))
         .expect("one diagnostics owner per capture");
     tracing::debug!(used = budget.used(), "XDP prepare: after diagnostics");
-    let ingresses: Vec<_> = realms.iter().map(|(ingress, ..)| *ingress).collect();
-    let core = if let Some(authority) = authority {
-        let mut core = RoutedCore::new(
-            authority,
-            &ingresses,
-            Requirements {
-                execution: Execution::MixedEndpoints,
-                nat: !datapath.nat.is_empty(),
-                native_continuation: false,
-                kernel_firewall: false,
-                qdisc: false,
-                skb_classification: false,
-            },
-            Arc::clone(&budget),
-        )?;
-        let bindings: Vec<_> = realms
-            .iter()
-            .map(|(ingress, device, _, facts)| IngressBinding {
-                ingress: *ingress,
-                role: devices[*device].role,
-                facts: *facts,
-            })
-            .collect();
-        core.set_ingress_bindings(&bindings)?;
-        core.prepare_fragment_peers()?;
-        Some(core)
-    } else {
-        None
-    };
-    let gateway = match (policy, gateway_maps.as_ref()) {
-        (Some(policy), Some(maps)) => {
+    let gateway =
+        {
             let lan =
                 plan.realms()
                     .iter()
@@ -823,8 +735,8 @@ pub(super) async fn prepare(
                 zones.as_ref().is_some_and(ZoneAdmission::notrack_seen),
             );
             let mut publisher = GatewayPublisher::new(
-                policy,
-                Arc::clone(maps),
+                (policy, policy_memory),
+                Arc::clone(&maps),
                 conntrack,
                 Arc::clone(&budget),
                 shadow,
@@ -837,10 +749,8 @@ pub(super) async fn prepare(
             if let Some(resources) = host_resources {
                 publisher.prepare_host(resources)?;
             }
-            Some(Arc::new(publisher))
-        }
-        _ => None,
-    };
+            Arc::new(publisher)
+        };
     let projection = plane.packet_routing_projection();
     if lan_count != 0 {
         let mut scopes = [ScopeId::HOST; honk_config::datapath::MAX_L3_LANS];
@@ -861,11 +771,11 @@ pub(super) async fn prepare(
         topology,
         capture_plan: plan,
         plan_memory,
-        gateway,
-        gateway_maps,
+        gateway: Some(gateway),
+        gateway_maps: Some(maps),
         zones,
         local_addresses,
-        local_memory,
+        local_memory: Some(local_memory),
         kernel_memory,
         realm_scopes,
         auxiliary,
@@ -876,7 +786,6 @@ pub(super) async fn prepare(
         scope_pairs,
         workers,
         inboxes,
-        core,
         memory,
         staging: vec![0; max_mtu.max(65536)],
         links,

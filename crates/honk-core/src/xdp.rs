@@ -38,18 +38,14 @@ use polling::{AdaptivePoll, ContextDigest};
 use crate::control::netstack::{capture_realm, capture_scope};
 use crate::control::{
     ControlPlane,
-    core_forward::{
-        CachedDecision, Decision, Execution, GeneratedError, IngressBinding, PolicyGeneration,
-        PolicyRead, Requirements, RoutedCore,
-    },
     netstack::{
         CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput,
         OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
         capture_realm_for_workers,
     },
-    packet_endpoint::{EndpointAdmission, PacketEndpointOwner, PacketEndpoints, PacketReceive},
+    packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},
 };
-use crate::netlink::fib::{Fib, LogicalLink};
+use crate::netlink::addresses::{AddressObserver, AddressState};
 use crate::stats::xdp::{Diagnostics, Lifecycle, QueueObservation};
 use anyhow::{Context as _, ensure};
 use gateway::{GatewayPolicy, GatewayPublisher, GatewayReload, HoldCollector, ZoneAdmission};
@@ -57,12 +53,7 @@ use honk_config::{
     Config,
     datapath::{Backend, DirectProfile, XskMode},
 };
-use honk_datapath::{
-    ScopeId,
-    buffer::TxClass,
-    forward::{ForwardLease, ForwardPacket, Ingress, MarkProvenance, Packet, Prepared, Route},
-    l2::LinkPath,
-};
+use honk_datapath::{ScopeId, buffer::TxClass, l2::LinkPath};
 use honk_ebpf_common::xdp::{CaptureAuthority, METADATA_LEN};
 use honk_ebpf_common::xdp_gateway::LocalAddressKey;
 use honk_netstack::{
@@ -75,7 +66,6 @@ use honk_xsk::{
     device::{DeviceInfo, FeatureQuery, VlanOffload, prepare_vlan_offload, select_xsk_mode},
 };
 use std::{
-    collections::VecDeque,
     future::poll_fn,
     io,
     net::IpAddr,
@@ -93,7 +83,6 @@ use tokio::io::unix::AsyncFd;
 use topology::{CapturePlan, CaptureTopology, TopologyEvent};
 use worker::epoll::{self, WorkerEpoll};
 
-const PENDING: usize = 64;
 const PEERS: usize = 4096;
 const PEER_CONFLICT_HOLD: Duration = Duration::from_secs(60);
 const BATCH: usize = 32;
@@ -106,17 +95,6 @@ fn qualify_packet(count: &mut u64, unavailable: &mut bool) {
         Some(value) => *count = value,
         None => *unavailable = true,
     }
-}
-
-fn qualify_receive(
-    result: io::Result<PacketReceive>,
-    count: &mut u64,
-    unavailable: &mut bool,
-) -> io::Result<()> {
-    if result?.qualified_rx {
-        qualify_packet(count, unavailable);
-    }
-    Ok(())
 }
 
 struct Queue {
@@ -170,23 +148,6 @@ impl Drop for StartupDevices {
     }
 }
 
-struct Waiting {
-    packet: Packet,
-    mac: [u8; 6],
-    retry: Instant,
-    scope: ScopeId,
-    ingress_worker: usize,
-    path: ReturnPath,
-    ingress_at: Instant,
-    cell: Option<worker::Cell>,
-    peer: Option<worker::PeerHold>,
-}
-struct Pending {
-    output: ForwardPacket,
-    _cell: Option<worker::Cell>,
-    _peer: Option<worker::PeerHold>,
-    generation: PolicyGeneration,
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReturnPath {
     pub(crate) realm: u32,
@@ -216,12 +177,7 @@ struct PeerPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PressureCounters {
-    waiting_full: u64,
-    waiting_expired: u64,
-    pending_full: u64,
-    pending_expired: u64,
     peer_full: u64,
-    core_ingress_refused: u64,
     peer_conflict: u64,
     peer_reclaimed: u64,
     endpoint_capacity: u64,
@@ -233,7 +189,6 @@ struct PressureCounters {
 struct Pressure {
     counters: PressureCounters,
     previous: PressureCounters,
-    core: crate::control::core_forward::RefusalCounters,
     checked: Instant,
     active: bool,
 }
@@ -243,51 +198,32 @@ impl Pressure {
         Self {
             counters: Default::default(),
             previous: Default::default(),
-            core: Default::default(),
             checked: now,
             active: false,
         }
     }
 
-    fn refusing(&self, core: crate::control::core_forward::RefusalCounters) -> bool {
-        self.counters.refused
-            || core.core_capacity != self.core.core_capacity
-            || core.nat_capacity != self.core.nat_capacity
-            || core.nat_exhausted != self.core.nat_exhausted
-            || core.nat_conflict != self.core.nat_conflict
+    fn next_deadline(&self) -> Option<Instant> {
+        (self.active || self.counters.refused).then_some(self.checked + Duration::from_secs(1))
     }
 
-    fn next_deadline(&self, core: Option<&RoutedCore>) -> Option<Instant> {
-        (self.active || self.refusing(core.map(RoutedCore::counters).unwrap_or_default()))
-            .then_some(self.checked + Duration::from_secs(1))
-    }
-
-    fn sample(
-        &mut self,
-        now: Instant,
-        core: Option<&RoutedCore>,
-        waiting: usize,
-        pending: usize,
-        peers: usize,
-    ) -> bool {
+    fn sample(&mut self, now: Instant, peers: usize) -> bool {
         if now.saturating_duration_since(self.checked) < Duration::from_secs(1) {
             return false;
         }
         self.checked = now;
-        let core = core.map(RoutedCore::counters).unwrap_or_default();
-        let diagnostics_changed = self.counters != self.previous || core != self.core;
-        let active = self.refusing(core);
+        let diagnostics_changed = self.counters != self.previous;
+        let active = self.counters.refused;
         if active && !self.active {
-            tracing::warn!(counters = ?self.counters, core = ?core, waiting, pending, peers, "XDP packet pressure entered");
+            tracing::warn!(counters = ?self.counters, peers, "XDP packet pressure entered");
         } else if !active && self.active {
             tracing::info!("XDP pressure refusals quiet in the latest sampling interval");
         }
         if diagnostics_changed || active || self.active {
-            tracing::debug!(counters = ?self.counters, core = ?core, waiting, pending, peers, "XDP aggregate packet pressure");
+            tracing::debug!(counters = ?self.counters, peers, "XDP aggregate packet pressure");
         }
         self.active = active;
         self.previous = self.counters;
-        self.core = core;
         self.counters.refused = false;
         true
     }
@@ -300,10 +236,16 @@ enum GeneratedAttempt {
     Emitted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogicalLink {
+    mtu: u32,
+    mac: [u8; 6],
+    path: LinkPath,
+}
+
 struct Realm {
     realm_id: u32,
     members: Vec<usize>,
-    ingress: Ingress,
     device: usize,
     link: LogicalLink,
     driver: PacketDriver,
@@ -347,7 +289,7 @@ struct Runtime {
     gateway: Option<Arc<GatewayPublisher>>,
     gateway_maps: Option<Arc<honk_xsk::GatewayMaps>>,
     zones: Option<ZoneAdmission>,
-    links: Fib,
+    links: AddressObserver,
     local_addresses: Vec<LocalAddressKey>,
     local_memory: Option<MemoryReservation>,
     _kernel_memory: Vec<MemoryReservation>,
@@ -360,15 +302,12 @@ struct Runtime {
     worker: Option<worker::Worker>,
     inbox: tokio::sync::mpsc::Receiver<worker::Envelope>,
     endpoints: PacketEndpoints,
-    core: Option<RoutedCore>,
-    waiting: VecDeque<Waiting>,
-    pending: VecDeque<Pending>,
     staging: Vec<u8>,
     closing: bool,
     finished: bool,
     pressure: Pressure,
     diagnostics: Arc<Diagnostics>,
-    core_maintenance_checked: Instant,
+    gateway_maintenance_checked: Instant,
     polling: AdaptivePoll,
     polling_prefix: Result<ContextDigest, &'static str>,
     polling_budget: Arc<MemoryBudget>,
@@ -486,11 +425,11 @@ impl Runtime {
     fn refresh_local_addresses(&mut self) -> anyhow::Result<()> {
         self.links.poll_changes()?;
         match self.links.state() {
-            crate::netlink::fib::FibState::Desynchronized => {
+            AddressState::Desynchronized => {
                 anyhow::bail!("XDP local address authority desynchronized")
             }
-            crate::netlink::fib::FibState::Synchronizing => self.links.synchronize()?,
-            crate::netlink::fib::FibState::Ready => {}
+            AddressState::Synchronizing => self.links.synchronize()?,
+            AddressState::Ready => {}
         }
         let Some(maps) = &self.gateway_maps else {
             return Ok(());
@@ -531,7 +470,7 @@ impl Runtime {
 
     fn maintain_gateway(&mut self, now: Instant) -> anyhow::Result<()> {
         if self.gateway_maps.is_none()
-            || now.duration_since(self.core_maintenance_checked) < Duration::from_secs(1)
+            || now.duration_since(self.gateway_maintenance_checked) < Duration::from_secs(1)
         {
             return Ok(());
         }
@@ -582,7 +521,7 @@ impl Runtime {
                 endpoints.retains_source(scope, source)
             })?;
         }
-        self.core_maintenance_checked = now;
+        self.gateway_maintenance_checked = now;
         Ok(())
     }
 
@@ -684,7 +623,7 @@ impl Runtime {
         }
         for device in &mut self.devices {
             if device.attachment.is_some() {
-                let verified = device.core_link().and_then(|(link, id)| link.verify(id));
+                let verified = device.owned_link().and_then(|(link, id)| link.verify(id));
                 fold_capture_result(&mut failure, verified.map_err(Into::into));
             }
             for id in &device.info.queues {
@@ -728,8 +667,6 @@ impl Runtime {
             device.active = false;
         }
         self.endpoints.close();
-        self.waiting.clear();
-        self.pending.clear();
         for realm in &mut self.realms {
             realm.pending = [None, None];
         }
@@ -773,9 +710,7 @@ impl Runtime {
             .min()
     }
 
-    /// `core` false while a publication-reader acquisition is already pending: its
-    /// completion, not a due Core deadline, is what can make that work runnable.
-    fn next_deadline(&self, now: Instant, core: bool) -> Option<Instant> {
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let mut deadline: Option<Instant> = None;
         let mut include = |due: Instant| {
             deadline = Some(deadline.map_or(due, |previous| previous.min(due)));
@@ -800,7 +735,7 @@ impl Runtime {
             include(self.link_check_at);
         }
         if !self.closing && self.gateway_maps.is_some() {
-            include(self.core_maintenance_checked + Duration::from_secs(1));
+            include(self.gateway_maintenance_checked + Duration::from_secs(1));
         }
         for realm in &self.realms {
             if let Some(due) = realm.driver.deadline() {
@@ -810,10 +745,7 @@ impl Runtime {
         if self.closing {
             return deadline;
         }
-        if core && let Some(due) = self.core_deadline(now) {
-            include(due);
-        }
-        if let Some(due) = self.pressure.next_deadline(self.core.as_ref()) {
+        if let Some(due) = self.pressure.next_deadline() {
             include(due);
         }
         deadline
@@ -845,8 +777,6 @@ impl Drop for Runtime {
             std::mem::forget((
                 std::mem::take(&mut self.devices),
                 std::mem::take(&mut self.realms),
-                std::mem::take(&mut self.waiting),
-                std::mem::take(&mut self.pending),
                 self.worker.take(),
                 self._memory.take(),
                 self.endpoints.clone(),
@@ -903,11 +833,11 @@ impl Device {
         Ok(id)
     }
 
-    fn core_link(&self) -> io::Result<(&OwnedXdpLink, u32)> {
+    fn owned_link(&self) -> io::Result<(&OwnedXdpLink, u32)> {
         let link = self
             .attachment
             .as_ref()
-            .ok_or_else(|| io::Error::other("Core XDP link already detached"))?;
+            .ok_or_else(|| io::Error::other("XDP link already detached"))?;
         let programs = self.unpublished_programs()?;
         let program = if self.active {
             programs.data_prog_id()
@@ -923,7 +853,7 @@ fn verify_link_fds(gateway: Option<&GatewayPublisher>, devices: &[Device]) -> io
         return gateway.verify_link_fds();
     }
     for device in devices {
-        let (link, program) = device.core_link()?;
+        let (link, program) = device.owned_link()?;
         link.verify_fd(program)?;
     }
     Ok(())
@@ -945,7 +875,7 @@ fn current_topology(
             });
         }
         for device in devices {
-            let (link, program) = device.core_link()?;
+            let (link, program) = device.owned_link()?;
             link.verify(program)?;
             topology
                 .get_mut()
@@ -1044,80 +974,20 @@ pub(crate) async fn join_endpoints(
 }
 
 #[cfg(test)]
-/// What woke one wait of the started device owner.
-enum Turn<R, J> {
-    Joined(J),
-    Read(R),
-    Serviced(anyhow::Result<()>),
-    Shutdown,
-}
-
-#[cfg(test)]
-/// One device-owner wait. A pending policy-reader acquisition is polled beside device/scope
-/// service, the supervisor join and shutdown, never ahead of them. It stays pinned in
-/// `reader` across turns, keeping its place in the publication lock queue.
-async fn turn<R, J>(
-    mut reader: Pin<&mut Option<impl Future<Output = R>>>,
-    mut join: impl FnMut(&mut Context<'_>) -> Poll<J>,
-    mut service: impl FnMut(&mut Context<'_>, bool) -> Poll<anyhow::Result<()>>,
-    shutdown: &crate::control::ShutdownIntent,
-) -> Turn<R, J> {
-    let reading = reader.is_some();
-    tokio::select! {
-        joined = poll_fn(&mut join) => Turn::Joined(joined),
-        read = async { reader.as_mut().as_pin_mut().expect("pending policy reader").await }, if reading => {
-            reader.set(None);
-            Turn::Read(read)
-        }
-        result = poll_fn(|cx| service(cx, reading)) => Turn::Serviced(result),
-        _ = shutdown.wait() => Turn::Shutdown,
-    }
-}
-
-#[cfg(test)]
-/// Drive the policy and device futures on the async kernel fixture's executor.
-async fn owner_step<'policy, R>(
+async fn owner_step(
     runtime: &mut Runtime,
     owner: &mut PacketEndpointOwner,
-    mut reader: Pin<&mut Option<R>>,
-    mut acquire: impl FnMut() -> Option<R>,
     shutdown: &crate::control::ShutdownIntent,
     mut timer: Pin<&mut Option<tokio::time::Sleep>>,
     mut notification: Pin<&mut tokio::sync::futures::OwnedNotified>,
-) -> anyhow::Result<Option<EndpointJoin>>
-where
-    R: Future<Output = PolicyRead<'policy>>,
-{
-    let mut failure = None;
+) -> anyhow::Result<Option<EndpointJoin>> {
     runtime.sample_owner_pressure(Instant::now());
-    if reader.is_none() && runtime.core.is_some() && runtime.core_due(Instant::now()) {
-        reader.set(acquire());
+    tokio::select! {
+        joined = poll_fn(|cx| owner.poll_join_plane(cx)) => return Ok(Some(joined)),
+        result = poll_fn(|cx| runtime.poll_service(cx, shutdown, timer.as_mut(), notification.as_mut())) => result?,
+        _ = shutdown.wait() => {},
     }
-    match turn(
-        reader.as_mut(),
-        |cx| owner.poll_join_plane(cx),
-        |cx, reading| {
-            runtime.poll_service(cx, shutdown, timer.as_mut(), reading, notification.as_mut())
-        },
-        shutdown,
-    )
-    .await
-    {
-        Turn::Joined(result) => return Ok(Some(result)),
-        Turn::Read(read) => failure = runtime.service_policy_read(read).err(),
-        Turn::Serviced(Err(error)) => {
-            tracing::error!(%error, "XDP owner failed closed");
-            failure = Some(error);
-        }
-        Turn::Serviced(Ok(())) | Turn::Shutdown => {}
-    }
-    if runtime.policy_recheck {
-        reader.set(None);
-        runtime.policy_recheck = false;
-    }
-    if let Some(error) = failure {
-        return Err(error);
-    }
+    runtime.policy_recheck = false;
     tokio::task::yield_now().await;
     Ok(None)
 }
@@ -1197,7 +1067,6 @@ async fn run_capture(
         scope_pairs,
         workers,
         inboxes,
-        core,
         memory,
         staging,
         links,
@@ -1234,7 +1103,7 @@ async fn run_capture(
     *capture = Some((Arc::clone(&workers), endpoints.clone()));
     let mut local_realms = Vec::with_capacity(realms.len());
     let mut remote_realms = Vec::with_capacity(realms.len());
-    for (ingress, device, link, scope) in realms {
+    for (device, link, scope) in realms {
         for worker_index in 0..usize::from(workers.workers) {
             let Some(index) = drivers
                 .iter()
@@ -1258,7 +1127,6 @@ async fn run_capture(
                     .expect("prepared capture scope retains its realm")
                     .0,
                 members,
-                ingress,
                 device,
                 link,
                 generated,
@@ -1298,15 +1166,12 @@ async fn run_capture(
         worker: None,
         inbox,
         endpoints,
-        core,
-        waiting: VecDeque::with_capacity(PENDING),
-        pending: VecDeque::with_capacity(PENDING),
         staging,
         closing: false,
         finished: false,
         pressure: Pressure::new(Instant::now()),
         diagnostics,
-        core_maintenance_checked: Instant::now(),
+        gateway_maintenance_checked: Instant::now(),
         link_check_at: Instant::now() + LINK_CHECK_INTERVAL,
         polling: AdaptivePoll::new(polling_publication, process_polling),
         polling_prefix,
@@ -1351,7 +1216,6 @@ async fn run_capture(
             },
             runtime.endpoints.clone(),
             remote_inbox,
-            runtime.core.is_some(),
             runtime.polling.participant(),
             Arc::clone(&runtime.polling_budget),
             Arc::clone(&shutdown),
@@ -1513,7 +1377,7 @@ async fn run_capture(
         Some(plane) => plane,
         None => match join_endpoints(
             &mut owner,
-            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), false, notification.as_mut()),
+            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), notification.as_mut()),
             close_started,
             &mut warned,
         )
@@ -1592,7 +1456,7 @@ async fn run_capture(
 }
 
 /// A realm before validated endpoint start hands it the driver of this exact scope.
-type RealmPlan = (Ingress, usize, LogicalLink, ScopeId);
+type RealmPlan = (usize, LogicalLink, ScopeId);
 
 struct PreparedRuntime {
     devices: Vec<Device>,
@@ -1614,10 +1478,9 @@ struct PreparedRuntime {
     workers: Arc<worker::Shared>,
     inboxes: [tokio::sync::mpsc::Receiver<worker::Envelope>; 2],
     scope_pairs: Vec<(PacketRealm, Vec<crate::control::netstack::PacketOwner>)>,
-    core: Option<RoutedCore>,
     memory: MemoryReservation,
     staging: Vec<u8>,
-    links: Fib,
+    links: AddressObserver,
     polling_prefix: Result<ContextDigest, &'static str>,
     polling_budget: Arc<MemoryBudget>,
     diagnostics: Arc<Diagnostics>,

@@ -303,15 +303,9 @@ async fn physical_syn_admission_reclaims_completed_udp_task_credit() {
     let n = syn_packet("203.0.113.9:443".parse().unwrap(), &mut packet);
     let now = Instant::now();
     let report = endpoints
-        .receive_on_timed(
-            scope,
-            &packet[..n],
-            now,
-            now,
-            None,
-            false,
-            |source, pending| peers.retain(scope.scope(), source, path, now, pending),
-        )
+        .receive_on_timed(scope, &packet[..n], now, now, false, |source, pending| {
+            peers.retain(scope.scope(), source, path, now, pending)
+        })
         .unwrap();
     assert!(report.taken_over && !report.qualified_rx);
     assert_eq!(scope.stats().unwrap().flows, 1);

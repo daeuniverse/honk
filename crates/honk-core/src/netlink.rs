@@ -45,7 +45,7 @@ pub(crate) fn namespace_cookie(fd: std::os::fd::RawFd) -> io::Result<u64> {
     Ok(cookie)
 }
 
-pub(crate) mod fib;
+pub(crate) mod addresses;
 #[cfg(feature = "packet-ebpf")]
 mod links;
 #[cfg(feature = "legacy-tc")]
@@ -95,20 +95,24 @@ const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_DELRULE: u16 = 33;
 const RTM_NEWRULE: u16 = 32;
+#[cfg(feature = "legacy-tc")]
 const RTM_NEWNEIGH: u16 = 28;
 
 const ARPHRD_ETHER: u16 = 1;
 const IFF_UP: u32 = 0x1;
 
+#[cfg(feature = "packet-ebpf")]
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_MTU: u16 = 4;
 #[cfg(feature = "packet-ebpf")]
 const IFLA_IFNAME: u16 = 3;
 #[cfg(feature = "packet-ebpf")]
 const IFLA_MASTER: u16 = 10;
+#[cfg(feature = "packet-ebpf")]
 const IFLA_LINKINFO: u16 = 18;
 #[cfg(feature = "legacy-tc")]
 const IFLA_NET_NS_FD: u16 = 28;
+#[cfg(feature = "packet-ebpf")]
 const IFLA_INFO_KIND: u16 = 1;
 #[cfg(any(feature = "legacy-tc", all(test, feature = "packet-ebpf")))]
 const IFLA_INFO_DATA: u16 = 2;
@@ -128,12 +132,15 @@ const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 const IFA_F_NODAD: u32 = 2;
 
 const RTA_DST: u16 = 1;
+#[cfg(any(feature = "legacy-tc", all(test, feature = "packet-ebpf")))]
 const RTA_GATEWAY: u16 = 5;
 const RTA_OIF: u16 = 4;
 const RTA_PRIORITY: u16 = 6;
 const RTA_TABLE: u16 = 15;
 
+#[cfg(feature = "legacy-tc")]
 const NDA_DST: u16 = 1;
+#[cfg(feature = "legacy-tc")]
 const NDA_LLADDR: u16 = 2;
 
 const FRA_FWMARK: u16 = 10;
@@ -145,6 +152,7 @@ const FRA_IIFNAME: u16 = 3;
 #[cfg(feature = "legacy-tc")]
 const NUD_PERMANENT: u16 = 0x80;
 const RTN_UNICAST: u8 = 1;
+#[cfg(feature = "legacy-tc")]
 const RTN_LOCAL: u8 = 2;
 const RTPROT_STATIC: u8 = 4;
 const RT_SCOPE_LINK: u8 = 253;

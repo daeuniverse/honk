@@ -75,8 +75,6 @@ impl Runtime {
             queues: queues.collect(),
             cursors: (self.rx_device, self.rx_queue, self.tx_realm, self.tx_class),
             pollable: self.has_pollable_obligation(),
-            waiting: self.waiting.len(),
-            pending: self.pending.len(),
         }
     }
 
@@ -90,9 +88,8 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    fn polling_test_pending(&self, reading: bool, timer: Pin<&Option<tokio::time::Sleep>>) {
+    fn polling_test_pending(&self, timer: Pin<&Option<tokio::time::Sleep>>) {
         let wait = super::testing::PendingWait {
-            reading,
             driver_deadline: self.scope_deadline(),
             armed_deadline: timer.get_ref().as_ref().map(tokio::time::Sleep::deadline),
             idle_ports: self
@@ -101,18 +98,16 @@ impl Runtime {
             pending_outputs: self.has_pending_outputs(),
         };
         let control = &self.polling.test_control;
-        if reading {
-            let deadlines = self
-                .realms
-                .iter()
-                .filter_map(|realm| realm.driver.protocol_deadline());
-            control.note_driver_timer_wait(
-                deadlines.min(),
-                wait.armed_deadline,
-                wait.idle_ports,
-                wait.pending_outputs,
-            );
-        }
+        let deadlines = self
+            .realms
+            .iter()
+            .filter_map(|realm| realm.driver.protocol_deadline());
+        control.note_driver_timer_wait(
+            deadlines.min(),
+            wait.armed_deadline,
+            wait.idle_ports,
+            wait.pending_outputs,
+        );
         control.note_pending(wait);
     }
 
@@ -134,7 +129,7 @@ impl Runtime {
             context.bytes(&affinity);
             context.number(self.devices.len() as u64);
             context.number(self.realms.len() as u64);
-            context.number(u64::from(self.core.is_some()));
+            context.number(0); // Endpoint profile in the calibration digest.
             context.number(FRAME_SIZE as u64);
             context.number(crate::xdp::BATCH as u64);
             for device in &self.devices {
@@ -259,7 +254,6 @@ impl Runtime {
         &mut self,
         interval: &BusyInterval,
         shutdown: &ShutdownIntent,
-        reading: bool,
     ) -> Result<(), &'static str> {
         if self.devices.is_empty()
             || self
@@ -269,7 +263,7 @@ impl Runtime {
         {
             return Err("context_unavailable");
         }
-        let deadline = self.next_deadline(Instant::now(), !reading);
+        let deadline = self.next_deadline(Instant::now());
         if owner_affinity().ok() != self.polling_affinity {
             return Err("calibration_context_mismatch");
         }
@@ -345,16 +339,9 @@ impl Runtime {
         cx: &mut Context<'_>,
         shutdown: &ShutdownIntent,
         mut timer: Pin<&mut Option<tokio::time::Sleep>>,
-        reading: bool,
         notification: Pin<&mut OwnedNotified>,
     ) -> Poll<anyhow::Result<()>> {
-        match self.service_turn(
-            cx,
-            shutdown,
-            reading,
-            notification,
-            &mut TurnBudget::tokio(),
-        ) {
+        match self.service_turn(cx, shutdown, notification, &mut TurnBudget::tokio()) {
             Ok(false) => {}
             result => {
                 timer.set(None);
@@ -362,16 +349,10 @@ impl Runtime {
             }
         }
         let now = Instant::now();
-        let result = poll_deadline(
-            timer.as_mut(),
-            self.next_deadline(now, !reading && !self.closing),
-            now,
-            cx,
-        )
-        .map(Ok);
+        let result = poll_deadline(timer.as_mut(), self.next_deadline(now), now, cx).map(Ok);
         #[cfg(test)]
         if result.is_pending() {
-            self.polling_test_pending(reading && !self.closing, timer.as_ref());
+            self.polling_test_pending(timer.as_ref());
         }
         result
     }
@@ -380,7 +361,6 @@ impl Runtime {
         &mut self,
         cx: &mut Context<'_>,
         shutdown: &ShutdownIntent,
-        reading: bool,
         notification: Pin<&mut OwnedNotified>,
         turns: &mut TurnBudget,
     ) -> anyhow::Result<bool> {
@@ -409,7 +389,7 @@ impl Runtime {
             self.service_scopes(cx, Instant::now());
             return Ok(true);
         }
-        let initial = self.poll_io(cx, None, shutdown, reading);
+        let initial = self.poll_io(cx, None, shutdown);
         self.observe_polling_round();
         let useful_turn = match initial {
             Poll::Ready(result) => {
@@ -428,7 +408,7 @@ impl Runtime {
             return Ok(useful_turn);
         }
         let now = Instant::now();
-        let deadline = self.next_deadline(now, !reading);
+        let deadline = self.next_deadline(now);
         let boot = self.polling.last_clock.map(|sample| sample.boot_ns);
         let deadline_ns = match (deadline, boot) {
             (Some(due), Some(boot)) => u64::try_from(due.saturating_duration_since(now).as_nanos())
@@ -461,7 +441,7 @@ impl Runtime {
                 {
                     break reason;
                 }
-                if let Err(reason) = self.scan_polling_features(&interval, shutdown, reading) {
+                if let Err(reason) = self.scan_polling_features(&interval, shutdown) {
                     if matches!(
                         reason,
                         "calibration_context_mismatch"
@@ -474,7 +454,7 @@ impl Runtime {
                 }
                 self.polling.enter();
                 turns.charge();
-                let result = self.poll_io(cx, Some(&interval), shutdown, reading);
+                let result = self.poll_io(cx, Some(&interval), shutdown);
                 let progressed = self.observe_polling_round();
                 if let Poll::Ready(Err(error)) = result {
                     failure = Some(error);

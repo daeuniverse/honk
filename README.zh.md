@@ -18,7 +18,7 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 
 ## 功能概览
 
-- 透明 TCP/UDP：通过 TC eBPF、`dae0`/`daens` 和编译路由处理 LAN 转发及本机发起的流量。显式配置的 [XDP 后端](doc/zh/design/datapath.md#full-xdp-启动)提供 Endpoint/Core 执行，可选用 Core 防火墙/NAT，不会自动回退。
+- 透明 TCP/UDP：通过 TC eBPF、`dae0`/`daens` 和编译路由处理 LAN 转发及本机发起的流量。显式配置的 [XDP 后端](doc/zh/design/datapath.md#full-xdp-启动)提供 Endpoint 执行，不会自动回退。
 - 出站：SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess、VLESS、单 peer WireGuard、`direct` 和 `block`。Trojan/VMess/VLESS 支持 H2 XHTTP（`packet-up`、`stream-up`、`stream-one`），VMess 仅支持 TCP。[链式节点](doc/zh/reference/nodes.md#链式节点)（`front -> land`）让 TCP 依次经过两到四个符合各跳限制的代理节点。用于 UDP 时，每跳（包括入口）都必须支持隧道 TCP，出口必须是合格的 Trojan 或原生 UDP VLESS 节点。详见[协议限制](doc/zh/reference/nodes.md)。
 - 组策略：Selector（默认）、URLTest、LoadBalance、Fallback 和 Score。Score 使用业务观测与有界验证，详见[组策略参考](doc/zh/reference/groups.md#score-策略)。组的 [`exit`](doc/zh/reference/groups.md#出口) 把固定出口附加到选中的路径。多跳 UDP 的各跳要求与链式节点相同。
 - DNS：支持 UDP、TCP、DoT、DoH、DoQ、DoH3 上游，可经节点或组出站，并提供路由和缓存。
@@ -82,7 +82,7 @@ honk 可配合以下两类网页界面使用：
 
 安全漏洞请按 [SECURITY.md](.github/SECURITY.md) 报告。
 
-多数用户态子系统主要由 AI 编写，维护者只完成了部分审查，主要关注 eBPF。WireGuard、`honk-netstack` 和显式 XDP/Core 路径仍须维护者审查。自动化检查不能替代[人工审查与 AI 使用披露要求](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work)。
+多数用户态子系统主要由 AI 编写，维护者只完成了部分审查，主要关注 eBPF。WireGuard、`honk-netstack` 和显式 XDP Endpoint 路径仍须维护者审查。自动化检查不能替代[人工审查与 AI 使用披露要求](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work)。
 
 ## 致谢
 

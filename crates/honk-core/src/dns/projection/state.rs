@@ -180,7 +180,6 @@ pub(super) struct DeadlineEntry {
 #[derive(Debug)]
 pub(super) struct PacketFactScope {
     scope: ScopeId,
-    revision: u64,
     // Zero is a permanent scope. Auxiliary incarnations start offline (odd).
     // Every close/open advances it. The last representable value is closed.
     binding: u64,
@@ -188,11 +187,7 @@ pub(super) struct PacketFactScope {
 
 impl PacketFactScope {
     pub(super) fn new(scope: ScopeId) -> Self {
-        Self {
-            scope,
-            revision: 0,
-            binding: 0,
-        }
+        Self { scope, binding: 0 }
     }
 }
 
@@ -245,31 +240,10 @@ impl PacketScopes {
         self.entries.iter().find(|entry| entry.scope == scope)
     }
 
-    fn withdraw(&mut self, scope: u64) {
+    fn withdraw(&mut self, _scope: u64) {
         #[cfg(target_os = "linux")]
         if let Some(bank) = &self.bank {
-            bank.revoke(scope);
-        }
-        let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| entry.scope.as_u64() == scope)
-        else {
-            return;
-        };
-        Self::advance_revision(entry);
-    }
-
-    fn advance_revision(entry: &mut PacketFactScope) {
-        if entry.revision == u64::MAX {
-            return;
-        }
-        entry.revision += 1;
-        if entry.revision == u64::MAX {
-            tracing::error!(
-                scope = entry.scope.as_u64(),
-                "packet DNS fact revision exhausted; fact-dependent Core decisions now drop"
-            );
+            bank.revoke(_scope);
         }
     }
 }
@@ -292,7 +266,6 @@ pub(super) struct DesiredState {
     /// Advances whenever an owner is added, removed, re-keyed or rebuilt, so
     /// cache-hit hints can detect owner changes without taking the state lock.
     pub(super) structure: Arc<AtomicU64>,
-    /// Set once: removing the table would allow a retained stamp's revision to be reissued.
     packet_scopes: PacketScopes,
     _packet_scope_charge: Option<honk_netstack::MemoryReservation>,
 }
@@ -658,7 +631,6 @@ impl DesiredState {
         }
         entry.binding = next;
         if !active {
-            PacketScopes::advance_revision(entry);
             let scope = scope.as_u64();
             for family in &mut self.owners {
                 if let Some(owners) = family.remove(&scope) {
@@ -679,42 +651,6 @@ impl DesiredState {
                 .retain(|Reverse((_, owner_scope, _, _))| *owner_scope != scope);
         }
         Ok(())
-    }
-
-    pub(super) fn packet_fact(
-        &mut self,
-        scope: ScopeId,
-        ip: IpAddr,
-        now: Instant,
-    ) -> anyhow::Result<(Option<DomainRouting>, super::FactStamp)> {
-        self.try_expire(now)?;
-        let scope = self
-            .packet_fact_destination(scope)
-            .ok_or_else(|| anyhow::anyhow!("packet DNS fact scope is unavailable"))?;
-        let revision = self
-            .packet_scopes
-            .entries
-            .iter()
-            .find(|entry| entry.scope == scope && entry.binding & 1 == 0)
-            .map(|entry| entry.revision)
-            .ok_or_else(|| anyhow::anyhow!("packet DNS fact scope is unavailable"))?;
-        anyhow::ensure!(
-            revision != u64::MAX,
-            "packet DNS fact revision is exhausted"
-        );
-        let key = ProjectionIp::new(scope, ip);
-        let expires_at = self
-            .reverse
-            .get(&key)
-            .and_then(|owners| self.fact_expiry(key.scope, owners));
-        Ok((
-            self.desired.get(&key).copied(),
-            super::FactStamp {
-                scope,
-                revision,
-                expires_at,
-            },
-        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -805,30 +741,6 @@ impl DesiredState {
             })
             .min()
             .flatten()
-    }
-
-    pub(super) fn fact_is_current(&mut self, stamp: super::FactStamp, now: Instant) -> bool {
-        if self.try_expire(now).is_err() {
-            return false;
-        }
-        stamp.revision != u64::MAX
-            && self.packet_fact_destination(stamp.scope) == Some(stamp.scope)
-            && self
-                .packet_scopes
-                .entries
-                .iter()
-                .any(|entry| entry.scope == stamp.scope && entry.revision == stamp.revision)
-            && stamp.is_unexpired_at(now)
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_packet_fact_revision_for_test(&mut self, scope: ScopeId, revision: u64) {
-        self.packet_scopes
-            .entries
-            .iter_mut()
-            .find(|entry| entry.scope == scope)
-            .expect("registered test scope")
-            .revision = revision;
     }
 
     pub(super) fn update_snapshot(&mut self, snapshot: &Arc<RoutingProjectionSnapshot>) -> bool {
@@ -1209,9 +1121,6 @@ impl DesiredState {
     }
 
     fn rebuild_all(&mut self) {
-        for entry in &mut self.packet_scopes.entries {
-            PacketScopes::advance_revision(entry);
-        }
         self.structure.fetch_add(1, Ordering::Release);
         self.refresh_owner_bitmaps();
         let desired = self.project_by(IpOwners::aggregate);

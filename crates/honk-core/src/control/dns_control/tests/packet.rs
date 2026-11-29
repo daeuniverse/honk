@@ -231,17 +231,11 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     }
     let fact = |scope, generation| {
         projection
-            .packet_facts()
-            .lookup(scope, ip.into(), &router, generation)
+            .packet_domain_bitmap(scope, ip.into(), &router, generation)
             .unwrap()
+            .bitmap
     };
-    let (Some(_), physical_stamp) = fact(lan, 1) else {
-        panic!("missing physical fact")
-    };
-    let (Some(_), old_stamp) = fact(aux, 1) else {
-        panic!("missing auxiliary fact")
-    };
-
+    assert!(fact(lan, 1).is_some() && fact(aux, 1).is_some());
     let next = publish_runtime(2);
     let held = controller.try_admit_packet_query(false, aux).unwrap();
     let outcome = controller
@@ -269,8 +263,8 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     tokio::pin!(packet_tcp);
     assert!(futures::poll!(packet_tcp.as_mut()).is_pending());
     projection.set_aux_binding(aux, false).unwrap();
-    assert!(!projection.packet_facts().is_current(old_stamp));
-    assert!(projection.packet_facts().is_current(physical_stamp));
+    assert!(fact(aux, 1).is_none());
+    assert!(fact(lan, 1).is_some());
     let (_offline_client, mut offline_stream) = tokio::io::duplex(512);
     let error = controller
         .handle_packet_tcp_dns(&mut offline_stream, peer, address, aux)
@@ -315,18 +309,18 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     let mut read = std::pin::pin!(tokio::io::AsyncReadExt::read(&mut packet_client, &mut byte));
     assert!(futures::poll!(&mut read).is_pending());
     assert!(delayed.await.unwrap().wire().ends_with(&ip));
-    assert!(fact(aux, 2).0.is_none());
+    assert!(fact(aux, 2).is_none());
     let late = controller
         .answer_query(&held, &query, DnsRequestMeta::EMPTY, IngressProfile::Tcp)
         .await;
     assert!(late.wire().ends_with(&ip));
-    assert!(fact(aux, 2).0.is_none());
-    assert!(fact(lan, 2).0.is_some());
+    assert!(fact(aux, 2).is_none());
+    assert!(fact(lan, 2).is_some());
     let fresh = controller.try_admit_packet_query(false, aux).unwrap();
     controller
         .answer_query(&fresh, &query, DnsRequestMeta::EMPTY, IngressProfile::Tcp)
         .await;
-    assert!(fact(aux, 2).0.is_some());
+    assert!(fact(aux, 2).is_some());
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
 }
 

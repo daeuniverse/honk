@@ -112,8 +112,8 @@ fn datapath_restart_identity_uses_effective_setup_not_policy() {
     assert!(restart_required_changes(&current, &candidate).is_empty());
     assert!(restart_required_changes(&candidate, &current).is_empty());
 
-    let mut xdp = honk_config::parser::parse_dae_config(
-        "datapath {\n backend: xdp\n direct: core\n interface {\n eth0: lan\n }\n }",
+    let xdp = honk_config::parser::parse_dae_config(
+        "datapath {\n backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n }",
     )
     .unwrap();
     assert_eq!(restart_required_changes(&current, &xdp), ["datapath"]);
@@ -123,8 +123,6 @@ fn datapath_restart_identity_uses_effective_setup_not_policy() {
     assert!(restart_required_changes(&xdp, &candidate).is_empty());
     assert!(restart_required_changes(&candidate, &xdp).is_empty());
 
-    xdp.datapath.as_mut().unwrap().firewall = Some(Default::default());
-    assert!(restart_required_changes(&candidate, &xdp).is_empty());
     candidate.datapath.as_mut().unwrap().xsk_mode = Some(XskMode::Copy);
     assert_eq!(restart_required_changes(&xdp, &candidate), ["datapath"]);
 }
@@ -191,10 +189,7 @@ fn tun_restart_identity_covers_every_owned_device_value() {
             honk_config::datapath::Backend::Tc,
             Some(honk_config::datapath::DirectProfile::Endpoint),
         ),
-        (
-            honk_config::datapath::Backend::Tun,
-            Some(honk_config::datapath::DirectProfile::Core),
-        ),
+        (honk_config::datapath::Backend::Tun, None),
     ] {
         let mut candidate = current.clone();
         let datapath = candidate.datapath.as_mut().unwrap();
@@ -1534,29 +1529,6 @@ async fn test_cp_with_backend(backend: MockEbpfBackend, nfqueue: bool) -> Contro
         .await
         .unwrap();
     control_plane
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn core_forward_rejects_marked_reload_before_policy_publication() {
-    let cp = test_cp().await;
-    let before = cp.config.read().await.clone();
-    let generation = cp.diagnostics.read().generation;
-    let plan = cp.active_routing_plan.read().plan.clone();
-    cp.core_forward_users
-        .store(1, std::sync::atomic::Ordering::Release);
-    let mut candidate = before.as_ref().clone();
-    candidate.global.dial_mode = "ip".into();
-    candidate.routing.default_mark = Some(0x42);
-    candidate.routing.default_must = true;
-    assert!(matches!(
-        cp.apply_runtime_config(candidate, Default::default(), &DrainTracker::new())
-            .await,
-        ReloadOutcome::Rejected
-    ));
-    assert!(Arc::ptr_eq(&before, &*cp.config.read().await));
-    assert!(Arc::ptr_eq(&plan, &cp.active_routing_plan.read().plan));
-    assert_eq!(cp.diagnostics.read().generation, generation);
 }
 
 #[cfg(feature = "native-api")]

@@ -147,7 +147,7 @@ global {
 }
 datapath {
     backend: xdp
-    direct: core
+    direct: endpoint
     interface {
         dut0: lan
         dut1: wan
@@ -158,13 +158,13 @@ routing {
 }
 ```
 
-`direct: endpoint` 通过现有 packet Endpoint 终止 Direct TCP/UDP，再使用 outbound relay；`direct: core` 则通过 Core forwarding owner 与带输入上下文的内核 FIB 保留 transit 语义。`lan`/`wan`（模型中的 `Lan`/`Wan`）是物理接口角色，不是执行模式。选择 XDP 必须指定 `backend: xdp` 与显式 Direct profile；无效配置在内核挂载前拒绝。不要同时使用 TC 的 `global.lan_interface`/`wan_interface`。所有选中物理接口的全部 RX 队列均打开，每队列一个 ring owner，跨端口/队列共享一个 routing-domain owner。后端、profile 与设备变化要求重启；firewall/NAT 规则通过事务式 generation 发布，拒绝更新时保留原有效策略。
+`direct: endpoint` 通过现有 packet Endpoint 终止 Direct TCP/UDP，再使用 outbound relay。`lan`/`wan`（模型中的 `Lan`/`Wan`）是物理接口角色，不是执行模式。选择 XDP 必须指定 `backend: xdp` 与显式 Direct profile；无效配置在内核挂载前拒绝。不要同时使用 TC 的 `global.lan_interface`/`wan_interface`。所有选中物理接口的全部 RX 队列均打开，每队列一个 ring owner。后端、profile 与设备变化要求重启。
 
 每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用 384 MiB `CAPTURE_MEMORY` 预算（见 `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp.rs::prepare`）。
 
 借用 RX 不占用 retained slot。Port 校验并取得整包的全部帧后才调用回调，在批末发布 RX consumer 并补充 FILL。后缀有误只提交已接纳的前缀；回调 panic 时关闭 Port，不发布该批，也不回收被中断包的帧。关闭后再次调用接收接口不能改变这个结果。即使先完成的 TX 帧已被复用，原包的 owner 槽也要等最后一个描述符完成后才归还空闲链表。
 
-Endpoint 启动时检查所有路由表中已安装的默认路由，包括 multipath 和 nexthop，拒绝任何可能经捕获端口及其下层出口的路由。运行时不监测这一条件，操作者须自行保持。捕获的以太网和 bond 接口允许有地址；Core 有自己的输入上下文 FIB 要求。物理入口没有经认证的进程身份；未启用 Host 时路由器本机发起的连接留在内核。
+Endpoint 启动时检查所有路由表中已安装的默认路由，包括 multipath 和 nexthop，拒绝任何可能经捕获端口及其下层出口的路由。运行时不监测这一条件，操作者须自行保持。捕获的以太网和 bond 接口允许有地址。物理入口没有经认证的进程身份；未启用 Host 时路由器本机发起的连接留在内核。
 
 Endpoint 的本机地址集合包含命名空间所有有效地址，包括 deprecated 但仍有效的 IPv6 地址。可分类的本机 TCP/UDP 目的地址交给内核，端口 53 例外，仍须经过策略。后续分片使用首片判定；后片先到时会丢弃。未连接 UDP 以及带 options、扩展头或分片的回复也依赖这一行为；如需本机 DNS listener 接收 53 流量，请按顺序配置静态 `direct(must)` 规则。
 
@@ -177,11 +177,9 @@ Endpoint 回复身份以逻辑 scope 和源 IP 为键，共用 4096 项表。只
 TIME_WAIT、initializer/source receiver、DNS 工作及排队/已导出输出持有的条目才可
 回收。冲突的 MAC/VLAN 声明不能替换活跃 owner，陌生 RST 不能学习或毒化 peer；
 静默条目的冲突仍保留 60 秒，表满也不能绕过。若全表均被持有则拒绝新 peer，不抢占
-回复路径。完整 VLAN TCI 随输出导出并保留到 TX credit 等待之后。需要不可用原始
-MAC/process 来源事实的 firewall/NAT 谓词在捕获准入前拒绝。
+回复路径。完整 VLAN TCI 随输出导出并保留到 TX credit 等待之后。
 
-所有捕获逻辑域的 MTU 都必须至少为 1280，包括可能 handoff 给 Endpoint 的 Core
-profile；不兼容逻辑域在挂载前拒绝。捕获入口在挂载前选择两种合同之一：已验证关闭
+所有捕获逻辑域的 MTU 都必须至少为 1280；不兼容逻辑域在挂载前拒绝。捕获入口在挂载前选择两种合同之一：已验证关闭
 RX VLAN stripping、且不需要恢复标签的物理设备使用 wire-only 解码，由自有 XSK
 提供设备/队列权威，并从实际字节解析 inline L2；不读取或伪造 metadata 前缀。
 需要 metadata 的路径保留 32 字节 v2 producer 记录，通过真实 device-bound
@@ -200,9 +198,9 @@ L2 group 地址不能让单播 IP 获得原生 socket 豁免。原生 ARP/ND 和
 
 物理捕获默认强制 ZeroCopy；`xsk_mode: copy` 指定 Copy，`xsk_mode: auto` 根据每个成员的能力与所需 segment 数选择模式。Auto 选择 ZeroCopy 后 bind 失败不会重试 Copy。每次 bind 均回读验证；模式变更需重启。Host 不使用 AF_XDP 队列。
 
-只读启动准入最多汇总 256 条问题，额外问题计入 omitted，前置条件失败导致无法检查的项目标为 `NOT_CHECKED`。检查包含捕获布局、队列、设备能力、外来 XDP、拓扑、内存，以及 Endpoint 的 zone-0 CT 和上联条件。通过后才准备 VLAN feature、加载程序、创建 FD 持有的 link 并绑定队列；supervisor 就绪和拓扑验证之后激活。后续队列失败也会撤销已创建 link。物理 Endpoint/Core link 和程序不 pin；外来 XDP 会被拒绝。进程退出或 SIGKILL 关闭 link FD，内核恢复转发，但已有代理会话可能需要重连。Host 出口独立使用 FD 持有的 TCX 绑定。
+只读启动准入最多汇总 256 条问题，额外问题计入 omitted，前置条件失败导致无法检查的项目标为 `NOT_CHECKED`。检查包含捕获布局、队列、设备能力、外来 XDP、拓扑、内存，以及 Endpoint 的 zone-0 CT 和上联条件。通过后才准备 VLAN feature、加载程序、创建 FD 持有的 link 并绑定队列；supervisor 就绪和拓扑验证之后激活。后续队列失败也会撤销已创建 link。物理 Endpoint link 和程序不 pin；外来 XDP 会被拒绝。进程退出或 SIGKILL 关闭 link FD，内核恢复转发，但已有代理会话可能需要重连。Host 出口独立使用 FD 持有的 TCX 绑定。
 
-物理协调器在 RTNL 就绪时排空通知。Core 若可能从 RX 队列 0 直接转发缓存命中的流量，仍在消费这批输入前做完整检查。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份，不依赖 Core 策略读锁。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不代表全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
+物理协调器在 RTNL 就绪时排空通知。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不代表全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
 
 Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整的快照，在同一网络命名空间新开 dump socket，从头读取。XDP 和 TUN 的拓扑读取在同一个两秒截止时间内最多尝试八次。若各次转储都被中断，准入失败。非法拓扑和监听通知丢失沿用各自的失败处理。
 
@@ -216,7 +214,7 @@ IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` �
 
 仅支持 zone 0。启动拒绝非零或无法证明安全的 nft 和 legacy zone。运行期不安全的 nft zone 或 CT 查询合同错误仍是致命错误。legacy raw 表的周期采样可以关闭 DNS 原生转发，但不是完整的运行期 legacy zone 准入；修改 legacy zone 前应停止 honk，修改后重启。
 
-准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm worker 数受成员中最小队列数限制。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。FIB dump 中断在三轮同步内重试。
+准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm worker 数受成员中最小队列数限制。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。地址 dump 中断在三轮同步内重试。
 
 内核 map/program 内存与 UMEM 一同计入共享 384 MiB 捕获预算；重载期间新旧 generation 同时计费。见[重载限制](./control-plane.md#reload-与运行时-generation)。
 
@@ -235,7 +233,7 @@ jumbo 用例还要求在客户端接口的收发两个方向观察到大于 4096
 
 XDP 通过 userspace backend 拥有规范 routing、domain 与 health 发布。native API 报告 datapath kind `userspace`，不声称拥有硬件计数器或 program/attachment 清单。TC listener/token 及 kernel witness API 仍不支持。
 
-固定聚合计数区分队列/credit/容量拒绝、native-ID 历史精度下降及成功 peer 回收。
+固定聚合计数区分队列/credit/容量拒绝与成功的 peer 回收。
 只有实际拒绝 episode 会告警，持续压力以 debug 汇总，不逐包写日志。
 同一 owner sampler 在 DEBUG 过滤外读取六项内核 socket 计数与原始 ring 索引，
 只在既有 owner turn 中至多每秒一次；DEBUG 复用样本并报告 port 计数。
@@ -253,7 +251,7 @@ starting/active/closing/closed/failed-retained 生命周期。各 ring/队列顺
 
 `datapath.poll_mode` 选择 Event 或 adaptive 策略，两者都从 Event 开始。Adaptive 要求精确匹配可执行文件、计数位置、设备/offload 和参数的校准，RX 或 TX 独立在至少两个完整非重叠窗口内持续高 PPS，真实可轮询设备义务以及共享进程配额。未知 source receipt、异步 SYN/Initializing/DNS 准入、队列拒绝、descriptor、CQ 和空探测都不计资格。TX 按完整 producer publication 计包，包括 generated 与 SG，不按发送函数的成功返回或 descriptor 数。边界与 candidate/qualified 记录见[全局参考](../reference/global.md)。
 
-同一 capture Runtime 服务 driver、timer、completion/FILL、control、有限 RX/TX 和 close；真实策略 reader 的 Pending 获取保持 pinned，并与这些服务复用，blocked-ready 本身不持续 spin。每个活动区间都结算并执行 Event 重评估/协作 yield。只有真实 owner 边界观察到时间经过时才补充配额，不设空闲配额/采样 timer；真实设备可见性与 completion 义务所需的 Event 后备 deadline 仍保留。
+同一 capture Runtime 服务 driver、timer、completion/FILL、control、有限 RX/TX 和 close。每个活动区间都结算并执行 Event 重评估/协作 yield。只有真实 owner 边界观察到时间经过时才补充配额，不设空闲配额/采样 timer；真实设备可见性与 completion 义务所需的 Event 后备 deadline 仍保留。
 
 每个选中设备（包括 metadata/veth）都持有冷路径计费的 ethtool FD 和有界查询缓冲。每个有限 Busy 探测轮前读取真实 active bit，查询/比较成本计入活动区间；轮内变化在下次扫描发现，不宣称原子排除。MONOTONIC-before/BOOTTIME/MONOTONIC-after 形成的 offset 区间逐次求交：普通重叠不确定性允许累积资格，分离/错误/倒退/长间隔则清空资格。报告的分辨率及非原子读取不确定性不能证明更短 suspend 不存在。协议 Instant 与 scoped 最终发布/权威检查保持原义。
 
@@ -262,10 +260,10 @@ Event 启动即使无校准，也输出可复现的 executable/context/counting 
 被忽略的 `xdp::tests::driven_kernel::adaptive` 入口
 `actual_owner_clock_budget_fairness_and_live_features`（Copy）与
 `actual_zerocopy_owner_clock_budget_fairness_and_live_features`（ZeroCopy）
-运行同一完整 fixture。一个 Core owner 与独立 Endpoint owner 在同一进程中
-共用账本，Endpoint 的每次重建也沿用该账本。唯一的 45 秒绝对 deadline 在
+运行同一完整 fixture。两个独立 Endpoint owner 在同一进程中
+共用账本，Endpoint 的每次重建也沿用该账本。唯一的 180 秒绝对 deadline 在
 初始化前开始，包含流量、clock/publication 间隔、真实 socket 应用数据/重传/
-timer/close、所有队列进展、Core 两个设备的 egress、同线程公平性、配额/债务、
+timer/close、所有队列进展、两个物理接口的输出、同线程公平性、配额/债务、
 独立发布、真实 feature 修改/恢复、保留查询的 `ENODEV` 及 joined 清理。
 ZeroCopy 入口要求实际 `igb` driver 身份、精确队列 `[0, 1]`，以及每个绑定
 port 的实际 ZeroCopy 回读，包括每次重建。
@@ -632,83 +630,6 @@ Removal worker 每批最多处理 1,024 项 TCP/UDP/过期请求，使用 [NFQUE
 Backend API 使用 `TuplesKey`/`ConnState`、有界 map 扫描和条件退役。旧 `ConnTuple` CRUD、字符串 IP/域名路由、参数缓存 setter 与 backend 统计适配器已删除；加载时配置的 `DaeParam` global、带 generation fence 的 IP/规则位投影、`StatsManager` 和 pinned `OUTBOUND_STATS` 仍是正式路径。
 
 `just test-netns` 包含生产 TC 报文回归：完整反向 tuple 的 RX 计数、缓存路由的健康/就绪政策，以及 LAN 与 WAN egress 的本机 ICMPv6 Redirect 抑制。L2 使用 `BPF_PROG_TEST_RUN`；L3 使用隔离网络命名空间内的真实 TUN 接口，并验证转发报文与卸载 hook 后的对照行为。
-
-## Core 转发防火墙与 IPv4 NAT
-
-可选的[强类型防火墙/NAT 配置](../reference/routing.md#core-转发防火墙与-ipv4-nat)
-扩展现有 CoreForward owner，不是第二套执行器，也不反向解析 nftables。
-阶段顺序是捕获域/接口身份、已有原始/回复 binding、原始事实防火墙与 DNAT、
-真实输入 FIB、转换后事实转发防火墙、SNAT，然后复用 TTL/MTU/校验和及设备
-输出路径。条件沿用规范流量编译器与 matcher，allow/drop/reject 与转换动作
-则保留独立的强类型语义。
-
-一个有界表按精确逻辑入口身份保留原始与 DNAT alias；不同 LAN/VLAN 接口可
-并存相同私网元组。完整转换后的反向 alias 与公网地址/端口分配器仍在
-namespace/scope 域内共享。各方向绑定真实 ifindex 与 attachment incarnation，
-错误接口不能借用许可。TCP 由 SYN 开始准入，必须观察匹配序号及
-确认号的 SYN-ACK 和最终 ACK 才进入 established。已建立 owner 保留实际观察到的
-握手证明，允许匹配的 SYN/SYN-ACK 重传（包括既有 SYN 数据与同时打开），但新
-SYN 序号不能接管元组。UDP 反向所有权限定精确对端，不把公网端口作为通配许可。
-首包接收时间隔离更早的排队输入；空闲新鲜度同样依据接收事件，而当前处理时间
-驱动超时与容量清理。IPv6 使用同一防火墙 owner，但不做地址转换。IPv4 NAT
-地址必须满足 transit 单播校验，除回环、多播和有限广播外，也拒绝
-`0.0.0.0/8` 与 `240.0.0.0/4`。
-
-已建立 TCP binding 的空闲期限为 7440 秒，UDP 为 120 秒；握手/关闭证明状态保留
-30 秒期限。没有接收窗口权威时，FIN/RST 标志本身不能缩短 established 保护。
-当前 traffic Block 先于可变 lookup：被拒包既不续期 binding，也不分配转换 ID。
-
-表存储与每个 binding 的 Arc 元数据在分配前计费；改包使用 Core 已计费的
-原始缓冲区。端口搜索跳过依赖候选端口的自身 alias 冲突；冲突或端口池耗尽
-不发布任何部分 alias。超时、策略撤销及 MASQUERADE
-地址移除立即关闭准入，但输出 lease 在真实资源归还前继续保留 binding、端口
-与费用。仅修改流量路由不改变安全 epoch；防火墙/NAT 或相关捕获 GeoIP 变化
-在发布前推进 epoch，移除再启用也不会将其重置。失败候选保留原编译 sidecar。
-路由刷新不会迁移 owner。runtime 慢表为 1024 项（纯 API 最多允许 4096 项），
-使用线性查询/分配；这不构成 fast-path、卸载或性能验证声明。
-
-NAT 为转换后的 DF-clear IPv4 数据报分配不同 ID，包括只会在下游分片的包；
-DF-set atomic 流量不需要这项分配。全局计费身份目录最多保留
-`min(binding_capacity × 64, 65536)` 个数据报（daemon 为 65536），输出及 CQ
-owner 保留 binding/quote 权威。观察到最后一个 owner 归还后，还要隔离 120 秒
-才能复用。这采用 RFC 6864 的惯例最大数据报寿命，不保证任意更长的远端分片
-队列或网络延迟。耗尽只拒绝当前包，不复用活跃 ID；保守的全局池即使不计额外
-持有时间，也可能把持续 DF-clear 转换限制在约 546 个数据报/秒，不能宣称高吞吐 NAT。
-
-Core 在尚未启用 firewall/NAT 策略时就记录不授予权限的原生 IPv4 ID 历史，覆盖
-普通包先于 NAT、NAT 先于普通包两种顺序。未改写 ID 被记住，只有与保留转换输出
-碰撞的普通包才重映射 ID。输出/quote lease 不代表 conntrack grant，并跨 CQ、
-策略变更及首次启用 NAT 保留。授权始终使用收到的 wire facts；原生 quote 的 ID
-只在最终转发前恢复，不在 lookup 或邻居等待前修复。ICMP echo 标识仍参与匹配。
-
-精确原生历史另有 `min(capacity × 64, 65536)` 项上限，不占用 managed-ID 池；
-重复原始 ID 复用历史。目录或预算耗尽时，预先计费的逐 ID 计数器仅把未知 ID
-保守地在全域保留，不丢普通转发，也不把转换数据报的速率上限强加给普通流量。
-overflow 等待最后 owner 归还，再等待 120 秒加 Core 有界重组期限（当前 30 秒）；
-完成的 quote 在任何过期或排队前取得独立保留。这只在饱和时降低域区分精度；
-确实需要转换但没有可证明安全 ID 的包仍被拒绝，不复用活跃身份。
-
-历史与实际 conntrack/managed-ID 存储分别计费，后者按需分配。overflow owner
-包含 65536 项原子引用计数/退休时刻及有界 bitmap，保留至最后输出/quote guard
-归还。动态身份记录持有独立 reservation，table 丢弃也不会提前退还导出 lease
-仍占用的内存。这些是逻辑内存边界，不是进程 RSS 或高吞吐 NAT 认证。
-
-分片复用现有重组器，不新建 NAT 重组器，也不虚构非首片端口。存活/正在完成的
-重组及导出的 timeout quote 只保留其可能关联的 scoped 地址/协议域；tombstone
-和不相关分片不能重置全表身份退休时钟。仅在完整包及校验和验证后转换，
-之后的分片仍由 CoreForward 处理。
-已准入 IPv4 ICMP 错误引用会还原内层地址、端口、原 ID 及实际存在的校验和字段；
-仅含八字节 TCP 首部的引用不会读取不存在的校验和。非首片引用使用保留的 ID
-权威，绝不把载荷当作端口。IPv4 UDP 零校验和保持零；未知/截断引用及不支持
-的引用扩展布局 fail-closed，IPv6 related 错误不代表支持 IPv6 NAT。
-
-必要的非特权回归位于 `honk-datapath::firewall::tests`、
-`honk-core::routing::firewall::tests` 和 `honk-config/tests/firewall.rs`。
-集成 owner 生成测试产物后，无需重新构建的 smoke 入口为：直接运行现有
-datapath 测试可执行文件并传入 `firewall::tests`，运行 core 测试可执行文件并
-传入 `routing::firewall::tests`，以及直接运行 config 的 `firewall` 集成测试
-可执行文件。无需操作主机接口、加载 BPF 或创建网络命名空间。源码实现及这些
-报文测试不证明设备/硬件、真实内核或性能已验证；完整跨后端验证矩阵仍属独立阶段。
 
 ## 相关文档
 

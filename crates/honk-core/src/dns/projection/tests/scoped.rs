@@ -336,19 +336,6 @@ fn registered_projection(
     result
 }
 
-fn stamp(
-    projection: &RoutingProjection,
-    current: &RoutingProjectionSnapshot,
-    scope: ScopeId,
-    ip: IpAddr,
-) -> super::super::FactStamp {
-    projection
-        .packet_facts()
-        .lookup(scope, ip, &current.matcher, current.generation())
-        .unwrap()
-        .1
-}
-
 #[tokio::test(start_paused = true)]
 async fn packet_cache_hit_shortening_is_applied_exactly() {
     let current = fact_snapshot(1);
@@ -373,7 +360,7 @@ async fn packet_cache_hit_shortening_is_applied_exactly() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn packet_fact_revision_follows_owner_withdrawal_not_bitmap_equality() {
+async fn remaining_owner_keeps_its_bitmap_after_another_owner_changes() {
     for mutation in ["clear", "aba", "insert", "replace", "expire"] {
         let current = fact_snapshot(1);
         let scope = ScopeId::allocate().unwrap();
@@ -394,12 +381,6 @@ async fn packet_fact_revision_follows_owner_withdrawal_not_bitmap_equality() {
         let expected = projection
             .packet_bitmap(scope, x, &current.matcher, 1)
             .unwrap();
-        let old = stamp(
-            &projection,
-            &current,
-            scope,
-            if mutation == "insert" { y } else { x },
-        );
         match mutation {
             "clear" => projection.submit(scope, Arc::clone(&current), clear_v4("a.test")),
             "aba" => {
@@ -423,64 +404,12 @@ async fn packet_fact_revision_follows_owner_withdrawal_not_bitmap_equality() {
             "expire" => tokio::time::advance(Duration::from_secs(3)).await,
             _ => unreachable!(),
         }
-        assert!(!projection.packet_facts().is_current(old), "{mutation}");
         assert_eq!(
             projection
                 .packet_bitmap(scope, x, &current.matcher, 1)
                 .unwrap(),
             expected,
             "{mutation}"
-        );
-        let fresh = stamp(&projection, &current, scope, x);
-        assert!(projection.packet_facts().is_current(fresh), "{mutation}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn packet_fact_stamp_keeps_original_expiry() {
-    for mutation in ["shorten", "extend", "equal"] {
-        let current = fact_snapshot(1);
-        let scope = ScopeId::allocate().unwrap();
-        let (projection, _receiver, _backend) = registered_projection(&current, &[scope]);
-        let ip = "192.0.2.1".parse().unwrap();
-        let now = tokio::time::Instant::now();
-        let initial = if mutation == "extend" { 2 } else { 30 };
-        projection.submit(
-            scope,
-            Arc::clone(&current),
-            positive("a.test", &[ip], now + Duration::from_secs(initial)),
-        );
-        projection.submit(
-            scope,
-            Arc::clone(&current),
-            positive("b.test", &[ip], now + Duration::from_secs(30)),
-        );
-        let expected = projection
-            .packet_bitmap(scope, ip, &current.matcher, 1)
-            .unwrap();
-        let old = stamp(&projection, &current, scope, ip);
-        let refreshed = if mutation == "shorten" { 20 } else { 30 };
-        projection.submit(
-            scope,
-            Arc::clone(&current),
-            positive("a.test", &[ip], now + Duration::from_secs(refreshed)),
-        );
-        assert_eq!(
-            projection.packet_facts().is_current(old),
-            mutation != "shorten",
-            "{mutation}"
-        );
-        tokio::time::advance(Duration::from_secs(3)).await;
-        assert_eq!(
-            projection.packet_facts().is_current(old),
-            mutation == "equal",
-            "{mutation}"
-        );
-        assert_eq!(
-            projection
-                .packet_bitmap(scope, ip, &current.matcher, 1)
-                .unwrap(),
-            expected
         );
     }
 }
@@ -497,18 +426,24 @@ async fn packet_fact_revocation_follows_its_scope_only() {
     let until = now + Duration::from_secs(30);
     let (projection, _receiver, _backend) = registered_projection(&current, &scopes);
     projection.submit(a, Arc::clone(&current), positive("a.test", &[x], until));
-    let c_stamp = stamp(&projection, &current, c, x);
-    let a_stamp = stamp(&projection, &current, a, x);
     projection.submit(b, Arc::clone(&current), positive("b.test", &[x], until));
-    assert!(projection.packet_facts().is_current(a_stamp));
     for observation in [
         positive("a.test", std::slice::from_ref(&y), until),
         clear_v4("a.test"),
     ] {
-        let old = stamp(&projection, &current, a, x);
         projection.submit(a, Arc::clone(&current), observation);
-        assert!(!projection.packet_facts().is_current(old));
-        assert!(projection.packet_facts().is_current(c_stamp));
+        assert!(
+            projection
+                .packet_bitmap(c, x, &current.matcher, 1)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            projection
+                .packet_bitmap(b, x, &current.matcher, 1)
+                .unwrap()
+                .is_some()
+        );
     }
 
     let (projection, _receiver, _backend) = registered_projection(&current, &scopes);
@@ -516,12 +451,8 @@ async fn packet_fact_revocation_follows_its_scope_only() {
     projection.submit(a, Arc::clone(&current), positive("a.test", &[x], until));
     projection.submit(a, Arc::clone(&current), positive("b.test", &[x], until));
     projection.submit(c, Arc::clone(&current), positive("c.test", &[x], until));
-    let a_stamp = stamp(&projection, &current, a, x);
-    let c_stamp = stamp(&projection, &current, c, x);
     let expected = projection.packet_bitmap(a, x, &current.matcher, 1).unwrap();
     projection.submit(b, Arc::clone(&current), positive("d.test", &[x], until));
-    assert!(!projection.packet_facts().is_current(a_stamp));
-    assert!(projection.packet_facts().is_current(c_stamp));
     assert_eq!(
         projection.packet_bitmap(a, x, &current.matcher, 1).unwrap(),
         expected
@@ -534,8 +465,6 @@ async fn packet_fact_revocation_follows_its_scope_only() {
         Arc::clone(&current),
         positive("a.test", &[highest], until),
     );
-    let a_stamp = stamp(&projection, &current, a, highest);
-    let c_stamp = stamp(&projection, &current, c, x);
     let lower = (1..=IP_CAPACITY as u32)
         .map(|ip| IpAddr::V4(Ipv4Addr::from(ip)))
         .collect::<Vec<_>>();
@@ -546,70 +475,59 @@ async fn packet_fact_revocation_follows_its_scope_only() {
             .unwrap()
             .is_none()
     );
-    assert!(!projection.packet_facts().is_current(a_stamp));
-    assert!(projection.packet_facts().is_current(c_stamp));
     projection.submit(b, Arc::clone(&current), clear_v4("b.test"));
-    let absent = stamp(&projection, &current, a, highest);
     projection.submit(
         a,
         Arc::clone(&current),
         positive("a.test", &[highest], until),
     );
-    assert!(!projection.packet_facts().is_current(absent));
     assert!(
         projection
             .packet_bitmap(a, highest, &current.matcher, 1)
             .unwrap()
             .is_some()
     );
-    assert!(projection.packet_facts().is_current(c_stamp));
 }
 
 #[tokio::test(start_paused = true)]
-async fn packet_fact_revision_exhaustion_is_terminal() {
-    let scope = ScopeId::allocate().unwrap();
-    let current = fact_snapshot(1);
-    let (projection, _receiver, _backend) = registered_projection(&current, &[scope]);
-    let ip = "192.0.2.1".parse().unwrap();
-    projection
-        .state
-        .lock()
-        .set_packet_fact_revision_for_test(scope, u64::MAX - 1);
-    let old = stamp(&projection, &current, scope, ip);
-    for observation in [
-        positive(
-            "a.test",
-            std::slice::from_ref(&ip),
-            tokio::time::Instant::now() + Duration::from_secs(30),
-        ),
-        clear_v4("a.test"),
-    ] {
-        projection.submit(scope, Arc::clone(&current), observation);
-        assert!(!projection.packet_facts().is_current(old));
-        assert!(
-            projection
-                .packet_facts()
-                .lookup(scope, ip, &current.matcher, 1)
-                .is_err()
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn packet_fact_rebuild_revokes_every_registered_scope() {
+async fn packet_lookup_uses_published_generation_for_each_scope() {
     let scopes = [ScopeId::allocate().unwrap(), ScopeId::allocate().unwrap()];
     let current = fact_snapshot(1);
     let (projection, _receiver, _backend) = registered_projection(&current, &scopes);
     let ip = "192.0.2.1".parse().unwrap();
-    let stamps = scopes.map(|scope| stamp(&projection, &current, scope, ip));
+    for scope in scopes {
+        projection.submit(
+            scope,
+            Arc::clone(&current),
+            positive(
+                "a.test",
+                &[ip],
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ),
+        );
+        assert!(
+            projection
+                .packet_bitmap(scope, ip, &current.matcher, 1)
+                .unwrap()
+                .is_some()
+        );
+    }
     let next = fact_snapshot(2);
     projection
         .prepare_snapshot_publication()
         .commit(Arc::clone(&next), None);
-    for (scope, old) in scopes.into_iter().zip(stamps) {
-        assert!(!projection.packet_facts().is_current(old));
-        let fresh = stamp(&projection, &next, scope, ip);
-        assert!(projection.packet_facts().is_current(fresh));
+    for scope in scopes {
+        assert!(
+            projection
+                .packet_bitmap(scope, ip, &current.matcher, 1)
+                .is_err()
+        );
+        assert!(
+            projection
+                .packet_bitmap(scope, ip, &next.matcher, 2)
+                .unwrap()
+                .is_some()
+        );
     }
 }
 
@@ -671,18 +589,12 @@ async fn packet_cache_reuse_preserves_only_the_original_owner_deadline() {
         source: crate::dns::outcome::ProjectionSource::CacheEntry(revision),
     };
     projection.submit(scope, Arc::clone(&current), row(7, 15));
-    let original = stamp(&projection, &current, scope, ips[0]);
     for jittered in [14, 16] {
         assert!(projection.try_submit_cache_hit(admitted, &current, row(7, jittered)));
-        assert_eq!(stamp(&projection, &current, scope, ips[0]), original);
     }
     assert!(projection.try_submit_cache_hit(admitted, &current, row(8, 9)));
-    assert!(!projection.packet_facts().is_current(original));
-    let shorter = stamp(&projection, &current, scope, ips[0]);
     assert!(projection.try_submit_cache_hit(admitted, &current, row(8, 20)));
-    assert_eq!(stamp(&projection, &current, scope, ips[0]), shorter);
     tokio::time::advance(Duration::from_secs(9)).await;
-    assert!(!projection.packet_facts().is_current(shorter));
     assert!(
         projection
             .packet_bitmap(scope, ips[0], &current.matcher, 1)

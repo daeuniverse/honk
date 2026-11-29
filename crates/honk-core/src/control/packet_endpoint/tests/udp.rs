@@ -401,15 +401,9 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
                 .unwrap();
             assert!(claim.is_none() && selected.same_owner(driver.owner_scope()));
             let report = endpoints
-                .receive_local_on_timed(
-                    driver,
-                    &packet,
-                    now,
-                    now,
-                    None,
-                    false,
-                    |source, pending| peers.retain(scope.scope(), source, path, now, pending),
-                )
+                .receive_local_on_timed(driver, &packet, now, now, false, |source, pending| {
+                    peers.retain(scope.scope(), source, path, now, pending)
+                })
                 .unwrap();
             assert!(report.taken_over);
             report.qualified_rx

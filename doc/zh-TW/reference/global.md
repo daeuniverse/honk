@@ -496,3 +496,7 @@ IP6GRE 如果只有單播 remote、沒有明確的 local 位址，可能不帶 `
 - [節點參考](./nodes.md)
 - [群組參考](./groups.md)
 - [群組設計](../design/groups.md)
+
+## XDP 端點與舊路由器設定
+
+XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 TC。舊的 `direct: core`、`firewall` 及 `nat` 會被拒絕，不會自動改用端點或忽略安全規則。重新匯入舊版產生的結構化設定前，請移除空的 `nat` 和 `firewall: null`。詳見[遷移說明](../../migration/zh/xdp-core.md)。

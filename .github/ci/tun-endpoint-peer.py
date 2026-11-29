@@ -3,6 +3,7 @@
 import contextlib
 import ctypes
 import errno
+import fcntl
 import hashlib
 import http.client
 import ipaddress
@@ -828,6 +829,7 @@ def offload_extensions(fixture):
 class Fixture:
     def __init__(self, daemon, root, label, number=4):
         self.daemon_path, self.root, self.label, self.number = daemon, Path(root), label, number
+        self.queues = 4 if label == "A-4-mq" else 1
         self.directory = self.root / label
         self.directory.mkdir(mode=0o700)
         self.state = Path('/run/honk-tun-state') / label
@@ -931,6 +933,7 @@ datapath {{
  tun {{
   name: honk0
   mtu: 1500
+  {'queues: 4' if self.queues == 4 else ''}
   {'host_facts: true' if self.label.startswith('B-') else ''}
   address4: 198.18.0.1/32
   address6: fd00:686f:6e6b:100::1/128
@@ -1061,15 +1064,32 @@ experimental {{
                 required = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
                 assert flags & (os.O_ACCMODE | os.O_NONBLOCK | os.O_CLOEXEC) == required
                 info.append([path.name, text])
-        assert len(info) == 1, ('expected one actual daemon TUN FD', info)
-        return dict(ifindex=link['ifindex'], fd=info[0][0], namespace=os.stat('/run/netns/' + dut).st_ino)
+        assert len(info) == self.queues, ('wrong number of actual daemon TUN FDs', info)
+        fds = sorted(int(fd) for fd, _ in info)
+        if self.queues > 1:
+            # Separate integers may be aliases for a single file description.
+            libc = ctypes.CDLL(None, use_errno=True)
+            with contextlib.ExitStack() as owned:
+                pidfd = os.pidfd_open(self.daemon.pid)
+                owned.callback(os.close, pidfd)
+                copies = []
+                for fd in fds:
+                    copy = libc.syscall(438, pidfd, fd, 0)  # x86-64 pidfd_getfd
+                    if copy < 0:
+                        raise OSError(ctypes.get_errno(), 'pidfd_getfd')
+                    owned.callback(os.close, copy)
+                    copies.append(copy)
+                query = [[fcntl.fcntl(a, 1027, b) for b in copies] for a in copies]  # F_DUPFD_QUERY
+                assert query == [[int(i == j) for j in range(self.queues)] for i in range(self.queues)], query
+            (self.directory / 'queue-fds.json').write_text(json.dumps(dict(pid=self.daemon.pid, ifindex=link['ifindex'], fds=fds, distinct=query)) + '\n')
+        return dict(ifindex=link['ifindex'], fds=fds, namespace=os.stat('/run/netns/' + dut).st_ino)
 
     def check_active(self):
         dut = self.names['dut']
         link = json_ip(dut, '-d', 'link', 'show', 'dev', 'honk0')[0]
         assert link['mtu'] == 1500 and 'UP' in link['flags'] and link['linkinfo']['info_kind'] == 'tun'
         tun_flags = int(run('cat', '/sys/class/net/honk0/tun_flags', namespace=dut).stdout.strip(), 16)
-        assert tun_flags & ~0x8000 == 0x5001, hex(tun_flags)
+        assert tun_flags & ~0x8000 == (0x5101 if self.queues > 1 else 0x5001), hex(tun_flags)
         addresses = json_ip(dut, 'address', 'show', 'dev', 'honk0')[0]['addr_info']
         assert {(item['local'], item['prefixlen']) for item in addresses} == {('198.18.0.1', 32), ('fd00:686f:6e6b:100::1', 128)}, addresses
         assert run('cat', '/proc/sys/net/ipv4/conf/honk0/rp_filter', namespace=dut).stdout.strip() == '0'
@@ -1966,7 +1986,7 @@ def strict_rpf(daemon, root, number):
 def gate(daemon, root, selected=()):
     root = Path(root)
     fault_names = ('name', 'table', 'priority', 'address', 'main-route', 'rpdb', 'dns-bind', 'no-cap', 'no-tun')
-    cases = ROWS + [f'A-{number}-{name}' for number in (4, 6)
+    cases = ROWS + ['A-4-mq'] + [f'A-{number}-{name}' for number in (4, 6)
                     for name in ('DNS', 'control', 'packets', 'G18-unrelated', 'instance-lock', 'close-active', 'strict-rpf',
                                  'crash-guard', 'topology-fault', *('G18-owned-' + kind for kind in ('route', 'rule', 'address')),
                                  *('setup-' + fault for fault in fault_names))] + [f'B-{number}-process' for number in (4, 6)]
@@ -2030,6 +2050,39 @@ def gate(daemon, root, selected=()):
         print('NOT_APPLICABLE: G18 unrelated rule: TUN admission accepts only standard local/main/default operator rules (topology.rs:1917-1920); a foreign rule is custody-relevant, not unrelated', flush=True)
         print('NOT_RUN: G18 malformed netlink: kernel cannot reliably emit malformed route notifications; no synthetic messages', flush=True)
         print('NOT_RUN: G18 ENOBUFS: cannot reliably induce and correlate loss on the actual daemon netlink socket', flush=True)
+    def four_queues():
+        with Fixture(daemon, root, 'A-4-mq') as f:
+            f.start()
+            fds = f.identity['fds']
+            trace = f.directory / 'queue-io'
+            tracer = subprocess.Popen(['strace', '-ff', '-qq', '-s', '0', '-o', str(trace),
+                                       '-e', 'trace=read,writev', '-e', 'status=successful',
+                                       '-e', 'trace-fds=' + ','.join(map(str, fds)), '-p', str(f.daemon.pid)],
+                                      stderr=f.open('strace.stderr'))
+            def io_counts():
+                counts = {fd: {'read': 0, 'writev': 0} for fd in fds}
+                for path in f.directory.glob('queue-io.*'):
+                    for op, fd, size in re.findall(r'^(read|writev)\((\d+),.*\)\s+= (\d+)$', path.read_text(), re.M):
+                        if int(size) > 0:
+                            counts[int(fd)][op] += 1
+                return counts
+            try:
+                status = Path(f'/proc/{f.daemon.pid}/status')
+                eventually(lambda: re.search(rf'^TracerPid:\s+{tracer.pid}$', status.read_text(), re.M),
+                           'strace did not attach to the daemon', 5)
+                for i in range(128):
+                    _, events = f.exchange('multi-queue-' + str(i), source_port=42100 + i)
+                    assert events[0]['remote'][0] == '10.77.0.1', events
+                    if i % 8 == 7 and all(all(row.values()) for row in io_counts().values()):
+                        break
+            finally:
+                stop(tracer)
+            counts = io_counts()
+            (f.directory / 'queue-counts.json').write_text(json.dumps(counts) + '\n')
+            assert all(all(row.values()) for row in counts.values()), ('inactive daemon queue FD', counts)
+            f.fence_counters()
+            f.normal_stop()
+    record('A-4-mq', four_queues)
     for row in ROWS:
         record(row, lambda row=row: matrix_row(daemon, root, row, diagnostic_tcp=bool(selected)))
     for number in (4, 6):

@@ -14,7 +14,6 @@ pub mod diagnostic;
 pub mod dns;
 pub mod error;
 pub mod experimental;
-pub mod firewall;
 pub mod group;
 pub mod group_graph;
 pub mod node;

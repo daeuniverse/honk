@@ -48,7 +48,7 @@ pub(in crate::control) mod remote;
 #[cfg(target_os = "linux")]
 mod tun_direct;
 #[cfg(target_os = "linux")]
-pub(in crate::control) use fragment_peer::{FragmentPeer, fragment_offset_zero};
+use fragment_peer::FragmentPeer;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use realm::capture_realm;
 use realm::{HalfOpenHold, RealmResources};

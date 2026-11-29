@@ -1,4 +1,4 @@
-use super::{ParseFailure, cursor::Segment, diagnostics::ParserDiagnostics, read};
+use super::{ParseFailure, cursor::Segment, read};
 use crate::datapath::{
     Backend, BusyPollConfig, CalibrationStatus, DatapathConfig, DirectProfile, HostConfig,
     InterfaceRole, PollCalibration, PollMode, REMOVED_HOST_XSK_MODE_CODE,
@@ -26,10 +26,7 @@ fn invalid_dns_projection(text: read::Text<'_, '_>, message: &'static str) -> Pa
     .into()
 }
 
-pub(super) fn parse_section(
-    sections: &[Segment<'_, '_>],
-    diagnostics: &mut ParserDiagnostics<'_>,
-) -> Result<DatapathConfig, ParseFailure> {
+pub(super) fn parse_section(sections: &[Segment<'_, '_>]) -> Result<DatapathConfig, ParseFailure> {
     let mut config = DatapathConfig::default();
     let mut seen = [false; 12];
     let mut dns_projection_source = None;
@@ -38,8 +35,6 @@ pub(super) fn parse_section(
             if let Some(header) = read::block_header(&child) {
                 let index = match header.raw() {
                     "interface" => 2,
-                    "firewall" => 3,
-                    "nat" => 4,
                     "busy_poll" => 7,
                     "tun" => 8,
                     "host" => 9,
@@ -86,16 +81,6 @@ pub(super) fn parse_section(
                             });
                         }
                     }
-                    3 => {
-                        config.firewall = Some(super::firewall::parse_firewall(
-                            std::slice::from_ref(&child),
-                            diagnostics,
-                        )?)
-                    }
-                    4 => {
-                        config.nat =
-                            super::firewall::parse_nat(std::slice::from_ref(&child), diagnostics)?
-                    }
                     7 => config.busy_poll = Some(parse_busy_poll(&child)?),
                     8 => config.tun = Some(parse_tun(&child)?),
                     9 => config.host = Some(parse_host(&child)?),
@@ -134,10 +119,9 @@ pub(super) fn parse_section(
                     }
                     1 => {
                         config.direct = Some(match value.unquote().raw() {
-                            "core" => DirectProfile::Core,
                             "endpoint" => DirectProfile::Endpoint,
                             _ => {
-                                return Err(invalid("direct must be core or endpoint"));
+                                return Err(invalid("direct must be endpoint"));
                             }
                         })
                     }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::control::core_forward::PolicyRead;
 use std::{
     net::SocketAddr,
     os::unix::fs::MetadataExt,
@@ -52,10 +51,9 @@ with namespace('server'):
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(('198.51.100.2', 18084))
     listener.listen(2)
-    transit = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
-    transit.bind(('s0', 0))
-    transit.setsockopt(263, 23, 1) # PACKET_IGNORE_OUTGOING: the independent WAN pump is not this peer.
-for sock in (client, listener, transit, *transmit.values()):
+    cold_peer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cold_peer.bind(('198.51.100.2', 18085))
+for sock in (client, listener, cold_peer, *transmit.values()):
     sock.settimeout(8)
 os.close(home)
 
@@ -163,19 +161,6 @@ for line in sys.stdin:
         tcp(16)
         print('CONNECTED ' + label, flush=True)
     elif command == 'COLD':
-        # No cold packet exists yet; discard old unrelated traffic before its observation window.
-        transit.setblocking(False)
-        try:
-            for _ in range(4096):
-                try:
-                    transit.recvfrom(65535)
-                except BlockingIOError:
-                    break
-            else:
-                raise AssertionError('transit observer did not drain before cold send')
-        finally:
-            transit.settimeout(8)
-        transit.getsockopt(263, 6, 8) # Reset PACKET_STATISTICS at the actual window boundary.
         payload = ('cold/' + label).encode()
         send(17, struct.pack('!HHHH', port + 10, 18085, 8 + len(payload), 0) + payload, '192.0.2.2')
         print('COLD ' + label, flush=True)
@@ -219,18 +204,13 @@ for line in sys.stdin:
         connection.close()
         connection = None
         print('CLOSED ' + label, flush=True)
-    elif command == 'FORWARDED':
-        while True:
-            ip, body = receive(transit, 17, '192.0.2.2', '198.51.100.2')
-            if body[8:] == ('cold/' + label).encode():
-                break
-        assert struct.unpack('!HH', body[:4]) == (port + 10, 18085) and ip[8] == 63
-        _, drops = struct.unpack('=II', transit.getsockopt(263, 6, 8))
-        assert drops == 0, ('cold-packet observer lost wire evidence', drops)
-        print('FORWARDED ' + label, flush=True)
+    elif command == 'DELIVERED':
+        data, remote = cold_peer.recvfrom(1024)
+        assert remote[0]=='10.77.0.1' and data==('cold/'+label).encode(), (remote,data)
+        print('DELIVERED '+label, flush=True)
     elif command == 'STOP':
         assert connection is None
-        for sock in (client, listener, transit, *transmit.values()):
+        for sock in (client, listener, cold_peer, *transmit.values()):
             sock.close()
         print('STOPPED ' + label, flush=True)
         break
@@ -341,7 +321,6 @@ async fn start_runtime(
         scope_pairs: scopes,
         workers,
         inboxes,
-        core,
         memory,
         staging,
         links,
@@ -359,7 +338,7 @@ async fn start_runtime(
         PacketEndpoints::start_driven(plane, scopes, 64, dns_bind, standalone_dns_scope).await?;
     let mut realms = Vec::with_capacity(plans.len());
     let mut remote_realms = Vec::with_capacity(plans.len());
-    for (ingress, device, link, scope) in plans {
+    for (device, link, scope) in plans {
         for worker_index in 0..usize::from(workers.workers) {
             let Some(index) = drivers
                 .iter()
@@ -383,7 +362,6 @@ async fn start_runtime(
                     .expect("prepared scope realm")
                     .0,
                 members,
-                ingress,
                 device,
                 link,
                 generated,
@@ -422,15 +400,12 @@ async fn start_runtime(
         worker: None,
         inbox,
         endpoints,
-        core,
-        waiting: VecDeque::with_capacity(PENDING),
-        pending: VecDeque::with_capacity(PENDING),
         staging,
         closing: false,
         finished: false,
         pressure: Pressure::new(Instant::now()),
         diagnostics,
-        core_maintenance_checked: Instant::now(),
+        gateway_maintenance_checked: Instant::now(),
         link_check_at: Instant::now() + LINK_CHECK_INTERVAL,
         polling: AdaptivePoll::new(polling_publication, process_polling),
         polling_prefix,
@@ -466,7 +441,6 @@ async fn start_runtime(
             },
             runtime.endpoints.clone(),
             remote_inbox,
-            runtime.core.is_some(),
             runtime.polling.participant(),
             Arc::clone(&runtime.polling_budget),
             Arc::clone(&shutdown),
@@ -585,106 +559,19 @@ async fn start_runtime(
     Ok((runtime, owner))
 }
 
-struct PolicyWait<'a, R> {
-    reader: Pin<&'a mut Option<R>>,
-    timer: Pin<&'a mut Option<tokio::time::Sleep>>,
-    started: u64,
-    blocked: Option<u64>,
-    resumed: Option<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Hold {
-    Released,
-    /// The writer is held and the cold packet was just sent: its ingress may still be in
-    /// flight or in the worker handoff, so keep driving until the real reader is pending.
-    Contend,
-    /// Contention is established; stream work must neither resolve nor replace the reader.
-    Held,
-}
-
-async fn drive_until<'policy, T, R>(
+async fn drive_until<T>(
     runtime: &mut Runtime,
     owner: &mut PacketEndpointOwner,
-    policy: &mut PolicyWait<'_, R>,
-    acquire: impl Fn() -> R,
     shutdown: &crate::control::ShutdownIntent,
     event: impl Future<Output = anyhow::Result<T>>,
-    hold: Hold,
-) -> anyhow::Result<T>
-where
-    R: Future<Output = PolicyRead<'policy>>,
-{
-    tokio::pin!(event);
+) -> anyhow::Result<T> {
+    let timer = None;
     let notification = runtime.polling.notification();
-    tokio::pin!(notification);
-    let mut output = None;
-    let mut pending_reader = false;
+    tokio::pin!(event, timer, notification);
     loop {
-        let finished = match hold {
-            Hold::Released => policy.reader.is_none(),
-            Hold::Contend => false,
-            Hold::Held => true,
-        };
-        if output.is_some() && finished {
-            if hold == Hold::Held {
-                assert!(
-                    pending_reader,
-                    "the real Core reader must contend during stream work"
-                );
-                assert!(
-                    policy.reader.is_some(),
-                    "the queued reader remains pinned until writer release"
-                );
-            }
-            return Ok(output.take().unwrap());
-        }
-        if hold != Hold::Released
-            && let Some(read) = policy.reader.as_mut().as_pin_mut()
-        {
-            assert!(
-                futures::poll!(read).is_pending(),
-                "actual publication reader escaped its writer"
-            );
-            if pending_reader || hold == Hold::Held {
-                assert_eq!(policy.blocked, Some(policy.started));
-            } else {
-                policy.blocked = Some(policy.started);
-            }
-            pending_reader = true;
-        }
-        if hold == Hold::Contend && pending_reader && output.is_some() {
-            return Ok(output.take().unwrap());
-        }
-        let retained_core = runtime.waiting.len();
-        let started = std::cell::Cell::new(policy.started);
         tokio::select! {
-            result = &mut event, if output.is_none() => output = Some(result?),
-            joined = owner_step(
-                runtime,
-                owner,
-                policy.reader.as_mut(),
-                || { started.set(started.get() + 1); Some(acquire()) },
-                shutdown,
-                policy.timer.as_mut(),
-                notification.as_mut(),
-            ) => {
-                if joined?.is_some() {
-                    anyhow::bail!("real endpoint supervisor ended before capture close");
-                }
-            }
-            // A turn that acquired the reader awaits it or new device work; with the writer
-            // held and no stream traffic yet, neither arrives, so re-check from outside.
-            () = tokio::time::sleep(Duration::from_millis(1)), if hold == Hold::Contend && output.is_some() => {}
-        }
-        policy.started = started.get();
-        if policy.blocked == Some(policy.started)
-            && retained_core == 1
-            && runtime.waiting.is_empty()
-            && policy.reader.is_none()
-        {
-            assert!(hold == Hold::Released, "the real writer is still held");
-            policy.resumed = Some(policy.started);
+            result=&mut event=>return result,
+            joined=owner_step(runtime,owner,shutdown,timer.as_mut(),notification.as_mut())=>ensure!(joined?.is_none(),"real endpoint supervisor ended before capture close"),
         }
     }
 }
@@ -711,8 +598,8 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         let mut config = honk_config::parser::parse_dae_config(
             "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n\
              dns { bind: '' }\n\
-             datapath { backend: xdp\n direct: core\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }\n\
-             routing { dport(18084) -> packet-proof\n fallback: direct }",
+             datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }\n\
+             routing { dport(18084,18085) -> packet-proof\n fallback: block }",
         )?;
         config.datapath.as_mut().unwrap().workers = Some(workers);
         config.ensure_builtin_nodes();
@@ -750,22 +637,10 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         let shutdown = plane.shutdown_intent();
         let (mut runtime, mut owner) =
             start_runtime(plane, &config, &artifacts, admission, pname_support, false).await?;
-        let authority = runtime.core.as_ref().unwrap().authority();
-        let acquire = || authority.read_policy();
-        let reader = None;
-        let timer = None;
-        tokio::pin!(reader, timer);
-        {
-        let mut policy = PolicyWait {
-            reader: reader.as_mut(),
-            timer: timer.as_mut(),
-            started: 0,
-            blocked: None,
-            resumed: None,
-        };
+        let timer=None;tokio::pin!(timer);
         for (label, port) in [("router", 41084), ("config", 41085)] {
             peer.command("CONNECT", label).await?;
-            drive_until(&mut runtime, &mut owner, &mut policy, &acquire, &shutdown, peer.expect(&format!("CONNECTED {label}")), Hold::Released).await?;
+            drive_until(&mut runtime, &mut owner, &shutdown, peer.expect(&format!("CONNECTED {label}"))).await?;
             let client = SocketAddr::from(([192, 0, 2, 99], port));
             let destination = SocketAddr::from(([198, 51, 100, 2], 18084));
             let mut retained_owners = runtime
@@ -800,25 +675,8 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
             };
             let router_writer = if label == "router" { Some(router.write().await) } else { None };
             let config_writer = if label == "config" { Some(publication.write().await) } else { None };
-            let cold = async {
-                peer.command("COLD", label).await?;
-                peer.expect(&format!("COLD {label}")).await
-            };
-            tokio::time::timeout(
-                Duration::from_secs(8),
-                drive_until(&mut runtime, &mut owner, &mut policy, &acquire, &shutdown, cold, Hold::Contend),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "the cold Core packet never reached the held policy reader: waiting={} pending={} reader={} pressure={:?}",
-                    runtime.waiting.len(),
-                    runtime.pending.len(),
-                    policy.reader.is_some(),
-                    runtime.pressure.counters,
-                )
-            })??;
-            let queued = policy.blocked.expect("the publication writer queued a real reader");
+            peer.command("COLD",label).await?;
+            drive_until(&mut runtime,&mut owner,&shutdown,peer.expect(&format!("COLD {label}"))).await?;
             let active = async {
                 let waits_before = control.driver_timer_waits();
                 peer.command("APP", label).await?;
@@ -836,18 +694,11 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
                 peer.command("CLOSE", label).await?;
                 peer.expect(&format!("CLOSED {label}")).await
             };
-            drive_until(&mut runtime, &mut owner, &mut policy, &acquire, &shutdown, active, Hold::Held).await?;
-            assert_eq!(runtime.waiting.len(), 1, "the captured cold Core packet remains behind publication while the stream finishes");
-            assert_eq!(policy.started, queued);
-            assert!(policy.reader.is_some());
-            assert_ne!(policy.resumed, Some(queued));
+            drive_until(&mut runtime, &mut owner, &shutdown, active).await?;
             drop((router_writer, config_writer));
-            peer.command("FORWARDED", label).await?;
-            drive_until(&mut runtime, &mut owner, &mut policy, &acquire, &shutdown, peer.expect(&format!("FORWARDED {label}")), Hold::Released).await?;
-            assert_eq!(policy.resumed, Some(queued), "the original queued acquisition completed after writer release, not a replacement reader");
+            peer.command("DELIVERED", label).await?;
+            drive_until(&mut runtime, &mut owner, &shutdown, peer.expect(&format!("DELIVERED {label}"))).await?;
         }
-        }
-        reader.set(None);
         timer.set(None);
         runtime.close_capture(&backend).await?;
         let wakeups = |runtime: &Runtime| runtime.devices.iter().flat_map(|device| &device.queues).map(|queue| {
@@ -862,7 +713,7 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         tokio::pin!(notification);
         let (_plane, result) = join_endpoints(
             &mut owner,
-            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), false, notification.as_mut()),
+            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), notification.as_mut()),
             Instant::now(),
             &mut warned,
         ).await??;
@@ -886,7 +737,7 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         }
         backend.write().await.cleanup().await?;
         runtime.finished = true;
-        println!("real AF_XDP Endpoint app bytes, identical timer retransmission, close and Core publication recovery: router/config PASS");
+        println!("real AF_XDP Endpoint app bytes, identical timer retransmission, close and post-publication Endpoint delivery: router/config PASS");
         Ok::<(), anyhow::Error>(())
     }).await;
     if !result.as_ref().is_ok_and(|result| result.is_ok()) {

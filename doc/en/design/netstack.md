@@ -15,7 +15,7 @@ flowchart LR
 
 - `honk-netstack` depends only on `blake3` and `thiserror`, is `publish = false`, and forbids `unsafe`. Outbound, datapath and core depend on it; it knows nothing about nodes, Tokio or sockets. `smoltcp` is a pinned development-only baseline.
 - It never reads a clock, an environment variable or a configuration file. The caller supplies `Instant`s, the interface addresses and MTU, a 32-byte private secret and the memory limits (`Config`). Defaults: MTU 1420, 4096 flows, 256 MiB memory, 8 MiB receive and 6 MiB send buffer per flow, `Mode::Endpoint`; the transparent-mode fields are listed under [Configuration and counters](#configuration-and-counters).
-- `wire` exposes IPv4/IPv6/TCP/UDP/ICMP codecs and checksums. `transit` narrowly exposes the existing funded reassembler and suppressed/rate-limited ICMP generator for routers; it never creates a TCP or UDP endpoint.
+- `wire` exposes IPv4/IPv6/TCP/UDP/ICMP codecs and checksums.
 
 ## Programming model
 
@@ -66,7 +66,7 @@ Each flow exposes the minimum of its RTO/persist, delayed-ACK, tail-loss-probe, 
 - In Endpoint mode a packet for an address that is not the configured local address of its family is `NotForUs`. A family without a local address cannot be used at all (`NoLocalAddress`). Transparent mode accepts any unicast destination instead (see [Scope and addressing](#scope-and-addressing)).
 - Drop reasons are counted per reason in `StackStats`: `Malformed`, `Checksum`, `Fragment`, `NotForUs`, `NoFlow`, `Unsupported`, and in transparent mode `HalfOpen` and `Capacity`. (`Stale` is defined but never produced.)
 - **Ordinary receive verifies checksums in both modes** (IPv4 header, TCP, UDP, ICMP) before changing flow state. IPv4 UDP checksum zero means none; IPv6 UDP zero is invalid on the verification path. Only transparent `receive_reported` can trust the driver's TCP/UDP `Csum::Valid`/`Partial`; IPv4 headers, ICMP and reassembled datagrams are still verified. Endpoint mode rejects such metadata, so WireGuard always verifies its inner packets: it authenticates the tunnel peer, not the sender's inner checksum. Full transmit output copies the payload and then computes its checksum using native-endian accumulation lanes; offloaded output carries a partial checksum instead (see [Checksum trust](#checksum-trust)).
-- UDP verification uses its declared length, which may be shorter than the IP payload. Trailing IP bytes are not UDP data or part of its checksum; Core forwarding preserves those IP bytes. Contiguous and scatter/gather validation use the same boundary.
+- UDP verification uses its declared length, which may be shorter than the IP payload. Trailing IP bytes are not UDP data or part of its checksum. Contiguous and scatter/gather validation use the same boundary.
 - **ICMP is consumed in both modes and emitted only in transparent mode.** A packet-too-big (RFC 1191/8201) or destination-unreachable message is honored only for a TCP flow of the message's own address family whose quoted sequence is inside the outstanding window; PTB lowers the flow's path MTU (never raises it) and makes every now-oversize segment sendable again, including one already retransmitted at the old size, unreachable on a `SYN_SENT` flow fails the connect with `Unreachable`. Legacy PTB without an MTU uses the RFC 1191 plateau table. ICMP echo and all other ICMP are ignored. In Endpoint mode the stack never generates ICMP; generation is described in [ICMP generation](#icmp-generation).
 - **UDP in Endpoint mode** has no receive queue and no send queue. A datagram for an unbound port is `NoFlow` (no ICMP error). `udp_send` serializes directly into the caller's buffer as one IP packet; a datagram larger than the MTU is `TooLarge`. Transparent UDP is stateless and is described in [Transparent UDP](#transparent-udp).
 
@@ -153,8 +153,8 @@ Each physical XDP logical ingress uses one `PacketRealm` with one or two indepen
 Queues belong permanently to `queue_id % workers`. With two owners and one physical member, new TCP flows prefer the receiving queue. A queue change does not move a live flow, its `TIME_WAIT` state or its exported output: the scalar path checks for the retained owner before passing the packet to either Stack. Concurrent dispatches of one tuple share a bounded, temporary claim. Multi-member realms still hash the TCP tuple; UDP hashes the canonical client IP and source port. The same client socket keeps one worker across destinations. Peer, DNS and UDP source identity
 remain realm-scoped, while application, retirement and CQ retain the exact owner
 and FlowId. Cross-worker handoff has 64 funded cells overall and 32 queued entries
-per destination; borrowed RX never escapes its callback. Core and Host coordination
-stay on worker 0. Drain acknowledgements identify the epoch observed before the
+per destination; borrowed RX never escapes its callback. Host coordination
+stays on worker 0. Drain acknowledgements identify the epoch observed before the
 pass, not a later barrier.
 
 Physical Endpoint RX can process up to the queue's remaining allowance (at most 32 packets) under one scope lock. Each established TCP packet still goes through header and checksum validation, source admission and the Stack's verdict for its original FlowId. For a pinned peer with the same complete return path and ingress timestamp, the first validated packet updates `last_seen = max(last_seen, ingress_at)`. Repeating that update with the same timestamp gives the same result. Each subsequent validated source checks the peer authority's revision before reusing the observation. Path or conflict changes force a locked recheck, and revision saturation makes every check take the lock. No path is written back at batch end, so a later member or VLAN priority update survives.
@@ -166,10 +166,9 @@ Both workers preserve each packet’s original ingress time. Worker 0 samples th
 Reassembly keeps a local nonwrapping incarnation through completion and timeout
 output. Its earliest input time controls the original fragment deadline and return
 snapshot; the latest actual fragment input time starts complete-datagram protocol
-processing and the existing two-second Core route wait. Queue service never restarts
-either deadline. Realm-wide half-open, UDP and ICMP limits remain shared. Flow slots, Stack memory and waiters are split between the owners. Control and bulk output windows use the capture-budget rule below.
+processing. Queue service does not restart the fragment deadline. Realm-wide half-open, UDP and ICMP limits remain shared. Flow slots, Stack memory and waiters are split between the owners. Control and bulk output windows use the capture-budget rule below.
 
-The XDP owner arms readiness before rechecking device and output state, then waits for the earliest actual obligation computed after service. Unreturned CQ, delayed TX-consumer visibility and unread/incomplete RX retain a conditional 1ms retry; posted FILL alone does not. Metadata-required devices retain their one-second failure monitor, and retained Core/firewall history keeps bounded maintenance. A blocked scope keeps its existing 100ms shared-budget fallback, armed until serviced rather than postponed by unrelated polls. Shutdown intent wakes capture before blocked command processing completes. This does not promise zero whole-process wakeups.
+The XDP owner arms readiness before rechecking device and output state, then waits for the earliest actual obligation computed after service. Unreturned CQ, delayed TX-consumer visibility and unread/incomplete RX retain a conditional 1ms retry; posted FILL alone does not. Metadata-required devices retain their one-second failure monitor. A blocked scope keeps its existing 100ms shared-budget fallback, armed until serviced rather than postponed by unrelated polls. Shutdown intent wakes capture before blocked command processing completes. This does not promise zero whole-process wakeups.
 
 Within a synchronous AF_XDP TX batch, the Port stages complete packets and publishes their descriptor prefix before the final NEED_WAKEUP checks. Ring and ownership observations, explicit kicks and CQ processing also publish the prefix. Standalone sends publish and kick immediately. Work and kick errors remain independent. Unwind publishes only the completed prefix and closes admission without wakeup I/O. Its owners stay retained through real CQ completion.
 
@@ -209,7 +208,7 @@ XDP sizes each physical Port at startup. A device qualifies for single-frame TX 
 
 For a single-member, two-owner realm with a base of 256 bulk frames, startup first funds 128 bulk and 16 control frames per owner. Before admission opens, both windows may grow to 256 bulk and 32 control frames each if the shared budget can fund the extra frames, both ledgers and the peak array storage. Otherwise both keep the smaller windows. Neither path increases the Stack memory or flow limit.
 
-The larger RX tier requires a `direct: endpoint` gateway with one physical member, one logical realm, forced ZeroCopy (not Auto), and 1–8 queues. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. This is a startup screen, not an 8 MiB UMEM allocation: each Port reserves its actual UMEM, metadata and rings separately. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC rings and the 32-output class/realm turn limit are unchanged. A sole single-frame scope's 256 bulk owners leave 224 Port bulk frames; other realms and Core output can use that headroom. No throughput or fairness guarantee follows.
+The larger RX tier requires a `direct: endpoint` gateway with one physical member, one logical realm, forced ZeroCopy (not Auto), and 1–8 queues. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. This is a startup screen, not an 8 MiB UMEM allocation: each Port reserves its actual UMEM, metadata and rings separately. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC rings and the 32-output class/realm turn limit are unchanged. A sole single-frame scope's 256 bulk owners leave 224 Port bulk frames; other realms can use that headroom. No throughput or fairness guarantee follows.
 
 The larger optimized Port and scope reservations reduce startup headroom for many selected queues/realms under the 384 MiB budget. Successfully mapped UMEM remains charged until process exit, including after a later startup failure, and also counts against the unchanged 512 MiB process-wide retained-UMEM ceiling. Restarting capture in the same process does not reclaim it.
 
@@ -291,205 +290,6 @@ UMEM mappings and their budget charges remain retained until process exit.
 Neither socket close nor empty rings prove deferred pool release or DMA quiescence;
 this is not a production release fence or a zero-resident in-process close.
 Hardware zero-copy, full X0 acceptance, TC A/B, multi-queue and SG/offload require separate execution evidence.
-
-### Explicit routed-only CoreForward
-
-`honk-datapath::forward::CoreForward` is a safe, sans-I/O transit owner, not
-`Stack::receive` or a Direct socket relay. `honk-core::control::core_forward::RoutedCore`
-joins it to the canonical Router and the existing router/config publication barrier.
-The routed-only fixture selects `execution: "routed-only"` and `nat: false`; the
-daemon selects `MixedEndpoints` and may enable the separately compiled firewall/NAT.
-Required kernel firewall/qdisc processing and skb classification remain unsupported requirements. Routed-only policy uses `dial_mode: ip` and unmarked
-`direct`/`block` actions. Incompatible reloads preserve the previous generation.
-
-`ControlPlane::core_forward_policy(Execution)` returns a narrow registered
-`RoutingAuthority` before `PacketEndpoints` consumes the plane; both retain the
-same published router/config, never separate policy owners. The explicit
-`MixedEndpoints` profile requires IP-mode policy and rejects process-name, MAC and
-mark dependencies. Domain predicates consume only learned DNS facts from the exact
-registered non-HOST ingress scope, never HOST facts or a synthesized hostname.
-Its ordinary final Direct action is Core transit; non-must DNS53 and group actions
-return the original funded packet to Endpoint, while Block remains terminal.
-Routed-only embeddings have no packet fact scope and reject domain predicates at registration and reload;
-sniff-dependent execution requires Endpoint rather than a hidden Core-to-relay fallback.
-
-Core and Endpoint share the existing Rule/Global/Direct mode override, including
-typed native targets and final must/Block precedence. A Core `PolicyGeneration`
-captures both routing generation and the nonwrapping mode revision; submission
-holds the router/config/mode readers through the actual writer. A mode ABA change
-cannot revive queued output, and rejected output is disposed without replay.
-
-`RoutingAuthority::read_policy` supplies the real router/config guards. The XDP owner keeps a pending acquisition beside device, timer, shutdown and supervisor service, then resolves a bounded Core turn synchronously under those guards. A foreign registration's reader is refused; no scope mutex crosses an await.
-
-Scoped fact lookup retains a nonwrapping scope revision and its original expiry. Same-generation withdrawal, owner replacement, expiry or a shorter TTL can invalidate prepared work even when its bitmap is unchanged. Cached forwarding serializes fact lookup through its actual writer; prepared output rechecks its stamp under the same fact mutex through publication, and Endpoint handoff rechecks before committing its decision. Stale prepared work is not replayed or authorized by a later TTL extension.
-
-Ordinary Global decisions on the borrowed cached path return Cold rather than
-inventing an Endpoint handoff without owning its decision. An existing unbound
-Core transport keeps its execution owner across traffic-class changes and exact
-registered reverse ingress, but that retention never overrides a current Block.
-Firewall bindings retain their independent security/address authority. Route/mode
-changes do not replay admitted transit bytes through a fresh Stack.
-
-`Decision::Endpoint` carries an accounted `EndpointAdmission` containing the
-actual routed action, config, group/runtime handles and effective mode decision.
-The capture consumer passes it to `PacketEndpoints::receive_admitted_with_source`.
-UDP queues that same authority with its datagram. TCP binds it under the scope
-mutex to the new `FlowId` returned by `Stack::receive_reported`, before
-output wakes; retransmits retain the original authority and `poll_accept` only
-transfers its exact stored incarnation. Delayed dispatch does not reroute under a
-new config or reapply a newer mode. Pending snapshots retain budget charges until
-consumption or exact flow disposal; there is no cross-call last-packet snapshot.
-
-The capture consumer checks `PacketEndpoints::retains(scope, source, destination,
-protocol)` before selecting Core, including on completed reassembly. This is
-read-only classification, not checksum validation. Existing Stack TCP tuples,
-TIME_WAIT, flow-owned controls and queued/exported packet-runtime outputs retain
-Endpoint execution. ICMP errors are classified by their quoted TCP owner before
-Core selection; Stack still validates checksum, family and outstanding sequence.
-Ordinary non-53 UDP reserves its Initializing owner before publishing on a separate
-bounded initializer channel. Runtime-mutating commands drain cancelled leases from
-that channel while awaiting reload; unrelated TCP and DNS work retain their FIFO.
-Initializing, Ready and Retiring entries retain their scoped tuple, so mode changes
-cannot create a second Core owner.
-
-Controller DNS53 remains per-query, not a transport flow: each queued/admitted
-query retains its captured decision while a later must/direct query may select
-Core. Raw/group/must DNS53 that actually reserves a UDP transport instead uses
-that pool entry's normal retained ownership. Controller queries are not collapsed
-into one transport lease or represented by another conntrack table.
-
-Reply-path retention also includes pending DNS work, shared-source receiver tails,
-Stack controls/fragments and queued/exported output. The source callback may inspect
-pending CPU output under its existing scope mutex; it must not re-enter that scope.
-Exported packets snapshot their complete VLAN TCI rather than rereading a later peer
-priority. Normal command replies remain real outcomes; fatal device failure closes
-external acknowledgements independently of retained in-flight work and CQ resources.
-Losing an accepted reload's supervisor handoff remains fail-closed, not successful
-HTTP request cancellation or a reason to silently replay configuration work.
-
-
-One Core owner covers the namespace/routing domain and all registered logical
-ingresses. All queues of one logical ingress share its existing reassembler;
-input identity retains actual logical ifindex and attachment rather than just a
-shared ScopeId. The flow directory and memory budget are shared across inputs.
-`Packet::rewrite` retains funded storage and forbids submission after a failed
-translation/checksum validation. It refreshes tuple metadata only on success.
-
-The cached path accepts borrowed `wire::PacketView` segments and uses the shared
-IP/transport codecs and streaming checksum. Only bounded headers are staged.
-`ForwardView` and owned `ForwardPacket` share one writer: the adapter reserves the
-entire TX chain first, then `write_next_segments` copies directly into those
-segments, including caller-supplied L2 framing. A borrowed-path CQ lease retains
-the slow-flow owner without allocating a full staging Packet. Cold FIB waits or
-fragment storage may retain a funded copy; no hot-path convenience linearization
-or second reassembler is introduced. The frozen example below remains untagged
-IPv4; SG device evidence belongs to the full-XDP consumer, not this fixture.
-
-Ingress carries separate scope, actual socket namespace cookie, logical ifindex,
-attachment identity and mark provenance. Unknown marks are refused, not converted
-to zero. `BeforeSkb` explicitly selects a deployment with no required skb classifiers.
-The namespace-bound provider subscribes before bounded route/rule/link/address/
-neighbor/nexthop/netconf dumps. It sends real input `RTM_GETROUTE` requests with
-`RTA_IIF`, source/destination, TOS, protocol, ports and the proven mark, leaving
-transit UID absent. The kernel executes RPDB; no rules are mirrored. Link MTU,
-kernel forwarding permission and usable neighbor MACs come from kernel replies;
-missing neighbors request native ARP/ND through `NTF_USE`, never a fabricated MAC.
-Notifications invalidate all route leases. Interrupted baseline dumps retry within three synchronization rounds; ENOBUFS, truncated/malformed messages, late replies or synchronization-bound exhaustion close the provider. A one-second lease horizon also forces resynchronization; no indefinite
-authorization cache exists. Cold misses perform bounded synchronous work and must
-run on a dedicated owner, not the packet hot path. Submission rechecks the provider
-and policy generation under the existing publication readers.
-Multicast notifications are identified by `NETLINK_PKTINFO` rather than a zero
-sequence number. Valid blackhole results drop only their packet, as do routes through
-an unavailable logical link and encapsulated or multipath execution that Core cannot
-perform; these refusals do not desynchronize the provider. A lost route lease
-retries or suppresses only the dependent work. Duplicate IPv6 preferred-source
-attributes are accepted only when they agree. Address epochs are independent of
-route/neighbor refresh, so routine resynchronization does not revoke MASQUERADE.
-
-
-Both IP families validate packet/transport checksums before flow admission, reuse
-the funded reassembler, preserve original TCP/UDP/ICMP bytes and decrement TTL/hop
-limit exactly once in the materialized output. IPv4 without DF is fragmented for
-the egress MTU; IPv4 DF and ordinary IPv6 produce fragmentation-needed/PTB.
-Completed IPv6 reassembly retains its original fragment ID and maximum received
-fragment size. If that maximum fits the egress, Core restores aligned fragments,
-using the Linux minimum-1280 target capped by egress MTU; otherwise it emits PTB.
-Unfragmented IPv6 never acquires fragmentation provenance.
-TTL errors use code 0, while exposed reassembly-timeout quotes use code 1. ICMP uses a real local
-router address, shared suppression/rate limits and a separate native local-output
-route query. LocalInput is distinct and dropped by the example. Core TCP execution
-is retained for 7440 seconds idle, UDP for 120 seconds, other traffic for 60 seconds,
-and longer while output leases remain. Unverified FIN/RST cannot shorten that
-protection. An expired non-SYN TCP packet cannot create a fresh Endpoint or a forged
-reverse reset; a fresh initial SYN may create a new incarnation. FIB changes never
-promote Core owners to native forwarding. Queued packets have a two-second deadline.
-Lookup and claim check the same idle horizon before refreshing an unleased entry; slower physical maintenance cannot keep an expired execution owner authoritative. Actual retained output continues to preserve its original owner.
-
-Route authority and MTU are available before forward-neighbor resolution, so a
-known hop-limit or oversized-packet error does not wait for that unused neighbor.
-Generated errors still require their own local-output route and return neighbor,
-with a same-family transit-unicast `RTA_PREFSRC` from the synchronized local-address
-snapshot. Invalid or absent source proof suppresses only that error. Input FIB
-prohibit can authorize AdminProhibited, but LocalInput/blackhole do not grant
-forwarding authority. TCP RST and ICMP errors cannot trigger another refusal.
-
-The device timer drains `poll_reassembly_error(now, out)` using funded control
-storage of at least 1280 bytes. It returns `GeneratedError` with the real return
-route, policy generation and emitted length; keep that owner through CQ or
-explicit local disposal, not merely until submission. Exported timeout quotes
-retain only matching scoped NAT/native-history domains, never a global reclamation
-freeze. One unresolved neighbor quote can wait two seconds on its original deadline;
-up to 64 suppressed/denied quotes retire per call. A firewall-enabled timeout requires
-actual quoted ports, a trusted
-ingress role and an original-chain Allow; a truncated quote never creates or
-refreshes conntrack state. Input unicast/source FIB proof precedes the separate
-local-output return lookup. Core quotes retain up to 20 **contiguous** upper-layer
-bytes so TCP RST flags are known; holes are never quoted as zeroes, and missing
-flags suppress the error. Ordinary Stack timeout quotes remain eight bytes.
-
-Core execution rejects router-processed IPv4 options, unsupported IPv6 extension
-semantics, nonzero IPv6 flow labels, bridge/VRF/bond execution and route encapsulation.
-These checks run after disposition but before FIB/NAT/Reject work; Endpoint does not
-inherit Core-only restrictions. Linux 6.12's [IPv6 getroute implementation](https://github.com/torvalds/linux/blob/v6.12/net/ipv6/route.c#L6030-L6095)
-cannot represent a nonzero input flow label, so Core never queries a different flow.
-Plain Ethernet and up to two configured 802.1Q/802.1ad VLAN layers retain logical
-iif and physical egress separately. Unsupported VLAN QoS/binding semantics and
-unrecoverable RX stripping fail admission. The narrow example remains untagged;
-the daemon is the general device consumer, not evidence of X1 or DMA release.
-
-#### Isolated-VM smoke entry (not executed here)
-
-Build `cargo build -p honk-core --example xsk_core_forward` and run the resulting
-binary **only in a fresh network namespace in the provisioned virtme guest** as
-`xsk_core_forward run.json`. The external supervisor owns a client–DUT–server
-topology, addresses, forwarding sysctls, routes, two single-RX-queue veths named
-`dut0`/`dut1`, and both independent TCP/UDP peers. Use MTU 1500, untagged Ethernet,
-no required firewall/qdisc/NAT semantics, and ordinary unmarked input routes.
-It must retain duplicate FDs for both emitted `attached` links before sending the
-plain line `armed`. Only `ready` permits peer traffic. Stop both generators before
-`close`; require `closed`, CQ counts drained and end-to-end peer evidence before
-`exit`. On failure, stop peers before releasing the retained links or destroying
-the namespace. UMEM remains charged until process exit, as for `xsk_endpoint`.
-
-The strict JSON supplies `requirements` (all six fields above), `policy` (a dae
-file), `root_netns_inode` (the supervisor's root namespace), `devices` (exactly two
-objects with `ifname`, `ifindex`, six-byte integer arrays `mac`/`peer_mac`),
-`client`/`service` (`IPv4:port`), `protocol` (`tcp` or `udp`), and `budget_bytes`
-(for example 67108864). The consumer uses real XSK RX/TX and the native FIB in
-both directions; MockEbpfBackend only avoids starting the unrelated TC relay.
-
-Required evidence: independent payload exchange and preserved tuple, one TTL
-decrement, correct Ethernet next-hop, TTL=1 ICMP, smaller egress MTU with DF on/off,
-empty-neighbor ARP resolution, route/rule/link/address/MTU/neighbor changes while
-output is queued, unsupported deployment rejection, previous-generation retention
-on incompatible reload, and fail-closed receive-loss/dump/late-response injection.
-Pure regressions are `cargo test -p honk-datapath --test forward`; also run
-`cargo test -p honk-core core_forward`, `cargo test -p honk-core netlink::fib`,
-`cargo test -p honk-netstack`, `just outbound-ci`, and the isolated real-kernel gate.
-The fixture's IPv4-only capture does not verify IPv6 device ingress/egress.
-
-
-
 
 ## Transparent termination
 

@@ -460,7 +460,7 @@ global {
 }
 datapath {
     backend: xdp
-    direct: core
+    direct: endpoint
     interface {
         lan0: lan
         wan0: wan
@@ -468,15 +468,12 @@ datapath {
 }
 ```
 
-`direct` 必须显式选择 `core`（最终 Direct 数据包由 CoreForward 转发）或
-`endpoint`（Direct TCP 终止后中继）。防火墙/NAT 仍仅限 `direct: core`。
+`direct` 必须显式设为 `endpoint`；Direct TCP/UDP 终止后由新套接字中继。 旧配置见[路由器迁移说明](../../migration/zh/xdp-core.md)。
 
 接口角色是可信的 LAN/WAN 入站分区，不是执行方式；必须绑定发现的全部 RX 队列。
 XDP 不可同时配置
 `global.lan_interface` 或 `global.wan_interface`。
-后端、Direct 方式、有效 AF_XDP 绑定模式及接口/分区变更需要重启；受支持的
-防火墙/NAT 规则沿用事务式发布。未知字段及不支持的非零标记续送请求会被拒绝，
-不会被静默忽略。
+后端、有效绑定模式及接口/角色变更需重启。未知字段和不支持的标记续送请求会被拒绝。
 物理接口声明为 `名称: lan` 或 `名称: wan`。XDP Endpoint 还可用 `名称: l3_lan`
 声明[辅助 IP 接口](#辅助-l3-lan)。接口条目不接受子块，包括空子块。
 
@@ -484,7 +481,7 @@ XDP 不可同时配置
 
 `datapath.workers` 是仅限 XDP 的整数，只接受 `1`（默认）或 `2`，修改需要重启。
 双 worker 要求至少两个真实物理队列 owner，且有效 cpuset 至少有两个 CPU。
-每个 worker 在 OS 线程上独占其队列和 Stack 分片；Host 与 Core 协调仍在
+每个 worker 在 OS 线程上独占其队列和 Stack 分片；Host 协调仍在
 worker 0。逻辑 realm、DNS/UDP source 所有权及内存/流总上限不会翻倍。
 两个 worker 共享原有单个可选 Busy grant；校准包含双方队列/CPU context，
 旧单 owner 的校准证据不能使新配置获得资格。
@@ -494,9 +491,7 @@ worker 0。逻辑 realm、DNS/UDP source 所有权及内存/流总上限不会�
 `xsk_mode: copy`。否则，不支持 ZeroCopy 会拒绝启动，不会静默降级。省略
 `datapath` 的配置仍使用 TC，不受影响。
 
-Core Direct 要求 `dial_mode: ip`；域名谓词使用 packet 入口 scope 内学到的事实。物理入口提供源 MAC，但没有经认证的进程事实。未启用 Host 时 pname 使用 Missing 语义，并通过现有 `pname_routing` 报告降级；路由器本机发起的流留在内核。Endpoint 接受带地址的以太网和 bond 接口，启动时检查所有默认路由不能从捕获口输出；运行期由操作者保持。物理 link 由 FD 持有，进程退出时 detach；honk 修改的 VLAN RX stripping 位在正常停止或启动失败时恢复，SIGKILL 后保持关闭。参阅[完整 XDP 启动与限制](../design/datapath.md)。
-
-Core 的输入上下文 FIB 契约拒绝非零 IPv6 flow label 及无法保持语义的路由器扩展头/options；Endpoint 支持 IPv6 不证明 Core 对这些组合具有等价授权。
+域名谓词使用 packet 入口 scope 内学到的事实。物理入口提供源 MAC，但没有经认证的进程事实。未启用 Host 时 pname 使用 Missing 语义，并通过现有 `pname_routing` 报告降级；路由器本机发起的流留在内核。Endpoint 接受带地址的以太网和 bond 接口，启动时检查所有默认路由不能从捕获口输出；运行期由操作者保持。物理 link 由 FD 持有，进程退出时 detach；honk 修改的 VLAN RX stripping 位在正常停止或启动失败时恢复，SIGKILL 后保持关闭。参阅[完整 XDP 启动与限制](../design/datapath.md)。
 
 ### 辅助 L3 LAN
 
@@ -514,7 +509,7 @@ datapath {
 至少配置一个物理 XDP `lan` 或 `wan` 后，可额外声明最多八个名称不同的
 `l3_lan`。辅助口不算物理 worker 或 RX 队列。按实际链路判断：只接收裸 IP
 设备（`ARPHRD_NONE`），MTU 至少 1280，且不得作为默认路由的出口。以太网、
-PPP、GRE 不会因接口名而获准。TC、TUN 和 Core Direct 不能与该角色组合。Host 出口必须与该接口分开。物理口 XDP 准入失败不会降级成 TCX。
+PPP、GRE 不会因接口名而获准。TC 和 TUN 不能与该角色组合。Host 出口必须与该接口分开。物理口 XDP 准入失败不会降级成 TCX。
 
 尚不存在的辅助口可进入 `waiting_link`；启动时已存在却不合规的接口会拒绝
 启动。在役绑定使用 TCX ingress 与专有、无地址、非持久的 `honk-l3-<n>` TUN。
@@ -528,7 +523,7 @@ PPP、GRE 不会因接口名而获准。TC、TUN 和 Core Direct 不能与该角
 `datapath.dns_projection` 是可选布尔值，仅适用于 `backend: xdp`、
 `direct: endpoint` 且至少有一个 `lan`、`l3_lan` 或 Host 出口的配置。省略或显式写
 `true` 都会启用 DNS 投影，写 `false` 可关闭。有效值变更需要重启。TC、
-TUN、XDP Core 和没有合格接口的 XDP Endpoint 必须省略该字段，显式写任一
+TUN 和没有合格接口的 XDP Endpoint 必须省略该字段，显式写任一
 布尔值均会被拒绝。跨合并分段或 include 重复声明，以及结构化输入中的显式
 `null` 也会被拒绝。
 
@@ -606,11 +601,7 @@ routing {
 | `host_facts` | 可选严格布尔值，默认 `false`。`true` 要求 `queues: 1`、`ebpf` 构建与真实来源捕获。变更需重启。 |
 | `capture { ... }` | 必填，1–64 条已配置地址族内的规范 CIDR 网络。拒绝 host bits 及互相包含的冗余前缀；排序并去重。仅接受裸前缀，不接受键值条目或嵌套块。 |
 
-TUN 必须恰有一个 `tun` 块；TC/XDP 拒绝该块。TUN 拒绝 `interface`、
-`xsk_mode`、显式 `poll_mode`、`dns_projection`、`busy_poll`、`firewall`、
-非空 `nat` 及 `direct: core`。未知字段以及
-合并 sections/includes 后重复的标量/块均拒绝；结构化输入使用同一校验。
-这是新增的显式选择，既有配置不改变含义，无须 TUN 迁移。
+TUN 必须恰有一个 `tun` 块；TC/XDP 拒绝该块。TUN 不接受 XDP 接口、绑定或轮询设置。结构化输入、合并段及 include 同样执行严格校验。
 
 要求 Linux、`/dev/net/tun`、创建/配置 TUN 和应用 `SO_MARK` 的权限，不能传
 `--mock-ebpf`。必须显式关闭 NFQUEUE，并保持 `global.lan_interface`/

@@ -716,38 +716,32 @@ if [[ -n ${HONK_XDP_CORE_TEST_BIN:-} ]]; then
     ip -n dut -6 route replace fd00:1::2/128 dev dut0 src fd00:77::1
     ip -n dut route replace 192.0.2.99/32 dev dut0 src 203.0.113.1
     ip -n dut -6 route replace fd00:1::99/128 dev dut0 src fd00:77::1
-    ip -n dut route replace prohibit 198.51.100.98/32
-    ip -n dut -6 route replace prohibit fd00:2::98/128
     driven_test=xdp::tests::driven_kernel::policy_publication_keeps_real_endpoint_app_timer_and_close_owned
     multiqueue_test=xdp::tests::driven_kernel::two_worker_publication_keeps_real_endpoint_app_timer_and_close_owned
     adaptive_test=xdp::tests::driven_kernel::adaptive::actual_owner_clock_budget_fairness_and_live_features
     detach_test=xdp::tests::driven_kernel::gateway::gateway_close_detaches_links_after_backend_unregister_timeout
     full_gateway_test=xdp::gateway::policy::tests::kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets
+    cq_test=xdp::tests::driven_kernel::gateway::udp_slots_resume_only_after_real_cq
     for test in \
-        control::core_forward::tests::firewall_capacity_refusal_keeps_packet_owner_alive \
-        control::core_forward::tests::unresolved_forward_neighbor_does_not_delay_transit_errors \
-        control::core_forward::tests::generated_reassembly_error_keeps_scoped_nat_and_funding_through_completion \
-        control::core_forward::tests::plain_output_history_survives_first_nat_enable_and_cq_owners \
-        control::core_forward::tests::unbound_native_quote_cannot_authorize_a_reused_nat_identity \
-        "$full_gateway_test" "$detach_test" "$driven_test" "$multiqueue_test" "$adaptive_test"; do
+        "$cq_test" "$full_gateway_test" "$detach_test" "$driven_test" "$multiqueue_test" "$adaptive_test"; do
         [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
     done
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$full_gateway_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/gateway-full-program.log"
+    mkdir "$work/udp-slot-cq"
+    ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/udp-slot-cq" "$HONK_XDP_CORE_TEST_BIN" "$cq_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/udp-slot-cq/result.log"
     mkdir "$work/detach-timeout"
     ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/detach-timeout" "$HONK_XDP_CORE_TEST_BIN" "$detach_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/detach-timeout/result.log"
-    for name in quiet_gateway_detects_revoked_link quiet_core_detects_revoked_link_with_a_blocked_reader; do
-        test="xdp::tests::driven_kernel::gateway::$name"
-        [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
-        mkdir "$work/$name"
-        timeout -k 5 40 ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/$name" "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/$name/result.log"
-    done
+    name=quiet_gateway_detects_revoked_link
+    test="xdp::tests::driven_kernel::gateway::$name"
+    [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
+    mkdir "$work/$name"
+    timeout -k 5 40 ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/$name" "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/$name/result.log"
     retention_test=xdp::tests::retention::gateway_hold_retains_real_queued_exported_and_cq_output
     [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$retention_test" --exact --list --format terse) == "$retention_test: test" ]] || fail "missing Core retention regression: $retention_test"
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$retention_test" --exact --test-threads=1 --nocapture | tee "$work/gateway-retention.log"
     zone_test=xdp::gateway::zones::tests::kernel_gateway_zone_startup_refuses_nft_and_legacy
     [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$zone_test" --exact --ignored --list --format terse) == "$zone_test: test" ]] || fail "missing ignored Core regression: $zone_test"
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$zone_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/gateway-zone.log"
-    ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" control::core_forward::tests:: --ignored --test-threads=1 --nocapture | tee "$work/core-forward.log"
     ip netns exec dut nft add rule inet honk_smoke_native forward counter drop
     ip netns exec client nft add table inet honk_smoke_driven
     ip netns exec client nft 'add chain inet honk_smoke_driven prerouting { type filter hook prerouting priority -300; policy accept; }'
@@ -784,8 +778,6 @@ PY
     ip -n dut -6 route del fd00:2::99/128
     ip -n dut route del 192.0.2.99/32
     ip -n dut -6 route del fd00:1::99/128
-    ip -n dut route del prohibit 198.51.100.98/32
-    ip -n dut -6 route del prohibit fd00:2::98/128
     provision_routes c0 s0 dut0 dut1
 
     # A separate 180-second combined-consumer window; the original Event/E32
@@ -912,13 +904,12 @@ fi
 cat >"$work/echo.py" <<'PY'
 import pathlib, selectors, socket, sys
 mode, ready = sys.argv[1:]
-nat = mode in ('snat', 'masquerade')
 selector = selectors.DefaultSelector()
 for family, address in ((socket.AF_INET, '198.51.100.2'), (socket.AF_INET6, 'fd00:2::2')):
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         sock = socket.socket(family, kind)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((address, 18081 if nat and family == socket.AF_INET else 18080))
+        sock.bind((address, 18080))
         if kind == socket.SOCK_STREAM:
             sock.listen()
         selector.register(sock, selectors.EVENT_READ, (family, kind))
@@ -927,9 +918,7 @@ completed = set()
 while len(completed) < 4:
     for key, _ in selector.select(20):
         family, kind = key.data
-        expected = ('10.77.0.1' if family == socket.AF_INET else 'fd00:77::1') if mode.startswith('endpoint') else ('192.0.2.2' if family == socket.AF_INET else 'fd00:1::2')
-        if nat and family == socket.AF_INET:
-            expected = '203.0.113.1'
+        expected = ('10.77.0.1' if family == socket.AF_INET else 'fd00:77::1') if mode != 'tc' else ('192.0.2.2' if family == socket.AF_INET else 'fd00:1::2')
         payload = (f'{mode}/{family}/{kind}:'.encode() + bytes(range(256)) * (32 if 'jumbo' in mode else 4))
         if kind == socket.SOCK_DGRAM:
             data, peer = key.fileobj.recvfrom(65535)
@@ -948,9 +937,6 @@ while len(completed) < 4:
                     data += chunk
                 assert data == payload
                 conn.sendall(data)
-        if nat and family == socket.AF_INET:
-            first_port = 40000 if mode == 'snat' else 40004
-            assert first_port <= peer[1] <= first_port + 3, peer
         completed.add((family, kind))
         print(mode, family, kind, peer, 'payload verified', flush=True)
 PY
@@ -1083,8 +1069,7 @@ for family, address in ((socket.AF_INET, '198.51.100.2'), (socket.AF_INET6, 'fd0
                 jumbo_trace.settimeout(3)
             if 'vlan' in mode:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b'clis\0' if 'single' in mode else b'clic\0')
-            target = '198.51.100.99' if mode in ('snat', 'masquerade') and family == socket.AF_INET else address
-            sock.connect((target, 18080))
+            sock.connect((address, 18080))
             if 'vlan' in mode and family == socket.AF_INET and kind == socket.SOCK_DGRAM:
                 with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as trace:
                     trace.bind(('c0', 0))
@@ -1178,41 +1163,16 @@ for family, address in ((socket.AF_INET, '198.51.100.2'), (socket.AF_INET6, 'fd0
                 polling_case(sock, payload, original, True)
             if mode == 'endpoint-candidate-unflagged' and family == socket.AF_INET and kind == socket.SOCK_DGRAM:
                 polling_case(sock, payload, pathlib.Path(sys.argv[2]).read_text(), False)
-            if mode == 'snat' and family == socket.AF_INET and kind == socket.SOCK_DGRAM:
-                original = pathlib.Path(sys.argv[2]).read_text()
-                for outbound in ('block', 'direct'):
-                    reload_config(original.replace('fallback: direct', f'fallback: {outbound}'), 'applied')
-                    sock.sendall(payload)
-                    sock.settimeout(1 if outbound == 'block' else 10)
-                    try:
-                        reply = sock.recv(4096)
-                    except socket.timeout:
-                        assert outbound == 'block', 'restored Direct lost the retained NAT flow'
-                    else:
-                        assert outbound == 'direct' and reply == payload, 'retained NAT binding bypassed current Block'
-                print('retained SNAT flow honors Block and restored Direct', flush=True)
         print(mode, family, kind, 'echo verified', flush=True)
 if two_queue:
     for path, mask in zip(queues, saved_masks, strict=True):
         path.write_text(mask)
 PY
 write_config() {
-    local file=$1 backend=$2 direct=$3 security= action= binding= packet_policy= polling= extra= log_level=info dns="dns { bind: '' }"
+    local file=$1 backend=$2 direct=$3 binding= packet_policy= polling= log_level=info dns="dns { bind: '' }"
     if [[ ${4:-} == endpoint-2q ]]; then backend+=$'\n    workers: 2'; fi
     if [[ -n ${5:-} ]]; then binding="xsk_mode: $5"; fi
-    if [[ ${4:-} == snat || ${4:-} == masquerade ]]; then
-        # Separate daemon profiles must not reuse the peer's retained TIME_WAIT tuple.
-        if [[ $4 == snat ]]; then action='snat(203.0.113.1,40000-40003)'; else action='masquerade(40004-40007)'; fi
-        security="firewall {
-        original { default: allow }
-        forward { default: allow }
-    }
-    nat {
-        prerouting { dip(198.51.100.99) && dport(18080) -> dnat(198.51.100.2:18081) }
-        postrouting { sip(192.0.2.2) -> $action }
-    }"
-    fi
-    if [[ ${4:-} == endpoint || ${4:-} == core ]]; then
+    if [[ ${4:-} == endpoint ]]; then
         dns="dns {
     bind: ''
     optimistic_cache_ttl: 0
@@ -1265,13 +1225,11 @@ datapath {
         dut0: lan
         dut1: wan
     }
-    $security
 }
 routing {
     $packet_policy
     fallback: direct
 }
-$extra
 EOF
 }
 write_config "$work/asymmetric.dae" 'backend: xdp' 'direct: endpoint' '' 'copy'
@@ -1358,22 +1316,21 @@ for binding in omitted zerocopy; do
 done
 ip -n dut link add link dut1 name lowmtu type vlan id 321
 ip -n dut link set lowmtu mtu 1200 up
-for profile in endpoint core; do
-    write_config "$work/low-mtu-$profile.dae" 'backend: xdp' "direct: $profile" '' 'copy'
-    set +e
-    ip netns exec dut timeout 15s "$daemon" -c "$work/low-mtu-$profile.dae" --bpf-pin-root "$work/bpf" >"$work/low-mtu-$profile.log" 2>&1
-    status=$?
-    set -e
-    [[ $status != 0 && $status != 124 && $status != 137 ]] || fail 'low logical MTU did not reject startup'
-    # The gateway's capture_layout admission now refuses MTU <1280 before the logical-MTU check runs.
-    grep -qE 'capture realm requires unicast MAC and MTU >=1280|XDP logical MTU must be at least 1280' "$work/low-mtu-$profile.log" || fail 'low-MTU rejection missed its contract'
-    if grep -q 'XDP queue bound' "$work/low-mtu-$profile.log"; then fail 'low MTU reached device startup'; fi
-    ip netns exec dut python3 "$work/check.py" absent
-    [[ -z $(find "$work/bpf" -type f -print -quit) ]] || fail 'low MTU left pinned kernel objects'
-done
+
+write_config "$work/low-mtu-endpoint.dae" 'backend: xdp' 'direct: endpoint' '' 'copy'
+set +e
+ip netns exec dut timeout 15s "$daemon" -c "$work/low-mtu-endpoint.dae" --bpf-pin-root "$work/bpf" >"$work/low-mtu-endpoint.log" 2>&1
+status=$?
+set -e
+[[ $status != 0 && $status != 124 && $status != 137 ]] || fail 'low logical MTU did not reject startup'
+# The gateway's capture_layout admission now refuses MTU <1280 before the logical-MTU check runs.
+grep -qE 'capture realm requires unicast MAC and MTU >=1280|XDP logical MTU must be at least 1280' "$work/low-mtu-endpoint.log" || fail 'low-MTU rejection missed its contract'
+if grep -q 'XDP queue bound' "$work/low-mtu-endpoint.log"; then fail 'low MTU reached device startup'; fi
+ip netns exec dut python3 "$work/check.py" absent
+[[ -z $(find "$work/bpf" -type f -print -quit) ]] || fail 'low MTU left pinned kernel objects'
 ip -n dut link del lowmtu
 mark_phase admission complete
-profiles=(endpoint endpoint-candidate-unflagged endpoint-crash endpoint-2q core snat masquerade endpoint-vlan core-vlan endpoint-vlan-offload core-vlan-offload endpoint-vlan-single-offload core-vlan-single-offload endpoint-jumbo core-jumbo)
+profiles=(endpoint endpoint-candidate-unflagged endpoint-crash endpoint-2q endpoint-vlan endpoint-vlan-offload endpoint-vlan-single-offload endpoint-jumbo)
 for profile in "${profiles[@]}"; do
     mark_phase "$profile" setup-begin
     for spec in 'client c0' 'server s0' 'server su'; do
@@ -1421,11 +1378,9 @@ for profile in "${profiles[@]}"; do
     fi
     mark_phase "$profile" kernel-baseline-complete
     ip netns exec dut nft add rule inet honk_smoke_native forward counter drop
-    direct=core
-    if [[ $profile == endpoint* ]]; then direct=endpoint; fi
     check_mode=data
     native_fence_expected=0
-    write_config "$work/$profile.dae" 'backend: xdp' "direct: $direct" "$profile" 'copy'
+    write_config "$work/$profile.dae" 'backend: xdp' 'direct: endpoint' "$profile" 'copy'
     polling_args=()
     if [[ $profile == endpoint ]]; then
         polling_args=(--busy-poll-calibration-experiment)
@@ -1474,21 +1429,9 @@ PY
     mark_phase "$profile" server-joined
     for ns in client server; do ip netns exec "$ns" python3 "$HONK_XDP_PROBE" settled; done
     mark_phase "$profile" producers-settled
-    if [[ $profile == endpoint || $profile == core ]]; then
-        python3 "$HONK_XDP_PROBE" domain "$profile" | tee "$work/$profile.domain-routing.log"
-        if [[ $profile == endpoint ]]; then native_fence_expected=2; fi
-    fi
-    if [[ $profile == snat || $profile == masquerade ]]; then
-        ip netns exec server cat /proc/net/tcp >"$work/$profile.server-tcp.txt"
-    fi
-    if [[ $profile == core || $profile == core-vlan ]]; then
-        if [[ $profile == core-vlan ]]; then export HONK_XDP_INLINE_QINQ=1; fi
-        python3 "$HONK_XDP_PROBE" check | tee "$work/$profile.native-boundary.log"
-        unset HONK_XDP_INLINE_QINQ
-        if [[ $profile == core-vlan ]]; then HONK_XDP_INLINE_QINQ=1 python3 "$HONK_XDP_PROBE" padding | tee "$work/$profile.padded-vlan.log"; fi
-    fi
-    if [[ $profile == core-vlan-single-offload ]]; then
-        HONK_XDP_SINGLE_VLAN=1 python3 "$HONK_XDP_PROBE" padding | tee "$work/$profile.padded-vlan.log"
+    if [[ $profile == endpoint ]]; then
+        python3 "$HONK_XDP_PROBE" domain | tee "$work/$profile.domain-routing.log"
+        native_fence_expected=2
     fi
     mark_phase "$profile" probes-complete
     ip netns exec dut python3 "$work/check.py" "$check_mode" "$native_fence_expected"
@@ -1585,5 +1528,5 @@ stop_sources
 ip netns exec dut python3 "$work/check.py" absent
 mark_phase tc complete
 printf 'PASS: omitted-datapath real TC startup, IPv4/IPv6 TCP/UDP and new-flow Block/Direct SIGHUP reload.\n'
-printf 'PASS: real capture and Endpoint/Core consumption for IPv4/IPv6 TCP/UDP, QinQ, IPv4 NAT, binding-mode admission/reload, FD close kernel recovery, foreign-XDP rejection, and veth MTU 1500/9000.\n'
-printf 'IPv6 Core uses flow-label zero; veth copy/SG results do not establish physical zero-copy, jumbo performance or DMA release.\n'
+printf 'PASS: real capture and Endpoint consumption for IPv4/IPv6 TCP/UDP, QinQ, binding-mode admission/reload, FD close kernel recovery, foreign-XDP rejection, and veth MTU 1500/9000.\n'
+printf 'veth copy/SG results do not establish physical zero-copy, jumbo performance or DMA release.\n'

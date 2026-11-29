@@ -224,10 +224,9 @@ impl Runtime {
         cx: &mut Context<'_>,
         interval: Option<&BusyInterval>,
         shutdown: &crate::control::ShutdownIntent,
-        reading: bool,
     ) -> Poll<anyhow::Result<()>> {
         let mut debt = None;
-        let mut result = self.poll_io_turn(cx, interval, shutdown, reading, &mut debt);
+        let mut result = self.poll_io_turn(cx, interval, shutdown, &mut debt);
         if let Some((device, queue)) = debt
             && self.devices[device].active
         {
@@ -259,7 +258,6 @@ impl Runtime {
         cx: &mut Context<'_>,
         interval: Option<&BusyInterval>,
         shutdown: &crate::control::ShutdownIntent,
-        reading: bool,
         debt: &mut Option<(usize, usize)>,
     ) -> Poll<anyhow::Result<()>> {
         if polling_segment_stop(&self.polling, interval, shutdown, None).is_some() {
@@ -267,7 +265,6 @@ impl Runtime {
             return Poll::Pending;
         }
         let mut now = Instant::now();
-        let mut queue_zero_batch = BATCH;
         if !self.closing {
             if !self.admission.load(Ordering::Acquire) {
                 if let Some(error) = self
@@ -286,20 +283,8 @@ impl Runtime {
                 .arm_driven(cx)
                 .inspect_err(|_| self.topology_lost = true)?
                 || readable;
-            // A Core queue-zero RX callback can submit a cached decision without visiting resolve().
-            let full = readable
-                || (self.core.is_some()
-                    && self.devices.iter().any(|device| {
-                        device.queues.first().is_some_and(|queue| {
-                            queue.id == 0 && queue.io.get_ref().has_pending_rx()
-                        })
-                    }));
-            if self.core.is_some() && !full {
-                // RX arriving after this sample is still in the ring for the next checked turn.
-                queue_zero_batch = 0;
-            }
-            if full || (!self.devices.is_empty() && now >= self.link_check_at) {
-                let event = if full {
+            if readable || (!self.devices.is_empty() && now >= self.link_check_at) {
+                let event = if readable {
                     current_topology(
                         &mut self.topology,
                         self.gateway.as_deref(),
@@ -325,7 +310,7 @@ impl Runtime {
                         for device in &mut self.devices {
                             device.vlan_offload.abandon();
                         }
-                        return Poll::Ready(Err(if full {
+                        return Poll::Ready(Err(if readable {
                             error.into()
                         } else {
                             anyhow::Error::new(error).context(STANDBY_LINK_CHECK)
@@ -342,24 +327,23 @@ impl Runtime {
         }
         let mut progress = self.poll_handoffs(cx, now)?;
         self.round_cut_short = false;
-        let deadline = interval.and_then(|_| self.next_deadline(now, !reading));
+        let deadline = interval.and_then(|_| self.next_deadline(now));
         for realm in &mut self.realms {
             if !self.closing && realm.generated.is_some() {
                 realm.driver.begin_turn(now);
             }
         }
         let coalesce = !self.closing
-            && self.core.is_none()
             && interval.is_none()
             && self.polling.config.mode == honk_config::datapath::PollMode::Event
             && matches!(&self.devices[..], [device] if device.active && device.queues.len() == 1)
             && matches!(&self.realms[..], [realm] if realm.device == 0 && realm.members.as_slice() == [0]);
         let mut finalized = [false; 64];
+        let num_devices = self.devices.len();
         let start_device = self.rx_device.min(self.devices.len().saturating_sub(1));
         'receive: for device_offset in 0..self.devices.len() {
             let device_index = (start_device + device_offset) % self.devices.len();
-            let (before, remaining) = self.devices.split_at_mut(device_index);
-            let (device, after) = remaining.split_first_mut().unwrap();
+            let device = &mut self.devices[device_index];
             if !self.closing
                 && device.capture.vlan_metadata
                 && let Err(error) =
@@ -383,7 +367,7 @@ impl Runtime {
                 let queue_index = (start_queue + queue_offset) % queue_count;
                 self.rx_queue = (queue_index + 1) % queue_count;
                 self.rx_device = if self.rx_queue == 0 {
-                    (device_index + 1) % (before.len() + 1 + after.len())
+                    (device_index + 1) % num_devices
                 } else {
                     device_index
                 };
@@ -405,7 +389,6 @@ impl Runtime {
                 if self.closing {
                     continue;
                 }
-                let mut backpressure = None;
                 let wake = if coalesce {
                     TxBatchWake::DeferUnchanged
                 } else {
@@ -413,8 +396,6 @@ impl Runtime {
                 };
                 let (received, kick, deferred) = port.transmit_batch_with(wake, |port| {
                     let capture = &device.capture;
-                    let core = &mut self.core;
-                    let waiting = &mut self.waiting;
                     let workers = &self.workers;
                     let staging = &mut self.staging;
                     let endpoints = &self.endpoints;
@@ -422,135 +403,157 @@ impl Runtime {
                     let realms = &mut self.realms;
                     let qualified_rx = &mut self.qualified_rx;
                     let qualification_unavailable = &mut self.qualification_unavailable;
-                    let mut failure = None;
-                    let ifindex = device.info.ifindex;
-                    let metadata_len = if capture.vlan_metadata { METADATA_LEN } else { 0 };
-                    let limit = if queue.id == 0 { queue_zero_batch } else { BATCH };
+                    let mut failure: Option<anyhow::Error> = None;
+                    let metadata_len = if capture.vlan_metadata {
+                        METADATA_LEN
+                    } else {
+                        0
+                    };
                     let mut local_peer = None;
-                    let received = worker::receive_batch(port, limit, metadata_len, |batch, segments, metadata, same_port| {
-                        if failure.is_some() { return; }
-                        let capture_metadata = if capture.vlan_metadata {
-                            &metadata[..METADATA_LEN.min(metadata.len())]
-                        } else { &[] };
-                        let Ok(decoded) = capture.decode(segments, capture_metadata, queue.id) else {
-                            pressure.capture_rejected = pressure.capture_rejected.saturating_add(1);
-                            batch.take();
-                            return;
-                        };
-                        if decoded.destination_mac[0] & 1 != 0 { batch.take(); return; }
-                        let Some(realm_index) = realms.iter().position(|realm| realm.members.contains(&device_index) && realm.link.path.vlan_count == decoded.vlan_count
-                            && realm.link.path.vlan_proto == decoded.vlan_proto && realm.link.path.vlan_tci.iter().zip(decoded.vlan_tci).all(|(configured, captured)| configured & 0x0fff == captured & 0x0fff)) else { batch.take(); return; };
-                        let realm = &realms[realm_index];
-                        if decoded.destination_mac != realm.link.mac { batch.take(); return; }
-                        let scope = realm.driver.scope();
-                        let ingress = realm.ingress;
-                        let path = ReturnPath { realm: realm.realm_id, device: device_index, mac: decoded.source_mac, vlan_tci: decoded.vlan_tci, vlan_proto: decoded.vlan_proto, vlan_count: decoded.vlan_count };
-                        let mut l3 = [&[][..]; 18];
-                        let Some(count) = l3_segments(segments, decoded, &mut l3) else { batch.take(); return; };
-                        let Ok(view) = PacketView::new(&l3[..count]) else { batch.take(); return; };
-                        if let Some(core) = core && !retained_endpoint(endpoints, scope, view) {
-                            let cached = if queue.id != 0 { Ok(CachedDecision::Cold) } else { core.forward_cached(ingress, view, Some(decoded.source_mac), now, |route, output| {
-                                let header = route.ethernet_header(decoded.ether_type == 0x86dd).map_err(io::Error::other)?;
-                                if !selected_egress(realms, route) { return Ok(None); }
-                                if route.l2.physical_ifindex == ifindex {
-                                    while let Some(length) = output.next_len() {
-                                        same_port.transmit_with(TxClass::Bulk, header.len() + length, Retained::Forward { _owner: output.lease(), _peer: None }, |_, target| {
-                                            output.write_next_segments(target, &header).map(|_| ()).ok_or_else(|| io::Error::other("Core SG materialization refused"))
-                                        })?;
-                                    }
-                                } else {
-                                    let egress = before.iter_mut().chain(after.iter_mut()).find(|device| device.info.ifindex == route.l2.physical_ifindex)
-                                        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "Core egress is not a selected XDP interface"))?;
-                                    let (work, kick) = egress.queues[0].io.get_mut().transmit_batch(|port| -> io::Result<()> {
-                                        while let Some(length) = output.next_len() {
-                                            port.transmit_with(TxClass::Bulk, header.len() + length, Retained::Forward { _owner: output.lease(), _peer: None }, |_, target| {
-                                                output.write_next_segments(target, &header).map(|_| ()).ok_or_else(|| io::Error::other("Core SG materialization refused"))
-                                            })?;
-                                        }
-                                        Ok(())
-                                    });
-                                    if let Err(kick) = kick {
-                                        failure = finish_transmit(work.map_err(Into::into), Err(kick)).err();
-                                        return Err(io::Error::other("Core egress TX wakeup failed"));
-                                    }
-                                    work?;
-                                }
-                                Ok(Some(()))
-                            }) };
-                            if failure.is_some() { return; }
-                            match cached {
-                                Ok(CachedDecision::Forwarded(())) => { qualify_packet(qualified_rx, qualification_unavailable); return; }
-                                Ok(CachedDecision::Drop) => return,
-                                Ok(CachedDecision::Cold) => {
-                                    if waiting.len() == PENDING {
-                                        pressure.waiting_full = pressure.waiting_full.saturating_add(1);
-                                        pressure.refused = true;
-                                        return;
-                                    }
-                                    let peer = if matches!(view.parse_ip(), Err(wire::ParseError::Fragment)) {
-                                        if decoded.l3_len > staging.len() || view.copy_to(0..decoded.l3_len,
-                                            &mut staging[..decoded.l3_len]).is_none() { return; }
-                                        match workers.fragment_peer(scope, &staging[..decoded.l3_len], path) {
-                                            Ok(peer) => peer,
-                                            Err(_) => return,
-                                        }
-                                    } else { None };
-                                    match core.receive_segments_with_peer_at(ingress, now, now, &l3[..count], peer.clone()) {
-                                        Ok(Some((packet, peer))) => {
-                                            let ingress_at = packet.received_at();
-                                            let path = peer.as_ref().map(worker::PeerHold::original_path).unwrap_or(path);
-                                            waiting.push_back(Waiting { packet, mac: path.mac, retry: now, scope, ingress_worker: 0, path, ingress_at, cell: None, peer });
-                                        }
-                                        Ok(None) => {}
-                                        Err(error) if error.downcast_ref::<honk_datapath::forward::ForwardError>().is_some() => pressure.core_ingress_refused = pressure.core_ingress_refused.saturating_add(1),
-                                        Err(error) => failure = Some(error),
-                                    }
-                                    return;
-                                }
-                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                    pressure.tx_credit = pressure.tx_credit.saturating_add(1);
-                                    pressure.refused = true;
-                                    backpressure.get_or_insert(error);
-                                    return;
-                                }
-                                Err(error) => { failure = Some(error.into()); return; }
+                    let received = worker::receive_batch(
+                        port,
+                        BATCH,
+                        metadata_len,
+                        |batch, segments, metadata, _| {
+                            if failure.is_some() {
+                                return;
                             }
-                        }
-                        let result = (|| {
-                            let physical = endpoints.realm(scope).ok_or_else(|| io::Error::other("unregistered physical realm"))?;
-                            let driver = &mut realms[realm_index].driver;
-                            if driver.is_local() || physical.owners().len() != 1 {
-                                let service_at = if driver.is_local() { now } else { Instant::now() };
-                                let local = driver.is_local().then_some(driver);
-                                return workers.physical_endpoint(batch, endpoints, physical, 0, ingress, &l3[..count], view, staging, (now, service_at), path, core.is_some(), local, &mut local_peer);
-                            }
-                            let owner = &physical.owners()[0];
-                            let bytes = if count == 1 { l3[0] } else {
-                                batch.take();
-                                if decoded.l3_len > staging.len() || view.copy_to(0..decoded.l3_len, &mut staging[..decoded.l3_len]).is_none() { return Ok(PacketReceive::default()); }
-                                &staging[..decoded.l3_len]
+                            let capture_metadata = if capture.vlan_metadata {
+                                &metadata[..METADATA_LEN.min(metadata.len())]
+                            } else {
+                                &[]
                             };
-                            if matches!(wire::parse_ip(bytes), Err(wire::ParseError::Fragment)) {
+                            let Ok(decoded) = capture.decode(segments, capture_metadata, queue.id)
+                            else {
+                                pressure.capture_rejected =
+                                    pressure.capture_rejected.saturating_add(1);
                                 batch.take();
-                                return workers.endpoint_fragment(endpoints, scope, bytes, now, path, None);
+                                return;
+                            };
+                            if decoded.destination_mac[0] & 1 != 0 {
+                                batch.take();
+                                return;
                             }
-                            // Keep the scalar pre-lock timestamp even when batch admission falls back.
-                            let service_at = Instant::now();
-                            if core.is_none() && count == 1
-                                && let Some(report) = workers.established(batch, owner, bytes, (now, service_at), path, endpoints)
-                            {
-                                return Ok(report);
+                            let Some(realm_index) = realms.iter().position(|realm| {
+                                realm.members.contains(&device_index)
+                                    && realm.link.path.vlan_count == decoded.vlan_count
+                                    && realm.link.path.vlan_proto == decoded.vlan_proto
+                                    && realm.link.path.vlan_tci.iter().zip(decoded.vlan_tci).all(
+                                        |(configured, captured)| {
+                                            configured & 0x0fff == captured & 0x0fff
+                                        },
+                                    )
+                            }) else {
+                                batch.take();
+                                return;
+                            };
+                            let realm = &realms[realm_index];
+                            if decoded.destination_mac != realm.link.mac {
+                                batch.take();
+                                return;
                             }
-                            batch.take();
-                            workers.receive(endpoints, owner, bytes, now, service_at, path, None)
-                        })();
-                        match result {
-                            Ok(report) if report.qualified_rx => qualify_packet(qualified_rx, qualification_unavailable),
-                            Ok(_) => {}
-                            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory) => {}
-                            Err(error) => { batch.take(); failure = Some(error.into()); }
-                        }
-                    });
+                            let scope = realm.driver.scope();
+                            let path = ReturnPath {
+                                realm: realm.realm_id,
+                                device: device_index,
+                                mac: decoded.source_mac,
+                                vlan_tci: decoded.vlan_tci,
+                                vlan_proto: decoded.vlan_proto,
+                                vlan_count: decoded.vlan_count,
+                            };
+                            let mut l3 = [&[][..]; 18];
+                            let Some(count) = l3_segments(segments, decoded, &mut l3) else {
+                                batch.take();
+                                return;
+                            };
+                            let Ok(view) = PacketView::new(&l3[..count]) else {
+                                batch.take();
+                                return;
+                            };
+                            let result = (|| {
+                                let physical = endpoints.realm(scope).ok_or_else(|| {
+                                    io::Error::other("unregistered physical realm")
+                                })?;
+                                let driver = &mut realms[realm_index].driver;
+                                if driver.is_local() || physical.owners().len() != 1 {
+                                    let service_at = if driver.is_local() {
+                                        now
+                                    } else {
+                                        Instant::now()
+                                    };
+                                    let local = driver.is_local().then_some(driver);
+                                    return workers.physical_endpoint(
+                                        batch,
+                                        endpoints,
+                                        physical,
+                                        0,
+                                        &l3[..count],
+                                        view,
+                                        staging,
+                                        (now, service_at),
+                                        path,
+                                        local,
+                                        &mut local_peer,
+                                    );
+                                }
+                                let owner = &physical.owners()[0];
+                                let bytes = if count == 1 {
+                                    l3[0]
+                                } else {
+                                    batch.take();
+                                    if decoded.l3_len > staging.len()
+                                        || view
+                                            .copy_to(
+                                                0..decoded.l3_len,
+                                                &mut staging[..decoded.l3_len],
+                                            )
+                                            .is_none()
+                                    {
+                                        return Ok(PacketReceive::default());
+                                    }
+                                    &staging[..decoded.l3_len]
+                                };
+                                if matches!(wire::parse_ip(bytes), Err(wire::ParseError::Fragment))
+                                {
+                                    batch.take();
+                                    return workers.endpoint_fragment(
+                                        endpoints, scope, bytes, now, path, None,
+                                    );
+                                }
+                                // Keep the scalar pre-lock timestamp even when batch admission falls back.
+                                let service_at = Instant::now();
+                                if count == 1
+                                    && let Some(report) = workers.established(
+                                        batch,
+                                        owner,
+                                        bytes,
+                                        (now, service_at),
+                                        path,
+                                        endpoints,
+                                    )
+                                {
+                                    return Ok(report);
+                                }
+                                batch.take();
+                                workers.receive(endpoints, owner, bytes, now, service_at, path)
+                            })();
+                            match result {
+                                Ok(report) if report.qualified_rx => {
+                                    qualify_packet(qualified_rx, qualification_unavailable)
+                                }
+                                Ok(_) => {}
+                                Err(error)
+                                    if matches!(
+                                        error.kind(),
+                                        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+                                    ) => {}
+                                Err(error) => {
+                                    batch.take();
+                                    failure = Some(error.into());
+                                }
+                            }
+                        },
+                    );
                     if let Some(error) = failure {
                         return Err(match received {
                             Ok(_) => error,
@@ -562,13 +565,9 @@ impl Runtime {
                 if deferred {
                     *debt = Some((device_index, queue_index));
                 }
-                let received = match (received, backpressure) {
-                    (Ok(_), Some(error)) if kick.is_err() => Err(error.into()),
-                    (received, _) => received,
-                };
                 progress += finish_transmit(received, kick)?;
             }
-            self.rx_device = (device_index + 1) % (before.len() + 1 + after.len());
+            self.rx_device = (device_index + 1) % num_devices;
             self.rx_queue = 0;
         }
         for realm in &mut self.realms {
@@ -614,7 +613,6 @@ impl Runtime {
                         let device = devices
                             .get_mut(path.device)
                             .ok_or_else(|| io::Error::other("retained output member missing"))?;
-                        let ifindex = device.info.ifindex;
                         let queue = device
                             .queues
                             .first_mut()
@@ -622,7 +620,7 @@ impl Runtime {
                         submit_member_output(
                             realm,
                             queue.io.get_mut(),
-                            ifindex,
+                            device.info.ifindex,
                             class,
                             path,
                             output,

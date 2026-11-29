@@ -90,29 +90,9 @@ impl Runtime {
     }
 
     pub(super) fn sample_owner_pressure(&mut self, now: Instant) {
-        if self.pressure.sample(
-            now,
-            self.core.as_ref(),
-            self.waiting.len(),
-            self.pending.len(),
-            self.workers.peer_count(),
-        ) {
+        if self.pressure.sample(now, self.workers.peer_count()) {
             self.sample_queues();
         }
-    }
-
-    pub(super) fn service_policy_read(&mut self, read: PolicyRead<'_>) -> anyhow::Result<()> {
-        let had_clock = self.polling.last_clock.is_some();
-        self.polling.boundary(0, 0);
-        let result = if self.polling.clock_requires_policy_recheck(had_clock) {
-            self.policy_recheck = true;
-            Ok(())
-        } else {
-            self.resolve(&read)
-        };
-        drop(read);
-        self.observe_polling_round();
-        result
     }
 }
 
@@ -126,8 +106,6 @@ pub(super) fn run_active_epoll_loop(
     let waker = Waker::from(Arc::clone(&poll.wake));
     let cx = &mut Context::from_waker(&waker);
     let mut stop = pin!(shutdown.wait());
-    let authority = runtime.core.as_ref().map(RoutedCore::authority);
-    let mut reader = pin!(None);
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
     loop {
         let mut turns = TurnBudget::native();
@@ -145,35 +123,15 @@ pub(super) fn run_active_epoll_loop(
                 runtime.dispatch_events(&events[..count]);
             }
             runtime.sample_owner_pressure(now);
-            if reader.is_none()
-                && let Some(authority) = &authority
-                && runtime.core_due(now)
-            {
-                reader.set(Some(authority.read_policy()));
-            }
-            let mut progress = runtime.service_turn(
-                cx,
-                shutdown,
-                reader.is_some(),
-                notification.as_mut(),
-                &mut turns,
-            )?;
+            let mut progress =
+                runtime.service_turn(cx, shutdown, notification.as_mut(), &mut turns)?;
             if let Poll::Ready(joined) = owner.poll_join_plane(cx) {
                 return Ok(Some(joined));
             }
             if stop.as_mut().poll(cx).is_ready() {
                 return Ok(None);
             }
-            if !runtime.policy_recheck
-                && let Some(future) = reader.as_mut().as_pin_mut()
-                && let Poll::Ready(read) = future.poll(cx)
-            {
-                reader.set(None);
-                runtime.service_policy_read(read)?;
-                progress = true;
-            }
             if std::mem::take(&mut runtime.policy_recheck) {
-                reader.set(None);
                 progress = true;
             }
             if !progress && !poll.wake.is_pending() {
@@ -181,11 +139,7 @@ pub(super) fn run_active_epoll_loop(
                     runtime.workers.wake_worker(1);
                 } else {
                     let now = Instant::now();
-                    let count = poll.wait(
-                        runtime.next_deadline(now, reader.is_none()),
-                        now,
-                        &mut events,
-                    )?;
+                    let count = poll.wait(runtime.next_deadline(now), now, &mut events)?;
                     runtime.dispatch_events(&events[..count]);
                     break;
                 }

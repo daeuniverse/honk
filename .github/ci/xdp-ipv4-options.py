@@ -285,7 +285,6 @@ def frame(port, case, payload=marker, source_port=None):
         'ssdp4': ('192.0.2.2', '239.255.255.250', '01005e7ffffa'),
         'directed-broadcast': ('192.0.2.2', '10.77.0.255', 'ffffffffffff'),
         'mdns6': ('fd00:1::2', 'ff02::fb', '3333000000fb'),
-        'padding': ('192.0.2.2', '198.51.100.2', '020000000010'),
     }
     source, initial, mac = destinations.get(case, ('192.0.2.2', '10.77.0.1', '020000000010'))
     if 'unicast6' in case:
@@ -297,7 +296,7 @@ def frame(port, case, payload=marker, source_port=None):
     ipv6 = ':' in source
     source = socket.inet_pton(socket.AF_INET6 if ipv6 else socket.AF_INET, source)
     initial = socket.inet_pton(socket.AF_INET6 if ipv6 else socket.AF_INET, initial)
-    final = socket.inet_aton('198.51.100.2') if case == 'options' else initial
+    final = initial
     source_port = source_port if source_port is not None else (6868 if case == 'broadcast' else 41000)
     length = 8 + len(payload)
     udp = struct.pack('!HHHH', source_port, port, length, 0) + payload
@@ -307,9 +306,8 @@ def frame(port, case, payload=marker, source_port=None):
     if ipv6:
         ip = struct.pack('!IHBB16s16s', 6 << 28, len(udp), 17, 255, source, initial)
     else:
-        options = bytes([131, 7, 4]) + final + b'\0' if case == 'options' else b''
-        header_length = 20 + len(options)
-        ip = struct.pack('!BBHHHBBH4s4s', 0x40 | (header_length // 4), 0, header_length + len(udp), 0x1234, 0, 64, 17, 0, source, initial) + options
+        header_length = 20
+        ip = struct.pack('!BBHHHBBH4s4s', 0x40 | (header_length // 4), 0, header_length + len(udp), 0x1234, 0, 64, 17, 0, source, initial)
         ip = ip[:10] + struct.pack('!H', checksum(ip)) + ip[12:]
     tags = bytes.fromhex('88a8007b8100002d') if os.environ.get('HONK_XDP_INLINE_QINQ') == '1' else b''
     if os.environ.get('HONK_XDP_SINGLE_VLAN') == '1':
@@ -389,56 +387,40 @@ def counts(device='dut0'):
         os.close(program)
 
 
-def native_check(baseline):
+def native_baseline():
     broadcasts = json.loads(subprocess.check_output(['ip', '-n', 'dut', '-4', '-j', 'route', 'show', 'table', 'local', 'type', 'broadcast'], text=True))
     assert any(route.get('dst') in ('10.77.0.255', '10.77.0.255/32') for route in broadcasts), ('directed-broadcast control lacks a real local route', broadcasts)
     failures = []
     for case in (
-        'options', 'broadcast-unicast', 'multicast-unicast',
+        'broadcast-unicast', 'multicast-unicast',
         'broadcast-unicast-wildcard', 'multicast-unicast-wildcard',
         'broadcast-unicast6', 'multicast-unicast6',
         'broadcast-unicast6-wildcard', 'multicast-unicast6-wildcard',
         'broadcast', 'directed-broadcast', 'mdns4', 'ssdp4', 'mdns6',
     ):
-        if baseline and case == 'options':
-            continue
         holder = receiver = None
         try:
-            selected = case == 'options' or '-unicast' in case
+            selected = '-unicast' in case
             port = 6767
             if selected and 'wildcard' not in case:
                 holder = subprocess.Popen(command('dut', 'hold', '1', '6' if 'unicast6' in case else '4'), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 port = int(ready_line(holder))
-                if case == 'options':
-                    subprocess.run(command('client', 'send', str(port), 'control'), check=True, timeout=5)
-                    assert json.loads(ready_line(holder)) == marker.hex(), 'marked socket did not receive native control'
-                    receiver = subprocess.Popen(command('server', 'receive', str(port), 'options'), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    assert ready_line(receiver) == 'READY'
             else:
                 receiver = subprocess.Popen(command('dut', 'receive', str(port), case), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 assert ready_line(receiver) == 'READY'
-            before = None if baseline else json.loads(subprocess.check_output(command('dut', 'count'), text=True, timeout=5))
             subprocess.run(command('client', 'send', str(port), case), check=True, timeout=5)
             child = receiver if receiver is not None else holder
             result = json.loads(ready_line(child))
-            if selected and not baseline:
-                after = json.loads(subprocess.check_output(command('dut', 'count'), text=True, timeout=5))
-                assert sum(after) - sum(before) == 1, ('selected packet escaped actual capture', case, before, after, result)
-                assert result is None, ('native unicast delivery escaped capture', case, result)
+            if selected and 'wildcard' not in case:
+                assert result == marker.hex(), ('native unicast baseline', case, result)
             else:
-                if selected and 'wildcard' not in case:
-                    assert result == marker.hex(), ('native unicast baseline', case, result)
-                else:
-                    source = 'fd00:1::2' if case == 'mdns6' or 'unicast6' in case else '0.0.0.0' if case == 'broadcast' else '192.0.2.2'
-                    port = 6868 if case == 'broadcast' else 41000
-                    assert result is not None and result['data'] == marker.hex() and result['peer'][:2] == [source, port], ('native health control lost or relayed', case, result)
-                if not baseline:
-                    after = json.loads(subprocess.check_output(command('dut', 'count'), text=True, timeout=5))
-                    assert after == before, ('native health control captured', case, before, after)
-            print(json.dumps({'native_boundary': case, 'baseline': baseline, 'status': 'PASS'}), flush=True)
+                source = 'fd00:1::2' if case == 'mdns6' or 'unicast6' in case else '0.0.0.0' if case == 'broadcast' else '192.0.2.2'
+                port = 6868 if case == 'broadcast' else 41000
+                assert result is not None and result['data'] == marker.hex() and result['peer'][:2] == [source, port], ('native health control lost or relayed', case, result)
+            print(json.dumps({'native_boundary': case, 'baseline': True, 'status': 'PASS'}), flush=True)
         except Exception as error:
             failures.append(case)
-            print(json.dumps({'native_boundary': case, 'baseline': baseline, 'status': 'FAIL', 'error': str(error)}), flush=True)
+            print(json.dumps({'native_boundary': case, 'baseline': True, 'status': 'FAIL', 'error': str(error)}), flush=True)
         finally:
             stop(receiver)
             stop(holder)
@@ -483,7 +465,7 @@ def dns_name_end(message, offset):
         offset += length
 
 
-def domain_peer(profile):
+def domain_peer():
     with contextlib.ExitStack() as owned:
         dns = owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         dns.bind(('10.77.0.2', 15353))
@@ -516,11 +498,8 @@ def domain_peer(profile):
                     response = data[:2] + struct.pack('!HHHHH', 0x8180 if accepted else 0x8183, 1, int(accepted), 0, 0) + data[12:end + 4] + answer
                     sock.sendto(response, peer)
                 else:
-                    if profile == 'core':
-                        expected = '192.0.2.2' if data_sockets[sock] == socket.AF_INET else 'fd00:1::2'
-                    else:
-                        expected = '10.77.0.1' if data_sockets[sock] == socket.AF_INET else 'fd00:77::1'
-                    assert peer[0] == expected, ('packet domain reply source', profile, peer, expected)
+                    expected = '10.77.0.1' if data_sockets[sock] == socket.AF_INET else 'fd00:77::1'
+                    assert peer[0] == expected, ('packet domain reply source', peer, expected)
                     received.append(data.decode('ascii'))
                     assert len(received) <= 16, received
                     sock.sendto(data, peer)
@@ -546,7 +525,7 @@ def dut_reply_evidence():
             'udp6': [(fields[1], fields[4], fields[-1]) for fields in sockets], 'dut1': xdp}
 
 
-def domain_client(profile='endpoint'):
+def domain_client():
     for family, address, qtype, label in ((socket.AF_INET, '198.51.100.2', 1, '4'), (socket.AF_INET6, 'fd00:2::2', 28, '6')):
         with socket.socket(family, socket.SOCK_DGRAM) as original, socket.socket(family, socket.SOCK_DGRAM) as fresh:
             original.settimeout(5)
@@ -585,32 +564,27 @@ def domain_client(profile='endpoint'):
                 must.settimeout(5)
                 must.connect((address, 18083))
                 payload = ('must-' + label).encode()
-                if profile == 'endpoint':
-                    captured = json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5))
-                    forwarded = forward_fence_packets()
-                    must.send(payload)
-                    try:
-                        reply = must.recv(4096)
-                    except socket.timeout:
-                        pass
-                    else:
-                        raise AssertionError(('D1 direct-must bypassed the kernel forwarding fence', reply))
-                    assert forward_fence_packets() == forwarded + 1, 'direct-must never reached kernel forwarding'
-                    assert json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5)) == captured, 'direct-must entered Endpoint'
+                captured = json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5))
+                forwarded = forward_fence_packets()
+                must.send(payload)
+                try:
+                    reply = must.recv(4096)
+                except socket.timeout:
+                    pass
                 else:
-                    must.send(payload)
-                    assert must.recv(4096) == payload
-        print(json.dumps({'packet_domain_family': label, 'before': 'direct', 'after': 'blocked', 'earlier_must': 'kernel-fence' if profile == 'endpoint' else 'direct'}), flush=True)
+                    raise AssertionError(('D1 direct-must bypassed the kernel forwarding fence', reply))
+                assert forward_fence_packets() == forwarded + 1, 'direct-must never reached kernel forwarding'
+                assert json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5)) == captured, 'direct-must entered Endpoint'
+        print(json.dumps({'packet_domain_family': label, 'before': 'direct', 'after': 'blocked', 'earlier_must': 'kernel-fence'}), flush=True)
 
 
-def domain_check(profile):
-    assert profile in ('endpoint', 'core'), profile
+def domain_check():
     peer = None
     try:
         before = json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5))
-        peer = subprocess.Popen(command('server', 'domain-peer', profile), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        peer = subprocess.Popen(command('server', 'domain-peer'), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         assert ready_line(peer) == 'READY'
-        client = subprocess.run(command('client', 'domain-client', profile), capture_output=True, text=True, timeout=20)
+        client = subprocess.run(command('client', 'domain-client'), capture_output=True, text=True, timeout=20)
         peer.stdin.write('done\n')
         peer.stdin.flush()
         observed = json.loads(ready_line(peer))
@@ -618,15 +592,14 @@ def domain_check(profile):
         assert peer.returncode == 0, peer.stderr.read()
         print(client.stdout, end='', flush=True)
         assert client.returncode == 0, (client.stdout, client.stderr, observed)
-        expected = ['before-4', 'before-6'] if profile == 'endpoint' else ['before-4', 'before-6', 'must-4', 'must-6']
+        expected = ['before-4', 'before-6']
         assert sorted(observed['received']) == sorted(expected), observed
         assert observed['queries'] == 2, observed
         after = json.loads(subprocess.check_output(command('dut', 'count', 'dut0'), text=True, timeout=5))
-        minimum_captured = 6 if profile == 'endpoint' else 8
+        minimum_captured = 6
         assert sum(after) - sum(before) >= minimum_captured, ('domain probe lacked actual capture', before, after)
-        if profile == 'endpoint':
-            assert forward_fence_packets() == 2, 'direct-must did not produce two kernel forwarding attempts'
-        print(json.dumps({'packet_dns_domain_routing': 'PASS', 'profile': profile, 'peer': observed, 'capture_delta': sum(after) - sum(before)}), flush=True)
+        assert forward_fence_packets() == 2, 'direct-must did not produce two kernel forwarding attempts'
+        print(json.dumps({'packet_dns_domain_routing': 'PASS', 'profile': 'endpoint', 'peer': observed, 'capture_delta': sum(after) - sum(before)}), flush=True)
     finally:
         stop(peer)
 
@@ -771,7 +744,7 @@ def program_identity(fd, device, role, saved_guard=None):
     return identity
 
 
-mode = (sys.argv[1] if len(sys.argv) > 1 else 'check') if __name__ == '__main__' else None
+mode = sys.argv[1] if __name__ == '__main__' else None
 if mode is not None and mode != 'decoder-selftest':
     require_live_namespace()
 if mode == 'decoder-selftest':
@@ -816,7 +789,7 @@ elif mode == 'receive':
     case = sys.argv[3]
     ipv6 = case == 'mdns6' or 'unicast6' in case
     with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(('::' if ipv6 else '198.51.100.2' if case == 'options' else '0.0.0.0', int(sys.argv[2])))
+        sock.bind(('::' if ipv6 else '0.0.0.0', int(sys.argv[2])))
         device = 'lanc' if os.environ.get('HONK_XDP_INLINE_QINQ') == '1' else 'dut0'
         if case in ('mdns4', 'ssdp4'):
             group = socket.inet_aton('224.0.0.251' if case == 'mdns4' else '239.255.255.250')
@@ -887,36 +860,6 @@ elif mode == 'wire-send':
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode() + b'\0')
         sock.bind(('0.0.0.0' if family == '4' else '::', 41090))
         assert sock.sendto(bytes.fromhex(payload), (address, 19090)) == len(bytes.fromhex(payload))
-elif mode == 'padding-send':
-    packet = frame(19092, 'padding', b'pad')
-    minimum = 64 if os.environ.get('HONK_XDP_SINGLE_VLAN') == '1' else 68
-    assert len(packet) < minimum
-    packet = packet.ljust(minimum, b'\0')
-    with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as sock:
-        sock.bind(('c0', 0))
-        assert sock.send(packet) == minimum
-    print(json.dumps({'padded_vlan_wire_bytes': minimum}), flush=True)
-elif mode == 'padding-receive':
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(('198.51.100.2', 19092))
-        sock.settimeout(3)
-        print('READY', flush=True)
-        data, peer = sock.recvfrom(4096)
-        assert (data, peer) == (b'pad', ('192.0.2.2', 41000)), (data, peer)
-        print('DELIVERED', flush=True)
-elif mode == 'padding':
-    receiver = None
-    try:
-        before = json.loads(subprocess.check_output(command('dut', 'count'), text=True, timeout=5))
-        receiver = subprocess.Popen(command('server', 'padding-receive'), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert ready_line(receiver) == 'READY'
-        subprocess.run(command('client', 'padding-send'), check=True, timeout=5)
-        assert ready_line(receiver) == 'DELIVERED'
-        after = json.loads(subprocess.check_output(command('dut', 'count'), text=True, timeout=5))
-        assert sum(after) - sum(before) == 1, ('padded VLAN lacks actual capture', before, after)
-        print(json.dumps({'padded_vlan_core_delivery': 'PASS'}), flush=True)
-    finally:
-        stop(receiver)
 elif mode == 'settled':
     deadline = time.monotonic() + 5
     while True:
@@ -934,14 +877,14 @@ elif mode == 'settled':
             raise
         time.sleep(0.02)
 elif mode == 'domain-peer':
-    domain_peer(sys.argv[2])
+    domain_peer()
 elif mode == 'domain-client':
-    domain_client(sys.argv[2] if len(sys.argv) > 2 else 'endpoint')
+    domain_client()
 elif mode == 'domain':
-    domain_check(sys.argv[2])
+    domain_check()
 elif mode == 'guard':
     guard_probe(*sys.argv[2:])
-elif mode in ('check', 'native-baseline'):
-    sys.exit(native_check(mode == 'native-baseline'))
+elif mode == 'native-baseline':
+    sys.exit(native_baseline())
 elif mode is not None:
     raise RuntimeError('unknown smoke role')

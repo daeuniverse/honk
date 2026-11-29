@@ -3,8 +3,6 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 
-use crate::firewall::{FirewallConfig, NatConfig};
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
@@ -17,7 +15,6 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectProfile {
-    Core,
     Endpoint,
 }
 
@@ -444,8 +441,6 @@ pub struct DatapathConfig {
     pub dns_projection: Option<bool>,
     pub busy_poll: Option<BusyPollConfig>,
     pub interfaces: Vec<XdpInterface>,
-    pub firewall: Option<FirewallConfig>,
-    pub nat: NatConfig,
     pub tun: Option<TunConfig>,
     pub host: Option<HostConfig>,
 }
@@ -454,10 +449,8 @@ impl Serialize for DatapathConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let interfaces = self.backend != Backend::Tun || !self.interfaces.is_empty();
         let xsk_mode = self.backend != Backend::Tun || self.xsk_mode.is_some();
-        let firewall = self.backend != Backend::Tun || self.firewall.is_some();
-        let fields = 3
+        let fields = 2
             + usize::from(xsk_mode)
-            + usize::from(firewall)
             + usize::from(interfaces)
             + usize::from(self.poll_mode.is_some())
             + usize::from(self.dns_projection.is_some())
@@ -486,10 +479,6 @@ impl Serialize for DatapathConfig {
         if interfaces {
             output.serialize_field("interfaces", &self.interfaces)?;
         }
-        if firewall {
-            output.serialize_field("firewall", &self.firewall)?;
-        }
-        output.serialize_field("nat", &self.nat)?;
         if let Some(tun) = &self.tun {
             output.serialize_field("tun", tun)?;
         }
@@ -520,10 +509,6 @@ pub(crate) struct DatapathInput {
     #[serde(default, deserialize_with = "present")]
     interfaces: Option<Vec<XdpInterface>>,
     #[serde(default, deserialize_with = "present")]
-    firewall: Option<Option<FirewallConfig>>,
-    #[serde(default)]
-    nat: NatConfig,
-    #[serde(default, deserialize_with = "present")]
     tun: Option<TunConfig>,
     #[serde(default, deserialize_with = "present")]
     host: Option<HostInput>,
@@ -538,11 +523,9 @@ impl DatapathInput {
             .host
             .map(|host| host.into_config(on_removed))
             .transpose()?;
-        if self.backend == Backend::Tun
-            && (self.interfaces.is_some() || self.xsk_mode.is_some() || self.firewall.is_some())
-        {
+        if self.backend == Backend::Tun && (self.interfaces.is_some() || self.xsk_mode.is_some()) {
             return Err(E::custom(
-                "datapath: TUN does not accept interfaces, xsk_mode or firewall fields",
+                "datapath: TUN does not accept interfaces or xsk_mode fields",
             ));
         }
         Ok(DatapathConfig {
@@ -554,8 +537,6 @@ impl DatapathInput {
             dns_projection: self.dns_projection,
             busy_poll: self.busy_poll,
             interfaces: self.interfaces.unwrap_or_default(),
-            firewall: self.firewall.flatten(),
-            nat: self.nat,
             tun: self.tun,
             host,
         })
@@ -572,7 +553,6 @@ impl DatapathConfig {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
         let invalid = |message: &str| crate::ConfigError::Parse(format!("datapath: {message}"));
         self.validate_dns_projection().map_err(invalid)?;
-        let has_nat = !self.nat.is_empty();
         if self.workers.is_some()
             && (self.backend != Backend::Xdp || !matches!(self.workers, Some(1 | 2)))
         {
@@ -622,12 +602,10 @@ impl DatapathConfig {
                     || self.poll_mode.is_some()
                     || self.busy_poll.is_some()
                     || !self.interfaces.is_empty()
-                    || self.firewall.is_some()
-                    || has_nat
                     || self.tun.is_some()
                 {
                     return Err(invalid(
-                        "TC does not accept execution, binding mode, polling, interface, firewall, NAT or TUN settings",
+                        "TC does not accept execution, binding mode, polling, interface or TUN settings",
                     ));
                 }
                 Ok(())
@@ -637,9 +615,7 @@ impl DatapathConfig {
                     return Err(invalid("XDP does not accept TUN settings"));
                 }
                 if self.direct.is_none() {
-                    return Err(invalid(
-                        "XDP requires explicit direct: core or direct: endpoint",
-                    ));
+                    return Err(invalid("XDP requires explicit direct: endpoint"));
                 }
                 if (physical == 0 && self.host.is_none()) || physical > 16 {
                     return Err(invalid(
@@ -657,14 +633,10 @@ impl DatapathConfig {
                         ));
                     }
                 }
-                if (self.firewall.is_some() || has_nat) && self.direct != Some(DirectProfile::Core)
-                {
-                    return Err(invalid("firewall and NAT require explicit XDP Core Direct"));
-                }
                 if let Some(busy_poll) = &self.busy_poll {
                     busy_poll.validate()?;
                 }
-                crate::firewall::validate(self.firewall.as_ref(), &self.nat)
+                Ok(())
             }
             Backend::Tun => {
                 if self.direct != Some(DirectProfile::Endpoint)
@@ -672,11 +644,9 @@ impl DatapathConfig {
                     || self.poll_mode.is_some()
                     || self.busy_poll.is_some()
                     || !self.interfaces.is_empty()
-                    || self.firewall.is_some()
-                    || has_nat
                 {
                     return Err(invalid(
-                        "TUN requires direct: endpoint without XDP binding mode, polling, interfaces, firewall or NAT",
+                        "TUN requires direct: endpoint without XDP binding mode, polling, or interfaces",
                     ));
                 }
                 self.tun

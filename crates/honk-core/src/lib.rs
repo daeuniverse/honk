@@ -1441,13 +1441,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .effective_client_subnet()
         .map_err(anyhow::Error::new)?;
 
-    let traffic_geo = routing::GeoRequirements::for_forwarding(&config);
+    let traffic_geo = routing::GeoRequirements::for_traffic(&config.routing.rules);
     let dns_geo = dns::routing::DnsRouter::geo_requirements(&config.dns);
     let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
     let mut shared = routing::SharedMatchers::default();
-    let mut router =
-        routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
-    router.bind_firewall(&config, None, &geo_sources, &mut shared)?;
+    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
     info!("Router ready with {} compiled routes", router.route_count());
     if backend == Backend::Tc {
         ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);

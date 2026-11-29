@@ -609,7 +609,6 @@ impl CellPool {
 pub(super) struct Placement {
     pub(super) realm_id: u32,
     pub(super) realm: crate::control::netstack::PacketRealm,
-    pub(super) ingress: Ingress,
     pub(super) device: usize,
     pub(super) link: LogicalLink,
 }
@@ -642,23 +641,15 @@ pub(super) enum Payload {
     Endpoint {
         owner: PacketScope,
         check_output: bool,
-        admission: Option<EndpointAdmission>,
     },
 }
 
-// Boxing packet bodies would allocate on the packet dispatch path.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum PacketBody {
-    Core(Packet),
-    Reassembled(honk_netstack::OwnedPacket),
-}
 pub(super) struct Envelope {
-    pub(super) ingress: Ingress,
     pub(super) scope: ScopeId,
     pub(super) path: ReturnPath,
     pub(super) ingress_at: Instant,
     pub(super) cell: Cell,
-    pub(super) body: Option<PacketBody>,
+    pub(super) body: Option<honk_netstack::OwnedPacket>,
     pub(super) peer: Option<PeerHold>,
     pub(super) l3_offset: usize,
     pub(super) l3_length: usize,
@@ -902,7 +893,7 @@ impl Shared {
         let bytes = envelope
             .body
             .as_ref()
-            .map_or(envelope.l3_length, |body| body.bytes().len());
+            .map_or(envelope.l3_length, |body| body.as_ref().len());
         let endpoint = matches!(envelope.payload, Payload::Endpoint { .. });
         let sent = self.senders[destination].try_send(envelope);
         if let Some(diagnostics) = self.diagnostics.get() {
@@ -1109,20 +1100,11 @@ pub(super) fn admit(workers: u8, infos: &[DeviceInfo]) -> anyhow::Result<()> {
     Ok(())
 }
 
-impl PacketBody {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Core(packet) => packet.as_ref(),
-            Self::Reassembled(packet) => packet.as_ref(),
-        }
-    }
-}
-
 impl Envelope {
     pub(super) fn ip(&self) -> &[u8] {
         self.body.as_ref().map_or_else(
             || &self.cell.packet()[self.l3_offset..self.l3_offset + self.l3_length],
-            PacketBody::bytes,
+            AsRef::as_ref,
         )
     }
 
@@ -1135,7 +1117,6 @@ impl Envelope {
     ) -> io::Result<PacketReceive> {
         let Payload::Endpoint {
             owner,
-            admission,
             check_output,
         } = std::mem::replace(&mut self.payload, Payload::Ingress)
         else {
@@ -1150,7 +1131,6 @@ impl Envelope {
             self.ingress_at,
             now,
             self.path,
-            admission,
             check_output,
             driver,
         )
@@ -1224,7 +1204,6 @@ impl Shared {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn receive(
         &self,
         endpoints: &PacketEndpoints,
@@ -1233,10 +1212,9 @@ impl Shared {
         ingress_at: Instant,
         service_at: Instant,
         path: ReturnPath,
-        admission: Option<EndpointAdmission>,
     ) -> io::Result<PacketReceive> {
         self.receive_with_output_check(
-            endpoints, owner, packet, ingress_at, service_at, path, admission, false, None,
+            endpoints, owner, packet, ingress_at, service_at, path, false, None,
         )
     }
 
@@ -1250,7 +1228,7 @@ impl Shared {
         ingress_at: Instant,
         service_at: Instant,
         path: ReturnPath,
-        admission: Option<EndpointAdmission>,
+
         force_output_check: bool,
         driver: Option<&mut PacketDriver>,
     ) -> io::Result<PacketReceive> {
@@ -1285,7 +1263,6 @@ impl Shared {
                 packet,
                 ingress_at,
                 service_at,
-                admission,
                 check_output,
                 retain,
             ),
@@ -1294,7 +1271,6 @@ impl Shared {
                 packet,
                 ingress_at,
                 service_at,
-                admission,
                 check_output,
                 retain,
             ),
@@ -1308,13 +1284,11 @@ impl Shared {
         endpoints: &PacketEndpoints,
         realm: &'a PacketRealm,
         local: usize,
-        ingress: Ingress,
         segments: &[&[u8]],
         view: PacketView<'_>,
         staging: &mut [u8],
         times: (Instant, Instant),
         path: ReturnPath,
-        mixed: bool,
         mut driver: Option<&mut PacketDriver>,
         checked: &mut Option<PeerObservation<'a>>,
     ) -> io::Result<PacketReceive> {
@@ -1343,7 +1317,6 @@ impl Shared {
         let tentative = fixed.as_ref().map_or(local, |(owner, _)| owner.worker());
         if driver.is_none()
             && tentative == local
-            && !mixed
             && let [packet] = segments
         {
             match self.established_sharded(
@@ -1365,21 +1338,17 @@ impl Shared {
             None => realm.dispatch_owner(local, view)?,
         };
         if owner.worker() != local {
-            // The coordinator rechecks Core ownership when delegated mixed ingress arrives.
-            let payload = if (mixed && local == 1)
-                || matches!(view.parse_ip(), Err(wire::ParseError::Fragment))
-            {
+            let payload = if matches!(view.parse_ip(), Err(wire::ParseError::Fragment)) {
                 Payload::Ingress
             } else {
                 Payload::Endpoint {
                     owner: owner.clone(),
-                    admission: None,
+
                     check_output,
                 }
             };
             return self.handoff_segments(
                 owner.worker(),
-                ingress,
                 realm.scope(),
                 segments,
                 times.0,
@@ -1408,7 +1377,6 @@ impl Shared {
             times.0,
             times.1,
             path,
-            None,
             check_output,
             driver,
         )
@@ -1418,7 +1386,6 @@ impl Shared {
     fn handoff_segments(
         &self,
         target: usize,
-        ingress: Ingress,
         scope: ScopeId,
         segments: &[&[u8]],
         ingress_at: Instant,
@@ -1441,7 +1408,6 @@ impl Shared {
             None
         };
         let envelope = Envelope {
-            ingress,
             scope,
             path,
             ingress_at,
@@ -1498,24 +1464,22 @@ impl Shared {
                 ingress_at,
                 Instant::now(),
                 path,
-                None,
                 false,
                 driver,
             );
         }
         let envelope = Envelope {
-            ingress: self.placement(scope)?.ingress,
             scope,
             path,
             ingress_at,
             cell: self.handoff_cell(owner.worker(), true, || packet.as_ref().len())?,
-            body: Some(PacketBody::Reassembled(packet)),
+            body: Some(packet),
             peer,
             l3_offset: 0,
             l3_length: 0,
             payload: Payload::Endpoint {
                 owner: owner.clone(),
-                admission: None,
+
                 check_output: false,
             },
             _claim: claim,
@@ -1610,7 +1574,6 @@ struct WorkerRuntime {
     realms: Vec<Realm>,
     endpoints: PacketEndpoints,
     receiver: mpsc::Receiver<Envelope>,
-    mixed: bool,
     staging: Vec<u8>,
     sampled: Instant,
     closing: bool,
@@ -1636,7 +1599,6 @@ impl Worker {
         realms: Vec<Realm>,
         endpoints: PacketEndpoints,
         receiver: mpsc::Receiver<Envelope>,
-        mixed: bool,
         polling: AdaptivePoll,
         polling_budget: Arc<MemoryBudget>,
         shutdown: Arc<crate::control::ShutdownIntent>,
@@ -1696,7 +1658,6 @@ impl Worker {
                     realms,
                     endpoints,
                     receiver,
-                    mixed,
                     staging: vec![0; 65536],
                     sampled: Instant::now(),
                     closing: false,
@@ -1789,67 +1750,6 @@ impl Worker {
 }
 
 impl Shared {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn endpoint_packet(
-        &self,
-        endpoints: &PacketEndpoints,
-        scope: ScopeId,
-        ingress_worker: usize,
-        packet: Packet,
-        ingress_at: Instant,
-        path: ReturnPath,
-        admission: Option<EndpointAdmission>,
-        cell: Option<Cell>,
-        peer: Option<PeerHold>,
-    ) -> io::Result<PacketReceive> {
-        let realm = endpoints
-            .realm(scope)
-            .ok_or_else(|| io::Error::other("unregistered physical realm"))?;
-        let preferred = if packet.is_reassembled() {
-            0
-        } else {
-            ingress_worker
-        };
-        let (owner, claim) =
-            realm.dispatch_owner(preferred, PacketView::from_slice(packet.as_ref()))?;
-        if owner.worker() == 0 {
-            return self.receive(
-                endpoints,
-                owner,
-                packet.as_ref(),
-                ingress_at,
-                Instant::now(),
-                path,
-                admission,
-            );
-        }
-        let placement = self.placement(scope)?;
-        let cell = match cell {
-            Some(cell) => cell,
-            None => self.handoff_cell(1, true, || packet.as_ref().len())?,
-        };
-        let envelope = Envelope {
-            _claim: claim,
-            ingress: placement.ingress,
-            scope,
-            path,
-            ingress_at,
-            cell,
-            body: Some(PacketBody::Core(packet)),
-            peer,
-            l3_offset: 0,
-            l3_length: 0,
-            payload: Payload::Endpoint {
-                owner: owner.clone(),
-                admission,
-                check_output: false,
-            },
-        };
-        self.send(1, envelope)
-            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
-        Ok(PacketReceive::default())
-    }
-
     fn dispatch_envelope(
         &self,
         endpoints: &PacketEndpoints,
@@ -1886,7 +1786,7 @@ impl Shared {
                 .unwrap_or(envelope.path);
             envelope.peer = peer;
             envelope.ingress_at = packet.completion_ingress();
-            envelope.body = Some(PacketBody::Reassembled(packet));
+            envelope.body = Some(packet);
         }
         let realm = endpoints
             .realm(envelope.scope)
@@ -1902,7 +1802,6 @@ impl Shared {
                 envelope.ingress_at,
                 Instant::now(),
                 envelope.path,
-                None,
                 false,
                 driver,
             );
@@ -1910,7 +1809,7 @@ impl Shared {
         envelope._claim = claim;
         envelope.payload = Payload::Endpoint {
             owner: owner.clone(),
-            admission: None,
+
             check_output: false,
         };
         self.send(1, envelope)
@@ -1947,63 +1846,8 @@ impl Runtime {
                     envelope.receive_endpoint(&self.workers, &self.endpoints, now, local)
                 }
                 Payload::Ingress => {
-                    if let Some(core) = &mut self.core
-                        && !retained_endpoint(
-                            &self.endpoints,
-                            envelope.scope,
-                            PacketView::from_slice(envelope.ip()),
-                        )
-                    {
-                        if self.waiting.len() != PENDING {
-                            let received = match core.receive_segments_with_peer_at(
-                                envelope.ingress,
-                                envelope.ingress_at,
-                                now,
-                                &[envelope.ip()],
-                                envelope.peer.clone(),
-                            ) {
-                                Ok(received) => received,
-                                Err(error)
-                                    if error
-                                        .downcast_ref::<honk_datapath::forward::ForwardError>()
-                                        .is_some() =>
-                                {
-                                    self.pressure.counters.core_ingress_refused = self
-                                        .pressure
-                                        .counters
-                                        .core_ingress_refused
-                                        .saturating_add(1);
-                                    None
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            if let Some((packet, peer)) = received {
-                                let ingress_at = packet.received_at();
-                                let path = peer
-                                    .as_ref()
-                                    .map(PeerHold::original_path)
-                                    .unwrap_or(envelope.path);
-                                self.waiting.push_back(Waiting {
-                                    packet,
-                                    mac: path.mac,
-                                    retry: now,
-                                    scope: envelope.scope,
-                                    ingress_worker: 1,
-                                    path,
-                                    ingress_at,
-                                    cell: Some(envelope.cell),
-                                    peer,
-                                });
-                            }
-                        } else {
-                            self.pressure.counters.waiting_full =
-                                self.pressure.counters.waiting_full.saturating_add(1);
-                        }
-                        Ok(PacketReceive::default())
-                    } else {
-                        self.workers
-                            .dispatch_envelope(&self.endpoints, envelope, local)
-                    }
+                    self.workers
+                        .dispatch_envelope(&self.endpoints, envelope, local)
                 }
             };
             match result {

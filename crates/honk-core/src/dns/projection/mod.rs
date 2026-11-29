@@ -259,45 +259,11 @@ impl QueryScope {
     }
 }
 
-/// One scope's withdrawal identity and original applicable expiry in tokio time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FactStamp {
-    scope: ScopeId,
-    revision: u64,
-    expires_at: Option<tokio::time::Instant>,
-}
-
-impl FactStamp {
-    pub(crate) fn is_unexpired_at(self, now: tokio::time::Instant) -> bool {
-        self.expires_at.is_none_or(|expires_at| now < expires_at)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct PacketDomainBitmap {
     pub(crate) bitmap: Option<DomainRouting>,
     #[cfg(target_os = "linux")]
     fill: Option<(Arc<GatewayDnsBank>, GatewayDnsFill)>,
-}
-
-/// Synchronous fact mutation serialization; never held across an await.
-pub(crate) struct PacketFacts<'a>(parking_lot::MutexGuard<'a, DesiredState>);
-
-impl PacketFacts<'_> {
-    pub(crate) fn lookup(
-        &mut self,
-        scope: ScopeId,
-        ip: IpAddr,
-        router: &Router,
-        generation: u64,
-    ) -> anyhow::Result<(Option<DomainRouting>, FactStamp)> {
-        check_packet_authority(&self.0, router, generation)?;
-        self.0.packet_fact(scope, ip, tokio::time::Instant::now())
-    }
-
-    pub(crate) fn is_current(&mut self, stamp: FactStamp) -> bool {
-        self.0.fact_is_current(stamp, tokio::time::Instant::now())
-    }
 }
 
 fn check_packet_authority(
@@ -531,14 +497,6 @@ impl RoutingProjection {
 
     pub(crate) fn owns_packet_scope(&self, scope: ScopeId) -> bool {
         self.state.lock().owns_packet_scope(scope)
-    }
-
-    pub(crate) fn packet_facts(&self) -> PacketFacts<'_> {
-        PacketFacts(self.state.lock())
-    }
-
-    pub(crate) fn try_packet_facts(&self) -> Option<PacketFacts<'_>> {
-        self.state.try_lock().map(PacketFacts)
     }
 
     pub(crate) fn packet_domain_bitmap(

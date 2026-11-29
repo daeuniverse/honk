@@ -1,7 +1,7 @@
 Added
 
 - Add single-peer WireGuard outbounds backed by a bounded sans-I/O IPv4/IPv6 TCP/UDP stack.
-- Add opt-in Linux XDP packet termination and Core forwarding with stateful firewall and IPv4 NAT, while keeping TC as the default when datapath configuration is omitted.
+- Add opt-in Linux XDP packet termination, while keeping TC as the default when datapath configuration is omitted.
 - Apply scope-local learned DNS rules to new numeric packet TCP/UDP flows while preserving existing transports and terminal routing decisions.
 - Abort packet protocol state before normal shutdown waits for selector retirement, without releasing outstanding output ownership early.
 - Avoid a redundant XDP daemon RX refill while preserving receive-owned replenishment and explicit RX/TX wakeup checks.
@@ -11,8 +11,7 @@ Added
 - Separate shared policy publication from borrowed TC-only authority, rejecting software-backend kernel operations without fabricating kernel state.
 - Sleep the XDP owner on actual readiness and deadlines, retaining bounded fallbacks for unresolved device visibility, completion and budget obligations.
 - Batch scoped packet output and completed-owner returns while preserving class order, bounded device credit and last-descriptor CQ ownership.
-- Drive XDP packet-scope timers and output from the device owner with joined accounted cleanup, real policy readers and failed-startup owner cleanup; keep DNS resolver hooks from retaining packet-scope registration budgets.
-- Apply scope-local DNS predicates to mixed Core forwarding and fence prepared output against same-generation fact withdrawal, replacement and exact expiry; routed-only Core embeddings now reject domain predicates without a packet fact scope.
+- Drive XDP packet-scope timers and output from the device owner with joined accounted cleanup and failed-startup owner cleanup; keep DNS resolver hooks from retaining packet-scope registration budgets.
 - Skip empty passive-accept work before reserving packet TCP/channel capacity, without delaying queued SYN admission behind the receive batch.
 - Generate eligible single-frame XDP Endpoint output directly in reserved UMEM, removing one intermediate CPU-IP-frame copy while preserving CPU UDP/DNS, jumbo SG, original flow retention and real CQ ownership; this is not universal zero-copy or a measured performance gain.
 - Add opt-in daemon-owned Linux TUN Endpoint capture with explicit resource admission, exact bypass/return routing, blackhole guards and setup receipts; Direct TCP/UDP is a real outbound relay, without HostFacts or Native/captured-return claims.

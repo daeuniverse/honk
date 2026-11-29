@@ -164,6 +164,7 @@ impl RoutingDecision {
             .then_some((generation, self.matched_rule_index))
     }
 
+    #[cfg(any(test, feature = "native-api"))]
     pub(in crate::control) fn retained_bytes(&self) -> usize {
         self.outbound.capacity()
             + self

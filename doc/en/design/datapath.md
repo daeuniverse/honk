@@ -182,7 +182,7 @@ global {
 }
 datapath {
     backend: xdp
-    direct: core
+    direct: endpoint
     interface {
         dut0: lan
         dut1: wan
@@ -193,13 +193,13 @@ routing {
 }
 ```
 
-Use `direct: endpoint` to terminate Direct TCP/UDP through the existing packet Endpoint and outbound relay; `direct: core` preserves transit through the Core forwarding owner and input-context kernel FIB. `lan`/`wan` (`Lan`/`Wan` in the model) describe physical interface roles, not execution profiles. XDP selection requires `backend: xdp` and an explicit Direct profile; invalid admission is rejected before kernel attachment. Do not combine this selection with the TC `global.lan_interface`/`wan_interface` settings. All RX queues of every selected physical interface are opened, with one ring owner per queue and one routing-domain owner across ports/queues. Backend, profile and device changes require restart; firewall/NAT policy uses transactional generation publication, retaining the previous policy on rejected updates.
+Use `direct: endpoint` to terminate Direct TCP/UDP through the existing packet Endpoint and outbound relay. `lan`/`wan` (`Lan`/`Wan` in the model) describe physical interface roles, not execution profiles. XDP selection requires `backend: xdp` and an explicit Direct profile; invalid admission is rejected before kernel attachment. Do not combine this selection with the TC `global.lan_interface`/`wan_interface` settings. All RX queues of every selected physical interface are opened, with one ring owner per queue. Backend, profile and device changes require restart.
 
 Each Port reserves `R * 1024` bytes for retained RX slots, where `R = min(rx_frames, ring_size)`. These share the 384 MiB `CAPTURE_MEMORY` budget with UMEM and other capture resources (see `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` and `honk-core/src/xdp.rs::prepare`).
 
 Borrowed RX does not consume a retained slot. It validates and leases the whole packet before the callback, and publishes the RX consumer and replenishes FILL at batch end. A malformed suffix commits only the admitted prefix. If the callback unwinds, the Port closes without publishing that batch or recycling the interrupted packet; a later receive call cannot undo that decision. TX owner slots return to the free list only after the packet's final descriptor completes, even if an earlier frame has already been reused.
 
-For Endpoint, startup checks every installed default route in every table, including multipath and nexthop objects, and refuses any possible output through a captured port or its descendants. The operator must maintain this condition: route changes are not monitored at runtime. Captured Ethernet and bond interfaces may have addresses. Core has its own input-context FIB requirements. Physical ingress has no authenticated process identity; without Host capture, router-originated connections stay in the kernel.
+For Endpoint, startup checks every installed default route in every table, including multipath and nexthop objects, and refuses any possible output through a captured port or its descendants. The operator must maintain this condition: route changes are not monitored at runtime. Captured Ethernet and bond interfaces may have addresses. Physical ingress has no authenticated process identity; without Host capture, router-originated connections stay in the kernel.
 
 Endpoint's local-address set includes all valid namespace addresses, including deprecated but valid IPv6 addresses. Classifiable TCP/UDP to a local address passes to the kernel except port 53, which still evaluates policy. Later fragments use the first-fragment verdict; a later fragment arriving first is dropped. This matters for unconnected UDP and replies with options, extensions or fragments; configure an ordered static `direct(must)` rule when a local DNS listener should receive port 53 traffic.
 
@@ -212,11 +212,9 @@ owner's identity cannot be replaced by a conflicting MAC/VLAN claim; an unknown 
 cannot learn or poison a peer. Quiescent conflicts retain their 60-second hold even
 under table pressure. Full tables of retained owners reject new peers rather than
 stealing a reply path. Complete VLAN TCI is captured with exported output, including
-TX-credit waits. Firewall/NAT predicates requiring unavailable original MAC/process
-provenance are rejected before capture admission.
+TX-credit waits.
 
-Every captured logical realm must have MTU at least 1280, including Core profiles
-that may hand traffic to Endpoint; incompatible realms reject before attachment.
+Every captured logical realm must have MTU at least 1280; incompatible realms reject before attachment.
 Captured ingress uses one of two contracts selected before attachment. A physical
 device with verified RX VLAN stripping disabled and no recovered-tag requirement
 uses wire-only decoding: ingress device/queue authority comes from its owned XSK,
@@ -242,9 +240,9 @@ from at most 64 exact local-table `RTN_BROADCAST` routes, never suffix guesses.
 
 Physical capture defaults to forced ZeroCopy; `xsk_mode: copy` requests Copy and `xsk_mode: auto` selects per member using advertised capabilities and required segments. Auto does not retry Copy after a selected ZeroCopy bind fails. Every bind is read back; mode changes require restart. Host has no AF_XDP queue.
 
-Read-only startup admission collects up to 256 issues, reporting omitted counts and `NOT_CHECKED` for checks whose prerequisites failed. It checks capture layout, queues, device capabilities, foreign XDP, topology, memory, and, for Endpoint, zone-0 CT and uplink prerequisites. Only after admission does it prepare VLAN features, load programs, create FD-owned links and bind queues; supervisor readiness and topology validation precede activation. Failure unwinds previously created links, including failure on a later queue. Physical Endpoint/Core links and programs are not pinned; foreign XDP is refused. Process exit or SIGKILL closes link FDs and restores kernel forwarding, although existing proxy sessions may need to reconnect. Host egress has its own FD-owned TCX binding.
+Read-only startup admission collects up to 256 issues, reporting omitted counts and `NOT_CHECKED` for checks whose prerequisites failed. It checks capture layout, queues, device capabilities, foreign XDP, topology, memory, and, for Endpoint, zone-0 CT and uplink prerequisites. Only after admission does it prepare VLAN features, load programs, create FD-owned links and bind queues; supervisor readiness and topology validation precede activation. Failure unwinds previously created links, including failure on a later queue. Physical Endpoint links and programs are not pinned; foreign XDP is refused. Process exit or SIGKILL closes link FDs and restores kernel forwarding, although existing proxy sessions may need to reconnect. Host egress has its own FD-owned TCX binding.
 
-The physical coordinator drains RTNL notifications on readiness. A Core turn that can send cached traffic from RX queue zero still performs the full check before consuming that input. On a quiet link the coordinator schedules an identity read of each owned link FD after one second, independently of Core policy readers. This check detects a lost or replaced attachment; it does not query other XDP modes or take a fresh topology snapshot. Each live RTNL watcher charges its own 64 KiB receive buffer, including the overlap during final startup admission.
+The physical coordinator drains RTNL notifications on readiness. On a quiet link the coordinator schedules an identity read of each owned link FD after one second. This check detects a lost or replaced attachment; it does not query other XDP modes or take a fresh topology snapshot. Each live RTNL watcher charges its own 64 KiB receive buffer, including the overlap during final startup admission.
 
 When Linux marks a topology dump with `NLM_F_DUMP_INTR`, honk discards the partial snapshot and restarts the full read on a fresh dump socket in the same network namespace. XDP and TUN topology reads allow up to eight attempts within one two-second deadline. If all attempts are interrupted, admission fails closed. Invalid topology and lost watch notifications retain their existing failure handling.
 
@@ -258,7 +256,7 @@ For both IP families, an original-direction opening TCP SYN re-enters policy whe
 
 Only zone 0 is supported. Startup refuses nonzero or unprovable nft and legacy zones. Unsafe runtime nft zone state or a CT lookup contract error remains fatal. A periodic legacy raw-table scan can disable DNS-derived forwarding but does not establish full runtime legacy zone admission. Stop honk before changing legacy zones and restart afterward.
 
-An admitted 802.3ad bond is one logical realm, with XDP on its physical Ethernet or veth members; other bond modes and unsupported hash policies are refused. A peer can move between members of that realm; already exported output keeps its original member. Multi-member realms use CPU output rather than generated output, a performance cost; a single-member bond may use generated output. Realm workers are limited by the smallest member queue count. Captured identity changes, a new bond member, ENOBUFS or `Desynchronized` are fatal; carrier, LACP state, statistics and unrelated device changes are ignored. Address updates refresh the local set; the published map remains until successful resynchronization, and failure is fatal. Interrupted FIB dumps are retried within three synchronization rounds.
+An admitted 802.3ad bond is one logical realm, with XDP on its physical Ethernet or veth members; other bond modes and unsupported hash policies are refused. A peer can move between members of that realm; already exported output keeps its original member. Multi-member realms use CPU output rather than generated output, a performance cost; a single-member bond may use generated output. Realm workers are limited by the smallest member queue count. Captured identity changes, a new bond member, ENOBUFS or `Desynchronized` are fatal; carrier, LACP state, statistics and unrelated device changes are ignored. Address updates refresh the local set; the published map remains until successful resynchronization, and failure is fatal. Interrupted local address dumps are retried within three synchronization rounds.
 
 Kernel map/program memory is charged alongside UMEM to the shared 384 MiB capture budget; reload temporarily charges old and new generations. See [reload limitations](./control-plane.md#reload-and-runtime-generations).
 
@@ -279,8 +277,7 @@ Endpoint output can use one reserved UMEM frame in a single-member realm when `1
 
 XDP owns canonical routing, domain and health publication through the userspace backend. The native API reports datapath kind `userspace` without claiming hardware counters or program/attachment inventory. TC listener/token and kernel witness APIs remain unsupported.
 
-Fixed aggregate counters distinguish queue/credit/capacity refusals from native-ID
-history precision loss and successful peer reclamation. Only actual refusal
+Fixed aggregate counters distinguish queue/credit/capacity refusals from successful peer reclamation. Only actual refusal
 episodes emit a warning; recurring pressure is summarized at debug level rather
 than logged per packet.
 The same owner sampler acquires each queue's six kernel socket counters and raw
@@ -304,7 +301,7 @@ ring cannot disprove earlier starvation. See the [API semantics](../reference/ap
 
 `datapath.poll_mode` selects Event or adaptive policy; both start in Event. Adaptive requires a matching exact-executable/counting/device/offload/parameter calibration, sustained separate RX or TX PPS across at least two complete nonoverlapping windows, real pollable device obligations and shared process quota. Unknown source receipts, asynchronous SYN/Initializing/DNS admission, queue refusals, descriptors, CQ and empty probes are not qualification. TX counts complete producer publications, including generated and SG packets, not a send method's returned success or descriptor count. Parameter bounds and the candidate/qualified record are in the [global reference](../reference/global.md).
 
-The same capture Runtime services drivers, timers, completion/FILL, control, bounded RX/TX and close. A pending real policy reader stays pinned beside that service; blocked-ready alone does not spin. Each active interval ends with settlement and cooperative Event re-evaluation/yield. Quota replenishes only when an actual owner boundary observes elapsed time; there is no idle quota/sample timer. Required Event fallback deadlines for real device visibility/completion obligations remain.
+The same capture Runtime services drivers, timers, completion/FILL, control, bounded RX/TX and close. Each active interval ends with settlement and cooperative Event re-evaluation/yield. Quota replenishes only when an actual owner boundary observes elapsed time; there is no idle quota/sample timer. Required Event fallback deadlines for real device visibility/completion obligations remain.
 
 Every selected device, metadata/veth included, has a cold-funded retained ethtool descriptor and bounded query buffers. Actual active bits are queried before each bounded Busy probe round; query/compare time is charged inside the interval. A mutation during a round is observed at the next scan, not atomically excluded. MONOTONIC-before/BOOTTIME/MONOTONIC-after samples intersect their offset intervals; ordinary overlapping uncertainty permits qualification, while disjoint/error/backwards/long-gap observations clear it. Reported resolution and non-atomic-read uncertainty cannot prove that a smaller suspend was absent. Protocol Instant and final scoped publication/authority checks retain their original semantics.
 
@@ -313,11 +310,11 @@ Event startup emits reproducible executable/context/counting identities even wit
 The ignored `xdp::tests::driven_kernel::adaptive` entries
 `actual_owner_clock_budget_fairness_and_live_features` (Copy) and
 `actual_zerocopy_owner_clock_budget_fairness_and_live_features` (ZeroCopy) run
-the same complete fixture. A Core owner and a separate Endpoint owner share one
+the same complete fixture. Two independent Endpoint owners share one
 process ledger, including every reconstruction of the Endpoint owner. A single
-45-second absolute deadline starts before initialization and includes traffic,
+180-second absolute deadline starts before initialization and includes traffic,
 clock/publication gaps, real socket app/retransmission/timer/close work, every
-queue's progress, both Core egress devices, same-thread fairness, quota/debt,
+queue's progress, both physical egress devices, same-thread fairness, quota/debt,
 independent publication, actual feature mutation/restoration, retained-query
 `ENODEV` and joined cleanup. The ZeroCopy entry requires actual `igb` driver
 identity, exactly queues `[0, 1]` and actual ZeroCopy on every bound port,
@@ -702,109 +699,6 @@ Per-outbound traffic counters are per CPU. TX packets and bytes are counted at `
 The backend API uses `TuplesKey`/`ConnState`, bounded map scans, and conditional retirement. Legacy `ConnTuple` CRUD, string IP/domain routes, cached parameter setters, and backend statistics adapters are removed. Load-time `DaeParam` globals, generation-owned IP/MAC/domain fact maps, `StatsManager`, and pinned `OUTBOUND_STATS` remain the authoritative paths.
 
 `just test-netns` includes production TC packet regressions: exact reverse-tuple RX accounting, cached-route health/readiness, and locally generated ICMPv6 Redirect suppression on LAN and WAN egress. L2 cases use `BPF_PROG_TEST_RUN`; L3 uses actual TUN interfaces in an isolated network namespace, including forwarded and hook-detached controls.
-
-## Core forwarding firewall and IPv4 NAT
-
-The optional [typed firewall/NAT configuration](../reference/routing.md#core-forwarding-firewall-and-ipv4-nat)
-extends the existing CoreForward owner; it is not another executor or an nftables
-configuration importer. The ordered stages are captured domain/interface identity,
-existing original/reply binding, original-fact firewall and DNAT, real input FIB,
-translated-fact forwarding firewall, SNAT, then the existing TTL/MTU/checksum and
-device-output path. Canonical traffic conditions compile through the same compiler
-and matcher, while allow/drop/reject and translation remain typed actions.
-
-One bounded table reserves original and DNAT aliases under the exact logical ingress
-identity; equal private tuples on different LAN/VLAN interfaces may coexist. Fully
-translated reply aliases and the public address/port allocator remain shared in the
-namespace/scope domain. Each direction pins its actual ifindex and attachment
-incarnation; arriving on the wrong interface cannot borrow a grant. TCP admission
-starts with SYN and requires the matching SYN-ACK sequence/acknowledgement and final
-ACK before establishment. Established owners retain the observed handshake proofs:
-matching SYN/SYN-ACK retransmissions, including prior SYN data and simultaneous
-open, remain admissible, but a new SYN sequence cannot take over the tuple. UDP
-reverse ownership is exact-peer, not a wildcard external-port grant. The first
-packet's receive timestamp fences older queued input; idle freshness also follows
-receive events, while current processing time drives expiration and capacity cleanup.
-IPv6 uses the same firewall owner without address translation. IPv4 NAT addresses
-must satisfy the transit unicast validator, excluding `0.0.0.0/8` and `240.0.0.0/4`
-as well as loopback, multicast and limited broadcast addresses.
-
-Established TCP bindings use a 7440-second idle horizon and UDP bindings 120 seconds;
-opening/closing proof states retain their 30-second horizon. FIN/RST flags alone
-cannot shorten established protection without receive-window authority. Current
-traffic Block precedes mutable lookup: a refused packet neither renews a binding
-nor allocates a translated IPv4 ID.
-
-Table storage and each binding's Arc metadata are charged before allocation;
-packet rewrites use the Core owner's already-funded bytes. Port searches skip
-candidate-dependent self-alias collisions; a collision or exhausted pool publishes
-no aliases. Expiry, policy revocation and MASQUERADE
-address removal close admission immediately, but output leases keep the binding,
-ports and charges alive until actual resource return. Route-only edits preserve the
-security epoch; firewall/NAT or relevant captured GeoIP changes advance it before
-publication, and removing/re-enabling the feature never resets it. Failed candidates
-retain the prior compiled sidecar. A route refresh does not migrate an owner.
-The runtime table has 1024 entries (the pure API permits at most 4096) and uses linear
-lookup/allocation; this is deliberately not a fast-path/offload claim.
-
-NAT assigns distinct IPv4 IDs to translated DF-clear datagrams, including packets
-that only fragment downstream; DF-set atomic traffic avoids this allocation.
-The funded global identity directory holds `min(binding_capacity × 64, 65536)`
-datagrams (65536 in the daemon), retaining binding/quote authority through output
-and CQ ownership. Reuse waits 120 seconds after observing the final owner return.
-This uses the conventional RFC 6864 maximum datagram lifetime, not a guarantee
-against arbitrary longer remote fragment queues or network delays. Exhaustion
-drops the affected packet without reusing a live ID. The conservative global pool
-can limit sustained DF-clear translation to roughly 546 datagrams/s even before
-additional hold time; it is not a high-rate NAT performance claim.
-
-Core also records non-authorizing native IPv4 ID history before any firewall/NAT
-policy is enabled. Both native-before-NAT and NAT-before-native share the output
-reassembly domain: unchanged IDs are remembered, and a plain packet is remapped
-only if its ID collides with retained translated output. These output/quote leases
-carry no conntrack grant and survive CQ, policy changes and first NAT enable.
-Authorization uses received wire facts; restoring a retained native quote's ID
-occurs only at the final forwarding frontier, never before lookup or a neighbor
-wait. ICMP echo identity remains part of quote matching.
-
-Exact native history has a separate `min(capacity × 64, 65536)` row bound; repeated
-raw IDs reuse history without spending the managed-ID pool. At exact-history or
-budget exhaustion, pre-funded per-ID counters conservatively retain the unknown
-ID globally instead of dropping ordinary plain forwarding or imposing the
-translated-packet rate ceiling on it. Overflow exclusion lasts final owner return
-plus 120 seconds and the bounded Core reassembly horizon (currently 30 seconds);
-completed quotes acquire independent retention before expiry or queueing. Domain
-precision decreases only at saturation. A required translation with no provably
-safe ID is still refused; no live identity is reused.
-
-History and actual conntrack/managed-ID storage are separately funded; the latter
-is allocated only when needed. The overflow owner retains 65536 atomic reference
-counts and retirement ticks plus bounded bitmaps through its last output/quote
-guard. Dynamic identity records own their reservations, so table Drop cannot
-refund memory still held by an exported lease. These are logical bounds, not
-whole-process RSS or high-rate NAT performance claims.
-
-Fragments use the existing reassembler, never a parallel NAT reassembler or
-invented non-first-fragment ports. Live/completing reassemblies and exported
-timeout quotes retain only their possible scoped address/protocol domains;
-tombstones and unrelated fragments cannot reset all identity retirement clocks.
-Translation occurs only after complete packet/checksum validation;
-subsequent fragmentation stays with CoreForward. Known admitted IPv4 ICMP error
-quotes restore inner addresses, ports, original ID and available checksum fields,
-including eight-byte TCP quotes without a checksum field. Non-first fragment
-quotes use retained ID authority and never interpret payload bytes as ports.
-IPv4 UDP zero checksums remain zero. Unknown/truncated quotes and unsupported
-quoted extension layouts fail closed. Related IPv6 errors do not imply IPv6 NAT.
-
-Focused unprivileged regressions live in `honk-datapath::firewall::tests`,
-`honk-core::routing::firewall::tests`, and `honk-config/tests/firewall.rs`.
-After the integration owner builds the test artifacts, these are no-build smoke
-entries: run the existing datapath test executable with `firewall::tests`, the
-existing core test executable with `routing::firewall::tests`, and the config
-`firewall` integration-test executable directly. No host interfaces, BPF load or
-network namespaces are needed. Source implementation and these packet tests do
-not establish device/hardware, real-kernel or performance validation; the full
-cross-backend validation matrix remains separate.
 
 ## Related docs
 

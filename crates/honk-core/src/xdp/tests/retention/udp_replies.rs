@@ -103,7 +103,7 @@ async fn udp_generated_wire_matches_cpu_including_empty_and_vlan() {
                 assert!(notice.0.load(Ordering::Acquire));
                 assert_eq!(send.await.unwrap(), payload.len());
                 assert_eq!(frame[..reference.len()], reference);
-                let Some(Retained::Endpoint(mut output)) = receipt else {
+                let Some(mut output) = receipt else {
                     panic!("missing direct sidecar")
                 };
                 assert!(output.cpu_bytes(1).is_none() && output.local_peer.is_some());
@@ -296,9 +296,7 @@ pub(in crate::xdp::tests) async fn real_cq(
             port.kick()?;
             port.complete(|outputs| {
                 for entry in outputs.iter_mut().flatten() {
-                    let Retained::Endpoint(sidecar) = entry else {
-                        panic!("wrong real CQ sidecar")
-                    };
+                    let sidecar = entry;
                     assert!(sidecar.cpu_bytes(1).is_none() && sidecar.local_peer.is_some());
                     assert!(realm.driver.complete_local(sidecar));
                     returned += 1;

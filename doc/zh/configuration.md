@@ -7,7 +7,7 @@ honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考]
 | 配置段 | 用途 | 参考 |
 | --- | --- | --- |
 | `global` | 选择接口、拨号行为、健康检查与运行时路径。 | [Global 参考](./reference/global.md) |
-| `datapath` | 显式选择 Linux XDP 捕获与 Direct 执行方式，可选 Core 防火墙/NAT；省略时保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择)、[防火墙/NAT](./reference/routing.md#core-转发防火墙与-ipv4-nat) |
+| `datapath` | 显式选择 XDP 或 TUN Endpoint；省略保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择) |
 | `node` | 用分享链接声明静态代理节点。 | [节点参考](./reference/nodes.md) |
 | `group` | 在节点与嵌套代理组之间选择。 | [代理组参考](./reference/groups.md) |
 | `routing` | 应用有序流量规则与默认出站。 | [路由参考](./reference/routing.md) |
@@ -32,7 +32,7 @@ honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考]
 - `check_tolerance` 这类毫秒配置项接受裸毫秒数、带 `ms` 的整数或带 `s` 的秒数，`1.5s` 就是 1500 ms。不足 1 ms 的小数部分会舍去；`1.5ms` 和 `m`、`h` 后缀无效。无效值会产生 warning 并保留默认值。
 - 引号外、词法单元开头的 `#` 开始注释；值内部的 `#` 按数据保留。链接的结束引号或订阅 `(UA)` 后缀后面紧贴的 `#` 也算注释，但会产生 `legacy-glued-hash` warning，所以注释前要留空白。词法单元开头的注释里，花括号不会闭合配置块。
 - 成对单引号或双引号内的花括号按数据处理。多余的右花括号 `}` 会被忽略，并报告一条诊断；有未闭合的块时，整个文档都会被拒绝。解析器能定位时，诊断会附上物理行号；错误文本不会回显任意输入内容。
-- 宽松配置段中的未知标量键产生诊断并被忽略，未知嵌套块按完整的已闭合子树跳过，不会将内容摊平到父块。只有文档列出的 `node` 和 `subscription` 包装块保留兼容遍历。未知的 `experimental` 外层设置及旧版 NFQUEUE 中不支持的内容都是错误。`datapath` 扩展采用严格规则：未知设置/块、重复设置/子块、无效值以及不支持的防火墙/NAT 组合会导致配置被拒绝，不会被忽略。见[方言参考](./reference/dialect.md#配置段与-include)。
+- 宽松配置段中的未知标量键产生诊断并被忽略，未知嵌套块按完整的已闭合子树跳过，不会将内容摊平到父块。只有文档列出的 `node` 和 `subscription` 包装块保留兼容遍历。未知的 `experimental` 外层设置及旧版 NFQUEUE 中不支持的内容都是错误。`datapath` 扩展采用严格规则：未知设置/块、重复设置/子块、无效值和不支持的组合会导致配置被拒绝，不会被忽略。见[方言参考](./reference/dialect.md#配置段与-include)。
 
 ### 使用 `include {}` 拆分配置
 

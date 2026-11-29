@@ -92,7 +92,6 @@ impl Capture {
             Vec::new(),
             endpoints.clone(),
             receiver,
-            false,
             polling,
             budget.clone(),
             shutdown.clone(),
@@ -195,26 +194,17 @@ impl Capture {
 
     fn receive(&self, shard: usize, packet: &[u8]) {
         let now = Instant::now();
-        let ingress = Ingress {
-            scope: self.realm.scope(),
-            namespace: 1,
-            ifindex: 2,
-            attachment: 1,
-            mark: MarkProvenance::BeforeSkb,
-        };
         self.shared
             .physical_endpoint(
                 &mut None,
                 &self.endpoints,
                 &self.realm,
                 shard,
-                ingress,
                 &[packet],
                 PacketView::from_slice(packet),
                 &mut [],
                 (now, now),
                 path(),
-                false,
                 None,
                 &mut None,
             )

@@ -462,7 +462,7 @@ global {
 }
 datapath {
     backend: xdp
-    direct: core
+    direct: endpoint
     interface {
         lan0: lan
         wan0: wan
@@ -470,14 +470,13 @@ datapath {
 }
 ```
 
-`direct` must be `core` (final Direct packets use CoreForward) or `endpoint`
-(Direct TCP terminates and relays). Firewall/NAT remain exclusive to `direct: core`.
+`direct: endpoint` is required. Direct TCP/UDP terminates locally and relays over new sockets. For old configurations, see [router migration](../../migration/en/xdp-core.md).
 
 Interface roles are trusted ingress LAN/WAN zones, not execution dispositions;
 every discovered RX queue is required.
 Do not also set `global.lan_interface` or `global.wan_interface` for XDP.
 The backend, Direct profile, effective AF_XDP binding mode, and interface/zone setup
-require restart. Supported firewall/NAT rules use transactional policy publication.
+require restart.
 Unknown settings and unsupported marked continuation requests are rejected, not ignored.
 Use `name: lan` or `name: wan` for physical capture. XDP Endpoint also accepts
 `name: l3_lan` for an [auxiliary IP interface](#auxiliary-l3-lan). Interface
@@ -488,7 +487,7 @@ declarations with a nested body, even an empty one, are rejected.
 `datapath.workers` is an XDP-only integer, either `1` (default) or `2`; changing it
 requires restart. Two workers require at least two actual physical queue owners
 and two CPUs in the effective cpuset. Each owns its queues and Stack shards on an
-OS thread; Host and Core coordination remain on worker 0. The logical realm,
+OS thread; Host coordination remains on worker 0. The logical realm,
 DNS/UDP source ownership and aggregate memory/flow limits do not multiply.
 Both workers share the existing single optional Busy grant. Calibration includes
 both queue/CPU contexts, so old single-owner evidence does not qualify the new setup.
@@ -499,9 +498,7 @@ Copy behavior, add `xsk_mode: copy` to the existing `datapath` block before
 upgrading. Without it, unsupported ZeroCopy rejects startup rather than silently
 falling back. Configurations that omit `datapath` keep TC unchanged.
 
-Core Direct requires `dial_mode: ip`; domain predicates use facts learned in the packet ingress scope. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
-
-Core's input-context FIB contract rejects nonzero IPv6 flow labels and router-specific extension/options execution it cannot preserve; Endpoint IPv6 support does not establish equivalent Core authority.
+Domain predicates use facts learned in the packet ingress scope. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
 
 ### Auxiliary L3 LAN
 
@@ -521,7 +518,7 @@ Configure up to eight distinct auxiliary names. They do not count as physical
 workers or RX queues. The interface must actually carry bare IP (`ARPHRD_NONE`),
 have an MTU of at least 1280, and not be used by a default route. An Ethernet,
 PPP or GRE device is not admitted merely because of its name. The role is not
-available with TC, TUN or Core Direct. Host egress interfaces must be distinct. A physical
+available with TC or TUN. Host egress interfaces must be distinct. A physical
 interface that fails XDP admission never falls back to TCX.
 
 An absent auxiliary interface can start in `waiting_link`. A present but
@@ -539,7 +536,7 @@ rule for that listener; the local-service exemption does not include port 53.
 `datapath.dns_projection` is an optional boolean for `backend: xdp` with
 `direct: endpoint` and at least one `lan`, `l3_lan` or Host interface. Omission
 and `true` both enable DNS projection. Set `false` to turn it off. A
-change to the effective value requires a restart. TC, TUN, XDP Core and XDP
+change to the effective value requires a restart. TC, TUN and XDP
 Endpoint without an eligible interface require omission. Either explicit boolean is
 rejected in those configurations. Duplicate declarations across merged sections
 or includes and explicit null in structured input are also rejected.
@@ -618,12 +615,7 @@ routing {
 | `host_facts` | Optional strict boolean, default `false`. `true` requires `queues: 1`, an `ebpf` build and real source capture. Changes require restart. |
 | `capture { ... }` | Required, 1–64 canonical CIDR networks in configured address families. Host bits and mutually containing redundant prefixes are rejected; entries are sorted and deduplicated. Only bare prefixes are accepted, without keyed entries or nested blocks. |
 
-TUN requires exactly one `tun` block; TC/XDP reject that block. TUN rejects
-`interface`, `xsk_mode`, explicit `poll_mode`, `dns_projection`, `busy_poll`,
-`firewall`, nonempty `nat`, and `direct: core`.
-Unknown fields and duplicate scalars/blocks reject across merged sections and
-includes. Structured input uses the same validation. This is an opt-in addition;
-existing configurations do not change meaning and need no TUN migration.
+TUN requires one `tun` block; TC/XDP reject it. TUN rejects XDP interfaces, binding and polling settings. Structured inputs, merged sections and includes use the same strict admission.
 
 Run on Linux with `/dev/net/tun`, permission to create/configure TUN and apply
 `SO_MARK`, and no `--mock-ebpf`. Explicitly disable NFQUEUE and leave

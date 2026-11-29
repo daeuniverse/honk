@@ -29,6 +29,7 @@ impl RouteTraceSlot {
         Self
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn retained_bytes(&self) -> usize {
         0

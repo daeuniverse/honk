@@ -339,27 +339,9 @@ pub(super) fn parse_condition(
     expression: Expression<'_, '_, '_>,
     ordinal: usize,
 ) -> Result<RoutingCondition, DetailedConfigError> {
-    parse_condition_inner(expression, ordinal, false)
-}
-
-pub(super) fn parse_condition_strict(
-    expression: Expression<'_, '_, '_>,
-    ordinal: usize,
-) -> Result<RoutingCondition, DetailedConfigError> {
-    parse_condition_inner(expression, ordinal, true).map_err(|mut error| {
-        error.diagnostic.setting = SettingPath::new("datapath");
-        error
-    })
-}
-
-fn parse_condition_inner(
-    expression: Expression<'_, '_, '_>,
-    ordinal: usize,
-    strict: bool,
-) -> Result<RoutingCondition, DetailedConfigError> {
     let mut condition = RoutingCondition::default();
     for matcher in expression.split("&&").filter(|matcher| !matcher.is_empty()) {
-        parse_route_matcher(&mut condition, matcher, ordinal, strict)?;
+        parse_route_matcher(&mut condition, matcher, ordinal)?;
     }
     Ok(condition)
 }
@@ -437,7 +419,6 @@ fn parse_route_matcher(
     condition: &mut RoutingCondition,
     matcher: Expression<'_, '_, '_>,
     ordinal: usize,
-    strict: bool,
 ) -> Result<(), DetailedConfigError> {
     let negated = matcher.starts_with("!");
     let matcher = if negated {
@@ -465,7 +446,7 @@ fn parse_route_matcher(
         "mac",
         "dscp",
     ] {
-        if let Some(args) = parse_call(matcher, name, ordinal, strict)? {
+        if let Some(args) = parse_call(matcher, name, ordinal)? {
             match name {
                 "dip" => parse_ip_args(&args, &mut target),
                 "domain" => parse_domain_args(&args, &mut target),
@@ -521,7 +502,6 @@ fn parse_call<'p, 'd, 'a>(
     matcher: Expression<'p, 'd, 'a>,
     name: &str,
     ordinal: usize,
-    strict: bool,
 ) -> Result<Option<Vec<Expression<'p, 'd, 'a>>>, DetailedConfigError> {
     if !matcher.parts().next().is_some_and(|part| {
         part.raw()
@@ -551,15 +531,7 @@ fn parse_call<'p, 'd, 'a>(
         .split(",")
         .map(Expression::unquote)
     {
-        if argument.is_empty() {
-            if strict {
-                return Err(matcher.error(
-                    "empty-matcher-argument",
-                    "firewall and NAT matchers require non-empty arguments and list elements",
-                    ordinal,
-                ));
-            }
-        } else {
+        if !argument.is_empty() {
             args.push(argument);
         }
     }

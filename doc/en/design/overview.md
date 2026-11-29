@@ -28,7 +28,7 @@ The root workspace contains nine crates. `honk-ebpf` is a separate Cargo project
 | `honk-ebpf-common` | member | `no_std`, `#[repr(C)]` constants and ABI types shared by kernel programs and userspace map writers. |
 | `honk-nfqueue` | member | Raw `NETLINK_NETFILTER` queue `320`, verdict ownership, and the owned nftables transaction. |
 | `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3` and `thiserror`. See [Userspace network stack](./netstack.md). |
-| `honk-datapath` | member | Scoped frame ownership, pure Core transit and stateful firewall/NAT; canonical policy and platform FIB authority remain in core/adapters. |
+| `honk-datapath` | member | Scoped identities, bounded frame/descriptor ownership and L2 output headers. |
 | `honk-xsk` | member | Linux XDP/AF_XDP primitives used by the configured daemon and explicit experimental consumers; no deferred-DMA release fence or hardware acceptance claim. |
 | `honk-outbound` | member | Protocol handlers, per-node runtimes, outbound groups, health state, URLTest probing, and the always-compiled Score scorer. |
 | `honk-core` | member | Engine library and binary: eBPF/NFQUEUE runtime, control plane, DNS, routing, relay, and Clash API. |
@@ -94,7 +94,7 @@ Changes to shared map keys, values, constants, or layouts must move together acr
 
 ## High-level data path
 
-The diagram and packet walk below describe default TC. Explicit [TUN Endpoint](./datapath.md#linux-tun-endpoint) uses one daemon-owned FD, scoped Stack, canonical Router and real outbound. Opt-in socket HostFacts support process routing; Direct is a new-dial relay without original socket-operation or pre-NAT/TTL equivalence. XDP retains its separate device/Core contracts.
+The diagram and packet walk below describe default TC. Explicit [TUN Endpoint](./datapath.md#linux-tun-endpoint) uses one daemon-owned FD, scoped Stack, canonical Router and real outbound. Opt-in socket HostFacts support process routing; Direct is a new-dial relay without original socket-operation or pre-NAT/TTL equivalence. XDP retains its separate physical capture and Gateway contracts.
 
 ```mermaid
 flowchart TB

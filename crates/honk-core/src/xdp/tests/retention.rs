@@ -160,7 +160,6 @@ fn segment_mss(
 
 fn output_realm(driver: PacketDriver, reply: ReturnPath, mtu: usize) -> Realm {
     let link = LogicalLink {
-        ifindex: 10,
         mtu: u32::try_from(mtu).unwrap(),
         mac: [4; 6],
         path: LinkPath {
@@ -173,13 +172,7 @@ fn output_realm(driver: PacketDriver, reply: ReturnPath, mtu: usize) -> Realm {
     Realm {
         realm_id: reply.realm,
         members: vec![reply.device],
-        ingress: Ingress {
-            scope: driver.scope(),
-            namespace: 1,
-            ifindex: 10,
-            attachment: 1,
-            mark: MarkProvenance::BeforeSkb,
-        },
+
         device: reply.device,
         generated: generated_layout(link),
         reply_header: None,
@@ -213,9 +206,7 @@ fn generate(
         .unwrap()
         .expect("actual Stack output");
     assert_eq!(attempt, GeneratedAttempt::Emitted);
-    let Retained::Endpoint(output) = &owner else {
-        panic!("generated Endpoint owner");
-    };
+    let output = &owner;
     let l2 = realm.generated.unwrap().0;
     assert!(output.cpu_bytes(length - l2).is_none());
     assert_eq!(output.scope(), realm.driver.scope());
@@ -308,17 +299,7 @@ fn receive(
     path: ReturnPath,
     now: Instant,
 ) {
-    receive_endpoint(
-        endpoints,
-        peers,
-        counters,
-        scope.scope(),
-        packet,
-        now,
-        path,
-        None,
-    )
-    .unwrap();
+    receive_endpoint(endpoints, peers, counters, scope.scope(), packet, now, path).unwrap();
 }
 
 fn fill_quiescent(peers: &mut Vec<Peer>, scope: ScopeId, now: Instant) {
@@ -570,11 +551,6 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
                 &forged,
             )
             .unwrap();
-            assert!(retained_endpoint(
-                &endpoints,
-                scope.scope(),
-                PacketView::from_slice(&error[..length])
-            ));
             receive(
                 &endpoints,
                 &mut peers,
@@ -598,11 +574,6 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
             )
             .unwrap();
             error[length - 1] ^= 1;
-            assert!(!retained_endpoint(
-                &endpoints,
-                scope.scope(),
-                PacketView::from_slice(&error[..length])
-            ));
             scope.receive(&error[..length], Instant::now());
             assert!(
                 scope
@@ -610,14 +581,6 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
                     .is_pending()
             );
             error[length - 1] ^= 1;
-            for split in [1, 23, length - 1] {
-                let segments = [&error[..split], &error[split..length]];
-                assert!(retained_endpoint(
-                    &endpoints,
-                    scope.scope(),
-                    PacketView::new(&segments).unwrap()
-                ));
-            }
             receive(
                 &endpoints,
                 &mut peers,
@@ -898,7 +861,7 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
         assert!(!endpoints.retains(scopes[0].scope(), newcomer, destination, 6));
         let mut pressure = Pressure::new(now);
         pressure.counters = counters;
-        assert!(pressure.sample(now + Duration::from_secs(1), None, 0, 0, peers.len()));
+        assert!(pressure.sample(now + Duration::from_secs(1), peers.len()));
         assert!(pressure.active);
         counters.refused = false;
         let (syn, mut flow) = scopes[0].poll_accept().unwrap();
@@ -918,7 +881,7 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
         assert!(endpoints.retains(scopes[0].scope(), newcomer, destination, 6));
         assert_eq!(scopes[0].stats().unwrap().half_open, 1024);
         pressure.counters = counters;
-        assert!(pressure.sample(now + Duration::from_secs(2), None, 0, 0, peers.len()));
+        assert!(pressure.sample(now + Duration::from_secs(2), peers.len()));
         assert!(
             !pressure.active,
             "successful reclamation is not a resource refusal"
@@ -1169,16 +1132,9 @@ async fn endpoint_realms_keep_each_output_on_its_actual_device_and_vlan_path() {
             let mut realm = Realm {
                 realm_id: reply_path.realm,
                 members: vec![device],
-                ingress: Ingress {
-                    scope: scope.scope(),
-                    namespace: 1,
-                    ifindex,
-                    attachment: 1,
-                    mark: MarkProvenance::BeforeSkb,
-                },
+
                 device,
                 link: LogicalLink {
-                    ifindex,
                     mtu: 1500,
                     mac: [4 + device as u8; 6],
                     path: LinkPath {
@@ -1283,16 +1239,9 @@ async fn realm_capacity_fallback_and_pending_head_never_export_a_suffix() {
         let mut realm = Realm {
             realm_id: reply_path.realm,
             members: vec![0],
-            ingress: Ingress {
-                scope: scope.scope(),
-                namespace: 1,
-                ifindex: 10,
-                attachment: 1,
-                mark: MarkProvenance::BeforeSkb,
-            },
+
             device: 0,
             link: LogicalLink {
-                ifindex: 10,
                 mtu: 1500,
                 mac: [4; 6],
                 path: LinkPath {
@@ -1349,8 +1298,7 @@ async fn realm_capacity_fallback_and_pending_head_never_export_a_suffix() {
         for (output, payload) in outputs.iter().zip([b"C", b"D"]) {
             assert!(output.as_ref().unwrap().packet().ends_with(payload));
         }
-        let mut completed =
-            outputs.map(|output| output.map(|output| Retained::Endpoint(output.into_owner())));
+        let mut completed = outputs.map(|output| output.map(|output| output.into_owner()));
         release_completed(&mut completed.each_mut().map(Option::as_mut));
         drop(completed);
         drop(sender);
@@ -1364,13 +1312,8 @@ async fn realm_capacity_fallback_and_pending_head_never_export_a_suffix() {
 async fn held_policy_publication_never_suspends_the_driven_scope_timer_owner() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (scope, owner, _budget, plane, _slots) = fixture_parts();
-        let authority = plane
-            .core_forward_policy(Execution::MixedEndpoints)
-            .await
-            .unwrap();
         let config = plane.config_handle();
-        let shutdown = plane.shutdown_intent();
-        let (endpoints, mut owner, mut driver) = driven(scope.clone(), owner, plane).await;
+        let (endpoints, owner, mut driver) = driven(scope.clone(), owner, plane).await;
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.1:443".parse().unwrap();
         scope.receive(
@@ -1378,69 +1321,40 @@ async fn held_policy_publication_never_suspends_the_driven_scope_timer_owner() {
             Instant::now(),
         );
         let (_, flow) = scope.poll_accept().unwrap();
-        // A reload holds publication while Core resolution is due; no further RX arrives.
+        // No further RX arrives while config publication is locked.
         let publication = config.write().await;
-        let reader = Some(authority.read_policy());
-        tokio::pin!(reader);
         let timer = None;
         tokio::pin!(timer);
         let mut synacks = Vec::new();
         while synacks.len() < 2 {
-            let turned = turn(
-                reader.as_mut(),
-                |cx| owner.poll_join_plane(cx),
-                |cx, reading| {
-                    assert!(reading);
-                    let now = Instant::now();
-                    driver.service(cx, now);
-                    let mut outputs = [None];
-                    if driver.poll_outputs_class(cx, TxClass::Control, &mut outputs)
-                        == Poll::Ready(Some(1))
-                    {
-                        let output = outputs[0].take().unwrap();
-                        let ip = wire::parse_ip(output.packet()).unwrap();
-                        let (header, _) = tcp::parse(&output.packet()[ip.payload]).unwrap();
-                        assert_eq!(header.flags, tcp::SYN | tcp::ACK);
-                        synacks.push(header.seq);
-                        return Poll::Ready(Ok(()));
-                    }
-                    poll_deadline(timer.as_mut(), driver.deadline(), now, cx).map(Ok)
-                },
-                &shutdown,
-            )
+            poll_fn(|cx| {
+                let now = Instant::now();
+                driver.service(cx, now);
+                let mut outputs = [None];
+                if driver.poll_outputs_class(cx, TxClass::Control, &mut outputs)
+                    == Poll::Ready(Some(1))
+                {
+                    let output = outputs[0].take().unwrap();
+                    let ip = wire::parse_ip(output.packet()).unwrap();
+                    let (header, _) = tcp::parse(&output.packet()[ip.payload]).unwrap();
+                    assert_eq!(header.flags, tcp::SYN | tcp::ACK);
+                    synacks.push(header.seq);
+                    return Poll::Ready(());
+                }
+                poll_deadline(timer.as_mut(), driver.deadline(), now, cx)
+            })
             .await;
-            assert!(matches!(turned, Turn::Serviced(Ok(()))));
         }
         assert_eq!(
             synacks[0], synacks[1],
             "the protocol deadline retransmitted the SYN-ACK"
         );
         drop(publication);
-        loop {
-            let turned = turn(
-                reader.as_mut(),
-                |cx| owner.poll_join_plane(cx),
-                |cx, _| {
-                    driver.service(cx, Instant::now());
-                    Poll::Pending
-                },
-                &shutdown,
-            )
-            .await;
-            if let Turn::Read(read) = turned {
-                drop(read);
-                break;
-            }
-        }
-        assert!(
-            reader.is_none(),
-            "the pinned acquisition completed instead of restarting"
-        );
         drop(flow);
         join_driven(endpoints, owner, &mut driver).await;
     })
     .await
-    .expect("a pending policy reader must sit beside the sole scope timer owner");
+    .expect("holding configuration publication must not starve the scope timer");
 }
 
 #[tokio::test]
@@ -1604,7 +1518,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         let mut first_wire = vec![0; header.len() + first.packet().len()];
         fill_output(&mut [&mut first_wire], &header, first.packet()).unwrap();
         assert_eq!(fragment_bytes(&first_wire[22..]).1, 0);
-        let mut completed = [Some(Retained::Endpoint(first.into_owner()))];
+        let mut completed = [Some(first.into_owner())];
         assert!(
             realm
                 .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
@@ -1872,7 +1786,7 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
                 let output = outputs[0].take().unwrap();
                 assert_eq!(output.flow_id(), Some(flow.flow_id()));
                 assert!(output.packet().ends_with(b"original retained bytes"));
-                Retained::Endpoint(output.into_owner())
+                output.into_owner()
             };
             completed.push(Some(held));
             flow.abort();
@@ -2017,7 +1931,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             );
             fill_output(&mut [first, last], &header, output.packet()).unwrap();
             assert_eq!(check_tcp_frame(&wire, reply, server, client).1, payload);
-            let mut completed = [Some(Retained::Endpoint(output.into_owner()))];
+            let mut completed = [Some(output.into_owner())];
             release_completed(&mut completed.each_mut().map(Option::as_mut));
             drop(completed);
             drop(flow);
@@ -2091,7 +2005,7 @@ async fn gateway_output_owners() {
             "G17 real_owner stage=exported scope={:?} source={address} retained=true",
             scope.scope()
         );
-        let mut retained = Retained::Endpoint(exported.into_owner());
+        let mut retained = exported.into_owner();
         assert!(endpoints.retains_source(scope.scope(), address));
         println!(
             "G17 simulated_completion stage=before_release_completed scope={:?} source={address} retained=true nic_tx=false",
@@ -2189,12 +2103,9 @@ pub(super) async fn gateway_g17_port_outputs(
     assert!(endpoints.retains_source(scope.scope(), client.ip()));
     let before = port.counters();
     let error = port
-        .transmit_with(
-            TxClass::Bulk,
-            0,
-            Retained::Endpoint(output.into_owner()),
-            |_, _| panic!("invalid packet extent must release before materialization"),
-        )
+        .transmit_with(TxClass::Bulk, 0, output.into_owner(), |_, _| {
+            panic!("invalid packet extent must release before materialization")
+        })
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(port.counters(), before);
@@ -2261,11 +2172,9 @@ sock.close()
     port.transmit_with(
         TxClass::Bulk,
         frame.len(),
-        Retained::Endpoint(output.into_owner()),
+        output.into_owner(),
         |retained, target| {
-            let Retained::Endpoint(owner) = retained else {
-                return Err(io::Error::other("wrong G17 output owner"));
-            };
+            let owner = retained;
             fill_output(
                 target,
                 &header,

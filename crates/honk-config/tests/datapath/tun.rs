@@ -601,7 +601,7 @@ fn tun_device_restart_identity_compares_every_setting() {
         assert!(!changed.same_device_setup(&original), "{key}");
     }
     let mut changed = original.clone();
-    changed.direct = Some(DirectProfile::Core);
+    changed.direct = None;
     assert!(!original.same_device_setup(&changed));
     changed = original.clone();
     changed.backend = Backend::Xdp;
@@ -679,8 +679,7 @@ fn tun_structured_interface_presence_and_parse_only_boundary_are_preserved() {
     assert_eq!(
         serde_json::to_value(tc).unwrap()["datapath"],
         serde_json::json!({
-            "backend":"tc", "direct":null, "xsk_mode":null, "interfaces":[],
-            "firewall":null, "nat":{"prerouting":[],"postrouting":[]}
+            "backend":"tc", "direct":null, "xsk_mode":null, "interfaces":[]
         })
     );
     let xdp = Config::from_json_str(

@@ -1,19 +1,6 @@
 use super::*;
 
-pub(super) enum Retained {
-    Endpoint(OutputOwner),
-    Forward {
-        _owner: ForwardLease,
-        _peer: Option<worker::PeerPin>,
-    },
-    Error {
-        _binding: Option<honk_datapath::firewall::BindingLease>,
-        _peer: Option<worker::PeerPin>,
-    },
-    Generated {
-        _owner: Box<GeneratedError>,
-    },
-}
+pub(super) type Retained = OutputOwner;
 
 const _: () = assert!(size_of::<Retained>() <= 128);
 
@@ -29,27 +16,24 @@ pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option
     let mut last = None;
     let mut pins = worker::BatchUnpin::default();
     for owner in completed.iter_mut().filter_map(Option::take) {
-        if let Retained::Endpoint(output) = owner {
-            pins.push(output.local_peer.take());
-            let scope = output.scope();
-            let index = match last {
-                Some((key, index)) if key == scope => index,
-                _ => {
-                    let index = realms
-                        .iter()
-                        .position(|r| r.driver.is_local() && r.driver.scope() == scope);
-                    last = Some((scope, index));
-                    index
-                }
-            };
-            if index.is_some_and(|i| realms[i].driver.complete_local(output)) {
-                continue;
+        let output = owner;
+        pins.push(output.local_peer.take());
+        let scope = output.scope();
+        let index = match last {
+            Some((key, index)) if key == scope => index,
+            _ => {
+                let index = realms
+                    .iter()
+                    .position(|r| r.driver.is_local() && r.driver.scope() == scope);
+                last = Some((scope, index));
+                index
             }
-            outputs[count] = Some(output);
-            count += 1;
-        } else {
-            pins.push(None);
+        };
+        if index.is_some_and(|i| realms[i].driver.complete_local(output)) {
+            continue;
         }
+        outputs[count] = Some(output);
+        count += 1;
     }
     if count != 0 {
         OutputOwner::release_batch(&mut outputs[..count]);
@@ -73,80 +57,6 @@ impl ReturnPath {
                 .zip(other.vlan_tci)
                 .all(|(old, new)| old & 0x0fff == new & 0x0fff)
     }
-}
-
-pub(super) fn retained_endpoint(
-    endpoints: &PacketEndpoints,
-    scope: ScopeId,
-    view: PacketView<'_>,
-) -> bool {
-    let Ok(ip) = view.parse_ip() else {
-        return false;
-    };
-    if matches!(ip.proto, wire::PROTO_ICMP | wire::PROTO_ICMPV6) {
-        return retained_icmp(endpoints, scope, view, &ip);
-    }
-    if !matches!(ip.proto, 6 | 17) || ip.payload.len() < 4 {
-        return false;
-    }
-    let mut ports = [0; 4];
-    if view
-        .copy_to(ip.payload.start..ip.payload.start + 4, &mut ports)
-        .is_none()
-    {
-        return false;
-    }
-    endpoints.retained_transport(
-        scope,
-        std::net::SocketAddr::new(ip.src, u16::from_be_bytes([ports[0], ports[1]])),
-        std::net::SocketAddr::new(ip.dst, u16::from_be_bytes([ports[2], ports[3]])),
-        ip.proto,
-    )
-}
-
-#[inline(never)]
-fn retained_icmp(
-    endpoints: &PacketEndpoints,
-    scope: ScopeId,
-    view: PacketView<'_>,
-    ip: &wire::IpPacket,
-) -> bool {
-    if view.transport_ports(ip).is_err() || ip.payload.len() < 8 {
-        return false;
-    }
-    let mut kind = [0; 2];
-    if view
-        .copy_to(ip.payload.start..ip.payload.start + 2, &mut kind)
-        .is_none()
-    {
-        return false;
-    }
-    if !matches!((ip.src.is_ipv4(), kind[0]), (true, 3) | (false, 1 | 2)) {
-        return false;
-    }
-    let mut quote = [0; 40 + 8 * 2048 + 8];
-    let count = (ip.payload.len() - 8).min(quote.len());
-    if view
-        .copy_to(
-            ip.payload.start + 8..ip.payload.start + 8 + count,
-            &mut quote[..count],
-        )
-        .is_none()
-    {
-        return false;
-    }
-    let Some(quote) = wire::icmp::parse_quoted(&quote[..count]) else {
-        return false;
-    };
-    quote.proto == wire::PROTO_TCP
-        && quote.seq.is_some()
-        && quote.src.is_ipv4() == ip.src.is_ipv4()
-        && endpoints.retains(
-            scope,
-            std::net::SocketAddr::new(quote.dst, quote.dst_port),
-            std::net::SocketAddr::new(quote.src, quote.src_port),
-            quote.proto,
-        )
 }
 
 #[cfg(test)]
@@ -276,7 +186,6 @@ fn remember_peer(
 }
 
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn receive_endpoint(
     endpoints: &PacketEndpoints,
     peers: &mut Vec<Peer>,
@@ -285,7 +194,6 @@ pub(super) fn receive_endpoint(
     packet: &[u8],
     now: Instant,
     path: ReturnPath,
-    admission: Option<EndpointAdmission>,
 ) -> io::Result<PacketReceive> {
     let policy = match wire::parse_ip(packet) {
         Ok(ip)
@@ -311,17 +219,7 @@ pub(super) fn receive_endpoint(
         policy.output = pending;
         remember_peer(peers, scope, source, path, now, policy, pressure)
     };
-    let result = match admission {
-        Some(admission) => endpoints.receive_admitted_with_source(
-            scope,
-            packet,
-            now,
-            admission,
-            check_output,
-            on_source,
-        ),
-        None => endpoints.receive_with_source(scope, packet, now, check_output, on_source),
-    };
+    let result = endpoints.receive_with_source(scope, packet, now, check_output, on_source);
     if result.as_ref().is_err_and(|error| {
         matches!(
             error.kind(),

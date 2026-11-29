@@ -334,7 +334,6 @@ impl Runtime {
                     meta,
                     ingress,
                     &host,
-                    None,
                     false,
                     |_, _, _, _| {
                         self.admission.load(Ordering::Acquire) && !self.endpoints.is_closing()

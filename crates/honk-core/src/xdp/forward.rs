@@ -104,20 +104,12 @@ impl Realm {
                 self.pending[usize::from(class == TxClass::Bulk)] = Some((output, path));
                 return Ok(false);
             }
-            port.transmit_with(
-                class,
-                length,
-                Retained::Endpoint(output.into_owner()),
-                |owner, target| {
-                    let Retained::Endpoint(owner) = owner else {
-                        return Err(io::Error::other("wrong Endpoint TX owner"));
-                    };
-                    let packet = owner
-                        .cpu_bytes(length - header.len())
-                        .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
-                    fill_output(target, &header, packet)
-                },
-            )?;
+            port.transmit_with(class, length, output.into_owner(), |owner, target| {
+                let packet = owner
+                    .cpu_bytes(length - header.len())
+                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
+                fill_output(target, &header, packet)
+            })?;
         }
         Ok(true)
     }
@@ -158,7 +150,7 @@ impl Realm {
         let (l2, l3) = frame.split_at_mut(l2_len);
         batch.emit(&mut self.driver, Some(l3), |n, owner| {
             l2.copy_from_slice(&header);
-            publish(l2_len + n, Retained::Endpoint(owner))
+            publish(l2_len + n, owner)
         })
     }
 
@@ -247,7 +239,7 @@ impl Realm {
             return Err(io::Error::other("generated Endpoint header length changed"));
         }
         l2.copy_from_slice(&header);
-        Ok(Some((l2_len + output.l3_len, Retained::Endpoint(owner))))
+        Ok(Some((l2_len + output.l3_len, owner)))
     }
 }
 
@@ -303,7 +295,7 @@ pub(super) fn service_generated_output(
                             &mut bodies[..count],
                             |i, len, owner| {
                                 heads[i].copy_from_slice(&header);
-                                sink.publish(header.len() + len, Retained::Endpoint(owner))
+                                sink.publish(header.len() + len, owner)
                             },
                         )
                     },
@@ -430,357 +422,14 @@ pub(super) fn submit_member_output(
     if !port.tx_packet_credit(class, length) {
         return Ok(Some(output));
     }
-    port.transmit_with(
-        class,
-        length,
-        Retained::Endpoint(output.into_owner()),
-        |owner, target| {
-            let Retained::Endpoint(owner) = owner else {
-                return Err(io::Error::other("wrong Endpoint output owner"));
-            };
-            fill_output(
-                target,
-                &header,
-                owner
-                    .cpu_bytes(length - header.len())
-                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
-            )
-        },
-    )?;
+    port.transmit_with(class, length, output.into_owner(), |owner, target| {
+        fill_output(
+            target,
+            &header,
+            owner
+                .cpu_bytes(length - header.len())
+                .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
+        )
+    })?;
     Ok(None)
-}
-
-pub(super) fn selected_egress(realms: &[Realm], route: Route) -> bool {
-    realms.iter().any(|realm| {
-        realm.ingress.ifindex == route.ifindex
-            && realm.link.path == route.l2
-            && realm.link.mac == route.source_mac
-    })
-}
-
-impl Runtime {
-    /// The earliest Waiting/Pending/reassembly/maintenance work, all resolved under readers.
-    pub(super) fn core_deadline(&self, now: Instant) -> Option<Instant> {
-        let mut deadline: Option<Instant> = None;
-        let mut include = |due: Instant| {
-            deadline = Some(deadline.map_or(due, |previous| previous.min(due)));
-        };
-        for work in &self.waiting {
-            include(work.retry.min(work.packet.deadline()));
-        }
-        for work in &self.pending {
-            let route = work.output.route();
-            let port = self
-                .devices
-                .iter()
-                .find(|device| device.info.ifindex == route.l2.physical_ifindex)
-                .map(|device| device.queues[0].io.get_ref());
-            let runnable = !selected_egress(&self.realms, route)
-                || port.is_none()
-                || work.output.next_len().is_none_or(|length| {
-                    port.is_some_and(|port| {
-                        port.tx_packet_credit(
-                            TxClass::Bulk,
-                            14 + 4 * usize::from(route.l2.vlan_count) + length,
-                        )
-                    })
-                });
-            include(if runnable {
-                now
-            } else {
-                work.output.deadline()
-            });
-        }
-        if let Some(core) = &self.core {
-            if let Some(due) = core.poll_reassembly_timeout(now) {
-                include(due);
-            }
-            if core.has_maintenance() {
-                include(self.core_maintenance_checked + Duration::from_secs(1));
-            }
-        }
-        deadline
-    }
-
-    pub(super) fn core_due(&self, now: Instant) -> bool {
-        !self.closing && self.core_deadline(now).is_some_and(|due| due <= now)
-    }
-
-    /// One bounded turn under the actual router/config readers acquired beside device
-    /// service; nothing here awaits, so no reader or scope lock crosses a suspension.
-    pub(super) fn resolve(&mut self, read: &PolicyRead<'_>) -> anyhow::Result<()> {
-        current_topology(
-            &mut self.topology,
-            self.gateway.as_deref(),
-            &self.devices,
-            &mut self.topology_lost,
-        )?;
-        let Some(core) = &mut self.core else {
-            return Ok(());
-        };
-        let now = Instant::now();
-        for _ in 0..self.waiting.len() {
-            let work = self.waiting.pop_front().unwrap();
-            if now >= work.packet.deadline() {
-                self.pressure.counters.waiting_expired =
-                    self.pressure.counters.waiting_expired.saturating_add(1);
-                self.pressure.counters.refused = true;
-                continue;
-            }
-            if now < work.retry {
-                self.waiting.push_back(work);
-                continue;
-            }
-            if retained_endpoint(
-                &self.endpoints,
-                work.scope,
-                PacketView::from_slice(work.packet.as_ref()),
-            ) {
-                if let Err(error) = qualify_receive(
-                    self.workers.endpoint_packet(
-                        &self.endpoints,
-                        work.scope,
-                        work.ingress_worker,
-                        work.packet,
-                        work.ingress_at,
-                        work.path,
-                        None,
-                        work.cell,
-                        work.peer,
-                    ),
-                    &mut self.qualified_rx,
-                    &mut self.qualification_unavailable,
-                ) && !matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                ) {
-                    return Err(error.into());
-                }
-                continue;
-            }
-            let decision = core.decide(read, work.packet, Some(work.mac), now)?;
-            current_topology(
-                &mut self.topology,
-                self.gateway.as_deref(),
-                &self.devices,
-                &mut self.topology_lost,
-            )?;
-            match decision {
-                Decision::Wait(packet) => self.waiting.push_back(Waiting {
-                    packet,
-                    retry: now + Duration::from_millis(10),
-                    mac: work.mac,
-                    scope: work.scope,
-                    ingress_worker: work.ingress_worker,
-                    path: work.path,
-                    ingress_at: work.ingress_at,
-                    cell: work.cell,
-                    peer: work.peer,
-                }),
-                Decision::Drop | Decision::LocalInput => {}
-                Decision::Endpoint(packet, admission) => {
-                    if let Err(error) = qualify_receive(
-                        self.workers.endpoint_packet(
-                            &self.endpoints,
-                            work.scope,
-                            work.ingress_worker,
-                            packet,
-                            work.ingress_at,
-                            work.path,
-                            Some(admission),
-                            work.cell,
-                            work.peer,
-                        ),
-                        &mut self.qualified_rx,
-                        &mut self.qualification_unavailable,
-                    ) && !matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                    ) {
-                        return Err(error.into());
-                    }
-                }
-                Decision::Forward(Prepared::Forward(output), generation) => {
-                    if self.pending.len() < PENDING {
-                        self.pending.push_back(Pending {
-                            output,
-                            generation,
-                            _cell: work.cell,
-                            _peer: work.peer,
-                        });
-                    } else {
-                        self.pressure.counters.pending_full =
-                            self.pressure.counters.pending_full.saturating_add(1);
-                        self.pressure.counters.refused = true;
-                    }
-                }
-                Decision::Forward(Prepared::Error { packet, error }, generation) => {
-                    let route = match core.error_route(&packet) {
-                        Ok(route) => route,
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
-                        Err(error) => return Err(error.into()),
-                    };
-                    current_topology(
-                        &mut self.topology,
-                        self.gateway.as_deref(),
-                        &self.devices,
-                        &mut self.topology_lost,
-                    )?;
-                    if let Some(route) = route
-                        && selected_egress(&self.realms, route)
-                        && let Some(device) = self
-                            .devices
-                            .iter_mut()
-                            .find(|device| device.info.ifindex == route.l2.physical_ifindex)
-                        && device.queues[0].io.get_ref().tx_credit(TxClass::Control)
-                        && let Some(length) =
-                            core.error(now, &packet, error, route, &mut self.staging)?
-                    {
-                        let header = match work.peer.as_ref().and_then(|peer| peer.path()) {
-                            Some(path) => return_header(
-                                path,
-                                route.source_mac,
-                                route.l2.physical_ifindex,
-                                packet.ip().src.is_ipv6(),
-                            )?,
-                            None => route.ethernet_header(packet.ip().src.is_ipv6())?,
-                        };
-                        core.submit(read, route, generation, || {
-                            if !packet.is_current(Instant::now()) {
-                                return Ok(None);
-                            }
-                            device.queues[0]
-                                .io
-                                .get_mut()
-                                .transmit_segments(
-                                    TxClass::Control,
-                                    &[&header, &self.staging[..length]],
-                                    Retained::Error {
-                                        _binding: packet.into_binding(),
-                                        _peer: work.peer.map(worker::PeerHold::into_pin),
-                                    },
-                                )
-                                .map(Some)
-                        })?;
-                    }
-                }
-            }
-        }
-        for _ in 0..self.pending.len() {
-            let mut work = self.pending.pop_front().unwrap();
-            if now >= work.output.deadline() {
-                self.pressure.counters.pending_expired =
-                    self.pressure.counters.pending_expired.saturating_add(1);
-                self.pressure.counters.refused = true;
-                continue;
-            }
-            let route = work.output.route();
-            if !selected_egress(&self.realms, route) {
-                continue;
-            }
-            current_topology(
-                &mut self.topology,
-                self.gateway.as_deref(),
-                &self.devices,
-                &mut self.topology_lost,
-            )?;
-            let Some(device) = self
-                .devices
-                .iter_mut()
-                .find(|device| device.info.ifindex == route.l2.physical_ifindex)
-            else {
-                continue;
-            };
-            let port = device.queues[0].io.get_mut();
-            let Some(length) = work.output.next_len() else {
-                continue;
-            };
-            let lease = work.output.lease();
-            let header = route.ethernet_header(
-                lease
-                    .retained_packet()
-                    .expect("owned forwarding cursor")
-                    .ip()
-                    .src
-                    .is_ipv6(),
-            )?;
-            if !port.tx_packet_credit(TxClass::Bulk, header.len() + length) {
-                self.pressure.counters.tx_credit =
-                    self.pressure.counters.tx_credit.saturating_add(1);
-                self.pressure.counters.refused = true;
-                self.pending.push_back(work);
-                continue;
-            }
-            let submitted = core.submit(read, route, work.generation, || {
-                if !lease
-                    .retained_packet()
-                    .expect("owned forwarding cursor")
-                    .is_current(Instant::now())
-                {
-                    return Ok(None);
-                }
-                port.transmit_with(
-                    TxClass::Bulk,
-                    header.len() + length,
-                    Retained::Forward {
-                        _owner: lease,
-                        _peer: work._peer.clone().map(worker::PeerHold::into_pin),
-                    },
-                    |_, target| {
-                        work.output
-                            .write_next_segments(target, &header)
-                            .map(|_| ())
-                            .ok_or_else(|| io::Error::other("Core SG materialization refused"))
-                    },
-                )
-                .map(Some)
-            })?;
-            if submitted.is_some() {
-                if work.output.is_complete() {
-                    qualify_packet(&mut self.qualified_rx, &mut self.qualification_unavailable);
-                } else {
-                    self.pending.push_back(work);
-                }
-            }
-        }
-        if let Some(error) = core.poll_reassembly_error(read, now, &mut self.staging)? {
-            let route = error.route;
-            current_topology(
-                &mut self.topology,
-                self.gateway.as_deref(),
-                &self.devices,
-                &mut self.topology_lost,
-            )?;
-            if selected_egress(&self.realms, route)
-                && error.peer_hold().is_none_or(|peer| peer.learned())
-                && let Some(device) = self
-                    .devices
-                    .iter_mut()
-                    .find(|device| device.info.ifindex == route.l2.physical_ifindex)
-            {
-                let header = match error.peer_hold().and_then(|peer| peer.path()) {
-                    Some(path) => return_header(
-                        path,
-                        route.source_mac,
-                        route.l2.physical_ifindex,
-                        self.staging[0] >> 4 == 6,
-                    )?,
-                    None => route.ethernet_header(self.staging[0] >> 4 == 6)?,
-                };
-                let port = device.queues[0].io.get_mut();
-                if port.tx_packet_credit(TxClass::Control, header.len() + error.len) {
-                    core.submit(read, route, error.generation, || {
-                        port.transmit_segments(
-                            TxClass::Control,
-                            &[&header, &self.staging[..error.len]],
-                            Retained::Generated { _owner: error },
-                        )
-                        .map(Some)
-                    })?;
-                }
-            }
-        }
-        self.core_maintenance_checked = Instant::now();
-        Ok(())
-    }
 }

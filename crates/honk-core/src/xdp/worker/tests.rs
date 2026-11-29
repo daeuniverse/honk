@@ -32,27 +32,19 @@ async fn physical_udp_close_during_source_validation_retires_cleanly() {
     let len = wire::udp::emit_packet(&mut packet, tuple.src, tuple.dst, b"in flight").unwrap();
     let now = Instant::now();
     let received = std::thread::scope(|threads| {
-        endpoints.receive_on_timed(
-            scope,
-            &packet[..len],
-            now,
-            now,
-            None,
-            false,
-            |src, pending| {
-                let peer = peers
-                    .retain(scope.scope(), src, path(), now, pending)
-                    .unwrap();
-                threads.spawn(|| endpoints.close());
-                // Close publishes admission before taking the scope lock held by this callback.
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !endpoints.is_closing() {
-                    assert!(Instant::now() < deadline, "close did not reach admission");
-                    std::thread::yield_now();
-                }
-                Some(peer)
-            },
-        )
+        endpoints.receive_on_timed(scope, &packet[..len], now, now, false, |src, pending| {
+            let peer = peers
+                .retain(scope.scope(), src, path(), now, pending)
+                .unwrap();
+            threads.spawn(|| endpoints.close());
+            // Close publishes admission before taking the scope lock held by this callback.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !endpoints.is_closing() {
+                assert!(Instant::now() < deadline, "close did not reach admission");
+                std::thread::yield_now();
+            }
+            Some(peer)
+        })
     });
     assert!(endpoints.is_closing());
     supervisor.run().await.unwrap();
@@ -83,15 +75,9 @@ async fn physical_peer_slots_reap_across_a_hole_and_relearn() {
         let mut packet = [0; 128];
         let len = wire::udp::emit_packet(&mut packet, client, destination, b"request").unwrap();
         let received = endpoints
-            .receive_on_timed(
-                scope,
-                &packet[..len],
-                now,
-                now,
-                None,
-                false,
-                |src, pending| peers.retain(scope.scope(), src, path, now, pending),
-            )
+            .receive_on_timed(scope, &packet[..len], now, now, false, |src, pending| {
+                peers.retain(scope.scope(), src, path, now, pending)
+            })
             .unwrap();
         assert_eq!(received.source.unwrap().src, client);
         received.taken_over
@@ -206,13 +192,6 @@ fn envelope(shared: &Shared, number: u8, scope: ScopeId, at: Instant) -> Envelop
     let mut cell = shared.pool.take().unwrap();
     cell.copy(&[&first, &last], &metadata).unwrap();
     Envelope {
-        ingress: Ingress {
-            scope,
-            namespace: 1,
-            ifindex: 2,
-            attachment: 3,
-            mark: MarkProvenance::BeforeSkb,
-        },
         scope,
         path: path(),
         ingress_at: at,
@@ -681,22 +660,13 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             .unwrap();
         let at = Instant::now();
         let scope = realm.scope();
-        let ingress = Ingress {
-            scope,
-            namespace: 1,
-            ifindex: 2,
-            attachment: 1,
-            mark: MarkProvenance::BeforeSkb,
-        };
         let path = path();
         let mut placements = Placements::new(1, &budget).unwrap();
         placements.entries.push(Placement {
             realm: realm.clone(),
             realm_id: path.realm,
-            ingress,
             device: path.device,
             link: LogicalLink {
-                ifindex: 2,
                 mtu: 1500,
                 mac: [4; 6],
                 path: LinkPath {
@@ -720,13 +690,11 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                     &endpoints,
                     &realm,
                     local,
-                    ingress,
                     segments,
                     PacketView::new(segments).unwrap(),
                     &mut [0; 1500],
                     (at, at),
                     path,
-                    false,
                     None,
                     &mut None,
                 )
@@ -736,7 +704,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                        worker: usize,
                        original: &[u8]| {
             let mut queued = inboxes[worker].try_recv().unwrap();
-            if matches!(queued.body, Some(PacketBody::Reassembled(_))) {
+            if queued.body.is_some() {
                 let ip = wire::parse_ip(queued.ip()).unwrap();
                 let expected = wire::parse_ip(original).unwrap();
                 assert_eq!(
@@ -790,11 +758,6 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
         .unwrap();
         reply.release();
         let quoted = [&ptb[..21], &ptb[21..n]];
-        assert!(retained_endpoint(
-            &endpoints,
-            scope,
-            PacketView::new(&quoted).unwrap()
-        ));
         input(1 - owner, &quoted);
         deliver(&mut inboxes, owner, &ptb[..n]);
         let ack = tcp_segment(client, destination, 101, server, tcp::ACK, &[]);
@@ -821,48 +784,25 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
 
         let next_client = clients.next().unwrap();
         let next = syn(next_client, destination);
-        assert!(!retained_endpoint(
-            &endpoints,
-            scope,
-            PacketView::from_slice(&next)
-        ));
-        let mut core =
-            honk_datapath::forward::CoreForward::new(&[ingress], Arc::clone(&budget), 1).unwrap();
-        let packet = core.receive(ingress, at, &next).unwrap().unwrap();
-        shared
-            .endpoint_packet(&endpoints, scope, 1, packet, at, path, None, None, None)
-            .unwrap();
-        if owner == 1 {
-            let duplicate = core.receive(ingress, at, &next).unwrap().unwrap();
-            shared
-                .endpoint_packet(&endpoints, scope, 0, duplicate, at, path, None, None, None)
-                .unwrap();
-            let late_ack = tcp_segment(next_client, destination, 1, 1, tcp::ACK, &[]);
-            input(0, &[&late_ack]);
+        input(1, &[&next]);
+        if owner == 0 {
             deliver(&mut inboxes, owner, &next);
-            deliver(&mut inboxes, owner, &next);
-            let tail = inboxes[owner].try_recv().unwrap();
-            assert_eq!(tail.ip(), &late_ack);
-            assert!(
-                matches!(&tail.payload, Payload::Endpoint { owner, .. } if owner.worker() == 1)
-            );
         }
+        input(1 - owner, &[&next]);
+        deliver(&mut inboxes, owner, &next);
         assert!(actual.poll_accept().is_some());
         assert!(actual.poll_accept().is_none());
         assert!(other.poll_accept().is_none());
-
         if members == 1 {
             let fresh = (41000..60000)
                 .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
                 .find(|client| realm.worker_for_tcp(*client, destination) == 1)
                 .unwrap();
             let [head, tail] = ipv4_halves(&syn(fresh, destination));
-            assert!(core.receive(ingress, at, &head).unwrap().is_none());
-            let complete = core.receive(ingress, at, &tail).unwrap().unwrap();
-            assert!(complete.is_reassembled());
-            shared
-                .endpoint_packet(&endpoints, scope, 1, complete, at, path, None, None, None)
-                .unwrap();
+            input(1, &[&head]);
+            let head = inboxes[0].try_recv().unwrap();
+            shared.dispatch_envelope(&endpoints, head, None).unwrap();
+            input(0, &[&tail]);
             assert_eq!(realm.owners()[0].poll_accept().unwrap().0.client, fresh);
             assert!(inboxes[1].try_recv().is_err());
         }
@@ -1057,7 +997,6 @@ async fn quiesce_mailbox(close_before_start: bool) {
         Vec::new(),
         endpoints.clone(),
         receiver,
-        false,
         polling,
         budget,
         shutdown,
@@ -1250,7 +1189,6 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         Vec::new(),
         endpoints.clone(),
         receiver,
-        false,
         polling,
         budget,
         shutdown,
@@ -1265,7 +1203,6 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
     let mut fault = envelope(&shared, 1, scope.scope(), Instant::now());
     fault.payload = Payload::Endpoint {
         owner: scope,
-        admission: None,
         check_output: false,
     };
     fault.l3_length += 1;

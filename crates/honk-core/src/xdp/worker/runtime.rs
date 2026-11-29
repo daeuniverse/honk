@@ -147,7 +147,6 @@ impl WorkerRuntime {
             {
                 let control = self.shared.secondary_test_control();
                 let wait = polling::testing::PendingWait {
-                    reading: false,
                     driver_deadline: self
                         .realms
                         .iter()
@@ -356,7 +355,6 @@ impl WorkerRuntime {
                     let placements = &self.placements.entries;
                     let realms = &mut self.realms;
                     let staging = &mut self.staging;
-                    let mixed = self.mixed;
                     let qualified = &mut self.qualified_rx;
                     let unavailable = &mut self.qualification_unavailable;
                     let mut failure = None;
@@ -408,33 +406,16 @@ impl WorkerRuntime {
                                     .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
                                 let view =
                                     PacketView::new(&l3[..count]).map_err(io::Error::other)?;
-                                let scope = placement.realm.scope();
-                                if mixed && !retained_endpoint(endpoints, scope, view) {
-                                    batch.take();
-                                    shared.handoff_segments(
-                                        0,
-                                        placement.ingress,
-                                        scope,
-                                        &l3[..count],
-                                        now,
-                                        path,
-                                        Payload::Ingress,
-                                        None,
-                                    )?;
-                                    return Ok(());
-                                }
                                 let report = shared.physical_endpoint(
                                     batch,
                                     endpoints,
                                     &placement.realm,
                                     1,
-                                    placement.ingress,
                                     &l3[..count],
                                     view,
                                     staging,
                                     (now, now),
                                     path,
-                                    mixed,
                                     realms
                                         .iter_mut()
                                         .find(|r| r.realm_id == path.realm && r.driver.is_local())

@@ -120,14 +120,12 @@ impl PacketEndpoints {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive_on_timed(
         &self,
         owner: &PacketScope,
         packet: &[u8],
         ingress_at: Instant,
         service_at: Instant,
-        mut admission: Option<EndpointAdmission>,
         check_output: bool,
         on_source: impl FnMut(ValidatedSource, bool) -> Option<crate::xdp::worker::PeerHold>,
     ) -> io::Result<PacketReceive> {
@@ -139,23 +137,14 @@ impl PacketEndpoints {
             ));
         }
         self.shared.udp_pool.reap_tasks();
-        let receive = |admission: &mut Option<EndpointAdmission>| {
-            owner.receive_realm_timed(
-                packet,
-                ingress_at,
-                service_at,
-                admission,
-                check_output,
-                on_source,
-            )
-        };
-        let (rx, received, physical) = if admission.is_some()
-            && wire::parse_ip(packet).is_ok_and(|ip| ip.proto == wire::PROTO_TCP)
-        {
-            EndpointAdmission::commit_pending(&mut admission, owner.scope(), receive)?
-        } else {
-            receive(&mut admission)
-        }?;
+        let (rx, received, physical) = owner.receive_realm_timed(
+            packet,
+            ingress_at,
+            service_at,
+            &mut None,
+            check_output,
+            on_source,
+        )?;
         owner.after_receive();
         match self.dispatch_received::<true>(
             owner,
@@ -163,7 +152,7 @@ impl PacketEndpoints {
             rx,
             received,
             None,
-            admission,
+            None,
             None,
             physical.as_ref(),
             None,
@@ -180,14 +169,12 @@ impl PacketEndpoints {
     }
 
     #[cfg(target_os = "linux")]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn receive_local_on_timed(
         &self,
         driver: &mut PacketDriver,
         packet: &[u8],
         ingress_at: Instant,
         service_at: Instant,
-        mut admission: Option<EndpointAdmission>,
         check_output: bool,
         on_source: impl FnMut(ValidatedSource, bool) -> Option<crate::xdp::worker::PeerHold>,
     ) -> io::Result<PacketReceive> {
@@ -199,32 +186,22 @@ impl PacketEndpoints {
                 "physical receive requires a physical owner",
             ));
         }
-        let scope = owner.scope();
         self.shared.udp_pool.reap_tasks();
-        let receive = |admission: &mut Option<EndpointAdmission>| {
-            driver.receive_realm_timed(
-                packet,
-                ingress_at,
-                service_at,
-                admission,
-                check_output,
-                on_source,
-            )
-        };
-        let (rx, received, physical) = if admission.is_some()
-            && wire::parse_ip(packet).is_ok_and(|ip| ip.proto == wire::PROTO_TCP)
-        {
-            EndpointAdmission::commit_pending(&mut admission, scope, receive)?
-        } else {
-            receive(&mut admission)
-        }?;
+        let (rx, received, physical) = driver.receive_realm_timed(
+            packet,
+            ingress_at,
+            service_at,
+            &mut None,
+            check_output,
+            on_source,
+        )?;
         let result = self.dispatch_received::<true>(
             driver.owner_scope(),
             packet,
             rx,
             received,
             None,
-            admission,
+            None,
             None,
             physical.as_ref(),
             None,

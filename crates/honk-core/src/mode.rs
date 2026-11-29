@@ -144,6 +144,7 @@ impl ModeState {
         }
     }
 
+    #[cfg(any(test, feature = "native-api"))]
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
@@ -440,10 +441,6 @@ impl DatapathFlagsHandle {
 
     pub fn snapshot(&self) -> ModeState {
         self.mode_state.read().clone()
-    }
-
-    pub(crate) fn mode_state(&self) -> &SharedModeState {
-        &self.mode_state
     }
 
     #[cfg(feature = "native-api")]
@@ -921,7 +918,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_mode_revision_fences_aba_and_ignores_flag_only_updates() {
+    async fn mode_revision_distinguishes_aba_and_ignores_flag_only_updates() {
         let (handle, state, _, _) = flags_fixture();
         handle.initialize(false, false).await.unwrap();
         let admitted = state.read().revision();
@@ -931,7 +928,7 @@ mod tests {
         handle.set_mode("Rule").await.unwrap();
         assert!(
             state.read().revision() > direct,
-            "Rule -> Direct -> Rule must not revive queued Core output"
+            "Rule -> Direct -> Rule must publish a new mode revision"
         );
         let rule = state.read().revision();
         handle.fence_nfqueue().await.unwrap();

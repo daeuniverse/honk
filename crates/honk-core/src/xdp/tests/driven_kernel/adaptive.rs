@@ -16,48 +16,9 @@ mod shared;
 // One combined window for every scenario; 45 s ran out mid-way on the 2-vCPU floor VM.
 const WINDOW: Duration = Duration::from_secs(180);
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Attempts {
-    started: u64,
-    completed: u64,
-    canceled: u64,
-}
-
-#[derive(Default)]
-struct ReaderAttempts {
-    started: AtomicU64,
-    completed: AtomicU64,
-    canceled: AtomicU64,
-}
-
-struct ReaderTicket {
-    attempts: Arc<ReaderAttempts>,
-    id: u64,
-    completed: bool,
-}
-
-impl Drop for ReaderTicket {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.attempts.canceled.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-impl ReaderAttempts {
-    fn snapshot(&self) -> Attempts {
-        Attempts {
-            started: self.started.load(Ordering::SeqCst),
-            completed: self.completed.load(Ordering::SeqCst),
-            canceled: self.canceled.load(Ordering::SeqCst),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct State {
     polling: Snapshot,
-    attempts: Attempts,
     fair_turns: u64,
     owner_thread: std::thread::ThreadId,
     fair_thread: Option<std::thread::ThreadId>,
@@ -74,9 +35,8 @@ impl State {
             "reason": state.reason, "pollable": state.pollable,
             "local_revision": state.local_revision, "process_revision": state.process_revision,
             "mode": format!("{:?}", state.mode), "busy_entries": state.busy_entries,
-            "waiting": state.waiting, "pending": state.pending, "cursors": state.cursors,
+            "cursors": state.cursors,
             "clock": format!("{:?}", state.clock), "clock_error": state.clock_error,
-            "attempts": {"started": self.attempts.started, "completed": self.attempts.completed, "canceled": self.attempts.canceled},
             "fair_turns": self.fair_turns,
             "missing_queue_data": state.queues.is_empty().then_some("polling_test_snapshot contains no queue observations"),
             "queues": state.queues.iter().map(|queue| serde_json::json!({
@@ -301,15 +261,7 @@ impl Owner {
         let owner_config = config.clone();
         let custody = Arc::new(std::sync::Mutex::new(None));
         let diagnostic_artifacts = artifacts.clone();
-        let label = if config
-            .datapath
-            .as_ref()
-            .is_some_and(|datapath| datapath.direct == Some(DirectProfile::Core))
-        {
-            "a"
-        } else {
-            "b"
-        };
+        let label = if namespace.name == "dut" { "a" } else { "b" };
         let thread_custody = Arc::clone(&custody);
         let thread = std::thread::Builder::new()
             .name(format!("e4-{}", namespace.name))
@@ -961,28 +913,9 @@ async fn serve(
         drop(started);
         true
     };
-    let attempts = Arc::new(ReaderAttempts::default());
-    let authority = runtime.core.as_ref().map(RoutedCore::authority);
-    let acquire = || {
-        authority.as_ref().map(|authority| {
-            let id = attempts.started.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut ticket = ReaderTicket {
-                attempts: Arc::clone(&attempts),
-                id,
-                completed: false,
-            };
-            async move {
-                let read = authority.read_policy().await;
-                ticket.completed = true;
-                ticket.attempts.completed.store(ticket.id, Ordering::SeqCst);
-                read
-            }
-        })
-    };
-    let reader = None;
     let timer = None;
     let notification = runtime.polling.notification();
-    tokio::pin!(reader, timer, notification);
+    tokio::pin!(timer, notification);
     let watchdog = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(watchdog);
     let mut failure = binding_failure.or_else(|| {
@@ -996,11 +929,11 @@ async fn serve(
                 anyhow::anyhow!("actual owner exceeded its independent fixture deadline")
             });
         }
-        if (failure.is_some() || shutdown.requested()) && !runtime.closing {
-            reader.set(None);
-            if let Err(error) = runtime.close_capture(&backend).await {
-                failure.get_or_insert(error);
-            }
+        if (failure.is_some() || shutdown.requested())
+            && !runtime.closing
+            && let Err(error) = runtime.close_capture(&backend).await
+        {
+            failure.get_or_insert(error);
         }
         if runtime.closing {
             break;
@@ -1012,7 +945,7 @@ async fn serve(
             request = receive.recv() => match request {
                 Some(Request::State(reply)) => {
                     let _ = reply.send(State {
-                        polling: runtime.polling_test_snapshot(), attempts: attempts.snapshot(),
+                        polling: runtime.polling_test_snapshot(),
                         fair_turns: fair_turns.load(Ordering::SeqCst),
                         owner_thread: std::thread::current().id(), fair_thread: *fair_thread.lock().unwrap(),
                         clock_events: control.clock_events(),
@@ -1049,11 +982,10 @@ async fn serve(
                     failure.get_or_insert_with(|| anyhow::anyhow!("fixture controller left an active owner"));
                 }
             },
-            joined = owner_step(&mut runtime, &mut owner, reader.as_mut(), &acquire, &shutdown,
+            joined = owner_step(&mut runtime, &mut owner, &shutdown,
                 timer.as_mut(), notification.as_mut()) => {
                 match joined {
                     Ok(Some(joined)) => {
-                        reader.set(None);
                         if let Err(error) = runtime.close_capture(&backend).await { failure.get_or_insert(error); }
                         joined_plane = Some(joined);
                         break;
@@ -1066,14 +998,13 @@ async fn serve(
     }
     fair_task.abort();
     let _ = fair_task.await;
-    reader.set(None);
     timer.set(None);
     let mut warned = false;
     let joined = match joined_plane {
         Some(joined) => joined,
         None => match join_endpoints(
             &mut owner,
-            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), false, notification.as_mut()),
+            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), notification.as_mut()),
             Instant::now(),
             &mut warned,
         )
@@ -1108,13 +1039,12 @@ async fn serve(
     }
     let state = State {
         polling: runtime.polling_test_snapshot(),
-        attempts: attempts.snapshot(),
         fair_turns: fair_turns.load(Ordering::SeqCst),
         owner_thread: std::thread::current().id(),
         fair_thread: *fair_thread.lock().unwrap(),
         clock_events: control.clock_events(),
     };
-    let source = if runtime.core.is_some() { "a" } else { "b" };
+    let source = if namespace.name == "dut" { "a" } else { "b" };
     let mut devices = Vec::new();
     for device in &mut runtime.devices {
         ensure!(
@@ -1157,18 +1087,17 @@ async fn serve(
     })
 }
 
-fn configuration(core: bool, xsk_mode: XskMode) -> anyhow::Result<Config> {
-    let interfaces = if core {
+fn configuration(primary: bool, xsk_mode: XskMode) -> anyhow::Result<Config> {
+    let interfaces = if primary {
         "dut0: lan\n dut1: wan"
     } else {
         "dut2: lan"
     };
-    let profile = if core { "core" } else { "endpoint" };
     let mut config = honk_config::parser::parse_dae_config(&format!(
         "global {{ dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }}\n\
          dns {{ bind: '' }}\n\
-         datapath {{ backend: xdp\n direct: {profile}\n interface {{ {interfaces} }} }}\n\
-         routing {{ dport(18084) -> packet-proof\n dport(18086) -> packet-proof\n fallback: direct }}"
+         datapath {{ backend: xdp\n direct: endpoint\n interface {{ {interfaces} }} }}\n\
+         routing {{ dport(18084) -> packet-proof\n dport(18085,18086) -> packet-proof\n fallback: direct }}"
     ))?;
     config.ensure_builtin_nodes();
     config.global.tcp_check_url.clear();

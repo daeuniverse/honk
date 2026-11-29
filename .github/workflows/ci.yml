@@ -109,8 +109,7 @@ jobs:
               - 'crates/honk-core/src/xdp/**'
               - 'crates/honk-core/src/lib.rs'
               - 'crates/honk-core/src/netlink/**'
-              - 'crates/honk-core/src/control/core_forward.rs'
-              - 'crates/honk-core/src/control/core_forward/**'
+              - 'crates/honk-core/src/netlink/addresses.rs'
               - 'crates/honk-core/src/control/packet_endpoint.rs'
               - 'crates/honk-core/src/control/packet_endpoint/**'
               - 'crates/honk-core/src/control/netstack.rs'
@@ -754,7 +753,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install --yes --no-install-recommends \
             busybox-static clang cmake coreutils ethtool file iproute2 iptables jq kbd kmod nftables \
             libbpf-dev libclang-dev libvirt-clients llvm pkg-config python3-argcomplete \
-            python3-requests python3-venv qemu-kvm rsync udev util-linux virtiofsd wireguard-tools zstd
+            python3-requests python3-venv qemu-kvm rsync strace udev util-linux virtiofsd wireguard-tools zstd
       - name: Configure KVM
         run: |
           set -euo pipefail
@@ -1059,7 +1058,7 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 install --yes --no-install-recommends \
             busybox-static clang cmake coreutils ethtool file iproute2 iptables jq kbd kmod nftables \
             libbpf-dev libclang-dev libvirt-clients llvm pkg-config python3-argcomplete \
-            python3-requests python3-venv qemu-kvm rsync udev util-linux virtiofsd wireguard-tools zstd
+            python3-requests python3-venv qemu-kvm rsync strace udev util-linux virtiofsd wireguard-tools zstd
       - name: Configure KVM
         run: |
           set -euo pipefail

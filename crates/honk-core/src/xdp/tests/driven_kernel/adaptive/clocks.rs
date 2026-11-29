@@ -17,29 +17,6 @@ fn drained(state: &State) -> bool {
         })
 }
 
-fn queued(state: &State, control: &Control) -> bool {
-    state.polling.waiting == 1
-        && state.polling.pending == 0
-        && state.attempts.started > state.attempts.completed
-        && control.pending_wait().is_some_and(|wait| wait.reading)
-}
-
-fn retained_reader(state: &State, expected: Attempts, label: &str) -> anyhow::Result<()> {
-    ensure!(
-        state.polling.waiting == 1 && state.polling.pending == 0,
-        "{label}: the original cold Core packet did not remain retained: {state:?}"
-    );
-    ensure!(
-        state.attempts.started == expected.started
-            && state.attempts.completed == expected.completed
-            && state.attempts.canceled == expected.canceled,
-        "{label}: the queued acquisition lost its place: {:?} -> {:?}",
-        expected,
-        state.attempts
-    );
-    Ok(())
-}
-
 fn completed_output(before: &Snapshot, after: &Snapshot, device: &str) -> bool {
     after.queues.iter().any(|queue| {
         queue.device == device
@@ -87,40 +64,24 @@ async fn publication_case<T>(
                     || state.polling.tx_high_windows >= enter_windows)
                 && state.polling.busy_entries > before.polling.busy_entries
                 && state.polling.probe_rounds > before.polling.probe_rounds
-                && state.polling.waiting == 0
-                && state.polling.pending == 0
         })
         .await?;
     rig.pump.set("a", false).await?;
-    let stream_start = rig
-        .a()
-        .wait_for(|state| {
-            drained(state) && state.polling.waiting == 0 && state.polling.pending == 0
-        })
-        .await?;
+    let stream_start = rig.a().wait_for(drained).await?;
 
     let first_writer = Arc::clone(&publication).write_owned().await;
     control.clear_pending();
     rig.tcp().step("COLD", label, "COLD").await?;
-    let original = rig
-        .a()
-        .wait_for(|state| {
-            queued(state, &control)
-                && drained(state)
-                && state.polling.clock.is_some()
-                && state.polling.clock_error.is_none()
-        })
-        .await?;
+    let original = rig.a().state().await?;
     let original_clock = original
         .polling
         .clock
-        .context("queued reader has no real clock observation")?;
+        .context("publication case has no real clock observation")?;
 
     let later_writer = publication.write_owned();
     tokio::pin!(later_writer);
     match interruption {
         Interruption::Gap => {
-            // A replacement during the gap would now queue behind this actual writer.
             ensure!(
                 futures::poll!(later_writer.as_mut()).is_pending(),
                 "{label}: later writer escaped the first publication writer"
@@ -138,7 +99,6 @@ async fn publication_case<T>(
                 .a()
                 .wait_for(|state| state.clock_events.gaps > original.clock_events.gaps)
                 .await?;
-            retained_reader(&reset, original.attempts, label)?;
             ensure!(
                 !reset.polling.high
                     && reset.polling.rx_high_windows == 0
@@ -177,18 +137,12 @@ async fn publication_case<T>(
     control.clear_pending();
     rig.tcp().step("APP", label, "APP").await?;
     let survivor = match interruption {
-        Interruption::Gap => {
-            let state = rig.a().state().await?;
-            retained_reader(&state, original.attempts, label)?;
-            state
-        }
+        Interruption::Gap => rig.a().state().await?,
         Interruption::Unavailable | Interruption::Offset => {
             let state = rig
                 .a()
                 .wait_for(|state| {
-                    queued(state, &control)
-                        && drained(state)
-                        && state.attempts.started > original.attempts.started
+                    drained(state)
                         && match interruption {
                             Interruption::Unavailable => {
                                 state.clock_events.errors > original.clock_events.errors
@@ -201,20 +155,11 @@ async fn publication_case<T>(
                 })
                 .await?;
             ensure!(
-                state.attempts.started == original.attempts.started + 1
-                    && state.attempts.canceled == original.attempts.canceled + 1
-                    && state.attempts.completed == original.attempts.completed,
-                "{label}: first clock-fault entry must replace exactly one real reader: {:?} -> {:?}",
-                original.attempts,
-                state.attempts
-            );
-            ensure!(
                 !state.polling.high
                     && state.polling.rx_high_windows == 0
                     && state.polling.tx_high_windows == 0,
                 "{label}: clock-fault entry retained old qualification: {state:?}"
             );
-            // The intentional cancellation must finish before the FIFO ordering witness queues.
             ensure!(
                 futures::poll!(later_writer.as_mut()).is_pending(),
                 "{label}: later writer escaped the first publication writer"
@@ -224,14 +169,11 @@ async fn publication_case<T>(
     };
 
     control.clear_pending();
-    let timed = rig
-        .a()
+    rig.a()
         .wait_for(|state| {
-            queued(state, &control)
-                && drained(state)
+            drained(state)
                 && control.pending_wait().is_some_and(|wait| {
-                    wait.reading
-                        && wait.idle_ports
+                    wait.idle_ports
                         && !wait.pending_outputs
                         && wait.driver_deadline.is_some_and(|due| {
                             due > Instant::now()
@@ -240,14 +182,9 @@ async fn publication_case<T>(
                 })
         })
         .await?;
-    retained_reader(&timed, survivor.attempts, label)?;
     rig.tcp().step("RETRANSMIT", label, "RETRANSMITTED").await?;
     rig.tcp().step("CLOSE", label, "CLOSED").await?;
-    let closed = rig
-        .a()
-        .wait_for(|state| queued(state, &control) && drained(state))
-        .await?;
-    retained_reader(&closed, survivor.attempts, label)?;
+    let closed = rig.a().wait_for(drained).await?;
     ensure!(
         completed_output(&stream_start.polling, &closed.polling, "dut0"),
         "{label}: real Endpoint app/retransmission/close publications did not complete through CQ"
@@ -272,7 +209,7 @@ async fn publication_case<T>(
             ensure!(
                 closed.clock_events.offsets == original.clock_events.offsets
                     && closed.clock_events.errors == original.clock_events.errors,
-                "{label}: ordinary-gap reader encountered an unexpected clock fault: {closed:?}"
+                "{label}: ordinary-gap owner encountered an unexpected clock fault: {closed:?}"
             );
         }
         Interruption::Unavailable => {
@@ -307,25 +244,8 @@ async fn publication_case<T>(
 
     drop(first_writer);
     let later_guard = later_writer.as_mut().await;
-    rig.tcp().step("FORWARDED", label, "FORWARDED").await?;
-    // The peer's new ICMP refusal can queue behind the later writer; only the
-    // original cold packet's wire/CQ and surviving acquisition are the proof.
-    let resolved = rig
-        .a()
-        .wait_for(|state| state.polling.pending == 0 && drained(state))
-        .await?;
-    ensure!(
-        resolved.attempts.completed == survivor.attempts.started
-            && resolved.attempts.canceled == survivor.attempts.canceled,
-        "{label}: original cold output did not resolve through the surviving acquisition: {resolved:?}"
-    );
-    ensure!(
-        completed_output(&closed.polling, &resolved.polling, "dut1")
-            && resolved.polling.qualified_rx > closed.polling.qualified_rx,
-        "{label}: original cold Core output did not publish and complete on actual A egress"
-    );
-    // Keep the later write guard until the original packet is on the wire and its CQ is drained.
     drop(later_guard);
+    rig.tcp().step("DELIVERED", label, "DELIVERED").await?;
 
     if !matches!(interruption, Interruption::Gap) {
         control.set_clock_fault(ClockFault::None);
@@ -345,11 +265,11 @@ async fn publication_case<T>(
             );
         }
         println!(
-            "{label}: real app/timer/close/CQ and cold-output FIFO order; clock restore events {:?} -> {:?}",
-            resolved.clock_events, restored.clock_events
+            "{label}: real app/timer/close/CQ and post-publication UDP delivery; clock restore events {:?} -> {:?}",
+            closed.clock_events, restored.clock_events
         );
     } else {
-        println!("{label}: real elapsed gap, app/timer/close/CQ and cold-output FIFO order");
+        println!("{label}: real elapsed gap, app/timer/close/CQ and post-publication UDP delivery");
     }
     Ok(())
 }

@@ -172,7 +172,7 @@ impl Runtime {
                 biased;
                 () = shutdown.wait() => anyhow::bail!("shutdown during auxiliary TUN activation"),
                 result = &mut ready => { result?; break; }
-                result = poll_fn(|cx| self.poll_service(cx, shutdown, timer.as_mut(), true, changed.as_mut())) => {
+                result = poll_fn(|cx| self.poll_service(cx, shutdown, timer.as_mut(), changed.as_mut())) => {
                     result?;
                     // Auxiliary capture is Endpoint-only; no pending Core reader needs discarding.
                     self.policy_recheck = false;

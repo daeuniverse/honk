@@ -7,7 +7,7 @@ honk uses a dialect of dae configuration syntax; the [dialect reference](./refer
 | Section | Purpose | Reference |
 | --- | --- | --- |
 | `global` | Select interfaces, dial behavior, health checks, and runtime paths. | [Global reference](./reference/global.md) |
-| `datapath` | Explicitly select Linux XDP capture and Direct execution, with optional Core firewall/NAT. Omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection), [firewall/NAT](./reference/routing.md#core-forwarding-firewall-and-ipv4-nat) |
+| `datapath` | Select XDP or TUN Endpoint; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
 | `node` | Declare static proxy nodes as share links. | [Node reference](./reference/nodes.md) |
 | `group` | Select among nodes and nested groups. | [Group reference](./reference/groups.md) |
 | `routing` | Apply ordered traffic rules and a fallback outbound. | [Routing reference](./reference/routing.md) |
@@ -32,7 +32,7 @@ The entry file and included `.dae` files must be UTF-8; other encodings are reje
 - Millisecond settings such as `check_tolerance` take bare milliseconds, an integer with `ms`, or seconds with `s`, so `1.5s` is 1500 ms. Fractions of a millisecond are dropped; `1.5ms` and the `m` and `h` suffixes are invalid. An invalid value warns and keeps the default.
 - An unquoted token-head `#` starts a comment; hashes inside bare values remain data. Entry readers also accept a glued `#` after a closing link quote or subscription `(UA)` suffix, with `legacy-glued-hash`; put whitespace before comments. Braces inside a token-head comment never close a block.
 - Braces inside matching single or double quotes are data. An unmatched closing `}` is ignored with a diagnostic; an unclosed block rejects the document. Detailed diagnostics carry physical line numbers where the current reader provides them; error text never echoes arbitrary input.
-- In lenient sections, unknown scalar keys are diagnosed and ignored, and unknown nested blocks are skipped as complete balanced subtrees, not flattened into their parent. Only documented node/subscription wrapper compatibility remains. Unknown outer `experimental` settings and unsupported legacy NFQUEUE content are errors. The `datapath` extension is strict: unknown settings/blocks, duplicate settings/subblocks, invalid values, and unsupported firewall/NAT compositions reject the configuration; they are not ignored. See the [dialect reference](./reference/dialect.md#sections-and-includes).
+- In lenient sections, unknown scalar keys are diagnosed and ignored, and unknown nested blocks are skipped as complete balanced subtrees, not flattened into their parent. Only documented node/subscription wrapper compatibility remains. Unknown outer `experimental` settings and unsupported legacy NFQUEUE content are errors. The `datapath` extension is strict: unknown settings/blocks, duplicate settings/subblocks, invalid values and unsupported combinations reject the configuration; they are not ignored. See the [dialect reference](./reference/dialect.md#sections-and-includes).
 
 ### Splitting a configuration with `include {}`
 

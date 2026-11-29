@@ -9,14 +9,10 @@ fn explicit_xdp_profile_and_zone_survive_both_adapters() {
         r#"
         datapath {
             backend: xdp
-            direct: core
+            direct: endpoint
             interface {
                 lan0: lan
                 wan0: wan
-            }
-            firewall {
-                original { default: allow }
-                forward { default: allow }
             }
         }
         routing { fallback: direct }
@@ -25,10 +21,9 @@ fn explicit_xdp_profile_and_zone_survive_both_adapters() {
     .unwrap();
     let datapath = config.datapath.as_ref().unwrap();
     assert_eq!(datapath.backend, Backend::Xdp);
-    assert_eq!(datapath.direct, Some(DirectProfile::Core));
+    assert_eq!(datapath.direct, Some(DirectProfile::Endpoint));
     assert_eq!(datapath.interfaces[0].role, InterfaceRole::Lan);
     assert_eq!(datapath.interfaces[1].role, InterfaceRole::Wan);
-    assert!(datapath.firewall.is_some());
     let decoded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
     assert_eq!(decoded.datapath, config.datapath);
     assert!(Config::default().datapath.is_none());
@@ -65,7 +60,6 @@ fn dns_projection_is_strict_and_compares_effective_restart_identity() {
             "backend: tun\ndirect: endpoint\ntun {\nname: honk0\naddress4: 198.18.0.1/32\ntable: 202\nrule_priority: 10000\ncapture { 0.0.0.0/0 }\n}",
             false,
         ),
-        ("backend: xdp\ndirect: core\ninterface { lan0: lan }", false),
         (
             "backend: xdp\ndirect: endpoint\ninterface { wan0: wan }",
             false,
@@ -213,6 +207,56 @@ fn workers_are_strict_xdp_presence_and_restart_identity() {
 }
 
 #[test]
+fn removed_router_settings_reject_dae_includes_json_and_toml() {
+    use honk_config::datapath::DatapathConfig;
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main.dae");
+    let part = directory.path().join("profile.dae");
+    std::fs::write(
+        &main,
+        "include { profile.dae }\ndatapath { backend: xdp\ninterface { lan0: lan } }",
+    )
+    .unwrap();
+    for (dae, json, toml) in [
+        (
+            "direct: core",
+            serde_json::json!({"direct":"core"}),
+            "direct='core'",
+        ),
+        (
+            "direct: endpoint\nfirewall {}",
+            serde_json::json!({"direct":"endpoint","firewall":{}}),
+            "direct='endpoint'\n[firewall]",
+        ),
+        (
+            "direct: endpoint\nnat {}",
+            serde_json::json!({"direct":"endpoint","nat":{}}),
+            "direct='endpoint'\n[nat]",
+        ),
+    ] {
+        std::fs::write(&part, format!("datapath {{ {dae} }}")).unwrap();
+        assert!(Config::from_file(main.to_str().unwrap()).is_err(), "{dae}");
+        let mut valid =
+            serde_json::json!({"backend":"xdp","interfaces":[{"name":"lan0","role":"lan"}]});
+        valid
+            .as_object_mut()
+            .unwrap()
+            .extend(json.as_object().unwrap().clone());
+        assert!(
+            serde_json::from_value::<DatapathConfig>(valid).is_err(),
+            "{json}"
+        );
+        let input = format!("backend='xdp'\ninterfaces=[{{ name='lan0', role='lan' }}]\n{toml}");
+        assert!(toml::from_str::<DatapathConfig>(&input).is_err(), "{input}");
+    }
+    for removed in ["nat", "firewall"] {
+        let mut v = serde_json::json!({"backend":"xdp","direct":"endpoint","interfaces":[{"name":"lan0","role":"lan"}]});
+        v[removed] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<DatapathConfig>(v).is_err());
+    }
+}
+
+#[test]
 fn native_direct_profile_is_rejected_by_both_adapters() {
     let source = |direct: &str| {
         format!("datapath {{\n backend: xdp\n direct: {direct}\n interface {{\n eth0: lan\n }}\n}}")
@@ -229,8 +273,8 @@ fn native_direct_profile_is_rejected_by_both_adapters() {
 fn xdp_requires_explicit_supported_execution_and_interfaces() {
     for body in [
         "backend: xdp\n interface {\n eth0: lan\n }",
-        "backend: xdp\n direct: core\n interface {\n eth0: lan\n eth0: wan\n }",
-        "backend: tc\n direct: core",
+        "backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n eth0: wan\n }",
+        "backend: tc\n direct: endpoint",
         "backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n firewall {\n original {\n default: allow\n }\n }",
         "backend: xdp\n direct: endpoint\n interface {\n auto: lan\n }",
         "backend: xdp\n direct: endpoint\n queue: 0\n interface {\n eth0: lan\n }",
@@ -249,8 +293,9 @@ fn interface_entries_reject_nested_settings_and_empty_blocks() {
         "lan0: lan {}",
         "lan0: lan {\n }",
     ] {
-        let source =
-            format!("datapath {{\n backend: xdp\n direct: core\n interface {{\n {entry}\n }}\n }}");
+        let source = format!(
+            "datapath {{\n backend: xdp\n direct: endpoint\n interface {{\n {entry}\n }}\n }}"
+        );
         let error = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
             &source,
             &mut Vec::new(),
@@ -263,68 +308,66 @@ fn interface_entries_reject_nested_settings_and_empty_blocks() {
 
 #[test]
 fn xdp_binding_adapters_preserve_copy_opt_in_and_effective_restart_identity() {
-    for direct in ["core", "endpoint"] {
-        let source = |setting: &str| {
-            format!(
-                "datapath {{\n backend: xdp\n direct: {direct}\n {setting}\n interface {{ dut0: lan }}\n}}"
-            )
-        };
-        let omitted = honk_config::parser::parse_dae_config(&source(""))
+    let source = |setting: &str| {
+        format!(
+            "datapath {{\n backend: xdp\n direct: endpoint\n {setting}\n interface {{ dut0: lan }}\n}}"
+        )
+    };
+    let omitted = honk_config::parser::parse_dae_config(&source(""))
+        .unwrap()
+        .datapath
+        .unwrap();
+    for (mode, expected) in [
+        (None, XskMode::ZeroCopy),
+        (Some("auto"), XskMode::Auto),
+        (Some("copy"), XskMode::Copy),
+        (Some("zerocopy"), XskMode::ZeroCopy),
+    ] {
+        let setting = mode
+            .map(|mode| format!("xsk_mode: {mode}"))
+            .unwrap_or_default();
+        let dae = honk_config::parser::parse_dae_config(&source(&setting))
             .unwrap()
             .datapath
             .unwrap();
-        for (mode, expected) in [
-            (None, XskMode::ZeroCopy),
-            (Some("auto"), XskMode::Auto),
-            (Some("copy"), XskMode::Copy),
-            (Some("zerocopy"), XskMode::ZeroCopy),
-        ] {
-            let setting = mode
-                .map(|mode| format!("xsk_mode: {mode}"))
-                .unwrap_or_default();
-            let dae = honk_config::parser::parse_dae_config(&source(&setting))
-                .unwrap()
-                .datapath
-                .unwrap();
-            let mut value = serde_json::json!({
-                "datapath": {
-                    "backend": "xdp",
-                    "direct": direct,
-                    "interfaces": [{"name": "dut0", "role": "lan"}]
-                }
-            });
-            if let Some(mode) = mode {
-                value["datapath"]["xsk_mode"] = mode.into();
+        let mut value = serde_json::json!({
+            "datapath": {
+                "backend": "xdp",
+                "direct": "endpoint",
+                "interfaces": [{"name": "dut0", "role": "lan"}]
             }
-            let json = Config::from_json_str(&value.to_string()).unwrap();
-            json.validate().unwrap();
-            let json = json.datapath.unwrap();
-            assert_eq!(dae, json);
-            assert_eq!(dae.xsk_mode, mode.map(|_| expected));
-            assert_eq!(dae.effective_xsk_mode(), expected);
-            assert_eq!(
-                omitted.same_device_setup(&dae),
-                expected == XskMode::ZeroCopy
-            );
-            assert_eq!(
-                dae.same_device_setup(&omitted),
-                expected == XskMode::ZeroCopy
-            );
-            let decoded: honk_config::datapath::DatapathConfig =
-                serde_json::from_str(&serde_json::to_string(&dae).unwrap()).unwrap();
-            assert_eq!(decoded, dae);
-            if mode.is_none() {
-                value["datapath"]["xsk_mode"] = serde_json::Value::Null;
-                let null = Config::from_json_str(&value.to_string()).unwrap();
-                null.validate().unwrap();
-                assert_eq!(null.datapath.unwrap(), omitted);
-            }
+        });
+        if let Some(mode) = mode {
+            value["datapath"]["xsk_mode"] = mode.into();
         }
-        assert!(
-            honk_config::parser::parse_dae_config(&source("xsk_mode: copy\n xsk_mode: zerocopy"))
-                .is_err()
+        let json = Config::from_json_str(&value.to_string()).unwrap();
+        json.validate().unwrap();
+        let json = json.datapath.unwrap();
+        assert_eq!(dae, json);
+        assert_eq!(dae.xsk_mode, mode.map(|_| expected));
+        assert_eq!(dae.effective_xsk_mode(), expected);
+        assert_eq!(
+            omitted.same_device_setup(&dae),
+            expected == XskMode::ZeroCopy
         );
+        assert_eq!(
+            dae.same_device_setup(&omitted),
+            expected == XskMode::ZeroCopy
+        );
+        let decoded: honk_config::datapath::DatapathConfig =
+            serde_json::from_str(&serde_json::to_string(&dae).unwrap()).unwrap();
+        assert_eq!(decoded, dae);
+        if mode.is_none() {
+            value["datapath"]["xsk_mode"] = serde_json::Value::Null;
+            let null = Config::from_json_str(&value.to_string()).unwrap();
+            null.validate().unwrap();
+            assert_eq!(null.datapath.unwrap(), omitted);
+        }
     }
+    assert!(
+        honk_config::parser::parse_dae_config(&source("xsk_mode: copy\n xsk_mode: zerocopy"))
+            .is_err()
+    );
     for mode in ["auto", "copy", "zerocopy"] {
         assert!(
             honk_config::parser::parse_dae_config(&format!(
@@ -348,7 +391,7 @@ fn included_xsk_mode_preserves_explicit_copy_and_rejects_duplicate_claims() {
     let directory = tempfile::tempdir().unwrap();
     let entry = directory.path().join("main.dae");
     let child = directory.path().join("child.dae");
-    let source = "include { child.dae }\ndatapath {\n backend: xdp\n direct: core\n interface { dut0: lan }\n}";
+    let source = "include { child.dae }\ndatapath {\n backend: xdp\n direct: endpoint\n interface { dut0: lan }\n}";
     std::fs::write(&entry, source).unwrap();
     for (setting, expected) in [
         ("xsk_mode: auto", XskMode::Auto),

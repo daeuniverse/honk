@@ -11,8 +11,6 @@ fn published(snapshot: &Snapshot) -> u64 {
 
 fn drained(state: &State) -> bool {
     !state.polling.pollable
-        && state.polling.waiting == 0
-        && state.polling.pending == 0
         && state.polling.queues.iter().all(|queue| {
             queue.counters.submitted == queue.counters.completed
                 && queue.rings.rx_producer == queue.rings.rx_consumer
@@ -104,20 +102,13 @@ async fn qualified(owner: &Owner, before: &State) -> anyhow::Result<State> {
 }
 
 async fn parked(owner: &Owner) -> anyhow::Result<(State, PendingWait)> {
-    let state = owner.wait_for(drained).await?;
-    ensure!(
-        state.attempts.started == 0
-            && state.attempts.completed == 0
-            && state.attempts.canceled == 0,
-        "Endpoint-only owner unexpectedly acquired Core policy: {state:?}"
-    );
+    owner.wait_for(drained).await?;
     owner.ready.control.clear_pending();
     // Publication must wake the idle owner before any already-armed driver or
     // maintenance timer can explain service.
     let state = owner.state().await?;
     loop {
         if let Some(wait) = owner.ready.control.pending_wait()
-            && !wait.reading
             && wait.idle_ports
             && !wait.pending_outputs
         {
@@ -444,7 +435,7 @@ async fn idle_and_endpoint_publication(rig: &mut Rig) -> anyhow::Result<()> {
     let (parked_state, wait) = parked(rig.b()).await?;
     let revision = control.serviced_revision();
     ensure!(
-        revision == parked_state.polling.local_revision && parked_state.attempts.started == 0,
+        revision == parked_state.polling.local_revision,
         "Endpoint-only baseline was not actually serviced before Pending"
     );
     let mut event = rig.b().config.clone();
@@ -475,11 +466,7 @@ async fn idle_and_endpoint_publication(rig: &mut Rig) -> anyhow::Result<()> {
     );
     let event = rig.b().state().await?;
     ensure!(
-        event.polling.mode == PollMode::Event
-            && event.polling.local_revision > revision
-            && event.attempts.started == 0
-            && event.attempts.completed == 0
-            && event.attempts.canceled == 0,
+        event.polling.mode == PollMode::Event && event.polling.local_revision > revision,
         "accepted reload was not consumed by the reader-free Endpoint owner: {event:?}"
     );
     let initial_a = calibrated(
@@ -598,9 +585,8 @@ async fn shared_overrun_and_rebuild(rig: &mut Rig) -> anyhow::Result<()> {
         rebuilt.polling.mode == PollMode::Event
             && !rebuilt.polling.high
             && rebuilt.polling.busy_entries == 0
-            && rebuilt.polling.probe_rounds == 0
-            && rebuilt.attempts.started == 0,
-        "rebuilt participant inherited local qualification or a Core reader: {rebuilt:?}"
+            && rebuilt.polling.probe_rounds == 0,
+        "rebuilt participant inherited local qualification: {rebuilt:?}"
     );
     drop(retired);
     let artifacts = rig.artifacts.clone();

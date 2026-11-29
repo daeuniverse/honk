@@ -8,7 +8,7 @@ impl CapturedConfig {
     }
 
     pub(crate) fn with_geo(mut self, geo: GeoSourceSet) -> Result<Self, DetailedConfigError> {
-        let requirements = GeoRequirements::for_forwarding(&self.config)
+        let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
             .union(&DnsRouter::geo_requirements(&self.config.dns));
         let source = &self.sources[0].source;
         self.dependencies.retain(|dependency| !dependency.asset);
@@ -67,32 +67,21 @@ impl CapturedConfig {
             ));
         }
         let dns_requirements = DnsRouter::geo_requirements(&config.dns);
-        let requirements = GeoRequirements::for_forwarding(&config).union(&dns_requirements);
+        let requirements =
+            GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
         geo.validate(&requirements)
             .map_err(|cause| dependency_error(source, "routing", cause))?;
         let hosts = hosts
             .parse()
             .map_err(|cause| dependency_error(source, "dns", cause))?;
-        let mut shared = crate::routing::SharedMatchers::default();
-        let mut router =
-            Router::from_config_sharing(&config.routing, &geo, &mut shared).map_err(|_| {
-                error(
-                    source,
-                    "routing",
-                    "invalid-routing-config",
-                    "routing configuration cannot be compiled",
-                )
-            })?;
-        router
-            .bind_firewall(&config, None, &geo, &mut shared)
-            .map_err(|_| {
-                error(
-                    source,
-                    "datapath.firewall",
-                    "invalid-firewall-config",
-                    "forwarding firewall configuration cannot be compiled",
-                )
-            })?;
+        let router = Router::from_config_with_geo_sources(&config.routing, &geo).map_err(|_| {
+            error(
+                source,
+                "routing",
+                "invalid-routing-config",
+                "routing configuration cannot be compiled",
+            )
+        })?;
         ControlPlane::compile_routing_plan(&config, &router).map_err(|_| {
             error(
                 source,
@@ -181,7 +170,7 @@ impl ValidatedConfig {
                 }
             }
         }
-        let requirements = GeoRequirements::for_forwarding(&self.config)
+        let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
             .union(&DnsRouter::geo_requirements(&self.config.dns));
         let mut dependencies = if let Some(geo) = &self.geo_sources {
             geo_dependencies(geo, &requirements)?

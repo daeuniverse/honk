@@ -23,7 +23,7 @@ fn direct_relay_requires_matching_physical_owners_and_one_endpoint_member() {
         (endpoint, 0, 0, 1, true),
         (endpoint, 2, 2, 2, true),
         (endpoint, 1, 1, 0, true),
-        (Some(DirectProfile::Core), 2, 2, 1, true),
+        (None, 2, 2, 1, true),
         (None, 1, 1, 1, true),
     ] {
         assert!(!direct_relay_eligible(
@@ -178,42 +178,31 @@ fn capture_close_folds_later_errors_without_losing_original_cause() {
 fn pressure_deadline_ends_after_the_recovery_sample() {
     let start = Instant::now();
     let mut pressure = Pressure::new(start);
-    assert_eq!(pressure.next_deadline(None), None);
+    assert_eq!(pressure.next_deadline(), None);
     pressure.counters.capture_rejected = 1;
     assert_eq!(
-        pressure.next_deadline(None),
+        pressure.next_deadline(),
         None,
         "diagnostics do not drive polling"
     );
     pressure.counters.refused = true;
     assert_eq!(
-        pressure.next_deadline(None),
+        pressure.next_deadline(),
         Some(start + Duration::from_secs(1))
     );
-    assert!(!pressure.sample(
-        start + Duration::from_secs(1) - Duration::from_nanos(1),
-        None,
-        0,
-        0,
-        0,
-    ));
+    assert!(!pressure.sample(start + Duration::from_secs(1) - Duration::from_nanos(1), 0,));
     assert_eq!(pressure.checked, start);
     assert!(pressure.counters.refused);
-    assert!(pressure.sample(start + Duration::from_secs(1), None, 0, 0, 0));
-    assert!(!pressure.sample(start + Duration::from_secs(1), None, 0, 0, 0));
+    assert!(pressure.sample(start + Duration::from_secs(1), 0));
+    assert!(!pressure.sample(start + Duration::from_secs(1), 0));
     assert!(pressure.active);
     assert_eq!(
-        pressure.next_deadline(None),
+        pressure.next_deadline(),
         Some(start + Duration::from_secs(2))
     );
-    assert!(pressure.sample(start + Duration::from_secs(2), None, 0, 0, 0));
+    assert!(pressure.sample(start + Duration::from_secs(2), 0));
     assert!(!pressure.active);
-    assert_eq!(pressure.next_deadline(None), None);
-    pressure.core.core_capacity = u64::MAX;
-    assert!(
-        !pressure.refusing(pressure.core),
-        "a saturated historic counter is not new work"
-    );
+    assert_eq!(pressure.next_deadline(), None);
 }
 
 #[test]

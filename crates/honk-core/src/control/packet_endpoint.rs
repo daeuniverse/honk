@@ -233,9 +233,8 @@ impl Shared {
 }
 
 /// An owning canonical route/config/runtime/mode decision, captured before ingress.
-pub struct EndpointAdmission {
+pub(in crate::control) struct EndpointAdmission {
     snapshot: Box<super::connection::routing::PacketRoutingSnapshot>,
-    pending: Option<super::core_forward::PendingEndpointAdmission>,
 }
 
 impl std::fmt::Debug for EndpointAdmission {
@@ -250,42 +249,12 @@ impl EndpointAdmission {
     }
 
     #[cfg(test)]
-    pub(in crate::control) fn captured_snapshot(
-        &self,
-    ) -> &super::connection::routing::PacketRoutingSnapshot {
-        &self.snapshot
-    }
-    #[cfg(test)]
-    pub(in crate::control) fn captured_snapshot_mut(
-        &mut self,
-    ) -> &mut super::connection::routing::PacketRoutingSnapshot {
-        &mut self.snapshot
-    }
-
-    #[cfg(test)]
     pub(in crate::control) fn new(
-        snapshot: super::connection::routing::PacketRoutingSnapshot,
-        budget: &Arc<MemoryBudget>,
-    ) -> io::Result<Self> {
-        Self::allocate(snapshot, budget, None)
-    }
-
-    pub(in crate::control) fn pending(
-        snapshot: super::connection::routing::PacketRoutingSnapshot,
-        budget: &Arc<MemoryBudget>,
-        pending: super::core_forward::PendingEndpointAdmission,
-    ) -> io::Result<Self> {
-        Self::allocate(snapshot, budget, Some(pending))
-    }
-
-    fn allocate(
         mut snapshot: super::connection::routing::PacketRoutingSnapshot,
         budget: &Arc<MemoryBudget>,
-        pending: Option<super::core_forward::PendingEndpointAdmission>,
     ) -> io::Result<Self> {
         let bytes = size_of::<super::connection::routing::PacketRoutingSnapshot>()
             + 2 * size_of::<usize>()
-            + size_of::<Option<super::core_forward::PendingEndpointAdmission>>()
             + snapshot.decision.retained_bytes()
             + snapshot.mode.name.capacity()
             + snapshot.mode_state.as_ref().map_or(0, |state| {
@@ -307,37 +276,12 @@ impl EndpointAdmission {
         }
         Ok(Self {
             snapshot: Box::new(snapshot),
-            pending,
         })
-    }
-
-    pub(in crate::control) fn commit_pending<R>(
-        admission: &mut Option<Self>,
-        scope: ScopeId,
-        commit: impl FnOnce(&mut Option<Self>) -> R,
-    ) -> io::Result<R> {
-        match admission
-            .as_mut()
-            .and_then(|admission| admission.pending.take())
-        {
-            Some(pending) => {
-                let result = pending.commit(scope, || commit(admission));
-                if result.is_err() {
-                    admission.take();
-                }
-                result
-            }
-            None => Ok(commit(admission)),
-        }
     }
 
     pub(in crate::control) fn into_snapshot(
         self,
     ) -> super::connection::routing::PacketRoutingSnapshot {
-        assert!(
-            self.pending.is_none(),
-            "packet policy must commit before use"
-        );
         *self.snapshot
     }
 }
@@ -885,8 +829,8 @@ impl PacketEndpoints {
         )
     }
 
-    /// Admit with the execution decision captured by the canonical Core classifier.
-    pub fn receive_admitted_with_source(
+    #[cfg(test)]
+    fn receive_admitted_with_source(
         &self,
         scope: ScopeId,
         packet: &[u8],
@@ -915,7 +859,6 @@ impl PacketEndpoints {
         meta: RxMeta,
         packet_now: Instant,
         ingress: &HostIngress,
-        admission: Option<EndpointAdmission>,
         check_output: bool,
         mut on_source: impl FnMut(ValidatedSource, SourceContext, &HostSourceFacts, bool) -> bool,
     ) -> io::Result<PacketReceive> {
@@ -924,7 +867,7 @@ impl PacketEndpoints {
             (packet, meta),
             packet_now,
             packet_now,
-            admission,
+            None,
             Some(ingress),
             check_output,
             |source, context, facts, pending| {
@@ -1025,48 +968,38 @@ impl PacketEndpoints {
             ));
         }
         self.shared.udp_pool.reap_tasks();
-        let mut receive = |admission: &mut Option<EndpointAdmission>| -> io::Result<_> {
-            Ok(if let Some(ingress) = host {
-                scope.receive_host_deferred_with_source(
-                    (packet, meta),
-                    now,
-                    ingress,
-                    admission,
-                    check_output,
-                    |source, context, facts, pending| {
-                        on_source(source, Some(context), Some(facts), pending)
-                    },
-                )?
-            } else if admission.is_some() || scope.is_sharded() {
-                let (rx, received) = scope.receive_timed_with_meta_source(
-                    (packet, meta),
-                    now,
-                    service_at,
-                    admission,
-                    check_output,
-                    |source, pending| on_source(source, None, None, pending),
-                );
-                (rx, received, None)
-            } else if REPORT {
-                let (rx, received) = scope.receive_with_meta_source(
-                    packet,
-                    meta,
-                    now,
-                    check_output,
-                    |source, pending| on_source(source, None, None, pending),
-                );
-                (rx, received, None)
-            } else {
-                (scope.receive(packet, now), PacketReceive::default(), None)
-            })
-        };
-        let tcp = admission.is_some()
-            && honk_netstack::wire::parse_ip(packet)
-                .is_ok_and(|ip| ip.proto == honk_netstack::wire::PROTO_TCP);
-        let (rx, received, completion) = if tcp {
-            EndpointAdmission::commit_pending(&mut admission, scope.scope(), receive)??
+        let (rx, received, completion) = if let Some(ingress) = host {
+            scope.receive_host_deferred_with_source(
+                (packet, meta),
+                now,
+                ingress,
+                &mut admission,
+                check_output,
+                |source, context, facts, pending| {
+                    on_source(source, Some(context), Some(facts), pending)
+                },
+            )?
+        } else if admission.is_some() || scope.is_sharded() {
+            let (rx, received) = scope.receive_timed_with_meta_source(
+                (packet, meta),
+                now,
+                service_at,
+                &mut admission,
+                check_output,
+                |source, pending| on_source(source, None, None, pending),
+            );
+            (rx, received, None)
+        } else if REPORT {
+            let (rx, received) = scope.receive_with_meta_source(
+                packet,
+                meta,
+                now,
+                check_output,
+                |source, pending| on_source(source, None, None, pending),
+            );
+            (rx, received, None)
         } else {
-            receive(&mut admission)?
+            (scope.receive(packet, now), PacketReceive::default(), None)
         };
         scope.after_receive();
         self.dispatch_received::<REPORT>(
@@ -1206,7 +1139,7 @@ impl PacketEndpoints {
         source: SocketAddr,
         destination: SocketAddr,
         dscp: u8,
-        mut routing: Option<EndpointAdmission>,
+        routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
         make: impl FnOnce(&Arc<MemoryBudget>) -> Option<FundedDatagram>,
@@ -1277,24 +1210,19 @@ impl PacketEndpoints {
                 Some(source) => Some(source.hold(scope)?),
                 None => Some(scope.hold_udp_source(source)?),
             };
-            let retained_source = packet_source.clone();
-            let reservation =
-                EndpointAdmission::commit_pending(&mut routing, scope.scope(), |_| {
-                    pool.reserve_payload_or_enqueue_at(
-                        scope.scope(),
-                        source,
-                        destination,
-                        DatagramPayload::Funded(bytes),
-                        None,
-                        crate::ebpf::UdpFlowOwner::packet(),
-                        epoch,
-                        slow,
-                        now,
-                        &self.shared.stats,
-                        packet_source,
-                    )
-                })?;
-            drop(retained_source);
+            let reservation = pool.reserve_payload_or_enqueue_at(
+                scope.scope(),
+                source,
+                destination,
+                DatagramPayload::Funded(bytes),
+                None,
+                crate::ebpf::UdpFlowOwner::packet(),
+                epoch,
+                slow,
+                now,
+                &self.shared.stats,
+                packet_source,
+            );
             return match reservation {
                 EndpointReservation::Initializing(mut lease) => {
                     lease.packet_routing = routing.map(EndpointAdmission::into_snapshot);
@@ -1328,17 +1256,16 @@ impl PacketEndpoints {
                 "packet routing source changed before DNS admission",
             ));
         }
-        let datagram =
-            EndpointAdmission::commit_pending(&mut routing, scope.scope(), |routing| Datagram {
-                scope: scope.scope(),
-                source,
-                destination,
-                dscp,
-                routing: routing.take(),
-                bytes,
-                source_work,
-                auxiliary: auxiliary.cloned(),
-            })?;
+        let datagram = Datagram {
+            scope: scope.scope(),
+            source,
+            destination,
+            dscp,
+            routing,
+            bytes,
+            source_work,
+            auxiliary: auxiliary.cloned(),
+        };
         permit.send(Work::Udp(datagram));
         Ok((false, true))
     }

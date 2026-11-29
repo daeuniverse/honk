@@ -32,23 +32,15 @@ struct Fixture {
     commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
     diagnostics: crate::config_diagnostics::SharedDiagnostics,
     backend: Arc<tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    authority: crate::control::core_forward::RoutingAuthority,
     router: Arc<tokio::sync::RwLock<crate::routing::Router>>,
     shutdown: Arc<crate::control::ShutdownIntent>,
 }
 
 impl Fixture {
-    async fn start(direct: DirectProfile) -> anyhow::Result<Self> {
-        let profile = match direct {
-            DirectProfile::Core => "core",
-            DirectProfile::Endpoint => "endpoint",
-        };
-        let config = honk_config::parser::parse_dae_config(&format!(
-            "global {{ dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }}\n\
-             dns {{ bind: '' }}\n\
-             datapath {{ backend: xdp\n direct: {profile}\n xsk_mode: copy\n interface {{ dut0: lan\n dut1: wan }} }}\n\
-             routing {{ fallback: direct }}",
-        ))?;
+    async fn start() -> anyhow::Result<Self> {
+        let config = honk_config::parser::parse_dae_config(
+            "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n dns { bind: '' }\n datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }\n routing { fallback: direct }",
+        )?;
         Self::start_config(config).await
     }
 
@@ -59,11 +51,6 @@ impl Fixture {
     async fn start_config_inner(mut config: Config, defer_gateway: bool) -> anyhow::Result<Self> {
         guard();
         let artifacts = PathBuf::from(std::env::var_os("HONK_XDP_ARTIFACT_ROOT").unwrap());
-        let direct = config
-            .datapath
-            .as_ref()
-            .and_then(|d| d.direct)
-            .context("fixture requires a Direct profile")?;
         config.ensure_builtin_nodes();
         config.global.tcp_check_url.clear();
         config.global.udp_check_dns = Some(vec!["127.0.0.1:9".into()]);
@@ -103,11 +90,8 @@ impl Fixture {
         let backend = plane.policy_backend_handle();
         let shutdown = plane.shutdown_intent();
         let router = plane.traffic_router();
-        let authority = plane.core_forward_policy(Execution::MixedEndpoints).await?;
         let (runtime, owner) =
             start_runtime(plane, &config, &artifacts, admission, pname, defer_gateway).await?;
-        ensure!(runtime.gateway.is_some() == (direct == DirectProfile::Endpoint));
-        ensure!(runtime.core.is_some() == (direct == DirectProfile::Core));
         Ok(Self {
             runtime,
             owner,
@@ -115,7 +99,6 @@ impl Fixture {
             commands,
             diagnostics,
             backend,
-            authority,
             router,
             shutdown,
         })
@@ -125,26 +108,7 @@ impl Fixture {
         &mut self,
         event: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
-        let reader = None;
-        let timer = None;
-        tokio::pin!(reader, timer);
-        let mut policy = PolicyWait {
-            reader: reader.as_mut(),
-            timer: timer.as_mut(),
-            started: 0,
-            blocked: None,
-            resumed: None,
-        };
-        drive_until(
-            &mut self.runtime,
-            &mut self.owner,
-            &mut policy,
-            || self.authority.read_policy(),
-            &self.shutdown,
-            event,
-            Hold::Released,
-        )
-        .await
+        drive_until(&mut self.runtime, &mut self.owner, &self.shutdown, event).await
     }
 
     async fn finish(mut self) -> anyhow::Result<()> {
@@ -161,13 +125,8 @@ impl Fixture {
         let (_plane, result) = join_endpoints(
             &mut self.owner,
             |cx| {
-                self.runtime.poll_service(
-                    cx,
-                    &self.shutdown,
-                    timer.as_mut(),
-                    false,
-                    notification.as_mut(),
-                )
+                self.runtime
+                    .poll_service(cx, &self.shutdown, timer.as_mut(), notification.as_mut())
             },
             Instant::now(),
             &mut warned,
@@ -350,7 +309,7 @@ async fn observations(
 async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -> anyhow::Result<()>
 {
     tokio::time::timeout(Duration::from_secs(45), async {
-        let mut fixture = Fixture::start(DirectProfile::Endpoint).await?;
+        let mut fixture = Fixture::start().await?;
         let _notrack = Notrack::install()?;
         let device = fixture.runtime.devices.iter().find(|device| device.info.name == "dut0").context("dut0")?;
         let ifindex = device.info.ifindex;
@@ -441,7 +400,7 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
 #[ignore = "requires the daemon smoke's private disposable-VM namespaces, real veth AF_XDP transmit and CQ"]
 async fn gateway_g17_real_veth_transmit_cq_and_early_release() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut fixture = Fixture::start(DirectProfile::Endpoint).await?;
+        let mut fixture = Fixture::start().await?;
         let device = fixture
             .runtime
             .devices
@@ -465,7 +424,7 @@ async fn gateway_g17_real_veth_transmit_cq_and_early_release() -> anyhow::Result
 #[ignore = "requires the guarded disposable guest and a physical veth AF_XDP TX/CQ"]
 async fn udp_slots_resume_only_after_real_cq() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut fixture = Fixture::start(DirectProfile::Endpoint).await?;
+        let mut fixture = Fixture::start().await?;
         let device = fixture
             .runtime
             .devices
@@ -488,7 +447,7 @@ async fn udp_slots_resume_only_after_real_cq() -> anyhow::Result<()> {
 async fn gateway_close_detaches_links_after_backend_unregister_timeout() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
         // If terminal ownership cannot be proven, retain the fixture until the test process exits.
-        let mut owned = std::mem::ManuallyDrop::new(Fixture::start(DirectProfile::Endpoint).await?);
+        let mut owned = std::mem::ManuallyDrop::new(Fixture::start().await?);
         let fixture = &mut *owned;
         ensure!(
             fixture.runtime.devices.len() == 2,
@@ -559,7 +518,7 @@ fn fixture_program_id(publisher: Option<&GatewayPublisher>, device: &Device) -> 
     }
 }
 
-// Use the fixture's own link, independently of where Gateway or Core stores its FD.
+// Detach only the link belonging to this fixture.
 fn revoke_fixture_link(
     publisher: Option<&GatewayPublisher>,
     device: &Device,
@@ -599,9 +558,11 @@ fn revoke_fixture_link(
     Ok(())
 }
 
-async fn quiet_link_loss(direct: DirectProfile) -> anyhow::Result<()> {
-    let mut f = Fixture::start(direct).await?;
-    let secondary = {
+#[tokio::test]
+#[ignore = "requires the daemon smoke's private disposable-VM interfaces"]
+async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
+    let mut f = Fixture::start().await?;
+    {
         // Leave only this fixture's link multicast group so RTM_NEWLINK cannot mask a missing timer.
         let group: libc::c_int = 1; // RTNLGRP_LINK
         // SAFETY: the fixture owns this subscribed socket and group is a live integer.
@@ -618,24 +579,17 @@ async fn quiet_link_loss(direct: DirectProfile) -> anyhow::Result<()> {
             return Err(io::Error::last_os_error().into());
         }
         let _writer = f.router.write().await;
-        let reader = (direct == DirectProfile::Core).then(|| f.authority.read_policy());
         let timer = None;
         let notification = f.runtime.polling.notification();
-        tokio::pin!(reader, timer, notification);
-        if let Some(read) = reader.as_mut().as_pin_mut() {
-            assert!(futures::poll!(read).is_pending());
-        }
+        tokio::pin!(timer, notification);
         let initial = f.runtime.link_check_at;
         tokio::time::timeout(
             Duration::from_secs(4),
             poll_fn(|cx| {
-                match f.runtime.poll_service(
-                    cx,
-                    &f.shutdown,
-                    timer.as_mut(),
-                    reader.is_some(),
-                    notification.as_mut(),
-                ) {
+                match f
+                    .runtime
+                    .poll_service(cx, &f.shutdown, timer.as_mut(), notification.as_mut())
+                {
                     Poll::Ready(result) => {
                         result?;
                         cx.waker().wake_by_ref();
@@ -678,8 +632,6 @@ async fn quiet_link_loss(direct: DirectProfile) -> anyhow::Result<()> {
                 match owner_step(
                     &mut f.runtime,
                     &mut f.owner,
-                    reader.as_mut(),
-                    || None,
                     &f.shutdown,
                     timer.as_mut(),
                     notification.as_mut(),
@@ -704,37 +656,17 @@ async fn quiet_link_loss(direct: DirectProfile) -> anyhow::Result<()> {
                     .is_some_and(|e| e.kind() == io::ErrorKind::InvalidData),
             "unexpected owner outcome: {error:#}"
         );
-        if direct == DirectProfile::Core {
-            assert!(futures::poll!(reader.as_mut().as_pin_mut().unwrap()).is_pending());
-        }
-        println!("{direct:?} revoked link detected by the standby FD check");
-        (direct == DirectProfile::Core)
-            .then(|| error.downcast_ref::<io::Error>().unwrap().to_string())
     };
     let close = f
         .runtime
         .close_capture(&f.backend)
         .await
         .expect_err("lost capture authority");
-    // Non-gateway close rechecks each physical link, including the one just revoked.
     ensure!(
-        close.chain().count() == 1 + usize::from(secondary.is_some())
-            && secondary.is_none_or(|expected| close.to_string().ends_with(&expected)),
+        close.chain().count() == 1,
         "unexpected additional capture close failure: {close:#}"
     );
     f.finish_after_capture_close().await
-}
-
-#[tokio::test]
-#[ignore = "requires the daemon smoke's private disposable-VM interfaces"]
-async fn quiet_core_detects_revoked_link_with_a_blocked_reader() -> anyhow::Result<()> {
-    quiet_link_loss(DirectProfile::Core).await
-}
-
-#[tokio::test]
-#[ignore = "requires the daemon smoke's private disposable-VM interfaces"]
-async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
-    quiet_link_loss(DirectProfile::Endpoint).await
 }
 
 #[cfg(feature = "packet-ebpf")]

@@ -15,7 +15,7 @@ flowchart LR
 
 - `honk-netstack` 只依赖 `blake3` 和 `thiserror`，`publish = false`，禁止 `unsafe`。outbound、datapath 和 core 依赖它；它不知道节点、Tokio 或 socket。固定版本 `smoltcp` 仅作为开发测试基线。
 - 它从不读取时钟、环境变量或配置文件。调用方提供 `Instant`、接口地址和 MTU、32 字节私有 secret 以及内存上限（`Config`）。默认值：MTU 1420、4096 个流、256 MiB 内存、每流 8 MiB 接收缓冲和 6 MiB 发送缓冲、`Mode::Endpoint`；透明模式的字段见[配置与计数器](#配置与计数器)。
-- `wire` 公开 IPv4/IPv6/TCP/UDP/ICMP 编解码和校验和；`transit` 仅为路由器暴露已有的预算计费重组器和带抑制/限速的 ICMP 生成器，不创建 TCP/UDP 端点。
+- `wire` 公开 IPv4/IPv6/TCP/UDP/ICMP 编解码和校验和。
 
 ## 编程模型
 
@@ -66,7 +66,7 @@ RACK 记账扩容无法获得预算时，只延后该流：保留待重传义务
 - Endpoint 模式下，目的地址不是本族已配置本地地址的包为 `NotForUs`。没有本地地址的地址族完全不可用（`NoLocalAddress`）。透明模式改为接受任意单播目的地址（见[范围与寻址](#范围与寻址)）。
 - `StackStats` 按原因计数丢包：`Malformed`、`Checksum`、`Fragment`、`NotForUs`、`NoFlow`、`Unsupported`，透明模式下还有 `HalfOpen` 和 `Capacity`。（`Stale` 已定义但从未产生。）
 - **普通接收在两种模式下都验证校验和**（IPv4 头、TCP、UDP、ICMP），且发生在流状态变化之前。IPv4 UDP 校验和为 0 表示没有；IPv6 UDP 为 0 在验证路径上无效。只有透明模式的 `receive_reported` 才能信任 driver 的 TCP/UDP `Csum::Valid`/`Partial`；IPv4 头、ICMP 和重组后的数据报仍然验证。Endpoint 模式拒绝此类元数据，所以 WireGuard 总会验证内层包：它认证的是隧道对端，而不是发送方的 inner 校验和。完整发送输出先复制载荷，再使用本机字节序的并行累加道计算校验和；卸载输出改为携带部分校验和（见[校验和信任](#校验和信任)）。
-- UDP 按其声明长度校验，该长度可以小于 IP payload；尾随的 IP 字节不属于 UDP 数据或校验和，但 Core 转发仍保留这些 IP 字节。连续与 scatter/gather 输入使用同一边界。
+- UDP 按其声明长度校验，该长度可以小于 IP payload；尾随的 IP 字节不属于 UDP 数据或校验和。连续与 scatter/gather 输入使用同一边界。
 - **ICMP 在两种模式下都会被消费，只有透明模式才发送。** packet-too-big（RFC 1191/8201）或 destination-unreachable 仅在报文地址族与流一致、且被引用的 TCP 序号落在未确认窗口内时才生效：PTB 降低该流的路径 MTU（只减不增），并让所有变得过大的段重新可发，包括已按旧尺寸重传过的段；`SYN_SENT` 流收到 unreachable 时 connect 以 `Unreachable` 失败。不带 MTU 的旧式 PTB 使用 RFC 1191 plateau 表。ICMP echo 和其他 ICMP 一律忽略。Endpoint 模式下栈从不生成 ICMP；生成见 [ICMP 生成](#icmp-生成)。
 - **Endpoint 模式的 UDP** 没有接收队列，也没有发送队列。发往未绑定端口的数据报为 `NoFlow`（不发 ICMP 错误）。`udp_send` 直接把一个 IP 包序列化进调用方的 buffer；超过 MTU 的数据报返回 `TooLarge`。透明 UDP 是无状态的，见[透明 UDP](#透明-udp)。
 
@@ -152,7 +152,7 @@ CPU 与直接生成输出共用 `Retained::Endpoint(OutputOwner)`，在同一 CQ
 物理 XDP 的每个逻辑入口在同一 `PacketRealm` 下使用一个或两个独立 Stack owner。
 队列固定归 `queue_id % workers`。单物理成员、两个 owner 时，新 TCP 流优先归收包队列。队列变化不会迁移活跃流、`TIME_WAIT` 或已导出的输出：逐包回退在把报文交给任一 Stack 前先查实际持有者。同时分派的同一四元组共用一个临时、有界的归属记录。多成员 realm 仍按 TCP 四元组哈希；UDP 按规范化的客户端 IP 和源端口哈希。同一客户端套接字访问不同目的地时使用同一 worker。peer、DNS 和 UDP source 身份仍属于逻辑 realm，应用、退休与
 CQ 则保留精确 owner 和 FlowId。跨 worker 交接共用 64 个已计费 cell，每个目的
-队列最多等待 32 项，借用 RX 不会逃出 callback。Core 与 Host 协调留在 worker 0；
+队列最多等待 32 项，借用 RX 不会逃出 callback。Host 协调留在 worker 0；
 drain 确认绑定该轮开始前观察到的 epoch，不能借用后来发布的 barrier。
 
 物理 Endpoint RX 可在同一个 scope 锁下处理队列本轮剩余额度内的报文，上限为 32 个。每个已建立连接的 TCP 报文仍须通过报头、校验和、来源准入及 Stack 对原始 FlowId 的判定。对于已持有的同一 peer，完整返回路径和 ingress 时间相同时，首个通过校验的报文执行 `last_seen = max(last_seen, ingress_at)`。同时间的后续报文重复更新会得到相同结果，因此每包在来源校验后读取 peer 权威的版本，版本相同即可复用。路径或冲突变化后必须加锁复查，版本饱和后始终加锁。批末不写回路径，因而保留其他 worker 更新的成员设备和 VLAN 优先级。
@@ -163,10 +163,10 @@ drain 确认绑定该轮开始前观察到的 epoch，不能借用后来发布�
 
 重组通过本地不回绕 incarnation 将身份保留到完成包及 timeout 输出。最早输入
 时间控制原 fragment deadline 和返回快照；最晚实际分片输入时间才是完整报文
-开始协议处理及原两秒 Core 路由等待窗的时间。排队服务不会重启任一期限。
+开始协议处理的时间；排队服务不重启分片期限。
 realm 的半开、UDP 与 ICMP 限额仍共享；各 owner 分摊流槽、Stack 内存和 waiter。control 与 bulk 输出窗口另按下述捕获预算准入。
 
-XDP owner 先注册 readiness，再重查设备与输出状态，按本轮服务后计算的最早实际义务等待。未归还 CQ、TX consumer 可见性延迟及未读/不完整 RX 保留有条件的 1ms 重试；仅已投递 FILL 不产生该重试。需要 metadata 的设备保留每秒故障检查，仍持有状态的 Core/firewall history 保留有界维护。阻塞 scope 保留原有 100ms 共享预算后备，已设期限直到服务才重置，不被无关轮询延后。shutdown intent 在阻塞的控制命令完成前即可唤醒 capture；不承诺整个进程零唤醒。
+XDP owner 先注册 readiness，再重查设备与输出状态，按本轮服务后计算的最早实际义务等待。未归还 CQ、TX consumer 可见性延迟及未读/不完整 RX 保留有条件的 1ms 重试；仅已投递 FILL 不产生该重试。需要 metadata 的设备保留每秒故障检查。阻塞 scope 保留原有 100ms 共享预算后备，已设期限直到服务才重置，不被无关轮询延后。shutdown intent 在阻塞的控制命令完成前即可唤醒 capture；不承诺整个进程零唤醒。
 
 AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEED_WAKEUP 前发布完整前缀。读取 ring 或归属、显式 kick 和处理 CQ 也会先发布前缀。独立发送立即发布并 kick。工作错误与唤醒错误独立返回。panic 时发布已完成前缀并关闭准入，真实 CQ 完成后才释放相应 owner。
 
@@ -206,7 +206,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 单物理成员、两个 owner 且基础 bulk 帧数为 256 时，启动先为每个 owner 预留 128 个 bulk 和 16 个 control 帧。在开放准入之前，仅当共享预算能同时承担两侧新增帧、两个新 ledger 和数组替换峰值时，才将两侧分别升至 256 个 bulk 和 32 个 control 帧。否则两侧都保持原窗口。两种情况下 Stack 内存和流数上限均不增加。
 
-较大 RX 档仅用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、强制 ZeroCopy（不能是 Auto），且有 1–8 个队列。Host 的预留先从预算扣除。从 384 MiB 捕获预算中为协议栈留出一半后，每队列还须有至少 8 MiB 余量。这是启动筛选条件，不是实际分配 8 MiB UMEM：每个 Port 的 UMEM、元数据和 ring 各按实际额度预留。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出。网卡硬件 ring 和每轮每 realm 每类别 32 个输出的限制不变。单帧 scope 的 256 个 bulk owner 会留下 224 个 Port bulk 帧，其他 realm 和 Core 输出也可使用，不承诺吞吐或公平性。
+较大 RX 档仅用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、强制 ZeroCopy（不能是 Auto），且有 1–8 个队列。Host 的预留先从预算扣除。从 384 MiB 捕获预算中为协议栈留出一半后，每队列还须有至少 8 MiB 余量。这是启动筛选条件，不是实际分配 8 MiB UMEM：每个 Port 的 UMEM、元数据和 ring 各按实际额度预留。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出。网卡硬件 ring 和每轮每 realm 每类别 32 个输出的限制不变。单帧 scope 的 256 个 bulk owner 会留下 224 个 Port bulk 帧，其他 realm 的输出也可使用，不承诺吞吐或公平性。
 
 优化后的 Port 与 scope 预留更大，因此在 384 MiB 预算下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
 
@@ -278,173 +278,6 @@ supervisor 必须保留 native link，并在 detach 前停止独立上游，消�
 UMEM 映射和预算计费一直保留到进程退出。socket close 或 ring 为空均不能证明
 延迟 pool 释放或 DMA 静止；这不是生产释放栅栏，也不承诺进程内关闭后零常驻。
 硬件 zero-copy、完整 X0 验收、TC A/B、多队列及 SG/offload 仍须分别提供执行证据。
-
-### 显式 routed-only CoreForward
-
-`honk-datapath::forward::CoreForward` 是安全的 sans-I/O transit owner，不经过
-`Stack::receive`，也不是 Direct socket relay。Linux 的
-`honk-core::control::core_forward::RoutedCore` 复用 canonical Router 和已有的
-router/config 发布屏障。routed-only fixture 使用 `execution: "routed-only"` 和
-`nat: false`；daemon 使用 `MixedEndpoints`，可启用独立编译的 firewall/NAT。
-必须经过内核 firewall/qdisc 及 skb classification 的要求仍不支持。
-routed-only 策略只允许 `dial_mode: ip`、无 mark 的 `direct`/`block`；
-不兼容 reload 保留原 generation。
-
-`ControlPlane::core_forward_policy(Execution)` 在 `PacketEndpoints` 消费 plane 前
-返回窄化的注册 `RoutingAuthority`；两者保留同一已发布 router/config，不另建策略
-owner。显式 `MixedEndpoints` profile 要求 IP 模式，拒绝 pname、MAC 和 mark
-依赖。域名谓词只消费精确注册的非 HOST 入口 scope 内学到的 DNS 事实，不能借用
-HOST 事实或虚构 hostname。普通最终 Direct 动作进入 Core；非 must DNS53 和
-group 动作把原计费包交给 Endpoint，Block 仍终结。routed-only 嵌入没有 packet fact
-scope，在注册与 reload 时拒绝域名谓词；依赖嗅探的执行须选择 Endpoint，不能把 Core
-静默降成 relay。
-
-Core 和 Endpoint 复用既有 Rule/Global/Direct mode override，包括 native typed
-target 和 must/Block 终端优先级。Core 的 `PolicyGeneration` 同时捕获 routing
-generation 与不回绕的 mode revision；submit 把 router/config/mode 读锁持有到
-实际 writer 完成。mode 的 ABA 变化不能重新授权排队输出，拒绝后只处置、不重放。
-
-`RoutingAuthority::read_policy` 提供真实 router/config guard。XDP owner 等待读锁时仍并行服务设备、timer、shutdown 与 supervisor，取得 guard 后同步处理有界 Core 轮次。其他 registration 的 reader 被拒绝；scope 互斥锁不跨 await。
-
-Scoped fact 查询保留不回绕的 scope revision 及原始到期时间。同代撤销、owner 替换、过期或缩短 TTL 即使没有改变 bitmap，也能使准备中的工作失效。缓存转发将 fact 查询串行化到实际 writer；准备输出在同一 fact mutex 下重查 stamp 并完成发布，Endpoint handoff 在判决提交前重查。过期准备工作不能重放，也不能借后续 TTL 延长重新获得授权。
-
-借用缓存路径对普通 Global 判决返回 Cold，不在没有判决所有权时发出 Endpoint
-handoff。Core transport 跨 traffic-class 变化和精确 reverse ingress 保留执行
-owner，但保留关系不能覆盖当前 Block。firewall binding 保留独立的
-security/address authority；路由或 mode 变化不会把已准入的 transit 字节
-重放进新建 Stack。
-
-`Decision::Endpoint` 携带计费的 `EndpointAdmission`，保存实际路由 action、config、
-group/runtime handle 和生效 mode 判决。capture consumer 将其传给
-`PacketEndpoints::receive_admitted_with_source`。UDP 随 datagram 排队同一个 authority；
-TCP 在 scope 互斥锁内将其绑定到 `Stack::receive_reported` 返回的当前
-新建 `FlowId`，先绑定再唤醒输出。重传保留原 authority，`poll_accept` 只移交已经
-绑定的精确 incarnation。延迟 dispatch 不按新 config 重路由，也不重新应用新 mode。
-pending snapshot 的预算计费保留到消费或精确流处置，没有跨调用的“上一个包”快照。
-
-capture consumer 在选择 Core 前（包含重组完成时）查询
-`PacketEndpoints::retains(scope, source, destination, protocol)`。这只是只读分类，
-不替代 checksum 校验。既有 Stack TCP tuple、TIME_WAIT、flow-owned control 和
-packet runtime 排队/已导出的输出均保留 Endpoint 执行权。ICMP 错误在 Core 选择前
-按引用的 TCP owner 分派，checksum、family 和未确认序号仍由 Stack 验证。
-普通非 53 UDP 先预留 Initializing owner，再发布到独立有界 initializer channel；
-runtime-mutating command 等待 reload 时清理被取消的 lease，其他 TCP/DNS 工作
-保留原 FIFO。Initializing、Ready 和 Retiring 都保留 scoped tuple，mode 变化
-不能同时建立第二个 Core owner。
-
-控制器 DNS53 仍按 query 接纳，不是 transport flow：排队/已接纳 query 保留各自
-捕获的判决，后续新的 must/direct query 可以选择 Core。实际预留 UDP transport 的
-raw/group/must DNS53 则使用既有 pool entry 的正常保留所有权。不会把控制器 query
-合并成一个 transport lease，也不添加另一张 conntrack 表。
-
-回复路径保留还覆盖待处理 DNS、shared-source receiver 尾部、Stack control/分片及
-排队/已导出输出。source callback 在既有 scope mutex 内检查 CPU 待发输出，不能
-重入该 scope。已导出的包保存完整 VLAN TCI，不再读取后来的 peer priority。
-正常 command 回复仍是真实结果；致命设备错误时，对外回执可先终止，但在途工作与
-CQ 资源继续被持有。已接受 reload 丢失 supervisor handoff 仍须 fail-closed，不能
-与普通 HTTP 请求断连混淆，也不能据此重放配置工作。
-
-
-一个 Core owner 覆盖整个 namespace/routing domain 和注册的所有逻辑 ingress。
-同一逻辑入口的所有队列共用已有重组器；输入 identity 保留真实 logical ifindex 和
-attachment，不只依靠共同 ScopeId。flow directory 和内存预算跨入口共享。
-`Packet::rewrite` 保留原存储计费，转换或校验失败后禁止提交，仅成功时刷新 tuple。
-
-缓存路径接受借用的 `wire::PacketView` segments，复用 IP/传输 codec 和流式校验和，
-仅暂存有界首部。`ForwardView` 与计费 `ForwardPacket` 共用同一 writer：adapter
-先预留整个 TX chain，再通过 `write_next_segments` 直接写入这些 segments，包括
-调用方提供的真实 L2 framing。借用路径的 CQ lease 只保留 slow-flow owner，不分配
-完整 staging Packet。冷 FIB 等待或分片存储可以保留必要计费副本；没有热路径便利性
-线性化或第二套重组器。下方固定 example 仍限无 VLAN IPv4；SG 设备证据属于 full-XDP
-消费者，不能由此 fixture 代替。
-
-Ingress 分别携带 scope、实际 socket namespace cookie、逻辑 ifindex、attachment
-identity 和 mark provenance。未知 mark 拒绝，绝不代换为零；`BeforeSkb` 显式声明
-部署不依赖 skb classifier。namespace-bound provider 在有界 route/rule/link/address/
-neighbor/nexthop/netconf dump 前先订阅，真正发送包含 `RTA_IIF`、源/目的地址、TOS、
-protocol、ports、已证明 mark 的 input `RTM_GETROUTE`，transit 不伪造 UID。RPDB
-由内核执行，不镜像规则；MTU、forwarding 开关和 neighbor MAC 来自真实回复。
-缺 neighbor 时通过 `NTF_USE` 请求内核 ARP/ND，绝不编造 MAC。事件使全部 route
-lease 失效；baseline dump 中断在三轮同步内重试，ENOBUFS、截断/畸形消息、迟到回复或同步上限耗尽均关闭 provider。一秒 lease 上限也触发重新同步，授权不无限缓存。冷 miss 的有界
-同步 netlink 工作必须由独立 owner 执行，不属于逐包热路径。实际提交时在既有发布
-读锁下同时复核 FIB 和策略 generation。
-组播通知以 `NETLINK_PKTINFO` 判别，不假定 sequence 为零。合法 blackhole
-仅丢弃当前包；经不可用逻辑链路的路由，以及 Core 无法执行的封装或多路径路由，同样
-只丢弃匹配的包，不会使 provider 失同步。route lease 丢失只重试或抑制相应工作。IPv6 重复 preferred-source
-属性必须一致。地址 epoch 与 route/neighbor 刷新独立，普通重新同步不会撤销
-MASQUERADE binding。
-
-
-两种 IP 地址族都在 flow admission 前验证包与传输校验和，复用已计费重组器，
-保留原 TCP/UDP/ICMP 字节，仅在物化输出时把 TTL/hop limit 减一。IPv4 无 DF 时按
-出口 MTU 分片；IPv4 DF 和普通 IPv6 返回 fragmentation-needed/PTB。
-完成的 IPv6 重组保留原 fragment ID 与最大接收分片长度；该长度不超过出口
-MTU 时恢复对齐分片，目标大小遵循 Linux 至少 1280、再受出口 MTU 限制的边界，
-否则返回 PTB。未分片的 IPv6 不能凭空获得分片权威。TTL 错误是 code 0，
-公开的重组超时 quote 是 code 1；ICMP 使用路由器真实本地地址、共用抑制/限速以及
-独立的内核 local-output route query。LocalInput 不等于转发许可，example 将其丢弃。
-Core TCP 执行保留到空闲 7440 秒，UDP 为 120 秒，其他流量 60 秒；有输出 lease
-时继续持有。未经窗口验证的 FIN/RST 不能缩短保护。过期后的非 SYN TCP 包不能
-创建新 Endpoint 或伪造反向 RST；新 initial SYN 可创建新 incarnation。
-FIB 变化不升级成原生转发，排队包截止时间仍为两秒。
-lookup/claim 在刷新无 lease 条目之前检查同一空闲期限；降低物理维护频率不能延长已过期执行 owner 的权威。实际保留的输出仍持有原 owner。
-
-转发邻居未解析时仍可取得路由权威和 MTU，已知 hop-limit/超 MTU 错误不等待
-这个不需要的邻居。生成错误仍需独立 local-output 路由、回程邻居，以及同步本地
-地址 snapshot 中同族且满足 transit 单播条件的 `RTA_PREFSRC`；无效或缺失的源
-证明仅抑制该错误。input FIB prohibit 可授权 AdminProhibited，LocalInput/blackhole
-则不授予转发权。TCP RST 与 ICMP error 不触发另一份 refusal。
-
-设备 timer 使用至少 1280 字节的已计费控制输出存储调用
-`poll_reassembly_error(now, out)`。返回 `GeneratedError` 携带真实返回 route、策略
-generation 和输出长度；此 owner 必须保留到 CQ 或显式本地丢弃，而不是仅到提交。
-已导出 timeout quote 只保留匹配的 scoped NAT/native-history 域，不全局冻结回收。
-未解析 neighbor 至多占一个 quote 等待槽，保留原始两秒 deadline；每次最多退役
-64 个受抑制或策略拒绝的 quote。启用 firewall 时，timeout 必须有实际引用的
-ports、可信 ingress role 和 original-chain Allow；截断 quote
-绝不创建或续期 conntrack。真实 input unicast/source FIB 证明先于独立 local-output
-返回查询。Core 引用至多 20 字节**连续已收到的**传输首部以保留 TCP RST flags，
-不会把 hole 的零填充值当作真实字节；缺少 flags 时抑制错误。普通 Stack 的超时
-quote 仍保持八字节。
-
-Core 执行拒绝需路由器处理的 IPv4 options、不支持的 IPv6 extension 语义、
-非零 IPv6 flow label、bridge/VRF/bond 执行和 route encapsulation。
-限制在处置判决之后、FIB/NAT/Reject 工作之前检查；Endpoint 不继承 Core 专用
-限制。Linux 6.12 的 [IPv6 getroute 实现](https://github.com/torvalds/linux/blob/v6.12/net/ipv6/route.c#L6030-L6095)
-不能表达非零输入 flow label，Core 不会偷偷查询另一条 flow。普通以太网和至多
-两层已配置 802.1Q/802.1ad VLAN 分开保留 logical iif 与 physical egress；
-不支持的 VLAN QoS/binding 语义或无法恢复的 RX stripping 在准入时拒绝。
-窄化 example 仍是无标签 fixture；daemon 才是通用设备消费者，不代表 X1 或 DMA 释放验收。
-
-#### 隔离 VM smoke 入口（此处未执行）
-
-构建 `cargo build -p honk-core --example xsk_core_forward`，仅在已配置 virtme guest
-的新 network namespace 中运行 `xsk_core_forward run.json`。外部 supervisor 独占
-client–DUT–server 拓扑、地址、forwarding sysctl、路由、两个单 RX queue veth
-`dut0`/`dut1` 及独立 TCP/UDP peers。MTU 为 1500、无 VLAN，不依赖 firewall/qdisc/
-NAT，使用普通无 mark input route。收到两条 `attached` 后，必须保留两份 link FD
-副本再发送纯文本行 `armed`；只有 `ready` 后才能发送流量。先停止两侧 generator，
-再发 `close`；要求 `closed`、CQ 排空及独立对端的端到端证据，最后发 `exit`。
-失败时也必须先停 peers，再释放 link 或销毁 namespace。UMEM 与 `xsk_endpoint`
-一样计费至进程退出。
-
-严格 JSON 字段为 `requirements`（上述六项）、`policy`（dae 文件）、
-`root_netns_inode`（supervisor 根 namespace）、`devices`（恰好两个对象，包含
-`ifname`、`ifindex`、六字节整数数组 `mac`/`peer_mac`）、`client`/`service`
-（`IPv4:port`）、`protocol`（`tcp` 或 `udp`）、`budget_bytes`（如 67108864）。
-双向路径均使用真实 XSK RX/TX 和内核 FIB；MockEbpfBackend 仅用于不启动无关 TC relay。
-
-必需证据：独立 payload 交换、原 tuple 保持、TTL 恰好减一、正确 Ethernet next-hop、
-TTL=1 ICMP、较小出口 MTU 的 DF 开/关、空 neighbor 下 ARP 解析、输出排队期间
-route/rule/link/address/MTU/neighbor 变化、不支持部署拒绝、不兼容 reload 保留原
-generation，以及 receive loss/dump/迟到回复注入后 fail-closed。
-纯回归为 `cargo test -p honk-datapath --test forward`；还需
-`cargo test -p honk-core core_forward`、`cargo test -p honk-core netlink::fib`、
-`cargo test -p honk-netstack`、`just outbound-ci` 和隔离真实内核 gate。
-fixture 只抓 IPv4，不能作为 IPv6 设备收发验证。
-
-
-
 
 ## 透明终结
 

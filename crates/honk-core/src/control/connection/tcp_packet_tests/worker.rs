@@ -53,7 +53,6 @@ impl WorkerWire {
                     &packet[..len],
                     now,
                     now,
-                    None,
                     false,
                     |source, pending| peers.retain(scope, source, path, now, pending),
                 )?;

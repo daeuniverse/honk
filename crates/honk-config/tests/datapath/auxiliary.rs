@@ -122,25 +122,3 @@ fn auxiliary_limit_is_separate_from_physical_limit() {
         );
     }
 }
-
-#[test]
-fn auxiliary_role_is_refused_in_core_firewall_ingress() {
-    let parsed = parse_dae_config(
-        "datapath { backend: xdp\n direct: core\n interface { lan0: lan }\n\
-         firewall { original { lan: l4proto(tcp) -> allow } }\n }",
-    )
-    .unwrap();
-    let mut datapath = parsed.datapath.unwrap();
-    datapath.firewall.as_mut().unwrap().original.rules[0].ingress = Some(InterfaceRole::L3Lan);
-    assert!(datapath.validate().is_err());
-    assert!(
-        serde_json::from_value::<DatapathConfig>(serde_json::to_value(datapath).unwrap()).is_err()
-    );
-    assert!(
-        parse_dae_config(
-            "datapath { backend: xdp\n direct: core\n interface { lan0: lan }\n\
-         firewall { original { l3_lan: l4proto(tcp) -> allow } }\n }",
-        )
-        .is_err()
-    );
-}

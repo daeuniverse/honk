@@ -402,7 +402,8 @@ async fn failed_reload_keeps_the_error_rows_when_warnings_overflow_details() {
 }
 
 #[cfg(target_os = "linux")]
-const XDP: &str = "\ndatapath {\n backend: xdp\n direct: core\n interface {\n eth0: lan\n }\n}\n";
+const XDP: &str =
+    "\ndatapath {\n backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n}\n";
 
 #[cfg(target_os = "linux")]
 async fn xdp_fixture(database: bool) -> Fixture {
@@ -438,18 +439,25 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
             .collect();
         candidates.extend([
             original.replace("fallback: direct", "fallback: direct(mark: 512)"),
-            original.replace("dial_mode: ip", "dial_mode: domain"),
             original.replace("nfqueue_enable: false", "nfqueue_enable: true"),
             original.replace("dial_mode: ip", "dial_mode: ip\n lan_interface: eth9"),
             original.replace("dial_mode: ip", "dial_mode: ip\n wan_interface: eth9"),
         ]);
+        let first_removed = candidates.len();
+        candidates.extend([
+            original.replace("direct: endpoint", "direct: core"),
+            original.replace("direct: endpoint", "direct: endpoint\n firewall {}"),
+            original.replace("direct: endpoint", "direct: endpoint\n nat {}"),
+        ]);
         for (index, candidate) in candidates.iter().enumerate() {
+            let semantic = index < first_removed;
             let syntax = ok(fixture.validate("syntax", candidate).send().await.unwrap()).await;
-            assert_eq!(syntax["valid"], true, "{syntax}");
+            assert_eq!(syntax["valid"], semantic, "{syntax}");
             let full = ok(fixture.validate("full", candidate).send().await.unwrap()).await;
             assert_eq!(full["valid"], false, "{full}");
             assert!(full["diagnostics"].as_array().unwrap().iter().any(|row| {
-                row["code"] == "invalid-datapath-config" && row["source_id"] == "candidate"
+                (!semantic || row["code"] == "invalid-datapath-config")
+                    && row["source_id"] == "candidate"
             }));
             let failure = error(
                 fixture.replace(main, candidate).send().await.unwrap(),
@@ -463,7 +471,8 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
                     .unwrap()
                     .iter()
                     .any(|row| {
-                        row["code"] == "invalid-datapath-config" && row["source_id"] == main["id"]
+                        (!semantic || row["code"] == "invalid-datapath-config")
+                            && row["source_id"] == main["id"]
                     })
             );
             assert_eq!(disk(&tree), before_disk);
@@ -510,7 +519,6 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
             assert_eq!(full["valid"], true, "{full}");
         }
         let endpoint = original
-            .replace("direct: core", "direct: endpoint")
             .replace("dial_mode: ip", "dial_mode: domain")
             .replace(
                 "fallback: direct",
@@ -538,10 +546,9 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
         let before_rules = fixture.get("/api/v1/rules").await;
         for candidate in [
             original.replace(XDP, ""),
-            original.replace("direct: core", "direct: endpoint"),
             original.replace("eth0: lan", "eth1: lan"),
             original.replace("eth0: lan", "eth0: wan"),
-            original.replace("direct: core", "direct: core\n xsk_mode: copy"),
+            original.replace("direct: endpoint", "direct: endpoint\n xsk_mode: copy"),
         ] {
             let full = ok(fixture.validate("full", &candidate).send().await.unwrap()).await;
             assert_eq!(full["valid"], true, "{full}");
@@ -582,9 +589,9 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
                 );
             }
         }
-        let equivalent = original.replace("direct: core", "direct: core\n xsk_mode: zerocopy");
-        let policy = equivalent.replace("\n xsk_mode: zerocopy", "\n firewall {\n original {\n default: allow\n }\n forward {\n default: drop\n }\n }")
-            .replace("fallback: direct", "fallback: block");
+        let equivalent =
+            original.replace("direct: endpoint", "direct: endpoint\n xsk_mode: zerocopy");
+        let policy = equivalent.replace("fallback: direct", "fallback: block");
         for (index, candidate) in [equivalent, policy].iter().enumerate() {
             let full = ok(fixture.validate("full", candidate).send().await.unwrap()).await;
             assert_eq!(full["valid"], true, "{full}");
@@ -643,7 +650,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn xdp_core_domain_rules_pass_public_configuration_activation() {
+async fn xdp_endpoint_domain_rules_pass_public_configuration_activation() {
     for database in [false, true] {
         let fixture = xdp_fixture(database).await;
         let original = &fixture.originals["main.dae"];

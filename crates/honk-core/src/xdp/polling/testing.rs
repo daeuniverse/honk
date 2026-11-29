@@ -50,13 +50,10 @@ pub(in crate::xdp) struct Snapshot {
     pub queues: Vec<Queue>,
     pub cursors: (usize, usize, usize, usize),
     pub pollable: bool,
-    pub waiting: usize,
-    pub pending: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(in crate::xdp) struct PendingWait {
-    pub reading: bool,
     pub driver_deadline: Option<Instant>,
     pub armed_deadline: Option<tokio::time::Instant>,
     pub idle_ports: bool,

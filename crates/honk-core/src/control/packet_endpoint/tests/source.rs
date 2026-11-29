@@ -503,7 +503,6 @@ async fn host_udp_keeps_original_reply_facts_across_snapshot_changes_and_tuple_a
                     meta,
                     Instant::now(),
                     &ingress,
-                    None,
                     false,
                     |validated, context, captured, _| {
                         assert_eq!((validated.src, validated.dst), (source, target));
@@ -557,7 +556,6 @@ async fn host_udp_keeps_original_reply_facts_across_snapshot_changes_and_tuple_a
                     honk_netstack::RxMeta::VERIFY,
                     Instant::now(),
                     &expired,
-                    None,
                     false,
                     |_, _, _, _| panic!("expired Host capture reached the source gate")
                 )
