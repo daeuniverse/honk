@@ -14,10 +14,12 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 use std::task::{Context, Wake, Waker};
 
+pub(super) mod batch;
+
 pub(crate) const UDP_INDEX_BIT: u64 = 1 << 31;
 pub(super) const TURN: usize = honk_netstack::MAX_TX_BURST;
 const TURN_BYTES: usize = 256 << 10;
-pub(super) const BUFFERS: usize = 4;
+pub(super) const BUFFERS: usize = 8;
 pub(super) const READ: u8 = 1;
 pub(super) const WRITE: u8 = 2;
 
@@ -32,12 +34,34 @@ pub(super) struct Buffer {
     pub data: Box<[u8]>,
     pub len: usize,
     pub peer: SocketAddr,
+    pub invalid: Option<&'static str>,
+}
+impl Buffer {
+    fn new() -> Self {
+        Self {
+            data: vec![0; budget::RECEIVE_BYTES].into_boxed_slice(),
+            len: 0,
+            peer: SocketAddr::from(([0; 4], 0)),
+            invalid: None,
+        }
+    }
 }
 pub(super) struct Buffers {
     pub free: Vec<Buffer>,
     pub waiting: Vec<Waker>,
 }
 impl Buffers {
+    fn reserve(budget: &Arc<MemoryBudget>, slots: usize) -> Option<(MemoryReservation, usize)> {
+        [BUFFERS, 4, 1].into_iter().find_map(|n| {
+            budget
+                .reserve(
+                    n * (budget::RECEIVE_BYTES + size_of::<Buffer>())
+                        + slots * size_of::<Waker>()
+                        + batch::SCRATCH_BYTES,
+                )
+                .map(|credit| (credit, n))
+        })
+    }
     pub fn recycle(&mut self, buffer: Buffer) {
         self.free.push(buffer);
         for waker in self.waiting.drain(..) {
@@ -146,6 +170,7 @@ pub(super) struct Start {
 pub(in crate::control) struct Socket {
     // Last close removes the kernel watch before its slot is released. The socket is never dup'd.
     candidate: DirectUdpCandidate,
+    destination: socket2::SockAddr,
     start: Mutex<Option<Start>>,
     watch: Watch,
 }
@@ -180,13 +205,10 @@ impl Queue {
             return Err(candidate);
         };
         let buffer_credit = if table.buffer_credit.is_none() {
-            let Some(credit) = self.budget.reserve(
-                BUFFERS * (budget::RECEIVE_BYTES + size_of::<Buffer>())
-                    + table.slots.len() * size_of::<Waker>(),
-            ) else {
+            let Some(grant) = Buffers::reserve(&self.budget, table.slots.len()) else {
                 return Err(candidate);
             };
-            Some(credit)
+            Some(grant)
         } else {
             None
         };
@@ -234,16 +256,10 @@ impl Queue {
             return Err(candidate);
         }
         drop(drivers);
-        if let Some(credit) = buffer_credit {
+        if let Some((credit, count)) = buffer_credit {
             table.buffer_credit = Some(credit);
             table.buffers = Some(Buffers {
-                free: (0..BUFFERS)
-                    .map(|_| Buffer {
-                        data: vec![0; budget::RECEIVE_BYTES].into_boxed_slice(),
-                        len: 0,
-                        peer: SocketAddr::from(([0; 4], 0)),
-                    })
-                    .collect(),
+                free: (0..count).map(|_| Buffer::new()).collect(),
                 waiting: Vec::with_capacity(table.slots.len()),
             });
         }
@@ -253,6 +269,7 @@ impl Queue {
         self.occupied.fetch_add(1, Ordering::Release);
         drop(table);
         Ok(Arc::new(Socket {
+            destination: candidate.target().into(),
             candidate,
             start: Mutex::new(Some(Start {
                 _joined: joined,
@@ -273,8 +290,8 @@ impl Socket {
     pub(super) fn fd(&self) -> &std::net::UdpSocket {
         self.candidate.socket()
     }
-    pub(super) fn destination(&self) -> SocketAddr {
-        self.candidate.target()
+    pub(super) fn destination(&self) -> &socket2::SockAddr {
+        &self.destination
     }
     pub(super) fn interested(&self, mask: u8) -> bool {
         self.watch.signal.interest.load(Ordering::Relaxed) & mask != 0

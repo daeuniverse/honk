@@ -7,6 +7,23 @@ use honk_datapath::buffer::TxClass;
 use honk_netstack::{TxCaps, TxCsum, wire};
 use tokio::net::UdpSocket;
 
+#[cfg(feature = "native-api")]
+mod meter;
+
+#[test]
+fn a_tight_queue_funds_fewer_complete_receive_buffers() {
+    for (kib, expected) in [(600, Some(8)), (400, Some(4)), (100, Some(1)), (64, None)] {
+        let budget = MemoryBudget::new(kib << 10);
+        let grant = Buffers::reserve(&budget, 32);
+        assert_eq!(grant.as_ref().map(|(_, count)| *count), expected);
+        if let Some((_, count)) = &grant {
+            assert!(budget.used() > count * budget::RECEIVE_BYTES);
+        }
+        drop(grant);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 #[derive(Debug)]
 struct Reply(DatagramSender, SocketAddr);
 impl UdpReplySocketFactory for Reply {
@@ -216,6 +233,26 @@ async fn exchange(queues: usize) {
     device.tick();
     handle.wait_ready().await.unwrap();
     assert!(lease.commit_ready(endpoint.clone()));
+    #[cfg(feature = "native-api")]
+    let mut meter = if queues <= 1 {
+        Some(
+            meter::Meter::start(
+                &pool,
+                &endpoint,
+                scope.scope(),
+                client,
+                dst,
+                lease.generation(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    #[cfg(feature = "native-api")]
+    if let Some(meter) = &meter {
+        meter.check(Some((0, 0)), (0, 0)).await;
+    }
     let flags = &socket.watch.signal.interest;
     socket
         .retry(io::ErrorKind::WouldBlock.into(), WRITE, Instant::now())
@@ -287,6 +324,12 @@ async fn exchange(queues: usize) {
         assert_eq!(&packet[ip.payload.start + 8..n], b"real");
         device.until(|| endpoint.has_reply()).await;
         assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+        #[cfg(feature = "native-api")]
+        if let Some(meter) = &mut meter {
+            meter.check(Some((13, 4)), (13, 4)).await;
+            meter.reload().await;
+            meter.check(Some((13, 4)), (0, 0)).await;
+        }
         device.tick_at(Instant::now() + Duration::from_secs(121));
         assert!(
             !endpoint.retired(),
@@ -310,6 +353,10 @@ async fn exchange(queues: usize) {
         device
             .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == 9)
             .await;
+        #[cfg(feature = "native-api")]
+        if let Some(meter) = &meter {
+            meter.check(Some((13, 9)), (0, 0)).await;
+        }
         assert!(device.drivers[0].complete_local(&mut owner));
     } else {
         device.until(|| endpoint.has_reply()).await;
@@ -413,6 +460,12 @@ async fn exchange(queues: usize) {
     drop((socket, endpoint));
     let removal = removed.recv().await.unwrap();
     assert!(pool.wait_removal_io(&removal).await);
+    #[cfg(feature = "native-api")]
+    if let Some(meter) = meter {
+        meter
+            .finish(removal.conn_id, if queues == 0 { (0, 0) } else { (58, 4) })
+            .await;
+    }
     pool.finish_removal(&removal, true);
     assert!(pool.shutdown().await.joined);
     drop((pool, scope));

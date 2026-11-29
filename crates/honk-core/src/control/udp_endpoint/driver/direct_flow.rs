@@ -5,6 +5,8 @@ use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+mod mmsg;
+
 pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     context: UdpDriverContext,
     socket: Arc<Socket>,
@@ -16,6 +18,7 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     prefix: usize,
     first: bool,
     tx: VecDeque<QueuedDatagram>,
+    single_head: bool,
     rx: VecDeque<Buffer>,
     sink: DirectReplySink,
     sink_error: Option<io::Error>,
@@ -76,6 +79,7 @@ impl DirectUdpFlow {
             prefix: 0,
             first: true,
             tx: VecDeque::with_capacity(TURN),
+            single_head: false,
             rx: VecDeque::with_capacity(BUFFERS),
             sink,
             sink_error: None,
@@ -282,45 +286,60 @@ impl DirectUdpFlow {
                 if c.endpoint.dead.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
-                self.socket
-                    .fd()
-                    .send_to(&packet.data, self.socket.destination())
+                self.send_batch(turn)
             };
-            turn.packets -= 1;
-            let result = match result {
-                Ok(n) if n == packet.data.len() => {
-                    turn.bytes -= n;
-                    accepted_send(&c.endpoint, n);
-                    Ok(None)
-                }
-                Ok(_) => Err(PacketSendFailure::Transport(io::Error::other(
-                    "short Direct UDP send",
-                ))),
-                Err(error) => match self.socket.retry(error, WRITE, turn.now) {
-                    Ok(at) => {
-                        self.write_retry = at;
-                        return Ok(());
+            match result {
+                Ok((sent, offered)) => {
+                    turn.packets -= sent;
+                    self.single_head = sent < offered;
+                    for _ in 0..sent {
+                        let length = self.tx.pop_front().expect("submitted prefix").data.len();
+                        turn.bytes -= length;
+                        let c = &self.context;
+                        accepted_send(&c.endpoint, length);
+                        settle_send(
+                            &c.endpoint,
+                            &c.stats,
+                            &c.outbound_tracker,
+                            length,
+                            self.first,
+                            self.send_started.filter(|_| self.first),
+                            Ok(None),
+                            turn.ns,
+                        )
+                        .expect("successful socket submission");
+                        self.transmitted(turn.now);
                     }
-                    Err(e) => Err(classify_send_error(&c.endpoint, e)),
-                },
-            };
-            let settled = settle_send(
-                &c.endpoint,
-                &c.stats,
-                &c.outbound_tracker,
-                packet.data.len(),
-                self.first,
-                self.send_started.filter(|_| self.first),
-                result,
-                turn.ns,
-            );
-            if let Err(failure) = settled
-                && (self.first || !matches!(failure, PacketSendFailure::Congestion(_)))
-            {
-                return Err(failure.into_io_error());
+                }
+                Err(error) => {
+                    turn.packets -= 1;
+                    let error = match self.socket.retry(error, WRITE, turn.now) {
+                        Ok(at) => {
+                            self.write_retry = at;
+                            return Ok(());
+                        }
+                        Err(error) => error,
+                    };
+                    let c = &self.context;
+                    let failure = settle_send(
+                        &c.endpoint,
+                        &c.stats,
+                        &c.outbound_tracker,
+                        self.tx[0].data.len(),
+                        self.first,
+                        self.send_started.filter(|_| self.first),
+                        Err(classify_send_error(&c.endpoint, error)),
+                        turn.ns,
+                    )
+                    .unwrap_err();
+                    if self.first || !matches!(failure, PacketSendFailure::Congestion(_)) {
+                        return Err(failure.into_io_error());
+                    }
+                    self.tx.pop_front();
+                    self.single_head = false;
+                    self.transmitted(turn.now);
+                }
             }
-            self.tx.pop_front();
-            self.transmitted(turn.now);
         }
     }
 
@@ -336,65 +355,46 @@ impl DirectUdpFlow {
         if pending {
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
-        if self.rx.is_empty()
-            && self.socket.interested(READ)
-            && self.read_retry.is_none_or(|at| turn.now >= at)
-        {
-            self.read_retry = None;
-            for _ in 0..BUFFERS {
-                if turn.packets == 0 || turn.bytes < budget::RECEIVE_BYTES {
-                    self.socket.wake();
-                    break;
-                }
-                let Some(mut buf) = buffers.free.pop() else {
-                    if self.rx.is_empty()
-                        && !buffers.waiting.iter().any(|w| w.will_wake(&self.waker))
-                    {
-                        buffers.waiting.push(self.waker.clone());
-                    }
-                    break;
-                };
-                turn.packets -= 1;
-                match self.socket.fd().recv_from(&mut buf.data) {
-                    Ok((n, peer)) => {
-                        turn.bytes -= n;
-                        self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
-                        buf.peer = source::normalize_socket_addr(peer);
-                        buf.len = n;
-                        match self.context.endpoint.accept_reply(
-                            buf.peer,
-                            self.context.client_addr,
-                            self.context.client_dst,
-                        ) {
-                            Ok(Some(_)) => self.rx.push_back(buf),
-                            Ok(None) => buffers.recycle(buf),
-                            Err(error) => {
-                                buffers.recycle(buf);
-                                return Err(error);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        buffers.recycle(buf);
-                        self.read_retry = self.socket.retry(error, READ, turn.now)?;
-                        break;
-                    }
-                }
-            }
-            if self.socket.interested(READ)
-                && self.read_retry.is_none()
-                && (!self.rx.is_empty() || !buffers.free.is_empty())
-            {
-                self.socket.wake();
-            }
-        }
+        self.read_batch(buffers, turn)?;
         if !self.rx.is_empty() {
+            while self.rx.front().is_some_and(|b| b.invalid.is_some()) {
+                let size = self.rx[0].len.min(budget::RECEIVE_BYTES);
+                if turn.packets == 0 || size > turn.bytes {
+                    self.socket.wake();
+                    return Ok(());
+                }
+                turn.packets -= 1;
+                turn.bytes -= size;
+                buffers.recycle(self.rx.pop_front().unwrap());
+            }
+            let mut bytes = 0;
+            let count = self
+                .rx
+                .iter()
+                .take(turn.packets)
+                .take_while(|b| {
+                    if b.invalid.is_some() || bytes + b.len > turn.bytes {
+                        return false;
+                    }
+                    bytes += b.len;
+                    true
+                })
+                .count();
+            if count == 0 {
+                self.socket.wake();
+                return Ok(());
+            }
             let batch = self.sink.submit(
-                self.rx.iter().map(|b| &b.data[..b.len]),
+                self.rx.iter().take(count).map(|b| &b.data[..b.len]),
                 &mut Context::from_waker(&self.waker),
             );
+            if batch.consumed == count && count < self.rx.len() {
+                self.socket.wake();
+            }
             for i in 0..batch.consumed {
                 let b = self.rx.pop_front().expect("accepted receive prefix");
+                turn.packets -= 1;
+                turn.bytes -= b.len;
                 if i < batch.accepted {
                     self.delivered(b.len, turn.ns);
                 }

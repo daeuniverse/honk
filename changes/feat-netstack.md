@@ -58,3 +58,4 @@ Added
 - Let plain TUN offload checksums for unfragmented UDP replies. Eligible plain TUN and XDP Endpoint queues drive private Direct UDP sockets on their existing epoll descriptor, preserving the original socket on refusal and keeping proxies and shared sources on their existing drivers.
 - Select the private Direct UDP queue by the final unsniffed route, not by the payload's first byte.
 - Drive private Direct UDP on the TUN or XDP queue without a per-flow async pump. TUN credits only funded replies; physical XDP credits only published descriptors.
+- Batch eligible Direct socket sends and receives on Linux without waiting to fill a batch or replaying a partially submitted burst.
