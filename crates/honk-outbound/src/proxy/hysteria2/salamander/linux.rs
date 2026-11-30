@@ -180,13 +180,13 @@ mod tests {
         // Use a dedicated socket per subcase: simulating WouldBlock without a
         // real kernel EAGAIN clears Tokio's edge-triggered WRITABLE bit without
         // re-arming kernel EPOLLOUT on the same fd.
-        let first_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = first_socket.local_addr().unwrap();
-        first_socket.writable().await.unwrap();
-        let mut first_calls = 0usize;
-        let err = batch
-            .send_with(
-                &first_socket,
+        for fail_on_call in [1usize, 2] {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let destination = socket.local_addr().unwrap();
+            socket.writable().await.unwrap();
+            let mut calls = 0usize;
+            let result = batch.send_with(
+                &socket,
                 Transmit {
                     destination,
                     ecn: None,
@@ -195,61 +195,33 @@ mod tests {
                     src_ip: None,
                 },
                 |_, tx| {
-                    first_calls += 1;
+                    calls += 1;
                     assert_eq!(tx.segment_size, None);
-                    Err(io::ErrorKind::WouldBlock.into())
-                },
-            )
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(first_calls, 1);
-        assert_eq!(
-            first_socket
-                .try_io(Interest::WRITABLE, || Ok(()))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock,
-            "i == 0 WouldBlock must clear Tokio WRITABLE readiness"
-        );
-
-        let later_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = later_socket.local_addr().unwrap();
-        later_socket.writable().await.unwrap();
-        let mut later_calls = 0usize;
-        let submitted = batch
-            .send_with(
-                &later_socket,
-                Transmit {
-                    destination,
-                    ecn: None,
-                    contents: &payload,
-                    segment_size: Some(30_000),
-                    src_ip: None,
-                },
-                |_, tx| {
-                    later_calls += 1;
-                    assert_eq!(tx.segment_size, None);
-                    if later_calls == 1 {
+                    if calls < fail_on_call {
                         Ok(true)
                     } else {
                         Err(io::ErrorKind::WouldBlock.into())
                     }
                 },
-            )
-            .unwrap();
-        assert!(
-            !submitted,
-            "i >= 1 WouldBlock must report partial submission"
-        );
-        assert_eq!(later_calls, 2);
-        assert_eq!(
-            later_socket
-                .try_io(Interest::WRITABLE, || Ok(()))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock,
-            "i >= 1 WouldBlock must still clear Tokio WRITABLE readiness"
-        );
+            );
+            if fail_on_call == 1 {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            } else {
+                assert!(
+                    !result.unwrap(),
+                    "i >= 1 WouldBlock must report partial submission"
+                );
+            }
+            assert_eq!(calls, fail_on_call);
+            assert_eq!(
+                socket
+                    .try_io(Interest::WRITABLE, || Ok(()))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock,
+                "fallback WouldBlock (call {fail_on_call}) must clear Tokio WRITABLE readiness"
+            );
+        }
     }
 
     #[tokio::test]

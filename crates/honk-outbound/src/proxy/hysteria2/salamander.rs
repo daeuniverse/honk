@@ -578,7 +578,18 @@ mod linux_tests {
         let cipher = Arc::new(Cipher::new(b"threshold-test-password"));
         let env_override = std::env::var_os("HONK_QUIC_GSO").is_some();
 
-        for mtu in [1252u16, 1253, 4086, 4087, 32746] {
+        for (mtu, obfs, full_gso_expected) in [
+            (1252u16, false, 1usize),
+            (1252, true, 1),
+            (1253, false, 16),
+            (1253, true, 16),
+            (4086, false, 16),
+            (4086, true, 16),
+            (4087, false, 16),
+            (4087, true, 15),
+            (32746, false, 2),
+            (32746, true, 1),
+        ] {
             let gso = crate::quic::quic_gso_enabled(mtu);
             if !env_override {
                 assert_eq!(
@@ -587,64 +598,21 @@ mod linux_tests {
                     "unexpected default GSO policy for mtu {mtu}"
                 );
             }
-            for obfs in [false, true] {
-                let socket =
-                    Hy2UdpSocket::new(false, obfs.then(|| Arc::clone(&cipher)), None, mtu).unwrap();
+            let socket =
+                Hy2UdpSocket::new(false, obfs.then(|| Arc::clone(&cipher)), None, mtu).unwrap();
+            let expected = if !env_override && kernel_max >= MAX_QUIC_GSO_SEGMENTS {
+                full_gso_expected
+            } else {
                 let wire_mtu = usize::from(crate::quic::clamp_quic_payload_size(mtu))
                     + usize::from(obfs) * SALAMANDER_SALT_LEN;
-                let expected = crate::quic::gso_transmit_segments(gso, kernel_max)
+                crate::quic::gso_transmit_segments(gso, kernel_max)
                     .min((65507 / wire_mtu).max(1))
-                    .min(MAX_QUIC_GSO_SEGMENTS);
-                assert_eq!(
-                    socket.max_transmit_segments(),
-                    expected,
-                    "mtu={mtu}, obfs={obfs}"
-                );
-            }
-        }
-
-        if !env_override && kernel_max >= MAX_QUIC_GSO_SEGMENTS {
+                    .min(MAX_QUIC_GSO_SEGMENTS)
+            };
             assert_eq!(
-                Hy2UdpSocket::new(false, None, None, 1252)
-                    .unwrap()
-                    .max_transmit_segments(),
-                1
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, Some(Arc::clone(&cipher)), None, 1253)
-                    .unwrap()
-                    .max_transmit_segments(),
-                16
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, Some(Arc::clone(&cipher)), None, 4086)
-                    .unwrap()
-                    .max_transmit_segments(),
-                16
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, None, None, 4087)
-                    .unwrap()
-                    .max_transmit_segments(),
-                16
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, Some(Arc::clone(&cipher)), None, 4087)
-                    .unwrap()
-                    .max_transmit_segments(),
-                15
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, None, None, 32746)
-                    .unwrap()
-                    .max_transmit_segments(),
-                2
-            );
-            assert_eq!(
-                Hy2UdpSocket::new(false, Some(cipher), None, 32746)
-                    .unwrap()
-                    .max_transmit_segments(),
-                1
+                socket.max_transmit_segments(),
+                expected,
+                "mtu={mtu}, obfs={obfs}"
             );
         }
     }

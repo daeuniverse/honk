@@ -282,12 +282,16 @@ mod tests {
             assert_eq!(cipher.open(&mut packet), None, "short_len={short_len}");
         }
 
-        let debug = format!("{cipher:?}");
-        let pretty = format!("{cipher:#?}");
         let secret = std::str::from_utf8(password).unwrap();
-        assert!(!debug.contains(secret));
-        assert!(!pretty.contains(secret));
-        assert!(debug.contains("SalamanderCipher"));
+        let head0 = cipher.head[0].to_string();
+        let tail0 = cipher.tail[0].to_string();
+        for rendered in [format!("{cipher:?}"), format!("{cipher:#?}")] {
+            assert!(!rendered.contains(secret));
+            assert!(!rendered.contains(&head0));
+            assert!(!rendered.contains(&tail0));
+            assert!(!rendered.contains("tail"));
+            assert!(rendered.contains("SalamanderCipher"));
+        }
     }
 
     #[test]
