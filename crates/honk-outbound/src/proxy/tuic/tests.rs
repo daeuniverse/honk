@@ -449,6 +449,7 @@ fn test_fragmentation_and_defrag() {
     assert!(frags.iter().all(|f| f.len() <= max));
 
     let mut defrag = Defragmenter::new(u16::MAX as usize);
+    let mut buf = vec![0; data.len()];
     let mut out = None;
     // Feed out of order; only the last missing fragment completes it.
     for pkt in frags.iter().rev() {
@@ -459,13 +460,21 @@ fn test_fragmentation_and_defrag() {
             _ => panic!("unexpected fragment address"),
         };
         out = defrag
-            .feed(msg.packet_id, msg.frag_id, msg.frag_total, peer, msg.data)
+            .feed(
+                msg.packet_id,
+                msg.frag_id,
+                msg.frag_total,
+                peer,
+                msg.data,
+                &mut buf,
+            )
             .or(out);
     }
     assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
+        out.unwrap().unwrap(),
+        (data.len(), "8.8.8.8:53".parse().unwrap())
     );
+    assert_eq!(buf, data);
 }
 
 #[test]

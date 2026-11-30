@@ -687,6 +687,7 @@ fn test_fragmentation_and_defrag() {
     assert!(frags.iter().all(|f| f.len() <= 1200));
     // Every fragment repeats the full header (sing parity).
     let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
+    let mut buf = vec![0; data.len()];
     let mut out = None;
     for pkt in frags.iter().rev() {
         let msg = decode_udp_message(pkt).unwrap();
@@ -702,13 +703,15 @@ fn test_fragmentation_and_defrag() {
                 msg.frag_total,
                 Some(peer),
                 msg.data,
+                &mut buf,
             )
             .or(out);
     }
     assert_eq!(
-        out.expect("reassembled payload"),
-        (data, "8.8.8.8:53".parse().unwrap())
+        out.unwrap().unwrap(),
+        (data.len(), "8.8.8.8:53".parse().unwrap())
     );
+    assert_eq!(buf, data);
 }
 
 #[test]

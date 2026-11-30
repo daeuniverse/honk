@@ -68,9 +68,17 @@ pub(crate) fn check_compact_fragments<T>(
     }
     let mut defrag = Defragmenter::new(128);
     let peer = "192.0.2.1:53".parse().unwrap();
+    let mut out = [0; 2];
     assert!(
         defrag
-            .feed(7, 0, 2, Some(peer), payload(rx.try_recv().unwrap()))
+            .feed(
+                7,
+                0,
+                2,
+                Some(peer),
+                payload(rx.try_recv().unwrap()),
+                &mut out
+            )
             .is_none()
     );
     drop(batch);
@@ -79,9 +87,10 @@ pub(crate) fn check_compact_fragments<T>(
         "queued or pending fragment retained the receive batch"
     );
     assert_eq!(
-        defrag.feed(7, 1, 2, None, payload(rx.try_recv().unwrap())),
-        Some((b"xx".to_vec(), peer))
+        defrag.feed(7, 1, 2, None, payload(rx.try_recv().unwrap()), &mut out),
+        Some(Ok((2, peer)))
     );
+    assert_eq!(&out, b"xx");
 }
 
 /// Build a quinn server config with a freshly generated self-signed

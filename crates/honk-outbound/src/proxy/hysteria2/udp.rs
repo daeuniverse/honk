@@ -107,22 +107,20 @@ impl PacketTransport for Hy2UdpTransport {
                     }
                 }
             };
-            let complete = defrag.feed(
+            if let Some(packet) = defrag.feed(
                 msg.packet_id,
                 msg.frag_id,
                 msg.frag_total,
                 Some(peer),
                 msg.data,
-            );
-            if let Some((data, peer)) = complete {
-                if data.len() > buf.len() {
-                    return Err(io::Error::new(
+                buf,
+            ) {
+                return packet.map_err(|_| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
                         "hysteria2 packet exceeds buffer",
-                    ));
-                }
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok((data.len(), peer));
+                    )
+                });
             }
         }
     }

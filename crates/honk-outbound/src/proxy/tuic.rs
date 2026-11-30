@@ -895,16 +895,17 @@ impl PacketTransport for TuicUdpTransport {
                 TuicAddr::None if msg.frag_id != 0 => None,
                 _ => continue,
             };
-            let complete = defrag.feed(msg.packet_id, msg.frag_id, msg.frag_total, peer, msg.data);
-            if let Some((data, peer)) = complete {
-                if data.len() > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TUIC packet exceeds buffer",
-                    ));
-                }
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok((data.len(), peer));
+            if let Some(packet) = defrag.feed(
+                msg.packet_id,
+                msg.frag_id,
+                msg.frag_total,
+                peer,
+                msg.data,
+                buf,
+            ) {
+                return packet.map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
+                });
             }
         }
     }
