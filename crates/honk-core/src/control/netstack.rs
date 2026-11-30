@@ -2282,6 +2282,7 @@ pub(crate) enum MaterializedOutput {
 pub(crate) struct DirectOutput {
     pub(crate) owner: OutputOwner,
     pub(crate) l3_len: usize,
+    pub(crate) csum: honk_netstack::TxCsum,
     #[cfg(target_os = "linux")]
     pub(crate) path: Option<crate::xdp::ReturnPath>,
     #[cfg(target_os = "linux")]
@@ -2561,7 +2562,7 @@ impl PacketDriver {
             now,
             class,
             packet,
-            TxCaps::NONE,
+            state.cpu_tx_caps,
         );
         state.drain_half_open();
         let Some((tx, fragment)) = tx? else {
@@ -2619,6 +2620,7 @@ impl PacketDriver {
                 bytes: None,
             },
             l3_len: tx.len,
+            csum: tx.csum,
             #[cfg(target_os = "linux")]
             path,
             #[cfg(target_os = "linux")]

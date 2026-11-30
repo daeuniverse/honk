@@ -75,7 +75,7 @@ impl Stack {
         out: &mut [u8],
         caps: TxCaps,
     ) -> Option<Transmit> {
-        self.poll_transmit_filtered(now, out, caps, false, None)
+        self.poll_transmit_filtered::<false>(now, out, caps, false, None)
             .ok()
     }
 
@@ -83,7 +83,7 @@ impl Stack {
     /// A driver reserves control credit before this call; payload readiness stays queued.
     pub fn poll_control_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<Transmit> {
         self.prepare_control_queue();
-        self.poll_transmit_filtered(now, out, TxCaps::NONE, true, None)
+        self.poll_transmit_filtered::<true>(now, out, TxCaps::NONE, true, None)
             .ok()
     }
 
@@ -110,13 +110,14 @@ impl Stack {
         &mut self,
         now: Instant,
         out: &mut [u8],
+        caps: TxCaps,
         control_only: bool,
         icmp: Option<&mut crate::IcmpState>,
     ) -> AccountedTransmit {
         if control_only {
             self.prepare_control_queue();
         }
-        match self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, icmp) {
+        match self.poll_transmit_filtered::<true>(now, out, caps, control_only, icmp) {
             Ok(tx) => AccountedTransmit::Packet(tx),
             Err(BurstStop::BufferTooSmall) => AccountedTransmit::BufferTooSmall,
             Err(BurstStop::NeedsIcmp) => AccountedTransmit::NeedsIcmp,
@@ -131,6 +132,7 @@ impl Stack {
     pub fn poll_transmit_burst(
         &mut self,
         now: Instant,
+        caps: TxCaps,
         control_only: bool,
         frames: &mut [&mut [u8]],
         mut emit: impl FnMut(usize, &[u8], Transmit, Option<crate::FragmentInfo>) -> bool,
@@ -139,12 +141,17 @@ impl Stack {
         if limit != 0 && control_only {
             self.prepare_control_queue();
         }
+        let caps = if self.transparent() {
+            caps
+        } else {
+            TxCaps::NONE
+        };
         let result = 'pull: {
             let mut index = 0;
             while index < limit {
                 if !control_only
                     && let Some((count, keep_going)) =
-                        self.new_tcp_burst(now, &mut frames[index..limit], |i, bytes, tx| {
+                        self.new_tcp_burst(now, caps, &mut frames[index..limit], |i, bytes, tx| {
                             emit(index + i, bytes, tx, None)
                         })
                 {
@@ -155,7 +162,7 @@ impl Stack {
                     continue;
                 }
                 let out = &mut frames[index];
-                match self.poll_transmit_filtered(now, out, TxCaps::NONE, control_only, None) {
+                match self.poll_transmit_filtered::<true>(now, out, caps, control_only, None) {
                     Ok(tx) => {
                         if !emit(index, &out[..tx.len], tx, self.take_fragment_output()) {
                             break 'pull (index + 1, BurstStop::Limit);
@@ -195,6 +202,7 @@ impl Stack {
     fn new_tcp_burst(
         &mut self,
         now: Instant,
+        caps: TxCaps,
         frames: &mut [&mut [u8]],
         mut emit: impl FnMut(usize, &[u8], Transmit) -> bool,
     ) -> Option<(usize, bool)> {
@@ -215,7 +223,17 @@ impl Stack {
         let Some(Flow::Tcp(t)) = &mut slot.flow else {
             return None;
         };
-        let mut plan = t.new_burst(now, &mut self.pool, frames.len(), frames[0].len())?;
+        let v6 = t.tuple.local.is_ipv6();
+        let partial = caps.csum(v6);
+        let mut plan = t.new_burst(now, &mut self.pool, frames.len(), frames[0].len(), partial)?;
+        let csum = if partial {
+            TxCsum::Partial {
+                start: wire::ip_header_len(v6) as u16,
+                offset: 16,
+            }
+        } else {
+            TxCsum::Full
+        };
         let quantum = u32::from(self.cfg.mtu);
         let competing = self.ready.len() > 1;
         let deficit = slot.deficit;
@@ -246,6 +264,7 @@ impl Stack {
             let mut tx = Transmit::plain(len);
             tx.flow = Some(id);
             tx.source = source;
+            tx.csum = csum;
             keep_going = emit(index, &out[..len], tx);
             if !keep_going || (competing && run.deficit < quantum) {
                 break;
@@ -255,7 +274,7 @@ impl Stack {
         Some((run.emitted, keep_going))
     }
 
-    fn poll_transmit_filtered(
+    fn poll_transmit_filtered<const DATA_ONLY: bool>(
         &mut self,
         now: Instant,
         out: &mut [u8],
@@ -307,10 +326,11 @@ impl Stack {
                 shard.icmp_class = Some(class);
                 return Err(BurstStop::NeedsIcmp);
             }
+            let control_caps = if DATA_ONLY { TxCaps::NONE } else { caps };
             let result = match class {
-                0 => self.emit_control(now, out, caps, &mut tx, &mut icmp),
-                1 => self.emit_timewait(now, out, caps, &mut tx),
-                2 => self.emit_flow(now, out, caps, &mut tx, control_only),
+                0 => self.emit_control(now, out, control_caps, &mut tx, &mut icmp),
+                1 => self.emit_timewait(now, out, control_caps, &mut tx),
+                2 => self.emit_flow::<DATA_ONLY>(now, out, caps, &mut tx, control_only),
                 3 if !control_only => self.poll_udp_frag(out, &mut tx),
                 3 => Output::None,
                 _ => match &mut self.shard {
@@ -468,7 +488,7 @@ impl Stack {
         Some(len)
     }
 
-    fn emit_flow(
+    fn emit_flow<const DATA_ONLY: bool>(
         &mut self,
         now: Instant,
         out: &mut [u8],
@@ -513,7 +533,8 @@ impl Stack {
             if !control_only && slot.deficit < quantum {
                 slot.deficit += quantum;
             }
-            let result = t.output_with(now, out, &mut self.pool, caps, tx, !control_only);
+            let result =
+                t.output_with::<DATA_ONLY>(now, out, &mut self.pool, caps, tx, !control_only);
             match result {
                 Output::Sent(n) => {
                     tx.flow = Some(id);

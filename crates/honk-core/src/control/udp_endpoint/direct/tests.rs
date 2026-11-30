@@ -65,7 +65,7 @@ impl Device {
                 vlan_count: 0,
             };
             let (scope, owner, mut driver, sender) =
-                PacketScope::udp_reply_fixture(client, dst, path);
+                PacketScope::udp_reply_fixture(client, dst, path, honk_netstack::TxCaps::NONE);
             let epoll = WorkerEpoll::new(&scope.budget(), 0).unwrap();
             driver.enable_generated_udp();
             driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
@@ -324,7 +324,7 @@ async fn exchange(queues: usize, uso: bool) {
             assert!(
                 batch
                     .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
-                        retained = Some((n, owner));
+                        retained = Some((n.len, owner));
                         Ok(())
                     })
                     .unwrap()
@@ -352,7 +352,7 @@ async fn exchange(queues: usize, uso: bool) {
             assert!(
                 batch
                     .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
-                        tail = Some((n, owner));
+                        tail = Some((n.len, owner));
                         Ok(())
                     })
                     .unwrap()

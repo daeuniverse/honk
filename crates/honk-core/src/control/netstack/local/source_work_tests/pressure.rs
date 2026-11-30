@@ -86,7 +86,7 @@ async fn udp_first_fragment_retries_after_idle_chunk_refund() {
     let client = "192.0.2.1:45001".parse().unwrap();
     let destination = "203.0.113.2:443".parse().unwrap();
     let (scope, owner, mut driver, sender) =
-        PacketScope::udp_reply_fixture(client, destination, path());
+        PacketScope::udp_reply_fixture(client, destination, path(), honk_netstack::TxCaps::NONE);
     let shared = scope.0.local.get().unwrap();
     let budget = scope.budget();
     let now = Instant::now();

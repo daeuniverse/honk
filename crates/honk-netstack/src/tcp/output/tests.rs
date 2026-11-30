@@ -598,7 +598,10 @@ fn software_burst_uses_rate_and_stays_inside_two_milliseconds() {
         rig.write(&vec![0x5a; 40 * mss]);
         let mut emitted = 0;
         while emitted < 32 {
-            let Some(mut plan) = rig.t.new_burst(rig.now, &mut rig.pool, 32 - emitted, 1500) else {
+            let Some(mut plan) = rig
+                .t
+                .new_burst(rig.now, &mut rig.pool, 32 - emitted, 1500, false)
+            else {
                 break;
             };
             let mut first = true;

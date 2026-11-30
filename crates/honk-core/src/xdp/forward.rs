@@ -1,9 +1,19 @@
 use super::*;
 
-pub(super) fn generated_layout(link: LogicalLink) -> Option<(usize, usize)> {
+fn output_frame(l2_len: usize, l3_len: usize, csum: honk_netstack::TxCsum) -> TxFrame {
+    TxFrame {
+        len: l2_len + l3_len,
+        l2_len,
+        csum,
+    }
+}
+
+pub(super) fn generated_layout(link: LogicalLink, registered: bool) -> Option<(usize, usize)> {
     let l2_len = 14usize.checked_add(4usize.checked_mul(usize::from(link.path.vlan_count))?)?;
     let max_length = l2_len.checked_add(usize::try_from(link.mtu.max(1280)).ok()?)?;
-    (max_length <= FRAME_SIZE).then_some((l2_len, max_length))
+    (max_length <= FRAME_SIZE
+        && (!registered || honk_xsk::tx_metadata_fits(link.mtu.max(1280), l2_len)))
+    .then_some((l2_len, max_length))
 }
 
 impl Realm {
@@ -99,22 +109,18 @@ impl Realm {
             };
             let header =
                 self.output_header(path, physical_ifindex, output.packet()[0] >> 4 == 6)?;
-            let length = header.len() + output.packet().len();
-            if singleton && !port.tx_packet_credit(class, length) {
+            let tx = output.transmit();
+            let frame = output_frame(header.len(), tx.len, tx.csum);
+            if singleton && !port.tx_packet_credit(class, frame.len) {
                 self.pending[usize::from(class == TxClass::Bulk)] = Some((output, path));
                 return Ok(false);
             }
-            port.transmit_with(
-                class,
-                honk_xsk::TxFrame::full(length),
-                output.into_owner(),
-                |owner, target| {
-                    let packet = owner
-                        .cpu_bytes(length - header.len())
-                        .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
-                    fill_output(target, &header, packet)
-                },
-            )?;
+            port.transmit_with(class, frame, output.into_owner(), |owner, target| {
+                let packet = owner
+                    .cpu_bytes(tx.len)
+                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
+                fill_output(target, &header, packet)
+            })?;
         }
         Ok(true)
     }
@@ -132,7 +138,7 @@ impl Realm {
         batch: &mut crate::control::netstack::local::ReplyBatch<'_>,
         ifindex: u32,
         frame: &mut [u8],
-        publish: impl FnOnce(usize, Retained) -> io::Result<()>,
+        publish: impl FnOnce(TxFrame, Retained) -> io::Result<()>,
     ) -> io::Result<bool> {
         let (l2_len, max_length) = self.generated.expect("single-frame physical realm");
         let (header, len) = match batch
@@ -153,9 +159,9 @@ impl Realm {
             return Ok(false);
         }
         let (l2, l3) = frame.split_at_mut(l2_len);
-        batch.emit(&mut self.driver, Some(l3), |n, owner| {
+        batch.emit(&mut self.driver, Some(l3), |tx, owner| {
             l2.copy_from_slice(&header);
-            publish(l2_len + n, owner)
+            publish(output_frame(l2_len, tx.len, tx.csum), owner)
         })
     }
 
@@ -179,7 +185,7 @@ impl Realm {
                     let mut sent = 0;
                     for frame in frames {
                         if !self.generate_udp_head(batch, ifindex, frame, |n, owner| {
-                            sink.publish(honk_xsk::TxFrame::full(n), owner)
+                            sink.publish(n, owner)
                         })? {
                             break;
                         }
@@ -203,7 +209,7 @@ impl Realm {
         #[cfg(test)] peers: &[Peer],
         frame: &mut [u8],
         attempt: &mut GeneratedAttempt,
-    ) -> io::Result<Option<(usize, Retained)>> {
+    ) -> io::Result<Option<(TxFrame, Retained)>> {
         let Some((l2_len, max_length)) = self.generated else {
             return Ok(None);
         };
@@ -244,7 +250,10 @@ impl Realm {
             return Err(io::Error::other("generated Endpoint header length changed"));
         }
         l2.copy_from_slice(&header);
-        Ok(Some((l2_len + output.l3_len, owner)))
+        Ok(Some((
+            output_frame(l2_len, output.l3_len, output.csum),
+            owner,
+        )))
     }
 }
 
@@ -298,9 +307,9 @@ pub(super) fn service_generated_output(
                             now,
                             target,
                             &mut bodies[..count],
-                            |i, len, owner| {
+                            |i, tx, owner| {
                                 heads[i].copy_from_slice(&header);
-                                sink.publish(honk_xsk::TxFrame::full(header.len() + len), owner)
+                                sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
                             },
                         )
                     },
@@ -317,19 +326,15 @@ pub(super) fn service_generated_output(
             if !no_credit {
                 let mut attempt = GeneratedAttempt::Idle;
                 match port.transmit_generated(class, max_length, |frame| {
-                    realm
-                        .generate_output(
-                            now,
-                            class,
-                            ifindex,
-                            #[cfg(test)]
-                            &[],
-                            frame,
-                            &mut attempt,
-                        )
-                        .map(|packet| {
-                            packet.map(|(len, owner)| (honk_xsk::TxFrame::full(len), owner))
-                        })
+                    realm.generate_output(
+                        now,
+                        class,
+                        ifindex,
+                        #[cfg(test)]
+                        &[],
+                        frame,
+                        &mut attempt,
+                    )
                 }) {
                     Ok(_) => match attempt {
                         GeneratedAttempt::Emitted => {
@@ -427,23 +432,19 @@ pub(super) fn submit_member_output(
     output: OutputLease,
 ) -> io::Result<Option<OutputLease>> {
     let header = realm.validated_output_header(path, ifindex, output.packet()[0] >> 4 == 6)?;
-    let length = header.len() + output.packet().len();
-    if !port.tx_packet_credit(class, length) {
+    let tx = output.transmit();
+    let frame = output_frame(header.len(), tx.len, tx.csum);
+    if !port.tx_packet_credit(class, frame.len) {
         return Ok(Some(output));
     }
-    port.transmit_with(
-        class,
-        honk_xsk::TxFrame::full(length),
-        output.into_owner(),
-        |owner, target| {
-            fill_output(
-                target,
-                &header,
-                owner
-                    .cpu_bytes(length - header.len())
-                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
-            )
-        },
-    )?;
+    port.transmit_with(class, frame, output.into_owner(), |owner, target| {
+        fill_output(
+            target,
+            &header,
+            owner
+                .cpu_bytes(tx.len)
+                .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
+        )
+    })?;
     Ok(None)
 }

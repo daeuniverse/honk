@@ -62,7 +62,7 @@ use honk_netstack::{
 };
 use honk_xsk::{
     BindMode, DecodedPacket, FRAME_SIZE, GeneralCapture, OwnedXdpLink, Port, PortConfig,
-    PortCounters, Programs, RingSnapshot,
+    PortCounters, Programs, RingSnapshot, TxFrame, TxRegistration,
     device::{DeviceInfo, FeatureQuery, VlanOffload, prepare_vlan_offload, select_xsk_mode},
 };
 use std::{
@@ -1118,7 +1118,14 @@ async fn run_capture(
                 .map(|placement| placement.device)
                 .collect();
             let generated = (members.len() == 1)
-                .then(|| generated_layout(link))
+                .then(|| {
+                    generated_layout(
+                        link,
+                        devices[device].queues.iter().any(|q| {
+                            q.io.get_ref().tx_registration() == TxRegistration::Registered
+                        }),
+                    )
+                })
                 .flatten();
             let realm = Realm {
                 realm_id: *realm_scopes

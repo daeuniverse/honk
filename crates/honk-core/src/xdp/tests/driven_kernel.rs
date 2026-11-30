@@ -353,7 +353,7 @@ async fn start_runtime(
                 .map(|placement| placement.device)
                 .collect();
             let generated = (members.len() == 1)
-                .then(|| generated_layout(link))
+                .then(|| generated_layout(link, false))
                 .flatten();
             let realm = Realm {
                 realm_id: *realm_scopes

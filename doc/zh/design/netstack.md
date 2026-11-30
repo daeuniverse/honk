@@ -139,7 +139,9 @@ TCP 退役观察者和等待发送额度的 UDP 发送者共用 scope 的有界�
 
 只有任务计费成功后才从原列表取走 scope owner。接纳失败时，已计费 supervisor 保留所有未启动 owner，在 producer、应用和退休工作结束后完成其真实清理；任何已导出输出尚未归还时，就绪等待都不能结束。panic payload 保留到全部原 owner 和已接纳任务 join 完成。
 
-对于已准入的 XDP realm，仅当经过溢出检查的完整长度 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才在最终单个 UMEM frame 内生成输出；既有物理端口最大长度限制继续生效。Stack 使用完整 scope L3 容量和 `TxCaps::NONE`，不能缩短容量以强行满足资格。符合资格的 driver 只禁用 CPU 拉取：timer、pending close、event、唤醒注册、退休和真实 finish 继续运行。有界直接输出轮次结束后才刷新最终 deadline/event/reap/finish 状态，包括无输出和本地处置的结果。普通 owner、显式时钟 CPU drive 及不符合资格/jumbo realm 继续 CPU 物化，包括控制输出和 SG 提交。
+对于已准入的 XDP realm，仅当经过溢出检查的完整长度 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才在最终单个 UMEM frame 内生成输出；既有物理端口最大长度限制继续生效。Stack 使用完整 scope L3 容量和 启动时协商的单包能力，不能缩短容量以强行满足资格。符合资格的 driver 只禁用 CPU 拉取：timer、pending close、event、唤醒注册、退休和真实 finish 继续运行。有界直接输出轮次结束后才刷新最终 deadline/event/reap/finish 状态，包括无输出和本地处置的结果。普通 owner、显式时钟 CPU drive 及不符合资格/jumbo realm 继续 CPU 物化，包括控制输出和 SG 提交。
+
+物理 XDP 只在启动时协商 TX 校验和元数据。同一 realm 的所有出口队列都必须实际绑定 ZeroCopy、通告 netdev XSK TX 校验和位并注册 32 字节前缀，物理和带标签逻辑 MTU 也都必须能放入单个块。否则由栈计算完整校验和。每个队列和 realm 的 `XDP queue bound` 日志记录通告位、注册长度、有效状态和回退原因。前缀使所有 TX 地址后移；即使是 Full 报文也会显式清零标志。只有未分片的 TCP 数据和 UDP 数据报请求 L4 校验和补全，IPv4 首部校验和仍由软件计算。Linux 6.12.0 和 7.2.5 的 veth Copy 仅在测试中验证此 ABI；上游 i40e X710 不通告此位，走软件路径。Copy 测试不能认证通告此位的网卡或固件。
 
 每个物理本地 owner 有 256 个可复用 UDP 回复槽，在途载荷上限为 2 MiB。取消尚未领取的发送立即退还额度；领取后取消不会重放。有确切回程路径的 Direct 和代理回复（包括空载荷）可直接写入单个 UMEM 帧。驱动先检查暂存队头、较早的 bulk 帧和待发 UDP 分片。超 MTU 数据报仍在已计费的 CPU 帧中生成首片。只有发布 TX 生产者索引后才确认直写发送；此后的 kick 错误不能撤回确认，也不能提前归还由 CQ 持有的资源。
 

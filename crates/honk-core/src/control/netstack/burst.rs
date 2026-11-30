@@ -56,7 +56,7 @@ impl PacketDriver {
         now: Instant,
         target: BulkTarget,
         frames: &mut [&mut [u8]],
-        publish: impl FnMut(usize, usize, OutputOwner) -> io::Result<()>,
+        publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
     ) -> io::Result<usize> {
         let inner = &mut self.local.as_mut().expect("local bulk output target").inner;
         inner.install_burst(&self.scope, now, target, frames, publish)
@@ -93,7 +93,7 @@ impl Inner {
         now: Instant,
         target: BulkTarget,
         frames: &mut [&mut [u8]],
-        mut publish: impl FnMut(usize, usize, OutputOwner) -> io::Result<()>,
+        mut publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
     ) -> io::Result<usize> {
         let max = frames.len().min(MAX_TX_BURST);
         if max == 0 {
@@ -148,6 +148,7 @@ impl Inner {
         let stack = self.stack.as_mut().expect("live bulk TCP stack");
         let (count, stop) = stack.poll_transmit_burst(
             now,
+            self.cpu_tx_caps,
             false,
             &mut frames[..credit.funded],
             |i, bytes, tx, fragment| {
@@ -178,7 +179,7 @@ impl Inner {
                     bytes: None,
                     local_peer: Some(pins.take()),
                 };
-                error = publish(i, tx.len, owner).err();
+                error = publish(i, tx, owner).err();
                 error.is_none()
             },
         );

@@ -74,6 +74,41 @@ pub(super) fn queue_sizing(
     )
 }
 
+pub(super) const XDP_CHECKSUM_CAPS: honk_netstack::TxCaps = honk_netstack::TxCaps {
+    csum4: true,
+    csum6: true,
+    udp_csum4: true,
+    udp_csum6: true,
+    ..honk_netstack::TxCaps::NONE
+};
+
+fn port_checksum_reason(
+    advertised: bool,
+    zero_copy: bool,
+    fits: bool,
+    reg: TxRegistration,
+) -> &'static str {
+    if !advertised {
+        "netdev_feature_absent"
+    } else if !fits {
+        "mtu_headroom"
+    } else if !zero_copy {
+        "not_zerocopy"
+    } else if reg != TxRegistration::Registered {
+        "umem_reg_errno"
+    } else {
+        "enabled"
+    }
+}
+
+fn realm_checksum_caps<'a>(mut reasons: impl Iterator<Item = &'a str>) -> honk_netstack::TxCaps {
+    if reasons.next() == Some("enabled") && reasons.all(|r| r == "enabled") {
+        XDP_CHECKSUM_CAPS
+    } else {
+        honk_netstack::TxCaps::NONE
+    }
+}
+
 pub(super) fn member_admission_issues(
     info: &DeviceInfo,
     port_config: PortConfig,
@@ -581,8 +616,13 @@ pub(super) async fn prepare(
         )?);
         let program_memory = gateway::reserve_objects(&budget, objects[2..].iter().copied())?;
         let attachment = OwnedXdpLink::create(info.ifindex, programs.discover_fd())?;
-        let ports =
-            info.open_ports::<Retained>(binding_mode, port_config, metadata_len, &budget)?;
+        let ports = info.open_ports::<Retained>(
+            binding_mode,
+            port_config,
+            metadata_len,
+            plan.admits_tx_metadata(&info),
+            &budget,
+        )?;
         ensure!(
             ports
                 .iter()
@@ -594,7 +634,6 @@ pub(super) async fn prepare(
         for (id, mut port) in info.queues.iter().copied().zip(ports) {
             port.refill()?;
             programs.insert_xsk(id, port.as_fd())?;
-            let zero_copy = port.zerocopy();
             let observed = port.counters();
             let observed_rings = port.rings();
             let io = if id % u32::from(datapath.effective_workers()) == 0 {
@@ -608,7 +647,6 @@ pub(super) async fn prepare(
                 observed_rings,
                 io,
             });
-            tracing::info!(interface = %info.name, ifindex = info.ifindex, queue = id, zero_copy, vlan_metadata = capture.vlan_metadata, "XDP queue bound");
         }
         devices.push(Device {
             info: Arc::new(info),
@@ -671,6 +709,23 @@ pub(super) async fn prepare(
             members.len(),
             device.info.physical_member,
         );
+        let ports = || {
+            members.iter().flat_map(|&index| {
+                let device = &devices[index];
+                device.queues.iter().map(move |queue| (device, queue))
+            })
+        };
+        let logical_fits = logical.tx_metadata_fits();
+        let reason = |device: &Device, queue: &Queue| {
+            let port = queue.io.get_ref();
+            port_checksum_reason(
+                device.info.tx_checksum,
+                port.zerocopy(),
+                logical_fits && honk_xsk::tx_metadata_fits(device.info.mtu, 22),
+                port.tx_registration(),
+            )
+        };
+        let caps = realm_checksum_caps(ports().map(|(d, q)| reason(d, q)));
         let (realm, owners) = capture_realm_for_workers(
             link.mtu,
             realm_count,
@@ -678,8 +733,37 @@ pub(super) async fn prepare(
             worker_count,
             members.len(),
             local,
+            caps,
             &budget,
         )?;
+        for (device, queue) in ports() {
+            let port = queue.io.get_ref();
+            let reg = port.tx_registration();
+            let own = reason(device, queue);
+            let effective = caps.csum4;
+            let reason = if !effective && own == "enabled" {
+                "mixed_egress"
+            } else {
+                own
+            };
+            let errno = if let TxRegistration::Fallback(e) = reg {
+                Some(e)
+            } else {
+                None
+            };
+            let mode = if port.zerocopy() {
+                BindMode::ZeroCopy
+            } else {
+                BindMode::Copy
+            };
+            tracing::info!(
+                interface = %device.info.name, ifindex = device.info.ifindex, queue = queue.id,
+                scope = realm.scope().as_u64(), mode = mode.as_str(), zero_copy = port.zerocopy(),
+                vlan_metadata = device.capture.vlan_metadata, requested = "tx_checksum",
+                advertised = device.info.tx_checksum, registered_len = reg.metadata_len(),
+                effective, reason, errno, "XDP queue bound"
+            );
+        }
         realm.install_admission_fence(Arc::clone(&admission))?;
         realm_scopes.insert(logical.realm_id, realm.scope());
         realms.push((device_index, link, realm.scope()));
@@ -793,4 +877,38 @@ pub(super) async fn prepare(
         polling_budget: budget,
         diagnostics,
     })
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+    #[test]
+    fn mixed_egress_never_grants_partial_checksums() {
+        let ok = port_checksum_reason(true, true, true, TxRegistration::Registered);
+        assert_eq!(ok, "enabled");
+        for reasons in [
+            [ok, "netdev_feature_absent"],
+            ["not_zerocopy", ok],
+            [ok, "mtu_headroom"],
+            ["umem_reg_errno", ok],
+        ] {
+            assert_eq!(
+                realm_checksum_caps(reasons.into_iter()),
+                honk_netstack::TxCaps::NONE
+            );
+        }
+        assert_eq!(realm_checksum_caps([ok, ok].into_iter()), XDP_CHECKSUM_CAPS);
+        assert_eq!(
+            port_checksum_reason(false, false, true, TxRegistration::Disabled),
+            "netdev_feature_absent"
+        );
+        assert_eq!(
+            port_checksum_reason(true, true, false, TxRegistration::Disabled),
+            "mtu_headroom"
+        );
+        assert_eq!(
+            port_checksum_reason(true, true, true, TxRegistration::Fallback(libc::EINVAL)),
+            "umem_reg_errno"
+        );
+    }
 }

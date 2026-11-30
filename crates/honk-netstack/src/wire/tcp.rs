@@ -326,11 +326,17 @@ pub(crate) struct DataHeader {
     bytes: [u8; 100],
     ip_len: usize,
     len: usize,
-    seed: Checksum,
+    seed: Option<Checksum>,
 }
 
 impl DataHeader {
-    pub(crate) fn new(src: IpAddr, dst: IpAddr, header: &Header, payload: usize) -> Option<Self> {
+    pub(crate) fn new(
+        src: IpAddr,
+        dst: IpAddr,
+        header: &Header,
+        payload: usize,
+        partial: bool,
+    ) -> Option<Self> {
         debug_assert_eq!((header.seq, header.flags), (0, ACK));
         let mut bytes = [0; 100];
         let tcp_len = header_len(&header.options, false);
@@ -339,7 +345,13 @@ impl DataHeader {
         let tcp = &mut bytes[ip_len..len];
         write_header(tcp, header, false);
         let mut seed = Checksum::pseudo(src, dst, PROTO_TCP, tcp_len + payload);
-        sum_header(&mut seed, header, tcp);
+        let seed = if partial {
+            tcp[16..18].copy_from_slice(&seed.fold().to_be_bytes());
+            None
+        } else {
+            sum_header(&mut seed, header, tcp);
+            Some(seed)
+        };
         Some(Self {
             bytes,
             ip_len,
@@ -357,10 +369,19 @@ impl DataHeader {
         head.copy_from_slice(&self.bytes[..self.len]);
         let tcp = &mut head[self.ip_len..];
         tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        let mut checksum = self.seed;
-        checksum.add_u32(seq);
         if push {
             tcp[13] |= PSH;
+        }
+        let Some(mut checksum) = self.seed else {
+            for &part in parts {
+                let (to, rest) = body.split_at_mut(part.len());
+                to.copy_from_slice(part);
+                body = rest;
+            }
+            return;
+        };
+        checksum.add_u32(seq);
+        if push {
             checksum.add_u16(u16::from(PSH));
         }
         for &part in parts {

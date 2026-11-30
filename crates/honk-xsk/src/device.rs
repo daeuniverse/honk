@@ -174,6 +174,7 @@ impl DeviceInfo {
         mode: BindMode,
         config: PortConfig,
         metadata_len: usize,
+        tx_headroom: bool,
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Vec<Port<L>>> {
         self.validate_current()?;
@@ -189,7 +190,7 @@ impl DeviceInfo {
                     self.mtu,
                     required > 1,
                     metadata_len,
-                    if self.tx_checksum {
+                    if self.tx_checksum && tx_headroom {
                         crate::TxChecksumRequest::Advertised
                     } else {
                         crate::TxChecksumRequest::Disabled

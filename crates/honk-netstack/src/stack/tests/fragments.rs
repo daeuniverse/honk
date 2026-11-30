@@ -236,12 +236,18 @@ fn fragment_timeout_output_receipt_keeps_exact_quote_and_resets_on_next_poll() {
             )
             .unwrap();
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, None),
+            owner.poll_transmit_accounted(service, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::NeedsIcmp
         ));
         assert_eq!(owner.take_fragment_output(), None);
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, Some(&mut icmp)),
+            owner.poll_transmit_accounted(
+                service,
+                &mut out,
+                crate::TxCaps::NONE,
+                true,
+                Some(&mut icmp)
+            ),
             AccountedTransmit::Packet(_)
         ));
         assert_eq!(owner.take_fragment_output(), Some(old));
@@ -256,25 +262,37 @@ fn fragment_timeout_output_receipt_keeps_exact_quote_and_resets_on_next_poll() {
         let service = service + Duration::from_secs(30);
         owner.handle_timeout(service);
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, None),
+            owner.poll_transmit_accounted(service, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::NeedsIcmp
         ));
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut [], true, Some(&mut icmp)),
+            owner.poll_transmit_accounted(
+                service,
+                &mut [],
+                crate::TxCaps::NONE,
+                true,
+                Some(&mut icmp)
+            ),
             AccountedTransmit::BufferTooSmall
         ));
         assert_eq!(owner.take_fragment_output(), None);
         assert!(owner.retains_fragment(fresh));
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, None),
+            owner.poll_transmit_accounted(service, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::NeedsIcmp
         ));
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, Some(&mut icmp)),
+            owner.poll_transmit_accounted(
+                service,
+                &mut out,
+                crate::TxCaps::NONE,
+                true,
+                Some(&mut icmp)
+            ),
             AccountedTransmit::Packet(_)
         ));
         assert!(matches!(
-            owner.poll_transmit_accounted(service, &mut out, true, None),
+            owner.poll_transmit_accounted(service, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::Idle
         ));
         assert_eq!(owner.take_fragment_output(), None);

@@ -386,7 +386,7 @@ impl ReplyBatch<'_> {
         &mut self,
         driver: &mut PacketDriver,
         l3: Option<&mut [u8]>,
-        publish: impl FnOnce(usize, OutputOwner) -> io::Result<()>,
+        publish: impl FnOnce(Transmit, OutputOwner) -> io::Result<()>,
     ) -> io::Result<bool> {
         let owner = driver.local.as_mut().expect("local UDP driver");
         let lease = match owner.inner.ledger.reserve_tx(TxClass::Bulk) {
@@ -434,7 +434,7 @@ impl LocalOwner {
         route: &ReplyRoute,
         payload: &[u8],
         frame: &mut [u8],
-    ) -> io::Result<(usize, OutputOwner)> {
+    ) -> io::Result<(Transmit, OutputOwner)> {
         let remembered = self.remember_reply_peer(route);
         let mut grant = OutputReservation {
             inner: &mut self.inner,
@@ -443,22 +443,22 @@ impl LocalOwner {
         remembered?;
         let state = &mut *grant.inner;
         let index = state.index(lease);
-        let n = state
+        let tx = state
             .stack
             .as_mut()
             .expect("live UDP stack")
-            .udp_send_from(route.source, route.client, payload, frame)
+            .udp_send_from_with(
+                route.source,
+                route.client,
+                payload,
+                state.cpu_tx_caps,
+                frame,
+            )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let queued = state.install(
             lease,
             index,
-            Transmit {
-                len: n,
-                flow: None,
-                source: None,
-                csum: honk_netstack::TxCsum::Full,
-                gso: None,
-            },
+            tx,
             TxClass::Bulk,
             OutputTarget {
                 slot: None,
@@ -472,7 +472,7 @@ impl LocalOwner {
             .expect("validated physical reply peer")
             .into_pin();
         Ok((
-            n,
+            tx,
             OutputOwner {
                 scope: scope.clone(),
                 queued: Some(queued.into()),

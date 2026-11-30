@@ -27,6 +27,12 @@ pub(crate) struct CaptureRealm {
 }
 
 impl CaptureRealm {
+    pub(super) fn tx_metadata_fits(&self) -> bool {
+        let Ok(tags) = u8::try_from(self.vlan_count) else {
+            return false;
+        };
+        honk_xsk::tx_metadata_fits(self.mtu.max(1280), 14 + 4 * usize::from(tags))
+    }
     fn from_layout(realm: honk_xsk::topology::CaptureRealm, role: InterfaceRole) -> Self {
         Self {
             realm_id: realm.realm_id,
@@ -55,6 +61,14 @@ pub(crate) struct CaptureMember {
 }
 
 impl CapturePlan {
+    pub(super) fn admits_tx_metadata(&self, member: &DeviceInfo) -> bool {
+        honk_xsk::tx_metadata_fits(member.mtu, 22)
+            && self
+                .realms
+                .iter()
+                .any(|realm| realm.member_names.contains(&member.name) && realm.tx_metadata_fits())
+    }
+
     pub(crate) fn check_gateway_defaults(&self) -> io::Result<()> {
         let captured: Vec<_> = self
             .members

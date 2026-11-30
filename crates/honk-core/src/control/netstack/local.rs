@@ -3137,9 +3137,9 @@ mod source_work_tests {
         let mut buffers = [[0u8; 1280]; 8];
         let mut frames = buffers.each_mut().map(|data| &mut data[..]);
         let mut retained = Vec::new();
-        let result = driver.materialize_burst_into(now, target, &mut frames, |i, len, output| {
+        let result = driver.materialize_burst_into(now, target, &mut frames, |i, tx, output| {
             assert_eq!(output.flow_id(), Some(id));
-            assert!(len > 40);
+            assert!(tx.len > 40);
             if i == 2 {
                 return Err(io::Error::other("writer stopped"));
             }

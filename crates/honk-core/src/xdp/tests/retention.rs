@@ -174,7 +174,7 @@ fn output_realm(driver: PacketDriver, reply: ReturnPath, mtu: usize) -> Realm {
         members: vec![reply.device],
 
         device: reply.device,
-        generated: generated_layout(link),
+        generated: generated_layout(link, false),
         reply_header: None,
         link,
         driver,
@@ -201,10 +201,11 @@ fn generate(
     let (_, capacity) = realm.generated.expect("eligible realm");
     let mut frame = vec![0xa5; capacity];
     let mut attempt = GeneratedAttempt::Idle;
-    let (length, owner) = realm
+    let (packet, owner) = realm
         .generate_output(now, class, 10, peers, &mut frame, &mut attempt)
         .unwrap()
         .expect("actual Stack output");
+    let length = packet.len;
     assert_eq!(attempt, GeneratedAttempt::Emitted);
     let output = &owner;
     let l2 = realm.generated.unwrap().0;

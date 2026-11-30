@@ -771,10 +771,16 @@ impl Inner {
             }
             .map(|tx| (tx, None)));
         };
+        // Accounted pulls emit independent packets; TUN super-packets use its iov writer.
+        let caps = if caps.tso4 || caps.tso6 {
+            TxCaps::NONE
+        } else {
+            caps
+        };
         let control = class == TxClass::Control;
         let mut short = false;
         for _ in 0..3 {
-            match stack.poll_transmit_accounted(now, output, control, None) {
+            match stack.poll_transmit_accounted(now, output, caps, control, None) {
                 AccountedTransmit::Packet(tx) => {
                     return Ok(Some((tx, stack.take_fragment_output())));
                 }
@@ -790,6 +796,7 @@ impl Inner {
                     match stack.poll_transmit_accounted(
                         service_at,
                         output,
+                        caps,
                         control,
                         Some(&mut state.0),
                     ) {

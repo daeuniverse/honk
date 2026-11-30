@@ -81,7 +81,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
     for queues in [0, honk_netstack::MAX_ACCOUNTED_SHARDS + 1] {
         assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());
     }
-    assert!(capture_realm_for_workers(1280, 1, 128, 3, 1, true, &budget).is_err());
+    assert!(capture_realm_for_workers(1280, 1, 128, 3, 1, true, TxCaps::NONE, &budget).is_err());
     assert_eq!(budget.used(), 0);
 }
 
@@ -1374,7 +1374,8 @@ async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_dir
     for (workers, members) in [(1, 1), (2, 1), (2, 2)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) =
-            capture_realm_for_workers(1280, 64, 16, workers, members, false, &budget).unwrap();
+            capture_realm_for_workers(1280, 64, 16, workers, members, false, TxCaps::NONE, &budget)
+                .unwrap();
         assert!(!realm.tracks_tcp());
         assert_eq!(realm.queue_affine(), workers == 2 && members == 1);
         let client = client_for(&realm, 0);

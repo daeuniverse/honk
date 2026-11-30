@@ -943,3 +943,62 @@ fn uso_reserves_the_ipv4_id_run_before_plain_and_fragmented_sends() {
         .unwrap();
     assert_eq!(id(&packet[..n]), first.wrapping_add(7));
 }
+
+#[test]
+fn accounted_and_burst_checksums_match_independent_wire_completion() {
+    use honk_netstack::{AccountedTransmit, BurstStop};
+    for (client, dst) in [(CLIENT, DST), (CLIENT6, DST6)] {
+        for pulls in [0, 1, 8] {
+            let mut flow = Conn::with_addrs(transparent(), client, dst);
+            let data = pattern(13001, 77);
+            assert_eq!(flow.stack.tcp_write(flow.id, &data).unwrap(), data.len());
+            let caps = TxCaps {
+                csum4: true,
+                csum6: true,
+                ..TxCaps::NONE
+            };
+            let mut frames = [[0u8; 1500]; 8];
+            let mut seen = Vec::new();
+            let mut check = |raw: &[u8], tx: Transmit| {
+                let mut p = decode(raw);
+                complete_single_partial(&tx, &mut p);
+                let mut full = vec![0; tx.len];
+                assert_eq!(
+                    tcp::emit_packet(&mut full, p.src.ip(), p.dst.ip(), &p.h, [&p.payload, &[]]),
+                    Some(tx.len)
+                );
+                assert_eq!(p.raw, full);
+                seen.extend_from_slice(&p.payload);
+            };
+            if pulls == 0 {
+                let AccountedTransmit::Packet(tx) =
+                    flow.stack
+                        .poll_transmit_accounted(flow.now, &mut frames[0], caps, false, None)
+                else {
+                    panic!("expected accounted TCP data")
+                };
+                check(&frames[0][..tx.len], tx);
+            } else {
+                let mut out = frames.each_mut().map(|p| &mut p[..]);
+                let (n, stop) = flow.stack.poll_transmit_burst(
+                    flow.now,
+                    caps,
+                    false,
+                    &mut out[..pulls],
+                    |_, bytes, tx, frag| {
+                        assert!(frag.is_none());
+                        check(bytes, tx);
+                        true
+                    },
+                );
+                assert!(
+                    n >= pulls.min(2),
+                    "expected a multi-packet burst or the requested singleton"
+                );
+                assert!(matches!(stop, BurstStop::Limit | BurstStop::Idle));
+            }
+            assert!(!seen.is_empty());
+            assert_eq!(seen, data[..seen.len()]);
+        }
+    }
+}

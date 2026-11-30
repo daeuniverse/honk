@@ -153,6 +153,7 @@ impl PacketScope {
         client: SocketAddr,
         remote: SocketAddr,
         path: crate::xdp::ReturnPath,
+        caps: TxCaps,
     ) -> (PacketScope, PacketOwner, PacketDriver, DatagramSender) {
         let now = Instant::now();
         let budget = MemoryBudget::new(32 << 20);
@@ -174,7 +175,7 @@ impl PacketScope {
                 bulk_frames: 2,
             },
             now,
-            TxCaps::NONE,
+            caps,
             1280,
             ScopeId::allocate().unwrap(),
             0,
@@ -329,11 +330,16 @@ pub(crate) fn capture_realm(
         workers,
         members,
         members == 1,
+        TxCaps::NONE,
         budget,
     )
 }
 
 #[cfg(target_os = "linux")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fixed startup layout and actual egress capabilities"
+)]
 pub(crate) fn capture_realm_for_workers(
     mtu: u32,
     realms: usize,
@@ -341,6 +347,7 @@ pub(crate) fn capture_realm_for_workers(
     workers: usize,
     members: usize,
     local: bool,
+    caps: TxCaps,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketRealm, Vec<PacketOwner>)> {
     let (scopes, owners) = capture_partition(
@@ -349,7 +356,7 @@ pub(crate) fn capture_realm_for_workers(
         bulk_frames,
         workers,
         usize::try_from(mtu.max(1280))?,
-        TxCaps::NONE,
+        caps,
         budget,
         members,
         local,

@@ -220,7 +220,8 @@ fn realm_half_open_grants_only_valid_new_syns_and_releases_before_transport_tail
     server.tcp_accept(id, crate::AcceptOpts::default()).unwrap();
     assert_eq!(server.poll_half_open_released(), None);
     let mut out = [0; 2000];
-    let AccountedTransmit::Packet(tx) = server.poll_transmit_accounted(now, &mut out, false, None)
+    let AccountedTransmit::Packet(tx) =
+        server.poll_transmit_accounted(now, &mut out, crate::TxCaps::NONE, false, None)
     else {
         panic!("SYN ACK")
     };
@@ -327,7 +328,7 @@ fn realm_udp_pending_bytes_charge_both_budgets_and_rollback_together() {
         .udp_send_from(source, destination, &payload, &mut out)
         .unwrap();
     while matches!(
-        second.poll_transmit_accounted(now, &mut out, false, None),
+        second.poll_transmit_accounted(now, &mut out, crate::TxCaps::NONE, false, None),
         AccountedTransmit::Packet(_)
     ) {}
     assert_eq!(pending.used(), 0);
@@ -359,14 +360,15 @@ fn short_fragment_yields_to_a_smaller_control_and_retries_the_original() {
         source: None,
     });
     let mut small = [0; 40];
-    let AccountedTransmit::Packet(tx) = s.poll_transmit_accounted(now, &mut small, false, None)
+    let AccountedTransmit::Packet(tx) =
+        s.poll_transmit_accounted(now, &mut small, crate::TxCaps::NONE, false, None)
     else {
         panic!("fitting reset starved behind UDP")
     };
     assert_eq!(tx.len, 40);
     assert_eq!(wire::parse_ip(&small).unwrap().proto, wire::PROTO_TCP);
     assert!(matches!(
-        s.poll_transmit_accounted(now, &mut small, false, None),
+        s.poll_transmit_accounted(now, &mut small, crate::TxCaps::NONE, false, None),
         AccountedTransmit::BufferTooSmall
     ));
     assert!(s.poll_transmit(now, &mut small).is_none());
@@ -446,21 +448,27 @@ fn realm_control_capacity_and_icmp_target_burst_are_not_duplicated() {
     for index in 0..128 {
         let stack = &mut stacks[index % 2];
         if !matches!(
-            stack.poll_transmit_accounted(now, &mut out, true, None),
+            stack.poll_transmit_accounted(now, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::NeedsIcmp
         ) {
             continue;
         }
         assert!(matches!(
-            stack.poll_transmit_accounted(now, &mut [], true, Some(&mut icmp)),
+            stack.poll_transmit_accounted(now, &mut [], crate::TxCaps::NONE, true, Some(&mut icmp)),
             AccountedTransmit::BufferTooSmall
         ));
         assert!(matches!(
-            stack.poll_transmit_accounted(now, &mut out, true, None),
+            stack.poll_transmit_accounted(now, &mut out, crate::TxCaps::NONE, true, None),
             AccountedTransmit::NeedsIcmp
         ));
         if matches!(
-            stack.poll_transmit_accounted(now, &mut out, true, Some(&mut icmp)),
+            stack.poll_transmit_accounted(
+                now,
+                &mut out,
+                crate::TxCaps::NONE,
+                true,
+                Some(&mut icmp)
+            ),
             AccountedTransmit::Packet(_)
         ) {
             sent += 1;

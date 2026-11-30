@@ -150,9 +150,13 @@ fn rack_capacity_refusal_preserves_retransmission_until_shared_budget_resumes() 
     }
     let mut frame = [0; 1600];
     assert_eq!(
-        stack.poll_transmit_burst(now, false, &mut [&mut frame], |_, _, _, _| panic!(
-            "unfunded retransmission"
-        )),
+        stack.poll_transmit_burst(
+            now,
+            honk_netstack::TxCaps::NONE,
+            false,
+            &mut [&mut frame],
+            |_, _, _, _| panic!("unfunded retransmission")
+        ),
         (0, honk_netstack::BurstStop::Deferred)
     );
     assert_eq!(stack.tcp_stats(peer.id).unwrap().retrans_segments, 16);
@@ -335,7 +339,13 @@ fn burst_tracks_each_scalar_packet_timer_event_and_credit_boundary() {
                     let mut stop = BurstStop::Limit;
                     for _ in 0..limit {
                         let mut bytes = vec![0; extent];
-                        match scalar.poll_transmit_accounted(now, &mut bytes, control, None) {
+                        match scalar.poll_transmit_accounted(
+                            now,
+                            &mut bytes,
+                            honk_netstack::TxCaps::NONE,
+                            control,
+                            None,
+                        ) {
                             AccountedTransmit::Packet(tx) => {
                                 bytes.truncate(tx.len);
                                 expected.push((bytes, tx, scalar.take_fragment_output()));
@@ -357,6 +367,7 @@ fn burst_tracks_each_scalar_packet_timer_event_and_credit_boundary() {
                     assert_eq!(
                         burst.poll_transmit_burst(
                             now,
+                            honk_netstack::TxCaps::NONE,
                             control,
                             &mut frames,
                             |i, bytes, tx, fragment| {

@@ -149,6 +149,7 @@ impl Tcb {
         pool: &mut Pool,
         max: usize,
         first_len: usize,
+        partial: bool,
     ) -> Option<NewBurst> {
         if self.state != TcpState::Established
             || self.rst_pending
@@ -195,8 +196,13 @@ impl Tcb {
             urgent: 0,
             options,
         };
-        let header =
-            wire_tcp::DataHeader::new(self.tuple.local.ip(), self.tuple.remote.ip(), &hdr, cap)?;
+        let header = wire_tcp::DataHeader::new(
+            self.tuple.local.ip(),
+            self.tuple.remote.ip(),
+            &hdr,
+            cap,
+            partial,
+        )?;
         if first_len < header.len() + cap {
             return None;
         }
@@ -340,11 +346,11 @@ impl Tcb {
 
     #[cfg(test)]
     pub fn output(&mut self, now: Instant, out: &mut [u8], pool: &mut Pool) -> Output {
-        self.output_with(now, out, pool, TxCaps::NONE, &mut Transmit::plain(0), true)
+        self.output_with::<false>(now, out, pool, TxCaps::NONE, &mut Transmit::plain(0), true)
     }
 
     /// A TSO packet still owns one send descriptor per wire segment.
-    pub fn output_with(
+    pub fn output_with<const DATA_ONLY: bool>(
         &mut self,
         now: Instant,
         out: &mut [u8],
@@ -359,7 +365,7 @@ impl Tcb {
             caps,
             payload_allowed,
         };
-        match self.output_to::<false, Infallible>(
+        match self.output_to::<false, DATA_ONLY, Infallible>(
             request,
             pool,
             *tx,
@@ -403,7 +409,7 @@ impl Tcb {
             caps,
             payload_allowed,
         };
-        self.output_to::<true, E>(
+        self.output_to::<true, false, E>(
             request,
             pool,
             identity,
@@ -426,7 +432,7 @@ impl Tcb {
         )
     }
 
-    fn output_to<const IOV: bool, E>(
+    fn output_to<const IOV: bool, const DATA_ONLY: bool, E>(
         &mut self,
         request: Request,
         pool: &mut Pool,
@@ -541,7 +547,7 @@ impl Tcb {
             size: seg_size as u16,
             hdr_len: header_len as u16,
         });
-        tx.csum = if segs > 1 || request.caps.csum(v6) {
+        tx.csum = if segs > 1 || ((!DATA_ONLY || data_len != 0) && request.caps.csum(v6)) {
             TxCsum::Partial {
                 start: ip_len as u16,
                 offset: 16,
