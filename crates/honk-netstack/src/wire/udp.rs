@@ -91,7 +91,17 @@ pub(crate) fn emit_datagram_partial(
     dst: SocketAddr,
     payload: &[u8],
 ) -> Option<usize> {
-    let len = HEADER_LEN.checked_add(payload.len())?;
+    partial_payload(out, src, dst, payload.len())?.copy_from_slice(payload);
+    Some(HEADER_LEN + payload.len())
+}
+
+pub(crate) fn partial_payload(
+    out: &mut [u8],
+    src: SocketAddr,
+    dst: SocketAddr,
+    bytes: usize,
+) -> Option<&mut [u8]> {
+    let len = HEADER_LEN.checked_add(bytes)?;
     let wire_len = u16::try_from(len).ok()?;
     let dgram = out.get_mut(..len)?;
     dgram[..2].copy_from_slice(&src.port().to_be_bytes());
@@ -99,8 +109,7 @@ pub(crate) fn emit_datagram_partial(
     dgram[4..6].copy_from_slice(&wire_len.to_be_bytes());
     let seed = Checksum::pseudo(src.ip(), dst.ip(), PROTO_UDP, len).fold();
     dgram[6..8].copy_from_slice(&seed.to_be_bytes());
-    dgram[HEADER_LEN..].copy_from_slice(payload);
-    Some(len)
+    Some(&mut dgram[HEADER_LEN..])
 }
 #[cfg(test)]
 mod tests {

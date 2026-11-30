@@ -55,16 +55,16 @@ impl DirectReplySink {
         self.count != 0
     }
 
-    pub(in crate::control) fn submit<'a>(
+    pub(in crate::control) fn submit(
         &mut self,
-        packets: impl Iterator<Item = &'a [u8]>,
+        mut packets: &[&[u8]],
         cx: &mut Context<'_>,
     ) -> ReplyProgress {
         let mut progress = ReplyProgress::default();
         if let Some(shared) = self.scope.0.local.get() {
             let mut replies = shared.replies.lock();
             let mut wake = false;
-            for data in packets.take(BATCH - self.count) {
+            for &data in packets.iter().take(BATCH - self.count) {
                 if !replies.closed
                     && (replies.free.is_empty() || data.len() > UDP_BYTES - replies.live_bytes)
                 {
@@ -106,7 +106,22 @@ impl DirectReplySink {
                     progress.error = Some(closed());
                     return;
                 }
-                for data in packets {
+                let context = self.sender.source_context();
+                let v6 = self.client.is_ipv6();
+                let segment_cap = if context.is_none() && inner.cpu_tx_caps.uso(v6) {
+                    inner
+                        .stack
+                        .as_ref()
+                        .expect("open scope stack")
+                        .udp_segment_capacity(v6)
+                } else {
+                    0
+                };
+                let payload_cap = inner
+                    .frame_size
+                    .min(usize::from(u16::MAX))
+                    .saturating_sub(honk_netstack::wire::ip_header_len(v6) + 8);
+                while let Some(&first) = packets.first() {
                     let lease = match inner.ledger.reserve_tx(TxClass::Bulk) {
                         Ok(lease) => lease,
                         Err(
@@ -125,16 +140,35 @@ impl DirectReplySink {
                             break;
                         }
                     };
-                    match inner.send_reserved_udp(
-                        lease,
-                        self.sender.source,
-                        self.client,
-                        data,
-                        self.sender.source_context(),
-                    ) {
-                        Ok(_) => {
-                            progress.consumed += 1;
-                            progress.accepted += 1;
+                    let n = if packets.len() > 1 && !first.is_empty() && first.len() <= segment_cap
+                    {
+                        honk_netstack::udp_gso_prefix(packets, payload_cap).0
+                    } else {
+                        1
+                    };
+                    let result = if n > 1 {
+                        inner.send_reserved_udp_gso(
+                            lease,
+                            self.sender.source,
+                            self.client,
+                            &packets[..n],
+                        )
+                    } else {
+                        inner
+                            .send_reserved_udp(
+                                lease,
+                                self.sender.source,
+                                self.client,
+                                first,
+                                context,
+                            )
+                            .map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => {
+                            packets = &packets[n..];
+                            progress.consumed += n;
+                            progress.accepted += n;
                         }
                         Err(e) => {
                             progress.error = Some(e);

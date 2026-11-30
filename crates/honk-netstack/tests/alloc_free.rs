@@ -335,5 +335,23 @@ fn steady_state_data_movement_allocates_nothing() {
         0,
         "tcp_write + full-segment transmit + ACK receive"
     );
+    let mut cfg = Config::new([41; 32]);
+    cfg.mode = Mode::Transparent {
+        exclude: Default::default(),
+    };
+    let mut stack = Stack::new(cfg, Instant::now());
+    let pair = (remote(), "192.0.2.1:1234".parse().unwrap());
+    let mut packet = [0; 2048];
+    let parts: &[&[u8]] = &[b"1234", b"5678", b"9"];
+    assert_eq!(
+        allocations_in(|| {
+            let tx = stack
+                .udp_send_gso_slices_from(pair, parts, honk_netstack::TxCaps::ALL, &mut packet)
+                .unwrap();
+            assert_eq!(&packet[28..tx.len], b"123456789");
+        }),
+        0,
+        "Direct UDP scatter must only write the caller's frame"
+    );
     accounted::stress();
 }

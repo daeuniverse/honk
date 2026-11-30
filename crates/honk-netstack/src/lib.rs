@@ -215,6 +215,7 @@ pub use icmp_out::{IcmpLimits, IcmpOut as IcmpState};
 pub use mode::{ExcludeSet, Mode};
 pub use offload::{
     Csum, GsoKind, GsoRx, GsoTx, MAX_USO_TX, RxMeta, SourceContext, Transmit, TxCaps, TxCsum,
+    udp_gso_prefix,
 };
 pub use stack::{
     AccountedTransmit, BindError, BurstStop, Config, ConnectError, ConstructionError, DropReason,

@@ -391,10 +391,9 @@ impl DirectUdpFlow {
                 self.socket.wake();
                 return Ok(());
             }
-            let batch = self.sink.submit(
-                slices[..count].iter().copied(),
-                &mut Context::from_waker(&self.waker),
-            );
+            let batch = self
+                .sink
+                .submit(&slices[..count], &mut Context::from_waker(&self.waker));
             for i in 0..batch.consumed {
                 let b = self.rx.front_mut().expect("received prefix");
                 let len = b.next_len();

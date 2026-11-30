@@ -1516,10 +1516,35 @@ impl Inner {
         } else {
             stack.udp_send_from_with(source, client, payload, self.cpu_tx_caps, out)
         };
+        self.finish_reserved_udp(lease, result)?;
+        Ok(payload.len())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_reserved_udp_gso(
+        &mut self,
+        lease: FrameLease,
+        source: SocketAddr,
+        client: SocketAddr,
+        segments: &[&[u8]],
+    ) -> io::Result<()> {
+        let index = self.index(lease);
+        let stack = self.stack.as_mut().expect("open scope stack");
+        let out = self.frames[index].as_mut().expect("reserved frame storage");
+        let result =
+            stack.udp_send_gso_slices_from((source, client), segments, self.cpu_tx_caps, out);
+        self.finish_reserved_udp(lease, result)
+    }
+
+    fn finish_reserved_udp(
+        &mut self,
+        lease: FrameLease,
+        result: Result<Transmit, UdpError>,
+    ) -> io::Result<()> {
         match result {
             Ok(tx) => {
                 self.publish(lease, tx, TxClass::Bulk, None);
-                Ok(payload.len())
+                Ok(())
             }
             Err(error) => {
                 self.ledger

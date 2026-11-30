@@ -64,28 +64,6 @@ pub(super) fn stride(control: &[u8]) -> Result<Option<NonZeroU16>, &'static str>
     Ok(stride)
 }
 
-fn run(payloads: &[&[u8]], cap: usize) -> (usize, usize) {
-    let Some(first) = payloads.first() else {
-        return (0, 0);
-    };
-    let size = first.len();
-    let mut n = 1;
-    let mut bytes = size;
-    if size != 0 && size <= cap {
-        for p in payloads.iter().skip(1).take(63) {
-            if p.is_empty() || p.len() > size || bytes + p.len() > cap {
-                break;
-            }
-            n += 1;
-            bytes += p.len();
-            if p.len() != size {
-                break;
-            }
-        }
-    }
-    (n, bytes)
-}
-
 /// All slices borrow this one flow's funded FIFO and therefore have the same FD and exact peer.
 /// A failed sendmsg accepted no segment. Never retry a successful send, including a short one.
 pub(in crate::control::udp_endpoint) fn send(
@@ -96,7 +74,7 @@ pub(in crate::control::udp_endpoint) fn send(
 ) -> io::Result<usize> {
     if *enabled && payloads.len() > 1 {
         let cap = if target.is_ipv4() { 65_507 } else { 65_527 };
-        let (n, bytes) = run(payloads, cap);
+        let (n, bytes) = honk_netstack::udp_gso_prefix(payloads, cap);
         if n > 1 {
             let stride = payloads[0].len() as u16;
             let mut iov = [libc::iovec {
@@ -177,10 +155,19 @@ mod tests {
     }
     #[test]
     fn gso_keeps_empty_short_tail_and_next_size_separate() {
-        assert_eq!(run(&[b"abcd", b"efgh", b"i", b"jklm"], 65507), (3, 9));
-        assert_eq!(run(&[b"abcd", b"", b"efgh"], 65507), (1, 4));
-        assert_eq!(run(&[b"", b"x"], 65507), (1, 0));
-        assert_eq!(run(&[b"abcd", b"efgh", b"jklm"], 8), (2, 8));
+        assert_eq!(
+            honk_netstack::udp_gso_prefix(&[b"abcd", b"efgh", b"i", b"jklm"], 65507),
+            (3, 9)
+        );
+        assert_eq!(
+            honk_netstack::udp_gso_prefix(&[b"abcd", b"", b"efgh"], 65507),
+            (1, 4)
+        );
+        assert_eq!(honk_netstack::udp_gso_prefix(&[b"", b"x"], 65507), (1, 0));
+        assert_eq!(
+            honk_netstack::udp_gso_prefix(&[b"abcd", b"efgh", b"jklm"], 8),
+            (2, 8)
+        );
     }
     #[test]
     fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {

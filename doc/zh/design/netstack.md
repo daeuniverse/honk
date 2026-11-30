@@ -218,7 +218,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、XDP、WireGuard 和 `udp_send_from` 仍使用完整校验和。普通 TUN 或能直接生成输出的 XDP Endpoint 队列使用现有 epoll 驱动符合条件的私有 Direct socket，各流共用队列接收缓冲区。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重拨、不重发已接受的数据报。
 
-队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。这不会合并 TUN 记录，也不改变 XDP 的完成归属。
+队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
 
 [TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再借用协议栈的头和载荷切片执行一次 `writev`。setup 在每个队列 FD 上回读 10 字节小端 vnet 头，要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；仅普通独立 TUN 协商成对的 USO4/6，基础掩码不受支持则拒绝启动。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
 

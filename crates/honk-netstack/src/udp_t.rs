@@ -302,15 +302,18 @@ impl UdpTx {
         &mut self,
         mtu: usize,
         (src, dst): (SocketAddr, SocketAddr),
-        payload: &[u8],
+        payloads: &[&[u8]],
+        payload_len: usize,
         size: usize,
         out: &mut [u8],
     ) -> Result<Transmit, UdpError> {
         let v6 = dst.is_ipv6();
         let ip_len = wire::ip_header_len(v6);
-        let udp_len = UDP_HEADER + payload.len();
+        let udp_len = UDP_HEADER
+            .checked_add(payload_len)
+            .ok_or(UdpError::TooLarge)?;
         // Every segment is a whole datagram on the wire and must fit the MTU by itself.
-        if payload.len().div_ceil(size) > MAX_USO_TX
+        if payload_len.div_ceil(size) > MAX_USO_TX
             || ip_len + UDP_HEADER + size > mtu
             || udp_len > usize::from(u16::MAX)
             || (!v6 && ip_len + udp_len > usize::from(u16::MAX))
@@ -333,11 +336,16 @@ impl UdpTx {
             _ => wire::emit_ip_header(out, src.ip(), dst.ip(), wire::PROTO_UDP, udp_len),
         }
         .ok_or(UdpError::BufferTooSmall)?;
-        wire::udp::emit_datagram_partial(&mut out[ip_len..], src, dst, payload)
+        let mut data = wire::udp::partial_payload(&mut out[ip_len..], src, dst, payload_len)
             .ok_or(UdpError::TooLarge)?;
+        for &piece in payloads {
+            let (head, tail) = data.split_at_mut(piece.len());
+            head.copy_from_slice(piece);
+            data = tail;
+        }
         // IPv4 GSO assigns consecutive IDs to its non-DF datagrams. Reserve the whole run so the
         // next plain or fragmented send cannot reuse one while those datagrams are in flight.
-        self.ident = self.ident.wrapping_add(payload.len().div_ceil(size) as u32);
+        self.ident = self.ident.wrapping_add(payload_len.div_ceil(size) as u32);
         Ok(Transmit {
             len: packet,
             gso: Some(GsoTx {
@@ -522,15 +530,58 @@ impl Stack {
                 .udp_send_from(src, dst, payload, out)
                 .map(Transmit::plain);
         }
+        self.send_udp_gso((src, dst), &[payload], payload.len(), size, caps, out)
+    }
+
+    /// Encode two or more logical datagrams directly into `out`, without joining their storage.
+    /// All must have the first datagram's length except for a possibly shorter, nonempty tail.
+    pub fn udp_send_gso_slices_from(
+        &mut self,
+        pair: (SocketAddr, SocketAddr),
+        segments: &[&[u8]],
+        caps: TxCaps,
+        out: &mut [u8],
+    ) -> Result<Transmit, UdpError> {
+        let [first, middle @ .., last] = segments else {
+            return Err(UdpError::TooLarge);
+        };
+        let size = first.len();
+        if segments.len() > MAX_USO_TX
+            || size == 0
+            || size > usize::from(u16::MAX)
+            || last.is_empty()
+            || last.len() > size
+            || middle.iter().any(|p| p.len() != size)
+        {
+            return Err(UdpError::TooLarge);
+        }
+        let len = size * (segments.len() - 1) + last.len();
+        self.send_udp_gso(pair, segments, len, size, caps, out)
+    }
+
+    /// Largest UDP payload fitting one unfragmented segment at this stack's logical MTU.
+    pub fn udp_segment_capacity(&self, ipv6: bool) -> usize {
+        usize::from(self.cfg.mtu).saturating_sub(wire::ip_header_len(ipv6) + UDP_HEADER)
+    }
+
+    fn send_udp_gso(
+        &mut self,
+        (src, dst): (SocketAddr, SocketAddr),
+        parts: &[&[u8]],
+        len: usize,
+        size: usize,
+        caps: TxCaps,
+        out: &mut [u8],
+    ) -> Result<Transmit, UdpError> {
         if src.is_ipv4() != dst.is_ipv4() {
             return Err(UdpError::FamilyMismatch);
         }
         if !self.transparent() || !caps.uso(dst.is_ipv6()) {
             return Err(UdpError::Offload);
         }
-        let tx = self
-            .udp_tx
-            .send_gso(usize::from(self.cfg.mtu), (src, dst), payload, size, out)?;
+        let tx =
+            self.udp_tx
+                .send_gso(usize::from(self.cfg.mtu), (src, dst), parts, len, size, out)?;
         self.counters.tx_packets += 1;
         Ok(tx)
     }

@@ -49,7 +49,12 @@ struct Device {
     owners: Vec<PacketOwner>,
 }
 impl Device {
-    fn new(queues: usize, client: SocketAddr, dst: SocketAddr) -> (Self, DatagramSender) {
+    fn new(
+        queues: usize,
+        client: SocketAddr,
+        dst: SocketAddr,
+        uso: bool,
+    ) -> (Self, DatagramSender) {
         if queues == 0 {
             let path = crate::xdp::ReturnPath {
                 realm: 1,
@@ -82,6 +87,8 @@ impl Device {
                 TxCaps {
                     udp_csum4: true,
                     udp_csum6: true,
+                    uso4: uso,
+                    uso6: uso,
                     ..TxCaps::NONE
                 },
                 &budget,
@@ -151,12 +158,12 @@ impl Device {
         }
     }
 }
-async fn exchange(queues: usize) {
+async fn exchange(queues: usize, uso: bool) {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = peer.local_addr().unwrap();
     let client = "192.0.2.1:41832".parse().unwrap();
-    let (mut device, sender) = Device::new(queues, client, dst);
+    let (mut device, sender) = Device::new(queues, client, dst, uso);
     let scope = device.scopes[device.index].clone();
     let budget = scope.budget();
     let pool = Arc::new(
@@ -289,6 +296,10 @@ async fn exchange(queues: usize) {
     let addr = addr.unwrap();
     foreign.send_to(b"wrong", addr).await.unwrap();
     peer.send_to(b"real", addr).await.unwrap();
+    if uso {
+        peer.send_to(b"more", addr).await.unwrap();
+        peer.send_to(b"!", addr).await.unwrap();
+    }
     if queues == 0 {
         peer.send_to(b"next!", addr).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -362,7 +373,17 @@ async fn exchange(queues: usize) {
         device.until(|| endpoint.has_reply()).await;
         device.drivers[device.index]
             .write_tun(Instant::now(), TxClass::Bulk, |hdr, _, tx| {
-                assert_eq!(&hdr[28..], b"real");
+                if uso {
+                    assert_eq!(&hdr[28..], b"realmore!");
+                    let gso = tx.gso.expect("three Direct replies share one funded frame");
+                    assert_eq!(
+                        (gso.kind, gso.size, gso.hdr_len),
+                        (honk_netstack::GsoKind::UdpL4, 4, 28)
+                    );
+                } else {
+                    assert_eq!(&hdr[28..], b"real");
+                    assert_eq!(tx.gso, None);
+                }
                 assert_eq!(
                     tx.csum,
                     TxCsum::Partial {
@@ -376,7 +397,7 @@ async fn exchange(queues: usize) {
     }
     assert_eq!(
         endpoint.byte_counters().1.load(Ordering::Relaxed),
-        if queues == 0 { 9 } else { 4 }
+        if queues == 0 || uso { 9 } else { 4 }
     );
     endpoint.expire_for_test();
     assert_eq!(
@@ -463,7 +484,16 @@ async fn exchange(queues: usize) {
     #[cfg(feature = "native-api")]
     if let Some(meter) = meter {
         meter
-            .finish(removal.conn_id, if queues == 0 { (0, 0) } else { (58, 4) })
+            .finish(
+                removal.conn_id,
+                if queues == 0 {
+                    (0, 0)
+                } else if uso {
+                    (58, 9)
+                } else {
+                    (58, 4)
+                },
+            )
             .await;
     }
     pool.finish_removal(&removal, true);
@@ -473,12 +503,88 @@ async fn exchange(queues: usize) {
     assert_eq!(budget.used(), 0);
 }
 #[tokio::test]
+async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
+    use crate::control::netstack::{RuntimeLimits, local::DirectReplySink};
+    let budget = MemoryBudget::new(8 << 20);
+    let mut cfg = honk_netstack::Config::new([7; 32]);
+    cfg.mode = honk_netstack::Mode::Transparent {
+        exclude: Default::default(),
+    };
+    cfg.mtu = 1500;
+    cfg.max_flows = 4;
+    cfg.memory_limit = 2 << 20;
+    let (scope, owner) = PacketScope::new_with_output(
+        cfg,
+        budget.clone(),
+        RuntimeLimits {
+            max_slots: 4,
+            control_frames: 1,
+            bulk_frames: 1,
+            max_waiters: 2,
+        },
+        Instant::now(),
+        TxCaps {
+            uso4: true,
+            ..TxCaps::NONE
+        },
+        65535,
+    )
+    .unwrap();
+    let mut driver = owner.hand_off();
+    let sender = scope.datagram_sender("198.51.100.2:4040".parse().unwrap());
+    let mut sink = DirectReplySink::new(&sender, "192.0.2.1:4041".parse().unwrap(), 0).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let parts: &[&[u8]] = &[b"abc", b"DEF", b"x", b"", b"z"];
+    let p = sink.submit(parts, &mut cx);
+    assert_eq!((p.consumed, p.accepted, p.error.is_none()), (3, 3, true));
+    let attempt = driver.write_tun(Instant::now(), TxClass::Bulk, |b, _, t| {
+        assert_eq!(&b[28..t.len], b"abcDEFx");
+        assert_eq!(t.gso.unwrap().size, 3);
+        Err(io::ErrorKind::WouldBlock.into())
+    });
+    assert!(matches!(attempt, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    let p = sink.submit(&parts[3..], &mut cx);
+    assert_eq!((p.consumed, p.accepted, p.error.is_none()), (0, 0, true));
+    for (i, expected) in [b"abcDEFx".as_slice(), b"", b"z"].into_iter().enumerate() {
+        if i != 0 {
+            let p = sink.submit(&parts[2 + i..], &mut cx);
+            assert_eq!((p.consumed, p.accepted, p.error.is_none()), (1, 1, true));
+        }
+        let out = driver
+            .write_tun(Instant::now(), TxClass::Bulk, |b, _, t| {
+                assert_eq!(&b[28..t.len], expected);
+                assert_eq!(t.gso.is_some(), i == 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            out,
+            crate::control::netstack::TunOutput::Packet(_)
+        ));
+    }
+    drop((sink, sender));
+    scope.shutdown(true);
+    driver.service_closing(&mut cx, Instant::now());
+    drop(driver);
+    owner.run().await;
+    drop(scope);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
+    for queues in [1, 4] {
+        exchange(queues, true).await;
+    }
+}
+
+#[tokio::test]
 async fn xdp_direct_only_credits_registered_peer_after_publication() {
-    exchange(0).await;
+    exchange(0, false).await;
 }
 #[tokio::test]
 async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
     for queues in [1, 4] {
-        exchange(queues).await;
+        exchange(queues, false).await;
     }
 }

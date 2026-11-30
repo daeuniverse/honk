@@ -685,6 +685,38 @@ fn uso_sends_one_packet_that_splits_back_into_the_datagrams() {
 }
 
 #[test]
+fn scatter_uso_preserves_wire_bytes_and_ipv4_ids_on_rejection() {
+    let now = Instant::now();
+    for pair in [(addr(DST), addr(CLIENT)), (addr(DST6), addr(CLIENT6))] {
+        let mut a = Stack::new(transparent(), now);
+        let mut b = Stack::new(transparent(), now);
+        let mut flat = [0; 256];
+        let mut scatter = [0; 256];
+        for invalid in [
+            &[b"x".as_slice(), b""][..],
+            &[b"aa", b"b", b"cc"],
+            &[b"a", b"bb"],
+        ] {
+            assert_eq!(
+                b.udp_send_gso_slices_from(pair, invalid, TxCaps::ALL, &mut scatter),
+                Err(UdpError::TooLarge)
+            );
+        }
+        let parts: &[&[u8]] = &[b"abcd", b"EFGH", b"!"];
+        for _ in 0..2 {
+            let first = a
+                .udp_send_gso_from(pair, b"abcdEFGH!", 4, TxCaps::ALL, &mut flat)
+                .unwrap();
+            let second = b
+                .udp_send_gso_slices_from(pair, parts, TxCaps::ALL, &mut scatter)
+                .unwrap();
+            assert_eq!(first, second);
+            assert_eq!(&flat[..first.len], &scatter[..second.len]);
+        }
+    }
+}
+
+#[test]
 fn uso_errors_consume_nothing_and_respect_the_limits() {
     let mut s = Stack::new(transparent(), Instant::now());
     let (src, dst) = (addr(DST), addr(CLIENT));
