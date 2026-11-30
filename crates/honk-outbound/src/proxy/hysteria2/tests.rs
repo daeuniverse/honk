@@ -721,8 +721,6 @@ fn test_fragmentation_and_defrag() {
 
 #[test]
 fn test_udp_defrag_detaches_large_address_header_and_receive_slab() {
-    // A 2 KiB domain address header sliced from a 64 KiB receive slab must not
-    // pin the slab or smuggle uncounted header bytes into the defragmenter.
     let domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 3);
     let addr = format!("{domain}:53");
     assert_eq!(addr.len(), MAX_ADDRESS_LENGTH as usize);
@@ -1167,7 +1165,6 @@ async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
     );
     drop(fut);
 
-    // Non-default IPv4 (single and multi-fragment) echoes back with exact peer.
     let alt_v4: SocketAddr = "1.1.1.1:5353".parse().unwrap();
     let admitted = AtomicBool::new(false);
     transport
@@ -1195,7 +1192,6 @@ async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
     assert_eq!(src, alt_v4);
     assert_eq!(&buf[..n], multi_v4.as_slice());
 
-    // Non-default IPv6 with scope_id formats cleanly within [0u8; 64] and echoes back.
     let alt_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
         "fe80::1".parse().unwrap(),
         65535,
@@ -1213,7 +1209,6 @@ async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
     assert_eq!(src, alt_v6);
     assert_eq!(&buf[..n], b"v6-scope");
 
-    // Non-default domain target formats cleanly on the stack and encodes exact wire address.
     let domain_target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
     let encoded: Vec<Bytes> = transport
         .encode_non_default_target(domain_target, Some("alt.example.org"), b"domain-wire")
@@ -1239,9 +1234,8 @@ async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
         .unwrap();
     assert!(admitted.load(Ordering::Acquire));
 
-    // Exact MAX_ADDRESS_LENGTH boundary: 2042 + ':' + "65535" = 2048 passes the
-    // length guard (rejected only by datagram MTU < 2058, not InvalidInput);
-    // 2043 + ':' + "65535" = 2049 is rejected with InvalidInput before formatting.
+    // 2048-byte "a"*2042 + ":65535" passes the length guard (failing only on
+    // the 1200-byte MTU with Other); 2049 fails InvalidInput before formatting.
     let max_port_target: SocketAddr = "198.51.100.7:65535".parse().unwrap();
     let exact_max_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 6);
     let exact_err = transport
@@ -1280,7 +1274,6 @@ async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
         Some(crate::proxy::PacketRejection::InvalidSize)
     );
 
-    // Empty payload is accepted by send_to and admits one empty-payload datagram.
     let admitted = AtomicBool::new(false);
     transport
         .send_to(alt_v4, None, b"", Some(&admitted))
@@ -1301,7 +1294,6 @@ fn test_plan_udp_message_empty_and_255_fragment_boundary() {
     assert_eq!(wire[6], 0);
     assert_eq!(wire[7], 1);
 
-    // Each fragment carries 1 payload byte when max_datagram == header + 1.
     let data_255 = vec![0x7fu8; 255];
     let frags = plan_udp_message(1, 3, addr, &data_255, header + 1).unwrap();
     assert_eq!(frags.len(), 255);
@@ -1311,7 +1303,6 @@ fn test_plan_udp_message_empty_and_255_fragment_boundary() {
     assert_eq!(collected[254][6], 254);
     assert_eq!(collected[254][7], 255);
 
-    // 256 fragments exceed u8 frag_total and must error.
     let data_256 = vec![0x7fu8; 256];
     let err = plan_udp_message(1, 4, addr, &data_256, header + 1)
         .err()

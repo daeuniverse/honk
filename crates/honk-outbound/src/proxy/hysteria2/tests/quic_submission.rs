@@ -151,7 +151,6 @@ async fn hy2_ipv6_gso_and_recvmmsg_roundtrip() {
                 .await
                 .unwrap();
 
-            // Multi-segment GSO send over IPv6 loopback when kernel supports GSO.
             let cap = socket.max_transmit_segments();
             if cap > 1 {
                 let stride = 64usize;
@@ -182,7 +181,6 @@ async fn hy2_ipv6_gso_and_recvmmsg_roundtrip() {
                 }
             }
 
-            // Batched recvmmsg receive over IPv6 loopback (including compaction).
             let dst = socket.local_addr().unwrap();
             if obfs {
                 peer.send_to(&[0; SALAMANDER_SALT_LEN], dst).await.unwrap();

@@ -14,12 +14,9 @@ struct DefragBuffer {
     updated: Instant,
 }
 
-/// Payload fragment accepted by [`Defragmenter::feed`].
-///
-/// Single-fragment datagrams stay zero-copy inside [`PacketPayload`];
-/// multi-fragment datagrams detach into compact owned buffers before entering
-/// the reassembly map so shared receive slabs cannot bypass the per-session
-/// memory cap.
+/// Single-fragment payloads stay zero-copy in [`PacketPayload`]; multi-fragment
+/// payloads detach into compact owned buffers before queuing so shared receive
+/// slabs cannot bypass the per-session memory cap.
 pub(crate) trait DefragFragment: AsRef<[u8]> {
     fn into_owned_fragment(self) -> Vec<u8>;
 }
@@ -513,7 +510,6 @@ mod tests {
     fn multi_fragment_bytes_detaches_shared_slab_while_single_stays_zero_copy() {
         let mut defrag = Defragmenter::new(4096);
 
-        // Single fragment keeps the caller's Bytes without copying.
         let mut slab_single = bytes::BytesMut::zeroed(64 * 1024);
         slab_single[2048..2052].copy_from_slice(b"solo");
         let shared = slab_single.freeze();
@@ -536,8 +532,6 @@ mod tests {
         assert_eq!(&out, b"solo");
         assert!(sibling_single.is_unique());
 
-        // Multi-fragment detaches from the 64 KiB slab and discards the 2 KiB
-        // prefix header so stored capacity stays strictly bounded by payload.
         let mut slab_frag = bytes::BytesMut::zeroed(64 * 1024);
         slab_frag[2048..2052].copy_from_slice(b"head");
         let shared = slab_frag.freeze();

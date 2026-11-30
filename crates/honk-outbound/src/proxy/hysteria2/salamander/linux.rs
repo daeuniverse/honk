@@ -285,7 +285,6 @@ mod tests {
         assert_eq!(seen_segments, vec![(Some(64), 128), (None, 64), (None, 64)]);
         assert_eq!(batch.max_segments(), 1, "GSO failure must latch segments=1");
 
-        // Subsequent batches skip GSO entirely and send single segments directly.
         socket.writable().await.unwrap();
         let mut second_segments = Vec::new();
         let submitted = batch

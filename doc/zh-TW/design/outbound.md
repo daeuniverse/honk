@@ -857,8 +857,8 @@ metadata 會把回包源埠重寫成 nominal remote 埠，讓 QUIC 只看到一�
 `quinn::udp::UdpSocketState`（保留流量 socket 原有分片與 mark 選項不變），提供
 `recvmmsg` 批次接收與受 16 個 segment 和 65,507 位元組雙重上限約束的 GSO `sendmsg`
 傳送，在執行期 GSO 或 `recvmmsg` 失敗時鎖存降級為單封包 I/O 並記一次 warning。共
-享的 `quic/defrag.rs` 直接把重組結果拷入呼叫方接收緩衝：單片 `Bytes` 維持零拷貝，
-多片在入表時轉為緊湊自有緩衝，避免共享接收 slab 繞過單會話記憶體上限。
+享的 `quic/defrag.rs` 直接把重組結果複製到呼叫方接收緩衝：單片 `Bytes` 維持零複製，
+多片在入表時轉為緊湊自有緩衝，避免共享接收 slab 繞過單工作階段記憶體上限。
 
 quinn 的 1.25 MiB 視窗會讓 stream 在 100 ms RTT 下大約受限於 12.5 MB/s。connection window 也限制記憶體；處理緩慢的接收方會緩衝約三倍 connection window 的資料。視窗從 8 MiB 起步，honk 的 quinn fork 透過 `TransportConfig::receive_window_autotune` 按 quic-go 的方式增長：一個 epoch 內，應用讀走超過半個視窗，且讀走這部分耗時少於 `4 × 比例 × RTT` 時，視窗翻倍。上限取 32 MiB 和設定視窗中較大的那個。增長只由應用實際讀走的位元組驅動，處理緩慢的接收方不會放大視窗，視窗也不會縮小。可以用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 以及 hy2 的 `hy2_init_*` 覆蓋預設值。
 
