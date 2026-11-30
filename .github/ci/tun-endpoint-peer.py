@@ -1158,6 +1158,7 @@ experimental {{
         index = data['ifindex']
         link = [item for item in resources if item['kind'] == 'link']
         assert len(link) == 1 and link[0]['name'] == 'honk0' and link[0]['ifindex'] == index
+        assert link[0]['offloads'] in ((7,) if self.label.startswith('B-') else (7, 0x67)), link
         assert {item['address'] for item in resources if item['kind'] == 'address'} == {'198.18.0.1/32', 'fd00:686f:6e6b:100::1/128'}
         assert [item['mtu'] for item in resources if item['kind'] == 'mtu'] == [1500]
         assert len([item for item in resources if item['kind'] == 'link_up']) == 1

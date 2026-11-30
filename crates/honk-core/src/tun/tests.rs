@@ -693,6 +693,93 @@ fn fd_records_require_exact_ip_extent_and_bounded_turns() {
 }
 
 #[test]
+fn negotiated_uso_vnet_preserves_udp_boundaries_and_rejects_bad_records() {
+    for (src, dst) in [
+        ("192.0.2.1:42", "192.0.2.2:43"),
+        ("[fd00::1]:42", "[fd00::2]:43"),
+    ] {
+        let (src, dst): (std::net::SocketAddr, std::net::SocketAddr) =
+            (src.parse().unwrap(), dst.parse().unwrap());
+        let mut packet = [0; 192];
+        let payload = [23; 65];
+        let n = wire::udp::emit_packet(&mut packet, src, dst, &payload).unwrap();
+        let start = wire::ip_header_len(src.is_ipv6());
+        let end = start + 8;
+        let tx = Transmit {
+            csum: TxCsum::Partial {
+                start: start as u16,
+                offset: 6,
+            },
+            gso: Some(honk_netstack::GsoTx {
+                kind: GsoKind::UdpL4,
+                size: 32,
+                hdr_len: end as u16,
+            }),
+            len: n,
+            flow: None,
+            source: None,
+        };
+        let expected = [1, 5, end as u8, 0, 32, 0, start as u8, 0, 6, 0];
+        assert_eq!(vnet_header(&packet[..n], tx).unwrap(), expected);
+        assert_eq!(vnet_header_iov(&packet[..end], n, tx).unwrap(), expected);
+        let mut record = [expected.as_slice(), &packet[..n]].concat();
+        record[2] += 2; // The kernel may include linear payload in hdr_len.
+        assert!(decode_record(&record).is_none());
+        let (ip, meta) = decode_record_with_uso(&record, true).unwrap();
+        assert_eq!(
+            meta.gso,
+            Some(GsoRx {
+                kind: GsoKind::UdpL4,
+                size: 32
+            })
+        );
+        assert_eq!(
+            meta.csum,
+            Csum::Partial {
+                start: start as u16,
+                offset: 6
+            }
+        );
+        assert_eq!(&ip[end..], payload);
+        for (field, value) in [(1, 3), (2, (end - 1) as u8), (4, 0), (6, 1), (8, 16)] {
+            let mut bad = record.clone();
+            bad[field] = value;
+            assert!(decode_record_with_uso(&bad, true).is_none());
+        }
+        record[4..6].fill(255);
+        assert!(decode_record_with_uso(&record, true).is_none());
+        let g = tx.gso.unwrap();
+        for bad in [
+            Transmit {
+                csum: TxCsum::Full,
+                ..tx
+            },
+            Transmit {
+                gso: Some(honk_netstack::GsoTx { size: 1, ..g }),
+                ..tx
+            },
+            Transmit {
+                gso: Some(honk_netstack::GsoTx { size: 65, ..g }),
+                ..tx
+            },
+            Transmit {
+                gso: Some(honk_netstack::GsoTx {
+                    hdr_len: (end + 1) as u16,
+                    ..g
+                }),
+                ..tx
+            },
+        ] {
+            assert!(vnet_header(&packet[..n], bad).is_err());
+            assert!(vnet_header_iov(&packet[..end], n, bad).is_err());
+        }
+        packet[start + 5] -= 1;
+        assert!(vnet_header(&packet[..n], tx).is_err());
+        assert!(vnet_header_iov(&packet[..end], n, tx).is_err());
+    }
+}
+
+#[test]
 fn vnet_byte_vectors_validate_family_extents_and_partial_udp_without_uso() {
     let tcp4 = [
         0x45, 0, 0, 44, 0, 0, 0x40, 0, 64, 6, 0x4e, 0x96, 192, 0, 2, 1, 198, 51, 100, 1, 0xa0,

@@ -211,7 +211,7 @@ pub(super) async fn run(
         realm.install_admission_fence(Arc::clone(&admission))?;
         Ok((memory, queues, realm, owners))
     })();
-    let (_memory, queues, realm, owners) = match prepared {
+    let (_memory, mut queues, mut realm, owners) = match prepared {
         Ok(value) => value,
         Err(error) => return (Some(plane), Err(error)),
     };
@@ -224,6 +224,12 @@ pub(super) async fn run(
         Ok(value) => value,
         Err(error) => return (Some(plane), Err(error)),
     };
+    if setup.uso() {
+        realm.enable_tun_uso_before_start();
+        for queue in &mut queues {
+            queue.uso = true;
+        }
+    }
     let registered = devices
         .into_iter()
         .map(|device| {

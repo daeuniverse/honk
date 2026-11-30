@@ -17,7 +17,7 @@ With 2–8 queues, the first FD adds `IFF_MULTI_QUEUE` and subsequent FDs
 attach to the same link with that bit but without `IFF_TUN_EXCL`. All FDs
 must match the namespace, name, ifindex, attachment flags and 10-byte
 little-endian vnet framing. Netlink must show the requested number of queues
-and zero disabled queues. Setup enables only `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`.
+and zero disabled queues. All links require `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`. Plain standalone TUN requests both UDP segmentation bits at startup. If Linux rejects the extended mask with `EINVAL`, it retries the required mask once and records the accepted mask in the link receipt.
 HostFacts and private auxiliary TUNs remain single-queue. honk refuses unsupported
 setup and accepts only its own newly created device and FDs.
 
@@ -96,7 +96,7 @@ Each queue uses one funded 65,586-byte RX buffer (10 vnet + 65,575 ordinary IPv6
 and one ingress timestamp per turn. A full-buffer read is rejected as possibly
 truncated; exact IP extent and vnet flags/type/family/header/checksum bounds must
 validate before the combined metadata/source/admission path. TCPv4/TCPv6 GSO enters
-as one contiguous run; normal UDP partial checksums work without USO. IPv4 headers,
+as one contiguous run. Negotiated UDP L4 GSO preserves each datagram, including a short tail; ordinary UDP partial checksums do not require USO. IPv4 headers,
 ICMP and completed reassembly still verify checksums; Endpoint/WireGuard trust rules
 are unchanged. Borrowed UDP is accepted/copied through funded ingress before the
 next read. The source callback checks the live reverse consumer for this scope and

@@ -14,7 +14,7 @@ Router、DNS projector 与出站流初始化器，不创建 TC hook、NFQUEUE、
 单队列用 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 创建。配置 2–8 个队列时，
 首个 FD 增加 `IFF_MULTI_QUEUE`，其余 FD 保留该位、去掉 `IFF_TUN_EXCL` 并附加到同一链路。
 所有 FD 都须核对网络命名空间、名称、ifindex、附加标志及 10 字节小端 vnet 格式。
-Netlink 必须回读到配置的队列数且禁用队列为零。仅启用 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。
+Netlink 必须回读到配置的队列数且禁用队列为零。所有设备均要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。普通独立 TUN 在启动时一并请求 USO4/6；若内核以 `EINVAL` 拒绝，则仅重试一次基础掩码，并在链路收据中记录实际接受的值。
 HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，只使用自己新建的设备和 FD。
 
 ### Setup 与就绪
@@ -78,7 +78,7 @@ outbound 和同一 FD 的生成 output lease。Direct 新建 dial；scope/tuple/
 以及一个字节 sentinel），一轮共用同一个入口时间戳。读满 buffer 可能截断，直接拒绝；
 在组合 metadata/source/admission 路径之前，必须验证精确 IP 长度以及 vnet
 flag/type/family/header/checksum 范围。TCPv4/TCPv6 GSO 以一个连续 run 接收；
-普通 UDP partial checksum 无需 USO。IPv4 头、ICMP 和重组完成包仍验证校验和，
+协商成功后，UDP L4 GSO 按原报文边界拆分，保留较短的末段。普通 UDP partial checksum 无需 USO。IPv4 头、ICMP 和重组完成包仍验证校验和，
 Endpoint/WireGuard 信任规则不变。借用 UDP 在下一次 read 前经 funded ingress
 接纳/复制。source callback 仅检查该 scope/attachment 的真实 reverse consumer
 存活，不写 FD、不阻塞、不重入 scope mutex。

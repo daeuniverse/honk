@@ -31,6 +31,7 @@ fn setup(queues: u8) -> (tempfile::TempDir, TunSetup) {
             name: "honk0".into(),
             mtu: 1500,
             queues,
+            try_uso: true,
             address4: Some("198.18.0.1".parse().unwrap()),
             address6: Some("fd00:100::1".parse().unwrap()),
             table: 202,
@@ -104,10 +105,41 @@ fn tun_attachment_requires_exact_queue_flags_and_a_bounded_name() {
 #[test]
 fn vnet_setup_refuses_an_unsupported_descriptor_without_fallback() {
     let (socket, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    let error = configure_vnet(socket.as_raw_fd()).unwrap_err();
+    let error = configure_vnet(socket.as_raw_fd(), true).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     let error = verify_vnet(socket.as_raw_fd()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+}
+
+#[test]
+fn uso_negotiation_only_retries_an_unknown_optional_mask() {
+    for (plain, extended_error, baseline_error, expected) in [
+        (true, None, None, Ok(USO_OFFLOADS)),
+        (true, Some(libc::EINVAL), None, Ok(OFFLOADS)),
+        (true, Some(libc::EINVAL), Some(libc::EIO), Err(libc::EIO)),
+        (true, Some(libc::EPERM), None, Err(libc::EPERM)),
+        (false, None, None, Ok(OFFLOADS)),
+    ] {
+        let mut attempts = Vec::new();
+        let outcome = negotiate_offloads(plain, |mask| {
+            attempts.push(mask);
+            let error = if mask == USO_OFFLOADS {
+                extended_error
+            } else {
+                baseline_error
+            };
+            error.map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
+        });
+        assert_eq!(outcome.map_err(|e| e.raw_os_error().unwrap()), expected);
+        assert_eq!(
+            attempts.as_slice(),
+            match (plain, extended_error) {
+                (false, _) => &[OFFLOADS][..],
+                (true, Some(libc::EINVAL)) => &[USO_OFFLOADS, OFFLOADS],
+                _ => &[USO_OFFLOADS],
+            }
+        );
+    }
 }
 
 #[test]

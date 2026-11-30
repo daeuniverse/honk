@@ -213,7 +213,9 @@ pub use fragment::{
 };
 pub use icmp_out::{IcmpLimits, IcmpOut as IcmpState};
 pub use mode::{ExcludeSet, Mode};
-pub use offload::{Csum, GsoKind, GsoRx, GsoTx, RxMeta, SourceContext, Transmit, TxCaps, TxCsum};
+pub use offload::{
+    Csum, GsoKind, GsoRx, GsoTx, MAX_USO_TX, RxMeta, SourceContext, Transmit, TxCaps, TxCsum,
+};
 pub use stack::{
     AccountedTransmit, BindError, BurstStop, Config, ConnectError, ConstructionError, DropReason,
     FlowId, IovTransmit, MAX_ACCOUNTED_SHARDS, MAX_TX_BURST, Ready, ReceiveOptions, ReceiveOutcome,

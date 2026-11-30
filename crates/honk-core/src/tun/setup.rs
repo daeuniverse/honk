@@ -32,6 +32,8 @@ const RECEIPT_FORMAT: u32 = 1;
 const TUN_FLAGS: libc::c_int = libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR;
 const OFFLOADS: libc::c_ulong =
     (libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6) as libc::c_ulong;
+const USO_OFFLOADS: libc::c_ulong =
+    OFFLOADS | (libc::TUN_F_USO4 | libc::TUN_F_USO6) as libc::c_ulong;
 const VNET_SETTINGS: [(libc::Ioctl, libc::Ioctl, libc::c_int, &str); 2] = [
     (
         libc::TUNSETVNETHDRSZ,
@@ -73,7 +75,7 @@ impl TunDevice {
     pub(crate) fn new_auxiliary(name: &str) -> io::Result<Self> {
         let fd = open_attachment(name, TUN_FLAGS | libc::IFF_TUN_EXCL)?;
         let ifindex = read_attachment(&fd, name, false)?;
-        configure_vnet(fd.as_raw_fd())?;
+        configure_vnet(fd.as_raw_fd(), false)?;
         verify_vnet(fd.as_raw_fd())?;
         Ok(Self {
             fd,
@@ -162,7 +164,7 @@ fn open_attachment(name: &str, flags: libc::c_int) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn configure_vnet(fd: RawFd) -> io::Result<()> {
+fn configure_vnet(fd: RawFd, try_uso: bool) -> io::Result<libc::c_ulong> {
     for (set, _, value, contract) in VNET_SETTINGS {
         // SAFETY: each SET reads one initialized int and fd stays owned by the caller.
         if unsafe { libc::ioctl(fd, set, &value) } < 0 {
@@ -172,17 +174,37 @@ fn configure_vnet(fd: RawFd) -> io::Result<()> {
             ));
         }
     }
-    // SAFETY: TUNSETOFFLOAD takes its offload mask by value.
-    if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, OFFLOADS) } < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "TUN requires checksum and TCPv4/TCPv6 segmentation: {}",
-                io::Error::last_os_error()
-            ),
-        ));
+    negotiate_offloads(try_uso, |mask| {
+        // SAFETY: TUNSETOFFLOAD takes its offload mask by value.
+        if unsafe { libc::ioctl(fd, libc::TUNSETOFFLOAD, mask) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+fn negotiate_offloads(
+    try_uso: bool,
+    mut set: impl FnMut(libc::c_ulong) -> io::Result<()>,
+) -> io::Result<libc::c_ulong> {
+    if try_uso {
+        match set(USO_OFFLOADS) {
+            Ok(()) => return Ok(USO_OFFLOADS),
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
+                set(OFFLOADS)?;
+                tracing::info!(
+                    requested = USO_OFFLOADS,
+                    negotiated = OFFLOADS,
+                    errno = libc::EINVAL,
+                    "TUN UDP segmentation unavailable; using checksum and TCP segmentation"
+                );
+                return Ok(OFFLOADS);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    set(OFFLOADS)?;
+    Ok(OFFLOADS)
 }
 
 fn verify_vnet(fd: RawFd) -> io::Result<()> {
@@ -310,6 +332,7 @@ struct Plan {
     name: String,
     mtu: u32,
     queues: u8,
+    try_uso: bool,
     address4: Option<Ipv4Addr>,
     address6: Option<Ipv6Addr>,
     table: u32,
@@ -337,6 +360,7 @@ impl Plan {
             name: tun.name.clone(),
             mtu: u32::from(tun.mtu),
             queues,
+            try_uso: !tun.host_facts,
             address4: tun.address4,
             address6: tun.address6,
             table: tun.table,
@@ -477,6 +501,7 @@ struct Journal {
     name: String,
     ifindex: Option<u32>,
     queues: u8,
+    offloads: Option<libc::c_ulong>,
     observed_counts: Option<(Option<u32>, Option<u32>)>,
     entries: Vec<(Resource, State)>,
 }
@@ -531,6 +556,7 @@ impl Journal {
             name: name.to_owned(),
             ifindex: None,
             queues,
+            offloads: None,
             observed_counts: None,
             entries: Vec::new(),
         };
@@ -648,7 +674,7 @@ impl Journal {
                 };
                 json!({
                     "kind": "link", "queue": 0, "name": self.name, "ifindex": self.ifindex,
-                    "flags": flags, "offloads": OFFLOADS, "vnet_header_bytes": super::VNET_BYTES,
+                    "flags": flags, "offloads": self.offloads, "vnet_header_bytes": super::VNET_BYTES,
                     "vnet_endian": "little", "persistent": false, "expected_queues": self.queues,
                     "expected_disabled_queues": 0,
                     "observed_counts": self.observed_counts.map(|(active, disabled)| json!({
@@ -799,6 +825,10 @@ pub(super) struct TunSetup {
 }
 
 impl TunSetup {
+    pub(super) fn uso(&self) -> bool {
+        self.journal.offloads == Some(USO_OFFLOADS)
+    }
+
     /// Creates the device and its containment: guards and all five rules per
     /// enabled family, without capture routes. The returned watcher was
     /// subscribed after the last own change, so any notice on it is foreign.
@@ -884,7 +914,10 @@ impl TunSetup {
         #[cfg(feature = "packet-ebpf")] source: Option<&mut super::source::Source>,
     ) -> anyhow::Result<Topology> {
         let device = &devices[0];
-        configure_vnet(device.as_raw_fd()).context("configure TUN vnet framing and offloads")?;
+        self.journal.offloads = Some(
+            configure_vnet(device.as_raw_fd(), self.plan.try_uso)
+                .context("configure TUN vnet framing and offloads")?,
+        );
         for device in devices {
             verify_vnet(device.as_raw_fd())
                 .with_context(|| format!("read back TUN queue {} vnet framing", device.queue))?;

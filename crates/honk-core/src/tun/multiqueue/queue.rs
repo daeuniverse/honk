@@ -3,7 +3,7 @@ use crate::control::{
     packet_endpoint::PacketEndpoints,
 };
 use crate::tun::{
-    BATCH, MAX_IP_BYTES, RX_BYTES, decode_record, poll_outputs, read_packet, turn_limit,
+    BATCH, MAX_IP_BYTES, RX_BYTES, decode_record_with_uso, poll_outputs, read_packet, turn_limit,
 };
 use anyhow::{Context as _, ensure};
 use futures::task::AtomicWaker;
@@ -206,6 +206,7 @@ fn log_counts(
 }
 
 pub(super) struct QueueIo {
+    pub(super) uso: bool,
     index: usize,
     rx: Vec<u8>,
     first_group: usize,
@@ -265,6 +266,7 @@ impl QueueIo {
             rx.try_reserve_exact(RX_BYTES)?;
             rx.resize(RX_BYTES, 0);
             workers.push(Self {
+                uso: false,
                 index,
                 rx,
                 first_group: 0,
@@ -299,7 +301,7 @@ impl QueueIo {
         // Independently bound each source, so a continuously full inbox or readable FD
         // cannot consume the other's turn or delay this shard's output indefinitely.
         let inbox_more = turn.drain(cx)?;
-        let read_more = turn.read(io, cx, &mut self.rx, now)?;
+        let read_more = turn.read(io, cx, &mut self.rx, now, self.uso)?;
         if !turn.open() {
             return Ok(false);
         }
@@ -337,6 +339,7 @@ impl ReceiveTurn<'_> {
         cx: &mut Context<'_>,
         rx: &mut [u8],
         ingress_at: Instant,
+        uso: bool,
     ) -> anyhow::Result<bool> {
         let mut ready = match io.poll_read_ready(cx) {
             Poll::Ready(result) => result?,
@@ -372,7 +375,7 @@ impl ReceiveTurn<'_> {
                 "TUN record exceeds vnet and ordinary IP representation"
             );
             bytes += len;
-            if let Some((packet, meta)) = decode_record(&rx[..len]) {
+            if let Some((packet, meta)) = decode_record_with_uso(&rx[..len], uso) {
                 self.raw(packet, meta, ingress_at)?;
             }
         }

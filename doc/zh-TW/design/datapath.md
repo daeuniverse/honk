@@ -6,7 +6,7 @@
 
 `backend: tun` 和 `direct: endpoint` 選用 honk 自行建立的 Linux TUN。`queues` 接受 1 到 8，預設 1，變更須重新啟動。HostFacts 與輔助私有 TUN 維持單佇列。請參閱[全域設定](../reference/global.md#linux-tun-endpoint)。
 
-單佇列以 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 建立非持久化介面。多佇列的第一個 FD 加上 `IFF_MULTI_QUEUE`，其餘 FD 以該位元附加到同一介面，且省略 `IFF_TUN_EXCL`。核對每個 FD 的名稱空間、介面名稱、ifindex、附加旗標與 10 位元組小端序 vnet 標頭。僅啟用 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。所有工作任務就緒且最終 FD 與 netlink 回讀通過（符合設定的佇列數且無停用佇列）後，才發布擷取路由。收據分別記錄建立、附加與佇列數回讀。
+單佇列以 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 建立非持久化介面。多佇列的第一個 FD 加上 `IFF_MULTI_QUEUE`，其餘 FD 以該位元附加到同一介面，且省略 `IFF_TUN_EXCL`。核對每個 FD 的名稱空間、介面名稱、ifindex、附加旗標與 10 位元組小端序 vnet 標頭。所有介面都需要 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。一般獨立 TUN 在啟動時一併要求 USO4/6；核心以 `EINVAL` 拒絕時，只重試一次基本遮罩。收據記錄實際接受的遮罩，UDP L4 分段保留原資料報及較短的末段。所有工作任務就緒且最終 FD 與 netlink 回讀通過（符合設定的佇列數且無停用佇列）後，才發布擷取路由。收據分別記錄建立、附加與佇列數回讀。
 
 多佇列由一個協調任務管理，每個佇列各有一個 Tokio 工作任務與一個 `PacketDriver`。非分片封包在其規範擁有者的佇列上直接處理，其他封包透過事先計入記憶體預算的有界 FIFO 交接。佇列 0 重組 IP 分片，完整封包攜帶 `RxMeta::VERIFY` 與重組完成時的接收時間。其他封包保留原接收中繼資料與時間。FIFO 滿時記錄容量丟棄。每個分片從自己的 FD 寫回，讓 Linux 可將已建立的流量導向該佇列。
 關閉時 `TUN handoff stopped` 按目的佇列及裝置彙總本地處理與成功跨佇列投遞的 TCP、UDP、分片、重組完成及其他輸入。`inbox_full` 與 `pool_empty` 分別統計收件佇列已滿及共享池耗盡，`max_inbox_depth` 與 `max_pool_in_use` 記錄尖峰用量。

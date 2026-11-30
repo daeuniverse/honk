@@ -36,6 +36,7 @@ use tokio::io::unix::AsyncFd;
 pub(crate) const BATCH: usize = 32;
 const VNET_BYTES: usize = 10;
 const TUN_IOVECS: usize = 20;
+const GSO_UDP_L4: u8 = 5;
 pub(crate) const MAX_IP_BYTES: usize = 40 + u16::MAX as usize;
 pub(crate) const RX_BYTES: usize = VNET_BYTES + MAX_IP_BYTES + 1;
 pub(crate) const TX_CAPS: TxCaps = TxCaps {
@@ -143,6 +144,7 @@ struct Runtime {
     rx: Box<[u8]>,
     first_group: usize,
     closing: bool,
+    uso: bool,
     malformed_records: u64,
     expired_sources: u64,
     host_capacity_refusals: u64,
@@ -320,7 +322,7 @@ impl Runtime {
                 "TUN record exceeds vnet and ordinary IP representation"
             );
             bytes += length;
-            let Some((packet, meta)) = decode_record(&self.rx[..length]) else {
+            let Some((packet, meta)) = decode_record_with_uso(&self.rx[..length], self.uso) else {
                 self.malformed_records = self.malformed_records.saturating_add(1);
                 continue;
             };
@@ -561,11 +563,15 @@ fn exact_record_len(packet: &[u8], len: usize) -> bool {
 }
 
 pub(crate) fn decode_record(record: &[u8]) -> Option<(&[u8], RxMeta)> {
+    decode_record_with_uso(record, false)
+}
+
+fn decode_record_with_uso(record: &[u8], uso: bool) -> Option<(&[u8], RxMeta)> {
     if record.len() >= RX_BYTES {
         return None;
     }
     let (header, packet) = record.split_at_checked(VNET_BYTES)?;
-    if !exact_record(packet) {
+    if (!uso && header[1] == GSO_UDP_L4) || !exact_record(packet) {
         return None;
     }
     Some((packet, vnet_meta(header.try_into().ok()?, packet)?))
@@ -596,15 +602,24 @@ fn vnet_meta(header: &[u8; VNET_BYTES], packet: &[u8]) -> Option<RxMeta> {
             kind: GsoKind::Tcp,
             size,
         }),
+        GSO_UDP_L4 if size != 0 && size != u16::MAX => Some(GsoRx {
+            kind: GsoKind::UdpL4,
+            size,
+        }),
         _ => return None,
     };
     if header[0] == 1 || gso.is_some() {
         let ip = wire::parse_ip(packet).ok()?;
         let l4 = packet.get(ip.payload.clone())?;
         let (header_end, checksum_offset) = match ip.proto {
-            wire::PROTO_TCP => (ip.payload.start + wire::tcp::parse(l4).ok()?.1, 16),
-            wire::PROTO_UDP if gso.is_none() => {
-                wire::udp::parse(l4).ok()?;
+            wire::PROTO_TCP if header[1] != GSO_UDP_L4 => {
+                (ip.payload.start + wire::tcp::parse(l4).ok()?.1, 16)
+            }
+            wire::PROTO_UDP if gso.is_none() || header[1] == GSO_UDP_L4 => {
+                let (_, _, payload) = wire::udp::parse(l4).ok()?;
+                if gso.is_some() && payload.end != l4.len() {
+                    return None;
+                }
                 (ip.payload.start + 8, 6)
             }
             _ => return None,
@@ -628,6 +643,9 @@ fn vnet_header(packet: &[u8], transmit: Transmit) -> io::Result<[u8; VNET_BYTES]
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid TUN transmit metadata");
     if transmit.len != packet.len() {
         return Err(invalid());
+    }
+    if transmit.gso.is_some_and(|gso| gso.kind == GsoKind::UdpL4) {
+        return vnet_header_iov(packet, packet.len(), transmit);
     }
     let mut header = [0; VNET_BYTES];
     if let TxCsum::Partial { start, offset } = transmit.csum {
@@ -723,16 +741,30 @@ fn vnet_header_iov(
     }
     if let Some(gso) = transmit.gso {
         let header_end = start + l4_header_len;
-        if ip.proto != wire::PROTO_TCP
-            || gso.kind != GsoKind::Tcp
-            || transmit.csum == TxCsum::Full
+        if transmit.csum == TxCsum::Full
             || usize::from(gso.hdr_len) != header_end
             || gso.size == 0
             || usize::from(gso.size) >= total_len - header_end
         {
             return Err(invalid_transmit());
         }
-        header[1] = if ipv6 { 4 } else { 1 };
+        header[1] = match (ip.proto, gso.kind) {
+            (wire::PROTO_TCP, GsoKind::Tcp) => {
+                if ipv6 {
+                    4
+                } else {
+                    1
+                }
+            }
+            (wire::PROTO_UDP, GsoKind::UdpL4)
+                if total_len <= usize::from(u16::MAX)
+                    && (total_len - header_end).div_ceil(usize::from(gso.size))
+                        <= honk_netstack::MAX_USO_TX =>
+            {
+                GSO_UDP_L4
+            }
+            _ => return Err(invalid_transmit()),
+        };
         header[2..4].copy_from_slice(&gso.hdr_len.to_le_bytes());
         header[4..6].copy_from_slice(&gso.size.to_le_bytes());
     }
@@ -1114,6 +1146,7 @@ async fn run_owned(
             );
         }
     };
+    let uso = setup.uso();
     let mut pairs = Vec::with_capacity(1 + usize::from(tun.host_facts));
     let prepared_scopes = (|| -> anyhow::Result<_> {
         let realms = 1 + usize::from(tun.host_facts);
@@ -1125,7 +1158,11 @@ async fn run_owned(
             if tun.host_facts {
                 HOST_FACTS_TX_CAPS
             } else {
-                STANDALONE_TX_CAPS
+                TxCaps {
+                    uso4: uso,
+                    uso6: uso,
+                    ..STANDALONE_TX_CAPS
+                }
             },
             &budget,
         )?;
@@ -1203,6 +1240,7 @@ async fn run_owned(
         rx: vec![0; RX_BYTES].into_boxed_slice(),
         first_group: 0,
         closing: false,
+        uso,
         malformed_records: 0,
         expired_sources: 0,
         host_capacity_refusals: 0,

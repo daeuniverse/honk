@@ -3,7 +3,7 @@ use crate::control::{
     netstack::{CAPTURE_MEMORY, capture_tun_realm},
     packet_endpoint::PacketEndpointOwner,
 };
-use crate::tun::{STANDALONE_TX_CAPS, VNET_BYTES, service_turn};
+use crate::tun::{STANDALONE_TX_CAPS, VNET_BYTES, decode_record, service_turn};
 use honk_netstack::Csum;
 use std::{
     future::poll_fn, net::SocketAddr, os::unix::net::UnixDatagram, task::Waker, time::Duration,
