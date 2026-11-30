@@ -1,4 +1,5 @@
 mod burst;
+mod receive;
 pub(super) use burst::SourceBurst;
 mod preparation;
 mod reply;
@@ -828,7 +829,7 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 
 async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
     let native = owner.transport.native_datagrams();
-    let mut slot = DatagramSlot::new(super::budget::RECEIVE_BYTES);
+    let mut slots = receive::ReceiveSlots::new();
 
     loop {
         let retired = owner.retire_notify.notified();
@@ -861,28 +862,14 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         tokio::select! {
             biased;
             _ = retired.as_mut() => return,
-            received = owner.transport.receive(native,std::slice::from_mut(&mut slot)) => {
-                let (payload, peer) = match received.and_then(|_|slot.take_packet()) {
-                    Ok(Some(packet)) => packet,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        if !owner.handle_transport_error(&error) {
-                            owner.fail(ScoreOutcome::from_io_error(&error), Some(&error));
-                        }
-                        return;
-                    }
+            received = owner.transport.receive(native,slots.buffers()) => {
+                let result=match received {
+                    Ok(count)=>receive::deliver(pool,owner,&mut slots.buffers()[..count],&mut last_reply).await.map(|()|count),
+                    Err(e)=>Err(e),
                 };
-                match deliver_source_reply(pool, owner, peer, payload).await {
-                    SourceReplyDisposition::Delivered if owner.is_ready() => {
-                        owner.report_available();
-                        last_reply = tokio::time::Instant::now();
-                    }
-                    SourceReplyDisposition::Observed if owner.is_ready() => {
-                        owner.note_reply();
-                        last_reply = tokio::time::Instant::now();
-                    }
-                    SourceReplyDisposition::Delivered | SourceReplyDisposition::Observed => {}
-                    SourceReplyDisposition::Drop => {}
+                match result {
+                    Ok(n)=>slots.grow(n,native,pool.memory_budget.as_ref()),
+                    Err(error)=>{if !owner.handle_transport_error(&error){owner.fail(ScoreOutcome::from_io_error(&error),Some(&error));}return;}
                 }
             }
             _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), last_reply) => {

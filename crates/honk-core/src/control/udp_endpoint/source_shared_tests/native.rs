@@ -179,3 +179,105 @@ async fn native_view_gate_waits_share_deadlines_and_only_admission_clears_stall(
     drop((w.a, w.b, w.owner, w.control));
     w.f.shutdown().await;
 }
+
+impl Wire {
+    fn return_packets(&self, items: &[(SocketAddr, u8)]) {
+        let socket = socket2::SockRef::from(&self.relay);
+        let dst = socket2::SockAddr::from(self.source);
+        for &(target, byte) in items {
+            let SocketAddr::V4(t) = target else {
+                panic!("IPv4 fixture")
+            };
+            let [a, b, c, d] = t.ip().octets();
+            let [hi, lo] = t.port().to_be_bytes();
+            assert_eq!(
+                socket
+                    .send_to(&[0, 0, 0, 1, a, b, c, d, hi, lo, byte], &dst)
+                    .unwrap(),
+                11
+            );
+        }
+    }
+    async fn delivered(&self, target: SocketAddr, n: usize) {
+        for i in 0..n {
+            assert_eq!(received(&self.f.client).await, (vec![i as u8], target));
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_receive_slots_grow_only_under_funded_backlog_and_refund_on_close() {
+    for tight in [false, true] {
+        let budget = honk_netstack::MemoryBudget::new(16 << 20);
+        let w = Wire::new(Some(&budget)).await;
+        let target = w.f.target(0);
+        let baseline = budget.used();
+        w.return_packets(&[(target, 0)]);
+        w.delivered(target, 1).await;
+        assert_eq!(budget.used(), baseline, "isolated reply grew the receiver");
+        let pinned = if tight {
+            budget.reserve(budget.limit() - budget.used() - 1024)
+        } else {
+            None
+        };
+        let base = budget.used();
+        let stride = budget::RECEIVE_BYTES + size_of::<honk_outbound::proxy::DatagramSlot>();
+        for (count, extra) in [(2, 3), (5, 15)] {
+            w.return_packets(&(0..count).map(|i| (target, i as u8)).collect::<Vec<_>>());
+            w.delivered(target, count).await;
+            assert_eq!(
+                budget.used() - base,
+                if tight { 0 } else { extra * stride },
+                "wrong funded RX tier"
+            );
+        }
+        drop((pinned, w.a, w.b, w.owner, w.control));
+        w.f.shutdown().await;
+        assert_eq!(budget.used(), 0, "receiver retained a grant after join");
+    }
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
+    let budget = honk_netstack::MemoryBudget::new(16 << 20);
+    let w = Wire::new(Some(&budget)).await;
+    let a = w.f.target(0);
+    let b = w.f.target(1);
+    w.return_packets(&[(b, 0), (b, 1)]);
+    w.delivered(b, 2).await;
+    let hook = Arc::new(ReplyAdmissionHook::default());
+    *w.a.source_reply_hook.lock() = Some(hook.clone());
+    w.return_packets(&[(a, 10), (a, 11), (b, 12)]);
+    tokio::time::timeout(TEST_TIMEOUT, hook.entered.notified())
+        .await
+        .unwrap();
+    assert!(!w.a.has_reply());
+    assert_eq!(
+        w.a.download.load(Ordering::Acquire),
+        0,
+        "queued reply credited before delivery"
+    );
+    w.f.pool.remove(ScopeId::HOST, w.f.client(), a);
+    w.f.wait_until("first generation off map", || {
+        w.f.pool.get(ScopeId::HOST, w.f.client(), a).is_none()
+    })
+    .await;
+    let lease = w.f.reserve(w.f.client(), a, b"replace");
+    let other = w.f.attach(w.f.client(), a, Some(a)).await;
+    let (replacement, mut d) = w.f.install(lease, other, w.f.client(), a, a).await;
+    d.wait_first_ack().await.unwrap();
+    *w.a.source_reply_hook.lock() = None;
+    hook.release.notify_one();
+    assert_eq!(received(&w.f.client).await, (vec![10], a));
+    assert_eq!(
+        received(&w.f.client).await,
+        (vec![12], b),
+        "stale or wrong-owner reply escaped the batch fence"
+    );
+    assert_eq!(w.a.download.load(Ordering::Acquire), 1);
+    assert!(!replacement.has_reply());
+    assert_eq!(replacement.download.load(Ordering::Acquire), 0);
+    drop((replacement, w.a, w.b, w.owner, w.control));
+    w.f.shutdown().await;
+    assert_eq!(budget.used(), 0);
+}

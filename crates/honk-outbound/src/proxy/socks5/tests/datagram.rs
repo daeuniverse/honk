@@ -248,3 +248,44 @@ async fn sendmmsg_reports_only_the_wire_prefix() {
         io::ErrorKind::WouldBlock
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recvmmsg_preserves_wire_slots_order_and_each_decode_outcome() {
+    let (server, t, target) = association(Some("Exact.test")).await;
+    let io = t.native_datagrams().unwrap();
+    io.send_one(target, None, b"start", None, None)
+        .await
+        .unwrap();
+    let mut buf = [0; 64];
+    let (_, client) = server.relay.recv_from(&mut buf).await.unwrap();
+    let mut slots: Vec<_> = (0..8).map(|_| DatagramSlot::new(80)).collect();
+    let frames = [
+        expected_socks5_udp_datagram(target, None, 0, b"first"),
+        vec![1, 0, 0, 1],
+        expected_socks5_udp_datagram(target, Some("other.test"), 0, b"wrong"),
+        vec![0; 128],
+        expected_socks5_udp_datagram(target, None, 0, b"last"),
+        vec![0, 0, 0, 42],
+    ];
+    for f in &frames {
+        server.relay.send_to(f, client).await.unwrap();
+    }
+    let n = receive(io, &mut slots).await.unwrap();
+    assert_eq!(n, 6, "recvmmsg did not consume the ready wire prefix");
+    assert_eq!(
+        slots[0].take_packet().unwrap(),
+        Some((b"first".as_slice(), target))
+    );
+    for slot in &mut slots[1..4] {
+        assert!(slot.take_packet().unwrap().is_none());
+    }
+    assert_eq!(
+        slots[4].take_packet().unwrap(),
+        Some((b"last".as_slice(), target))
+    );
+    assert_eq!(
+        slots[5].take_packet().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}

@@ -118,6 +118,41 @@ pub(super) enum SourceReplyDisposition {
     Observed,
     Drop,
 }
+/// Retains a notification destination, never permission to deliver another packet.
+#[derive(Default)]
+pub(super) struct ReplyNotifications(Option<Arc<UdpEndpoint>>);
+impl ReplyNotifications {
+    pub(super) fn flush(&mut self) {
+        if let Some(endpoint) = self.0.take() {
+            endpoint.reply_notify.notify_waiters();
+        }
+    }
+    fn enter(&mut self, endpoint: &Arc<UdpEndpoint>) {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(old, endpoint))
+        {
+            self.flush();
+        }
+    }
+    async fn during<T>(&mut self, operation: impl Future<Output = T>) -> T {
+        let mut op = std::pin::pin!(operation);
+        std::future::poll_fn(|cx| {
+            let result = op.as_mut().poll(cx);
+            if result.is_pending() {
+                self.flush();
+            }
+            result
+        })
+        .await
+    }
+}
+impl Drop for ReplyNotifications {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 async fn send_reply(
     socket: &ReplySocket,
@@ -180,9 +215,11 @@ pub(super) async fn deliver_source_reply(
     owner: &SourceOwner,
     peer: SocketAddr,
     data: &[u8],
+    notices: &mut ReplyNotifications,
 ) -> SourceReplyDisposition {
     match pool.classify_source_reply(owner, peer) {
         SourceReplyTarget::Flow { endpoint, source } => {
+            notices.enter(&endpoint);
             endpoint.native.reply_received();
             if source.is_ipv4() != owner.scope.client.is_ipv4() {
                 endpoint
@@ -194,11 +231,19 @@ pub(super) async fn deliver_source_reply(
             {
                 let hook = endpoint.source_reply_hook.lock().clone();
                 if let Some(hook) = hook {
+                    notices.flush();
                     hook.entered.notify_one();
                     hook.release.notified().await;
                 }
             }
-            match send_reply(endpoint.source_reply_socket(), data, owner.scope.client).await {
+            match notices
+                .during(send_reply(
+                    endpoint.source_reply_socket(),
+                    data,
+                    owner.scope.client,
+                ))
+                .await
+            {
                 SourceReplyDisposition::Delivered => {}
                 SourceReplyDisposition::Drop => return SourceReplyDisposition::Drop,
                 SourceReplyDisposition::Observed => {
@@ -209,14 +254,16 @@ pub(super) async fn deliver_source_reply(
                     return SourceReplyDisposition::Observed;
                 }
             }
-            endpoint.mark_reply();
+            endpoint.advance_reply_at(monotonic_nanos());
             if let Some(elapsed) = endpoint.take_first_reply_metric() {
                 owner.stats.record_udp_first_reply_latency(elapsed);
             }
             endpoint.record_source_reply(data.len() as u64);
+            notices.0 = Some(endpoint);
             SourceReplyDisposition::Delivered
         }
         SourceReplyTarget::Foreign(source) => {
+            notices.flush();
             if source.is_ipv4() != owner.scope.client.is_ipv4() {
                 return SourceReplyDisposition::Drop;
             }

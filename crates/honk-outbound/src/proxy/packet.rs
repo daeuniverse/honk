@@ -181,6 +181,8 @@ pub trait NativeDatagrams: Send + Sync {
         domain: Option<&str>,
         payloads: &[&[u8]],
     ) -> std::task::Poll<std::io::Result<usize>>;
+    /// True only when another datagram is already queued after a full receive batch.
+    fn receive_backlog(&self) -> bool;
     fn poll_recv(
         &self,
         cx: &mut std::task::Context<'_>,
