@@ -40,18 +40,73 @@ impl Wire {
                 Lookahead::Available(old) => Some(old),
                 _ => None,
             },
-            true,
+            self.wait_lookahead.swap(false, Ordering::AcqRel),
         )
     }
     fn close_lookahead(&self) {
         *self.lookahead.lock() = Lookahead::Closed;
         self.needs_lookahead.store(false, Ordering::Release);
     }
+
+    fn publish_room(&self, limit: usize) -> io::Result<bool> {
+        if let Some(&e) = self.tx_error.get() {
+            return Err(stream_error(e));
+        }
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(stream_error(StreamError::Closed));
+        }
+        Ok(self.tx.has_room_under(limit))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DownloadTier {
+    Small,
+    Bulk,
+    BulkOnceFull,
+    ProbeLarge,
+    ProbeLast,
+    BulkCapped,
+    Large,
+}
+
+impl DownloadTier {
+    fn ring_limit(self) -> usize {
+        match self {
+            Self::ProbeLarge | Self::ProbeLast | Self::Large => LARGE_SLOTS,
+            _ => SLOTS,
+        }
+    }
+
+    fn allocate(self, pool: &RemoteChunkPool) -> Option<Box<Chunk>> {
+        match self {
+            Self::Small => pool.allocate(false),
+            Self::ProbeLarge | Self::ProbeLast | Self::Large => pool.allocate_large(),
+            _ => pool.allocate(true),
+        }
+    }
+
+    fn after_read(self, size: usize, len: usize) -> Self {
+        match self {
+            Self::Small if len >= SMALL_CHUNK => Self::Bulk,
+            Self::Bulk if len >= BULK_CHUNK => Self::BulkOnceFull,
+            Self::BulkOnceFull if len >= BULK_CHUNK => Self::ProbeLarge,
+            Self::BulkOnceFull => Self::Bulk,
+            Self::ProbeLarge | Self::ProbeLast if size == LARGE_CHUNK && len > BULK_CHUNK => {
+                Self::Large
+            }
+            Self::ProbeLarge if size == LARGE_CHUNK => Self::ProbeLast,
+            Self::ProbeLast if size == LARGE_CHUNK => Self::BulkCapped,
+            _ => self,
+        }
+    }
 }
 
 pub(in crate::control) struct Download<'a> {
     writer: RemoteWriteHalf<'a>,
     chunk: Option<Box<Chunk>>,
+    tier: DownloadTier,
+    waiting: bool,
 }
 
 impl<'a> RemoteWriteHalf<'a> {
@@ -64,46 +119,48 @@ impl<'a> RemoteWriteHalf<'a> {
         );
         assert!(matches!(prev, Lookahead::Closed));
         Download {
+            tier: if self.tx.bulk {
+                DownloadTier::Bulk
+            } else {
+                DownloadTier::Small
+            },
+            waiting: false,
             writer: self,
             chunk: None,
         }
     }
-    fn poll_read_from<R: AsyncRead + Unpin>(
-        &mut self,
-        cx: &mut Context<'_>,
-        rd: &mut R,
-        current: &mut Option<Box<Chunk>>,
-    ) -> Poll<io::Result<usize>> {
-        let wire = self.wire;
-        wire.writer.register(cx.waker());
-        if current.is_none() {
-            let room = wire.tx.has_room();
-            *current = if room {
-                wire.pool.allocate(self.tx.bulk)
-            } else {
-                None
-            };
-            if current.is_none() {
-                *current = wire.take_lookahead();
+}
+
+impl Download<'_> {
+    fn read_chunk(&mut self, cx: &Context<'_>) -> Option<Box<Chunk>> {
+        let wire = self.writer.wire;
+        let limit = self.tier.ring_limit();
+        let room = wire.tx.has_room_under(limit);
+        let mut chunk = room
+            .then(|| self.tier.allocate(&wire.pool))
+            .flatten()
+            .or_else(|| wire.take_lookahead());
+        if chunk.is_none() {
+            wire.writer.register(cx.waker());
+            self.waiting = true;
+            wire.wait_lookahead.store(true, Ordering::Release);
+            if room && !wire.tx_budget.swap(true, Ordering::AcqRel) {
+                wire.owner.wake_by_ref();
             }
-            if current.is_none() {
-                if room && !wire.tx_budget.swap(true, Ordering::AcqRel) {
-                    wire.owner.wake_by_ref();
-                }
-                return Poll::Pending;
-            }
+            fence(Ordering::SeqCst);
+            chunk = wire.take_lookahead().or_else(|| {
+                wire.tx
+                    .has_room_under(limit)
+                    .then(|| self.tier.allocate(&wire.pool))
+                    .flatten()
+            });
         }
-        let chunk = current.as_mut().expect("exclusive download buffer");
-        debug_assert_eq!(chunk.len, 0);
-        let mut dst = ReadBuf::new(&mut chunk.bytes);
-        match Pin::new(rd).poll_read(cx, &mut dst) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                chunk.len = dst.filled().len();
-                Poll::Ready(Ok(chunk.len))
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        if self.waiting && chunk.is_some() {
+            self.waiting = false;
+            wire.wait_lookahead.store(false, Ordering::Relaxed);
+            wire.tx_budget.store(false, Ordering::Release);
         }
+        chunk
     }
 }
 impl DownloadSink for Download<'_> {
@@ -115,25 +172,42 @@ impl DownloadSink for Download<'_> {
         cx: &mut Context<'_>,
         rd: &mut R,
     ) -> Poll<io::Result<usize>> {
-        let r = self.writer.poll_read_from(cx, rd, &mut self.chunk);
-        if matches!(&r, Poll::Ready(Ok(0) | Err(_))) {
+        if self.chunk.is_none() {
+            self.chunk = self.read_chunk(cx);
+        }
+        let Some(chunk) = &mut self.chunk else {
+            return Poll::Pending;
+        };
+        debug_assert_eq!(chunk.len, 0);
+        let size = chunk.target();
+        let offered = match self.tier {
+            DownloadTier::Small => size.min(SMALL_CHUNK),
+            DownloadTier::Bulk | DownloadTier::BulkOnceFull | DownloadTier::BulkCapped => {
+                size.min(BULK_CHUNK)
+            }
+            _ => size,
+        };
+        let mut dst = ReadBuf::new(&mut chunk.bytes[..offered]);
+        let result = std::task::ready!(Pin::new(rd).poll_read(cx, &mut dst));
+        let n = dst.filled().len();
+        if result.is_ok() && n != 0 {
+            chunk.len = n;
+            self.tier = self.tier.after_read(offered, n);
+        } else {
             self.chunk.take();
             self.writer.wire.close_lookahead();
         }
-        r
+        Poll::Ready(result.map(|()| n))
     }
     fn poll_publish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let wire = self.writer.wire;
-        wire.writer.register(cx.waker());
-        if let Some(&e) = wire.tx_error.get() {
-            return Poll::Ready(Err(stream_error(e)));
-        }
-        if wire.shutdown.load(Ordering::Acquire) {
-            return Poll::Ready(Err(stream_error(StreamError::Closed)));
-        }
-        if !wire.tx.has_room() {
-            wire.backpressure.fetch_add(1, Ordering::Relaxed);
-            return Poll::Pending;
+        let limit = self.tier.ring_limit();
+        if !wire.publish_room(limit)? {
+            wire.writer.register(cx.waker());
+            if !wire.publish_room(limit)? {
+                wire.backpressure.fetch_add(1, Ordering::Relaxed);
+                return Poll::Pending;
+            }
         }
         let chunk = self.chunk.take().expect("nonempty download read");
         let n = chunk.len;
@@ -146,6 +220,13 @@ impl DownloadSink for Download<'_> {
 }
 impl Drop for Download<'_> {
     fn drop(&mut self) {
+        if self.waiting {
+            self.writer
+                .wire
+                .wait_lookahead
+                .store(false, Ordering::Relaxed);
+            self.writer.wire.tx_budget.store(false, Ordering::Release);
+        }
         self.writer.wire.close_lookahead();
     }
 }

@@ -34,7 +34,7 @@ async fn three_hundred_open_bulk_flows_refund_and_retry_without_closing() {
     let live = budget.used();
     let payload = [0x37; BULK_CHUNK];
     let mut read = [0; BULK_CHUNK];
-    for batch in flows.chunks_mut(pool.cap + 1) {
+    for batch in flows.chunks_mut(pool.cap_bytes / BULK_CHUNK + 1) {
         for (owner, _) in &mut *batch {
             assert_eq!(owner.push_rx(&[IoSlice::new(&payload)]), payload.len());
         }
@@ -44,7 +44,10 @@ async fn three_hundred_open_bulk_flows_refund_and_retry_without_closing() {
         }
     }
     let bulk_charge = size_of::<Chunk>() + BULK_CHUNK;
-    assert_eq!(budget.used(), live + pool.cap * bulk_charge);
+    assert_eq!(
+        budget.used(),
+        live + (pool.cap_bytes / BULK_CHUNK) * bulk_charge
+    );
     assert_eq!(pool.drains(), 0);
     pool.drain();
     assert_eq!(budget.used(), live);
@@ -77,10 +80,10 @@ async fn shared_root_divides_bulk_capacity_across_all_pools() {
     let pools: Vec<_> = (0..4)
         .map(|_| RemoteChunkPool::new(&budget, 4).unwrap())
         .collect();
-    let metadata = ARC_HEADER + size_of::<RemoteChunkPool>() + 4 * size_of::<Box<Chunk>>();
+    let metadata = ARC_HEADER + size_of::<RemoteChunkPool>() + 5 * size_of::<Box<Chunk>>();
     assert_eq!(budget.used(), 4 * metadata);
     for pool in &pools {
-        assert_eq!(pool.cap, 4);
+        assert_eq!(pool.cap_bytes, 4 * BULK_CHUNK);
         let (mut owner, mut app) = attach(id, pool);
         let bytes = vec![1; 5 * BULK_CHUNK];
         assert_eq!(owner.push_rx(&[IoSlice::new(&bytes)]), bytes.len());
@@ -96,7 +99,7 @@ async fn shared_root_divides_bulk_capacity_across_all_pools() {
     assert_eq!(budget.used(), 0);
 
     let tiny = RemoteChunkPool::new(&budget, usize::MAX).unwrap();
-    assert_eq!(tiny.cap, 0);
+    assert_eq!(tiny.cap_bytes, 0);
     let (mut owner, mut app) = attach(id, &tiny);
     let baseline = budget.used();
     recycle_bulk(&mut owner, &mut app).await;
@@ -104,8 +107,8 @@ async fn shared_root_divides_bulk_capacity_across_all_pools() {
     assert_eq!(
         RemoteChunkPool::new(&MemoryBudget::new(usize::MAX), 0)
             .unwrap()
-            .cap,
-        MAX_CACHED
+            .cap_bytes,
+        MAX_CACHED * BULK_CHUNK
     );
     assert!(RemoteChunkPool::new(&MemoryBudget::new(1), 1).is_err());
 }
@@ -231,14 +234,14 @@ async fn flow_eof_preserves_shard_cache_and_close_refunds_late_returns() {
     owner.finish_rx(None);
     let mut byte = [0];
     assert_eq!(app.read(&mut byte).await.unwrap(), 0);
-    assert_eq!(pool.free.lock().len(), 1);
+    assert_eq!(pool.free.lock().cached_bytes, BULK_CHUNK);
     assert_eq!(pool.drains(), 0);
     let bytes = [0xab; BULK_CHUNK * 3];
     assert_eq!(survivor.push_rx(&[IoSlice::new(&bytes)]), bytes.len());
     let mut prefix = [0; BULK_CHUNK + 1];
     reader.read_exact(&mut prefix).await.unwrap();
     assert_eq!(prefix, bytes[..prefix.len()]);
-    assert_eq!(pool.free.lock().len(), 1);
+    assert_eq!(pool.free.lock().cached_bytes, BULK_CHUNK);
     let start = std::sync::Barrier::new(2);
     let mut middle = [0; BULK_CHUNK - 1];
     std::thread::scope(|s| {
@@ -250,13 +253,40 @@ async fn flow_eof_preserves_shard_cache_and_close_refunds_late_returns() {
         futures::executor::block_on(reader.read_exact(&mut middle)).unwrap();
     });
     assert_eq!(middle, bytes[prefix.len()..BULK_CHUNK * 2]);
-    assert!(pool.free.lock().is_empty());
+    assert_eq!(pool.free.lock().cached_bytes, 0);
     assert_eq!(budget.used(), baseline + size_of::<Chunk>() + BULK_CHUNK);
     let mut suffix = [0; BULK_CHUNK];
     reader.read_exact(&mut suffix).await.unwrap();
     assert_eq!(suffix, bytes[BULK_CHUNK * 2..]);
     assert_eq!(budget.used(), baseline);
-    assert!(pool.free.lock().is_empty());
+    assert_eq!(pool.free.lock().cached_bytes, 0);
     pool.close();
     assert_eq!(pool.drains(), 1);
+}
+
+#[test]
+fn mixed_size_cache_shares_one_ceiling_and_refunds_both_lists() {
+    let budget = MemoryBudget::new(16 * (LARGE_CHUNK + BULK_CHUNK));
+    let pool = RemoteChunkPool::new(&budget, 1).unwrap();
+    let baseline = budget.used();
+    for closing in [false, true] {
+        let large = pool.allocate_large().unwrap();
+        let bulk = pool.allocate(true).unwrap();
+        let extra = pool.allocate(true).unwrap();
+        pool.recycle(large);
+        pool.recycle(bulk);
+        pool.recycle(extra);
+        assert_eq!(
+            budget.used() - baseline,
+            LARGE_CHUNK + BULK_CHUNK + 2 * size_of::<Chunk>()
+        );
+        if closing {
+            pool.close();
+        } else {
+            pool.drain();
+        }
+        assert_eq!(budget.used(), baseline);
+    }
+    drop(pool);
+    assert_eq!(budget.used(), 0);
 }

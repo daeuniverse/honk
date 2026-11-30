@@ -144,19 +144,18 @@ async fn download_chunks_keep_exact_extents_and_pending_flush() {
 
 #[tokio::test]
 async fn remote_relay_heap_lifecycle() {
-    if relay::remote_memory_tests::isolated() {
+    if relay::remote_memory_tests::isolated("remote_relay_heap_lifecycle") {
         return;
     }
     let budget = MemoryBudget::new(2 << 20);
     let (mut owner, mut app) = attachment(&budget);
     let credit = budget.reserve(LOOKAHEAD_MEMORY).unwrap();
-    let mut src = vec![0x31; 3 * BULK_CHUNK];
+    let src = vec![0x31; 3 * BULK_CHUNK];
     app.write_all(&src).await.unwrap();
     assert_eq!(drain(&mut owner, SLOTS), src);
     let (_, w) = app.split_mut();
     let sink = w.funded_download(credit);
-    src.clear();
-    relay::remote_memory_tests::warm_download(sink, |eof| {
+    relay::remote_memory_tests::warm_download(sink, &[0x5e; 24 << 10], |eof| {
         if !eof {
             assert!(
                 owner.wire.tx_flushing.load(Ordering::Acquire),
@@ -178,4 +177,274 @@ async fn remote_relay_heap_lifecycle() {
         LOOKAHEAD_MEMORY,
         budget.used()
     );
+}
+
+struct ReadOffer<'a> {
+    data: &'a [u8],
+    capacity: usize,
+}
+
+impl AsyncRead for ReadOffer<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.capacity = buf.remaining();
+        buf.put_slice(&self.data[..self.data.len().min(self.capacity)]);
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn read_offer(sink: &mut impl DownloadSink, cx: &mut Context<'_>, input: &[u8]) -> (usize, usize) {
+    let mut src = ReadOffer {
+        data: input,
+        capacity: 0,
+    };
+    let Poll::Ready(Ok(n)) = sink.poll_read_from(cx, &mut src) else {
+        panic!("source should be readable")
+    };
+    (src.capacity, n)
+}
+
+fn publish(sink: &mut impl DownloadSink, cx: &mut Context<'_>, n: usize) {
+    assert_eq!(sink.poll_publish(cx).map(Result::unwrap), Poll::Ready(n));
+}
+
+fn check_offers(rows: &[(usize, usize)]) {
+    let budget = MemoryBudget::new(8 << 20);
+    let (mut owner, mut app) = attachment(&budget);
+    let mut sink = app
+        .split_mut()
+        .1
+        .funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    for &(record, expected) in rows {
+        let payload: Vec<_> = (0..record).map(|i| (i % 251) as u8).collect();
+        let (offered, n) = read_offer(&mut sink, &mut cx, &payload);
+        assert_eq!(offered, expected, "wrong upstream read offer");
+        assert_eq!(n, expected.min(record));
+        publish(&mut sink, &mut cx, n);
+        assert_eq!(drain(&mut owner, 1), payload[..n]);
+    }
+    drop(sink);
+    drop((app, owner));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn bulk_promotion_keeps_large_reads_after_short_records() {
+    check_offers(&[
+        (SMALL_CHUNK, SMALL_CHUNK),
+        (BULK_CHUNK, BULK_CHUNK),
+        (1, BULK_CHUNK),
+        (BULK_CHUNK, BULK_CHUNK),
+        (BULK_CHUNK, BULK_CHUNK),
+        (BULK_CHUNK + 1, LARGE_CHUNK),
+        (1, LARGE_CHUNK),
+        (3, LARGE_CHUNK),
+        (LARGE_CHUNK, LARGE_CHUNK),
+    ]);
+}
+
+#[test]
+fn tls_records_cap_the_read_offer_after_two_large_probes() {
+    check_offers(
+        &[
+            SMALL_CHUNK,
+            BULK_CHUNK,
+            BULK_CHUNK,
+            LARGE_CHUNK,
+            LARGE_CHUNK,
+            BULK_CHUNK,
+            BULK_CHUNK,
+            BULK_CHUNK,
+            BULK_CHUNK,
+        ]
+        .map(|offer| (BULK_CHUNK, offer)),
+    );
+}
+
+#[test]
+fn short_rpc_keeps_small_grants() {
+    check_offers(&[
+        (3, SMALL_CHUNK),
+        (SMALL_CHUNK - 1, SMALL_CHUNK),
+        (19, SMALL_CHUNK),
+    ]);
+}
+
+const BLOCK: &[u8] = &[0x6a; LARGE_CHUNK];
+
+fn prime(
+    sink: &mut impl DownloadSink,
+    owner: &mut RemoteOwner,
+    cx: &mut Context<'_>,
+    large: usize,
+) {
+    for size in [SMALL_CHUNK, BULK_CHUNK, BULK_CHUNK]
+        .into_iter()
+        .chain(std::iter::repeat_n(LARGE_CHUNK, large))
+    {
+        let (offer, n) = read_offer(sink, cx, BLOCK);
+        assert_eq!((offer, n), (size, size));
+        publish(sink, cx, n);
+    }
+    drain(owner, SLOTS);
+}
+
+#[test]
+fn budget_fallback_does_not_count_as_a_large_probe() {
+    let budget = MemoryBudget::new(2 << 20);
+    let (mut owner, mut app) = attachment(&budget);
+    let mut sink = app
+        .split_mut()
+        .1
+        .funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    prime(&mut sink, &mut owner, &mut cx, 0);
+    for (room, expected) in [
+        (BULK_CHUNK, BULK_CHUNK),
+        (SMALL_CHUNK, SMALL_CHUNK),
+        (0, SMALL_CHUNK),
+    ] {
+        owner.wire.pool.drain();
+        let spare = if room == 0 {
+            0
+        } else {
+            room + size_of::<Chunk>()
+        };
+        let busy = budget
+            .reserve(budget.limit() - budget.used() - spare)
+            .unwrap();
+        assert_eq!(read_offer(&mut sink, &mut cx, BLOCK), (expected, expected));
+        publish(&mut sink, &mut cx, expected);
+        if room == 0 {
+            assert!(owner.wire.needs_lookahead.load(Ordering::Acquire));
+        }
+        assert_eq!(drain(&mut owner, 1), BLOCK[..expected]);
+        drop(busy);
+    }
+    assert_eq!(
+        read_offer(&mut sink, &mut cx, BLOCK),
+        (LARGE_CHUNK, LARGE_CHUNK)
+    );
+    drop(sink);
+    drop((app, owner));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_ring_waits_for_low_water_but_not_for_eof_or_refill() {
+    for case in ["publish", "eof", "refill"] {
+        let budget = MemoryBudget::new(8 << 20);
+        let now = Instant::now();
+        let ((mut stack, id), _) = connected(now);
+        let (mut owner, mut app) = pair(
+            id,
+            &budget,
+            &RemoteChunkPool::new(&budget, 1).unwrap(),
+            Waker::noop().clone(),
+            Arc::default(),
+            None,
+        )
+        .unwrap();
+        let (rd, w) = app.split_mut();
+        let mut sink = w.funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        prime(&mut sink, &mut owner, &mut cx, 1);
+        for _ in 0..(LARGE_SLOTS - usize::from(case == "refill")) {
+            assert_eq!(
+                read_offer(&mut sink, &mut cx, BLOCK),
+                (LARGE_CHUNK, LARGE_CHUNK)
+            );
+            publish(&mut sink, &mut cx, LARGE_CHUNK);
+        }
+        owner.wire.pool.drain();
+        let busy = budget.reserve(budget.limit() - budget.used()).unwrap();
+        if case == "eof" {
+            let addr = ([127, 0, 0, 1], 443).into();
+            let pr = progress(Arc::default());
+            let relay = relay::relay_remote_tcp(
+                (rd, sink),
+                tokio::io::join(&b""[..], tokio::io::sink()),
+                (addr, addr),
+                &pr,
+                || 0,
+            );
+            let error = tokio::time::timeout(Duration::from_secs(2), relay)
+                .await
+                .expect("full-ring EOF must arm drain")
+                .unwrap_err();
+            assert!(error.is::<relay::DrainExpired>());
+        } else {
+            assert_eq!(read_offer(&mut sink, &mut cx, b"x"), (SMALL_CHUNK, 1));
+            if case == "refill" {
+                publish(&mut sink, &mut cx, 1);
+                assert!(sink.poll_read_from(&mut cx, &mut &b"y"[..]).is_pending());
+            } else {
+                assert!(sink.poll_publish(&mut cx).is_pending());
+            }
+            assert_eq!(owner.wire.tx.occupied.load(Ordering::Acquire), LARGE_SLOTS);
+            for left in (WAKE_LOW_WATERMARK..LARGE_SLOTS).rev() {
+                // Only the last accepted byte returns a slot. Isolate that edge from TCP cwnd growth.
+                assert_eq!(owner.tx.front(&owner.wire.tx).unwrap(), BLOCK);
+                assert!(
+                    owner
+                        .tx
+                        .consume(&owner.wire.tx, LARGE_CHUNK - 1, &owner.wire, false)
+                        .is_none()
+                );
+                assert_eq!(owner.pump_tx(&mut stack, 1, now).unwrap(), 1);
+                assert_eq!(owner.wire.tx.occupied.load(Ordering::Acquire), left);
+                let ready = case == "refill" || left == WAKE_LOW_WATERMARK;
+                assert_eq!(
+                    wakes.0.load(Ordering::Relaxed),
+                    usize::from(ready),
+                    "incorrect slot wake at {left}"
+                );
+                if case == "refill" {
+                    assert_eq!(read_offer(&mut sink, &mut cx, b"y").1, 1);
+                    break;
+                }
+            }
+            publish(&mut sink, &mut cx, 1);
+            drop(sink);
+        }
+        drop((app, owner, busy));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn large_relay_heap_lifecycle() {
+    if relay::remote_memory_tests::isolated("large_relay_heap_lifecycle") {
+        return;
+    }
+    let budget = MemoryBudget::new(8 << 20);
+    let (mut owner, mut app) = attachment(&budget);
+    let mut sink = app
+        .split_mut()
+        .1
+        .funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+    prime(
+        &mut sink,
+        &mut owner,
+        &mut Context::from_waker(Waker::noop()),
+        4,
+    );
+    let payload = vec![0x47; 3 * LARGE_CHUNK];
+    relay::remote_memory_tests::warm_download(sink, &payload, |eof| {
+        let data = drain(&mut owner, SLOTS);
+        if eof {
+            assert!(owner.shutdown_pending());
+            owner.finish_shutdown(Ok(()));
+        }
+        data
+    })
+    .await;
+    drop((owner, app));
+    assert_eq!(budget.used(), 0);
 }

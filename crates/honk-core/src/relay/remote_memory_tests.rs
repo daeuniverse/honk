@@ -31,20 +31,20 @@ impl AsyncRead for Window<'_> {
     }
 }
 
-pub(crate) fn isolated() -> bool {
+pub(crate) fn isolated(test: &str) -> bool {
     run_exact_in_child(
         "HONK_P2_REMOTE_HEAP_CHILD",
-        "control::netstack::remote::tests::download::remote_relay_heap_lifecycle",
+        &format!("control::netstack::remote::tests::download::{test}"),
     )
 }
 
 pub(crate) async fn warm_download(
     wr: impl DownloadSink + Send + Unpin,
+    payload: &[u8],
     mut consume: impl FnMut(bool) -> Vec<u8>,
 ) {
     let visible = AtomicBool::new(false);
     let eof = AtomicBool::new(false);
-    let payload = [0x5e; 24 << 10];
     let (mut uplink, rd) = tokio::io::duplex(16);
     let rd = tokio::io::BufReader::new(rd);
     let reply = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -60,7 +60,7 @@ pub(crate) async fn warm_download(
     };
     let proxy = tokio::io::join(
         Window {
-            bytes: &payload,
+            bytes: payload,
             visible: &visible,
             eof: &eof,
         },

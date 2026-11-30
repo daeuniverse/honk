@@ -20,8 +20,11 @@ pub(in crate::control) use download::LOOKAHEAD_MEMORY;
 
 const SMALL_CHUNK: usize = 4 << 10;
 pub(super) const BULK_CHUNK: usize = 16 << 10;
+pub(super) const LARGE_CHUNK: usize = 64 << 10;
+const LARGE_SLOTS: usize = 12;
 const SLOTS: usize = 32;
 const WAKE_LOW_WATERMARK: usize = SLOTS / 4;
+const _: () = assert!(WAKE_LOW_WATERMARK < LARGE_SLOTS && LARGE_SLOTS <= SLOTS);
 const ARC_HEADER: usize = 2 * size_of::<usize>();
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -61,11 +64,17 @@ impl Chunk {
     }
 }
 
+#[expect(clippy::vec_box, reason = "SPSC slots transfer the same boxed chunks")]
+struct FreeLists {
+    bulk: Vec<Box<Chunk>>,
+    large: Vec<Box<Chunk>>,
+    cached_bytes: usize,
+}
+
 pub(super) struct RemoteChunkPool {
     budget: Arc<MemoryBudget>,
-    #[expect(clippy::vec_box, reason = "SPSC slots exchange the same boxed chunks")]
-    free: Mutex<Vec<Box<Chunk>>>,
-    cap: usize,
+    free: Mutex<FreeLists>,
+    cap_bytes: usize,
     closed: AtomicBool,
     drains: AtomicU64,
     _memory: MemoryReservation,
@@ -73,14 +82,20 @@ pub(super) struct RemoteChunkPool {
 
 impl RemoteChunkPool {
     pub(super) fn new(budget: &Arc<MemoryBudget>, total_pools: usize) -> io::Result<Arc<Self>> {
-        let cap = (budget.limit() / 16 / total_pools.max(1) / BULK_CHUNK).min(MAX_CACHED);
+        let cap_bytes = (budget.limit() / 16 / total_pools.max(1)).min(MAX_CACHED * BULK_CHUNK);
+        let bulk = cap_bytes / BULK_CHUNK;
+        let large = cap_bytes / LARGE_CHUNK;
         let memory = budget
-            .reserve(ARC_HEADER + size_of::<Self>() + cap * size_of::<Box<Chunk>>())
+            .reserve(ARC_HEADER + size_of::<Self>() + (bulk + large) * size_of::<Box<Chunk>>())
             .ok_or_else(capacity)?;
         Ok(Arc::new(Self {
             budget: Arc::clone(budget),
-            free: Mutex::new(Vec::with_capacity(cap)),
-            cap,
+            free: Mutex::new(FreeLists {
+                bulk: Vec::with_capacity(bulk),
+                large: Vec::with_capacity(large),
+                cached_bytes: 0,
+            }),
+            cap_bytes,
             closed: AtomicBool::new(false),
             drains: AtomicU64::new(0),
             _memory: memory,
@@ -102,13 +117,20 @@ impl RemoteChunkPool {
 
     pub(super) fn drain_if_cached(&self) -> bool {
         let mut free = self.free.lock();
-        if free.is_empty() {
+        if free.cached_bytes == 0 {
             return false;
         }
         let mut dropped = [const { None }; MAX_CACHED];
-        for (slot, chunk) in dropped.iter_mut().zip(free.drain(..)) {
+        let FreeLists { bulk, large, .. } = &mut *free;
+        debug_assert!(bulk.len() + large.len() <= MAX_CACHED);
+        for (slot, chunk) in dropped
+            .iter_mut()
+            .zip(bulk.drain(..).chain(large.drain(..)))
+        {
             *slot = Some(chunk);
         }
+        debug_assert!(bulk.is_empty() && large.is_empty());
+        free.cached_bytes = 0;
         drop(free);
         drop(dropped);
         self.drains.fetch_add(1, Ordering::Relaxed);
@@ -126,34 +148,53 @@ impl RemoteChunkPool {
         }
     }
 
-    fn take(&self) -> Option<Box<Chunk>> {
-        if self.cap == 0 || self.closed.load(Ordering::Acquire) {
-            return None;
+    fn cached_or_new(&self, size: usize) -> Option<Box<Chunk>> {
+        if size <= self.cap_bytes && !self.closed.load(Ordering::Acquire) {
+            let mut free = self.free.lock();
+            let chunk = if size == LARGE_CHUNK {
+                free.large.pop()
+            } else {
+                free.bulk.pop()
+            };
+            if chunk.is_some() {
+                free.cached_bytes -= size;
+                return chunk;
+            }
         }
-        self.free.lock().pop()
+        self.reserve(size_of::<Chunk>() + size)
+            .map(|memory| Chunk::funded(size, memory, false))
     }
 
     fn allocate(&self, bulk: bool) -> Option<Box<Chunk>> {
-        if bulk {
-            if let Some(chunk) = self.take() {
-                return Some(chunk);
-            }
-            if let Some(memory) = self.reserve(size_of::<Chunk>() + BULK_CHUNK) {
-                return Some(Chunk::funded(BULK_CHUNK, memory, false));
-            }
+        if bulk && let Some(chunk) = self.cached_or_new(BULK_CHUNK) {
+            return Some(chunk);
         }
         self.reserve(size_of::<Chunk>() + SMALL_CHUNK)
             .map(|memory| Chunk::funded(SMALL_CHUNK, memory, false))
     }
 
+    fn allocate_large(&self) -> Option<Box<Chunk>> {
+        self.cached_or_new(LARGE_CHUNK)
+            .or_else(|| self.allocate(true))
+    }
+
     fn recycle(&self, mut chunk: Box<Chunk>) {
-        if self.cap == 0 || chunk.target() != BULK_CHUNK || chunk.bytes.capacity() != BULK_CHUNK {
+        let size = chunk.target();
+        if !matches!(size, BULK_CHUNK | LARGE_CHUNK)
+            || size > self.cap_bytes
+            || chunk.bytes.capacity() != size
+        {
             return;
         }
         let mut free = self.free.lock();
-        if !self.closed.load(Ordering::Acquire) && free.len() < self.cap {
+        if !self.closed.load(Ordering::Acquire) && free.cached_bytes + size <= self.cap_bytes {
             chunk.len = 0;
-            free.push(chunk);
+            free.cached_bytes += size;
+            if size == LARGE_CHUNK {
+                free.large.push(chunk);
+            } else {
+                free.bulk.push(chunk);
+            }
         }
         // When full or closed, release the lock before dropping the caller's chunk.
         drop(free);
@@ -164,18 +205,22 @@ struct Ring {
     slots: [Slot; SLOTS],
     // Includes the partially consumed chunk held exclusively by the reader.
     occupied: AtomicUsize,
-    // Set when a producer stops because every slot is occupied.
+    // Armed at the producer's active limit; the reader resumes it at low water.
     full: AtomicBool,
 }
 
 impl Ring {
     fn has_room(&self) -> bool {
-        if self.occupied.load(Ordering::Acquire) != SLOTS {
+        self.has_room_under(SLOTS)
+    }
+
+    fn has_room_under(&self, limit: usize) -> bool {
+        if self.occupied.load(Ordering::Acquire) < limit {
             return true;
         }
         self.full.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
-        if self.occupied.load(Ordering::Acquire) == SLOTS {
+        if self.occupied.load(Ordering::Acquire) >= limit {
             return false;
         }
         self.full.store(false, Ordering::Relaxed);
@@ -324,6 +369,7 @@ impl Reader {
 struct Wire {
     lookahead: Mutex<download::Lookahead>,
     needs_lookahead: AtomicBool,
+    wait_lookahead: AtomicBool,
     rx: Ring,
     tx: Ring,
     reader: AtomicWaker,
@@ -510,6 +556,7 @@ pub(super) fn pair(
     let wire = Arc::new(Wire {
         lookahead: Mutex::new(download::Lookahead::Closed),
         needs_lookahead: AtomicBool::new(false),
+        wait_lookahead: AtomicBool::new(false),
         rx: Ring::new(),
         tx: Ring::new(),
         reader: AtomicWaker::new(),
