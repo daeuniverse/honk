@@ -240,6 +240,7 @@ fn bulk_promotion_keeps_large_reads_after_short_records() {
         (1, BULK_CHUNK),
         (BULK_CHUNK, BULK_CHUNK),
         (BULK_CHUNK, BULK_CHUNK),
+        (BULK_CHUNK, BULK_CHUNK),
         (BULK_CHUNK + 1, LARGE_CHUNK),
         (1, LARGE_CHUNK),
         (3, LARGE_CHUNK),
@@ -247,22 +248,98 @@ fn bulk_promotion_keeps_large_reads_after_short_records() {
     ]);
 }
 
-#[test]
-fn tls_records_cap_the_read_offer_after_two_large_probes() {
-    check_offers(
-        &[
-            SMALL_CHUNK,
-            BULK_CHUNK,
-            BULK_CHUNK,
-            LARGE_CHUNK,
-            LARGE_CHUNK,
-            BULK_CHUNK,
-            BULK_CHUNK,
-            BULK_CHUNK,
-            BULK_CHUNK,
-        ]
-        .map(|offer| (BULK_CHUNK, offer)),
+fn record(
+    sink: &mut impl DownloadSink,
+    owner: &mut RemoteOwner,
+    cx: &mut Context<'_>,
+    offer: usize,
+    record_len: usize,
+) {
+    let data = &BLOCK[..record_len];
+    let (offered, n) = read_offer(sink, cx, data);
+    assert_eq!((offered, n), (offer, record_len.min(offer)));
+    publish(sink, cx, n);
+    assert_eq!(drain(owner, 1), data[..n]);
+}
+
+#[tokio::test]
+async fn tls_records_exhaust_six_probes_then_keep_funded_bulk_reads() {
+    if relay::remote_memory_tests::isolated(
+        "tls_records_exhaust_six_probes_then_keep_funded_bulk_reads",
+    ) {
+        return;
+    }
+    let budget = MemoryBudget::new(8 << 20);
+    let (mut owner, mut app) = attachment(&budget);
+    let mut sink = app
+        .split_mut()
+        .1
+        .funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    record(&mut sink, &mut owner, &mut cx, SMALL_CHUNK, BULK_CHUNK);
+    for threshold in [4, 32, 128] {
+        for _ in 0..threshold {
+            record(&mut sink, &mut owner, &mut cx, BULK_CHUNK, BULK_CHUNK);
+        }
+        for _ in 0..2 {
+            record(&mut sink, &mut owner, &mut cx, LARGE_CHUNK, BULK_CHUNK);
+        }
+    }
+    for _ in 0..=128 {
+        record(&mut sink, &mut owner, &mut cx, BULK_CHUNK, BULK_CHUNK);
+    }
+    warm_tier(sink, &mut owner, BULK_CHUNK).await;
+    drop((owner, app));
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn slow_start_recovers_on_the_second_large_probe_round() {
+    if relay::remote_memory_tests::isolated("slow_start_recovers_on_the_second_large_probe_round") {
+        return;
+    }
+    let budget = MemoryBudget::new(8 << 20);
+    let (mut owner, mut app) = attachment(&budget);
+    let mut sink = app
+        .split_mut()
+        .1
+        .funded_download(budget.reserve(LOOKAHEAD_MEMORY).unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    prime(&mut sink, &mut owner, &mut cx, 0);
+    for n in [BULK_CHUNK / 2, BULK_CHUNK] {
+        record(&mut sink, &mut owner, &mut cx, LARGE_CHUNK, n);
+    }
+    for _ in 0..16 {
+        record(&mut sink, &mut owner, &mut cx, BULK_CHUNK, BULK_CHUNK);
+    }
+    record(&mut sink, &mut owner, &mut cx, BULK_CHUNK, BULK_CHUNK - 1);
+    owner.wire.pool.drain();
+    let busy = budget.reserve(budget.limit() - budget.used()).unwrap();
+    assert_eq!(
+        read_offer(&mut sink, &mut cx, BLOCK),
+        (SMALL_CHUNK, SMALL_CHUNK)
     );
+    assert!(owner.wire.needs_lookahead.load(Ordering::Acquire));
+    publish(&mut sink, &mut cx, SMALL_CHUNK);
+    assert_eq!(drain(&mut owner, 1), BLOCK[..SMALL_CHUNK]);
+    drop(busy);
+    for _ in 0..16 {
+        record(&mut sink, &mut owner, &mut cx, BULK_CHUNK, BULK_CHUNK);
+    }
+    let (offered, n) = read_offer(&mut sink, &mut cx, BLOCK);
+    assert_eq!(
+        (offered, n),
+        (LARGE_CHUNK, LARGE_CHUNK),
+        "second probe missing after 32 full reads"
+    );
+    publish(&mut sink, &mut cx, n);
+    assert_eq!(drain(&mut owner, 1), BLOCK);
+    for n in [1, 2, BULK_CHUNK] {
+        record(&mut sink, &mut owner, &mut cx, LARGE_CHUNK, n);
+    }
+    warm_tier(sink, &mut owner, LARGE_CHUNK).await;
+    drop((owner, app));
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -282,8 +359,8 @@ fn prime(
     cx: &mut Context<'_>,
     large: usize,
 ) {
-    for size in [SMALL_CHUNK, BULK_CHUNK, BULK_CHUNK]
-        .into_iter()
+    for size in std::iter::once(SMALL_CHUNK)
+        .chain([BULK_CHUNK; 4])
         .chain(std::iter::repeat_n(LARGE_CHUNK, large))
     {
         let (offer, n) = read_offer(sink, cx, BLOCK);
@@ -433,11 +510,34 @@ async fn large_relay_heap_lifecycle() {
         &mut sink,
         &mut owner,
         &mut Context::from_waker(Waker::noop()),
-        4,
+        1,
     );
-    let payload = vec![0x47; 3 * LARGE_CHUNK];
+    warm_tier(sink, &mut owner, LARGE_CHUNK).await;
+    drop((owner, app));
+    assert_eq!(budget.used(), 0);
+}
+
+async fn warm_tier(
+    mut sink: impl DownloadSink + Send + Unpin,
+    owner: &mut RemoteOwner,
+    size: usize,
+) {
+    owner.wire.pool.drain();
+    let baseline = owner.wire.budget.used();
+    let mut cx = Context::from_waker(Waker::noop());
+    // Three live payloads plus the next pending read, all funded at the selected width.
+    for _ in 0..4 {
+        assert_eq!(read_offer(&mut sink, &mut cx, BLOCK), (size, size));
+        publish(&mut sink, &mut cx, size);
+    }
+    assert_eq!(
+        owner.wire.budget.used() - baseline,
+        4 * (size + size_of::<Chunk>())
+    );
+    assert_eq!(drain(owner, SLOTS), BLOCK[..size].repeat(4));
+    let payload = vec![0x47; 3 * size];
     relay::remote_memory_tests::warm_download(sink, &payload, |eof| {
-        let data = drain(&mut owner, SLOTS);
+        let data = drain(owner, SLOTS);
         if eof {
             assert!(owner.shutdown_pending());
             owner.finish_shutdown(Ok(()));
@@ -445,6 +545,4 @@ async fn large_relay_heap_lifecycle() {
         data
     })
     .await;
-    drop((owner, app));
-    assert_eq!(budget.used(), 0);
 }

@@ -59,21 +59,26 @@ impl Wire {
     }
 }
 
+const PROBE_ROUNDS: u8 = 3;
+
 #[derive(Clone, Copy)]
 enum DownloadTier {
     Small,
-    Bulk,
-    BulkOnceFull,
-    ProbeLarge,
-    ProbeLast,
+    Bulk { full: u8, probes_left: u8 },
+    ProbeLarge { attempts_left: u8, probes_left: u8 },
     BulkCapped,
     Large,
 }
 
 impl DownloadTier {
+    const FIRST_BULK: Self = Self::Bulk {
+        full: 0,
+        probes_left: PROBE_ROUNDS,
+    };
+
     fn ring_limit(self) -> usize {
         match self {
-            Self::ProbeLarge | Self::ProbeLast | Self::Large => LARGE_SLOTS,
+            Self::ProbeLarge { .. } | Self::Large => LARGE_SLOTS,
             _ => SLOTS,
         }
     }
@@ -81,22 +86,51 @@ impl DownloadTier {
     fn allocate(self, pool: &RemoteChunkPool) -> Option<Box<Chunk>> {
         match self {
             Self::Small => pool.allocate(false),
-            Self::ProbeLarge | Self::ProbeLast | Self::Large => pool.allocate_large(),
+            Self::ProbeLarge { .. } | Self::Large => pool.allocate_large(),
             _ => pool.allocate(true),
         }
     }
 
     fn after_read(self, size: usize, len: usize) -> Self {
         match self {
-            Self::Small if len >= SMALL_CHUNK => Self::Bulk,
-            Self::Bulk if len >= BULK_CHUNK => Self::BulkOnceFull,
-            Self::BulkOnceFull if len >= BULK_CHUNK => Self::ProbeLarge,
-            Self::BulkOnceFull => Self::Bulk,
-            Self::ProbeLarge | Self::ProbeLast if size == LARGE_CHUNK && len > BULK_CHUNK => {
-                Self::Large
+            Self::Small if len >= SMALL_CHUNK => Self::FIRST_BULK,
+            Self::Bulk { full, probes_left } if size == BULK_CHUNK && len >= BULK_CHUNK => {
+                // Short records and borrowed lookahead say nothing about steady-state capacity.
+                let threshold = match PROBE_ROUNDS - probes_left {
+                    0 => 4,
+                    1 => 32,
+                    _ => 128,
+                };
+                let full = full + 1;
+                if full == threshold {
+                    Self::ProbeLarge {
+                        attempts_left: 2,
+                        probes_left: probes_left - 1,
+                    }
+                } else {
+                    Self::Bulk { full, probes_left }
+                }
             }
-            Self::ProbeLarge if size == LARGE_CHUNK => Self::ProbeLast,
-            Self::ProbeLast if size == LARGE_CHUNK => Self::BulkCapped,
+            Self::ProbeLarge {
+                attempts_left,
+                probes_left,
+            } if size == LARGE_CHUNK => {
+                if len > BULK_CHUNK {
+                    Self::Large
+                } else if attempts_left > 1 {
+                    Self::ProbeLarge {
+                        attempts_left: attempts_left - 1,
+                        probes_left,
+                    }
+                } else if probes_left > 0 {
+                    Self::Bulk {
+                        full: 0,
+                        probes_left,
+                    }
+                } else {
+                    Self::BulkCapped
+                }
+            }
             _ => self,
         }
     }
@@ -120,7 +154,7 @@ impl<'a> RemoteWriteHalf<'a> {
         assert!(matches!(prev, Lookahead::Closed));
         Download {
             tier: if self.tx.bulk {
-                DownloadTier::Bulk
+                DownloadTier::FIRST_BULK
             } else {
                 DownloadTier::Small
             },
@@ -182,9 +216,7 @@ impl DownloadSink for Download<'_> {
         let size = chunk.target();
         let offered = match self.tier {
             DownloadTier::Small => size.min(SMALL_CHUNK),
-            DownloadTier::Bulk | DownloadTier::BulkOnceFull | DownloadTier::BulkCapped => {
-                size.min(BULK_CHUNK)
-            }
+            DownloadTier::Bulk { .. } | DownloadTier::BulkCapped => size.min(BULK_CHUNK),
             _ => size,
         };
         let mut dst = ReadBuf::new(&mut chunk.bytes[..offered]);
