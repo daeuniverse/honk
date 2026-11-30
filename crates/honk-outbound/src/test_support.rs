@@ -1,6 +1,9 @@
 //! Fixtures shared by test suites of different modules. A suite's own
 //! helpers stay with that suite.
 
+#[cfg(feature = "rprx")]
+pub(crate) mod stream_frame;
+
 use crate::proxy::shadowsocks::{
     AeadCipher, CipherConf, ShadowsocksHandler, decrypt_chunks_in_place, hkdf_sha1_derive,
     seal_chunks_into,

@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use super::*;
 use crate::proxy::chain::native_udp_writer_handoff;
+use crate::proxy::packet::frame_storage;
 use crate::proxy::uot::{AddrDecoder, AddrFraming, Decoder, MAX_PACKET_SIZE};
 use crate::proxy::vless::cool;
 use crate::proxy::{AsyncReadWrite, FramePoison, MultiTargetTransport, PacketTransport};
@@ -15,46 +16,28 @@ struct VlessPacketWriter {
     stream: tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
     /// UoT request, sent in front of the first datagram.
     setup: Option<bytes::Bytes>,
+    scratch: Vec<u8>,
 }
 
-impl VlessPacketWriter {
-    /// A partially written frame cannot be resumed, so an interrupted write
-    /// poisons the stream. `observed` publishes the sending flow's first
-    /// request milestone once the frame is delivered; `admitted` is set when
-    /// the frame starts onto the wire.
-    async fn write_frame(
-        &mut self,
-        poison: &FramePoison,
-        frame: &[u8],
-        observed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let write = poison.begin(admitted)?;
-        let stream = &mut self.stream;
-        let write_all = async {
-            stream.write_all(frame).await?;
-            stream.flush().await
-        };
-        if observed {
-            crate::runtime::flow_observation::request_write(std::pin::pin!(write_all)).await?;
-        } else {
-            write_all.await?;
-        }
-        self.setup = None;
-        write.complete();
-        Ok(())
+async fn write_frame(
+    stream: &mut tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
+    poison: &FramePoison,
+    frame: &[u8],
+    observed: bool,
+    admitted: Option<&AtomicBool>,
+) -> std::io::Result<()> {
+    let write = poison.begin(admitted)?;
+    let write_all = async {
+        stream.write_all(frame).await?;
+        stream.flush().await
+    };
+    if observed {
+        crate::runtime::flow_observation::request_write(std::pin::pin!(write_all)).await?;
+    } else {
+        write_all.await?;
     }
-}
-
-async fn read_chunk(stream: &mut Reader, chunk: &mut [u8]) -> std::io::Result<usize> {
-    let size = stream.read(chunk).await?;
-    if size == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "VLESS packet stream closed",
-        ));
-    }
-    Ok(size)
+    write.complete();
+    Ok(())
 }
 
 /// Native command-UDP: one fixed target, bare `[u16 length][payload]` frames.
@@ -78,6 +61,7 @@ impl VlessConnectedTransport {
             writer: tokio::sync::Mutex::new(VlessPacketWriter {
                 stream: writer,
                 setup: None,
+                scratch: Vec::new(),
             }),
             poison: FramePoison::default(),
             target,
@@ -93,18 +77,24 @@ impl VlessConnectedTransport {
         if data.is_empty() || data.len() > MAX_NATIVE_PACKET_SIZE {
             return Err(crate::proxy::PacketRejection::InvalidSize.into());
         }
-        let packet = crate::proxy::uot::encode_packet(data, MAX_PACKET_SIZE)?;
         let mut writer = self.writer.lock().await;
+        let VlessPacketWriter {
+            stream, scratch, ..
+        } = &mut *writer;
+        let mut jumbo = Vec::new();
+        let packet = frame_storage(scratch, &mut jumbo, 2 + data.len());
+        packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        packet.extend_from_slice(data);
         if let Some(current) = current {
             let tls_handoff = self
                 .tls_handoff
                 .ok_or(crate::proxy::PacketRejection::Policy)?;
             return self
                 .poison
-                .write_checked(&mut writer.stream, &packet, None, tls_handoff, current)
+                .write_checked(stream, packet, None, tls_handoff, current)
                 .await;
         }
-        writer.write_frame(&self.poison, &packet, false, None).await
+        write_frame(stream, &self.poison, packet, false, None).await
     }
 }
 
@@ -141,14 +131,7 @@ impl PacketTransport for VlessConnectedTransport {
     async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let mut reader = self.reader.lock().await;
         let (stream, decoder) = &mut *reader;
-        loop {
-            if let Some(size) = decoder.next_packet(output)? {
-                return Ok((size, self.target));
-            }
-            let mut chunk = [0; 16 * 1024];
-            let size = read_chunk(stream, &mut chunk).await?;
-            decoder.push(&chunk[..size])?;
-        }
+        Ok((decoder.read_packet(stream, output).await?, self.target))
     }
 }
 
@@ -181,6 +164,7 @@ impl VlessUotTransport {
             writer: tokio::sync::Mutex::new(VlessPacketWriter {
                 stream: writer,
                 setup: Some(request),
+                scratch: Vec::new(),
             }),
             poison: FramePoison::default(),
             target,
@@ -200,31 +184,30 @@ impl VlessUotTransport {
         current: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> std::io::Result<()> {
         let mut writer = self.writer.lock().await;
-        let frame = AddrFraming::UOT_V1.encode(
-            writer.setup.as_deref().unwrap_or_default(),
-            target,
-            domain,
-            data,
-            MAX_PACKET_SIZE,
-        )?;
+        let VlessPacketWriter {
+            stream,
+            setup,
+            scratch,
+        } = &mut *writer;
+        let prefix = setup.as_deref().unwrap_or_default();
+        let size = AddrFraming::packet_len(target, domain, data, MAX_PACKET_SIZE)?;
+        let mut jumbo = Vec::new();
+        let frame = frame_storage(scratch, &mut jumbo, prefix.len() + size);
+        frame.extend_from_slice(prefix);
+        AddrFraming::UOT_V1.put_packet(frame, target, domain, data);
         if let Some(current) = current {
             let tls_handoff = self
                 .tls_handoff
                 .ok_or(crate::proxy::PacketRejection::Policy)?;
-            let write = self.poison.write_checked(
-                &mut writer.stream,
-                &frame,
-                admitted,
-                tls_handoff,
-                current,
-            );
+            let write = self
+                .poison
+                .write_checked(stream, frame, admitted, tls_handoff, current);
             crate::runtime::flow_observation::request_write(std::pin::pin!(write)).await?;
-            writer.setup = None;
-            return Ok(());
+        } else {
+            write_frame(stream, &self.poison, frame, confirmed, admitted).await?;
         }
-        writer
-            .write_frame(&self.poison, &frame, confirmed, admitted)
-            .await
+        *setup = None;
+        Ok(())
     }
 }
 
@@ -273,19 +256,9 @@ impl PacketTransport for VlessUotTransport {
     async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let mut reader = self.reader.lock().await;
         let (stream, decoder) = &mut *reader;
-        loop {
-            if let Some(frame) =
-                decoder.next_packet(output, self.target, self.target_domain.as_deref())?
-            {
-                match frame.packet {
-                    Some(packet) => return Ok(packet),
-                    None => continue,
-                }
-            }
-            let mut chunk = [0; 16 * 1024];
-            let size = read_chunk(stream, &mut chunk).await?;
-            decoder.push(&chunk[..size])?;
-        }
+        decoder
+            .read_packet(stream, output, self.target, self.target_domain.as_deref())
+            .await
     }
 }
 

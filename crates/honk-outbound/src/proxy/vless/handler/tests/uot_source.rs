@@ -77,6 +77,125 @@ async fn recv(transport: &VlessUotTransport) -> (Vec<u8>, SocketAddr) {
     (buffer, peer)
 }
 
+#[tokio::test]
+async fn recv_future_layout() {
+    let (transport, _peer) = uot_pair(A, None, &A_REQUEST);
+    let mut out = [0; 16];
+    let f = transport.recv_packet(&mut out);
+    let bytes = size_of_val(f.as_ref().get_ref());
+    eprintln!("VLESS_UOT_RECV_FUTURE_BYTES={bytes}");
+    assert!(
+        bytes < 320,
+        "UoT receive future retained a large buffer: {bytes}"
+    );
+}
+
+#[tokio::test]
+async fn idle_and_drained_decoder_residency() {
+    use crate::test_support::ALLOCATOR;
+    use stats_alloc::Region;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::uot_source::idle_and_drained_decoder_residency",
+    ) {
+        return;
+    }
+    let (idle, _peer) = uot_pair(A, None, &A_REQUEST);
+    let mut empty = [];
+    let mut pending = idle.recv_packet(&mut empty);
+    let region = Region::new(ALLOCATOR);
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    let delta = region.change();
+    assert_eq!(
+        (delta.allocations, delta.reallocations),
+        (0, 0),
+        "idle receive allocated decoder backing"
+    );
+    drop(pending);
+    let payload = vec![0x5a; u16::MAX as usize];
+    let mut wire = packet(&B_ADDR, 5302, &payload);
+    wire.extend(packet(&C_ADDR, 5303, b"tail"));
+    let (reader, reads) =
+        crate::test_support::stream_frame::observed_read(std::io::Cursor::new(wire));
+    let stream = tokio::io::join(reader, tokio::io::sink());
+    let t = VlessUotTransport::new(
+        Box::new(stream),
+        sock(A),
+        None,
+        bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
+    );
+    let mut output = vec![0; payload.len()];
+    let region = Region::new(ALLOCATOR);
+    assert_eq!(
+        t.recv_packet(&mut output).await.unwrap(),
+        (payload.len(), sock(B))
+    );
+    assert_eq!(output, payload);
+    let polls = reads.polls.load(Ordering::Relaxed);
+    assert_eq!(t.recv_packet(&mut output).await.unwrap(), (4, sock(C)));
+    assert_eq!(&output[..4], b"tail");
+    assert_eq!(
+        polls,
+        reads.polls.load(Ordering::Relaxed),
+        "tail was not retained with the jumbo"
+    );
+    let delta = region.change();
+    assert_eq!(
+        delta.bytes_allocated, delta.bytes_deallocated,
+        "drained jumbo retained its backing"
+    );
+}
+
+#[tokio::test]
+async fn warm_frame_io() {
+    use crate::test_support::stream_frame::measure;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::uot_source::warm_frame_io",
+    ) {
+        return;
+    }
+    let (t, mut peer) = uot_pair(A, Some("Exact.example"), &A_REQUEST);
+    let addr = domain_address("Exact.example");
+    for warm in [false, true] {
+        let (result, tx) =
+            measure(t.send_to(sock(B), Some("Exact.example"), b"dns", false, None)).await;
+        result.unwrap();
+        let frame = packet(&addr, 5302, b"dns");
+        let want = [if warm { &[] } else { A_REQUEST.as_slice() }, &frame].concat();
+        assert_eq!(read_exact(&mut peer, want.len()).await, want);
+        peer.write_all(&packet(&B_ADDR, 5302, b"ok")).await.unwrap();
+        let mut out = [0; 2];
+        let (got, rx) = measure(t.recv_packet(&mut out)).await;
+        assert_eq!(got.unwrap(), (2, sock(B)));
+        assert_eq!(out, *b"ok");
+        if warm {
+            assert_eq!(
+                (tx, rx),
+                ((0, 0), (0, 0)),
+                "warm UoT stream framing allocated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_datagram_waits_for_flush() {
+    let (stream, peer) = tokio::io::duplex(1);
+    let transport = VlessUotTransport::new(
+        Box::new(tokio::io::BufWriter::with_capacity(128, stream)),
+        sock(A),
+        None,
+        bytes::Bytes::from_static(&A_REQUEST),
+        Some(false),
+    );
+    let expected = [A_REQUEST.as_slice(), &packet(&A_ADDR, 5301, b"one")].concat();
+    crate::test_support::stream_frame::assert_flush(
+        transport.send_packet_confirmed(b"one"),
+        peer,
+        &expected,
+    )
+    .await;
+}
 /// The request names the first destination once; every datagram, first or
 /// later, to any destination, carries its own address.
 #[tokio::test]

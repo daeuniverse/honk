@@ -97,6 +97,20 @@ impl AddrFraming {
         data: &[u8],
         max_payload: usize,
     ) -> io::Result<BytesMut> {
+        let len = Self::packet_len(target, target_domain, data, max_payload)?;
+        let mut frame = BytesMut::with_capacity(headroom + prefix.len() + len);
+        frame.put_bytes(0, headroom);
+        frame.extend_from_slice(prefix);
+        self.put_packet(&mut frame, target, target_domain, data);
+        Ok(frame)
+    }
+
+    pub(super) fn packet_len(
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+        max_payload: usize,
+    ) -> io::Result<usize> {
         validate_packet_len(data, max_payload)?;
         if target_domain
             .is_some_and(|domain| domain.is_empty() || domain.len() > usize::from(u8::MAX))
@@ -106,35 +120,40 @@ impl AddrFraming {
                 "proxy target domain must contain 1..=255 bytes",
             ));
         }
-        let scheme = self.0;
         let address_len = match (target_domain, target) {
             (Some(domain), _) => 1 + domain.len(),
             (None, SocketAddr::V4(_)) => 4,
             (None, SocketAddr::V6(_)) => 16,
         };
-        let mut frame =
-            BytesMut::with_capacity(headroom + prefix.len() + 1 + address_len + 2 + 2 + data.len());
-        frame.put_bytes(0, headroom);
-        frame.extend_from_slice(prefix);
+        Ok(1 + address_len + 2 + 2 + data.len())
+    }
+
+    pub(super) fn put_packet(
+        self,
+        frame: &mut impl BufMut,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+    ) {
+        let scheme = self.0;
         match (target_domain, target) {
             (Some(domain), _) => {
                 frame.put_u8(scheme.domain);
                 frame.put_u8(domain.len() as u8);
-                frame.extend_from_slice(domain.as_bytes());
+                frame.put_slice(domain.as_bytes());
             }
             (None, SocketAddr::V4(target)) => {
                 frame.put_u8(scheme.ipv4);
-                frame.extend_from_slice(&target.ip().octets());
+                frame.put_slice(&target.ip().octets());
             }
             (None, SocketAddr::V6(target)) => {
                 frame.put_u8(scheme.ipv6);
-                frame.extend_from_slice(&target.ip().octets());
+                frame.put_slice(&target.ip().octets());
             }
         }
         frame.put_u16(target.port());
         frame.put_u16(data.len() as u16);
-        frame.extend_from_slice(data);
-        Ok(frame)
+        frame.put_slice(data);
     }
 
     /// Real peer of a validated frame whose bytes up to the payload are
@@ -207,7 +226,7 @@ pub(crate) fn request(
     Ok(Bytes::from(request))
 }
 
-#[cfg(any(feature = "rprx", test))]
+#[cfg(test)]
 pub(crate) fn encode_packet(data: &[u8], max_payload: usize) -> io::Result<Bytes> {
     validate_packet_len(data, max_payload)?;
     let mut frame = BytesMut::with_capacity(2 + data.len());
@@ -259,6 +278,52 @@ pub(crate) fn copy_frame(
     Ok(payload_len)
 }
 
+#[cfg(feature = "rprx")]
+async fn refill(
+    buffered: &mut BytesMut,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    max: usize,
+) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let n = max.saturating_sub(buffered.len()).min(16 * 1024);
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UoT stream frame exceeds buffer limit",
+        ));
+    }
+    let got = if buffered.is_empty() && !buffered.try_reclaim(1) {
+        // Don't allocate for a reader parked before its first frame. This byte is framing, never payload.
+        let mut first = [0];
+        let got = stream.read(&mut first).await?;
+        if got != 0 {
+            buffered.reserve(1024.min(n));
+            buffered.put_u8(first[0]);
+        }
+        got
+    } else {
+        if buffered.capacity() == buffered.len() {
+            buffered.reserve(n.min(buffered.len().max(1024)));
+        }
+        stream.read_buf(&mut (&mut *buffered).limit(n)).await?
+    };
+    if got == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "VLESS packet stream closed",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "rprx")]
+fn release_drained_jumbo(buf: &mut BytesMut) {
+    // advance() can hide a large allocation behind a small visible capacity.
+    if buf.is_empty() && buf.try_reclaim(super::packet::RETAINED_FRAME_BYTES + 1) {
+        *buf = BytesMut::new();
+    }
+}
+
 #[cfg(any(feature = "rprx", test))]
 #[derive(Default)]
 pub(crate) struct Decoder {
@@ -267,6 +332,22 @@ pub(crate) struct Decoder {
 
 #[cfg(any(feature = "rprx", test))]
 impl Decoder {
+    #[cfg(feature = "rprx")]
+    pub(super) async fn read_packet(
+        &mut self,
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        output: &mut [u8],
+    ) -> io::Result<usize> {
+        loop {
+            if let Some(size) = self.next_packet(output)? {
+                release_drained_jumbo(&mut self.buffered);
+                return Ok(size);
+            }
+            refill(&mut self.buffered, stream, MAX_BUFFERED_BYTES).await?;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn push(&mut self, data: &[u8]) -> io::Result<()> {
         if self.buffered.len().saturating_add(data.len()) > MAX_BUFFERED_BYTES {
             return Err(io::Error::new(
@@ -310,6 +391,26 @@ impl AddrDecoder {
         }
     }
 
+    #[cfg(feature = "rprx")]
+    pub(super) async fn read_packet(
+        &mut self,
+        stream: &mut (impl tokio::io::AsyncRead + Unpin),
+        output: &mut [u8],
+        target: SocketAddr,
+        domain: Option<&str>,
+    ) -> io::Result<(usize, SocketAddr)> {
+        loop {
+            if let Some(frame) = self.next_packet(output, target, domain)? {
+                release_drained_jumbo(&mut self.buffered);
+                if let Some(packet) = frame.packet {
+                    return Ok(packet);
+                }
+            } else {
+                refill(&mut self.buffered, stream, MAX_ADDR_BUFFERED_BYTES).await?;
+            }
+        }
+    }
+
     pub(crate) fn push(&mut self, data: &[u8]) -> io::Result<()> {
         if self.buffered.len().saturating_add(data.len()) > MAX_ADDR_BUFFERED_BYTES {
             return Err(io::Error::new(
@@ -335,6 +436,84 @@ impl AddrDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rprx")]
+    #[tokio::test]
+    async fn refill_targets_decoder_backing() {
+        use crate::test_support::stream_frame::observed_read;
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut native = Decoder {
+            buffered: BytesMut::with_capacity(1024),
+        };
+        let dst = native.buffered.as_ptr() as usize;
+        let (mut reader, reads) = observed_read(b"\0\x03dns".as_slice());
+        let mut out = [0; 3];
+        assert_eq!(native.read_packet(&mut reader, &mut out).await.unwrap(), 3);
+        assert_eq!(out, *b"dns");
+        assert_eq!(
+            reads.last_dst.load(Relaxed),
+            dst,
+            "native refill copied through scratch"
+        );
+        let mut addressed = AddrDecoder {
+            buffered: BytesMut::with_capacity(1024),
+            framing: AddrFraming::UOT_V1,
+        };
+        let dst = addressed.buffered.as_ptr() as usize;
+        let (mut reader, reads) = observed_read(b"\0\xc0\0\x02\x07\0\x35\0\x03udp".as_slice());
+        let peer = "192.0.2.7:53".parse().unwrap();
+        assert_eq!(
+            addressed
+                .read_packet(&mut reader, &mut out, peer, None)
+                .await
+                .unwrap(),
+            (3, peer)
+        );
+        assert_eq!(out, *b"udp");
+        assert_eq!(
+            reads.last_dst.load(Relaxed),
+            dst,
+            "addressed refill copied through scratch"
+        );
+    }
+
+    #[cfg(feature = "rprx")]
+    #[tokio::test]
+    async fn missing_frame_distinguishes_eof_from_no_space() {
+        for input in [b"".as_slice(), &[0], &[0, 2, 1]] {
+            let mut reader = input;
+            assert_eq!(
+                Decoder::default()
+                    .read_packet(&mut reader, &mut [0; 8])
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        let peer = "192.0.2.10:80".parse().unwrap();
+        for input in [b"".as_slice(), &[0, 1], &[0, 1, 2, 3, 4, 0, 80, 0, 2, 1]] {
+            let mut reader = input;
+            assert_eq!(
+                AddrDecoder::new(AddrFraming::UOT_V1)
+                    .read_packet(&mut reader, &mut [0; 8], peer, None)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        let mut partial = BytesMut::from(&[0][..]);
+        let mut reader = b"abc".as_slice();
+        assert_eq!(
+            refill(&mut partial, &mut reader, 1)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(reader, b"abc");
+    }
 
     #[test]
     fn request_rejects_overlong_domain() {

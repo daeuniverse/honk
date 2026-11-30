@@ -275,6 +275,28 @@ pub(crate) async fn send_with_admission_check(
     .await
 }
 
+#[cfg(feature = "rprx")]
+pub(super) const RETAINED_FRAME_BYTES: usize = 8 * 1024;
+
+/// A jumbo belongs to this send, not to the idle association (including after cancellation).
+#[cfg(feature = "rprx")]
+pub(super) fn frame_storage<'a>(
+    retained: &'a mut Vec<u8>,
+    jumbo: &'a mut Vec<u8>,
+    size: usize,
+) -> &'a mut Vec<u8> {
+    let (buf, capacity) = if size <= RETAINED_FRAME_BYTES {
+        (retained, size.next_power_of_two())
+    } else {
+        (jumbo, size)
+    };
+    buf.clear();
+    if buf.capacity() < size {
+        buf.reserve_exact(capacity);
+    }
+    buf
+}
+
 /// Poison flag of a reliable stream that carries every destination's frames.
 ///
 /// A write cancelled or failed partway leaves a partial frame, so the flag

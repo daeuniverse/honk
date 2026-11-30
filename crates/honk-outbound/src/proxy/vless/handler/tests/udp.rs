@@ -1,5 +1,72 @@
 use super::*;
 
+#[tokio::test]
+async fn recv_future_layout() {
+    let (stream, _peer) = tokio::io::duplex(128);
+    let transport = VlessConnectedTransport::new(
+        Box::new(stream),
+        "192.0.2.7:53".parse().unwrap(),
+        Some(false),
+    );
+    let mut out = [0; 16];
+    let f = transport.recv_packet(&mut out);
+    let bytes = size_of_val(f.as_ref().get_ref());
+    eprintln!("VLESS_NATIVE_RECV_FUTURE_BYTES={bytes}");
+    assert!(
+        bytes < 320,
+        "native receive future retained a large buffer: {bytes}"
+    );
+}
+
+#[tokio::test]
+async fn warm_frame_io() {
+    use crate::test_support::stream_frame::measure;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::udp::warm_frame_io",
+    ) {
+        return;
+    }
+    let (stream, mut peer) = tokio::io::duplex(512);
+    let target = "192.0.2.7:53".parse().unwrap();
+    let transport = VlessConnectedTransport::new(Box::new(stream), target, Some(false));
+    for warm in [false, true] {
+        let (result, tx) = measure(transport.send_packet_confirmed(b"query")).await;
+        result.unwrap();
+        let mut wire = [0; 7];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert_eq!(wire, *b"\0\x05query");
+        peer.write_all(b"\0\x03dns").await.unwrap();
+        let mut out = [0; 3];
+        let (got, rx) = measure(transport.recv_packet(&mut out)).await;
+        assert_eq!(got.unwrap(), (3, target));
+        assert_eq!(out, *b"dns");
+        if warm {
+            assert_eq!(
+                (tx, rx),
+                ((0, 0), (0, 0)),
+                "warm native stream framing allocated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_datagram_waits_for_flush() {
+    let (stream, peer) = tokio::io::duplex(1);
+    let writer = tokio::io::BufWriter::with_capacity(128, stream);
+    let transport = VlessConnectedTransport::new(
+        Box::new(writer),
+        "192.0.2.7:53".parse().unwrap(),
+        Some(false),
+    );
+    crate::test_support::stream_frame::assert_flush(
+        transport.send_packet_confirmed(b"dns"),
+        peer,
+        b"\0\x03dns",
+    )
+    .await;
+}
+
 /// Real servers piggyback the response header on the target's first
 /// downstream bytes: dial must return without it, and the header must
 /// not leak into the relayed stream.
