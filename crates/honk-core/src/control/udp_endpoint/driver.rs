@@ -825,6 +825,19 @@ async fn send_followers(
     ))
 }
 
+// A stale timer wake is not a receive timeout. Keep the competing I/O future alive during rearm.
+pub(super) async fn reply_idle_elapsed(
+    mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    last: tokio::time::Instant,
+) {
+    timer.as_mut().await;
+    let due = last + REPLY_IDLE_TIMEOUT;
+    if due > tokio::time::Instant::now() {
+        timer.as_mut().reset(due);
+        timer.await;
+    }
+}
+
 async fn send_source_followers(
     endpoint: Arc<UdpEndpoint>,
     mut queue_rx: mpsc::Receiver<QueuedDatagram>,
@@ -833,7 +846,8 @@ async fn send_source_followers(
     mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
+    let mut last_reply = tokio::time::Instant::now();
+    let reply_idle_timeout = tokio::time::sleep_until(last_reply + REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
         tokio::select! {
@@ -862,12 +876,16 @@ async fn send_source_followers(
             }
             changed = endpoint.wait_for_reply_after(reply_epoch) => {
                 reply_epoch = changed;
-                reply_idle_timeout
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+                last_reply = tokio::time::Instant::now();
             }
-            _ = reply_idle_timeout.as_mut() => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+            _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_reply) => {
+                let current = endpoint.reply_epoch.load(Ordering::Acquire);
+                if current == reply_epoch {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+                }
+                // A delivered reply may have raced the timer while this view waited on an uplink.
+                reply_epoch = current;
+                last_reply = tokio::time::Instant::now();
             }
         }
     }

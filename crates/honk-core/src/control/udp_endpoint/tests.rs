@@ -261,8 +261,15 @@ enum DriverSendAction {
 #[derive(Debug)]
 enum DriverReceiveAction {
     Pending,
+    AfterSignal {
+        source: oneshot::Receiver<SocketAddr>,
+        received: oneshot::Sender<()>,
+    },
     Error,
-    Packet { data: Vec<u8>, source: SocketAddr },
+    Packet {
+        data: Vec<u8>,
+        source: SocketAddr,
+    },
     WaitThenError(Arc<tokio::sync::Notify>),
 }
 
@@ -393,6 +400,11 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
         match action {
             DriverReceiveAction::Pending => {
                 std::future::pending::<io::Result<(usize, SocketAddr)>>().await
+            }
+            DriverReceiveAction::AfterSignal { source, received } => {
+                let from = source.await.unwrap();
+                received.send(()).unwrap();
+                Ok((0, from))
             }
             DriverReceiveAction::Error => Err(io::Error::other("scripted UDP receive failure")),
             DriverReceiveAction::Packet { data, source } => {
@@ -2945,7 +2957,13 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("idle fixture must initialize"),
     };
-    let transport = Arc::new(ScriptedPacketTransport::new(relay, [DriverSendAction::Ok]));
+    let (release, source) = oneshot::channel();
+    let (received, seen) = oneshot::channel();
+    let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
+        relay,
+        [DriverSendAction::Ok],
+        [DriverReceiveAction::AfterSignal { source, received }],
+    ));
     let endpoint = driver_test_endpoint(transport, relay);
     endpoint.set_tracker(uuid::Uuid::from_u128(1));
     let queue_rx = lease.take_queue_receiver().unwrap();
@@ -2968,9 +2986,23 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
     drop(lease);
     driver.wait_first_ack().await.unwrap();
     tokio::task::yield_now().await;
-    tokio::time::advance(REPLY_IDLE_TIMEOUT).await;
+    tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    release.send(make_addr("192.0.2.9", 9876)).unwrap();
+    seen.await.unwrap();
+    tokio::time::advance(REPLY_IDLE_TIMEOUT - Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        matches!(removed_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "stale timer retired a private flow after a filtered reply"
+    );
+    tokio::time::advance(Duration::from_millis(12)).await;
     assert_eq!(
-        recv_and_ack(&pool, &mut removed_rx).await,
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            recv_and_ack(&pool, &mut removed_rx)
+        )
+        .await
+        .unwrap(),
         Some(EndpointRemoval {
             scope: ScopeId::HOST,
             packet_lineage: None,

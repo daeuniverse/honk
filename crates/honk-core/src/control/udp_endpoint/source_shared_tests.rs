@@ -36,6 +36,7 @@ struct MemoryTransport {
     live: Arc<AtomicUsize>,
     sent: Mutex<Vec<Sent>>,
     fixed_target_sends: AtomicUsize,
+    received_packets: AtomicUsize,
     first_send_credit: Semaphore,
     fail_send: AtomicBool,
     stall_before_admission: AtomicBool,
@@ -54,6 +55,7 @@ impl MemoryTransport {
             live: Arc::clone(live),
             sent: Mutex::new(Vec::new()),
             fixed_target_sends: AtomicUsize::new(0),
+            received_packets: AtomicUsize::new(0),
             first_send_credit: Semaphore::new(1),
             fail_send: AtomicBool::new(false),
             stall_before_admission: AtomicBool::new(false),
@@ -132,6 +134,7 @@ impl PacketTransport for MemoryTransport {
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let reply = self.replies.lock().await.recv().await;
         let (data, peer) = reply.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))??;
+        self.received_packets.fetch_add(1, Ordering::Relaxed);
         buf[..data.len()].copy_from_slice(&data);
         Ok((data.len(), peer))
     }
@@ -483,6 +486,101 @@ impl Fixture {
         self.generation.shutdown().await;
         assert!(!self.generation.tasks_failed());
         assert_eq!(self.live.load(Ordering::SeqCst), 0, "transport leaked");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_deadlines_are_local_to_each_source_view() {
+    let f = Fixture::new(false, 4).await;
+    let a = f.flow(0, b"a").await;
+    let b = f.flow(1, b"b").await;
+    let t = f.transport();
+    let mapped = |i| f.pool.get(ScopeId::HOST, f.client(), f.target(i)).is_some();
+    tokio::time::advance(Duration::from_secs(119)).await;
+    t.reply(f.target(0), b"alive");
+    f.wait_until("first view delivered", || a.has_reply()).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(1010)).await;
+    f.wait_until("silent sibling expiry", || !mapped(1)).await;
+    assert!(mapped(0) && !b.has_reply());
+    // Keep only the carrier alive; this reply does not belong to view A.
+    tokio::time::advance(Duration::from_secs(117)).await;
+    t.reply(f.target(2), b"foreign");
+    f.wait_until("foreign reply", || {
+        t.received_packets.load(Ordering::Relaxed) == 2
+    })
+    .await;
+    assert!(mapped(0));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    f.wait_until("active view expiry", || !mapped(0)).await;
+    assert_eq!(a.byte_counters().1.load(Ordering::Relaxed), 5);
+    drop((t, a, b));
+    f.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn carrier_idle_renews_for_delivered_and_observed_but_not_dropped() {
+    for mode in ["delivered", "observed", "drop"] {
+        let f = Fixture::new(false, 4).await;
+        let dst = f.target(0);
+        let client = f.client();
+        let mut lease = f.reserve(client, dst, b"first");
+        let attachment = f.attach(client, dst, None).await;
+        let endpoint = Arc::new(UdpEndpoint::new_source_scored(
+            attachment,
+            dst,
+            None,
+            Arc::new(
+                f.pool
+                    .create_reply_socket(lease.scope(), dst, None)
+                    .unwrap(),
+            ),
+            f.stats
+                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+            f.node.id,
+            f.family,
+            None,
+        ));
+        assert!(lease.commit_ready(endpoint.clone()));
+        drop(lease);
+        endpoint.send_packet(b"start", true).await.unwrap();
+        tokio::task::yield_now().await;
+        let t = f.transport();
+        tokio::time::advance(Duration::from_secs(119)).await;
+        t.reply(
+            match mode {
+                "delivered" => dst,
+                "observed" => "127.0.0.1:1".parse().unwrap(),
+                _ => "[::1]:1".parse().unwrap(),
+            },
+            b"r",
+        );
+        f.wait_until("carrier received", || {
+            t.received_packets.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        if mode == "delivered" {
+            f.wait_until("bound delivery", || endpoint.has_reply())
+                .await;
+        } else {
+            assert!(!endpoint.has_reply());
+        }
+        tokio::time::advance(Duration::from_millis(1010)).await;
+        tokio::task::yield_now().await;
+        if mode != "drop" {
+            assert_eq!(
+                f.pool.sources.len(),
+                1,
+                "old timer retired a renewed carrier"
+            );
+            tokio::time::advance(Duration::from_millis(118_000)).await;
+            assert_eq!(f.pool.sources.len(), 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        f.wait_until("carrier idle removal", || f.pool.sources.is_empty())
+            .await;
+        drop((t, endpoint));
+        f.shutdown().await;
     }
 }
 

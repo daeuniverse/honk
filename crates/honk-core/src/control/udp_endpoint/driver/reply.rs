@@ -30,13 +30,11 @@ pub(super) async fn receive_loop(
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
-        reply_idle_timeout
-            .as_mut()
-            .reset(tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT);
+        let last_wait_start = tokio::time::Instant::now();
         let received = tokio::select! {
             biased;
             packet = transport.recv_packet(&mut buf) => Some(packet),
-            _ = reply_idle_timeout.as_mut() => None,
+            _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_wait_start) => None,
         };
         let (n, source) = match received {
             Some(Ok(packet)) => packet,
