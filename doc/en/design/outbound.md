@@ -1066,13 +1066,23 @@ competing quic-go datagram reader that deterministically consumes the first Hyst
 
 Hysteria2 follows sing-quic's lazy TCP setup. Dial returns after opening the bi stream. The first write merges the request and payload, and the first read validates and strips the response, saving one RTT.
 
-`salamander.rs` implements self-contained Salamander obfuscation: it prefixes
-each wire datagram with an 8-byte random salt and XORs the payload with repeated
+`salamander.rs` together with `salamander/cipher.rs` and `salamander/linux.rs`
+implements self-contained Salamander obfuscation and batch UDP I/O: `cipher.rs`
+precomputes the BLAKE2b-256 password prefix state, prefixes each wire datagram
+with an 8-byte random salt, and XORs the payload in 32-byte chunks with repeated
 `BLAKE2b-256(password || salt)`. Client-side port hopping
-(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port from
-the first send onward.
+(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port
+per outbound batch from the first send onward (with no hop mutex when disabled).
 The server must DNAT the range to its listener. Receive metadata rewrites the
-reply source port to the nominal remote port so QUIC sees one stable peer.
+reply source port to the nominal remote port so QUIC sees one stable peer. On
+Linux, `salamander/linux.rs` reuses `quinn::udp::UdpSocketState` (initialized on
+a temporary probe socket so the traffic socket keeps its original fragmentation
+and mark options) for `recvmmsg` receives and GSO `sendmsg` batches capped at
+both 16 segments and 65,507 wire bytes, latching down to single-packet I/O with
+a warning on runtime GSO or `recvmmsg` failure. Shared `quic/defrag.rs` writes
+reassembled payloads directly into the caller's receive buffer, keeping
+single-fragment `Bytes` zero-copy while copying multi-fragment entries into
+compact owned buffers so shared receive slabs never bypass the per-session cap.
 
 A 1.25 MiB quinn window limits streams to ~12.5MB/s per 100ms RTT. The
 connection window also budgets memory; slow consumers buffer ~3× it. It starts

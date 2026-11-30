@@ -23,10 +23,13 @@
 //!   `[session u32 BE][packet u16 BE][frag u8][frag_total u8][vstring addr][data]`,
 //!   fragmented at the datagram MTU (every fragment repeats the full header),
 //!   max payload 4096 bytes. Sessions are client-allocated `u32` ids.
-//! - **Salamander obfuscation** (`salamander.go`): when `hy2_obfs` is set,
+//! - **Salamander obfuscation & port hopping** (`salamander.go`; implemented in
+//!   `salamander.rs`, `salamander/{cipher,linux}.rs`): when `hy2_obfs` is set,
 //!   every UDP datagram on the wire gets an 8-byte random salt prefix and the
 //!   payload XORed with `BLAKE2b-256(password ++ salt)` repeated. Implemented
-//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`).
+//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`) that also applies
+//!   per-batch port hopping and Linux GSO `sendmsg`/`recvmmsg` batching with
+//!   automatic single-packet fallback.
 //! - **Congestion control**: without bandwidth hints the connection runs BBR
 //!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
 //!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in

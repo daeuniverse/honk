@@ -148,7 +148,7 @@ conn 窗口同时是每连接内存预算，因此慢消费者最多缓冲约 3 
 
 默认发送 MTU 从 1200 字节开始，可通过路径 MTU 发现增大。显式设置 `mtu` 会同时指定初始 UDP 载荷大小和探测上限。将 `quic_disable_mtu_discovery` 设为 `true` 后，客户端停止发送路径 MTU 探测包。
 
-大于 1252 时在支持的 socket 上启用 GSO。`HONK_QUIC_GSO=0` 强制关闭 GSO。
+大于 1252 时在常规 socket 上启用 GSO；在 Linux 上也对 Hysteria2 混淆和跳端口 socket 启用 GSO（受最多 16 个 segment 和 65,507 字节 UDP 批量上限双重限制，不支持时自动回退为单包发送）。`HONK_QUIC_GSO=0` 强制关闭 GSO。
 
 分享链接里格式错误或超出范围的 `mtu` 会被忽略，不会使链接被拒绝。
 
