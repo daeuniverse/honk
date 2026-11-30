@@ -243,6 +243,10 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
         let slow = Arc::clone(&endpoints.shared.udp_slots)
             .try_acquire_many_owned(endpoints.shared.udp_slots.available_permits() as u32)
             .unwrap();
+        let work = endpoints
+            .sender
+            .try_reserve_many(INGRESS_CAPACITY)
+            .expect("saturate the shared TCP/DNS Work queue");
         let before_clones = FundedDatagram::clone_count();
         let ready = receive(&packet[..length]);
         assert_eq!(
@@ -255,6 +259,8 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
             "Ready zero-length UDP needs no slow permit"
         );
         assert!(ready.taken_over, "Ready enqueue owns zero-length UDP");
+        assert_eq!(endpoints.sender.capacity(), 0);
+        drop(work);
         assert_eq!(upstream.recv_from(&mut bytes).await.unwrap().0, 0);
         let mut aggregate = [0; 128];
         let split_len =
@@ -363,6 +369,68 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
     })
     .await
     .expect("qualification fixture must join real UDP owners");
+}
+
+#[tokio::test]
+async fn close_fences_an_already_observed_ready_udp_shard() {
+    let budget = MemoryBudget::new(32 << 20);
+    let (scope, scoped) = scope(&budget);
+    let (plane, _) = local_plane().await;
+    let (ep, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scoped)], 1)
+        .await
+        .unwrap();
+    let owner = tokio::spawn(owner.run());
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = peer.local_addr().unwrap();
+    let client = "192.0.2.8:40404".parse().unwrap();
+    let mut buf = [0; 128];
+    let n = wire::udp::emit_packet(&mut buf, client, dst, b"before").unwrap();
+    ep.receive(scope.scope(), &buf[..n], Instant::now())
+        .unwrap();
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..n], b"before");
+    let pool = &ep.shared.udp_pool;
+    let epoch = pool.initialization_epoch();
+    let guard = pool.bound_packet(scope.scope(), client, dst, None);
+    assert!(guard.ready_for_data());
+    std::thread::scope(|threads| {
+        let closer = threads.spawn(|| ep.close());
+        let until = Instant::now() + Duration::from_secs(3);
+        while pool.initialization_epoch_is(epoch) {
+            assert!(
+                Instant::now() < until,
+                "close did not fence packet admission"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!closer.is_finished());
+        assert!(
+            matches!(
+                guard.enqueue(
+                    DatagramPayload::Borrowed(b"late"),
+                    None,
+                    super::super::super::udp_endpoint::queue_now(),
+                    &ep.shared.stats,
+                    None,
+                    None
+                ),
+                Ok((EndpointReservation::QueueClosed, false))
+            ),
+            "closed Ready guard published a late packet"
+        );
+        closer.join().unwrap();
+    });
+    ep.shutdown().await.unwrap();
+    owner.await.unwrap().unwrap();
+    assert_eq!(
+        peer.try_recv_from(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop((scope, ep));
+    assert_eq!(budget.used(), 0);
 }
 
 #[tokio::test]

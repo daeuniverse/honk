@@ -224,6 +224,7 @@ impl Shared {
 
     fn close(&self) {
         self.admission.store(CLOSING, Ordering::Release);
+        self.udp_pool.close_packet_admission();
         self.shutdown.request();
         for scope in self.scopes.iter() {
             scope.shutdown(true);
@@ -1153,25 +1154,32 @@ impl PacketEndpoints {
         if auxiliary.is_some_and(|binding| !binding.is_active()) {
             return Ok((false, false));
         }
-        let permit = self.sender.try_reserve().map_err(|_| {
-            io::Error::new(io::ErrorKind::WouldBlock, "packet ingress queue is full")
-        })?;
-        let bytes = make(&self.shared.budget).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::WouldBlock, "packet ingress memory capacity")
-        })?;
+        let reserve_work = || {
+            self.sender.try_reserve().map_err(|_| {
+                io::Error::new(io::ErrorKind::WouldBlock, "packet ingress queue is full")
+            })
+        };
+        let fund = || {
+            make(&self.shared.budget).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "packet ingress memory capacity")
+            })
+        };
         if destination.port() != 53 {
             let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
             let pool = &self.shared.udp_pool;
+            let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
+            let _cold_work = if bound.ready_for_data() {
+                None
+            } else {
+                Some(reserve_work()?)
+            };
+            let bytes = fund()?;
             let now = super::udp_endpoint::queue_now();
-            let payload = match pool.enqueue_bound_payload_at(
-                scope.scope(),
-                source,
-                destination,
+            let payload = match bound.enqueue(
                 DatagramPayload::Funded(bytes),
                 None,
                 now,
                 &self.shared.stats,
-                packet_lineage,
                 None,
                 auxiliary,
             ) {
@@ -1194,18 +1202,16 @@ impl PacketEndpoints {
                 return Ok((false, false));
             };
             let epoch = pool.initialization_epoch();
-            let payload = match pool.enqueue_bound_payload_at(
-                scope.scope(),
-                source,
-                destination,
-                payload,
-                None,
-                now,
-                &self.shared.stats,
-                packet_lineage,
-                Some(epoch),
-                auxiliary,
-            ) {
+            let payload = match pool
+                .bound_packet(scope.scope(), source, destination, packet_lineage)
+                .enqueue(
+                    payload,
+                    None,
+                    now,
+                    &self.shared.stats,
+                    Some(epoch),
+                    auxiliary,
+                ) {
                 Ok((reservation, ready)) => {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((ready && enqueued, enqueued));
@@ -1243,6 +1249,8 @@ impl PacketEndpoints {
                 _ => Ok((false, false)),
             };
         }
+        let permit = reserve_work()?;
+        let bytes = fund()?;
         let source_work = match packet_source {
             Some(source) => source.hold(scope)?,
             None => scope.hold_udp_source(source)?,
@@ -2259,20 +2267,19 @@ impl EndpointRuntime {
             );
             packet_routing = Some(snapshot);
         }
-        let payload = match pool.enqueue_bound_payload_at(
-            scope,
-            source,
-            destination,
-            DatagramPayload::Funded(bytes),
-            raw_route.as_ref().map(RawDnsRoute::as_ref),
-            super::udp_endpoint::queue_now(),
-            &self.plane.stats,
-            packet_source
-                .and_then(SourceWork::optional_context)
-                .map(|source| source.lineage),
-            None,
-            auxiliary.as_ref(),
-        ) {
+        let lineage = packet_source
+            .and_then(SourceWork::optional_context)
+            .map(|source| source.lineage);
+        let payload = match pool
+            .bound_packet(scope, source, destination, lineage)
+            .enqueue(
+                DatagramPayload::Funded(bytes),
+                raw_route.as_ref().map(RawDnsRoute::as_ref),
+                super::udp_endpoint::queue_now(),
+                &self.plane.stats,
+                None,
+                auxiliary.as_ref(),
+            ) {
             Ok(_) => {
                 #[cfg(feature = "native-api")]
                 if let Some(mut observation) = packet_observation.take() {

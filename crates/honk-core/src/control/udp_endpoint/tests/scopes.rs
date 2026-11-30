@@ -294,17 +294,19 @@ async fn host_lineage_fences_followers_tracker_close_and_retirement() {
     let mut queue_a = a.take_queue_receiver().unwrap();
     let mut queue_b = b.take_queue_receiver().unwrap();
     assert!(matches!(
-        pool.enqueue_bound_payload_at(
+        pool.bound_packet(
             scope.scope(),
             client,
             target,
+            Some(changed.context().lineage)
+        )
+        .enqueue(
             DatagramPayload::Borrowed(b"follower"),
             None,
             queue_now(),
             &stats,
-            Some(changed.context().lineage),
             Some(pool.initialization_epoch()),
-            None,
+            None
         ),
         Ok((EndpointReservation::Enqueued, false))
     ));
