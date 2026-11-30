@@ -6,7 +6,7 @@ use honk_config::node::Node;
 use sha2::{Digest, Sha224};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use super::addr;
@@ -205,18 +205,15 @@ impl TrojanHandler {
         header.extend_from_slice(CRLF);
         super::transport::write_request(&mut control, &header).await?;
 
-        let (rd, wr) = tokio::io::split(control);
         let exit = super::chain::UDP_EXIT_HOP.try_with(|exit| *exit).ok();
-        Ok(Arc::new(TrojanUdpTransport {
-            writer: tokio::sync::Mutex::new(wr),
-            poison: super::FramePoison::default(),
-            reader: tokio::sync::Mutex::new(rd),
+        Ok(Arc::new(TrojanUdpTransport::new(
+            control,
             addr_header,
-            domain: target_domain.map(Box::from),
-            relay_addr: target,
-            tls_handoff: exit.map(|exit| exit.tls_handoff).or(native_tls_handoff),
+            target,
+            target_domain,
             exit,
-        }))
+            exit.map(|hop| hop.tls_handoff).or(native_tls_handoff),
+        )))
     }
 }
 
@@ -603,15 +600,20 @@ mod tests {
     }
 }
 
+struct TrojanUdpWriter {
+    stream: WriteHalf<Box<dyn AsyncReadWrite>>,
+    scratch: Vec<u8>,
+}
+
 /// Framed UDP-associate transport over the Trojan control stream: packets
 /// are framed directly onto the associate stream
 /// (`addr | u16 len | CRLF | payload`), each frame naming its own peer.
 struct TrojanUdpTransport {
-    writer: tokio::sync::Mutex<WriteHalf<Box<dyn AsyncReadWrite>>>,
+    writer: tokio::sync::Mutex<TrojanUdpWriter>,
     /// Poisoned by a write cancelled halfway, so no sibling destination can
     /// append a frame to a torn one.
     poison: super::FramePoison,
-    reader: tokio::sync::Mutex<ReadHalf<Box<dyn AsyncReadWrite>>>,
+    reader: tokio::sync::Mutex<BufReader<ReadHalf<Box<dyn AsyncReadWrite>>>>,
     /// Encoded `relay_addr`/`domain`: the destination of `send_packet`.
     addr_header: Vec<u8>,
     domain: Option<Box<str>>,
@@ -629,6 +631,30 @@ impl std::fmt::Debug for TrojanUdpTransport {
 }
 
 impl TrojanUdpTransport {
+    fn new(
+        control: Box<dyn AsyncReadWrite>,
+        addr_header: Vec<u8>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        exit: Option<super::chain::UdpExit>,
+        tls_handoff: Option<bool>,
+    ) -> Self {
+        let (rd, wr) = tokio::io::split(control);
+        Self {
+            writer: tokio::sync::Mutex::new(TrojanUdpWriter {
+                stream: wr,
+                scratch: Vec::new(),
+            }),
+            reader: tokio::sync::Mutex::new(BufReader::with_capacity(8 * 1024, rd)),
+            poison: super::FramePoison::default(),
+            addr_header,
+            domain: domain.map(Box::from),
+            relay_addr: target,
+            exit,
+            tls_handoff,
+        }
+    }
+
     async fn send_frame(
         &self,
         target: SocketAddr,
@@ -651,14 +677,26 @@ impl TrojanUdpTransport {
                 "trojan UDP writer is busy",
             ));
         };
-        let mut frame;
-        if target == self.relay_addr && domain == self.domain.as_deref() {
-            frame = Vec::with_capacity(self.addr_header.len() + 4 + data.len());
+        let cached =
+            domain == self.domain.as_deref() && (domain.is_some() || target == self.relay_addr);
+        let numeric = if cached {
+            None
+        } else {
+            Some(addr::SocksAddr::new(target, None)?)
+        };
+        let addr_len = numeric
+            .as_ref()
+            .map_or(self.addr_header.len(), addr::SocksAddr::encoded_len);
+        let TrojanUdpWriter { stream, scratch } = &mut *writer;
+        let mut jumbo = Vec::new();
+        let frame = super::packet::frame_storage(scratch, &mut jumbo, addr_len + 4 + data.len());
+        if let Some(address) = numeric {
+            address.encode(frame);
+        } else if target.port() == self.relay_addr.port() {
             frame.extend_from_slice(&self.addr_header);
         } else {
-            let address = addr::SocksAddr::new(target, domain)?;
-            frame = Vec::with_capacity(address.encoded_len() + 4 + data.len());
-            address.encode(&mut frame);
+            frame.extend_from_slice(&self.addr_header[..addr_len - 2]);
+            frame.extend_from_slice(&target.port().to_be_bytes());
         }
         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
         frame.extend_from_slice(CRLF);
@@ -667,12 +705,12 @@ impl TrojanUdpTransport {
             let tls_handoff = self.tls_handoff.ok_or(super::PacketRejection::Policy)?;
             return self
                 .poison
-                .write_checked(&mut *writer, &frame, admitted, tls_handoff, current)
+                .write_checked(stream, frame, admitted, tls_handoff, current)
                 .await;
         }
         let write = self.poison.begin(admitted)?;
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
+        stream.write_all(frame).await?;
+        stream.flush().await?;
         write.complete();
         Ok(())
     }

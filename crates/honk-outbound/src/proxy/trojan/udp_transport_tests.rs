@@ -69,17 +69,122 @@ fn transport_over<S: AsyncReadWrite + 'static>(
     target: SocketAddr,
     domain: Option<&str>,
 ) -> TrojanUdpTransport {
-    let (rd, wr) = tokio::io::split(Box::new(stream) as Box<dyn AsyncReadWrite>);
-    TrojanUdpTransport {
-        writer: tokio::sync::Mutex::new(wr),
-        poison: crate::proxy::FramePoison::default(),
-        reader: tokio::sync::Mutex::new(rd),
-        addr_header: addr::encode_address(target, domain).unwrap(),
-        domain: domain.map(Box::from),
-        relay_addr: target,
-        exit: None,
-        tls_handoff: Some(false),
+    TrojanUdpTransport::new(
+        Box::new(stream),
+        addr::encode_address(target, domain).unwrap(),
+        target,
+        domain,
+        None,
+        Some(false),
+    )
+}
+
+#[tokio::test]
+async fn warm_frame_io() {
+    use crate::test_support::stream_frame::measure;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::trojan::udp_transport_tests::warm_frame_io",
+    ) {
+        return;
     }
+    let (stream, mut peer) = tokio::io::duplex(2048);
+    let target = "192.0.2.7:53".parse().unwrap();
+    let sibling = "[2001:db8::2]:5353".parse().unwrap();
+    let t = transport_over(stream, target, Some("Exact.test"));
+    for warm in [false, true] {
+        let (sent, tx) =
+            measure(t.send_to(sibling, Some("Exact.test"), b"hello", false, None)).await;
+        sent.unwrap();
+        let expected = frame(wire_domain("Exact.test", 5353), b"hello");
+        let mut wire = vec![0; expected.len()];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert_eq!(wire, expected);
+        peer.write_all(&frame(wire_domain("EXACT.test", 53), b"ok"))
+            .await
+            .unwrap();
+        let mut out = [0; 2];
+        let (got, rx) = measure(t.recv_packet(&mut out)).await;
+        assert_eq!(got.unwrap(), (2, target));
+        assert_eq!(out, *b"ok");
+        if warm {
+            assert_eq!(
+                (tx, rx),
+                ((0, 0), (0, 0)),
+                "warm Trojan stream framing allocated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn prefetched_frames_keep_tail_and_reduce_inner_reads() {
+    let target = "192.0.2.7:53".parse().unwrap();
+    let mut input = Vec::new();
+    for id in 0..16 {
+        input.extend(frame(wire_addr(target), &[id; 7]));
+    }
+    let (reader, reads) =
+        crate::test_support::stream_frame::observed_read(std::io::Cursor::new(input));
+    let t = transport_over(tokio::io::join(reader, tokio::io::sink()), target, None);
+    for id in 0..16 {
+        let mut buf = [0; 7];
+        assert_eq!(t.recv_packet(&mut buf).await.unwrap(), (7, target));
+        assert_eq!(buf, [id; 7]);
+    }
+    let polls = reads.polls.load(Ordering::Relaxed);
+    let bytes = reads.largest_offer.load(Ordering::Relaxed);
+    eprintln!("TROJAN_PREFETCH frames=16 polls={polls} refill_bytes={bytes}");
+    assert_eq!(polls, 1, "Trojan burst inner reads");
+    assert_eq!(bytes, 8192, "bounded Trojan read-ahead");
+}
+
+#[tokio::test]
+async fn single_datagram_waits_for_flush() {
+    let target = "192.0.2.7:53".parse().unwrap();
+    let (stream, peer) = tokio::io::duplex(1);
+    let t = transport_over(
+        tokio::io::BufWriter::with_capacity(128, stream),
+        target,
+        None,
+    );
+    crate::test_support::stream_frame::assert_flush(
+        t.send_packet_confirmed(b"dns"),
+        peer,
+        &frame(wire_addr(target), b"dns"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn partial_frames_and_short_output_keep_their_error_kinds() {
+    let target = "192.0.2.7:53".parse().unwrap();
+    for header in [
+        wire_addr(target),
+        wire_addr("[2001:db8::1]:53".parse().unwrap()),
+        wire_domain("dns", 53),
+        wire_domain("unknown", 53),
+    ] {
+        let wire = frame(header, b"abc");
+        for n in 0..wire.len() {
+            let stream =
+                tokio::io::join(std::io::Cursor::new(wire[..n].to_vec()), tokio::io::sink());
+            let t = transport_over(stream, target, Some("dns"));
+            assert_eq!(
+                t.recv_packet(&mut [0; 3]).await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "partial frame at byte {n}"
+            );
+        }
+    }
+    let stream = tokio::io::join(
+        std::io::Cursor::new(frame(wire_addr(target), b"abc")),
+        tokio::io::sink(),
+    );
+    let t = transport_over(stream, target, None);
+    assert_eq!(
+        t.recv_packet(&mut [0; 2]).await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }
 
 /// send_packet frames `addr|len|CRLF|payload`; recv_packet unframes the
@@ -191,7 +296,7 @@ async fn unrecognised_domain_frames_are_consumed_and_the_next_decodes() {
     let transport = transport_over(client, target, Some("Example.com"));
     let numeric: SocketAddr = "203.0.113.5:9".parse().unwrap();
 
-    let big = vec![0xee; 1000];
+    let big = vec![0xee; 16 * 1024 + 23];
     let mut wire = frame(wire_domain("other.example", 443), &big);
     wire.extend(frame(wire_domain("example.com", 444), b"wrong-port"));
     wire.extend(frame(wire_domain("EXAMPLE.COM", 443), b"mine"));
@@ -201,7 +306,10 @@ async fn unrecognised_domain_frames_are_consumed_and_the_next_decodes() {
 
     // Dropped payloads may exceed both the output buffer and discard scratch.
     let mut buf = [0u8; 8];
-    let (n, peer) = transport.recv_packet(&mut buf).await.unwrap();
+    let (n, peer) = transport
+        .recv_packet(&mut buf)
+        .await
+        .expect("unmapped jumbo must drain before the next frame");
     assert_eq!((peer, &buf[..n]), (target, &b"mine"[..]));
     let (n, peer) = transport.recv_packet(&mut buf).await.unwrap();
     assert_eq!((peer, &buf[..n]), (numeric, &b"next"[..]));
@@ -381,10 +489,11 @@ async fn concurrent_sender_is_refused_while_a_frame_is_mid_write() {
         "writer must be pending on the full stream"
     );
     let busy_admitted = AtomicBool::new(false);
-    let error = transport
-        .send_to(b, None, b"b", false, Some(&busy_admitted))
-        .await
-        .unwrap_err();
+    let mut second = transport.send_to(b, None, b"b", false, Some(&busy_admitted));
+    let std::task::Poll::Ready(result) = futures_util::poll!(second.as_mut()) else {
+        panic!("busy Trojan writer did not refuse immediately");
+    };
+    let error = result.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert!(!busy_admitted.load(Ordering::Acquire));
     drop(server);

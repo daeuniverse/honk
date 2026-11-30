@@ -275,11 +275,9 @@ pub(crate) async fn send_with_admission_check(
     .await
 }
 
-#[cfg(feature = "rprx")]
 pub(super) const RETAINED_FRAME_BYTES: usize = 8 * 1024;
 
 /// A jumbo belongs to this send, not to the idle association (including after cancellation).
-#[cfg(feature = "rprx")]
 pub(super) fn frame_storage<'a>(
     retained: &'a mut Vec<u8>,
     jumbo: &'a mut Vec<u8>,

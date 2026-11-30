@@ -1,7 +1,6 @@
 //! Fixtures shared by test suites of different modules. A suite's own
 //! helpers stay with that suite.
 
-#[cfg(feature = "rprx")]
 pub(crate) mod stream_frame;
 
 use crate::proxy::shadowsocks::{
