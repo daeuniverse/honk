@@ -14,7 +14,9 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use crate::quic::defrag::Defragmenter;
-use crate::quic::{QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact};
+use crate::quic::{
+    DatagramFrames, QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact,
+};
 use crate::transport_quality::TransportQuality;
 
 use super::addr::{self, SocksAddr};
@@ -189,12 +191,11 @@ fn fragment_udp_packets(
     addr: &TuicAddr,
     data: &[u8],
     max_datagram: usize,
-) -> anyhow::Result<Vec<Vec<u8>>> {
+) -> anyhow::Result<DatagramFrames> {
     let first_header = 10 + addr.encoded_len();
     if first_header + data.len() <= max_datagram {
-        return Ok(vec![encode_udp_packet(
-            session_id, packet_id, 1, 0, addr, data,
-        )]);
+        let frame = encode_udp_packet(session_id, packet_id, 1, 0, addr, data);
+        return Ok(DatagramFrames::One(frame.into()));
     }
     let cont_header = 10 + TuicAddr::None.encoded_len();
     let first_cap = max_datagram.saturating_sub(first_header);
@@ -212,17 +213,18 @@ fn fragment_udp_packets(
         let cap = if frag_id == 0 { first_cap } else { cont_cap };
         let end = (offset + cap).min(data.len());
         let frag_addr = if frag_id == 0 { addr } else { &TuicAddr::None };
-        out.push(encode_udp_packet(
+        let frame = encode_udp_packet(
             session_id,
             packet_id,
             frag_total as u8,
             frag_id as u8,
             frag_addr,
             &data[offset..end],
-        ));
+        );
+        out.push(frame.into());
         offset = end;
     }
-    Ok(out)
+    Ok(DatagramFrames::Many(out))
 }
 
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u16, mpsc::Sender<UdpInbound>>>>;
@@ -643,16 +645,10 @@ impl TuicHandler {
             return Ok(());
         }
         let max_datagram = state.conn.max_datagram_size().unwrap_or(1200);
-        for pkt in fragment_udp_packets(session_id, packet_id, addr, data, max_datagram)? {
-            state
-                .conn
-                .send_datagram_wait(bytes::Bytes::from(pkt))
-                .await
-                .map_err(io::Error::other)?;
-            if let Some(admitted) = admitted {
-                admitted.store(true, Ordering::Release);
-            }
-        }
+        fragment_udp_packets(session_id, packet_id, addr, data, max_datagram)?
+            .send(&state.conn, admitted)
+            .await
+            .map_err(io::Error::other)?;
         Ok(())
     }
 

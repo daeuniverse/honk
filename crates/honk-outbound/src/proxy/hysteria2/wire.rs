@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use rand::RngExt;
 
 use crate::proxy::addr::SocksAddr;
-use crate::quic::recv_read_exact as read_exact;
+use crate::quic::{DatagramFrames, recv_read_exact as read_exact};
 
 /// Auth request target: `POST https://hysteria/auth` (`protocol/http.go:8-10`).
 pub(super) const URL_HOST: &str = "hysteria";
@@ -204,12 +204,11 @@ pub(super) fn fragment_udp_message(
     addr: &str,
     data: &[u8],
     max_datagram: usize,
-) -> anyhow::Result<Vec<Vec<u8>>> {
+) -> anyhow::Result<DatagramFrames> {
     let header = 8 + varint_len(addr.len() as u64) + addr.len();
     if header + data.len() <= max_datagram {
-        return Ok(vec![encode_udp_message(
-            session_id, packet_id, 0, 1, addr, data,
-        )]);
+        let frame = encode_udp_message(session_id, packet_id, 0, 1, addr, data);
+        return Ok(DatagramFrames::One(frame.into()));
     }
     let chunk = max_datagram.saturating_sub(header);
     if chunk == 0 {
@@ -221,14 +220,15 @@ pub(super) fn fragment_udp_message(
     }
     let mut out = Vec::with_capacity(frag_total);
     for (frag_id, piece) in data.chunks(chunk).enumerate() {
-        out.push(encode_udp_message(
+        let frame = encode_udp_message(
             session_id,
             packet_id,
             frag_id as u8,
             frag_total as u8,
             addr,
             piece,
-        ));
+        );
+        out.push(frame.into());
     }
-    Ok(out)
+    Ok(DatagramFrames::Many(out))
 }

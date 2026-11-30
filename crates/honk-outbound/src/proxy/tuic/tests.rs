@@ -443,7 +443,8 @@ fn test_fragmentation_and_defrag() {
     )));
     let data = vec![0xabu8; 3000];
     let max = 1200;
-    let frags = fragment_udp_packets(1, 99, &addr, &data, max).unwrap();
+    let mut frames = fragment_udp_packets(1, 99, &addr, &data, max).unwrap();
+    let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 3);
     assert!(frags.iter().all(|f| f.len() <= max));
 
@@ -471,12 +472,65 @@ fn test_fragmentation_and_defrag() {
 fn test_fragmentation_small_packet_not_fragmented() {
     let addr = TuicAddr::Addr(SocksAddr::Domain("example.com".to_string(), 443));
     let data = b"tiny";
-    let frags = fragment_udp_packets(1, 1, &addr, data, 1200).unwrap();
+    let mut frames = fragment_udp_packets(1, 1, &addr, data, 1200).unwrap();
+    let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 1);
     let msg = decode_udp_message(&frags[0][2..]).unwrap();
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.addr, addr);
     assert_eq!(msg.data, data);
+}
+
+#[test]
+fn native_frame_allocations_and_wire() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::tuic::tests::native_frame_allocations_and_wire",
+    ) {
+        return;
+    }
+    for (name, addr_wire) in [
+        (None, &[1, 192, 0, 2, 1, 0, 53][..]),
+        (Some("dns"), &[0, 3, b'd', b'n', b's', 0, 53][..]),
+    ] {
+        let addr = TuicAddr::new("192.0.2.1:53".parse().unwrap(), name).unwrap();
+        for len in [0usize, 8, 9, 23] {
+            let payload = &b"abcdefghijklmnopqrstuvwxyz"[..len];
+            let mtu = 10 + addr_wire.len() + 8;
+            let encode = || fragment_udp_packets(0x0102, 0xfffe, &addr, payload, mtu).unwrap();
+            drop(encode());
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            let mut frames = encode();
+            let delta = region.change();
+            let total = 1 + len.saturating_sub(8).div_ceil(mtu - 11);
+            assert_eq!(
+                (delta.allocations, delta.reallocations),
+                (total + usize::from(total > 1), 0),
+                "TUIC framing allocations"
+            );
+            let frames = frames.as_mut_slice();
+            assert_eq!(frames.len(), total);
+            let mut offset = 0;
+            for (id, frame) in frames.iter().enumerate() {
+                let end = (offset + if id == 0 { 8 } else { mtu - 11 }).min(len);
+                let mut expected = vec![
+                    5,
+                    2,
+                    1,
+                    2,
+                    0xff,
+                    0xfe,
+                    total as u8,
+                    id as u8,
+                    0,
+                    (end - offset) as u8,
+                ];
+                expected.extend_from_slice(if id == 0 { addr_wire } else { &[0xff] });
+                expected.extend_from_slice(&payload[offset..end]);
+                assert_eq!(frame.as_ref(), expected);
+                offset = end;
+            }
+        }
+    }
 }
 
 mod source_udp;

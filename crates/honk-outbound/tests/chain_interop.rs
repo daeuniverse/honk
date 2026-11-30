@@ -1,4 +1,4 @@
-//! Configured TCP chains against pinned, independent loopback peers.
+//! Configured TCP chains and QUIC datagram associations against independent loopback peers.
 
 #![cfg(all(target_os = "linux", feature = "rprx"))]
 
@@ -298,7 +298,7 @@ impl Hop {
         }
     }
 
-    fn sing_box(&self, next: Destination, credentials: &Credentials) -> Value {
+    fn sing_box(&self, next: Destination, credentials: &Credentials, network: &str) -> Value {
         use Protocol::*;
         let mut inbound = match self.protocol {
             Socks => json!({ "type": "socks", "users": [] }),
@@ -337,7 +337,7 @@ impl Hop {
         inbound["listen"] = json!(self.listen.addr.ip());
         inbound["listen_port"] = json!(self.listen.addr.port());
         let mut allow = json!({
-            "inbound": [self.protocol.name()], "network": "tcp", "port": [next.addr.port()],
+            "inbound": [self.protocol.name()], "network": network, "port": [next.addr.port()],
             "source_ip_cidr": [host_prefix(self.source)], "action": "route", "outbound": "next"
         });
         if let Some(domain) = next.domain {
@@ -561,7 +561,7 @@ async fn route(
                 (&bins.xray, hop.xray(next, &credentials, mask))
             }
             Protocol::Juicity => (&bins.juicity, hop.juicity(&credentials)),
-            _ => (&bins.sing_box, hop.sing_box(next, &credentials)),
+            _ => (&bins.sing_box, hop.sing_box(next, &credentials, "tcp")),
         };
         drop((reservation, mask_socket));
         let mut server = Server::start(bin, &directory.0, hop.protocol.name(), config)?;
@@ -643,6 +643,99 @@ async fn official_peers_carry_configured_tcp_chains() -> Result<()> {
         route(hops, first_ip, &bins, &registry)
             .await
             .with_context(|| format!("{hops:?}"))?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an explicit sing-box executable with QUIC inbounds"]
+async fn sing_box_native_datagrams_report_actual_peer() -> Result<()> {
+    use honk_outbound::proxy::{PacketTransport, hysteria2::Hysteria2Handler, tuic::TuicHandler};
+    use honk_outbound::runtime::NodeRuntime;
+    use tokio::net::UdpSocket;
+
+    let bin = executable("HONK_SING_BOX_BIN")?;
+    let directory = Directory::new()?;
+    let credentials = Credentials::new(&directory.0)?;
+    let initial = UdpSocket::bind((V4, 0)).await?;
+    let target = UdpSocket::bind((V4, 0)).await?;
+    let initial = initial.local_addr()?;
+    let actual = target.local_addr()?;
+    let next = Destination {
+        addr: actual,
+        domain: None,
+    };
+    let request = [0x3a; 1901];
+    let reply = [0xbc; 1803];
+    for protocol in [Protocol::Hy2, Protocol::Tuic] {
+        let slot = bind(SocketAddr::new(V4, 0), true)?;
+        let listen = Destination {
+            addr: slot.local_addr()?.as_socket().unwrap(),
+            domain: None,
+        };
+        let hop = Hop {
+            protocol,
+            listen,
+            source: V4,
+            egress: Ipv4Addr::new(127, 0, 0, 101).into(),
+        };
+        let node = honk_config::node::Node::from_share_link(&hop.share_link(&credentials))?;
+        let mut runtime = NodeRuntime::try_ephemeral_guarded(&node)?;
+        drop(slot);
+        let mut server = Server::start(
+            &bin,
+            &directory.0,
+            protocol.name(),
+            hop.sing_box(next, &credentials, "udp"),
+        )?;
+        server
+            .wait_bound(listen.addr, Some("udp server started at "))
+            .await?;
+        let transport: Arc<dyn PacketTransport> = match protocol {
+            Protocol::Hy2 => {
+                let t = Hysteria2Handler::new()
+                    .prepare_udp_source(runtime.runtime(), initial, None, STARTUP, false)
+                    .await?
+                    .commit()
+                    .await?;
+                t.send_to(actual, None, &request, None).await?;
+                t
+            }
+            Protocol::Tuic => {
+                let t = TuicHandler::new()
+                    .prepare_udp_source(runtime.runtime(), initial, None, STARTUP, false)
+                    .await?
+                    .commit()
+                    .await?;
+                ensure!(
+                    t.send_timeout_is_congestion(),
+                    "TUIC negotiated uni-stream instead of DATAGRAM"
+                );
+                t.send_to(actual, None, &request, None).await?;
+                t
+            }
+            _ => unreachable!(),
+        };
+        let mut buf = [0; 2048];
+        let (n, src) = timeout(EXCHANGE, target.recv_from(&mut buf)).await??;
+        ensure!(
+            src.ip() == hop.egress && buf[..n] == request,
+            "incorrect proxy egress or request"
+        );
+        target.send_to(&reply, src).await?;
+        let (n, peer) = timeout(EXCHANGE, transport.recv_packet(&mut buf)).await??;
+        ensure!(
+            peer == actual && peer != initial && buf[..n] == reply,
+            "incorrect reply bytes or source {peer}"
+        );
+        eprintln!(
+            "native {}: {}B via {src}, {n}B from {peer}, initial {initial}",
+            protocol.name(),
+            request.len()
+        );
+        drop(transport);
+        runtime.close().await?;
+        server.assert_alive()?;
     }
     Ok(())
 }

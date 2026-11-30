@@ -43,6 +43,34 @@ pub(crate) use stream::{
     QuicConnState, StreamDropGuard, dial_quic_stream, exporter_auth, spawn_conn_reaper,
 };
 
+pub(crate) enum DatagramFrames {
+    One(bytes::Bytes),
+    Many(Vec<bytes::Bytes>),
+}
+
+impl DatagramFrames {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [bytes::Bytes] {
+        match self {
+            Self::One(frame) => std::slice::from_mut(frame),
+            Self::Many(frames) => frames,
+        }
+    }
+
+    pub(crate) async fn send(
+        mut self,
+        conn: &Connection,
+        admitted: Option<&AtomicBool>,
+    ) -> Result<(), quinn::SendDatagramError> {
+        for frame in self.as_mut_slice() {
+            conn.send_datagram_wait(std::mem::take(frame)).await?;
+            if let Some(admitted) = admitted {
+                admitted.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Map a congestion-control name (`cubic` / `new_reno` / `bbr`, as used by
 /// sing-box and dae node configs) to a quinn controller factory.
 ///

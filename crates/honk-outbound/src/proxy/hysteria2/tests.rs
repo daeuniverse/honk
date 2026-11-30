@@ -681,7 +681,8 @@ fn test_udp_message_codec_roundtrip() {
 #[test]
 fn test_fragmentation_and_defrag() {
     let data = vec![0xabu8; 3000];
-    let frags = fragment_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let mut frames = fragment_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 3);
     assert!(frags.iter().all(|f| f.len() <= 1200));
     // Every fragment repeats the full header (sing parity).
@@ -708,6 +709,50 @@ fn test_fragmentation_and_defrag() {
         out.expect("reassembled payload"),
         (data, "8.8.8.8:53".parse().unwrap())
     );
+}
+
+#[test]
+fn native_frame_allocations_and_wire() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::native_frame_allocations_and_wire",
+    ) {
+        return;
+    }
+    for addr in ["192.0.2.1:53", "example.org:443"] {
+        for len in [0usize, 8, 9, 23] {
+            let payload = &b"abcdefghijklmnopqrstuvwxyz"[..len];
+            let mtu = 9 + addr.len() + 8;
+            let encode = || fragment_udp_message(0x01020304, 0xfffe, addr, payload, mtu).unwrap();
+            drop(encode());
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            let mut frames = encode();
+            let delta = region.change();
+            let total = len.div_ceil(8).max(1);
+            assert_eq!(
+                (delta.allocations, delta.reallocations),
+                (total + usize::from(total > 1), 0),
+                "Hy2 framing allocations"
+            );
+            let frames = frames.as_mut_slice();
+            assert_eq!(frames.len(), total);
+            for (id, frame) in frames.iter().enumerate() {
+                let mut expected = vec![
+                    1,
+                    2,
+                    3,
+                    4,
+                    0xff,
+                    0xfe,
+                    id as u8,
+                    total as u8,
+                    addr.len() as u8,
+                ];
+                expected.extend_from_slice(addr.as_bytes());
+                expected.extend_from_slice(&payload[id * 8..((id + 1) * 8).min(len)]);
+                assert_eq!(frame.as_ref(), expected);
+            }
+        }
+    }
 }
 
 #[test]

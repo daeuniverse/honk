@@ -172,17 +172,11 @@ impl Hy2UdpTransport {
             fragment_udp_message(self.session_id, packet_id, addr, data, self.max_datagram)
                 .map_err(io::Error::other)?
         };
-        for packet in packets {
-            self.state
-                .conn
-                .send_datagram_wait(bytes::Bytes::from(packet))
-                .await
-                .map_err(io::Error::other)
-                .map_err(crate::proxy::quic_carrier_io_error)?;
-            if let Some(admitted) = admitted {
-                admitted.store(true, Ordering::Release);
-            }
-        }
+        packets
+            .send(&self.state.conn, admitted)
+            .await
+            .map_err(io::Error::other)
+            .map_err(crate::proxy::quic_carrier_io_error)?;
         let captured = self.request_observer.lock().take();
         if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
             observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
