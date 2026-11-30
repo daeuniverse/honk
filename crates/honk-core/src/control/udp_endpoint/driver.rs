@@ -1,7 +1,10 @@
 use super::*;
 use super::{UdpTerminal, UplinkStall};
 use honk_outbound::proxy::{DialFailureScope, QuicSendAttempt, dial_failure_scope};
+use std::task::Poll;
 
+#[cfg(test)]
+mod deadline_tests;
 mod reply;
 use reply::{is_local_reply_error, receive_loop};
 #[cfg(target_os = "linux")]
@@ -908,11 +911,40 @@ fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
     }
 }
 
+async fn send_before_deadline<F: Future>(
+    send: F,
+    mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    deadline: tokio::time::Instant,
+) -> io::Result<F::Output> {
+    let mut send = std::pin::pin!(send);
+    let mut arm = Some(deadline);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = send.as_mut().poll(cx) {
+            return Poll::Ready(Ok(result));
+        }
+        if let Some(deadline) = arm.take() {
+            timer.as_mut().reset(deadline);
+            #[cfg(test)]
+            SEND_TIMER_ARMS.set(SEND_TIMER_ARMS.get() + 1);
+        }
+        timer.as_mut().poll(cx).map(|()| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "UDP PacketTransport send timed out",
+            ))
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+thread_local! { static SEND_TIMER_ARMS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }
+
 async fn send_one(
     endpoint: &UdpEndpoint,
     stats: &StatsManager,
     outbound_tracker: &OutboundTracker,
-    mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
+    send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
     packet: QueuedDatagram,
     first: bool,
 ) -> Result<(), PacketSendFailure> {
@@ -921,17 +953,18 @@ async fn send_one(
     let mut attempt = endpoint.flow_transport().map(QuicSendAttempt::new);
     let source_admitted = endpoint.is_source().then(|| AtomicBool::new(false));
     let timeout = endpoint.send_timeout().max(Duration::from_millis(1));
-    send_timeout
-        .as_mut()
-        .reset(tokio::time::Instant::now() + timeout);
-    let sent = tokio::select! {
-        biased;
-        result = endpoint.send_packet_with_admission(&packet.data, first, source_admitted.as_ref(), &mut attempt) => Ok(result),
-        _ = send_timeout.as_mut() => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "UDP PacketTransport send timed out",
-        )),
-    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let sent = send_before_deadline(
+        endpoint.send_packet_with_admission(
+            &packet.data,
+            first,
+            source_admitted.as_ref(),
+            &mut attempt,
+        ),
+        send_timeout,
+        deadline,
+    )
+    .await;
     if matches!(&sent, Ok(Ok(_))) {
         accepted_send(endpoint, packet.data.len());
     }
