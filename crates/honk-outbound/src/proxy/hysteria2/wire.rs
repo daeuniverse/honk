@@ -130,6 +130,7 @@ pub(super) struct UdpInbound {
 }
 
 impl UdpInbound {
+    #[inline]
     pub(super) fn peer(&self, dialed: Option<&str>, target: SocketAddr) -> Option<SocketAddr> {
         match &self.peer {
             UdpPeer::Ip(peer) => Some(*peer),
@@ -139,6 +140,7 @@ impl UdpInbound {
         }
     }
 
+    #[inline]
     pub(super) fn into_payload(mut self) -> Bytes {
         bytes::Buf::advance(&mut self.data, self.payload_offset);
         self.data

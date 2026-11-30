@@ -46,6 +46,7 @@ enum PacketPayloadInner<T> {
 pub(crate) struct PacketPayload<T>(PacketPayloadInner<T>);
 
 impl<T: AsRef<[u8]>> PacketPayload<T> {
+    #[inline]
     pub(crate) fn copy_to(self, buf: &mut [u8]) -> Option<usize> {
         match self.0 {
             PacketPayloadInner::Single(data) => {
@@ -53,17 +54,32 @@ impl<T: AsRef<[u8]>> PacketPayload<T> {
                 buf.get_mut(..data.len())?.copy_from_slice(data);
                 Some(data.len())
             }
-            PacketPayloadInner::Fragmented { parts, len } => {
-                let mut remaining = buf.get_mut(..len)?;
-                for part in parts.iter().flatten() {
-                    let (out, rest) = remaining.split_at_mut(part.len());
-                    out.copy_from_slice(part);
-                    remaining = rest;
-                }
-                debug_assert!(remaining.is_empty());
-                Some(len)
-            }
+            PacketPayloadInner::Fragmented { parts, len } => copy_fragmented(parts, len, buf),
         }
+    }
+}
+
+#[cold]
+fn copy_fragmented(parts: Vec<Option<Vec<u8>>>, len: usize, buf: &mut [u8]) -> Option<usize> {
+    let mut remaining = buf.get_mut(..len)?;
+    for part in parts.iter().flatten() {
+        let (out, rest) = remaining.split_at_mut(part.len());
+        out.copy_from_slice(part);
+        remaining = rest;
+    }
+    debug_assert!(remaining.is_empty());
+    Some(len)
+}
+
+#[inline]
+fn normalize_peer(peer: SocketAddr) -> SocketAddr {
+    match peer {
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| SocketAddr::new(ip.into(), v6.port()))
+            .unwrap_or(peer),
+        SocketAddr::V4(_) => peer,
     }
 }
 
@@ -82,6 +98,7 @@ impl Defragmenter {
         }
     }
 
+    #[inline]
     fn packet_key(&mut self, packet_id: u16) -> u64 {
         let packet_id = u64::from(packet_id);
         let Some(latest) = self.latest_packet else {
@@ -106,6 +123,7 @@ impl Defragmenter {
         key
     }
 
+    #[inline]
     pub(crate) fn feed<T: DefragFragment>(
         &mut self,
         packet_id: u16,
@@ -116,25 +134,36 @@ impl Defragmenter {
     ) -> Option<(PacketPayload<T>, SocketAddr)> {
         let len = data.as_ref().len();
         if frag_total == 0
-            || usize::from(frag_id) >= usize::from(frag_total)
+            || frag_id >= frag_total
             || usize::from(frag_total) > DEFRAG_MAX_FRAGMENTS
             || len > self.max_payload
         {
             return None;
         }
-        let peer = peer.map(|peer| match peer {
-            SocketAddr::V6(v6) => v6
-                .ip()
-                .to_ipv4_mapped()
-                .map(|ip| SocketAddr::new(ip.into(), v6.port()))
-                .unwrap_or(peer),
-            SocketAddr::V4(_) => peer,
-        });
+        let peer = peer.map(normalize_peer);
         let packet_key = self.packet_key(packet_id);
         if frag_total == 1 {
             return peer.map(|peer| (PacketPayload(PacketPayloadInner::Single(data)), peer));
         }
-        let frag_total = usize::from(frag_total);
+        self.feed_fragmented(
+            packet_key,
+            usize::from(frag_id),
+            usize::from(frag_total),
+            peer,
+            data,
+        )
+    }
+
+    #[cold]
+    fn feed_fragmented<T: DefragFragment>(
+        &mut self,
+        packet_key: u64,
+        frag_id: usize,
+        frag_total: usize,
+        peer: Option<SocketAddr>,
+        data: T,
+    ) -> Option<(PacketPayload<T>, SocketAddr)> {
+        let len = data.as_ref().len();
         let now = Instant::now();
         if self.map.len() >= DEFRAG_MAX_PENDING && !self.map.contains_key(&packet_key) {
             self.map
@@ -165,7 +194,6 @@ impl Defragmenter {
             entry.count = 0;
             entry.bytes = 0;
         }
-        let frag_id = usize::from(frag_id);
         if entry.frags[frag_id].is_some() {
             return None;
         }

@@ -3,7 +3,9 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use quinn::udp::{RecvMeta, Transmit};
 use rand::{Rng, RngExt};
-use tokio::io::{Interest, ReadBuf};
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
+use tokio::io::ReadBuf;
 
 use crate::quic::MAX_QUIC_GSO_SEGMENTS;
 
@@ -193,14 +195,25 @@ impl Hy2UdpSocket {
 
     fn send_wire(&self, transmit: Transmit<'_>) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
-        if let Some(batch) = &self.batch {
+        if transmit.segment_size.is_some()
+            && let Some(batch) = &self.batch
+        {
             return batch.send(&self.socket, transmit);
         }
-        self.socket.try_io(Interest::WRITABLE, || {
-            Ok(socket2::SockRef::from(self.socket.as_ref())
-                .send_to(transmit.contents, &transmit.destination.into())?
-                == transmit.contents.len())
-        })
+        match self
+            .socket
+            .try_send_to(transmit.contents, transmit.destination)
+        {
+            Ok(sent) => Ok(sent == transmit.contents.len()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Err(error),
+            // Align single-packet Linux send errors (e.g. EMSGSIZE, ENOBUFS)
+            // with `UdpSocketState::send_with_status` so transient UDP errors
+            // do not tear down the QUIC connection.
+            #[cfg(target_os = "linux")]
+            Err(_) => Ok(false),
+            #[cfg(not(target_os = "linux"))]
+            Err(error) => Err(error),
+        }
     }
 
     fn decode(
