@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Weak;
 
 mod composed;
+mod native;
 
 const TARGETS: usize = MAX_REPLY_SOCKETS_PER_ENDPOINT + 1;
 
@@ -229,14 +230,22 @@ struct Fixture {
 
 impl Fixture {
     async fn new(ipv6: bool, capacity: usize) -> Self {
+        Self::at(ipv6, capacity, "127.0.0.1:1080".parse().unwrap(), None).await
+    }
+    async fn at(
+        ipv6: bool,
+        capacity: usize,
+        server: SocketAddr,
+        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    ) -> Self {
         let bind: SocketAddr = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" }
             .parse()
             .unwrap();
         let mut node = Node {
             name: "shared-source".into(),
-            address: "127.0.0.1:1080".into(),
-            host: "127.0.0.1".into(),
-            port: 1080,
+            address: server.to_string(),
+            host: server.ip().to_string(),
+            port: server.port(),
             outbound: OutboundConfig::Socks5(Default::default()),
             ..Default::default()
         };
@@ -268,9 +277,10 @@ impl Fixture {
             node,
             generation,
             runtime,
-            pool: Arc::new(UdpEndpointPool::with_reply_socket_factory(
+            pool: Arc::new(UdpEndpointPool::build_pool(
                 capacity,
                 Arc::new(BoundReplies(bound)),
+                budget.map(|b| budget::PoolMemory::new(capacity, Arc::clone(b)).unwrap()),
             )),
             client: UdpSocket::bind(bind).await.unwrap(),
             targets,

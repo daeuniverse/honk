@@ -69,6 +69,10 @@ impl Socks5UdpTransport {
     }
 
     fn submit(&self, header: &[u8], payloads: &[&[u8]]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if payloads.len() > 1 {
+            return send_many(&self.socket, header, payloads);
+        }
         let payload = payloads[0];
         let n = SockRef::from(&self.socket)
             .send_vectored(&[IoSlice::new(header), IoSlice::new(payload)])?;
@@ -89,6 +93,41 @@ impl Socks5UdpTransport {
             self.decode(&slot.wire[..n])
         };
         Ok(1)
+    }
+}
+#[cfg(target_os = "linux")]
+fn send_many(socket: &UdpSocket, header: &[u8], payloads: &[&[u8]]) -> io::Result<usize> {
+    use crate::proxy::MAX_NATIVE_DATAGRAMS as CAP;
+    use std::os::fd::AsRawFd;
+    let len = payloads.len().min(CAP);
+    let header = libc::iovec {
+        iov_base: header.as_ptr().cast_mut().cast(),
+        iov_len: header.len(),
+    };
+    let mut iov = [[header; 2]; CAP];
+    // SAFETY: zero describes empty messages; only the initialized prefix is submitted.
+    let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
+    for ((msg, pair), data) in msgs.iter_mut().zip(&mut iov).zip(&payloads[..len]) {
+        pair[1] = libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        };
+        msg.msg_hdr.msg_iov = pair.as_mut_ptr();
+        msg.msg_hdr.msg_iovlen = 2;
+    }
+    // SAFETY: the connected FD, headers, disjoint iovec pairs and borrowed payloads outlive the syscall.
+    let n = unsafe {
+        libc::sendmmsg(
+            socket.as_raw_fd(),
+            msgs.as_mut_ptr(),
+            len as _,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    match n {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::WriteZero.into()),
+        n => Ok(n as usize),
     }
 }
 impl NativeDatagrams for Socks5UdpTransport {

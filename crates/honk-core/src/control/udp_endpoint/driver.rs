@@ -17,18 +17,18 @@ pub(super) const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) const TRANSPORT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Setup may consume the dynamic send deadline; queue retention still has one fixed bound.
-const QUEUED_PACKET_MAX_AGE: Duration = Duration::from_secs(5);
+pub(super) const QUEUED_PACKET_MAX_AGE: Duration = Duration::from_secs(5);
 pub(super) const TRAFFIC_ALIVE_REPORT_INTERVAL: Duration = Duration::from_millis(200);
 pub(super) const DRIVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 pub(super) const DRIVER_ABORT_TIMEOUT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
-enum PacketSendFailure {
+pub(super) enum PacketSendFailure {
     Congestion(io::Error),
     Rejected(io::Error),
     Transport(io::Error),
 }
 
-const QUEUED_PACKET_EXPIRED: &str = "UDP packet expired in endpoint queue";
+pub(super) const QUEUED_PACKET_EXPIRED: &str = "UDP packet expired in endpoint queue";
 
 /// Marker separating receiver-idle expiry from a transport send timeout.
 #[derive(Debug)]
@@ -59,7 +59,7 @@ impl PacketSendFailure {
     }
 }
 
-fn classify_send_error(endpoint: &UdpEndpoint, error: io::Error) -> PacketSendFailure {
+pub(super) fn classify_send_error(endpoint: &UdpEndpoint, error: io::Error) -> PacketSendFailure {
     match honk_outbound::proxy::packet_error_class(&error) {
         honk_outbound::proxy::PacketErrorClass::Rejected => PacketSendFailure::Rejected(error),
         honk_outbound::proxy::PacketErrorClass::Congestion => PacketSendFailure::Congestion(error),
@@ -851,6 +851,7 @@ async fn send_source_followers(
     outbound_tracker: Arc<OutboundTracker>,
     mut send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
+    let mut burst = native.and_then(|io| source::SourceBurst::new(&endpoint, io));
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
     let mut last_reply = tokio::time::Instant::now();
     let reply_idle_timeout = tokio::time::sleep_until(last_reply + REPLY_IDLE_TIMEOUT);
@@ -864,6 +865,10 @@ async fn send_source_followers(
                         "UDP endpoint queue closed",
                     ));
                 };
+                if let Some(burst)=&mut burst {
+                    burst.send(&endpoint,packet,&mut queue_rx,&stats,&outbound_tracker,send_timeout.as_mut()).await?;
+                    continue;
+                }
                 match send_one(
                     &endpoint,
                     &stats,
@@ -928,7 +933,7 @@ fn prepare_send(
     })
 }
 
-fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
+pub(super) fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
     if len != 0
         && let Some(flow) = endpoint.native.flow()
     {
@@ -936,7 +941,7 @@ fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
     }
 }
 
-async fn send_before_deadline<F: Future>(
+pub(super) async fn send_before_deadline<F: Future>(
     send: F,
     mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
     deadline: tokio::time::Instant,
@@ -963,8 +968,21 @@ async fn send_before_deadline<F: Future>(
 }
 
 #[cfg(test)]
-thread_local! { static SEND_TIMER_ARMS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }
+thread_local! { pub(super) static SEND_TIMER_ARMS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)}; }
 
+pub(super) fn unadmitted_timeout(endpoint: &UdpEndpoint, error: io::Error) -> PacketSendFailure {
+    if endpoint
+        .source_uplink_stall()
+        .is_some_and(UplinkStall::unadmitted_deadline)
+    {
+        PacketSendFailure::Transport(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "UDP source uplink admitted no datagram within the stall limit",
+        ))
+    } else {
+        PacketSendFailure::Congestion(error)
+    }
+}
 async fn send_one(
     endpoint: &UdpEndpoint,
     stats: &StatsManager,
@@ -1024,19 +1042,7 @@ async fn send_one(
                 return Err(PacketSendFailure::Transport(error));
             }
             Ok(Err(error)) => Err(classify_send_error(endpoint, error)),
-            Err(error) if gate_only => {
-                let stalled = endpoint
-                    .source_uplink_stall()
-                    .is_some_and(UplinkStall::unadmitted_deadline);
-                Err(if stalled {
-                    PacketSendFailure::Transport(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "UDP source uplink admitted no datagram within the stall limit",
-                    ))
-                } else {
-                    PacketSendFailure::Congestion(error)
-                })
-            }
+            Err(error) if gate_only => Err(unadmitted_timeout(endpoint, error)),
             Err(error) => {
                 if source_admitted == Some(true)
                     && let Some(stall) = endpoint.source_uplink_stall()
@@ -1066,7 +1072,7 @@ async fn send_one(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn settle_send(
+pub(super) fn settle_send(
     endpoint: &UdpEndpoint,
     stats: &StatsManager,
     outbound_tracker: &OutboundTracker,

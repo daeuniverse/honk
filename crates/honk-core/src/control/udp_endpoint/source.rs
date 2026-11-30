@@ -1,3 +1,5 @@
+mod burst;
+pub(super) use burst::SourceBurst;
 mod preparation;
 mod reply;
 mod transport;

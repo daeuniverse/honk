@@ -169,6 +169,8 @@ impl DatagramSlot {
     }
 }
 
+/// Maximum number of datagrams submitted in one native I/O turn.
+pub const MAX_NATIVE_DATAGRAMS: usize = 16;
 /// Atomic same-view datagrams: one serialized sender and one receiver per association.
 /// On success the nonempty prefix is committed; Pending and Err commit nothing.
 pub trait NativeDatagrams: Send + Sync {

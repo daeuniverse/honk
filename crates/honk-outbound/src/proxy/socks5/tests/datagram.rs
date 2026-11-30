@@ -206,3 +206,45 @@ async fn native_control_wakes_idle_and_preempts_readable_udp() {
         assert_eq!(error.kind(), kind);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sendmmsg_reports_only_the_wire_prefix() {
+    let (server, t, target) = association(None).await;
+    let io = t.native_datagrams().unwrap();
+    let big = vec![0; 65_498];
+    let data: [&[u8]; 4] = [b"first", b"", &big, b"last"];
+    let n = poll_fn(|cx| io.poll_send(cx, target, None, &data))
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "sendmmsg did not submit two datagrams in one call");
+    let e = poll_fn(|cx| io.poll_send(cx, target, None, &data[n..]))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::proxy::io_packet_rejection(&e),
+        Some(crate::proxy::PacketRejection::InvalidSize)
+    );
+    assert_eq!(
+        poll_fn(|cx| io.poll_send(cx, target, None, &data[n + 1..]))
+            .await
+            .unwrap(),
+        1
+    );
+    let mut wire = [0; 64];
+    for want in [data[0], data[1], data[3]] {
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), server.relay.recv_from(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            &wire[..n],
+            expected_socks5_udp_datagram(target, None, 0, want)
+        );
+    }
+    assert_eq!(
+        server.relay.try_recv_from(&mut wire).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}

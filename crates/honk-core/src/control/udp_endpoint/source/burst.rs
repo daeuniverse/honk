@@ -1,0 +1,191 @@
+use super::*;
+use crate::control::udp_endpoint::driver::{
+    PacketSendFailure, QUEUED_PACKET_MAX_AGE, accepted_send, classify_send_error,
+    send_before_deadline, settle_send, unadmitted_timeout,
+};
+use honk_outbound::proxy::{MAX_NATIVE_DATAGRAMS as CAP, PacketRejection};
+use std::collections::VecDeque;
+use std::task::{Context, Poll};
+
+const TURN_BYTES: usize = 256 << 10;
+enum Submitted {
+    Expired,
+    Sent(usize, Option<Instant>),
+}
+pub(in crate::control::udp_endpoint) struct SourceBurst<'a> {
+    view: &'a SourceEndpoint,
+    io: &'a dyn NativeDatagrams,
+    packets: VecDeque<QueuedDatagram>,
+    _credit: Option<honk_netstack::MemoryReservation>,
+}
+impl<'a> SourceBurst<'a> {
+    pub(in crate::control::udp_endpoint) fn new(
+        endpoint: &'a UdpEndpoint,
+        io: &'a dyn NativeDatagrams,
+    ) -> Option<Self> {
+        let EndpointTransport::Source(view) = &endpoint.transport else {
+            return None;
+        };
+        let pool = view.owner.pool.upgrade()?;
+        let credit = match &pool.memory_budget {
+            Some(b) => Some(b.reserve(CAP * size_of::<QueuedDatagram>())?),
+            None => None,
+        };
+        Some(Self {
+            view,
+            io,
+            packets: VecDeque::with_capacity(CAP),
+            _credit: credit,
+        })
+    }
+    fn submit(
+        &self,
+        endpoint: &UdpEndpoint,
+        cx: &mut Context<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<Submitted>> {
+        // Retirement takes the view gate before source state. No guard escapes this syscall.
+        let _view = endpoint.send_gate.lock();
+        let state = self.view.owner.state.lock();
+        if endpoint.dead.load(Ordering::Acquire)
+            || self.view.retired.load(Ordering::Acquire)
+            || state.retirement.is_some()
+        {
+            return Poll::Ready(Err(retired_send(
+                self.view.packet_source(),
+                "UDP source or view retired before batch send",
+            )));
+        }
+        let now = queue_now();
+        let mut data = [&[][..]; CAP];
+        let mut bytes = 0;
+        let mut len = 0;
+        for item in self.packets.iter().take(limit) {
+            if item.expired_at(now, QUEUED_PACKET_MAX_AGE) {
+                break;
+            }
+            if bytes + item.data.len() > TURN_BYTES {
+                if len == 0 {
+                    return Poll::Ready(Err(PacketRejection::InvalidSize.into()));
+                }
+                break;
+            }
+            bytes += item.data.len();
+            data[len] = &item.data;
+            len += 1;
+        }
+        if len == 0 {
+            return Poll::Ready(Ok(Submitted::Expired));
+        }
+        let started = (bytes != 0
+            && endpoint.score_reporter.is_some()
+            && endpoint.upload.load(Ordering::Relaxed) == 0)
+            .then(Instant::now);
+        let n = std::task::ready!(self.io.poll_send(
+            cx,
+            self.view.target,
+            self.view.target_domain.as_deref(),
+            &data[..len]
+        ))?;
+        assert!(
+            (1..=len).contains(&n),
+            "native send returned an invalid prefix"
+        );
+        self.view.owner.note_sent();
+        Poll::Ready(Ok(Submitted::Sent(n, started)))
+    }
+    async fn attempt(&self, endpoint: &UdpEndpoint) -> io::Result<Submitted> {
+        {
+            let _gate = self.view.owner.send_gate.lock().await;
+            if let Poll::Ready(result) =
+                std::future::poll_fn(|cx| Poll::Ready(self.submit(endpoint, cx, CAP))).await
+            {
+                return result;
+            }
+        }
+        // Only a single head may keep the socket's write waker while blocked. Re-enter in FIFO order.
+        let _head = self.view.owner.send_gate.lock().await;
+        std::future::poll_fn(|cx| self.submit(endpoint, cx, 1)).await
+    }
+    pub(in crate::control::udp_endpoint) async fn send(
+        &mut self,
+        endpoint: &UdpEndpoint,
+        first: QueuedDatagram,
+        queue: &mut mpsc::Receiver<QueuedDatagram>,
+        stats: &StatsManager,
+        tracker: &OutboundTracker,
+        mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> io::Result<()> {
+        let deadline =
+            tokio::time::Instant::now() + endpoint.send_timeout().max(Duration::from_millis(1));
+        let mut bytes = first.data.len();
+        self.packets.push_back(first);
+        // Leave enough room for the next maximum-size wire datagram without taking a lookahead permit.
+        while self.packets.len() < CAP && bytes <= TURN_BYTES - budget::RECEIVE_BYTES {
+            let Ok(next) = queue.try_recv() else { break };
+            bytes += next.data.len();
+            self.packets.push_back(next);
+        }
+        let mut first_attempt = true;
+        while !self.packets.is_empty() {
+            let result = if !first_attempt && tokio::time::Instant::now() >= deadline {
+                Err(io::ErrorKind::TimedOut.into())
+            } else {
+                send_before_deadline(self.attempt(endpoint), timer.as_mut(), deadline).await
+            };
+            first_attempt = false;
+            let now = monotonic_nanos();
+            let failure = match result {
+                Ok(Ok(Submitted::Sent(n, mut started))) => {
+                    for _ in 0..n {
+                        let packet = self.packets.pop_front().unwrap();
+                        let len = packet.data.len();
+                        accepted_send(endpoint, len);
+                        let start = if len == 0 { None } else { started.take() };
+                        settle_send(endpoint, stats, tracker, len, false, None, Ok(start), now)
+                            .expect("successful native submission");
+                    }
+                    continue;
+                }
+                Ok(Ok(Submitted::Expired)) => {
+                    endpoint
+                        .native
+                        .dropped("queue_expired", Some("queue_expired"));
+                    self.packets.pop_front();
+                    continue;
+                }
+                Ok(Err(error)) if is_auxiliary_retirement(&error) => return Err(error),
+                Ok(Err(error)) => classify_send_error(endpoint, error),
+                Err(error) => unadmitted_timeout(endpoint, error),
+            };
+            if let PacketSendFailure::Transport(error) = &failure
+                && !endpoint.retired()
+            {
+                endpoint.fail_source(ScoreOutcome::from_io_error(error), error);
+            }
+            let packet = self.packets.pop_front().unwrap();
+            let result = settle_send(
+                endpoint,
+                stats,
+                tracker,
+                packet.data.len(),
+                false,
+                None,
+                Err(failure),
+                now,
+            );
+            match result {
+                Err(PacketSendFailure::Rejected(e))
+                    if e.get_ref()
+                        .and_then(|e| e.downcast_ref::<PacketRejection>())
+                        == Some(&PacketRejection::InvalidSize) => {}
+                Err(PacketSendFailure::Congestion(_)) => {}
+                Err(PacketSendFailure::Rejected(e) | PacketSendFailure::Transport(e)) => {
+                    return Err(e);
+                }
+                Ok(()) => unreachable!("settlement lost native send failure"),
+            }
+        }
+        Ok(())
+    }
+}
