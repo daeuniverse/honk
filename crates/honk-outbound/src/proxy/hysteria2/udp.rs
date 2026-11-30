@@ -30,11 +30,30 @@ impl UdpReceive {
     }
 }
 
-fn format_socket_addr(target: SocketAddr, buf: &mut [u8]) -> io::Result<&str> {
-    let mut cursor = io::Cursor::new(&mut *buf);
-    write!(cursor, "{target}")?;
-    let len = cursor.position() as usize;
-    Ok(std::str::from_utf8(&buf[..len]).expect("formatted address is UTF-8"))
+pub(super) enum PreparedPackets {
+    Single(Option<Bytes>),
+    Many(std::vec::IntoIter<Bytes>),
+}
+
+impl Iterator for PreparedPackets {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(packet) => packet.take(),
+            Self::Many(packets) => packets.next(),
+        }
+    }
+}
+
+fn decimal_digits_u16(port: u16) -> usize {
+    match port {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
+    }
 }
 
 impl std::fmt::Debug for Hy2UdpTransport {
@@ -150,23 +169,72 @@ impl Hy2UdpTransport {
         data: &[u8],
         admitted: Option<&AtomicBool>,
     ) -> io::Result<()> {
-        let mut numeric = [0u8; 64];
-        let formatted;
-        let addr = if target == self.target && target_domain == self.target_domain() {
-            self.addr.as_str()
-        } else if let Some(domain) = target_domain {
-            formatted = target_string(target, Some(domain));
-            if formatted.len() as u64 > MAX_ADDRESS_LENGTH {
+        if data.len() > MAX_UDP_SIZE {
+            return Err(crate::proxy::PacketRejection::InvalidSize.into());
+        }
+        if target == self.target && target_domain == self.target_domain() {
+            return self.send_to_address(&self.addr, data, admitted).await;
+        }
+        let packets = self.encode_non_default_target(target, target_domain, data)?;
+        self.state.touch();
+        self.send_datagrams(packets, admitted).await
+    }
+
+    fn next_packet_id(&self) -> u16 {
+        self.packet_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    /// Format and encode a non-default target in a synchronous frame so neither
+    /// the numeric nor the 2 KiB domain buffer enters the `send_to` future.
+    pub(super) fn encode_non_default_target(
+        &self,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+    ) -> io::Result<PreparedPackets> {
+        if let Some(domain) = target_domain {
+            let port = target.port();
+            if domain.len().saturating_add(1 + decimal_digits_u16(port))
+                > MAX_ADDRESS_LENGTH as usize
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Hysteria2: target address too long",
                 ));
             }
-            formatted.as_str()
+            let mut buf = [0u8; MAX_ADDRESS_LENGTH as usize];
+            let mut cursor = io::Cursor::new(buf.as_mut_slice());
+            write!(cursor, "{domain}:{port}").expect("validated domain address fits stack buffer");
+            let len = cursor.position() as usize;
+            let addr = std::str::from_utf8(&buf[..len]).expect("formatted address is UTF-8");
+            self.encode_prepared(addr, data)
         } else {
-            format_socket_addr(target, &mut numeric)?
-        };
-        self.send_to_address(addr, data, admitted).await
+            let mut buf = [0u8; 64];
+            let mut cursor = io::Cursor::new(buf.as_mut_slice());
+            write!(cursor, "{target}").expect("SocketAddr display fits 64-byte stack buffer");
+            let len = cursor.position() as usize;
+            let addr = std::str::from_utf8(&buf[..len]).expect("formatted address is UTF-8");
+            self.encode_prepared(addr, data)
+        }
+    }
+
+    fn encode_prepared(&self, addr: &str, data: &[u8]) -> io::Result<PreparedPackets> {
+        let packet_id = self.next_packet_id();
+        let mut packets =
+            wire::plan_udp_message(self.session_id, packet_id, addr, data, self.max_datagram)
+                .map_err(io::Error::other)?;
+        if packets.len() == 1 {
+            let packet = packets
+                .next()
+                .expect("single-fragment iterator yields once");
+            Ok(PreparedPackets::Single(Some(Bytes::from(packet))))
+        } else {
+            Ok(PreparedPackets::Many(
+                packets.map(Bytes::from).collect::<Vec<_>>().into_iter(),
+            ))
+        }
     }
 
     async fn send_to_address(
@@ -179,17 +247,23 @@ impl Hy2UdpTransport {
             return Err(crate::proxy::PacketRejection::InvalidSize.into());
         }
         self.state.touch();
-        let packet_id = self
-            .packet_id
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
+        let packet_id = self.next_packet_id();
         let packets =
             wire::plan_udp_message(self.session_id, packet_id, addr, data, self.max_datagram)
                 .map_err(io::Error::other)?;
+        self.send_datagrams(packets.map(Bytes::from), admitted)
+            .await
+    }
+
+    async fn send_datagrams(
+        &self,
+        packets: impl Iterator<Item = Bytes>,
+        admitted: Option<&AtomicBool>,
+    ) -> io::Result<()> {
         for packet in packets {
             self.state
                 .conn
-                .send_datagram_wait(bytes::Bytes::from(packet))
+                .send_datagram_wait(packet)
                 .await
                 .map_err(io::Error::other)
                 .map_err(crate::proxy::quic_carrier_io_error)?;

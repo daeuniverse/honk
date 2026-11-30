@@ -1146,6 +1146,180 @@ async fn test_udp_transport_size_rejection_preserves_fragmented_echo() {
 }
 
 #[tokio::test]
+async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
+    let server_addr = start_server(TEST_PASSWORD).await;
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = Hysteria2Handler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let default_target: SocketAddr = "8.8.8.8:53".parse().unwrap();
+    let transport = handler
+        .udp_transport_via_client(client, default_target, None, Duration::from_secs(5))
+        .await
+        .expect("udp_transport_via_client should succeed");
+
+    // Keeping address formatting buffers out of the async state machine avoids
+    // bloating every enclosing UDP endpoint driver future.
+    let fut = transport.send_to(default_target, None, b"probe", None);
+    assert!(
+        std::mem::size_of_val(&fut) < 512,
+        "Hy2UdpTransport::send_to future must not retain 2 KiB address buffer (size={})",
+        std::mem::size_of_val(&fut)
+    );
+    drop(fut);
+
+    // Non-default IPv4 (single and multi-fragment) echoes back with exact peer.
+    let alt_v4: SocketAddr = "1.1.1.1:5353".parse().unwrap();
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(alt_v4, None, b"v4-single", Some(&admitted))
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+    let mut buf = vec![0u8; MAX_UDP_SIZE];
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v4 reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v4);
+    assert_eq!(&buf[..n], b"v4-single");
+
+    let multi_v4 = vec![0x3cu8; 2400];
+    transport
+        .send_to(alt_v4, None, &multi_v4, None)
+        .await
+        .unwrap();
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v4 fragmented reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v4);
+    assert_eq!(&buf[..n], multi_v4.as_slice());
+
+    // Non-default IPv6 with scope_id formats cleanly within [0u8; 64] and echoes back.
+    let alt_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        65535,
+        0,
+        4_294_967_295,
+    ));
+    transport
+        .send_to(alt_v6, None, b"v6-scope", None)
+        .await
+        .unwrap();
+    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
+        .await
+        .expect("v6 reply timed out")
+        .unwrap();
+    assert_eq!(src, alt_v6);
+    assert_eq!(&buf[..n], b"v6-scope");
+
+    // Non-default domain target formats cleanly on the stack and encodes exact wire address.
+    let domain_target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
+    let encoded: Vec<Bytes> = transport
+        .encode_non_default_target(domain_target, Some("alt.example.org"), b"domain-wire")
+        .unwrap()
+        .collect();
+    assert_eq!(encoded.len(), 1);
+    let decoded = decode_udp_message(encoded[0].clone()).unwrap();
+    assert_eq!(
+        decoded.peer(Some("alt.example.org"), domain_target),
+        Some(domain_target)
+    );
+    assert_eq!(decoded.into_payload().as_ref(), b"domain-wire");
+
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(
+            domain_target,
+            Some("alt.example.org"),
+            b"domain-ok",
+            Some(&admitted),
+        )
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+
+    // Exact MAX_ADDRESS_LENGTH boundary: 2042 + ':' + "65535" = 2048 passes the
+    // length guard (rejected only by datagram MTU < 2058, not InvalidInput);
+    // 2043 + ':' + "65535" = 2049 is rejected with InvalidInput before formatting.
+    let max_port_target: SocketAddr = "198.51.100.7:65535".parse().unwrap();
+    let exact_max_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 6);
+    let exact_err = transport
+        .encode_non_default_target(max_port_target, Some(&exact_max_domain), b"x")
+        .err()
+        .expect("2048-byte address exceeds default 1200-byte datagram MTU");
+    assert_eq!(exact_err.kind(), io::ErrorKind::Other);
+
+    let too_long_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 5);
+    let admitted = AtomicBool::new(false);
+    let error = futures_util::FutureExt::now_or_never(transport.send_to(
+        max_port_target,
+        Some(&too_long_domain),
+        b"x",
+        Some(&admitted),
+    ))
+    .expect("oversized domain must fail immediately without I/O")
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(crate::proxy::io_packet_rejection(&error), None);
+    assert!(!admitted.load(Ordering::Acquire));
+
+    // Oversized payload + oversized domain must still report health-neutral InvalidSize.
+    let oversized_payload = vec![0u8; MAX_UDP_SIZE + 1];
+    let error = futures_util::FutureExt::now_or_never(transport.send_to(
+        max_port_target,
+        Some(&too_long_domain),
+        &oversized_payload,
+        None,
+    ))
+    .expect("oversized payload must fail immediately without I/O")
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        crate::proxy::io_packet_rejection(&error),
+        Some(crate::proxy::PacketRejection::InvalidSize)
+    );
+
+    // Empty payload is accepted by send_to and admits one empty-payload datagram.
+    let admitted = AtomicBool::new(false);
+    transport
+        .send_to(alt_v4, None, b"", Some(&admitted))
+        .await
+        .unwrap();
+    assert!(admitted.load(Ordering::Acquire));
+}
+
+#[test]
+fn test_plan_udp_message_empty_and_255_fragment_boundary() {
+    let addr = "8.8.8.8:53";
+    let header = 8 + 1 + addr.len();
+
+    let mut empty = plan_udp_message(1, 2, addr, b"", header).unwrap();
+    assert_eq!(empty.len(), 1);
+    let wire = empty.next().unwrap();
+    assert_eq!(wire.len(), header);
+    assert_eq!(wire[6], 0);
+    assert_eq!(wire[7], 1);
+
+    // Each fragment carries 1 payload byte when max_datagram == header + 1.
+    let data_255 = vec![0x7fu8; 255];
+    let frags = plan_udp_message(1, 3, addr, &data_255, header + 1).unwrap();
+    assert_eq!(frags.len(), 255);
+    let collected: Vec<Vec<u8>> = frags.collect();
+    assert_eq!(collected[0][6], 0);
+    assert_eq!(collected[0][7], 255);
+    assert_eq!(collected[254][6], 254);
+    assert_eq!(collected[254][7], 255);
+
+    // 256 fragments exceed u8 frag_total and must error.
+    let data_256 = vec![0x7fu8; 256];
+    let err = plan_udp_message(1, 4, addr, &data_256, header + 1)
+        .err()
+        .expect("256 fragments must be rejected");
+    assert!(err.to_string().contains("too many fragments"));
+}
+
+#[tokio::test]
 async fn test_salamander_obfs_tcp_udp_echo() {
     let server_addr = start_obfs_server(TEST_PASSWORD, b"obfs-secret").await;
     let mut node = test_node(server_addr.port(), TEST_PASSWORD);
