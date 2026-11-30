@@ -73,9 +73,12 @@ impl BatchIo {
     }
 
     pub(super) fn send(&self, socket: &UdpSocket, tx: Transmit<'_>) -> io::Result<bool> {
-        self.send_with(socket, tx, |socket, tx| {
-            self.state.send_with_status(socket.into(), tx)
-        })
+        self.send_with(
+            socket,
+            tx,
+            |socket, tx| self.state.send_with_status(socket.into(), tx),
+            || self.state.max_gso_segments() <= 1,
+        )
     }
 
     fn send_with(
@@ -83,6 +86,7 @@ impl BatchIo {
         socket: &UdpSocket,
         mut tx: Transmit<'_>,
         mut submit: impl FnMut(&UdpSocket, &Transmit<'_>) -> io::Result<bool>,
+        gso_halted: impl Fn() -> bool,
     ) -> io::Result<bool> {
         let Some(stride) = tx.segment_size.filter(|&stride| stride < tx.contents.len()) else {
             tx.segment_size = None;
@@ -94,6 +98,12 @@ impl BatchIo {
             let sent = socket.try_io(Interest::WRITABLE, || submit(socket, &tx))?;
             if sent {
                 return Ok(true);
+            }
+            // `send_with_status` maps transient non-GSO errors (e.g. ENOBUFS,
+            // route/ICMP errors) to `Ok(false)` without lowering
+            // `max_gso_segments`; avoid latching GSO off or amplifying them.
+            if !gso_halted() {
+                return Ok(false);
             }
             self.latch_gso_fallback(tx.contents.len(), stride);
         }
@@ -152,6 +162,7 @@ mod tests {
                     assert_eq!(tx.segment_size, Some(64));
                     Err(io::ErrorKind::WouldBlock.into())
                 },
+                || false,
             )
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
@@ -203,6 +214,7 @@ mod tests {
                         Err(io::ErrorKind::WouldBlock.into())
                     }
                 },
+                || false,
             );
             if fail_on_call == 1 {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -235,6 +247,7 @@ mod tests {
         let payload = [0x33; 128];
 
         socket.writable().await.unwrap();
+        let halted = std::cell::Cell::new(false);
         let mut seen_segments = Vec::new();
         let submitted = batch
             .send_with(
@@ -248,14 +261,20 @@ mod tests {
                 },
                 |_, tx| {
                     seen_segments.push((tx.segment_size, tx.contents.len()));
-                    // Simulate send_with_status returning Ok(false) on GSO EMSGSIZE/EIO/EINVAL.
-                    Ok(tx.segment_size.is_none())
+                    if tx.segment_size.is_some() {
+                        // Simulate UdpSocketState halting GSO on Linux EIO/EINVAL.
+                        halted.set(true);
+                        Ok(false)
+                    } else {
+                        Ok(true)
+                    }
                 },
+                || halted.get(),
             )
             .unwrap();
         assert!(submitted);
         assert_eq!(seen_segments, vec![(Some(64), 128), (None, 64), (None, 64)]);
-        assert_eq!(batch.max_segments(), 1, "GSO failure must latch segments=1");
+        assert_eq!(batch.max_segments(), 1, "GSO halt must latch segments=1");
 
         socket.writable().await.unwrap();
         let mut second_segments = Vec::new();
@@ -273,9 +292,75 @@ mod tests {
                     second_segments.push((tx.segment_size, tx.contents.len()));
                     Ok(true)
                 },
+                || halted.get(),
             )
             .unwrap();
         assert!(submitted);
         assert_eq!(second_segments, vec![(None, 64), (None, 64)]);
+    }
+
+    #[tokio::test]
+    async fn transient_gso_send_failure_keeps_gso_enabled_and_does_not_split() {
+        let batch = BatchIo::new(false, true, 1400, false).unwrap();
+        if batch.max_segments() <= 1 {
+            return;
+        }
+        let initial_segments = batch.max_segments();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = socket.local_addr().unwrap();
+        let payload = [0x44; 128];
+
+        socket.writable().await.unwrap();
+        let mut calls = 0usize;
+        let submitted = batch
+            .send_with(
+                &socket,
+                Transmit {
+                    destination,
+                    ecn: None,
+                    contents: &payload,
+                    segment_size: Some(64),
+                    src_ip: None,
+                },
+                |_, tx| {
+                    calls += 1;
+                    assert_eq!(tx.segment_size, Some(64));
+                    Ok(false)
+                },
+                || false,
+            )
+            .unwrap();
+        assert!(!submitted);
+        assert_eq!(
+            calls, 1,
+            "transient Ok(false) must not split into single sends"
+        );
+        assert_eq!(
+            batch.max_segments(),
+            initial_segments,
+            "transient Ok(false) must not latch GSO off"
+        );
+
+        socket.writable().await.unwrap();
+        let mut next_segment_size = None;
+        let submitted = batch
+            .send_with(
+                &socket,
+                Transmit {
+                    destination,
+                    ecn: None,
+                    contents: &payload,
+                    segment_size: Some(64),
+                    src_ip: None,
+                },
+                |_, tx| {
+                    next_segment_size = tx.segment_size;
+                    Ok(true)
+                },
+                || false,
+            )
+            .unwrap();
+        assert!(submitted);
+        assert_eq!(next_segment_size, Some(64));
     }
 }

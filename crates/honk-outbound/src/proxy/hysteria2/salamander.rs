@@ -59,6 +59,7 @@ impl Hy2UdpSocket {
         hop: Option<(Arc<[u16]>, Duration)>,
         mtu: u16,
     ) -> io::Result<Self> {
+        let socket = tokio::net::UdpSocket::from_std(crate::quic::marked_udp_socket(ipv6)?)?;
         #[cfg(target_os = "linux")]
         let batch = match BatchIo::new(
             ipv6,
@@ -79,7 +80,6 @@ impl Hy2UdpSocket {
         };
         #[cfg(not(target_os = "linux"))]
         let _ = mtu;
-        let socket = tokio::net::UdpSocket::from_std(crate::quic::marked_udp_socket(ipv6)?)?;
         Ok(Self::with_socket(
             socket,
             obfs,
