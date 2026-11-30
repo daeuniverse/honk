@@ -197,31 +197,22 @@ impl SocksAddr {
         rd: &mut R,
         scheme: AtypScheme,
     ) -> io::Result<Self> {
-        // Read the remaining bytes, then reuse the slice decoder so the
-        // bounds checks live in exactly one place.
-        let body = if atyp == scheme.ipv4 {
-            let mut body = vec![0u8; 4 + 2];
-            rd.read_exact(&mut body).await?;
-            body
+        let mut body = [0u8; 1 + u8::MAX as usize + 2];
+        let (start, end) = if atyp == scheme.ipv4 {
+            (0, 6)
         } else if atyp == scheme.ipv6 {
-            let mut body = vec![0u8; 16 + 2];
-            rd.read_exact(&mut body).await?;
-            body
+            (0, 18)
         } else if atyp == scheme.domain {
-            let mut len = [0u8; 1];
-            rd.read_exact(&mut len).await?;
-            let mut body = vec![0u8; 1 + len[0] as usize + 2];
-            body[0] = len[0];
-            rd.read_exact(&mut body[1..]).await?;
-            body
+            body[0] = rd.read_u8().await?;
+            (1, 1 + usize::from(body[0]) + 2)
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown address type {atyp:#x}"),
             ));
         };
-        let mut cursor = &body[..];
-        WireAddr::body(atyp, &mut cursor, scheme).map(Into::into)
+        rd.read_exact(&mut body[start..end]).await?;
+        WireAddr::body(atyp, &mut &body[..end], scheme).map(Into::into)
     }
 }
 
@@ -434,6 +425,71 @@ mod tests {
         assert!(decode_socks5(&mut &[0x05, 1, 2][..]).is_err());
         assert!(decode_socks5(&mut &[][..]).is_err());
         assert!(decode_socks5(&mut &[0x03, 0, 0, 0][..]).is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_numeric_address_no_heap() {
+        if crate::bootstrap::run_global_test_in_child(
+            "proxy::addr::tests::stream_numeric_address_no_heap",
+        ) {
+            return;
+        }
+        for scheme in [ATYP_SOCKS5, ATYP_SING] {
+            for address in [
+                v4_addr(),
+                SocksAddr::V6("[2001:db8::17]:853".parse().unwrap()),
+            ] {
+                let mut encoded = Vec::new();
+                address.encode_with(&mut encoded, scheme);
+                encoded.push(0xae);
+                let mut src = &encoded[1..];
+                let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+                let got = SocksAddr::read_body(encoded[0], &mut src, scheme)
+                    .await
+                    .unwrap();
+                let delta = region.change();
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "numeric stream address allocated"
+                );
+                assert_eq!(got, address);
+                assert_eq!(src, &[0xae]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_sing_addresses_preserve_length_and_errors() {
+        let scheme = ATYP_SING;
+        let address = SocksAddr::Domain("a".repeat(255), 65535);
+        let mut wire = address.to_vec();
+        wire.push(0xfa);
+        let mut rd = &wire[1..];
+        assert_eq!(
+            SocksAddr::read_body(scheme.domain, &mut rd, scheme)
+                .await
+                .unwrap(),
+            address
+        );
+        assert_eq!(rd, &[0xfa]);
+        for (atyp, mut body, kind) in [
+            (scheme.ipv4, &[0; 5][..], io::ErrorKind::UnexpectedEof),
+            (scheme.ipv6, &[0; 17], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[1, b'x', 0], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[0, 0, 0], io::ErrorKind::InvalidData),
+            (scheme.domain, &[1, 0xff, 0, 1], io::ErrorKind::InvalidData),
+            (0x83, &[], io::ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                SocksAddr::read_body(atyp, &mut body, scheme)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
     }
 
     #[tokio::test]
