@@ -27,7 +27,9 @@ use rand::RngExt;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
-use super::{AeadCipher, UdpDatagram, increment_nonce};
+use super::{AeadCipher, CipherKind, UdpDatagram, increment_nonce, reserve_frame};
+use parking_lot::Mutex;
+use std::io;
 
 const HEADER_TYPE_CLIENT: u8 = 0;
 pub(crate) const HEADER_TYPE_SERVER: u8 = 1;
@@ -56,7 +58,7 @@ pub(crate) fn unix_timestamp() -> u64 {
 /// preceding ones are identity PSKs used for Extensible Identity Headers
 /// (EIH, AES methods only).
 pub(crate) struct Ss2022Method {
-    method: String,
+    kind: CipherKind,
     pub(crate) key_len: usize,
     psks: Vec<Vec<u8>>,
     /// `psk_hashes[i] = BLAKE3(psks[i + 1])[..16]` — the EIH plaintexts.
@@ -72,12 +74,13 @@ impl Ss2022Method {
     pub(crate) fn new(method: &str, password: &str) -> anyhow::Result<Self> {
         use base64::Engine;
         let lower = method.to_lowercase();
-        let (key_len, is_chacha) = match lower.as_str() {
-            "2022-blake3-aes-128-gcm" => (16, false),
-            "2022-blake3-aes-256-gcm" => (32, false),
-            "2022-blake3-chacha20-poly1305" => (32, true),
+        let kind = match lower.as_str() {
+            "2022-blake3-aes-128-gcm" => CipherKind::Aes128,
+            "2022-blake3-aes-256-gcm" => CipherKind::Aes256,
+            "2022-blake3-chacha20-poly1305" => CipherKind::ChaCha,
             _ => anyhow::bail!("unsupported Shadowsocks 2022 method: {}", method),
         };
+        let key_len = kind.key_len();
 
         let mut psks = Vec::new();
         for part in password.split(':') {
@@ -96,7 +99,7 @@ impl Ss2022Method {
         if psks.is_empty() {
             anyhow::bail!("missing Shadowsocks 2022 psk");
         }
-        if psks.len() > 1 && is_chacha {
+        if psks.len() > 1 && kind == CipherKind::ChaCha {
             anyhow::bail!("Shadowsocks 2022 EIH support only available in AES ciphers");
         }
 
@@ -111,7 +114,7 @@ impl Ss2022Method {
             .collect();
 
         Ok(Self {
-            method: lower,
+            kind,
             key_len,
             psks,
             psk_hashes,
@@ -119,7 +122,7 @@ impl Ss2022Method {
     }
 
     fn is_chacha(&self) -> bool {
-        self.method.contains("chacha20")
+        self.kind == CipherKind::ChaCha
     }
 
     /// The last PSK: encrypts the actual traffic.
@@ -141,7 +144,7 @@ impl Ss2022Method {
     }
 
     pub(crate) fn aead(&self, subkey: &[u8]) -> anyhow::Result<AeadCipher> {
-        AeadCipher::new(&self.method, subkey)
+        self.kind.keyed(subkey)
     }
 
     /// TCP Extensible Identity Headers for `salt`, concatenated
@@ -377,44 +380,58 @@ enum ServerSessionSlot {
 /// One session per UDP transport, whatever destinations it carries: random
 /// session id, monotonically increasing packet id for outgoing packets, and
 /// current/previous server session replay windows on the receive path.
-pub(crate) struct Ss2022UdpSession {
+pub(super) struct Ss2022UdpSession {
     method: Ss2022Method,
     session_id: u64,
+    cipher: AeadCipher,
+    // Empty on XChaCha. UDP header and EIH keys are fixed; TCP EIH keys are not.
+    blocks: Box<[AesBlock]>,
+    tx: Mutex<ClientTx>,
+    rx: Mutex<ServerSessions>,
+}
+
+struct ClientTx {
     next_packet_id: u64,
-    /// AES methods: AEAD keyed with `SessionKey(last psk, session_id)`.
-    send_cipher: Option<AeadCipher>,
-    /// chacha method: XChaCha20-Poly1305 keyed directly with the PSK.
-    xchacha_cipher: Option<AeadCipher>,
-    /// chacha method nonce/session-id source.
     xof: Option<Blake3Xof>,
+}
+
+#[derive(Default)]
+struct ServerSessions {
     remote_session: Option<ServerSession>,
     previous_remote_session: Option<ServerSession>,
     previous_remote_seen: u64,
 }
 
 impl Ss2022UdpSession {
-    pub(crate) fn new(method: Ss2022Method) -> anyhow::Result<Self> {
-        let (session_id, send_cipher, xchacha_cipher, xof) = if method.is_chacha() {
+    pub(super) fn new(method: Ss2022Method) -> anyhow::Result<Self> {
+        let (session_id, cipher, xof, blocks) = if method.is_chacha() {
             let mut xof = Blake3Xof::new();
-            let session_id = xof.next_u64();
-            let cipher = AeadCipher::new_xchacha20(method.encryption_psk())?;
-            (session_id, None, Some(cipher), Some(xof))
+            (
+                xof.next_u64(),
+                AeadCipher::new_xchacha20(method.encryption_psk())?,
+                Some(xof),
+                Box::default(),
+            )
         } else {
-            let session_id = rand::rng().random::<u64>();
-            let subkey = method.session_subkey(&session_id.to_be_bytes());
-            let cipher = method.aead(&subkey)?;
-            (session_id, Some(cipher), None, None)
+            let session_id = rand::random::<u64>();
+            let cipher = method.aead(&method.session_subkey(&session_id.to_be_bytes()))?;
+            let blocks = method
+                .psks
+                .iter()
+                .map(|psk| AesBlock::new(psk))
+                .collect::<anyhow::Result<Box<[_]>>>()?;
+            (session_id, cipher, None, blocks)
         };
         Ok(Self {
             method,
             session_id,
-            next_packet_id: 0,
-            send_cipher,
-            xchacha_cipher,
-            xof,
-            remote_session: None,
-            previous_remote_session: None,
-            previous_remote_seen: 0,
+            cipher,
+            blocks,
+            tx: Mutex::new(ClientTx {
+                next_packet_id: 0,
+                xof,
+            }),
+            rx: Mutex::default(),
         })
     }
 
@@ -428,147 +445,135 @@ impl Ss2022UdpSession {
         }
     }
 
-    /// Encapsulate one payload datagram for the server.
-    pub(crate) fn seal_packet(
-        &mut self,
+    pub(super) fn seal_packet(
+        &self,
+        wire: &mut Vec<u8>,
         socks: &[u8],
         target_port: u16,
         payload: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
-        let packet_id = self.next_packet_id;
-        self.next_packet_id += 1;
-        let padding_len = Self::padding_len(target_port, payload.len());
-
-        // chacha construction: nonce | XChaCha20-Poly1305(body)
-        if let Some(xchacha) = &self.xchacha_cipher {
-            let mut nonce = [0u8; UDP_XNONCE_SIZE];
-            self.xof
-                .as_mut()
-                .expect("XOF present for chacha method")
-                .fill(&mut nonce);
-
-            let mut body =
-                Vec::with_capacity(8 + 8 + 1 + 8 + 2 + padding_len + socks.len() + payload.len());
-            body.extend_from_slice(&self.session_id.to_be_bytes());
-            body.extend_from_slice(&packet_id.to_be_bytes());
-            body.push(HEADER_TYPE_CLIENT);
-            body.extend_from_slice(&unix_timestamp().to_be_bytes());
-            body.extend_from_slice(&(padding_len as u16).to_be_bytes());
-            body.extend_from_slice(&vec![0u8; padding_len]);
-            body.extend_from_slice(socks);
-            body.extend_from_slice(payload);
-
-            let sealed = xchacha
-                .seal(&nonce, &body)
-                .map_err(|e| anyhow::anyhow!("seal UDP packet failed: {:?}", e))?;
-            let mut out = Vec::with_capacity(UDP_XNONCE_SIZE + sealed.len());
-            out.extend_from_slice(&nonce);
-            out.extend_from_slice(&sealed);
-            return Ok(out);
-        }
-
-        // AES construction: enc(header) | EIH* | AEAD(body)
-        let mut plain_header = [0u8; 16];
-        plain_header[..8].copy_from_slice(&self.session_id.to_be_bytes());
-        plain_header[8..].copy_from_slice(&packet_id.to_be_bytes());
-
-        let mut body = Vec::with_capacity(1 + 8 + 2 + padding_len + socks.len() + payload.len());
-        body.push(HEADER_TYPE_CLIENT);
-        body.extend_from_slice(&unix_timestamp().to_be_bytes());
-        body.extend_from_slice(&(padding_len as u16).to_be_bytes());
-        body.extend_from_slice(&vec![0u8; padding_len]);
-        body.extend_from_slice(socks);
-        body.extend_from_slice(payload);
-
-        // Body nonce = plaintext separate header bytes [4..16].
-        let sealed = self
-            .send_cipher
-            .as_ref()
-            .expect("send cipher present for AES methods")
-            .seal(&plain_header[4..16], &body)
-            .map_err(|e| anyhow::anyhow!("seal UDP packet failed: {:?}", e))?;
-
-        let mut out = Vec::with_capacity(16 + (self.method.psks.len() - 1) * 16 + sealed.len());
-        // Separate header encrypted with the *first* psk (the server's
-        // identity psk in multi-user deployments).
-        let mut enc_header = plain_header;
-        AesBlock::new(&self.method.psks[0])?.encrypt(&mut enc_header);
-        out.extend_from_slice(&enc_header);
-        // UDP EIH blocks: AES-ECB(psk_i, psk_hashes[i] XOR plain_header).
-        for i in 0..self.method.psks.len().saturating_sub(1) {
-            let mut block_data = [0u8; 16];
-            for j in 0..16 {
-                block_data[j] = self.method.psk_hashes[i][j] ^ plain_header[j];
-            }
-            AesBlock::new(&self.method.psks[i])?.encrypt(&mut block_data);
-            out.extend_from_slice(&block_data);
-        }
-        out.extend_from_slice(&sealed);
-        Ok(out)
-    }
-
-    /// Decapsulate one datagram from the server.
-    pub(crate) fn open_packet(&mut self, packet: &[u8]) -> anyhow::Result<UdpDatagram> {
-        self.open_packet_at(packet, unix_timestamp())
-    }
-
-    fn open_packet_at(&mut self, packet: &[u8], now: u64) -> anyhow::Result<UdpDatagram> {
-        if let Some(xchacha) = &self.xchacha_cipher {
-            if packet.len() < UDP_XNONCE_SIZE + UDP_MINIMAL_PACKET_SIZE {
-                anyhow::bail!("UDP packet too short");
-            }
-            let (nonce, ciphertext) = packet.split_at(UDP_XNONCE_SIZE);
-            let body = xchacha
-                .open(nonce, ciphertext)
-                .map_err(|e| anyhow::anyhow!("open UDP packet failed: {:?}", e))?;
-            if body.len() < 16 {
-                anyhow::bail!("UDP body too short");
-            }
-            let server_session_id = u64::from_be_bytes(body[..8].try_into().unwrap());
-            let server_packet_id = u64::from_be_bytes(body[8..16].try_into().unwrap());
-            let slot = self.server_packet_slot(server_session_id, server_packet_id, now)?;
-            let address_at = 16 + self.server_address_offset(&body[16..], now)?;
-            let datagram = UdpDatagram::new(body, address_at)?;
-            self.commit_server_packet(slot, server_session_id, server_packet_id, None, now);
-            return Ok(datagram);
-        }
-
-        if packet.len() < UDP_MINIMAL_PACKET_SIZE {
-            anyhow::bail!("UDP packet too short");
-        }
-        let mut plain_header: [u8; 16] = packet[..16].try_into().unwrap();
-        AesBlock::new(self.method.encryption_psk())?.decrypt(&mut plain_header);
-        let server_session_id = u64::from_be_bytes(plain_header[..8].try_into().unwrap());
-        let server_packet_id = u64::from_be_bytes(plain_header[8..].try_into().unwrap());
-        let slot = self.server_packet_slot(server_session_id, server_packet_id, now)?;
-
-        let mut new_cipher = None;
-        let cipher = match slot {
-            ServerSessionSlot::Current => self
-                .remote_session
-                .as_ref()
-                .and_then(|session| session.cipher.as_ref())
-                .expect("current AES server session has a cipher"),
-            ServerSessionSlot::Previous => self
-                .previous_remote_session
-                .as_ref()
-                .and_then(|session| session.cipher.as_ref())
-                .expect("previous AES server session has a cipher"),
-            ServerSessionSlot::New => {
-                let subkey = self.method.session_subkey(&plain_header[..8]);
-                new_cipher = Some(self.method.aead(&subkey)?);
-                new_cipher.as_ref().unwrap()
-            }
+    ) -> io::Result<()> {
+        let padding = Self::padding_len(target_port, payload.len());
+        let prefix = if self.blocks.is_empty() {
+            UDP_XNONCE_SIZE + 16
+        } else {
+            self.blocks.len() * 16
         };
-        let body = cipher
-            .open(&plain_header[4..16], &packet[16..])
-            .map_err(|e| anyhow::anyhow!("open UDP packet failed: {:?}", e))?;
-        let address_at = self.server_address_offset(&body, now)?;
-        let datagram = UdpDatagram::new(body, address_at)?;
-        self.commit_server_packet(slot, server_session_id, server_packet_id, new_cipher, now);
+        reserve_frame(
+            wire,
+            prefix + 11 + padding + socks.len() + TAG_LEN,
+            payload.len(),
+        )?;
+
+        let (packet_id, xnonce) = {
+            let mut tx = self.tx.lock();
+            let id = tx.next_packet_id;
+            // A sealed but unsubmitted datagram spends its ID too. MAX never becomes a nonce.
+            tx.next_packet_id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("Shadowsocks UDP session packet ID exhausted"))?;
+            let nonce = tx.xof.as_mut().map(|xof| {
+                let mut b = [0; UDP_XNONCE_SIZE];
+                xof.fill(&mut b);
+                b
+            });
+            (id, nonce)
+        };
+        let mut ids = [0; 16];
+        ids[..8].copy_from_slice(&self.session_id.to_be_bytes());
+        ids[8..].copy_from_slice(&packet_id.to_be_bytes());
+        let body;
+        let nonce: &[u8] = if let Some(xnonce) = &xnonce {
+            wire.extend_from_slice(xnonce);
+            body = wire.len();
+            wire.extend_from_slice(&ids);
+            xnonce
+        } else {
+            let mut header = ids;
+            self.blocks[0].encrypt(&mut header);
+            wire.extend_from_slice(&header);
+            for (block, hash) in self.blocks.iter().zip(&self.method.psk_hashes) {
+                let mut eih = *hash;
+                for (byte, id) in eih.iter_mut().zip(ids) {
+                    *byte ^= id;
+                }
+                block.encrypt(&mut eih);
+                wire.extend_from_slice(&eih);
+            }
+            body = wire.len();
+            &ids[4..]
+        };
+        wire.push(HEADER_TYPE_CLIENT);
+        wire.extend_from_slice(&unix_timestamp().to_be_bytes());
+        wire.extend_from_slice(&(padding as u16).to_be_bytes());
+        wire.resize(wire.len() + padding, 0);
+        wire.extend_from_slice(socks);
+        wire.extend_from_slice(payload);
+        wire.resize(wire.len() + TAG_LEN, 0);
+        self.cipher
+            .seal_in_place(nonce, &mut wire[body..], &[])
+            .map_err(io::Error::other)
+    }
+
+    pub(super) fn open_packet_at<'a>(
+        &self,
+        packet: &'a mut [u8],
+        now: u64,
+    ) -> anyhow::Result<UdpDatagram<'a>> {
+        let mut rx = self.rx.lock();
+        let mut new_cipher = None;
+        let (session, id, slot, body) = if let Some(block) = self.blocks.last() {
+            anyhow::ensure!(
+                packet.len() >= UDP_MINIMAL_PACKET_SIZE,
+                "UDP packet too short"
+            );
+            let (header, body) = packet.split_at_mut(16);
+            let mut ids: [u8; 16] = header[..].try_into().unwrap();
+            block.decrypt(&mut ids);
+            let session = u64::from_be_bytes(ids[..8].try_into().unwrap());
+            let id = u64::from_be_bytes(ids[8..].try_into().unwrap());
+            let slot = rx.server_packet_slot(session, id, now)?;
+            let cipher = match slot {
+                ServerSessionSlot::Current => {
+                    rx.remote_session.as_ref().unwrap().cipher.as_ref().unwrap()
+                }
+                ServerSessionSlot::Previous => rx
+                    .previous_remote_session
+                    .as_ref()
+                    .unwrap()
+                    .cipher
+                    .as_ref()
+                    .unwrap(),
+                ServerSessionSlot::New => {
+                    new_cipher.insert(self.method.aead(&self.method.session_subkey(&ids[..8]))?)
+                }
+            };
+            let n = cipher.open_in_place(&ids[4..], body)?;
+            (session, id, slot, &body[..n])
+        } else {
+            anyhow::ensure!(
+                packet.len() >= UDP_XNONCE_SIZE + UDP_MINIMAL_PACKET_SIZE,
+                "UDP packet too short"
+            );
+            let (nonce, body) = packet.split_at_mut(UDP_XNONCE_SIZE);
+            let n = self.cipher.open_in_place(nonce, body)?;
+            anyhow::ensure!(n >= 16, "UDP body too short");
+            let session = u64::from_be_bytes(body[..8].try_into().unwrap());
+            let id = u64::from_be_bytes(body[8..16].try_into().unwrap());
+            (
+                session,
+                id,
+                rx.server_packet_slot(session, id, now)?,
+                &body[16..n],
+            )
+        };
+        let at = self.server_address_offset(body, now)?;
+        let datagram = UdpDatagram::parse(&body[at..])?;
+        rx.commit_server_packet(slot, session, id, new_cipher, now);
         Ok(datagram)
     }
+}
 
+impl ServerSessions {
     fn server_packet_slot(
         &self,
         server_session_id: u64,
@@ -641,7 +646,9 @@ impl Ss2022UdpSession {
             }
         }
     }
+}
 
+impl Ss2022UdpSession {
     /// Validate the server-to-client main header; returns the offset of the
     /// address that follows it. `body` starts at the header type byte.
     fn server_address_offset(&self, body: &[u8], now: u64) -> anyhow::Result<usize> {

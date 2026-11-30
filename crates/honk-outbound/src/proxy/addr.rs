@@ -63,6 +63,61 @@ pub(crate) enum SocksAddr {
     Domain(String, u16),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WireAddr<'a> {
+    Ip(SocketAddr),
+    Domain(&'a str, u16),
+}
+
+impl<'a> WireAddr<'a> {
+    pub(super) fn decode(cursor: &mut &'a [u8], scheme: AtypScheme) -> io::Result<Self> {
+        let atyp = take(cursor, 1)?[0];
+        Self::body(atyp, cursor, scheme)
+    }
+
+    fn body(atyp: u8, cursor: &mut &'a [u8], scheme: AtypScheme) -> io::Result<Self> {
+        if atyp == scheme.domain {
+            let len = take(cursor, 1)?[0] as usize;
+            if len == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "proxy wire domain is empty",
+                ));
+            }
+            let name = std::str::from_utf8(take(cursor, len)?)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(Self::Domain(
+                name,
+                u16::from_be_bytes(take(cursor, 2)?.try_into().unwrap()),
+            ));
+        }
+        let ip = if atyp == scheme.ipv4 {
+            Ipv4Addr::from(<[u8; 4]>::try_from(take(cursor, 4)?).unwrap()).into()
+        } else if atyp == scheme.ipv6 {
+            Ipv6Addr::from(<[u8; 16]>::try_from(take(cursor, 16)?).unwrap()).into()
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown address type {atyp:#x}"),
+            ));
+        };
+        Ok(Self::Ip(SocketAddr::new(
+            ip,
+            u16::from_be_bytes(take(cursor, 2)?.try_into().unwrap()),
+        )))
+    }
+}
+
+impl From<WireAddr<'_>> for SocksAddr {
+    fn from(value: WireAddr<'_>) -> Self {
+        match value {
+            WireAddr::Ip(SocketAddr::V4(ip)) => Self::V4(ip),
+            WireAddr::Ip(SocketAddr::V6(ip)) => Self::V6(ip),
+            WireAddr::Domain(name, port) => Self::Domain(name.to_owned(), port),
+        }
+    }
+}
+
 impl SocksAddr {
     /// A domain override takes precedence over the IP form; the port always
     /// comes from `target`.
@@ -132,45 +187,7 @@ impl SocksAddr {
     /// Decode an address under the given ATYP numbering, advancing the
     /// cursor past it.
     pub(crate) fn decode_with(cursor: &mut &[u8], scheme: AtypScheme) -> io::Result<Self> {
-        let atyp = take(cursor, 1)?[0];
-        Self::decode_body(atyp, cursor, scheme)
-    }
-
-    /// Decode the body (everything after the ATYP byte) from `cursor`.
-    fn decode_body(atyp: u8, cursor: &mut &[u8], scheme: AtypScheme) -> io::Result<Self> {
-        if atyp == scheme.ipv4 {
-            let ip: [u8; 4] = take(cursor, 4)?.try_into().expect("slice length checked");
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)))
-        } else if atyp == scheme.ipv6 {
-            let ip: [u8; 16] = take(cursor, 16)?.try_into().expect("slice length checked");
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(ip),
-                port,
-                0,
-                0,
-            )))
-        } else if atyp == scheme.domain {
-            let len = take(cursor, 1)?[0] as usize;
-            if len == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "proxy wire domain is empty",
-                ));
-            }
-            let domain = take(cursor, len)?;
-            let domain = std::str::from_utf8(domain)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                .to_string();
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::Domain(domain, port))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown address type {atyp:#x}"),
-            ))
-        }
+        WireAddr::decode(cursor, scheme).map(Into::into)
     }
 
     /// Read the body of an address whose ATYP byte was already consumed,
@@ -204,7 +221,7 @@ impl SocksAddr {
             ));
         };
         let mut cursor = &body[..];
-        Self::decode_body(atyp, &mut cursor, scheme)
+        WireAddr::body(atyp, &mut cursor, scheme).map(Into::into)
     }
 }
 

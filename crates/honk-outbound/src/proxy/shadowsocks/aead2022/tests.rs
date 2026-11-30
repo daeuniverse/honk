@@ -260,12 +260,15 @@ fn server_seal_udp(
 fn test_udp_2022_aes_roundtrip() {
     let psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     let method = Ss2022Method::new("2022-blake3-aes-256-gcm", psk_b64).unwrap();
-    let mut session = Ss2022UdpSession::new(method).unwrap();
+    let session = Ss2022UdpSession::new(method).unwrap();
     let server_method = Ss2022Method::new("2022-blake3-aes-256-gcm", psk_b64).unwrap();
     let (socks, target) = udp_target();
 
     let payload = b"dns query payload";
-    let packet = session.seal_packet(&socks, target.port(), payload).unwrap();
+    let mut packet = Vec::new();
+    session
+        .seal_packet(&mut packet, &socks, target.port(), payload)
+        .unwrap();
     // DNS payload → padding present.
     assert!(packet.len() > 16 + 1 + 8 + 2 + socks.len() + payload.len() + TAG_LEN);
 
@@ -274,7 +277,10 @@ fn test_udp_2022_aes_roundtrip() {
     assert_eq!(opened, payload);
 
     // Second packet increments the packet id.
-    let packet2 = session.seal_packet(&socks, target.port(), payload).unwrap();
+    let mut packet2 = Vec::new();
+    session
+        .seal_packet(&mut packet2, &socks, target.port(), payload)
+        .unwrap();
     let (_, packet_id2, _) = server_open_aes(&server_method, &packet2);
     assert_eq!(packet_id2, 1);
 
@@ -288,11 +294,16 @@ fn test_udp_2022_aes_roundtrip() {
         &socks,
         b"dns response",
     );
-    let opened = session.open_packet(&response).unwrap();
-    assert_eq!(opened.payload(), b"dns response");
+    let mut wire = response.clone();
+    let opened = session.open_packet_at(&mut wire, unix_timestamp()).unwrap();
+    assert_eq!(opened.payload, b"dns response");
 
     // Replay of the same packet must be rejected.
-    assert!(session.open_packet(&response).is_err());
+    assert!(
+        session
+            .open_packet_at(&mut response.clone(), unix_timestamp())
+            .is_err()
+    );
 }
 
 #[test]
@@ -303,10 +314,13 @@ fn test_udp_2022_aes_eih_multi_psk() {
         "AAECAwQFBgcICQoLDA0ODw==:EBESExQVFhcYGRobHB0eHw==",
     )
     .unwrap();
-    let mut session = Ss2022UdpSession::new(m).unwrap();
+    let session = Ss2022UdpSession::new(m).unwrap();
     let (socks, target) = udp_target();
     let payload = b"hello";
-    let packet = session.seal_packet(&socks, target.port(), payload).unwrap();
+    let mut packet = Vec::new();
+    session
+        .seal_packet(&mut packet, &socks, target.port(), payload)
+        .unwrap();
     // Layout: enc_header(16) | EIH(16) | body+tag.
     assert!(packet.len() > 32);
 
@@ -335,11 +349,14 @@ fn test_udp_2022_aes_eih_multi_psk() {
 fn test_udp_2022_chacha_roundtrip() {
     let psk_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     let method = Ss2022Method::new("2022-blake3-chacha20-poly1305", psk_b64).unwrap();
-    let mut session = Ss2022UdpSession::new(method).unwrap();
+    let session = Ss2022UdpSession::new(method).unwrap();
     let (socks, target) = udp_target();
     let payload = b"quic payload";
 
-    let packet = session.seal_packet(&socks, target.port(), payload).unwrap();
+    let mut packet = Vec::new();
+    session
+        .seal_packet(&mut packet, &socks, target.port(), payload)
+        .unwrap();
     assert!(packet.len() > UDP_XNONCE_SIZE + TAG_LEN);
 
     // Server-side parse: nonce || XChaCha20-Poly1305(psk)(body).
@@ -366,9 +383,14 @@ fn test_udp_2022_chacha_roundtrip() {
         b"quic response",
     );
 
-    let opened = session.open_packet(&response).unwrap();
-    assert_eq!(opened.payload(), b"quic response");
-    assert!(session.open_packet(&response).is_err()); // replay
+    let mut wire = response.clone();
+    let opened = session.open_packet_at(&mut wire, unix_timestamp()).unwrap();
+    assert_eq!(opened.payload, b"quic response");
+    assert!(
+        session
+            .open_packet_at(&mut response.clone(), unix_timestamp())
+            .is_err()
+    ); // replay
 }
 
 #[test]
@@ -387,7 +409,7 @@ fn test_udp_2022_server_session_replay_and_rotation() {
     let now = 1_700_000_000;
 
     for (method_name, password) in methods {
-        let mut session =
+        let session =
             Ss2022UdpSession::new(Ss2022Method::new(method_name, password).unwrap()).unwrap();
         let server_method = Ss2022Method::new(method_name, password).unwrap();
         let client_session_id = session.session_id;
@@ -404,21 +426,39 @@ fn test_udp_2022_server_session_replay_and_rotation() {
         };
 
         let a0 = packet(0xa, 0, now, b"a0");
-        assert_eq!(session.open_packet_at(&a0, now).unwrap().payload(), b"a0");
+        assert_eq!(
+            session
+                .open_packet_at(&mut a0.clone(), now)
+                .unwrap()
+                .payload,
+            b"a0"
+        );
         let b0 = packet(0xb, 0, now, b"b0");
-        assert_eq!(session.open_packet_at(&b0, now).unwrap().payload(), b"b0");
-        assert!(session.open_packet_at(&a0, now).is_err());
+        assert_eq!(
+            session
+                .open_packet_at(&mut b0.clone(), now)
+                .unwrap()
+                .payload,
+            b"b0"
+        );
+        assert!(session.open_packet_at(&mut a0.clone(), now).is_err());
 
         let a1 = packet(0xa, 1, now + 10, b"a1");
         assert_eq!(
-            session.open_packet_at(&a1, now + 10).unwrap().payload(),
+            session
+                .open_packet_at(&mut a1.clone(), now + 10)
+                .unwrap()
+                .payload,
             b"a1"
         );
         let c0 = packet(0xc, 0, now + 69, b"c0");
-        assert!(session.open_packet_at(&c0, now + 69).is_err());
+        assert!(session.open_packet_at(&mut c0.clone(), now + 69).is_err());
         let c0 = packet(0xc, 0, now + 70, b"c0");
         assert_eq!(
-            session.open_packet_at(&c0, now + 70).unwrap().payload(),
+            session
+                .open_packet_at(&mut c0.clone(), now + 70)
+                .unwrap()
+                .payload,
             b"c0"
         );
     }
@@ -441,7 +481,7 @@ fn test_udp_2022_failed_server_packet_does_not_mutate_replay_state() {
 
     for (method_name, password) in methods {
         for corrupt_ciphertext in [true, false] {
-            let mut session =
+            let session =
                 Ss2022UdpSession::new(Ss2022Method::new(method_name, password).unwrap()).unwrap();
             let server_method = Ss2022Method::new(method_name, password).unwrap();
             let client_session_id = session.session_id;
@@ -458,7 +498,13 @@ fn test_udp_2022_failed_server_packet_does_not_mutate_replay_state() {
             };
 
             let a0 = packet(client_session_id, 0xa, 0, b"a0");
-            assert_eq!(session.open_packet_at(&a0, now).unwrap().payload(), b"a0");
+            assert_eq!(
+                session
+                    .open_packet_at(&mut a0.clone(), now)
+                    .unwrap()
+                    .payload,
+                b"a0"
+            );
 
             let failed_client_id = if corrupt_ciphertext {
                 client_session_id
@@ -469,13 +515,25 @@ fn test_udp_2022_failed_server_packet_does_not_mutate_replay_state() {
             if corrupt_ciphertext {
                 *failed_b0.last_mut().unwrap() ^= 1;
             }
-            assert!(session.open_packet_at(&failed_b0, now).is_err());
+            assert!(session.open_packet_at(&mut failed_b0.clone(), now).is_err());
 
             let c0 = packet(client_session_id, 0xc, 0, b"c0");
-            assert_eq!(session.open_packet_at(&c0, now).unwrap().payload(), b"c0");
-            assert!(session.open_packet_at(&a0, now).is_err());
+            assert_eq!(
+                session
+                    .open_packet_at(&mut c0.clone(), now)
+                    .unwrap()
+                    .payload,
+                b"c0"
+            );
+            assert!(session.open_packet_at(&mut a0.clone(), now).is_err());
             let a1 = packet(client_session_id, 0xa, 1, b"a1");
-            assert_eq!(session.open_packet_at(&a1, now).unwrap().payload(), b"a1");
+            assert_eq!(
+                session
+                    .open_packet_at(&mut a1.clone(), now)
+                    .unwrap()
+                    .payload,
+                b"a1"
+            );
         }
     }
 }
