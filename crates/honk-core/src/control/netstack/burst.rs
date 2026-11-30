@@ -57,7 +57,7 @@ impl PacketDriver {
         target: BulkTarget,
         frames: &mut [&mut [u8]],
         publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, bool)> {
         let inner = &mut self.local.as_mut().expect("local bulk output target").inner;
         inner.install_burst(&self.scope, now, target, frames, publish)
     }
@@ -94,10 +94,10 @@ impl Inner {
         target: BulkTarget,
         frames: &mut [&mut [u8]],
         mut publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
-    ) -> io::Result<usize> {
+    ) -> io::Result<(usize, bool)> {
         let max = frames.len().min(MAX_TX_BURST);
         if max == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         let frame_size = self.frame_size;
         if frames[..max].iter().any(|f| f.len() != frame_size) {
@@ -139,7 +139,7 @@ impl Inner {
             }
         }
         if credit.funded == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         let mut pins = peer
             .reserve_pins(credit.funded)
@@ -195,6 +195,6 @@ impl Inner {
                 return Err(invalid("inconsistent local TCP burst outcome"));
             }
         }
-        Ok(count)
+        Ok((count, matches!(stop, BurstStop::Limit)))
     }
 }

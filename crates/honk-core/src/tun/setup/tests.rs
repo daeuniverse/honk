@@ -119,6 +119,7 @@ fn uso_negotiation_only_retries_an_unknown_optional_mask() {
         (true, Some(libc::EINVAL), Some(libc::EIO), Err(libc::EIO)),
         (true, Some(libc::EPERM), None, Err(libc::EPERM)),
         (false, None, None, Ok(OFFLOADS)),
+        (false, None, Some(libc::EPERM), Err(libc::EPERM)),
     ] {
         let mut attempts = Vec::new();
         let outcome = negotiate_offloads(plain, |mask| {
@@ -130,7 +131,16 @@ fn uso_negotiation_only_retries_an_unknown_optional_mask() {
             };
             error.map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
         });
-        assert_eq!(outcome.map_err(|e| e.raw_os_error().unwrap()), expected);
+        match expected {
+            Ok(mask) => assert_eq!(outcome.unwrap(), mask),
+            Err(errno) => {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                let message = error.to_string();
+                assert!(message.contains("TUN requires TUNSETOFFLOAD"));
+                assert!(message.contains(&io::Error::from_raw_os_error(errno).to_string()));
+            }
+        }
         assert_eq!(
             attempts.as_slice(),
             match (plain, extended_error) {

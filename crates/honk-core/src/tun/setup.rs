@@ -187,11 +187,17 @@ fn negotiate_offloads(
     try_uso: bool,
     mut set: impl FnMut(libc::c_ulong) -> io::Result<()>,
 ) -> io::Result<libc::c_ulong> {
+    let unsupported = |mask: libc::c_ulong, error| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("TUN requires TUNSETOFFLOAD({mask:#x}): {error}"),
+        )
+    };
     if try_uso {
         match set(USO_OFFLOADS) {
             Ok(()) => return Ok(USO_OFFLOADS),
             Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-                set(OFFLOADS)?;
+                set(OFFLOADS).map_err(|e| unsupported(OFFLOADS, e))?;
                 tracing::info!(
                     requested = USO_OFFLOADS,
                     negotiated = OFFLOADS,
@@ -200,10 +206,10 @@ fn negotiate_offloads(
                 );
                 return Ok(OFFLOADS);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(unsupported(USO_OFFLOADS, error)),
         }
     }
-    set(OFFLOADS)?;
+    set(OFFLOADS).map_err(|e| unsupported(OFFLOADS, e))?;
     Ok(OFFLOADS)
 }
 

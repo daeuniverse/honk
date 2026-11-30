@@ -258,9 +258,12 @@ impl WorkerDirect {
                         break RelayCompletion::Closed;
                     }
                     let Some(local) = local else {
-                        let fallback = self.tun_fallback(socket, close.as_ref());
-                        tokio::pin!(fallback);
-                        break tokio::select! {biased; ()=&mut cancelled=>RelayCompletion::Closed, result=&mut fallback=>result};
+                        break match self.tun_fallback(socket) {
+                            Ok(copy) => {
+                                tokio::select! { biased; () = &mut cancelled => RelayCompletion::Closed, result = copy => result }
+                            }
+                            Err(error) => RelayCompletion::LocalError(error),
+                        };
                     };
                     break match self.fallback(local, socket, close.as_ref()) {
                         Ok(copy) => copy.await,
@@ -322,16 +325,28 @@ impl WorkerDirect {
         let _ = retired;
     }
 
-    async fn tun_fallback(
+    fn tun_fallback(
         &mut self,
         socket: std::net::TcpStream,
-        close: Option<&Arc<CloseSignal>>,
-    ) -> RelayCompletion {
+    ) -> io::Result<impl Future<Output = RelayCompletion> + Send + '_> {
+        fn frame_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
+            size_of::<F>()
+        }
+        let metadata = self
+            .flow
+            .packet_stream()
+            .expect("packet direct flow")
+            .try_reserve_memory(frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let copy = Box::pin(self.copy_tun(TcpStream::from_std(socket)?));
+        Ok(async move {
+            let _metadata = metadata;
+            copy.await
+        })
+    }
+
+    async fn copy_tun(&mut self, socket: TcpStream) -> RelayCompletion {
         let _credit = self.tun_copy.take().expect("pre-funded TUN copy fallback");
-        let socket = match TcpStream::from_std(socket) {
-            Ok(socket) => socket,
-            Err(error) => return RelayCompletion::LocalError(error),
-        };
         self.stats.record_direct_attach_fallback(true);
         let mut progress = self.observer.copy_progress();
         progress.first_response =
@@ -346,11 +361,10 @@ impl WorkerDirect {
             target_addr: destination,
             target_domain: None,
         };
-        let relay =
-            input::relay_until_close(close, self.flow.relay(proxy, client, destination, progress));
+        let relay = self.flow.relay(proxy, client, destination, progress);
         #[cfg(feature = "native-api")]
         let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
-        relay.await
+        RelayCompletion::Relayed(relay.await)
     }
 
     fn fallback<'a>(
@@ -488,6 +502,25 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn boxed_tun_fallback_does_not_embed_the_copy_future() {
+        fn boxed_bytes<'a, F: Future>(
+            _: fn(&'a mut WorkerDirect, std::net::TcpStream) -> io::Result<F>,
+        ) -> usize {
+            size_of::<F>()
+        }
+        fn inline_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
+            size_of::<F>()
+        }
+        let boxed = boxed_bytes(WorkerDirect::tun_fallback);
+        let inline = inline_bytes(WorkerDirect::copy_tun);
+        assert!(
+            boxed <= 128 && boxed < inline,
+            "TUN fallback {boxed} bytes vs inline copy {inline}"
+        );
+        println!("TUN_FALLBACK_FRAME boxed={boxed} inline={inline}");
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn worker_direct_fallback_copy_budget_boundary() {

@@ -526,7 +526,12 @@ fn register_umem(
         registration.tx_metadata_len = super::TX_METADATA_LEN as u32;
         match set(fd, &registration) {
             Ok(()) => return Ok(TxRegistration::Registered),
-            Err(first) if matches!(first.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+            Err(first)
+                if matches!(
+                    first.raw_os_error(),
+                    Some(libc::EINVAL | libc::EOPNOTSUPP | libc::E2BIG)
+                ) =>
+            {
                 registration.flags = 0;
                 registration.tx_metadata_len = 0;
                 set(fd, &registration).map_err(|second| {
@@ -715,6 +720,7 @@ mod tests {
             None,
             Some(libc::EINVAL),
             Some(libc::EOPNOTSUPP),
+            Some(libc::E2BIG),
             Some(libc::ENOMEM),
         ] {
             for fallback in [None, Some(libc::ENOBUFS)] {
@@ -759,7 +765,7 @@ mod tests {
                 }
                 assert_eq!(
                     calls,
-                    if matches!(probe, Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+                    if matches!(probe, Some(libc::EINVAL | libc::EOPNOTSUPP | libc::E2BIG)) {
                         2
                     } else {
                         1

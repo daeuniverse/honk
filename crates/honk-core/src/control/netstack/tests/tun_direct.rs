@@ -104,6 +104,57 @@ async fn shared_direct_rechecks_pending_work_and_publishes_unlocked() {
 }
 
 #[tokio::test]
+async fn closed_half_open_cancels_direct_without_attaching_the_socket() {
+    let now = Instant::now();
+    let client = "192.0.2.1:40010".parse().unwrap();
+    let (scope, owner, budget) = runtime(now);
+    assert_eq!(
+        scope.receive(&segment(client, 45, 0, tcp::SYN, &[]), now),
+        Rx::Consumed
+    );
+    let (syn, flow) = scope.poll_accept().unwrap();
+    scope.drive(now);
+    let syn_ack = output(&scope);
+    assert_eq!(decode(&syn_ack).0.flags, tcp::SYN | tcp::ACK);
+    syn_ack.release();
+    let mut driver = owner.hand_off();
+    let fence = PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)
+        .unwrap()
+        .unwrap();
+    let (attach, mut observer, _peer, _) = connected(&budget);
+    flow.submit_tun_direct(attach);
+    driver.service_tun_direct(&mut context(), now).unwrap();
+    assert!(observer.poll_update(&mut context()).is_pending());
+    let state = || {
+        scope
+            .0
+            .inner
+            .lock()
+            .stack
+            .as_ref()
+            .unwrap()
+            .tcp_state(syn.id)
+    };
+    assert_eq!(state(), Some(honk_netstack::TcpState::SynReceived));
+    // Unlike local tcp_abort, a peer reset retains the error for the open application.
+    assert_eq!(
+        scope.receive(&segment(client, 46, 0, tcp::RST, &[]), now),
+        Rx::Consumed
+    );
+    assert_eq!(state(), Some(honk_netstack::TcpState::Closed));
+    driver.service_tun_direct(&mut context(), now).unwrap();
+    assert!(
+        matches!(observer.poll_update(&mut context()), Poll::Ready((s,Some(DirectOutcome::Cancelled))) if !s.attached)
+    );
+    assert!(!driver.tun_direct_attached());
+    scope.shutdown(true);
+    drop((flow, observer, driver, fence));
+    owner.run().await;
+    drop(scope);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
 async fn shared_direct_refusal_returns_original_cookie_before_any_io() {
     let now = Instant::now();
     let (scope, owner, budget) = runtime(now);

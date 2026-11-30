@@ -190,7 +190,7 @@ impl PacketDriver {
                     entry.request = Some(attach);
                     continue;
                 }
-                if state.is_none() {
+                if matches!(state, None | Some(honk_netstack::TcpState::Closed)) {
                     b.clear(id);
                     drop(inner);
                     attach.cancel();

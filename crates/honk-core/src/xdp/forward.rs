@@ -257,6 +257,30 @@ impl Realm {
     }
 }
 
+enum OutputBatch {
+    Ready(usize, bool),
+    Blocked(usize),
+}
+
+fn service_output_batches(
+    mut next: impl FnMut(usize) -> anyhow::Result<OutputBatch>,
+) -> anyhow::Result<(usize, bool)> {
+    let mut serviced = 0;
+    while serviced < BATCH {
+        match next(BATCH - serviced)? {
+            OutputBatch::Blocked(count) => return Ok((serviced + count, true)),
+            OutputBatch::Ready(0, _) => break,
+            OutputBatch::Ready(count, more) => {
+                serviced += count;
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+    Ok((serviced, false))
+}
+
 pub(super) fn service_generated_output(
     realm: &mut Realm,
     port: &mut Port<Retained>,
@@ -269,56 +293,44 @@ pub(super) fn service_generated_output(
     let class_index = usize::from(class == TxClass::Bulk);
     let (_, max_length) = realm.generated.expect("eligible generated Endpoint output");
     let mut outputs = None;
-    let mut serviced = 0;
-    while serviced < BATCH {
+    service_output_batches(|remaining| {
         let mut no_credit = false;
         if realm.pending[class_index].is_none() {
             if class == TxClass::Bulk {
-                let (sent, blocked) =
-                    realm.transmit_udp_replies(port, ifindex, BATCH - serviced)?;
-                serviced += sent;
+                let (sent, blocked) = realm.transmit_udp_replies(port, ifindex, remaining)?;
                 if blocked {
-                    return Ok((serviced, true));
+                    return Ok(OutputBatch::Blocked(sent));
                 }
                 if sent != 0 {
-                    continue;
+                    return Ok(OutputBatch::Ready(sent, true));
                 }
             }
             if class == TxClass::Bulk
-                && BATCH - serviced >= 2
+                && remaining >= 2
                 && let Some(target) = realm.driver.bulk_target()
             {
                 let header = realm.output_header(target.path, ifindex, target.address.is_ipv6())?;
                 if header.len() != realm.generated.unwrap().0 {
                     return Err(io::Error::other("generated Endpoint header length changed").into());
                 }
-                match port.transmit_generated_burst(
-                    class,
-                    max_length,
-                    BATCH - serviced,
-                    |frames, sink| {
-                        let mut heads: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
-                        let mut bodies: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
-                        let count = frames.len();
-                        for (i, frame) in frames.iter_mut().enumerate() {
-                            (heads[i], bodies[i]) = frame.split_at_mut(header.len());
-                        }
-                        realm.driver.materialize_burst_into(
-                            now,
-                            target,
-                            &mut bodies[..count],
-                            |i, tx, owner| {
-                                heads[i].copy_from_slice(&header);
-                                sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
-                            },
-                        )
-                    },
-                ) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        serviced += count;
-                        continue;
+                match port.transmit_generated_burst(class, max_length, remaining, |frames, sink| {
+                    let mut heads: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                    let mut bodies: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                    let count = frames.len();
+                    for (i, frame) in frames.iter_mut().enumerate() {
+                        (heads[i], bodies[i]) = frame.split_at_mut(header.len());
                     }
+                    realm.driver.materialize_burst_into(
+                        now,
+                        target,
+                        &mut bodies[..count],
+                        |i, tx, owner| {
+                            heads[i].copy_from_slice(&header);
+                            sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
+                        },
+                    )
+                }) {
+                    Ok((count, more)) => return Ok(OutputBatch::Ready(count, more)),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => no_credit = true,
                     Err(error) => return Err(error.into()),
                 }
@@ -337,17 +349,14 @@ pub(super) fn service_generated_output(
                     )
                 }) {
                     Ok(_) => match attempt {
-                        GeneratedAttempt::Emitted => {
-                            serviced += 1;
-                            continue;
-                        }
-                        GeneratedAttempt::Idle => break,
+                        GeneratedAttempt::Emitted => return Ok(OutputBatch::Ready(1, true)),
+                        GeneratedAttempt::Idle => return Ok(OutputBatch::Ready(0, false)),
                         GeneratedAttempt::Closed => {
                             ensure!(
                                 endpoints.is_closing(),
                                 "XDP packet scope ended before endpoint close"
                             );
-                            break;
+                            return Ok(OutputBatch::Ready(0, false));
                         }
                         GeneratedAttempt::CpuQueuePending => {}
                     },
@@ -360,20 +369,20 @@ pub(super) fn service_generated_output(
         let capacity = port.tx_packet_capacity(class)?;
         let outputs = outputs.get_or_insert_with(|| std::array::from_fn::<_, BATCH, _>(|_| None));
         let (selected, pending_path) =
-            realm.poll_outputs(cx, class, capacity, &mut outputs[..BATCH - serviced]);
+            realm.poll_outputs(cx, class, capacity, &mut outputs[..remaining]);
         let count = match selected {
             Poll::Ready(Some(count)) => count,
             Poll::Ready(None) if !endpoints.is_closing() => {
                 anyhow::bail!("XDP packet scope ended before endpoint close");
             }
-            _ => return Ok((serviced, no_credit)),
+            _ if no_credit => return Ok(OutputBatch::Blocked(0)),
+            _ => return Ok(OutputBatch::Ready(0, false)),
         };
         if !realm.transmit_cpu_outputs(port, class, ifindex, pending_path, &mut outputs[..count])? {
-            return Ok((serviced, true));
+            return Ok(OutputBatch::Blocked(0));
         }
-        serviced += count;
-    }
-    Ok((serviced, false))
+        Ok(OutputBatch::Ready(count, true))
+    })
 }
 
 pub(super) fn finish_transmit<T>(
@@ -447,4 +456,45 @@ pub(super) fn submit_member_output(
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_stack_burst_does_not_probe_the_device_twice() {
+        let now = Instant::now();
+        let mut cfg = honk_netstack::Config::new([31; 32]);
+        cfg.local_v4 = Some("192.0.2.1".parse().unwrap());
+        let mut stack = honk_netstack::Stack::new(cfg, now);
+        stack
+            .tcp_connect(now, "192.0.2.2:80".parse().unwrap())
+            .unwrap();
+        let mut storage = [[0u8; 1500]; 4];
+        let mut calls = 0;
+        let (count, blocked) = service_output_batches(|remaining| {
+            calls += 1;
+            let mut frames = storage.each_mut().map(|p| &mut p[..]);
+            let limit = frames.len().min(remaining);
+            let (n, stop) = stack.poll_transmit_burst(
+                now,
+                honk_netstack::TxCaps::NONE,
+                false,
+                &mut frames[..limit],
+                |_, _, _, _| true,
+            );
+            assert!(matches!(
+                stop,
+                honk_netstack::BurstStop::Idle | honk_netstack::BurstStop::Deferred
+            ));
+            Ok(OutputBatch::Ready(
+                n,
+                matches!(stop, honk_netstack::BurstStop::Limit),
+            ))
+        })
+        .unwrap();
+        assert_eq!((count, blocked), (1, false));
+        assert_eq!(calls, 1, "partial burst probed the device again");
+    }
 }
