@@ -148,7 +148,7 @@ conn 視窗同時是每連線記憶體預算，因此慢消費者最多緩衝約
 
 預設傳送 MTU 從 1200 位元組開始，可透過路徑 MTU 探索增大。明確設定 `mtu` 會同時指定初始 UDP 酬載大小與探索上限。將 `quic_disable_mtu_discovery` 設為 `true` 後，用戶端會停止傳送路徑 MTU 探測封包。
 
-大於 1252 時在常規 socket 上啟用 GSO，但不包括 Hysteria2 混淆和跳埠 socket。`HONK_QUIC_GSO=0` 強制關閉 GSO。
+大於 1252 時在常規 socket 上啟用 GSO；在 Linux 上也對 Hysteria2 混淆和跳埠 socket 啟用 GSO（受最多 16 個 segment 和 65,507 位元組 UDP 批次上限雙重限制，不支援時自動回退為單封包傳送）。`HONK_QUIC_GSO=0` 強制關閉 GSO。
 
 分享連結裡格式錯誤或超出範圍的 `mtu` 會被忽略，不會使連結被拒絕。
 

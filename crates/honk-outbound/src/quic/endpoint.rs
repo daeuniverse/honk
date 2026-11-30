@@ -54,16 +54,25 @@ where
     client_endpoint_with_mtu_and_owner(ipv6, 1252, owner, Some(runtime))
 }
 
-pub(super) fn clamp_quic_payload_size(mtu: u16) -> u16 {
+pub(crate) fn clamp_quic_payload_size(mtu: u16) -> u16 {
     mtu.clamp(1200, 65527)
 }
 
 pub(super) fn default_gso_enabled(max_udp_payload_size: u16) -> bool {
     max_udp_payload_size > 1252
 }
-pub(super) const MAX_QUIC_GSO_SEGMENTS: usize = 16;
+pub(crate) const MAX_QUIC_GSO_SEGMENTS: usize = 16;
 
-pub(super) fn gso_transmit_segments(enabled: bool, kernel_max: usize) -> usize {
+pub(crate) fn quic_gso_enabled(mtu: u16) -> bool {
+    static GSO_OVERRIDE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
+        std::env::var("HONK_QUIC_GSO")
+            .ok()
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    });
+    (*GSO_OVERRIDE).unwrap_or_else(|| default_gso_enabled(clamp_quic_payload_size(mtu)))
+}
+
+pub(crate) fn gso_transmit_segments(enabled: bool, kernel_max: usize) -> usize {
     if enabled {
         kernel_max.min(MAX_QUIC_GSO_SEGMENTS)
     } else {
@@ -96,16 +105,10 @@ where
         .ok_or_else(|| io::Error::other("no async runtime available for QUIC"))?;
     let io = tokio::net::UdpSocket::from_std(socket)?;
     let inner = quinn::udp::UdpSocketState::new((&io).into())?;
-    static GSO_OVERRIDE: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        std::env::var("HONK_QUIC_GSO")
-            .ok()
-            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    });
-    let gso = (*GSO_OVERRIDE).unwrap_or_else(|| default_gso_enabled(max_udp_payload_size));
     let socket = Arc::new(NoGsoUdpSocket {
         io,
         inner,
-        gso,
+        gso: quic_gso_enabled(max_udp_payload_size),
         _owner: owner,
     });
     Endpoint::new_with_abstract_socket(

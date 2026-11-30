@@ -9,16 +9,20 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
         for hopping in [false, true] {
             for obfs in [false, true] {
                 let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let socket = Arc::new(Hy2UdpSocket::from_socket(
-                    raw,
-                    obfs.then(|| Arc::from(password)),
-                    hopping.then(|| {
-                        (
-                            vec![hop.local_addr().unwrap().port()],
-                            Duration::from_secs(60),
-                        )
-                    }),
-                ));
+                let socket = Arc::new(
+                    Hy2UdpSocket::from_socket(
+                        raw,
+                        obfs.then(|| Arc::from(password)),
+                        hopping.then(|| {
+                            (
+                                Arc::from([hop.local_addr().unwrap().port()]),
+                                Duration::from_secs(60),
+                            )
+                        }),
+                        false,
+                    )
+                    .unwrap(),
+                );
                 let mut poller = socket.clone().create_io_poller();
                 std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
                     .await
@@ -35,9 +39,9 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
                 assert!(!submit(b"invalid", Some(0)).unwrap());
                 assert!(!submit(b"invalid", Some(6)).unwrap());
                 #[cfg(target_os = "linux")]
-                assert_eq!(
-                    submit(&vec![0; 65536], None).unwrap_err().raw_os_error(),
-                    Some(libc::EMSGSIZE)
+                assert!(
+                    !submit(&vec![0; 65536], None).unwrap(),
+                    "tolerated EMSGSIZE is not submission"
                 );
                 let peer = if hopping { &hop } else { &base };
                 for stride in [None, Some(7), Some(8)] {
@@ -58,6 +62,165 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
     })
     .await
     .expect("strict Hy2 send did not deliver on the selected port");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hy2_gso_keeps_wire_boundaries_and_confirms_the_short_tail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let destination = "127.0.0.1:1".parse().unwrap();
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        if quinn::udp::UdpSocketState::new((&probe).into())
+            .unwrap()
+            .max_gso_segments()
+            == 1
+        {
+            return;
+        }
+        let password = b"batch-test-password".as_slice();
+        for obfs in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let socket = Arc::new(
+                Hy2UdpSocket::from_socket(
+                    raw,
+                    obfs.then(|| Arc::from(password)),
+                    Some((Arc::from([port]), Duration::from_secs(60))),
+                    true,
+                )
+                .unwrap(),
+            );
+            let cap = socket.max_transmit_segments();
+            assert!(cap > 1, "the kernel supports GSO but Hy2 did not enable it");
+
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+            for stride in [64, 65507 / cap + 16] {
+                let payload: Vec<_> = (0..cap * stride - 3)
+                    .map(|i| (i / stride + i % stride) as u8)
+                    .collect();
+                assert!(
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination,
+                            ecn: None,
+                            contents: &payload,
+                            segment_size: Some(stride),
+                            src_ip: None,
+                        })
+                        .unwrap()
+                );
+                let mut wire = vec![0; stride + SALAMANDER_SALT_LEN];
+                for expected in payload.chunks(stride) {
+                    let (n, addr) = peer.recv_from(&mut wire).await.unwrap();
+                    assert_eq!(addr, socket.local_addr().unwrap());
+                    let len = if obfs {
+                        assert_eq!(n, expected.len() + SALAMANDER_SALT_LEN);
+                        salamander_open(password, &mut wire[..n]).unwrap()
+                    } else {
+                        n
+                    };
+                    assert_eq!(&wire[..len], expected);
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn hy2_ipv6_gso_and_recvmmsg_roundtrip() {
+    let Ok(peer) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+        return;
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let password = b"ipv6-batch-password".as_slice();
+        for obfs in [false, true] {
+            let raw = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+            let socket = Arc::new(
+                Hy2UdpSocket::from_socket(raw, obfs.then(|| Arc::from(password)), None, true)
+                    .unwrap(),
+            );
+            let mut poller = socket.clone().create_io_poller();
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                .await
+                .unwrap();
+
+            let cap = socket.max_transmit_segments();
+            if cap > 1 {
+                let stride = 64usize;
+                let segments = cap.min(4);
+                let payload: Vec<u8> = (0..segments * stride - 5).map(|i| i as u8).collect();
+                assert!(
+                    socket
+                        .try_send_with_status(&quinn::udp::Transmit {
+                            destination: peer.local_addr().unwrap(),
+                            ecn: None,
+                            contents: &payload,
+                            segment_size: Some(stride),
+                            src_ip: None,
+                        })
+                        .unwrap()
+                );
+                let mut wire = vec![0; stride + SALAMANDER_SALT_LEN];
+                for expected in payload.chunks(stride) {
+                    let (n, addr) = peer.recv_from(&mut wire).await.unwrap();
+                    assert_eq!(addr, socket.local_addr().unwrap());
+                    let len = if obfs {
+                        assert_eq!(n, expected.len() + SALAMANDER_SALT_LEN);
+                        salamander_open(password, &mut wire[..n]).unwrap()
+                    } else {
+                        n
+                    };
+                    assert_eq!(&wire[..len], expected);
+                }
+            }
+
+            let dst = socket.local_addr().unwrap();
+            if obfs {
+                peer.send_to(&[0; SALAMANDER_SALT_LEN], dst).await.unwrap();
+            }
+            for data in [b"v6-one".as_slice(), b"v6-two".as_slice()] {
+                let wire = if obfs {
+                    salamander_seal(password, data)
+                } else {
+                    data.to_vec()
+                };
+                peer.send_to(&wire, dst).await.unwrap();
+            }
+
+            let mut received = Vec::new();
+            while received.len() < 2 {
+                let mut a = [0u8; 64];
+                let mut b = [0u8; 64];
+                let mut c = [0u8; 64];
+                let mut meta = [quinn::udp::RecvMeta::default(); 3];
+                let count = {
+                    let mut bufs = [
+                        IoSliceMut::new(&mut a),
+                        IoSliceMut::new(&mut b),
+                        IoSliceMut::new(&mut c),
+                    ];
+                    std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
+                        .await
+                        .unwrap()
+                };
+                let slices = [&a[..], &b[..], &c[..]];
+                for i in 0..count {
+                    assert_eq!(meta[i].addr, peer.local_addr().unwrap());
+                    received.push(slices[i][..meta[i].len].to_vec());
+                }
+            }
+            assert_eq!(received, vec![b"v6-one".to_vec(), b"v6-two".to_vec()]);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(feature = "flow-observation")]

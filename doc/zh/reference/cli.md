@@ -237,7 +237,7 @@ HONK_QUIC_GSO=1 honk-core
 
 `1` 或不区分大小写的 `true` 强制开启 UDP GSO；其他任何值都强制关闭，空值也一样。该值第一次使用后缓存。
 
-没覆盖时，GSO 在保守的 1252 字节 MTU 下保持关闭。显式设了更大的 `mtu`，honk 就自动开启 GSO，并把批量限制在最多 16 个 segment。
+没覆盖时，GSO 在保守的 1252 字节 MTU 下保持关闭。显式设了更大的 `mtu`，honk 就自动开启 GSO，并把批量限制在最多 16 个 segment；Linux 上的 Hysteria2 混淆和跳端口 socket 还会额外受 65,507 字节 UDP 上限限制，不支持时自动回退为单包发送。
 
 ### HONK_QUIC_BBR
 

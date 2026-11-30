@@ -907,14 +907,10 @@ impl PacketTransport for TuicUdpTransport {
                 msg.data,
             );
             if let Some((data, peer)) = complete {
-                if data.len() > buf.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "TUIC packet exceeds buffer",
-                    ));
-                }
-                buf[..data.len()].copy_from_slice(&data);
-                return Ok((data.len(), peer));
+                let len = data.copy_to(buf).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
+                })?;
+                return Ok((len, peer));
             }
         }
     }

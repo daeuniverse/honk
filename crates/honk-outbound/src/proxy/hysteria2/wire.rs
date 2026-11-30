@@ -1,9 +1,11 @@
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 
+use bytes::Bytes;
 use rand::RngExt;
 
-use crate::proxy::addr::SocksAddr;
+use crate::proxy::addr::dialed_domain_peer;
 use crate::quic::recv_read_exact as read_exact;
 
 /// Auth request target: `POST https://hysteria/auth` (`protocol/http.go:8-10`).
@@ -109,19 +111,44 @@ pub(super) fn encode_tcp_request(addr: &str) -> Vec<u8> {
     out
 }
 
-/// One inbound UDP message (datagram), see `protocol/proxy.go:162-169`.
+#[derive(Debug)]
+enum UdpPeer {
+    Ip(SocketAddr),
+    Domain { host: Range<usize>, port: u16 },
+}
+
+/// One decoded inbound UDP message datagram, see `protocol/proxy.go:162-169`.
 #[derive(Debug)]
 pub(super) struct UdpInbound {
     pub(super) session_id: u32,
     pub(super) packet_id: u16,
     pub(super) frag_id: u8,
     pub(super) frag_total: u8,
-    pub(super) addr: SocksAddr,
-    pub(super) data: Vec<u8>,
+    peer: UdpPeer,
+    payload_offset: usize,
+    data: Bytes,
+}
+
+impl UdpInbound {
+    #[inline]
+    pub(super) fn peer(&self, dialed: Option<&str>, target: SocketAddr) -> Option<SocketAddr> {
+        match &self.peer {
+            UdpPeer::Ip(peer) => Some(*peer),
+            UdpPeer::Domain { host, port } => {
+                dialed_domain_peer(dialed, target, &self.data[host.clone()], *port)
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_payload(mut self) -> Bytes {
+        bytes::Buf::advance(&mut self.data, self.payload_offset);
+        self.data
+    }
 }
 
 /// Decode a UDP message datagram (`protocol/proxy.go:195-221`).
-pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
+pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
     if data.len() < 9 {
         return None;
     }
@@ -153,15 +180,17 @@ pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
         return None;
     }
     let addr = std::str::from_utf8(&data[start..end]).ok()?;
-    let addr = match addr.parse::<SocketAddr>() {
-        Ok(SocketAddr::V4(addr)) => SocksAddr::V4(addr),
-        Ok(SocketAddr::V6(addr)) => SocksAddr::V6(addr),
+    let peer = match addr.parse::<SocketAddr>() {
+        Ok(peer) => UdpPeer::Ip(peer),
         Err(_) => {
             let (host, port) = addr.rsplit_once(':')?;
             if host.is_empty() || host.contains([':', '[', ']']) {
                 return None;
             }
-            SocksAddr::Domain(host.to_owned(), port.parse().ok()?)
+            UdpPeer::Domain {
+                host: start..start + host.len(),
+                port: port.parse().ok()?,
+            }
         }
     };
     Some(UdpInbound {
@@ -169,8 +198,9 @@ pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
         packet_id,
         frag_id,
         frag_total,
-        addr,
-        data: data[end..].to_vec(),
+        peer,
+        payload_offset: end,
+        data,
     })
 }
 
@@ -194,41 +224,30 @@ pub(super) fn encode_udp_message(
     out
 }
 
-/// Build the datagram sequence for one UDP payload, fragmenting like sing's
-/// `fragUDPMessage` (`packet.go:87-116`): every fragment repeats the full
-/// header (address included — the no-address optimization is marked
-/// "not work in hysteria" upstream).
-pub(super) fn fragment_udp_message(
+/// Every fragment repeats the full header, including the address (`packet.go:87-116`).
+pub(super) fn plan_udp_message<'a>(
     session_id: u32,
     packet_id: u16,
-    addr: &str,
-    data: &[u8],
+    addr: &'a str,
+    data: &'a [u8],
     max_datagram: usize,
-) -> anyhow::Result<Vec<Vec<u8>>> {
+) -> anyhow::Result<impl DoubleEndedIterator<Item = Vec<u8>> + ExactSizeIterator + 'a> {
     let header = 8 + varint_len(addr.len() as u64) + addr.len();
-    if header + data.len() <= max_datagram {
-        return Ok(vec![encode_udp_message(
-            session_id, packet_id, 0, 1, addr, data,
-        )]);
-    }
-    let chunk = max_datagram.saturating_sub(header);
-    if chunk == 0 {
-        anyhow::bail!("datagram MTU {max_datagram} too small for the UDP message header");
-    }
-    let frag_total = data.len().div_ceil(chunk);
-    if frag_total > u8::MAX as usize {
-        anyhow::bail!("UDP payload {} bytes needs too many fragments", data.len());
-    }
-    let mut out = Vec::with_capacity(frag_total);
-    for (frag_id, piece) in data.chunks(chunk).enumerate() {
-        out.push(encode_udp_message(
-            session_id,
-            packet_id,
-            frag_id as u8,
-            frag_total as u8,
-            addr,
-            piece,
-        ));
-    }
-    Ok(out)
+    let (chunk, total) = if header + data.len() <= max_datagram {
+        (data.len(), 1)
+    } else {
+        let chunk = max_datagram.saturating_sub(header);
+        if chunk == 0 {
+            anyhow::bail!("datagram MTU {max_datagram} too small for the UDP message header");
+        }
+        let total = u8::try_from(data.len().div_ceil(chunk)).map_err(|_| {
+            anyhow::anyhow!("UDP payload {} bytes needs too many fragments", data.len())
+        })?;
+        (chunk, total)
+    };
+    Ok((0..total).map(move |frag_id| {
+        let start = usize::from(frag_id) * chunk;
+        let piece = &data[start..data.len().min(start + chunk)];
+        encode_udp_message(session_id, packet_id, frag_id, total, addr, piece)
+    }))
 }

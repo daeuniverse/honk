@@ -23,10 +23,13 @@
 //!   `[session u32 BE][packet u16 BE][frag u8][frag_total u8][vstring addr][data]`,
 //!   fragmented at the datagram MTU (every fragment repeats the full header),
 //!   max payload 4096 bytes. Sessions are client-allocated `u32` ids.
-//! - **Salamander obfuscation** (`salamander.go`): when `hy2_obfs` is set,
+//! - **Salamander obfuscation & port hopping** (`salamander.go`; implemented in
+//!   `salamander.rs`, `salamander/{cipher,linux}.rs`): when `hy2_obfs` is set,
 //!   every UDP datagram on the wire gets an 8-byte random salt prefix and the
 //!   payload XORed with `BLAKE2b-256(password ++ salt)` repeated. Implemented
-//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`).
+//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`) that also applies
+//!   per-batch port hopping and Linux GSO `sendmsg`/`recvmmsg` batching with
+//!   automatic single-packet fallback.
 //! - **Congestion control**: without bandwidth hints the connection runs BBR
 //!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
 //!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in
@@ -89,8 +92,7 @@ use salamander::*;
 use wire::{
     AUTH_PADDING_MAX, AUTH_PADDING_MIN, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
     MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, MAX_UDP_SIZE, STATUS_AUTH_OK,
-    URL_HOST, URL_PATH, UdpInbound, decode_udp_message, encode_tcp_request, fragment_udp_message,
-    random_padding,
+    URL_HOST, URL_PATH, UdpInbound, decode_udp_message, encode_tcp_request, random_padding,
 };
 
 /// Auth request: HEADERS frame for `POST https://hysteria/auth`
@@ -176,15 +178,17 @@ impl Hy2ConnState {
                     let Ok(data) = recv_conn.read_datagram().await else {
                         break;
                     };
-                    let Some(msg) = decode_udp_message(&data) else {
+                    let Some(msg) = decode_udp_message(data) else {
                         continue;
                     };
                     let tx = recv_sessions.lock().get(&msg.session_id).cloned();
                     if let Some(tx) = tx {
-                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                            tx.try_send(msg)
-                        {
-                            recv_health.record_session_rx_drop();
+                        match tx.try_send(msg) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                recv_health.record_session_rx_drop();
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {}
                         }
                     } else {
                         debug!(
@@ -596,7 +600,7 @@ impl Hysteria2Handler {
                 let ports = parse_port_hopping(spec)
                     .ok_or_else(|| anyhow!("Hysteria2: invalid port hopping list"))?;
                 Ok::<_, anyhow::Error>((
-                    ports,
+                    Arc::from(ports),
                     Duration::from_secs(hy2.hop_interval.unwrap_or(30).max(5)),
                 ))
             })
@@ -640,11 +644,9 @@ impl Hysteria2Handler {
         let quic = quic.with_max_udp_payload_size(mtu);
         let quic = match (obfs, hop) {
             (None, None) => quic,
-            (obfs, hop) => quic.with_endpoint_factory(hy2_endpoint_factory(
-                obfs.map(|p| Arc::from(p.as_bytes())),
-                hop,
-                mtu,
-            )),
+            (obfs, hop) => {
+                quic.with_endpoint_factory(hy2_endpoint_factory(obfs.map(str::as_bytes), hop, mtu))
+            }
         };
         Ok(Arc::new(Hy2Client {
             quic,
@@ -744,8 +746,7 @@ impl Hysteria2Handler {
             state,
             session_id,
             packet_id: AtomicU16::new(0),
-            rx: tokio::sync::Mutex::new(rx),
-            defrag: tokio::sync::Mutex::new(Defragmenter::new(MAX_UDP_SIZE)),
+            receive: tokio::sync::Mutex::new(udp::UdpReceive::new(rx)),
             addr,
             target_domain_len: target_domain.map(str::len),
             max_datagram,
