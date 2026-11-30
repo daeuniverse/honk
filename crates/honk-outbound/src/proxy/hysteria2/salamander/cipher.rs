@@ -72,6 +72,7 @@ fn block_words(block: &[u8; BLOCK_LEN]) -> [u64; 16] {
 
 fn blake2b_init() -> [u64; 8] {
     let mut h = BLAKE2B_IV;
+    // RFC 7693 §2.5 parameter block: digest=32, key=0, fanout=1, depth=1.
     h[0] ^= 0x0101_0020;
     h
 }
@@ -94,7 +95,12 @@ impl Cipher {
         let mut head = blake2b_init();
         let (blocks, tail) = password.as_chunks::<BLOCK_LEN>();
         for (i, block) in blocks.iter().enumerate() {
-            blake2b_compress(&mut head, &block_words(block), (i as u128 + 1) * 128, false);
+            blake2b_compress(
+                &mut head,
+                &block_words(block),
+                (i as u128 + 1) * BLOCK_LEN as u128,
+                false,
+            );
         }
         let mut block = [0; BLOCK_LEN];
         block[..tail.len()].copy_from_slice(tail);
@@ -129,6 +135,7 @@ impl Cipher {
     }
 
     pub(super) fn seal(&self, salt: [u8; SALAMANDER_SALT_LEN], data: &[u8], out: &mut [u8]) {
+        assert_eq!(out.len(), SALAMANDER_SALT_LEN + data.len());
         let (prefix, payload) = out.split_at_mut(SALAMANDER_SALT_LEN);
         prefix.copy_from_slice(&salt);
         let key = self.key(salt);
@@ -194,18 +201,18 @@ pub(in crate::proxy::hysteria2) fn blake2b256(data: &[u8]) -> [u8; 32] {
     let mut t = 0u128;
     // Compress all full 128-byte blocks except the trailing chunk, which is
     // zero-padded into the final block and gets the finalization flag.
-    let full_blocks = data.len() / 128;
-    let head_len = if data.len().is_multiple_of(128) && full_blocks > 0 {
-        (full_blocks - 1) * 128
+    let full_blocks = data.len() / BLOCK_LEN;
+    let head_len = if data.len().is_multiple_of(BLOCK_LEN) && full_blocks > 0 {
+        (full_blocks - 1) * BLOCK_LEN
     } else {
-        full_blocks * 128
+        full_blocks * BLOCK_LEN
     };
     let (head, tail) = data.split_at(head_len);
-    for chunk in head.as_chunks::<128>().0 {
-        t += 128;
+    for chunk in head.as_chunks::<BLOCK_LEN>().0 {
+        t += BLOCK_LEN as u128;
         blake2b_compress(&mut h, &block_words(chunk), t, false);
     }
-    let mut last_block = [0u8; 128];
+    let mut last_block = [0u8; BLOCK_LEN];
     last_block[..tail.len()].copy_from_slice(tail);
     t += tail.len() as u128;
     blake2b_compress(&mut h, &block_words(&last_block), t, true);
@@ -239,5 +246,55 @@ mod tests {
             assert_eq!(cipher.open(&mut packet), Some(data.len()));
             assert_eq!(&packet[..data.len()], data, "password length {len}");
         }
+    }
+
+    #[test]
+    fn boundary_payload_lengths_short_open_and_debug_redaction() {
+        let password = b"super-secret-salamander-psk";
+        let cipher = Cipher::new(password);
+        let salt = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+        let mut key_input = password.to_vec();
+        key_input.extend(salt);
+        let expected_key = blake2b256(&key_input);
+
+        for payload_len in [0, 1, 7, 8, 31, 32, 33, 64, 101] {
+            let data: Vec<u8> = (0..payload_len).map(|i| (i * 17 + 3) as u8).collect();
+            let mut packet = vec![0u8; SALAMANDER_SALT_LEN + payload_len];
+            cipher.seal(salt, &data, &mut packet);
+            assert_eq!(&packet[..SALAMANDER_SALT_LEN], &salt);
+            for (i, &byte) in packet[SALAMANDER_SALT_LEN..].iter().enumerate() {
+                assert_eq!(
+                    byte,
+                    data[i] ^ expected_key[i % expected_key.len()],
+                    "payload_len={payload_len}, offset={i}"
+                );
+            }
+            if payload_len == 0 {
+                assert_eq!(cipher.open(&mut packet), None);
+            } else {
+                assert_eq!(cipher.open(&mut packet), Some(payload_len));
+                assert_eq!(&packet[..payload_len], data.as_slice());
+            }
+        }
+
+        for short_len in 0..=SALAMANDER_SALT_LEN {
+            let mut packet = vec![0xab; short_len];
+            assert_eq!(cipher.open(&mut packet), None, "short_len={short_len}");
+        }
+
+        let debug = format!("{cipher:?}");
+        let pretty = format!("{cipher:#?}");
+        let secret = std::str::from_utf8(password).unwrap();
+        assert!(!debug.contains(secret));
+        assert!(!pretty.contains(secret));
+        assert!(debug.contains("SalamanderCipher"));
+    }
+
+    #[test]
+    #[should_panic]
+    fn seal_panics_on_mismatched_output_length() {
+        let cipher = Cipher::new(b"password");
+        let mut short = [0u8; SALAMANDER_SALT_LEN + 3];
+        cipher.seal([0; SALAMANDER_SALT_LEN], b"four", &mut short);
     }
 }
