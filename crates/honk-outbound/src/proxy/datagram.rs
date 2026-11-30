@@ -1,0 +1,138 @@
+//! Nonblocking wire I/O on an already connected socket. Framing stays with the protocol.
+
+use super::DatagramSlot;
+#[cfg(target_os = "linux")]
+use super::MAX_NATIVE_DATAGRAMS as CAP;
+use socket2::{MaybeUninitSlice, SockRef};
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::ops::Range;
+use tokio::io::ReadBuf;
+use tokio::net::UdpSocket;
+
+pub(super) fn send<'a, const N: usize>(
+    socket: &UdpSocket,
+    count: usize,
+    parts: impl Fn(usize) -> [&'a [u8]; N],
+) -> io::Result<usize> {
+    debug_assert!(count != 0);
+    #[cfg(target_os = "linux")]
+    if count > 1 {
+        use std::os::fd::AsRawFd;
+        let len = count.min(CAP);
+        // SAFETY: zero is an empty message. Linux sees only the initialized prefix.
+        let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
+        let mut iov = [[libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; N]; CAP];
+        for (i, (msg, row)) in msgs[..len].iter_mut().zip(&mut iov).enumerate() {
+            *row = parts(i).map(|part| libc::iovec {
+                iov_base: part.as_ptr().cast_mut().cast(),
+                iov_len: part.len(),
+            });
+            msg.msg_hdr.msg_iov = row.as_mut_ptr();
+            msg.msg_hdr.msg_iovlen = N as _;
+        }
+        // SAFETY: socket, descriptors and all borrowed parts stay live through the syscall.
+        let n = unsafe {
+            libc::sendmmsg(
+                socket.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                len as _,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        return match n {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Err(io::ErrorKind::WriteZero.into()),
+            n => Ok(n as usize),
+        };
+    }
+    let iov = parts(0).map(IoSlice::new);
+    if SockRef::from(socket).send_vectored(&iov)? != iov.iter().map(|p| p.len()).sum::<usize>() {
+        return Err(io::Error::other("short UDP datagram send"));
+    }
+    Ok(1)
+}
+
+pub(super) fn recv_one(socket: &UdpSocket, wire: &mut [u8]) -> io::Result<Option<usize>> {
+    let mut buf = ReadBuf::new(wire);
+    // SAFETY: recv_vectored writes only initialized bytes and cannot uninitialize the slot.
+    let dst = MaybeUninitSlice::new(unsafe { buf.unfilled_mut() });
+    let (n, flags) = SockRef::from(socket).recv_vectored(&mut [dst])?;
+    Ok((!flags.is_truncated()).then_some(n))
+}
+
+pub(super) fn receive(
+    socket: &UdpSocket,
+    slots: &mut [DatagramSlot],
+    mut decode: impl FnMut(&mut [u8]) -> io::Result<Option<(Range<usize>, SocketAddr)>>,
+) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    if slots.len() > 1 {
+        use std::os::fd::AsRawFd;
+        let len = slots.len().min(CAP);
+        // SAFETY: each initialized descriptor borrows a distinct writable wire slot.
+        let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
+        let mut iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        }; CAP];
+        for ((msg, vec), slot) in msgs[..len].iter_mut().zip(&mut iov).zip(&mut *slots) {
+            *vec = libc::iovec {
+                iov_base: slot.wire.as_mut_ptr().cast(),
+                iov_len: slot.wire.len(),
+            };
+            msg.msg_hdr.msg_iov = vec;
+            msg.msg_hdr.msg_iovlen = 1;
+        }
+        // SAFETY: all pointers remain valid until recvmmsg returns; no timeout or control buffers.
+        let n = unsafe {
+            libc::recvmmsg(
+                socket.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                len as _,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(io::Error::other("empty nonblocking recvmmsg result"));
+        }
+        for (slot, msg) in slots.iter_mut().zip(&msgs[..n as usize]) {
+            slot.packet = if msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+                Ok(None)
+            } else {
+                decode(&mut slot.wire[..msg.msg_len as usize])
+            };
+        }
+        return Ok(n as usize);
+    }
+    let slot = &mut slots[0];
+    slot.packet = match recv_one(socket, &mut slot.wire)? {
+        Some(n) => decode(&mut slot.wire[..n]),
+        None => Ok(None),
+    };
+    Ok(1)
+}
+
+pub(super) fn backlog(socket: &UdpSocket) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut probe = [std::mem::MaybeUninit::uninit()];
+        socket
+            .try_io(tokio::io::Interest::READABLE, || {
+                SockRef::from(socket).peek(&mut probe)
+            })
+            .is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        false
+    }
+}

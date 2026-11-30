@@ -1,8 +1,7 @@
 use super::*;
-use socket2::{MaybeUninitSlice, SockRef};
-use std::io::IoSlice;
+use crate::proxy::datagram as wire;
 use std::task::{Context, Poll, ready};
-use tokio::io::{Interest, ReadBuf};
+use tokio::io::Interest;
 
 impl Socks5UdpTransport {
     fn check_control(&self, cx: &mut Context<'_>) -> io::Result<()> {
@@ -67,120 +66,6 @@ impl Socks5UdpTransport {
         h[end..end + 2].copy_from_slice(&port);
         send(&h[..end + 2])
     }
-
-    fn submit(&self, header: &[u8], payloads: &[&[u8]]) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
-        if payloads.len() > 1 {
-            return send_many(&self.socket, header, payloads);
-        }
-        let payload = payloads[0];
-        let n = SockRef::from(&self.socket)
-            .send_vectored(&[IoSlice::new(header), IoSlice::new(payload)])?;
-        if n != header.len() + payload.len() {
-            return Err(io::Error::other("short SOCKS5 UDP send"));
-        }
-        Ok(1)
-    }
-    fn receive_wire(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
-        #[cfg(target_os = "linux")]
-        if slots.len() > 1 {
-            return self.receive_many(slots);
-        }
-        let slot = &mut slots[0];
-        let mut buf = ReadBuf::new(&mut slot.wire);
-        // SAFETY: recv_vectored writes only initialized bytes and cannot uninitialize the slot.
-        let dst = MaybeUninitSlice::new(unsafe { buf.unfilled_mut() });
-        let (n, flags) = SockRef::from(&self.socket).recv_vectored(&mut [dst])?;
-        slot.packet = if flags.is_truncated() {
-            Ok(None)
-        } else {
-            self.decode(&slot.wire[..n])
-        };
-        Ok(1)
-    }
-    #[cfg(target_os = "linux")]
-    fn receive_many(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
-        use crate::proxy::MAX_NATIVE_DATAGRAMS as CAP;
-        use std::os::fd::AsRawFd;
-        let len = slots.len().min(CAP);
-        // SAFETY: only initialized descriptors of the bounded prefix are visible to Linux.
-        let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
-        let mut iov = [libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        }; CAP];
-        for ((msg, vec), slot) in msgs
-            .iter_mut()
-            .zip(&mut iov)
-            .zip(slots.iter_mut().take(len))
-        {
-            *vec = libc::iovec {
-                iov_base: slot.wire.as_mut_ptr().cast(),
-                iov_len: slot.wire.len(),
-            };
-            msg.msg_hdr.msg_iov = vec;
-            msg.msg_hdr.msg_iovlen = 1;
-        }
-        // SAFETY: each destination is a separate live writable wire slot; no pointers survive this syscall.
-        let n = unsafe {
-            libc::recvmmsg(
-                self.socket.as_raw_fd(),
-                msgs.as_mut_ptr(),
-                len as _,
-                libc::MSG_DONTWAIT,
-                std::ptr::null_mut(),
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if n == 0 {
-            return Err(io::Error::other("empty nonblocking recvmmsg result"));
-        }
-        for (slot, msg) in slots.iter_mut().zip(&msgs[..n as usize]) {
-            slot.packet = if msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
-                Ok(None)
-            } else {
-                self.decode(&slot.wire[..msg.msg_len as usize])
-            };
-        }
-        Ok(n as usize)
-    }
-}
-#[cfg(target_os = "linux")]
-fn send_many(socket: &UdpSocket, header: &[u8], payloads: &[&[u8]]) -> io::Result<usize> {
-    use crate::proxy::MAX_NATIVE_DATAGRAMS as CAP;
-    use std::os::fd::AsRawFd;
-    let len = payloads.len().min(CAP);
-    let header = libc::iovec {
-        iov_base: header.as_ptr().cast_mut().cast(),
-        iov_len: header.len(),
-    };
-    let mut iov = [[header; 2]; CAP];
-    // SAFETY: zero describes empty messages; only the initialized prefix is submitted.
-    let mut msgs: [libc::mmsghdr; CAP] = unsafe { std::mem::zeroed() };
-    for ((msg, pair), data) in msgs.iter_mut().zip(&mut iov).zip(&payloads[..len]) {
-        pair[1] = libc::iovec {
-            iov_base: data.as_ptr().cast_mut().cast(),
-            iov_len: data.len(),
-        };
-        msg.msg_hdr.msg_iov = pair.as_mut_ptr();
-        msg.msg_hdr.msg_iovlen = 2;
-    }
-    // SAFETY: the connected FD, headers, disjoint iovec pairs and borrowed payloads outlive the syscall.
-    let n = unsafe {
-        libc::sendmmsg(
-            socket.as_raw_fd(),
-            msgs.as_mut_ptr(),
-            len as _,
-            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-        )
-    };
-    match n {
-        -1 => Err(io::Error::last_os_error()),
-        0 => Err(io::ErrorKind::WriteZero.into()),
-        n => Ok(n as usize),
-    }
 }
 impl NativeDatagrams for Socks5UdpTransport {
     fn poll_send(
@@ -194,8 +79,9 @@ impl NativeDatagrams for Socks5UdpTransport {
         loop {
             ready!(self.socket.poll_send_ready(cx))?;
             match self.with_header(target, domain, |header| {
-                self.socket
-                    .try_io(Interest::WRITABLE, || self.submit(header, payloads))
+                self.socket.try_io(Interest::WRITABLE, || {
+                    wire::send(&self.socket, payloads.len(), |i| [header, payloads[i]])
+                })
             }) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return Poll::Ready(result.map_err(crate::proxy::send_size_refusal)),
@@ -203,19 +89,7 @@ impl NativeDatagrams for Socks5UdpTransport {
         }
     }
     fn receive_backlog(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let mut probe = [std::mem::MaybeUninit::uninit()];
-            self.socket
-                .try_io(Interest::READABLE, || {
-                    SockRef::from(&self.socket).peek(&mut probe)
-                })
-                .is_ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            false
-        }
+        wire::backlog(&self.socket)
     }
     fn poll_recv(
         &self,
@@ -226,10 +100,9 @@ impl NativeDatagrams for Socks5UdpTransport {
         loop {
             self.check_control(cx)?;
             ready!(self.socket.poll_recv_ready(cx))?;
-            match self
-                .socket
-                .try_io(Interest::READABLE, || self.receive_wire(slots))
-            {
+            match self.socket.try_io(Interest::READABLE, || {
+                wire::receive(&self.socket, slots, |frame| self.decode(frame))
+            }) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return Poll::Ready(result),
             }

@@ -6,6 +6,7 @@ pub(crate) mod addr;
 pub mod anytls;
 pub mod block;
 mod chain;
+mod datagram;
 pub mod direct;
 pub mod hysteria2;
 pub mod juicity;
