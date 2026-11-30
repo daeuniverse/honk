@@ -1,0 +1,208 @@
+use super::*;
+use shared_source::prepare_shared_test_transport;
+use std::future::poll_fn;
+use std::time::Duration;
+
+async fn association(
+    domain: Option<&str>,
+) -> (
+    UdpAssociateTestServer,
+    Arc<dyn MultiTargetTransport>,
+    SocketAddr,
+) {
+    let server =
+        run_udp_associate_test_server(socks5_udp_associate_reply("127.0.0.1:0".parse().unwrap()))
+            .await;
+    let target = "192.0.2.7:5335".parse().unwrap();
+    let t = prepare_shared_test_transport(server.proxy_addr, target, domain).await;
+    (server, t, target)
+}
+async fn receive(io: &dyn NativeDatagrams, slots: &mut [DatagramSlot]) -> io::Result<usize> {
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        poll_fn(|cx| io.poll_recv(cx, slots)),
+    )
+    .await
+    .expect("idle UDP receiver missed control readiness")
+}
+
+#[tokio::test]
+async fn warm_shared_datagrams_allocate_nothing() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::socks5::tests::datagram::warm_shared_datagrams_allocate_nothing",
+    ) {
+        return;
+    }
+    let (server, t, target) = association(None).await;
+    let io = t.native_datagrams().unwrap();
+    let mut slot = [DatagramSlot::new(1 << 16)];
+    let mut wire = [0; 64];
+    for warm in [true, false] {
+        let n = poll_fn(|cx| {
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            let result = io.poll_send(cx, target, None, &[b"hello"]);
+            let delta = region.change();
+            if !warm {
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "warm shared TX allocated"
+                );
+            }
+            result
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        let (n, client) = server.relay.recv_from(&mut wire).await.unwrap();
+        assert_eq!(
+            &wire[..n],
+            expected_socks5_udp_datagram(target, None, 0, b"hello")
+        );
+        server.relay.send_to(&wire[..n], client).await.unwrap();
+        let n = poll_fn(|cx| {
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            let result = io.poll_recv(cx, &mut slot);
+            let delta = region.change();
+            if !warm {
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "warm shared RX allocated"
+                );
+            }
+            result
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            slot[0].take_packet().unwrap(),
+            Some((b"hello".as_slice(), target))
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_datagrams_preserve_wire_names_size_and_cancelled_read() {
+    let (server, t, target) = association(Some("Exact.test")).await;
+    let io = t.native_datagrams().unwrap();
+    let v6 = "[2001:db8::7]:7000".parse().unwrap();
+    let mut slot = [DatagramSlot::new(1 << 16)];
+    let mut wire = vec![0; 1 << 16];
+    let admitted = AtomicBool::new(false);
+    for (addr, name, wire_name, data) in [
+        (
+            target,
+            Some("Exact.test"),
+            Some("Exact.test"),
+            b"".as_slice(),
+        ),
+        (target, Some("exact.test"), None, b"ip"),
+        (v6, None, None, b"six"),
+    ] {
+        io.send_one(addr, name, data, Some(&admitted), None)
+            .await
+            .unwrap();
+        assert!(admitted.swap(false, Ordering::AcqRel));
+        let (n, client) = server.relay.recv_from(&mut wire).await.unwrap();
+        assert_eq!(
+            &wire[..n],
+            expected_socks5_udp_datagram(addr, wire_name, 0, data)
+        );
+        {
+            let mut waiting = std::pin::pin!(poll_fn(|cx| io.poll_recv(cx, &mut slot)));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        let reply_name = wire_name.map(|_| "EXACT.TEST");
+        let reply = expected_socks5_udp_datagram(addr, reply_name, 0, data);
+        server.relay.send_to(&reply, client).await.unwrap();
+        assert_eq!(receive(io, &mut slot).await.unwrap(), 1);
+        assert_eq!(slot[0].take_packet().unwrap(), Some((data, addr)));
+    }
+    let largest = vec![0x55; 65_507 - 10];
+    io.send_one(target, None, &largest, None, None)
+        .await
+        .unwrap();
+    let (n, client) = server.relay.recv_from(&mut wire).await.unwrap();
+    assert_eq!(&wire[10..n], largest);
+    server.relay.send_to(&wire[..n], client).await.unwrap();
+    receive(io, &mut slot).await.unwrap();
+    assert_eq!(
+        slot[0].take_packet().unwrap(),
+        Some((largest.as_slice(), target))
+    );
+    let bad = vec![0; largest.len() + 1];
+    let error = io
+        .send_one(target, None, &bad, Some(&admitted), None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        crate::proxy::io_packet_rejection(&error),
+        Some(crate::proxy::PacketRejection::InvalidSize),
+        "native EMSGSIZE lost its type"
+    );
+    assert!(!admitted.load(Ordering::Acquire));
+    let mapped = "[::ffff:192.0.2.7]:5335".parse().unwrap();
+    server
+        .relay
+        .send_to(
+            &expected_socks5_udp_datagram(mapped, None, 0, b"mapped"),
+            client,
+        )
+        .await
+        .unwrap();
+    receive(io, &mut slot).await.unwrap();
+    assert_eq!(
+        slot[0].take_packet().unwrap(),
+        Some((b"mapped".as_slice(), target))
+    );
+}
+
+#[tokio::test]
+async fn native_control_wakes_idle_and_preempts_readable_udp() {
+    for (busy, byte, kind) in [
+        (false, None, io::ErrorKind::ConnectionAborted),
+        (true, None, io::ErrorKind::ConnectionAborted),
+        (true, Some(7u8), io::ErrorKind::InvalidData),
+    ] {
+        let mut server = run_udp_associate_test_server(socks5_udp_associate_reply(
+            "127.0.0.1:0".parse().unwrap(),
+        ))
+        .await;
+        let target = "192.0.2.7:5335".parse().unwrap();
+        let t = Socks5Handler::open_udp(
+            &socks5_test_node(server.proxy_addr),
+            target,
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let io = t.native_datagrams().unwrap();
+        let mut slot = [DatagramSlot::new(1 << 16)];
+        let mut pending = std::pin::pin!(poll_fn(|cx| io.poll_recv(cx, &mut slot)));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        if busy {
+            let wire = expected_socks5_udp_datagram(target, None, 0, b"busy");
+            for _ in 0..16 {
+                server
+                    .relay
+                    .send_to(&wire, t.socket.local_addr().unwrap())
+                    .await
+                    .unwrap();
+            }
+            t.socket.readable().await.unwrap();
+        }
+        server.close_control.take().unwrap().send(byte).unwrap();
+        server.control_closed.await.unwrap();
+        if busy {
+            t.control.readable().await.unwrap();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("idle UDP receiver missed control readiness")
+            .unwrap_err();
+        assert_eq!(error.kind(), kind);
+    }
+}

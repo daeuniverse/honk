@@ -104,7 +104,7 @@ async fn run_full_cone_socks5_server() -> FullConeSocks5Server {
 }
 
 /// The production dispatch path: runtime-pinned preparation, then commit.
-async fn prepare_shared_test_transport(
+pub(super) async fn prepare_shared_test_transport(
     proxy_addr: SocketAddr,
     target: SocketAddr,
     target_domain: Option<&str>,

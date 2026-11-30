@@ -1,6 +1,7 @@
 use super::*;
 use honk_config::types::NodeProtocol;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -115,7 +116,7 @@ struct UdpAssociateTestServer {
     proxy_addr: SocketAddr,
     relay: tokio::net::UdpSocket,
     control_closed: oneshot::Receiver<()>,
-    close_control: Option<oneshot::Sender<()>>,
+    close_control: Option<oneshot::Sender<Option<u8>>>,
 }
 
 impl UdpAssociateTestServer {
@@ -123,7 +124,7 @@ impl UdpAssociateTestServer {
         self.close_control
             .take()
             .expect("control close signal may only be sent once")
-            .send(())
+            .send(None)
             .expect("SOCKS5 test control task is still running");
     }
 }
@@ -205,7 +206,9 @@ async fn run_udp_associate_test_server(mut reply: Vec<u8>) -> UdpAssociateTestSe
 
         let mut probe = [0u8; 1];
         tokio::select! {
-            _ = &mut close_control_rx => {}
+            signal = &mut close_control_rx => {
+                if let Ok(Some(byte))=signal { stream.write_all(&[byte]).await.unwrap(); }
+            }
             result = stream.read(&mut probe) => {
                 assert_eq!(result.unwrap(), 0, "control channel must only close");
             }
@@ -887,4 +890,5 @@ async fn target_refusals_are_scoped_only_to_valid_connect_replies() {
 }
 
 mod connect;
+mod datagram;
 mod shared_source;

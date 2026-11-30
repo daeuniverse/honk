@@ -19,10 +19,10 @@ use honk_outbound::proxy::hysteria2::{Hy2UdpTransport, Hysteria2Handler};
 use honk_outbound::proxy::tuic::{TuicHandler, TuicUdpTransport};
 #[cfg(feature = "rprx")]
 use honk_outbound::proxy::vless::{VLessHandler, VlessXudpTransport};
-use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 use honk_outbound::proxy::{
-    MultiTargetTransport, PreparedUdpTransport, ProxyRegistry, QuicSendAttempt,
+    DatagramSlot, MultiTargetTransport, PreparedUdpTransport, ProxyRegistry, QuicSendAttempt,
 };
+use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
 
 const MAX_RETIRED_REPLY_PEERS: usize = 64;
@@ -625,6 +625,9 @@ impl SourceEndpoint {
         self.flow_tracker.add_bytes(0, len);
     }
 
+    pub(super) fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+        self.owner.transport.native_datagrams()
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn send<'a>(
         &'a self,
@@ -633,6 +636,7 @@ impl SourceEndpoint {
         admitted: Option<&AtomicBool>,
         record_start: bool,
         attempt: &mut Option<QuicSendAttempt<'a>>,
+        native: Option<&dyn NativeDatagrams>,
         first_send: Option<&UdpTrafficEvidence>,
     ) -> io::Result<Option<Instant>> {
         let _send = self.owner.send_gate.lock().await;
@@ -686,20 +690,31 @@ impl SourceEndpoint {
                 && self.owner.is_ready()
                 && first_send.is_some_and(UdpTrafficEvidence::current)
         };
-        let result = self
-            .owner
-            .transport
-            .send_to(
+        let current = first_send
+            .filter(|evidence| evidence.is_route())
+            .map(|_| &current as &(dyn Fn() -> bool + Send + Sync));
+        let result = if let Some(io) = native {
+            io.send_one(
                 self.target,
                 self.target_domain.as_deref(),
                 data,
-                confirmed,
                 admitted,
-                first_send
-                    .filter(|evidence| evidence.is_route())
-                    .map(|_| &current as _),
+                current,
             )
-            .await;
+            .await
+        } else {
+            self.owner
+                .transport
+                .send_to(
+                    self.target,
+                    self.target_domain.as_deref(),
+                    data,
+                    confirmed,
+                    admitted,
+                    current,
+                )
+                .await
+        };
         if result.is_ok() {
             active.clear_intent = true;
             self.owner.note_sent();
@@ -810,8 +825,8 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 }
 
 async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
-    // Heap, not inline: an inline array adds 64 KiB to every source task.
-    let mut buf = vec![0u8; super::budget::RECEIVE_BYTES];
+    let native = owner.transport.native_datagrams();
+    let mut slot = DatagramSlot::new(super::budget::RECEIVE_BYTES);
 
     loop {
         let retired = owner.retire_notify.notified();
@@ -844,9 +859,10 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         tokio::select! {
             biased;
             _ = retired.as_mut() => return,
-            packet = owner.transport.packet_transport().recv_packet(&mut buf) => {
-                let (len, peer) = match packet {
-                    Ok(packet) => packet,
+            received = owner.transport.receive(native,std::slice::from_mut(&mut slot)) => {
+                let (payload, peer) = match received.and_then(|_|slot.take_packet()) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => continue,
                     Err(error) => {
                         if !owner.handle_transport_error(&error) {
                             owner.fail(ScoreOutcome::from_io_error(&error), Some(&error));
@@ -854,7 +870,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                         return;
                     }
                 };
-                match deliver_source_reply(pool, owner, peer, &buf[..len]).await {
+                match deliver_source_reply(pool, owner, peer, payload).await {
                     SourceReplyDisposition::Delivered if owner.is_ready() => {
                         owner.report_available();
                         last_reply = tokio::time::Instant::now();

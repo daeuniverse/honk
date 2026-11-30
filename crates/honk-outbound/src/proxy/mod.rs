@@ -43,11 +43,11 @@ pub use outbound::{
     WarmOutcome, WarmRequirement, WarmableOutbound,
 };
 use packet::prepare_detached_quic_transport;
-pub(crate) use packet::{FramePoison, MuxSession};
 pub use packet::{
-    MultiTargetTransport, PacketTransport, PreparedUdpTransport, QuicSendAttempt, QuicSendToken,
-    UdpSocketTransport, packet_transport_with_owner,
+    DatagramSlot, MultiTargetTransport, NativeDatagrams, PacketTransport, PreparedUdpTransport,
+    QuicSendAttempt, QuicSendToken, UdpSocketTransport, packet_transport_with_owner,
 };
+pub(crate) use packet::{FramePoison, MuxSession};
 pub use registry::{DialRef, ProtocolEntry, ProxyRegistry};
 
 #[cfg(test)]

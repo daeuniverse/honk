@@ -39,6 +39,25 @@ pub(super) enum SourceTransport {
 }
 
 impl SourceTransport {
+    pub(super) fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+        match self {
+            Self::Shared(transport) => transport.native_datagrams(),
+            _ => None,
+        }
+    }
+    pub(super) async fn receive(
+        &self,
+        native: Option<&dyn NativeDatagrams>,
+        slots: &mut [DatagramSlot],
+    ) -> io::Result<usize> {
+        if let Some(io) = native {
+            return std::future::poll_fn(|cx| io.poll_recv(cx, slots)).await;
+        }
+        let slot = &mut slots[0];
+        let (len, peer) = self.packet_transport().recv_packet(&mut slot.wire).await?;
+        slot.packet = Ok(Some((0..len, peer)));
+        Ok(1)
+    }
     pub(super) fn packet_transport(&self) -> &dyn PacketTransport {
         match self {
             #[cfg(feature = "rprx")]

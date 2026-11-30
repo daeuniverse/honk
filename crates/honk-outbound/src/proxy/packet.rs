@@ -143,6 +143,72 @@ pub trait PacketTransport: Send + Sync + Debug {
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 }
 
+/// One caller-owned wire buffer. A batch preserves each datagram's decode result in arrival order.
+#[derive(Debug)]
+pub struct DatagramSlot {
+    pub wire: Box<[u8]>,
+    pub packet: std::io::Result<Option<(std::ops::Range<usize>, SocketAddr)>>,
+}
+
+impl DatagramSlot {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            wire: vec![0; bytes].into_boxed_slice(),
+            packet: Ok(None),
+        }
+    }
+    pub fn take_packet(&mut self) -> std::io::Result<Option<(&[u8], SocketAddr)>> {
+        let Some((range, peer)) = std::mem::replace(&mut self.packet, Ok(None))? else {
+            return Ok(None);
+        };
+        let payload = self
+            .wire
+            .get(range)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(Some((payload, peer)))
+    }
+}
+
+/// Atomic same-view datagrams: one serialized sender and one receiver per association.
+/// On success the nonempty prefix is committed; Pending and Err commit nothing.
+pub trait NativeDatagrams: Send + Sync {
+    fn poll_send(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> std::task::Poll<std::io::Result<usize>>;
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        slots: &mut [DatagramSlot],
+    ) -> std::task::Poll<std::io::Result<usize>>;
+}
+
+impl dyn NativeDatagrams + '_ {
+    pub async fn send_one(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&std::sync::atomic::AtomicBool>,
+        current: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> std::io::Result<()> {
+        std::future::poll_fn(|cx| {
+            if current.is_some_and(|current| !current()) {
+                return std::task::Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+            }
+            let n = std::task::ready!(self.poll_send(cx, target, domain, &[data]))?;
+            assert_eq!(n, 1, "native datagram send returned an invalid prefix");
+            if let Some(admitted) = admitted {
+                admitted.store(true, std::sync::atomic::Ordering::Release);
+            }
+            std::task::Poll::Ready(Ok(()))
+        })
+        .await
+    }
+}
 /// One logical UDP association that can address any destination, the unit a
 /// core source scope shares across a client's destinations. Replies must carry
 /// the real peer from [`PacketTransport::recv_packet`], never a captured target.
@@ -151,6 +217,10 @@ pub trait PacketTransport: Send + Sync + Debug {
 /// the ordinary path pays no second `async_trait` boxing.
 #[async_trait]
 pub trait MultiTargetTransport: PacketTransport {
+    /// Optional atomic wire I/O; joined stream carriers retain their original send future.
+    fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+        None
+    }
     /// `domain` is the name the flow was dialed by, when any. `confirmed`
     /// requests the first-datagram admission of [`PacketTransport::send_packet_confirmed`];
     /// `admitted` is set once the datagram reached the wire path.

@@ -650,6 +650,7 @@ pub(super) async fn run_endpoint_driver(
     let UdpDriverStart { first, followers } = initial;
     let send_timeout = tokio::time::sleep(TRANSPORT_SEND_TIMEOUT);
     tokio::pin!(send_timeout);
+    let native = endpoint.native_datagrams();
     if let Err(failure) = send_one(
         &endpoint,
         &stats,
@@ -657,6 +658,7 @@ pub(super) async fn run_endpoint_driver(
         send_timeout.as_mut(),
         first,
         true,
+        native,
     )
     .await
     {
@@ -688,6 +690,7 @@ pub(super) async fn run_endpoint_driver(
             send_timeout.as_mut(),
             follower,
             false,
+            native,
         )
         .await
         {
@@ -727,6 +730,7 @@ pub(super) async fn run_endpoint_driver(
     let result = if endpoint.is_source() {
         send_source_followers(
             Arc::clone(&endpoint),
+            native,
             queue_rx,
             Arc::clone(&stats),
             outbound_tracker.clone(),
@@ -805,6 +809,7 @@ async fn send_followers(
             send_timeout.as_mut(),
             packet,
             false,
+            None,
         )
         .await
         {
@@ -840,6 +845,7 @@ pub(super) async fn reply_idle_elapsed(
 
 async fn send_source_followers(
     endpoint: Arc<UdpEndpoint>,
+    native: Option<&dyn NativeDatagrams>,
     mut queue_rx: mpsc::Receiver<QueuedDatagram>,
     stats: Arc<StatsManager>,
     outbound_tracker: Arc<OutboundTracker>,
@@ -865,6 +871,7 @@ async fn send_source_followers(
                     send_timeout.as_mut(),
                     packet,
                     false,
+                    native,
                 ).await {
                     Ok(()) => {}
                     Err(PacketSendFailure::Congestion(error)) => {
@@ -965,6 +972,7 @@ async fn send_one(
     send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
     packet: QueuedDatagram,
     first: bool,
+    native: Option<&dyn NativeDatagrams>,
 ) -> Result<(), PacketSendFailure> {
     let started = first.then(Instant::now);
     prepare_send(endpoint, stats, &packet, first, queue_now())?;
@@ -978,6 +986,7 @@ async fn send_one(
             first,
             source_admitted.as_ref(),
             &mut attempt,
+            native,
         ),
         send_timeout,
         deadline,

@@ -18,6 +18,7 @@ use dashmap::DashMap;
 use honk_datapath::ScopeId;
 use honk_netstack::SourceContext;
 use honk_outbound::group::{ScoreOutcome, ScoreReporter};
+use honk_outbound::proxy::NativeDatagrams;
 use parking_lot::Mutex;
 pub(in crate::control) use source::UplinkStall;
 use std::collections::HashSet;
@@ -655,10 +656,16 @@ impl UdpEndpoint {
             EndpointTransport::Direct(_) => "queue_direct",
         }
     }
+    fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+        match &self.transport {
+            EndpointTransport::Source(s) => s.native_datagrams(),
+            _ => None,
+        }
+    }
 
     #[cfg(test)]
     async fn send_packet(&self, data: &[u8], confirmed: bool) -> io::Result<()> {
-        self.send_packet_with_admission(data, confirmed, None, &mut None)
+        self.send_packet_with_admission(data, confirmed, None, &mut None, self.native_datagrams())
             .await
             .map(|_| ())
     }
@@ -669,6 +676,7 @@ impl UdpEndpoint {
         confirmed: bool,
         admitted: Option<&AtomicBool>,
         attempt: &mut Option<honk_outbound::proxy::QuicSendAttempt<'a>>,
+        native: Option<&dyn NativeDatagrams>,
     ) -> io::Result<Option<Instant>> {
         let operation = async {
             match &self.transport {
@@ -704,6 +712,7 @@ impl UdpEndpoint {
                             admitted,
                             record_start,
                             attempt,
+                            native,
                             if confirmed {
                                 self.evidence.as_deref()
                             } else {
