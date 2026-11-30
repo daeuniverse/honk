@@ -158,7 +158,9 @@ impl Device {
         }
     }
 }
-async fn exchange(queues: usize, uso: bool) {
+mod turns;
+
+async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = peer.local_addr().unwrap();
@@ -241,7 +243,7 @@ async fn exchange(queues: usize, uso: bool) {
     handle.wait_ready().await.unwrap();
     assert!(lease.commit_ready(endpoint.clone()));
     #[cfg(feature = "native-api")]
-    let mut meter = if queues <= 1 {
+    let mut meter = if queues <= 1 && check.is_none() {
         Some(
             meter::Meter::start(
                 &pool,
@@ -294,6 +296,25 @@ async fn exchange(queues: usize, uso: bool) {
         assert_eq!(*addr.get_or_insert(source), source);
     }
     let addr = addr.unwrap();
+    if let Some(check) = check {
+        let (tx, mut removed) = mpsc::channel(1);
+        pool.set_remove_sink(tx);
+        turns::exercise(check, &socket, &endpoint, &peer, addr, |b| {
+            assert!(matches!(enqueue(b), EndpointReservation::Enqueued));
+        })
+        .await;
+        let watch = Arc::downgrade(&socket);
+        drop((socket, endpoint));
+        let removal = removed.recv().await.unwrap();
+        assert!(pool.wait_removal_io(&removal).await);
+        pool.finish_removal(&removal, true);
+        assert!(pool.shutdown().await.joined);
+        drop((pool, scope));
+        device.stop().await;
+        assert!(watch.upgrade().is_none());
+        assert_eq!(budget.used(), 0);
+        return;
+    }
     foreign.send_to(b"wrong", addr).await.unwrap();
     peer.send_to(b"real", addr).await.unwrap();
     if uso {
@@ -574,17 +595,17 @@ async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
 #[tokio::test]
 async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
     for queues in [1, 4] {
-        exchange(queues, true).await;
+        exchange(queues, true, None).await;
     }
 }
 
 #[tokio::test]
 async fn xdp_direct_only_credits_registered_peer_after_publication() {
-    exchange(0, false).await;
+    exchange(0, false, None).await;
 }
 #[tokio::test]
 async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
     for queues in [1, 4] {
-        exchange(queues, false).await;
+        exchange(queues, false, None).await;
     }
 }

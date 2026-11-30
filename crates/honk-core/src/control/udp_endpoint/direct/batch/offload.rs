@@ -72,6 +72,10 @@ pub(in crate::control::udp_endpoint) fn send(
     payloads: &[&[u8]],
     enabled: &mut bool,
 ) -> io::Result<usize> {
+    assert!(
+        !payloads.is_empty() && payloads.len() <= TURN,
+        "invalid UDP offload batch size"
+    );
     if *enabled && payloads.len() > 1 {
         let cap = if target.is_ipv4() { 65_507 } else { 65_527 };
         let (n, bytes) = honk_netstack::udp_gso_prefix(payloads, cap);
@@ -94,8 +98,11 @@ pub(in crate::control::udp_endpoint) fn send(
                 msg.msg_iov = iov.as_mut_ptr();
                 msg.msg_iovlen = n as _;
                 msg.msg_control = control.bytes.as_mut_ptr().cast();
-                msg.msg_controllen = libc::CMSG_SPACE(size_of::<u16>() as _) as _;
+                let space = libc::CMSG_SPACE(size_of::<u16>() as _) as usize;
+                assert!(space <= control.bytes.len());
+                msg.msg_controllen = space as _;
                 let h = libc::CMSG_FIRSTHDR(&msg);
+                assert!(!h.is_null());
                 (*h).cmsg_level = libc::SOL_UDP;
                 (*h).cmsg_type = libc::UDP_SEGMENT;
                 (*h).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as _) as _;
@@ -125,6 +132,19 @@ pub(in crate::control::udp_endpoint) fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "invalid UDP offload batch size")]
+    fn oversized_batch_is_refused_before_selecting_a_syscall() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = send(
+            &socket,
+            &socket.local_addr().unwrap().into(),
+            &[&[][..]; TURN + 1],
+            &mut true,
+        );
+    }
+
     fn record_bytes(bytes: &[u8]) -> Vec<u8> {
         let mut c = Control::default();
         unsafe {

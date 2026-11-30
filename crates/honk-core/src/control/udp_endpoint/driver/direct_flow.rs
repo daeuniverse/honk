@@ -19,6 +19,7 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     first: bool,
     tx: VecDeque<QueuedDatagram>,
     single_head: bool,
+    rx_first: bool,
     gso: bool,
     rx: VecDeque<Buffer>,
     sink: DirectReplySink,
@@ -81,6 +82,7 @@ impl DirectUdpFlow {
             first: true,
             tx: VecDeque::with_capacity(TURN),
             single_head: false,
+            rx_first: true,
             gso: true,
             rx: VecDeque::with_capacity(BUFFERS),
             sink,
@@ -206,7 +208,32 @@ impl DirectUdpFlow {
             self.start = None;
         }
         if self.ack.is_none() {
-            self.receive(buffers, turn)?;
+            let has_tx = !self.tx.is_empty()
+                || self.followers.len() != 0
+                || !self.context.queue_rx.is_empty();
+            if !has_tx {
+                self.receive(buffers, turn)?;
+            } else if turn.packets >= 2 {
+                let packets = turn.packets / 2;
+                let bytes = (turn.bytes / 2).max(budget::RECEIVE_BYTES.min(turn.bytes));
+                let mut rx = Turn {
+                    packets,
+                    bytes,
+                    ..*turn
+                };
+                self.receive(buffers, &mut rx)?;
+                turn.packets -= packets - rx.packets;
+                turn.bytes -= bytes - rx.bytes;
+            } else {
+                self.rx_first = !self.rx_first;
+                if self.rx_first {
+                    self.receive(buffers, turn)?;
+                } else {
+                    self.transmit(turn)?;
+                    self.receive(buffers, turn)?;
+                    return Ok(true);
+                }
+            }
         }
         self.transmit(turn)?;
         Ok(true)
@@ -345,6 +372,14 @@ impl DirectUdpFlow {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::control::udp_endpoint) fn stage_received(
+        &mut self,
+        cells: impl IntoIterator<Item = Buffer>,
+    ) {
+        self.rx.extend(cells);
+    }
+
     fn receive(&mut self, buffers: &mut Buffers, turn: &mut Turn) -> io::Result<()> {
         let pending = self.sink.pending();
         self.collect(turn.ns)?;
@@ -388,6 +423,10 @@ impl DirectUdpFlow {
                 count += 1;
             }
             if count == 0 {
+                if self.rx.is_empty() && !self.sink.pending() {
+                    self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                }
+                // An empty prefetched vector is not EPOLLET's WouldBlock frontier.
                 self.socket.wake();
                 return Ok(());
             }
