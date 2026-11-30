@@ -6,6 +6,84 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use quinn::{ServerConfig, TransportConfig};
 
+pub(crate) struct ReceiveMutex<T>(tokio::sync::Mutex<T>);
+
+thread_local! { static RX_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl<T> ReceiveMutex<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(tokio::sync::Mutex::new(value))
+    }
+
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, T> {
+        let guard = self.0.lock().await;
+        RX_LOCKS.set(RX_LOCKS.get() + 1);
+        guard
+    }
+}
+
+pub(crate) async fn check_cancelled_receiver(
+    transport: &dyn crate::proxy::PacketTransport,
+    reply: impl Future<Output = ()>,
+    expected: std::net::SocketAddr,
+) {
+    let (mut first, mut second) = ([0; 32], [0; 32]);
+    let mut cancelled = transport.recv_packet(&mut first);
+    let mut survivor = transport.recv_packet(&mut second);
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut survivor).is_pending());
+    drop(cancelled);
+    let before = RX_LOCKS.get();
+    reply.await;
+    let (n, peer) = tokio::time::timeout(std::time::Duration::from_secs(5), survivor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((peer, &second[..n]), (expected, &b"reply"[..]));
+    assert_eq!(
+        RX_LOCKS.get() - before,
+        1,
+        "association acquisitions for delivered frame"
+    );
+}
+
+pub(crate) fn check_compact_fragments<T>(
+    wire: &[u8],
+    decode: impl Fn(bytes::Bytes) -> T,
+    payload: impl Fn(T) -> Vec<u8>,
+) {
+    use super::defrag::Defragmenter;
+
+    let mut storage = vec![0; 2_564_096];
+    storage[8192..8192 + wire.len()].copy_from_slice(wire);
+    let owner: Arc<[u8]> = storage.into();
+    let witness = Arc::downgrade(&owner);
+    let batch = bytes::Bytes::from_owner(owner);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    for _ in 0..2 {
+        assert!(
+            tx.try_send(decode(batch.slice(8192..8192 + wire.len())))
+                .is_ok()
+        );
+    }
+    let mut defrag = Defragmenter::new(128);
+    let peer = "192.0.2.1:53".parse().unwrap();
+    assert!(
+        defrag
+            .feed(7, 0, 2, Some(peer), payload(rx.try_recv().unwrap()))
+            .is_none()
+    );
+    drop(batch);
+    assert!(
+        witness.upgrade().is_none(),
+        "queued or pending fragment retained the receive batch"
+    );
+    assert_eq!(
+        defrag.feed(7, 1, 2, None, payload(rx.try_recv().unwrap())),
+        Some((b"xx".to_vec(), peer))
+    );
+}
+
 /// Build a quinn server config with a freshly generated self-signed
 /// certificate (valid for `localhost`) and the given ALPN list.
 ///

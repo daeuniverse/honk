@@ -2,6 +2,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+pub(crate) use super::testutil::ReceiveMutex;
+#[cfg(not(test))]
+pub(crate) use tokio::sync::Mutex as ReceiveMutex;
+
 const DEFRAG_MAX_PENDING: usize = 64;
 const DEFRAG_MAX_FRAGMENTS: usize = 64;
 const DEFRAG_MAX_AGE: Duration = Duration::from_secs(10);

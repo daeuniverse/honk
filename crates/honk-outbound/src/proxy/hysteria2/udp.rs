@@ -7,8 +7,7 @@ pub struct Hy2UdpTransport {
     pub(super) state: Arc<Hy2ConnState>,
     pub(super) session_id: u32,
     pub(super) packet_id: AtomicU16,
-    pub(super) rx: tokio::sync::Mutex<mpsc::Receiver<UdpInbound>>,
-    pub(super) defrag: tokio::sync::Mutex<Defragmenter>,
+    pub(super) rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
     pub(super) addr: String,
     pub(super) target_domain_len: Option<usize>,
     pub(super) max_datagram: usize,
@@ -79,7 +78,9 @@ impl PacketTransport for Hy2UdpTransport {
 
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let msg = self.rx.lock().await.recv().await.ok_or_else(|| {
+            let mut rx = self.rx.lock().await;
+            let (queue, defrag) = &mut *rx;
+            let msg = queue.recv().await.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     crate::proxy::NodeFailure(
@@ -106,7 +107,7 @@ impl PacketTransport for Hy2UdpTransport {
                     }
                 }
             };
-            let complete = self.defrag.lock().await.feed(
+            let complete = defrag.feed(
                 msg.packet_id,
                 msg.frag_id,
                 msg.frag_total,

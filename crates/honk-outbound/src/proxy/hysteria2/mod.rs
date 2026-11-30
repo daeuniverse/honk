@@ -61,7 +61,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::Defragmenter;
+use crate::quic::defrag::{Defragmenter, ReceiveMutex};
 use crate::quic::{QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
@@ -744,8 +744,7 @@ impl Hysteria2Handler {
             state,
             session_id,
             packet_id: AtomicU16::new(0),
-            rx: tokio::sync::Mutex::new(rx),
-            defrag: tokio::sync::Mutex::new(Defragmenter::new(MAX_UDP_SIZE)),
+            rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
             addr,
             target_domain_len: target_domain.map(str::len),
             max_datagram,

@@ -354,3 +354,30 @@ async fn udp_source_send_to_tracks_physical_admission() {
     );
     assert!(!admitted.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn cancelled_receiver_hands_off_with_one_acquisition() {
+    let peer = "192.0.2.99:5353";
+    let (_endpoint, transport, conn, session) =
+        udp_wire_peer("192.0.2.1:53".parse().unwrap(), None).await;
+    testutil::check_cancelled_receiver(
+        transport.as_ref(),
+        async {
+            conn.send_datagram_wait(reply_frame(session, 1, 0, 1, peer, b"reply"))
+                .await
+                .unwrap();
+        },
+        peer.parse().unwrap(),
+    )
+    .await;
+}
+
+#[test]
+fn queued_and_pending_payloads_release_the_receive_batch() {
+    let wire = reply_frame(1, 7, 0, 2, "192.0.2.1:53", b"x");
+    testutil::check_compact_fragments(
+        &wire,
+        |view| decode_udp_message(&view).unwrap(),
+        |msg| msg.data,
+    );
+}

@@ -13,7 +13,7 @@ use honk_config::node::Node;
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::Defragmenter;
+use crate::quic::defrag::{Defragmenter, ReceiveMutex};
 use crate::quic::{
     DatagramFrames, QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact,
 };
@@ -576,8 +576,7 @@ impl TuicHandler {
                 state,
                 session_id,
                 packet_id: AtomicU16::new(0),
-                rx: tokio::sync::Mutex::new(rx),
-                defrag: tokio::sync::Mutex::new(Defragmenter::new(u16::MAX as usize)),
+                rx: ReceiveMutex::new((rx, Defragmenter::new(u16::MAX as usize))),
                 target_addr,
                 target,
                 request_observer: parking_lot::Mutex::new(
@@ -792,8 +791,7 @@ pub struct TuicUdpTransport {
     state: Arc<TuicConnState>,
     session_id: u16,
     packet_id: AtomicU16,
-    rx: tokio::sync::Mutex<mpsc::Receiver<UdpInbound>>,
-    defrag: tokio::sync::Mutex<Defragmenter>,
+    rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
     target_addr: TuicAddr,
     target: SocketAddr,
     request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
@@ -866,7 +864,9 @@ impl PacketTransport for TuicUdpTransport {
 
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let msg = self.rx.lock().await.recv().await.ok_or_else(|| {
+            let mut rx = self.rx.lock().await;
+            let (queue, defrag) = &mut *rx;
+            let msg = queue.recv().await.ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     super::NodeFailure(
@@ -895,13 +895,7 @@ impl PacketTransport for TuicUdpTransport {
                 TuicAddr::None if msg.frag_id != 0 => None,
                 _ => continue,
             };
-            let complete = self.defrag.lock().await.feed(
-                msg.packet_id,
-                msg.frag_id,
-                msg.frag_total,
-                peer,
-                msg.data,
-            );
+            let complete = defrag.feed(msg.packet_id, msg.frag_id, msg.frag_total, peer, msg.data);
             if let Some((data, peer)) = complete {
                 if data.len() > buf.len() {
                     return Err(io::Error::new(
