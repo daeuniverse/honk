@@ -1,3 +1,6 @@
+pub(super) mod native;
+pub(super) mod peer;
+
 use super::*;
 use crate::test_support::{
     TCP_TARGET, TCP_TARGET_HEADER, assert_legacy_bulk_echo, mock_legacy_tcp_server,

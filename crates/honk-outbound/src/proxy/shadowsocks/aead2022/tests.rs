@@ -6,6 +6,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
+impl Ss2022UdpSession {
+    pub(in crate::proxy::shadowsocks) fn set_next_test_id(&self, id: u64) {
+        self.tx.lock().next_packet_id = id;
+    }
+
+    pub(in crate::proxy::shadowsocks) fn pause_test_rx(&self, pause: impl FnOnce()) {
+        let _rx = self.rx.lock();
+        pause();
+    }
+}
+
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)

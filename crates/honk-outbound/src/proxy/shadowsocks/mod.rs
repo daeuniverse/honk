@@ -26,6 +26,7 @@
 //! <https://shadowsocks.org/doc/sip022.html>
 
 mod aead2022;
+mod datagram;
 mod stream;
 
 use async_trait::async_trait;
@@ -488,7 +489,10 @@ impl SharedSourceOutbound for ShadowsocksHandler {
         // preparation closes it by dropping.
         let transport =
             Self::udp_transport(&runtime.node, target, target_domain, connect_timeout).await?;
-        Ok(PreparedUdpTransport::ready(Arc::new(transport)))
+        let transport = Arc::new(transport);
+        #[cfg(test)]
+        tests::native::observe_preparation(&transport);
+        Ok(PreparedUdpTransport::ready(transport))
     }
 }
 
@@ -641,34 +645,6 @@ fn encode_socks_addr(
 }
 
 impl SsUdpTransport {
-    async fn send_sealed(
-        &self,
-        socks: &[u8],
-        target_port: u16,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        let mut buf = Vec::new();
-        loop {
-            self.socket.writable().await?;
-            let result = self.socket.try_io(Interest::WRITABLE, || {
-                buf.clear();
-                self.crypto.seal(&mut buf, socks, target_port, data)?;
-                wire::send(&self.socket, 1, |_| [&buf])
-            });
-            match result {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                r => {
-                    r.map_err(crate::proxy::send_size_refusal)?;
-                }
-            }
-            if let Some(admitted) = admitted {
-                admitted.store(true, Ordering::Release);
-            }
-            return Ok(());
-        }
-    }
-
     async fn send(
         &self,
         target: SocketAddr,
@@ -676,16 +652,19 @@ impl SsUdpTransport {
         data: &[u8],
         admitted: Option<&AtomicBool>,
     ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.target_domain.as_deref(), domain);
-        if target == self.target && domain == self.target_domain.as_deref() {
-            return self
-                .send_sealed(&self.socks, target.port(), data, admitted)
-                .await;
+        loop {
+            self.socket.writable().await?;
+            match self.try_send(target, domain, &[data]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => {
+                    result?;
+                }
+            }
+            if let Some(admitted) = admitted {
+                admitted.store(true, Ordering::Release);
+            }
+            return Ok(());
         }
-        let mut socks = [0u8; MAX_SOCKS_ADDR_LEN];
-        let len = encode_socks_addr(target, domain, &mut socks)?;
-        self.send_sealed(&socks[..len], target.port(), data, admitted)
-            .await
     }
 
     fn decode(&self, wire: &mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> {
@@ -725,7 +704,7 @@ impl PacketTransport for SsUdpTransport {
     }
 
     async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_sealed(&self.socks, self.target.port(), data, None)
+        self.send(self.target, self.target_domain.as_deref(), data, None)
             .await
     }
 
@@ -771,6 +750,10 @@ impl PacketTransport for SsUdpTransport {
 
 #[async_trait]
 impl MultiTargetTransport for SsUdpTransport {
+    fn native_datagrams(&self) -> Option<&dyn super::NativeDatagrams> {
+        Some(self)
+    }
+
     async fn send_to(
         &self,
         target: SocketAddr,
