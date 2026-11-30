@@ -306,7 +306,7 @@ async fn host_lineage_fences_followers_tracker_close_and_retirement() {
             Some(pool.initialization_epoch()),
             None,
         ),
-        Some((EndpointReservation::Enqueued, false))
+        Ok((EndpointReservation::Enqueued, false))
     ));
     assert_eq!(queue_a.try_recv().unwrap().payload(), b"follower");
     assert!(queue_b.try_recv().is_err());

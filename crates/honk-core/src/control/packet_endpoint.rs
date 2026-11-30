@@ -1163,11 +1163,11 @@ impl PacketEndpoints {
             let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
             let pool = &self.shared.udp_pool;
             let now = super::udp_endpoint::queue_now();
-            if let Some((reservation, _)) = pool.enqueue_bound_payload_at(
+            let payload = match pool.enqueue_bound_payload_at(
                 scope.scope(),
                 source,
                 destination,
-                DatagramPayload::Funded(bytes.clone()),
+                DatagramPayload::Funded(bytes),
                 None,
                 now,
                 &self.shared.stats,
@@ -1175,9 +1175,12 @@ impl PacketEndpoints {
                 None,
                 auxiliary,
             ) {
-                let enqueued = matches!(reservation, EndpointReservation::Enqueued);
-                return Ok((enqueued, enqueued));
-            }
+                Ok((reservation, _)) => {
+                    let enqueued = matches!(reservation, EndpointReservation::Enqueued);
+                    return Ok((enqueued, enqueued));
+                }
+                Err(payload) => payload,
+            };
             let initializer = self.initializers.try_reserve().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::WouldBlock,
@@ -1191,11 +1194,11 @@ impl PacketEndpoints {
                 return Ok((false, false));
             };
             let epoch = pool.initialization_epoch();
-            if let Some((reservation, ready)) = pool.enqueue_bound_payload_at(
+            let payload = match pool.enqueue_bound_payload_at(
                 scope.scope(),
                 source,
                 destination,
-                DatagramPayload::Funded(bytes.clone()),
+                payload,
                 None,
                 now,
                 &self.shared.stats,
@@ -1203,9 +1206,12 @@ impl PacketEndpoints {
                 Some(epoch),
                 auxiliary,
             ) {
-                let enqueued = matches!(reservation, EndpointReservation::Enqueued);
-                return Ok((ready && enqueued, enqueued));
-            }
+                Ok((reservation, ready)) => {
+                    let enqueued = matches!(reservation, EndpointReservation::Enqueued);
+                    return Ok((ready && enqueued, enqueued));
+                }
+                Err(payload) => payload,
+            };
             let packet_source = match packet_source {
                 Some(source) => Some(source.hold(scope)?),
                 None => Some(scope.hold_udp_source(source)?),
@@ -1214,7 +1220,7 @@ impl PacketEndpoints {
                 scope.scope(),
                 source,
                 destination,
-                DatagramPayload::Funded(bytes),
+                payload,
                 None,
                 crate::ebpf::UdpFlowOwner::packet(),
                 epoch,
@@ -2253,36 +2259,36 @@ impl EndpointRuntime {
             );
             packet_routing = Some(snapshot);
         }
-        if pool
-            .enqueue_bound_payload_at(
-                scope,
-                source,
-                destination,
-                DatagramPayload::Funded(bytes.clone()),
-                raw_route.as_ref().map(RawDnsRoute::as_ref),
-                super::udp_endpoint::queue_now(),
-                &self.plane.stats,
-                packet_source
-                    .and_then(SourceWork::optional_context)
-                    .map(|source| source.lineage),
-                None,
-                auxiliary.as_ref(),
-            )
-            .is_some()
-        {
-            #[cfg(feature = "native-api")]
-            if let Some(mut observation) = packet_observation.take() {
-                observation.routed(&mut packet_routing.as_mut().unwrap().decision);
-                if let Some(flow) = observation.flow() {
-                    flow.mark_gap(
-                        honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
-                    );
+        let payload = match pool.enqueue_bound_payload_at(
+            scope,
+            source,
+            destination,
+            DatagramPayload::Funded(bytes),
+            raw_route.as_ref().map(RawDnsRoute::as_ref),
+            super::udp_endpoint::queue_now(),
+            &self.plane.stats,
+            packet_source
+                .and_then(SourceWork::optional_context)
+                .map(|source| source.lineage),
+            None,
+            auxiliary.as_ref(),
+        ) {
+            Ok(_) => {
+                #[cfg(feature = "native-api")]
+                if let Some(mut observation) = packet_observation.take() {
+                    observation.routed(&mut packet_routing.as_mut().unwrap().decision);
+                    if let Some(flow) = observation.flow() {
+                        flow.mark_gap(
+                            honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
+                        );
+                    }
+                    let active = auxiliary.as_ref().is_none_or(AuxiliaryWork::is_active);
+                    finish_packet_dns(&observation, active.then_some("existing_udp_endpoint"));
                 }
-                let active = auxiliary.as_ref().is_none_or(AuxiliaryWork::is_active);
-                finish_packet_dns(&observation, active.then_some("existing_udp_endpoint"));
+                return;
             }
-            return;
-        }
+            Err(payload) => payload,
+        };
         let Some(permit) = super::udp_ingress::try_admit_udp_slow_path(
             &self.plane.stats,
             &self.plane.udp_concurrency_limit,
@@ -2293,7 +2299,7 @@ impl EndpointRuntime {
             scope,
             source,
             destination,
-            DatagramPayload::Funded(bytes),
+            payload,
             raw_route.as_ref().map(RawDnsRoute::as_ref),
             crate::ebpf::UdpFlowOwner::packet(),
             epoch,

@@ -119,13 +119,30 @@ impl AsRef<[u8]> for FundedPacket {
     }
 }
 
-#[derive(Clone)]
+#[cfg_attr(not(test), derive(Clone))]
 pub(in crate::control) struct FundedDatagram {
     data: Bytes,
     budget: Arc<honk_netstack::MemoryBudget>,
 }
 
+#[cfg(test)]
+thread_local! {static FUNDED_CLONES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+#[cfg(test)]
+impl Clone for FundedDatagram {
+    fn clone(&self) -> Self {
+        FUNDED_CLONES.set(FUNDED_CLONES.get() + 1);
+        Self {
+            data: self.data.clone(),
+            budget: Arc::clone(&self.budget),
+        }
+    }
+}
 impl FundedDatagram {
+    #[cfg(test)]
+    pub(in crate::control) fn clone_count() -> usize {
+        FUNDED_CLONES.get()
+    }
+
     pub(in crate::control) fn copy_from(
         data: &[u8],
         budget: &Arc<honk_netstack::MemoryBudget>,
@@ -1562,44 +1579,49 @@ impl UdpEndpointPool {
             None,
             None,
         )
+        .ok()
         .map(|(reservation, _)| reservation)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::control) fn enqueue_bound_payload_at(
+    pub(in crate::control) fn enqueue_bound_payload_at<'a>(
         &self,
         scope: ScopeId,
         client: SocketAddr,
         dst: SocketAddr,
-        data: DatagramPayload<'_>,
+        data: DatagramPayload<'a>,
         raw_dns_route: Option<RawDnsRoute<&str>>,
         enqueued_at: u32,
         stats: &StatsManager,
         packet_lineage: Option<NonZeroU64>,
         initializing_epoch: Option<u64>,
         auxiliary: Option<&AuxiliaryWork>,
-    ) -> Option<(EndpointReservation, bool)> {
+    ) -> Result<(EndpointReservation, bool), DatagramPayload<'a>> {
         if self.terminal.load(Ordering::Acquire) {
             stats.record_udp_queue_closed();
-            return Some((EndpointReservation::QueueClosed, false));
+            return Ok((EndpointReservation::QueueClosed, false));
         }
         let key = EndpointKey::new(scope, client, dst, packet_lineage);
-        let entry = self.endpoints.get(&key)?;
+        let Some(entry) = self.endpoints.get(&key) else {
+            return Err(data);
+        };
         if auxiliary.is_some_and(|work| !work.is_active()) {
             stats.record_udp_queue_closed();
-            return Some((EndpointReservation::QueueClosed, false));
+            return Ok((EndpointReservation::QueueClosed, false));
         }
         let ready = matches!(entry.value(), EndpointEntry::Ready(_));
         let (result, identity) = match entry.value() {
             EndpointEntry::Initializing(initializing) => {
-                let epoch = initializing_epoch?;
+                let Some(epoch) = initializing_epoch else {
+                    return Err(data);
+                };
                 if initializing.raw_dns_route.as_ref().map(RawDnsRoute::as_ref) != raw_dns_route {
-                    return Some((EndpointReservation::IdentityMismatch, false));
+                    return Ok((EndpointReservation::IdentityMismatch, false));
                 }
                 let gate = self.initialization_epoch.lock();
                 if initializing.epoch != epoch || *gate != epoch {
                     stats.record_udp_queue_closed();
-                    return Some((EndpointReservation::QueueClosed, false));
+                    return Ok((EndpointReservation::QueueClosed, false));
                 }
                 drop(gate);
                 (
@@ -1619,7 +1641,7 @@ impl UdpEndpointPool {
                     && !ready.endpoint.dead.load(Ordering::Acquire) =>
             {
                 if ready.raw_dns_route.as_ref().map(RawDnsRoute::as_ref) != raw_dns_route {
-                    return Some((EndpointReservation::IdentityMismatch, false));
+                    return Ok((EndpointReservation::IdentityMismatch, false));
                 }
                 (
                     self.enqueue_at(
@@ -1639,14 +1661,14 @@ impl UdpEndpointPool {
             ),
             EndpointEntry::Retiring { .. } => {
                 stats.record_udp_queue_closed();
-                return Some((EndpointReservation::QueueClosed, false));
+                return Ok((EndpointReservation::QueueClosed, false));
             }
         };
         drop(entry);
         if matches!(result, EndpointReservation::QueueClosed) {
             self.retire_if_same(key, identity.0, identity.1);
         }
-        Some((result, ready))
+        Ok((result, ready))
     }
 
     #[cfg(test)]

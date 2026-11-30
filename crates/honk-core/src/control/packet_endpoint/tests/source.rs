@@ -243,7 +243,13 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
         let slow = Arc::clone(&endpoints.shared.udp_slots)
             .try_acquire_many_owned(endpoints.shared.udp_slots.available_permits() as u32)
             .unwrap();
+        let before_clones = FundedDatagram::clone_count();
         let ready = receive(&packet[..length]);
+        assert_eq!(
+            FundedDatagram::clone_count(),
+            before_clones,
+            "Ready UDP cloned a funded payload"
+        );
         assert!(
             ready.qualified_rx,
             "Ready zero-length UDP needs no slow permit"
