@@ -259,7 +259,7 @@ async fn borrowed_upload_short_writes_do_not_allocate() {
     let pointers = std::array::from_fn(|index| {
         let slot = &owner.wire.rx.slots[index];
         let chunk = slot.take().unwrap();
-        assert_eq!(chunk.bytes.len(), BULK_CHUNK);
+        assert_eq!(chunk.len, BULK_CHUNK);
         let pointer = chunk.bytes.as_ptr();
         slot.store(Some(chunk));
         pointer

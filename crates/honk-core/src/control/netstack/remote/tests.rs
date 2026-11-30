@@ -1,4 +1,6 @@
 use super::*;
+
+mod download;
 use honk_netstack::{AcceptOpts, Config, ExcludeSet, Mode, Rx};
 use std::task::Wake;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -387,7 +387,6 @@ impl TcpFlow {
         let Self::Packet(packet) = self else {
             unreachable!("only the worker flow can bind a remote stream");
         };
-        let credit = remote.copy_credit;
         let counters = crate::control::netstack::RemoteCounters {
             download: Arc::clone(&progress.download),
             outbound: progress.outbound.clone(),
@@ -427,6 +426,8 @@ impl TcpFlow {
                 }
                 Err(error) => break 'relay RelayCompletion::LocalError(error),
             };
+            let (client_rd, client_wr) = client;
+            let client = (client_rd, client_wr.funded_download(remote.copy_credit));
             let accepted_download = accounting.progress.clone();
             let operation = relay_until_close(
                 close,
@@ -449,7 +450,6 @@ impl TcpFlow {
                 operation.await
             }
         };
-        drop(credit);
         if matches!(&result, RelayCompletion::Relayed(Err(error)) if error.is::<relay::DrainExpired>())
         {
             result = RelayCompletion::Closed;

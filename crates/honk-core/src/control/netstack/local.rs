@@ -2434,7 +2434,7 @@ mod tests {
             let enqueued_writes = Arc::clone(&enqueued);
             let (client_rd, client_wr) = flow.split_remote_mut().unwrap();
             let client_wr = relay::RelayIo::wrap(
-                client_wr,
+                client_wr.funded_download(budget.reserve(remote::LOOKAHEAD_MEMORY).unwrap()),
                 Arc::default(),
                 None,
                 None,

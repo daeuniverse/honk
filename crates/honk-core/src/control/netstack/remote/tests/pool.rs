@@ -202,7 +202,13 @@ async fn fallback_stops_at_four_kib_and_slack_never_buys_payload() {
 
     for (target, capacity) in [(SMALL_CHUNK, BULK_CHUNK), (BULK_CHUNK, BULK_CHUNK + 1)] {
         let mut chunk = Box::new(Chunk {
-            bytes: Vec::with_capacity(capacity),
+            bytes: {
+                let mut b = Vec::with_capacity(capacity);
+                b.resize(target, 0);
+                b
+            },
+            len: 0,
+            lookahead: false,
             memory: budget.reserve(size_of::<Chunk>() + target).unwrap(),
         });
         assert_eq!(chunk.append(&[3; BULK_CHUNK + 1]), target);

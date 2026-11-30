@@ -17,6 +17,69 @@ fn progress() -> RelayProgress {
     }
 }
 
+struct TestDownload<W> {
+    sink: W,
+    bytes: [u8; 4096],
+    pos: usize,
+    len: usize,
+}
+fn test_download<W>(sink: W) -> TestDownload<W> {
+    TestDownload {
+        sink,
+        bytes: [0; 4096],
+        pos: 0,
+        len: 0,
+    }
+}
+impl<W: AsyncWrite + Unpin + Send> DownloadSink for TestDownload<W> {
+    fn writer(&mut self) -> &mut (impl AsyncWrite + Send + Unpin) {
+        &mut self.sink
+    }
+    fn poll_read_from<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        rd: &mut R,
+    ) -> Poll<io::Result<usize>> {
+        let mut dst = ReadBuf::new(&mut self.bytes);
+        ready!(Pin::new(rd).poll_read(cx, &mut dst))?;
+        self.pos = 0;
+        self.len = dst.filled().len();
+        Poll::Ready(Ok(self.len))
+    }
+    fn poll_publish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.sink).poll_write(cx, &self.bytes[self.pos..self.len]))?;
+        self.pos += n;
+        Poll::Ready(Ok(n))
+    }
+}
+
+#[tokio::test]
+async fn download_zero_write_is_not_eof_or_accepted_progress() {
+    let (output, _peer) = tokio::io::duplex(8);
+    let target = FailAfter {
+        inner: output,
+        remaining: 2,
+        point: FailurePoint::Write,
+        error: None,
+    };
+    let proxy = tokio::io::join(&b"tail"[..], tokio::io::sink());
+    let progress = progress();
+    let error = relay_remote_tcp(
+        (&b""[..], test_download(target)),
+        proxy,
+        (ADDR, ADDR),
+        &progress,
+        || 0,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        ErrorKind::WriteZero
+    );
+    assert_eq!(progress.download.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn pending_upload_flushes_buffered_writer_before_client_eof() {
     let (mut client, client_rd) = tokio::io::duplex(64);
@@ -25,7 +88,7 @@ async fn pending_upload_flushes_buffered_writer_before_client_eof() {
     client.write_all(REQUEST).await.unwrap();
     let progress = progress();
     let mut relay = std::pin::pin!(relay_remote_tcp(
-        (BufReader::new(client_rd), tokio::io::sink()),
+        (BufReader::new(client_rd), test_download(tokio::io::sink())),
         BufWriter::with_capacity(16, proxy),
         (ADDR, ADDR),
         &progress,
@@ -65,7 +128,7 @@ async fn retained_upload_peeks_renew_drain_only_on_first_observation() {
     peer.shutdown().await.unwrap();
     let progress = progress();
     let mut relay = std::pin::pin!(relay_remote_tcp(
-        (BufReader::new(client_rd), tokio::io::sink()),
+        (BufReader::new(client_rd), test_download(tokio::io::sink())),
         proxy,
         (ADDR, ADDR),
         &progress,
@@ -106,7 +169,7 @@ async fn remote_upload_eof_bounds_a_pending_final_flush() {
     proxy.write_u8(b'!').await.unwrap();
     let progress = progress();
     let mut relay = std::pin::pin!(relay_remote_tcp(
-        (REQUEST, tokio::io::sink()),
+        (REQUEST, test_download(tokio::io::sink())),
         BufWriter::with_capacity(16, proxy),
         (ADDR, ADDR),
         &progress,
@@ -216,7 +279,7 @@ async fn remote_upload_preserves_error_side_and_polls_both_terminal_shutdowns() 
         client.write_all(REQUEST).await.unwrap();
         let progress = progress();
         let error = relay_remote_tcp(
-            (&mut client_rd, &mut client_wr),
+            (&mut client_rd, test_download(&mut client_wr)),
             &mut proxy,
             (ADDR, ADDR),
             &progress,
@@ -283,7 +346,7 @@ async fn remote_relay_joins_both_half_closes_and_reports_response_and_stats() {
             ..progress()
         };
         let mut relay = std::pin::pin!(relay_remote_tcp(
-            (BufReader::new(client_rd), client_wr),
+            (BufReader::new(client_rd), test_download(client_wr)),
             proxy,
             (ADDR, ADDR),
             &progress,

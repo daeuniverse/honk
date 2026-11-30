@@ -2,7 +2,7 @@ use super::{FlowIo, MemoryBudget, MemoryReservation, PacketDriver};
 use honk_netstack::wire::tcp;
 use std::{cell::Cell, net::SocketAddr, rc::Rc, sync::Arc, time::Instant};
 
-pub(in crate::control) const COPY_BYTES: usize = 73_727;
+pub(in crate::control) const COPY_BYTES: usize = crate::control::netstack::remote::LOOKAHEAD_MEMORY;
 
 struct Probe {
     budget: Arc<MemoryBudget>,

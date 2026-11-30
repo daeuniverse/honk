@@ -23,7 +23,7 @@ mod vision;
 #[cfg(test)]
 mod progress_tests;
 #[cfg(all(test, target_os = "linux"))]
-mod remote_memory_tests;
+pub(crate) mod remote_memory_tests;
 
 use self::drain::{CopyProgress, drain_idle};
 use futures::FutureExt;
@@ -318,23 +318,13 @@ const RELAY_BUF_SIZE: usize = u16::MAX as usize;
 // bulk flow, which uses the full frame size until an idle check window passes.
 const RELAY_BUF_MIN: usize = 8 * 1024;
 pub(crate) const COPY_BUFFER_MEMORY: usize = 2 * (RELAY_BUF_SIZE + RELAY_BUF_MIN);
-pub(crate) const REMOTE_COPY_BUFFER_MEMORY: usize = RELAY_BUF_SIZE + RELAY_BUF_MIN;
-const _: () = assert!(REMOTE_COPY_BUFFER_MEMORY * 2 == COPY_BUFFER_MEMORY);
 // Both directions are polled by one task. Only one can hold an old and new buffer
 // during replacement, leaving the other small-buffer allowance for both boxed timers.
 const _: () = assert!(2 * size_of::<tokio::time::Sleep>() <= RELAY_BUF_MIN);
-const _: () = assert!(size_of::<tokio::time::Sleep>() <= RELAY_BUF_MIN);
 
 // Idle check window before shrinking back to RELAY_BUF_MIN (60-120 s without
 // reads, avoiding churn across 30 s keepalives).
 const RELAY_BUF_IDLE_SHRINK: std::time::Duration = std::time::Duration::from_secs(60);
-
-fn allocate_copy_buffer(size: usize) -> Vec<u8> {
-    let buffer = vec![0; size];
-    #[cfg(all(test, target_os = "linux"))]
-    remote_memory_tests::observe_buffer_allocation();
-    buffer
-}
 
 struct IdleShrink {
     sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
@@ -370,9 +360,8 @@ fn poll_idle_shrink(
             .reset(tokio::time::Instant::now() + RELAY_BUF_IDLE_SHRINK);
     }
     if should_shrink {
-        // The expanded buffer and its replacement use the entire remote allowance.
         *idle_shrink = None;
-        *buffer = allocate_copy_buffer(RELAY_BUF_MIN);
+        *buffer = vec![0; RELAY_BUF_MIN];
     }
 }
 
@@ -437,7 +426,7 @@ where
     // relay starts, independently of bytes read by this copy loop.
     wr.flush().await.map_err(write_error)?;
     {
-        let mut buffer = allocate_copy_buffer(RELAY_BUF_MIN);
+        let mut buffer = vec![0; RELAY_BUF_MIN];
         let mut idle_shrink: Option<IdleShrink> = None;
         let mut n = 0;
         loop {
@@ -487,7 +476,7 @@ where
                 progress.written.store(n, Ordering::Relaxed);
             }
             if read == buffer.len() && read < RELAY_BUF_SIZE {
-                buffer = allocate_copy_buffer(RELAY_BUF_SIZE);
+                buffer = vec![0; RELAY_BUF_SIZE];
             }
         }
     }
@@ -630,6 +619,82 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyWrite<'_, S> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) trait DownloadSink {
+    fn writer(&mut self) -> &mut (impl AsyncWrite + Send + Unpin);
+    fn poll_read_from<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        rd: &mut R,
+    ) -> Poll<io::Result<usize>>;
+    fn poll_publish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>>;
+}
+
+#[cfg(target_os = "linux")]
+async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
+    rd: &mut R,
+    wr: &mut W,
+    progress: &CopyProgress,
+    eof: &tokio::sync::Notify,
+    mut on_read: impl FnMut(),
+) -> Result<(), RelayError> {
+    let upstream = |e| RelayError::new(e, false);
+    let client = |e| RelayError::new(e, true);
+    let mut written = 0;
+    loop {
+        let read = std::future::poll_fn(|cx| match wr.poll_read_from(cx, rd) {
+            Poll::Ready(r) => Poll::Ready(r.map_err(upstream)),
+            Poll::Pending => {
+                ready!(Pin::new(wr.writer()).poll_flush(cx)).map_err(client)?;
+                Poll::Pending
+            }
+        })
+        .await?;
+        if read == 0 {
+            eof.notify_one();
+            break;
+        }
+        on_read();
+        progress
+            .read
+            .store(written + read as u64, Ordering::Relaxed);
+        let mut left = read;
+        while left != 0 {
+            let n = std::future::poll_fn(|cx| wr.poll_publish(cx))
+                .await
+                .map_err(client)?;
+            if n == 0 {
+                return Err(client(io::ErrorKind::WriteZero.into()));
+            }
+            left -= n;
+            written += n as u64;
+            progress.written.store(written, Ordering::Relaxed);
+        }
+        tokio::task::consume_budget().await;
+    }
+    wr.writer().flush().await.map_err(client)?;
+    wr.writer().shutdown().await.map_err(client)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl<W: DownloadSink> DownloadSink for RelayIo<W> {
+    fn writer(&mut self) -> &mut (impl AsyncWrite + Send + Unpin) {
+        self.inner.writer()
+    }
+    fn poll_read_from<R: AsyncRead + Unpin>(
+        &mut self,
+        cx: &mut Context<'_>,
+        rd: &mut R,
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_read_from(cx, rd)
+    }
+    fn poll_publish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let n = ready!(self.inner.poll_publish(cx))?;
+        self.transferred(n);
+        Poll::Ready(Ok(n))
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) async fn relay_remote_tcp<R, W, S>(
     (mut client_rd, mut client_wr): (R, W),
     proxy: S,
@@ -639,7 +704,7 @@ pub(crate) async fn relay_remote_tcp<R, W, S>(
 ) -> anyhow::Result<RelayStats>
 where
     R: AsyncBufRead + Send + Unpin,
-    W: AsyncWrite + Send + Unpin,
+    W: DownloadSink + Send + Unpin,
     S: AsyncRead + AsyncWrite + Send + Unpin,
 {
     let start = tokio::time::Instant::now();
@@ -665,17 +730,9 @@ where
     let download = CopyProgress::default();
     let eof = tokio::sync::Notify::new();
     let c2p = copy_buf_way(&mut client_rd, &mut proxy_wr, &upload, &eof, on_upload);
-    let p2c = copy_way(
-        &mut proxy_rd,
-        &mut client_wr,
-        &download,
-        &eof,
-        false,
-        None,
-        (on_reply, |_| {}),
-    );
+    let p2c = download_way(&mut proxy_rd, &mut client_wr, &download, &eof, on_reply);
     let result = join_copy(c2p, p2c, &upload, &download, &eof, None, accepted_download).await;
-    let _ = client_wr.shutdown().now_or_never();
+    let _ = client_wr.writer().shutdown().now_or_never();
     let _ = proxy.into_inner().shutdown().now_or_never();
     let result = match result {
         Ok((_, true)) => return Err(DrainExpired.into()),

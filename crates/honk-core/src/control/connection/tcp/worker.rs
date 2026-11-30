@@ -361,7 +361,7 @@ impl WorkerDirect {
     ) -> io::Result<impl Future<Output = RelayCompletion> + Send + 'a> {
         let direct_fallback = DirectFallback::new(&self.stats);
         let copy_credit = local
-            .reserve(relay::REMOTE_COPY_BUFFER_MEMORY)
+            .reserve(crate::control::netstack::remote::LOOKAHEAD_MEMORY)
             .ok_or(io::ErrorKind::OutOfMemory)?;
         #[cfg(test)]
         crate::control::packet_endpoint::worker_copy_tests::observe(&copy_credit);

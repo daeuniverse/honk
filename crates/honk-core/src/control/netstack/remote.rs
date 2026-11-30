@@ -15,6 +15,9 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{capacity, stream_error};
 
+mod download;
+pub(in crate::control) use download::LOOKAHEAD_MEMORY;
+
 const SMALL_CHUNK: usize = 4 << 10;
 pub(super) const BULK_CHUNK: usize = 16 << 10;
 const SLOTS: usize = 32;
@@ -28,18 +31,32 @@ const MAX_CACHED: usize = 64;
 
 struct Chunk {
     bytes: Vec<u8>,
+    len: usize,
+    lookahead: bool,
     memory: MemoryReservation,
 }
 
 impl Chunk {
+    fn funded(cap: usize, memory: MemoryReservation, lookahead: bool) -> Box<Self> {
+        debug_assert!(memory.bytes() >= cap + size_of::<Self>());
+        Box::new(Self {
+            bytes: vec![0; cap],
+            len: 0,
+            lookahead,
+            memory,
+        })
+    }
+
     fn target(&self) -> usize {
-        self.memory.bytes() - size_of::<Self>()
+        debug_assert!(self.memory.bytes() >= self.bytes.len() + size_of::<Self>());
+        self.bytes.len()
     }
 
     fn append(&mut self, source: &[u8]) -> usize {
         // Allocator slack does not extend the reservation, including on a small fallback.
-        let n = source.len().min(self.target() - self.bytes.len());
-        self.bytes.extend_from_slice(&source[..n]);
+        let n = source.len().min(self.target() - self.len);
+        self.bytes[self.len..self.len + n].copy_from_slice(&source[..n]);
+        self.len += n;
         n
     }
 }
@@ -116,12 +133,26 @@ impl RemoteChunkPool {
         self.free.lock().pop()
     }
 
-    fn recycle(&self, chunk: Box<Chunk>) {
+    fn allocate(&self, bulk: bool) -> Option<Box<Chunk>> {
+        if bulk {
+            if let Some(chunk) = self.take() {
+                return Some(chunk);
+            }
+            if let Some(memory) = self.reserve(size_of::<Chunk>() + BULK_CHUNK) {
+                return Some(Chunk::funded(BULK_CHUNK, memory, false));
+            }
+        }
+        self.reserve(size_of::<Chunk>() + SMALL_CHUNK)
+            .map(|memory| Chunk::funded(SMALL_CHUNK, memory, false))
+    }
+
+    fn recycle(&self, mut chunk: Box<Chunk>) {
         if self.cap == 0 || chunk.target() != BULK_CHUNK || chunk.bytes.capacity() != BULK_CHUNK {
             return;
         }
         let mut free = self.free.lock();
         if !self.closed.load(Ordering::Acquire) && free.len() < self.cap {
+            chunk.len = 0;
             free.push(chunk);
         }
         // When full or closed, release the lock before dropping the caller's chunk.
@@ -138,6 +169,19 @@ struct Ring {
 }
 
 impl Ring {
+    fn has_room(&self) -> bool {
+        if self.occupied.load(Ordering::Acquire) != SLOTS {
+            return true;
+        }
+        self.full.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.occupied.load(Ordering::Acquire) == SLOTS {
+            return false;
+        }
+        self.full.store(false, Ordering::Relaxed);
+        true
+    }
+
     fn new() -> Self {
         Self {
             slots: std::array::from_fn(|_| Slot::new(None)),
@@ -161,6 +205,13 @@ struct Writer {
 }
 
 impl Writer {
+    fn publish(&mut self, ring: &Ring, chunk: Box<Chunk>) -> bool {
+        self.bulk |= chunk.len >= SMALL_CHUNK;
+        ring.slots[self.next].store(Some(chunk));
+        self.next = (self.next + 1) % SLOTS;
+        ring.occupied.fetch_add(1, Ordering::AcqRel) == 0
+    }
+
     fn push(
         &mut self,
         ring: &Ring,
@@ -176,42 +227,11 @@ impl Writer {
         let mut written = 0;
         let mut wake_reader = false;
         while !source.is_empty() {
-            if ring.occupied.load(Ordering::Acquire) == SLOTS {
-                ring.full.store(true, Ordering::Release);
-                fence(Ordering::SeqCst);
-                if ring.occupied.load(Ordering::Acquire) == SLOTS {
-                    return (written, Pressure::Full, wake_reader);
-                }
-                ring.full.store(false, Ordering::Relaxed);
+            if !ring.has_room() {
+                return (written, Pressure::Full, wake_reader);
             }
-            let target = if self.bulk { BULK_CHUNK } else { SMALL_CHUNK };
-            let reused = if target == BULK_CHUNK {
-                pool.take()
-            } else {
-                None
-            };
-            let mut chunk = match reused {
-                Some(mut chunk) => {
-                    chunk.bytes.clear();
-                    chunk
-                }
-                None => {
-                    let (cap, memory) = match pool.reserve(size_of::<Chunk>() + target) {
-                        Some(memory) => (target, memory),
-                        None if target > SMALL_CHUNK => {
-                            let Some(memory) = pool.reserve(size_of::<Chunk>() + SMALL_CHUNK)
-                            else {
-                                return (written, Pressure::Budget, wake_reader);
-                            };
-                            (SMALL_CHUNK, memory)
-                        }
-                        None => return (written, Pressure::Budget, wake_reader),
-                    };
-                    Box::new(Chunk {
-                        bytes: Vec::with_capacity(cap),
-                        memory,
-                    })
-                }
+            let Some(mut chunk) = pool.allocate(self.bulk) else {
+                return (written, Pressure::Budget, wake_reader);
             };
             while !source.is_empty() {
                 let n = chunk.append(source);
@@ -221,15 +241,8 @@ impl Writer {
                 }
                 source = slices.next().map_or(&[][..], |s| &s[..]);
             }
-            if !self.bulk && chunk.bytes.len() == SMALL_CHUNK {
-                self.bulk = true;
-            }
-            written += chunk.bytes.len();
-            ring.slots[self.next].store(Some(chunk));
-            self.next = (self.next + 1) % SLOTS;
-            if ring.occupied.fetch_add(1, Ordering::AcqRel) == 0 {
-                wake_reader = true;
-            }
+            written += chunk.len;
+            wake_reader |= self.publish(ring, chunk);
         }
         (written, Pressure::None, wake_reader)
     }
@@ -251,12 +264,12 @@ impl Reader {
             self.chunk = Some(ring.slots[self.next].take().expect("published SPSC chunk"));
         }
         let chunk = self.chunk.as_ref().unwrap();
-        Some(&chunk.bytes[self.offset..])
+        Some(&chunk.bytes[self.offset..chunk.len])
     }
 
     fn consume(&mut self, ring: &Ring, len: usize, wire: &Wire, pressured: bool) -> Option<usize> {
         self.offset += len;
-        if self.offset < self.chunk.as_ref().unwrap().bytes.len() {
+        if self.offset < self.chunk.as_ref().unwrap().len {
             return None;
         }
         Some(self.release_chunk(ring, wire, pressured))
@@ -267,12 +280,24 @@ impl Reader {
         let chunk = self.chunk.take().expect("active SPSC chunk");
         self.offset = 0;
         self.next = (self.next + 1) % SLOTS;
-        if !pressured && wire.budget.used() <= (wire.budget.limit() / 4) * 3 {
-            wire.pool.recycle(chunk);
+        let (released, wake) = if chunk.lookahead
+            || (std::ptr::eq(ring, &wire.tx) && wire.needs_lookahead.load(Ordering::Acquire))
+        {
+            wire.return_lookahead(chunk)
         } else {
-            drop(chunk);
+            (Some(chunk), false)
+        };
+        if let Some(chunk) = released
+            && !pressured
+            && wire.budget.used() <= (wire.budget.limit() / 4) * 3
+        {
+            wire.pool.recycle(chunk);
         }
-        ring.occupied.fetch_sub(1, Ordering::AcqRel)
+        let before = ring.occupied.fetch_sub(1, Ordering::AcqRel);
+        if wake {
+            wire.writer.wake();
+        }
+        before
     }
 
     fn consume_rx(&mut self, wire: &Wire, amt: usize) {
@@ -282,7 +307,7 @@ impl Reader {
         let len = self
             .chunk
             .as_ref()
-            .map_or(0, |chunk| chunk.bytes.len() - self.offset);
+            .map_or(0, |chunk| chunk.len - self.offset);
         assert!(
             amt <= len,
             "consumed {amt} bytes from a {len}-byte receive buffer"
@@ -297,6 +322,8 @@ impl Reader {
 }
 
 struct Wire {
+    lookahead: Mutex<download::Lookahead>,
+    needs_lookahead: AtomicBool,
     rx: Ring,
     tx: Ring,
     reader: AtomicWaker,
@@ -481,6 +508,8 @@ pub(super) fn pair(
         _memory: progress_memory,
     }));
     let wire = Arc::new(Wire {
+        lookahead: Mutex::new(download::Lookahead::Closed),
+        needs_lookahead: AtomicBool::new(false),
         rx: Ring::new(),
         tx: Ring::new(),
         reader: AtomicWaker::new(),

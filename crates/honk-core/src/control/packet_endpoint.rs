@@ -1940,7 +1940,7 @@ impl EndpointRuntime {
             let copy = stream.reserve_memory(if plain {
                 crate::relay::COPY_BUFFER_MEMORY
             } else {
-                crate::relay::REMOTE_COPY_BUFFER_MEMORY
+                crate::control::netstack::remote::LOOKAHEAD_MEMORY
             })?;
             #[cfg(test)]
             worker_copy_tests::observe(&copy);
