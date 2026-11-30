@@ -21,11 +21,19 @@ pub struct GeneratedTx<'a, L> {
 impl<L> GeneratedTx<'_, L> {
     /// Install the exact owner and descriptor of the next completed frame.
     #[inline]
-    pub fn publish(&mut self, length: usize, retained: L) -> io::Result<()> {
+    pub fn publish(&mut self, frame: TxFrame, retained: L) -> io::Result<()> {
+        let length = frame.len;
         if self.committed == self.funded || !(14..=self.max_length).contains(&length) {
             return Err(invalid_config("invalid generated prefix extent"));
         }
         let r = self.frames[self.committed].as_mut().expect("funded prefix");
+        let checksum = frame.checksum(self.port.tx_registration, 1)?;
+        let prefix = self.port.tx_registration.metadata_len();
+        if prefix != 0 {
+            self.port
+                .umem
+                .write_tx_prefix(r.lease.address(), checksum)?;
+        }
         let wire = length.max(60);
         let addr = self
             .port
@@ -39,9 +47,9 @@ impl<L> GeneratedTx<'_, L> {
         self.port.rings.tx.write(
             self.port.tx_producer,
             Descriptor {
-                addr,
+                addr: addr + prefix as u64,
                 len: wire as u32,
-                options: 0,
+                options: u32::from(checksum.is_some()) << 1,
             },
         );
         if length < 60 {
@@ -65,7 +73,10 @@ impl<L> Drop for GeneratedTx<'_, L> {
             let ptr = self
                 .port
                 .umem
-                .frame_pointer(r.lease.address() + start as u64, 60 - start)
+                .frame_pointer(
+                    r.lease.address() + (self.port.tx_registration.metadata_len() + start) as u64,
+                    60 - start,
+                )
                 .expect("reserved Ethernet padding");
             // SAFETY: this exact suffix is within the checked frame, still unpublished.
             unsafe { std::ptr::write_bytes(ptr, 0, 60 - start) };
@@ -156,7 +167,10 @@ impl<L> Port<L> {
             let ptr = batch
                 .port
                 .umem
-                .frame_pointer(lease.address(), padded)
+                .frame_pointer(
+                    lease.address() + batch.port.tx_registration.metadata_len() as u64,
+                    padded,
+                )
                 .map_err(|e| batch.port.invalid(e))?;
             // SAFETY: each live reservation owns a distinct aligned UMEM chunk. The
             // callback cannot observe the Port or publish its producer while borrowing.

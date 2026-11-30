@@ -94,6 +94,7 @@ fn readonly_admission_reports_foreign_xdp_and_mode_failure_together() {
         xdp_features: 3,
         zerocopy_max_segments: 0,
         vlan_metadata: false,
+        tx_checksum: false,
         physical_member: true,
         direct_relay_physical: true,
     };

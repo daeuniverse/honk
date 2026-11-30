@@ -2103,9 +2103,12 @@ pub(super) async fn gateway_g17_port_outputs(
     assert!(endpoints.retains_source(scope.scope(), client.ip()));
     let before = port.counters();
     let error = port
-        .transmit_with(TxClass::Bulk, 0, output.into_owner(), |_, _| {
-            panic!("invalid packet extent must release before materialization")
-        })
+        .transmit_with(
+            TxClass::Bulk,
+            honk_xsk::TxFrame::full(0),
+            output.into_owner(),
+            |_, _| panic!("invalid packet extent must release before materialization"),
+        )
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(port.counters(), before);
@@ -2171,7 +2174,7 @@ sock.close()
     let rings_before = port.rings();
     port.transmit_with(
         TxClass::Bulk,
-        frame.len(),
+        honk_xsk::TxFrame::full(frame.len()),
         output.into_owner(),
         |retained, target| {
             let owner = retained;

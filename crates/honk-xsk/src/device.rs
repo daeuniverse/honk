@@ -31,6 +31,7 @@ pub struct DeviceInfo {
     pub xdp_features: u64,
     pub zerocopy_max_segments: u32,
     pub vlan_metadata: bool,
+    pub tx_checksum: bool,
     /// Discovery found the i40e PCI physical-function profile measured for Direct relay.
     pub direct_relay_physical: bool,
 }
@@ -78,7 +79,8 @@ impl DeviceInfo {
             *out = u8::from_str_radix(text, 16)
                 .map_err(|_| unsupported("invalid Ethernet address"))?;
         }
-        let (xdp_features, zerocopy_max_segments, rx_metadata) = xdp_capabilities(ifindex)?;
+        let (xdp_features, zerocopy_max_segments, rx_metadata, tx_checksum) =
+            xdp_capabilities(ifindex)?;
         let vlan_metadata = rx_metadata & 4 != 0;
         if veth && !vlan_metadata {
             return Err(unsupported("veth requires authoritative RX VLAN metadata"));
@@ -96,6 +98,7 @@ impl DeviceInfo {
             xdp_features,
             zerocopy_max_segments,
             vlan_metadata,
+            tx_checksum,
             physical_member: physical,
             direct_relay_physical: physical && i40e_physical_function(&path, &driver),
         })
@@ -159,6 +162,7 @@ impl DeviceInfo {
             || fresh.xdp_features & !NDO_XMIT_FEATURES != self.xdp_features & !NDO_XMIT_FEATURES
             || fresh.zerocopy_max_segments != self.zerocopy_max_segments
             || fresh.vlan_metadata != self.vlan_metadata
+            || fresh.tx_checksum != self.tx_checksum
         {
             return Err(unsupported("device facts changed before capture admission"));
         }
@@ -185,6 +189,11 @@ impl DeviceInfo {
                     self.mtu,
                     required > 1,
                     metadata_len,
+                    if self.tx_checksum {
+                        crate::TxChecksumRequest::Advertised
+                    } else {
+                        crate::TxChecksumRequest::Disabled
+                    },
                     budget,
                 )
             })
@@ -378,7 +387,7 @@ fn attributes(mut bytes: &[u8], mut f: impl FnMut(u16, &[u8]) -> io::Result<()>)
     Ok(())
 }
 
-fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64)> {
+fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64, bool)> {
     let fd = socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_GENERIC)?;
     // SAFETY: initialized sockaddr_nl identifies the kernel, not another userspace peer.
     let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
@@ -489,16 +498,23 @@ fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64)> {
         &ifindex.to_ne_bytes(),
         2,
     )?;
+    parse_dev_features(&response[20..], ifindex)
+}
+
+fn parse_dev_features(attrs: &[u8], ifindex: u32) -> io::Result<(u64, u32, u64, bool)> {
     let mut index = None;
     let mut features = None;
     let mut maximum = 0;
     let mut rx_metadata = 0;
-    attributes(&response[20..], |kind, value| {
+    let mut tx_checksum = false;
+    attributes(attrs, |kind, value| {
         match (kind, value.len()) {
             (1, 4) => index = Some(u32::from_ne_bytes(value.try_into().unwrap())),
             (3, 8) => features = Some(u64::from_ne_bytes(value.try_into().unwrap())),
             (4, 4) => maximum = u32::from_ne_bytes(value.try_into().unwrap()),
             (5, 8) => rx_metadata = u64::from_ne_bytes(value.try_into().unwrap()),
+            (6, 8) => tx_checksum = u64::from_ne_bytes(value.try_into().unwrap()) & 2 != 0,
+            (6, _) => return Err(unsupported("invalid netdev XSK feature attribute length")),
             _ => {}
         }
         Ok(())
@@ -510,6 +526,7 @@ fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64)> {
         features.ok_or_else(|| unsupported("XDP feature advertisement unavailable"))?,
         maximum,
         rx_metadata,
+        tx_checksum,
     ))
 }
 
@@ -517,6 +534,25 @@ fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64)> {
 mod tests {
     use super::*;
     use crate::port::METADATA_SIZE;
+
+    #[test]
+    fn netdev_xsk_checksum_is_an_optional_exact_native_u64() {
+        let attr = |n: u16, k: u16| [n.to_ne_bytes(), k.to_ne_bytes()].concat();
+        let mut attrs = attr(8, 1);
+        attrs.extend_from_slice(&23u32.to_ne_bytes());
+        attrs.extend_from_slice(&attr(12, 3));
+        attrs.extend_from_slice(&3u64.to_ne_bytes());
+        assert!(!parse_dev_features(&attrs, 23).unwrap().3);
+        for mask in [0u64, 1, 2, 5, 6] {
+            let mut record = attrs.clone();
+            record.extend_from_slice(&attr(12, 6));
+            record.extend_from_slice(&mask.to_ne_bytes());
+            assert_eq!(parse_dev_features(&record, 23).unwrap().3, mask & 2 != 0);
+        }
+        attrs.extend_from_slice(&attr(8, 6));
+        attrs.extend_from_slice(&2u32.to_ne_bytes());
+        assert!(parse_dev_features(&attrs, 23).is_err());
+    }
 
     fn device() -> DeviceInfo {
         DeviceInfo {
@@ -529,6 +565,7 @@ mod tests {
             xdp_features: 3 | 32,
             zerocopy_max_segments: 0,
             vlan_metadata: false,
+            tx_checksum: false,
             physical_member: true,
             direct_relay_physical: true,
         }

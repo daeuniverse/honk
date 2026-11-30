@@ -9,6 +9,44 @@ fn class_index(class: TxClass) -> usize {
     }
 }
 
+/// Unpadded L2 extent and the L3 producer's checksum contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxFrame {
+    pub len: usize,
+    pub l2_len: usize,
+    pub csum: honk_netstack::TxCsum,
+}
+
+impl TxFrame {
+    pub fn full(len: usize) -> Self {
+        Self {
+            len,
+            l2_len: 0,
+            csum: honk_netstack::TxCsum::Full,
+        }
+    }
+
+    fn checksum(self, reg: TxRegistration, segments: usize) -> io::Result<Option<(u16, u16)>> {
+        let honk_netstack::TxCsum::Partial { start, offset } = self.csum else {
+            return Ok(None);
+        };
+        if reg != TxRegistration::Registered
+            || segments != 1
+            || !matches!(self.l2_len, 14 | 18 | 22)
+        {
+            return Err(invalid_config(
+                "partial checksum requires a registered single-frame TX",
+            ));
+        }
+        let start = u16::try_from(self.l2_len)
+            .ok()
+            .and_then(|l2| l2.checked_add(start))
+            .filter(|s| usize::from(*s) + usize::from(offset) + 2 <= self.len)
+            .ok_or_else(|| invalid_config("TX checksum field outside packet"))?;
+        Ok(Some((start, offset)))
+    }
+}
+
 const NO_TX_OWNER: u32 = u32::MAX;
 const _: () = assert!(MAX_SEGMENTS <= u8::MAX as usize);
 
@@ -121,6 +159,7 @@ impl<L> Drop for CompletedOwners<'_, L> {
 pub(super) struct PreparedTx {
     pub(super) lease: FrameLease,
     pub(super) length: u32,
+    options: u32,
     class: TxClass,
 }
 
@@ -222,7 +261,7 @@ impl<L> Port<L> {
             .iter()
             .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
             .ok_or_else(|| invalid_config("invalid TX packet extent"))?;
-        self.transmit_with(class, length, retained, |_, output| {
+        self.transmit_with(class, TxFrame::full(length), retained, |_, output| {
             let mut part = 0;
             let mut offset = 0;
             for chunk in output {
@@ -248,11 +287,15 @@ impl<L> Port<L> {
     pub fn transmit_with(
         &mut self,
         class: TxClass,
-        length: usize,
+        frame: TxFrame,
         retained: L,
         writer: impl FnOnce(&L, &mut [&mut [u8]]) -> io::Result<()>,
     ) -> io::Result<()> {
+        let length = frame.len;
         let (wire_length, count) = self.tx_packet_layout(length)?;
+        let checksum = frame.checksum(self.tx_registration, count)?;
+        let prefix = self.tx_registration.metadata_len();
+        let capacity = FRAME_SIZE - prefix;
         let used = self.tx_used(count).map_err(|error| self.invalid(error))?;
         if !self.tx_chain_credit(class, count, used) {
             return Err(io::Error::new(
@@ -281,13 +324,16 @@ impl<L> Port<L> {
             let mut chunks: [&mut [u8]; MAX_SEGMENTS] =
                 std::array::from_fn(|_| &mut [] as &mut [u8]);
             for index in 0..count {
-                let bytes = (wire_length - index * FRAME_SIZE).min(FRAME_SIZE);
+                let bytes = (wire_length - index * capacity).min(capacity);
                 let address = leases[index].expect("reserved chain").address();
-                let pointer = self.umem.frame_pointer(address, bytes)?;
+                if prefix != 0 {
+                    self.umem.write_tx_prefix(address, checksum)?;
+                }
+                let pointer = self.umem.frame_pointer(address + prefix as u64, bytes)?;
                 // SAFETY: distinct reserved ledger leases identify nonoverlapping TX chunks;
                 // no descriptor is published and RX occupies a disjoint UMEM partition.
                 let chunk = unsafe { std::slice::from_raw_parts_mut(pointer, bytes) };
-                let packet_bytes = (length - index * FRAME_SIZE).min(bytes);
+                let packet_bytes = (length - index * capacity).min(bytes);
                 chunk[packet_bytes..].fill(0);
                 chunks[index] = &mut chunk[..packet_bytes];
             }
@@ -301,7 +347,7 @@ impl<L> Port<L> {
         }
         let owner = self.sidecar.occupy(retained, count as u8);
         for (index, lease) in leases[..count].iter_mut().enumerate() {
-            let bytes = (wire_length - index * FRAME_SIZE).min(FRAME_SIZE);
+            let bytes = (wire_length - index * capacity).min(capacity);
             let address = self
                 .ledger
                 .submit_tx(lease.take().expect("reserved chain"), bytes, owner)
@@ -310,9 +356,9 @@ impl<L> Port<L> {
             self.rings.tx.write(
                 self.tx_producer.wrapping_add(index as u32),
                 Descriptor {
-                    addr: address,
+                    addr: address + prefix as u64,
                     len: bytes as u32,
-                    options: u32::from(index + 1 < count),
+                    options: u32::from(index + 1 < count) | (u32::from(checksum.is_some()) << 1),
                 },
             );
         }
@@ -329,7 +375,7 @@ impl<L> Port<L> {
         &mut self,
         class: TxClass,
         max_length: usize,
-        generate: impl FnOnce(&mut [u8]) -> io::Result<Option<(usize, L)>>,
+        generate: impl FnOnce(&mut [u8]) -> io::Result<Option<(TxFrame, L)>>,
     ) -> io::Result<bool> {
         let (padded_max, count) = self.tx_packet_layout(max_length)?;
         if count != 1 {
@@ -337,6 +383,7 @@ impl<L> Port<L> {
         }
         let prepared = self.reserve_single_tx(class)?;
         let address = prepared.lease.address();
+        let prefix = self.tx_registration.metadata_len();
         let mut reservation = TxReservation {
             port: self,
             prepared: Some(prepared),
@@ -344,20 +391,27 @@ impl<L> Port<L> {
         let pointer = reservation
             .port
             .umem
-            .frame_pointer(address, padded_max)
+            .frame_pointer(address + prefix as u64, padded_max)
             .map_err(|error| reservation.port.invalid(error))?;
         // SAFETY: this checked extent belongs to the sole unpublished TX reservation,
         // disjoint from RX and outstanding TX. The borrow ends before submission.
         let frame = unsafe { std::slice::from_raw_parts_mut(pointer, padded_max) };
-        let Some((actual_length, retained)) = generate(&mut frame[..max_length])? else {
+        let Some((packet, retained)) = generate(&mut frame[..max_length])? else {
             return Ok(false);
         };
+        let actual_length = packet.len;
         if !(14..=max_length).contains(&actual_length) {
             return Err(invalid_config("invalid generated TX packet extent"));
         }
         let (wire_length, _) = reservation.port.tx_packet_layout(actual_length)?;
         frame[actual_length..wire_length].fill(0);
-        reservation.prepared.as_mut().expect("reserved TX").length = wire_length as u32;
+        let checksum = packet.checksum(reservation.port.tx_registration, 1)?;
+        if prefix != 0 {
+            reservation.port.umem.write_tx_prefix(address, checksum)?;
+        }
+        let prepared = reservation.prepared.as_mut().expect("reserved TX");
+        prepared.length = wire_length as u32;
+        prepared.options = u32::from(checksum.is_some()) << 1;
         reservation.publish(retained)?;
         Ok(true)
     }
@@ -444,7 +498,7 @@ impl<L> Port<L> {
             return Err(invalid_config("invalid TX packet extent"));
         }
         let wire_length = length.max(60);
-        let count = wire_length.div_ceil(FRAME_SIZE);
+        let count = wire_length.div_ceil(FRAME_SIZE - self.tx_registration.metadata_len());
         if count > MAX_SEGMENTS || (count > 1 && !self.scatter_gather) {
             return Err(invalid_config("TX requires negotiated scatter/gather"));
         }
@@ -471,6 +525,7 @@ impl<L> Port<L> {
         Ok(PreparedTx {
             lease,
             length: 0,
+            options: 0,
             class,
         })
     }
@@ -486,14 +541,18 @@ impl<L> Port<L> {
         }
         let prepared = self.reserve_single_tx(class)?;
         let address = prepared.lease.address();
+        let prefix = self.tx_registration.metadata_len();
         let mut reservation = TxReservation {
             port: self,
             prepared: Some(prepared),
         };
+        if prefix != 0 {
+            reservation.port.umem.write_tx_prefix(address, None)?;
+        }
         let length = reservation
             .port
             .umem
-            .write_frame(address, header, l3)
+            .write_frame(address, prefix, header, l3)
             .map_err(|error| reservation.port.invalid(error))?;
         reservation.prepared.as_mut().expect("reserved TX").length = length;
         Ok(reservation.prepared.take().expect("prepared TX"))
@@ -509,9 +568,9 @@ impl<L> Port<L> {
         self.rings.tx.write(
             self.tx_producer,
             Descriptor {
-                addr: address,
+                addr: address + self.tx_registration.metadata_len() as u64,
                 len: prepared.length,
-                options: 0,
+                options: prepared.options,
             },
         );
         self.commit_tx_packet(prepared.class, 1)
@@ -563,6 +622,11 @@ impl<L> Port<L> {
         let mut failure = None;
         for _ in 0..count {
             let address = self.rings.cq.read(self.cq_consumer);
+            let Some(address) = address.checked_sub(self.tx_registration.metadata_len() as u64)
+            else {
+                failure = Some(self.invalid(io::Error::other("CQ address precedes TX prefix")));
+                break;
+            };
             let owner = match self.ledger.complete_tx(address) {
                 Ok(owner) => owner,
                 Err(error) => {
@@ -651,10 +715,10 @@ impl<L> TxSink<'_, L> {
     pub fn transmit_with(
         &mut self,
         class: TxClass,
-        length: usize,
+        frame: TxFrame,
         retained: L,
         writer: impl FnOnce(&L, &mut [&mut [u8]]) -> io::Result<()>,
     ) -> io::Result<()> {
-        self.port.transmit_with(class, length, retained, writer)
+        self.port.transmit_with(class, frame, retained, writer)
     }
 }

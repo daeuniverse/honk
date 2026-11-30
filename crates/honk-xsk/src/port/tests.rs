@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+mod tx_metadata;
 
 fn config() -> PortConfig {
     PortConfig {
@@ -23,6 +24,7 @@ fn fake<L>(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<L> {
         mtu: 1500,
         scatter_gather: false,
         metadata_len: METADATA_SIZE,
+        tx_registration: TxRegistration::Disabled,
         umem: Umem::fake(config.umem_bytes().unwrap(), budget),
         rings: Rings::fake(config.ring_size, budget),
         ledger: ManuallyDrop::new(FrameLedger::new(config.frame_config(), budget).unwrap()),
@@ -496,6 +498,7 @@ fn retained_rx_reserves_layout_before_umem() {
             1500,
             false,
             64,
+            crate::TxChecksumRequest::Disabled,
             &budget
         )
         .err()
@@ -612,7 +615,7 @@ fn packet_count_overflow_never_rolls_back_publication() {
         let mut port = fake::<()>(config(), &budget);
         port.counters.published_packets = u64::MAX;
         if writer {
-            port.transmit_with(TxClass::Bulk, 60, (), |_, chunks| {
+            port.transmit_with(TxClass::Bulk, TxFrame::full(60), (), |_, chunks| {
                 chunks[0].fill(0);
                 Ok(())
             })
@@ -821,6 +824,7 @@ fn host_metadata_never_falls_back_to_shorter_headroom() {
                 1500,
                 false,
                 metadata_len,
+                crate::TxChecksumRequest::Disabled,
                 &budget,
             )
             .is_err()
@@ -1037,7 +1041,7 @@ fn udp_prefix_visible_before_confirmation_and_failed_kick() {
     let ((), kick) = port.transmit_batch(|port| {
         port.transmit_published_burst(TxClass::Bulk, 64, 1, |frames, sink| {
             frames[0][..42].fill(7);
-            sink.publish(42, Retained::new(&drops))
+            sink.publish(TxFrame::full(42), Retained::new(&drops))
         })
         .unwrap();
         // Use the mapped producer itself; Port::rings() would publish as a side effect.
@@ -1090,7 +1094,7 @@ fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
         .transmit_generated(TxClass::Bulk, 80, |frame| {
             frame.fill(0xa5);
             frame[..42].fill(4);
-            Ok(Some((42, Retained::new(&drops))))
+            Ok(Some((TxFrame::full(42), Retained::new(&drops))))
         })
         .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EBADF));
@@ -1149,7 +1153,7 @@ fn generated_published_prefix_survives_every_unpublished_suffix_failure() {
                     frame.fill(9);
                     let mut owner = Retained::new(&drops);
                     owner.bytes.fill(9);
-                    Ok(Some((60, owner)))
+                    Ok(Some((TxFrame::full(60), owner)))
                 })?);
                 if suffix == "close" {
                     port.close();
@@ -1166,8 +1170,8 @@ fn generated_published_prefix_survives_every_unpublished_suffix_failure() {
                     match suffix {
                         "none" => Ok(None),
                         "error" => Err(io::Error::other("suffix generation failed")),
-                        "short" => Ok(Some((13, owner))),
-                        "long" => Ok(Some((81, owner))),
+                        "short" => Ok(Some((TxFrame::full(13), owner))),
+                        "long" => Ok(Some((TxFrame::full(81), owner))),
                         "panic_after" => panic!("after suffix owner"),
                         _ => unreachable!(),
                     }
@@ -1252,7 +1256,7 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
                 frame.fill(1);
                 let mut owner = Retained::new(&drops);
                 owner.bytes.fill(1);
-                Ok(Some((80, owner)))
+                Ok(Some((TxFrame::full(80), owner)))
             })
             .unwrap()
         );
@@ -1262,7 +1266,7 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
             .unwrap();
         let mut sg = Retained::new(&drops);
         sg.bytes.fill(3);
-        port.transmit_with(TxClass::Bulk, 6000, sg, |owner, chunks| {
+        port.transmit_with(TxClass::Bulk, TxFrame::full(6000), sg, |owner, chunks| {
             for chunk in chunks {
                 chunk.fill(owner.bytes[0]);
             }
@@ -1274,7 +1278,7 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
                 frame.fill(4);
                 let mut owner = Retained::new(&drops);
                 owner.bytes.fill(4);
-                Ok(Some((60, owner)))
+                Ok(Some((TxFrame::full(60), owner)))
             })
             .unwrap()
         );
@@ -1404,7 +1408,7 @@ fn generated_publication_survives_future_cancellation_and_close_without_cq() {
         let (work, kick) = port.transmit_batch(|port| {
             port.transmit_generated(TxClass::Bulk, 60, |frame| {
                 frame.fill(6);
-                Ok(Some((60, Retained::new(&drops))))
+                Ok(Some((TxFrame::full(60), Retained::new(&drops))))
             })
         });
         assert!(work.unwrap());
@@ -1458,7 +1462,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
             "class" => port
                 .transmit_generated(TxClass::Bulk, 60, |frame| {
                     frame.fill(1);
-                    Ok(Some((60, Retained::new(&drops))))
+                    Ok(Some((TxFrame::full(60), Retained::new(&drops))))
                 })
                 .map(|sent| assert!(sent))
                 .unwrap(),
@@ -1474,7 +1478,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
                 for class in [TxClass::Control, TxClass::Bulk] {
                     port.transmit_generated(class, 60, |frame| {
                         frame.fill(1);
-                        Ok(Some((60, Retained::new(&drops))))
+                        Ok(Some((TxFrame::full(60), Retained::new(&drops))))
                     })
                     .unwrap();
                 }
@@ -1496,7 +1500,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
         let error = port
             .transmit_generated(TxClass::Bulk, 60, |frame| {
                 frame.copy_from_slice(&unsent.take().expect("original packet"));
-                Ok(Some((60, Retained::new(&drops))))
+                Ok(Some((TxFrame::full(60), Retained::new(&drops))))
             })
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{shortage}");
@@ -1508,7 +1512,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
                 assert!(
                     port.transmit_generated(TxClass::Control, 60, |frame| {
                         frame.fill(2);
-                        Ok(Some((60, Retained::new(&drops))))
+                        Ok(Some((TxFrame::full(60), Retained::new(&drops))))
                     })
                     .unwrap()
                 );
@@ -1535,7 +1539,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
         assert!(
             port.transmit_generated(TxClass::Bulk, 60, |frame| {
                 frame.copy_from_slice(&unsent.take().expect("still unsent"));
-                Ok(Some((60, Retained::new(&drops))))
+                Ok(Some((TxFrame::full(60), Retained::new(&drops))))
             })
             .unwrap()
         );
@@ -1629,10 +1633,10 @@ fn generated_unpublished_none_errors_lengths_and_panics_restore_credit() {
                 match outcome {
                     "none" => Ok(None),
                     "error" => Err(io::Error::other("generator failed")),
-                    "zero" => Ok(Some((0, owner))),
-                    "short" => Ok(Some((13, owner))),
-                    "long" => Ok(Some((81, owner))),
-                    "overflow" => Ok(Some((usize::MAX, owner))),
+                    "zero" => Ok(Some((TxFrame::full(0), owner))),
+                    "short" => Ok(Some((TxFrame::full(13), owner))),
+                    "long" => Ok(Some((TxFrame::full(81), owner))),
+                    "overflow" => Ok(Some((TxFrame::full(usize::MAX), owner))),
                     "panic_after" => panic!("after owner"),
                     _ => unreachable!(),
                 }
@@ -1666,7 +1670,7 @@ fn generated_unpublished_none_errors_lengths_and_panics_restore_credit() {
         assert!(
             port.transmit_generated(TxClass::Bulk, 80, |frame| {
                 frame[..42].fill(7);
-                Ok(Some((42, Retained::new(&drops))))
+                Ok(Some((TxFrame::full(42), Retained::new(&drops))))
             })
             .unwrap()
         );
@@ -1715,7 +1719,7 @@ fn generated_all_none_turns_leave_both_classes_reusable_without_publication() {
         assert!(
             port.transmit_generated(class, 14, |frame| {
                 frame.fill(3);
-                Ok(Some((14, ())))
+                Ok(Some((TxFrame::full(14), ())))
             })
             .unwrap()
         );
@@ -1749,7 +1753,7 @@ fn generated_extent_uses_actual_padding_and_the_unshifted_single_frame_base() {
                 assert_eq!(frame.len(), FRAME_SIZE);
                 frame.fill(0xa5);
                 frame[..actual].fill(7);
-                Ok(Some((actual, ())))
+                Ok(Some((TxFrame::full(actual), ())))
             })
             .unwrap()
         );
@@ -1916,7 +1920,7 @@ fn generated_burst_publishes_only_completed_prefix_on_stop_error_or_unwind() {
                         f[0] = i as u8;
                         let mut owner = Retained::new(&drops);
                         owner.bytes[0] = i as u8;
-                        sink.publish(42, owner)?;
+                        sink.publish(TxFrame::full(42), owner)?;
                     }
                     Ok(())
                 })
@@ -2182,7 +2186,7 @@ fn fatal_cq_after_progress_retains_only_unreturned_outputs_and_charge() {
     ] {
         let mut owner = Retained::new(&drops);
         owner.bytes.fill(id);
-        port.transmit_with(class, length, owner, |owner, chunks| {
+        port.transmit_with(class, TxFrame::full(length), owner, |owner, chunks| {
             for chunk in chunks {
                 chunk.fill(owner.bytes[0]);
             }
@@ -2752,10 +2756,15 @@ fn sg_tx_cancels_writer_failure_and_retains_until_every_completion() {
     assert!(!port.tx_packet_credit(TxClass::Bulk, 13));
     assert!(!port.tx_packet_credit(TxClass::Bulk, 9023));
     assert!(
-        port.transmit_with(TxClass::Bulk, 9000, Retained::new(&drops), |owner, _| {
-            assert_eq!(owner.as_ref(), &[7; 28]);
-            Err(io::Error::other("writer failed"))
-        })
+        port.transmit_with(
+            TxClass::Bulk,
+            TxFrame::full(9000),
+            Retained::new(&drops),
+            |owner, _| {
+                assert_eq!(owner.as_ref(), &[7; 28]);
+                Err(io::Error::other("writer failed"))
+            }
+        )
         .is_err()
     );
     assert_eq!(port.rings().tx_producer, 0);
@@ -2825,7 +2834,7 @@ fn sg_owner_survives_first_frame_reuse_after_out_of_order_cq() {
     assert!(
         port.transmit_generated(TxClass::Bulk, 60, |frame| {
             frame.fill(2);
-            Ok(Some((60, 2)))
+            Ok(Some((TxFrame::full(60), 2)))
         })
         .unwrap()
     );
@@ -2950,7 +2959,7 @@ fn transmit_entry(
         0 => port.transmit(TxClass::Bulk, &[3; 14], &[7; 28], owner),
         1 => port.transmit_retained(TxClass::Bulk, &[3; 14], owner),
         2 => port.transmit_segments(TxClass::Bulk, &[&[3; 14], &[7; 28]], owner),
-        3 => port.transmit_with(TxClass::Bulk, 42, owner, |_, target| {
+        3 => port.transmit_with(TxClass::Bulk, TxFrame::full(42), owner, |_, target| {
             target[0][..14].fill(3);
             target[0][14..].fill(7);
             Ok(())
@@ -2959,7 +2968,7 @@ fn transmit_entry(
             .transmit_generated(TxClass::Bulk, 42, |target| {
                 target[..14].fill(3);
                 target[14..].copy_from_slice(owner.as_ref());
-                Ok(Some((42, owner)))
+                Ok(Some((TxFrame::full(42), owner)))
             })
             .map(|sent| assert!(sent)),
         _ => unreachable!(),
@@ -2988,9 +2997,9 @@ fn batch_sg_chain_wraps_and_completion_observes_only_whole_packets() {
             .unwrap();
         assert_eq!(port.rings.tx.producer(), initial);
         assert!(
-            port.transmit_with(TxClass::Control, 60, 12, |_, _| Err(io::Error::other(
-                "materialization refused"
-            )))
+            port.transmit_with(TxClass::Control, TxFrame::full(60), 12, |_, _| Err(
+                io::Error::other("materialization refused")
+            ))
             .is_err()
         );
         assert_eq!(port.rings.tx.producer(), initial);
@@ -3106,16 +3115,21 @@ fn batch_writer_errors_and_credit_pressure_keep_the_final_kick_separate() {
             if suffix == 2 {
                 return transmit_entry(port, 2, &drops);
             }
-            port.transmit_with(TxClass::Control, 60, Retained::new(&drops), |_, _| {
-                Err(io::Error::new(
-                    if suffix == 0 {
-                        io::ErrorKind::InvalidData
-                    } else {
-                        io::ErrorKind::WouldBlock
-                    },
-                    "unpublished writer suffix",
-                ))
-            })
+            port.transmit_with(
+                TxClass::Control,
+                TxFrame::full(60),
+                Retained::new(&drops),
+                |_, _| {
+                    Err(io::Error::new(
+                        if suffix == 0 {
+                            io::ErrorKind::InvalidData
+                        } else {
+                            io::ErrorKind::WouldBlock
+                        },
+                        "unpublished writer suffix",
+                    ))
+                },
+            )
         });
         assert_eq!(
             work.unwrap_err().kind(),
@@ -3267,10 +3281,15 @@ fn borrowed_tx_sink_prefix_is_finalized_after_a_later_rx_error() {
         port.receive_segments_with(2, 0, |parts, _, tx| {
             tx.transmit_segments(TxClass::Bulk, parts, Retained::new(&drops))
                 .unwrap();
-            tx.transmit_with(TxClass::Control, 60, Retained::new(&drops), |_, target| {
-                target[0].copy_from_slice(parts[0]);
-                Ok(())
-            })
+            tx.transmit_with(
+                TxClass::Control,
+                TxFrame::full(60),
+                Retained::new(&drops),
+                |_, target| {
+                    target[0].copy_from_slice(parts[0]);
+                    Ok(())
+                },
+            )
             .unwrap();
         })
     });
@@ -3465,9 +3484,12 @@ fn batch_panic_closes_admission_and_retains_published_and_reserved_ownership() {
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = port.transmit_batch(|port| {
             transmit_entry(port, 1, &drops).unwrap();
-            port.transmit_with(TxClass::Control, 60, Retained::new(&drops), |_, _| {
-                panic!("writer unwound after a published prefix")
-            })
+            port.transmit_with(
+                TxClass::Control,
+                TxFrame::full(60),
+                Retained::new(&drops),
+                |_, _| panic!("writer unwound after a published prefix"),
+            )
             .unwrap();
         });
     }));

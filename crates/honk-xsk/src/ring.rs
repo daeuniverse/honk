@@ -121,6 +121,7 @@ impl Umem {
     pub(super) fn write_frame(
         &mut self,
         address: u64,
+        tx_offset: usize,
         header: &[u8; 14],
         l3: &[u8],
     ) -> io::Result<u32> {
@@ -130,8 +131,8 @@ impl Umem {
             .filter(|&n| n <= 1514)
             .ok_or_else(|| invalid("TX frame exceeds Ethernet MTU 1500"))?;
         let length = packet_len.max(60);
-        let offset = self.extent(address, length)?;
-        if !offset.is_multiple_of(FRAME_SIZE) {
+        let offset = self.extent(address + tx_offset as u64, length)?;
+        if offset % FRAME_SIZE != tx_offset {
             return Err(invalid("TX address is not a UMEM chunk base"));
         }
         // SAFETY: extent checked the slice, and Port holds an unpublished TX reservation.
@@ -141,6 +142,24 @@ impl Umem {
         frame[14..packet_len].copy_from_slice(l3);
         frame[packet_len..].fill(0);
         Ok(length as u32)
+    }
+
+    pub(super) fn write_tx_prefix(
+        &self,
+        base: u64,
+        checksum: Option<(u16, u16)>,
+    ) -> io::Result<()> {
+        let ptr = self.frame_pointer(base, super::TX_METADATA_LEN)?;
+        let mut bytes = [0u8; super::TX_METADATA_LEN];
+        if let Some((start, offset)) = checksum {
+            bytes[..8].copy_from_slice(&2u64.to_ne_bytes()); // XDP_TXMD_FLAGS_CHECKSUM
+            bytes[8..10].copy_from_slice(&start.to_ne_bytes());
+            bytes[10..12].copy_from_slice(&offset.to_ne_bytes());
+        }
+        // SAFETY: this is the reserved prefix of an unpublished TX lease; any borrowed
+        // packet slice starts after it. UMEM is not reclaimed or shared with RX here.
+        unsafe { ptr.cast::<[u8; super::TX_METADATA_LEN]>().write(bytes) };
+        Ok(())
     }
 
     pub(super) fn frame_pointer(&self, address: u64, length: usize) -> io::Result<*mut u8> {
@@ -495,6 +514,36 @@ fn get_option<T>(fd: BorrowedFd<'_>, name: libc::c_int, value: &mut T) -> io::Re
     Ok(())
 }
 
+fn register_umem(
+    fd: BorrowedFd<'_>,
+    mut registration: libc::xdp_umem_reg,
+    try_tx: bool,
+    mut set: impl FnMut(BorrowedFd<'_>, &libc::xdp_umem_reg) -> io::Result<()>,
+) -> io::Result<super::TxRegistration> {
+    use super::TxRegistration;
+    if try_tx {
+        registration.flags = 1 << 2; // XDP_UMEM_TX_METADATA_LEN
+        registration.tx_metadata_len = super::TX_METADATA_LEN as u32;
+        match set(fd, &registration) {
+            Ok(()) => return Ok(TxRegistration::Registered),
+            Err(first) if matches!(first.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                registration.flags = 0;
+                registration.tx_metadata_len = 0;
+                set(fd, &registration).map_err(|second| {
+                    io::Error::new(
+                        second.kind(),
+                        format!("XDP_UMEM_REG(32): {first}; XDP_UMEM_REG(0): {second}"),
+                    )
+                })?;
+                return Ok(TxRegistration::Fallback(first.raw_os_error().unwrap()));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    set(fd, &registration)?;
+    Ok(TxRegistration::Disabled)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "socket setup keeps device negotiation separate from buffer ownership"
@@ -506,9 +555,10 @@ pub(super) fn open(
     config: PortConfig,
     scatter_gather: bool,
     metadata_len: usize,
+    try_tx: bool,
     umem: &Umem,
     budget: &Arc<MemoryBudget>,
-) -> io::Result<(OwnedFd, Rings, bool)> {
+) -> io::Result<(OwnedFd, Rings, bool, super::TxRegistration)> {
     use std::os::fd::AsFd;
 
     super::rx_frame_capacity(metadata_len)?;
@@ -537,7 +587,9 @@ pub(super) fn open(
         flags: 0,
         tx_metadata_len: 0,
     };
-    set_option(fd.as_fd(), libc::XDP_UMEM_REG, &registration)?;
+    let tx_registration = register_umem(fd.as_fd(), registration, try_tx, |fd, reg| {
+        set_option(fd, libc::XDP_UMEM_REG, reg)
+    })?;
     for option in [libc::XDP_UMEM_FILL_RING, libc::XDP_UMEM_COMPLETION_RING] {
         set_option(fd.as_fd(), option, &config.ring_size)?;
     }
@@ -599,7 +651,7 @@ pub(super) fn open(
     if rings.snapshot() != RingSnapshot::default() {
         return Err(invalid("new AF_XDP rings are not empty"));
     }
-    Ok((fd, rings, zerocopy))
+    Ok((fd, rings, zerocopy, tx_registration))
 }
 
 pub(super) fn stats(fd: BorrowedFd<'_>) -> io::Result<SocketStats> {
@@ -650,6 +702,73 @@ pub(super) fn kick_tx(fd: BorrowedFd<'_>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_registration_retries_only_the_original_mapping() {
+        use std::os::fd::AsFd;
+        let page = page_size().unwrap();
+        let budget = MemoryBudget::new(page);
+        let umem = Umem::map(page, &budget).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = file.as_fd();
+        for probe in [
+            None,
+            Some(libc::EINVAL),
+            Some(libc::EOPNOTSUPP),
+            Some(libc::ENOMEM),
+        ] {
+            for fallback in [None, Some(libc::ENOBUFS)] {
+                let addr = umem.pointer.as_ptr() as usize as u64;
+                let reg = libc::xdp_umem_reg {
+                    addr,
+                    len: page as u64,
+                    chunk_size: FRAME_SIZE as u32,
+                    headroom: 32,
+                    flags: 0,
+                    tx_metadata_len: 0,
+                };
+                let mut calls = 0;
+                let result = register_umem(fd, reg, true, |actual_fd, reg| {
+                    assert_eq!(actual_fd.as_raw_fd(), fd.as_raw_fd());
+                    assert_eq!(
+                        (reg.addr, reg.len, reg.headroom, reg.chunk_size),
+                        (addr, page as u64, 32, FRAME_SIZE as u32)
+                    );
+                    let expected = [(4, 32), (0, 0)][calls];
+                    assert_eq!((reg.flags, reg.tx_metadata_len), expected);
+                    let errno = [probe, fallback][calls];
+                    calls += 1;
+                    errno.map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(e)))
+                });
+                match (probe, fallback) {
+                    (None, _) => {
+                        assert_eq!(result.unwrap(), super::super::TxRegistration::Registered)
+                    }
+                    (Some(libc::ENOMEM), _) => {
+                        assert_eq!(result.unwrap_err().raw_os_error(), probe)
+                    }
+                    (Some(e), None) => {
+                        assert_eq!(result.unwrap(), super::super::TxRegistration::Fallback(e))
+                    }
+                    (Some(a), Some(b)) => {
+                        let message = result.unwrap_err().to_string();
+                        for e in [a, b] {
+                            assert!(message.contains(&io::Error::from_raw_os_error(e).to_string()));
+                        }
+                    }
+                }
+                assert_eq!(
+                    calls,
+                    if matches!(probe, Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+                        2
+                    } else {
+                        1
+                    }
+                );
+                assert_eq!(budget.used(), page);
+            }
+        }
+    }
 
     #[test]
     fn real_umem_retention_cannot_be_reset_with_a_fresh_budget() {

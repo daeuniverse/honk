@@ -27,5 +27,6 @@ pub use capture::{Capture, DecodeError, DecodedPacket, GeneralCapture, Protocol,
 pub use port::{
     BindMode, FRAME_SIZE, GeneratedTx, MAX_SEGMENTS, Port, PortConfig, PortCounters,
     RetainedRxHandle, RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition, SocketStats,
-    TxBatchWake, TxSink,
+    TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxFrame, TxRegistration, TxSink,
+    tx_metadata_fits,
 };

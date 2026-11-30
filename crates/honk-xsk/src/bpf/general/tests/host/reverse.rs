@@ -945,7 +945,7 @@ fn publish(
         port.transmit_generated(TxClass::Bulk, size, |output| {
             let size = frame(output, receiver, record, data);
             mutate(&mut output[..size]);
-            Ok(Some((size, owner)))
+            Ok(Some((crate::TxFrame::full(size), owner)))
         })?,
         "reverse XSK TX publication refused",
     )
@@ -1156,6 +1156,7 @@ pub(super) fn exercise() -> io::Result<()> {
             1500,
             false,
             0,
+            crate::TxChecksumRequest::Disabled,
             &MemoryBudget::new(4 << 20),
         )?;
         ensure(

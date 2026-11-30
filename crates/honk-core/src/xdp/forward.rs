@@ -104,12 +104,17 @@ impl Realm {
                 self.pending[usize::from(class == TxClass::Bulk)] = Some((output, path));
                 return Ok(false);
             }
-            port.transmit_with(class, length, output.into_owner(), |owner, target| {
-                let packet = owner
-                    .cpu_bytes(length - header.len())
-                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
-                fill_output(target, &header, packet)
-            })?;
+            port.transmit_with(
+                class,
+                honk_xsk::TxFrame::full(length),
+                output.into_owner(),
+                |owner, target| {
+                    let packet = owner
+                        .cpu_bytes(length - header.len())
+                        .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?;
+                    fill_output(target, &header, packet)
+                },
+            )?;
         }
         Ok(true)
     }
@@ -174,7 +179,7 @@ impl Realm {
                     let mut sent = 0;
                     for frame in frames {
                         if !self.generate_udp_head(batch, ifindex, frame, |n, owner| {
-                            sink.publish(n, owner)
+                            sink.publish(honk_xsk::TxFrame::full(n), owner)
                         })? {
                             break;
                         }
@@ -295,7 +300,7 @@ pub(super) fn service_generated_output(
                             &mut bodies[..count],
                             |i, len, owner| {
                                 heads[i].copy_from_slice(&header);
-                                sink.publish(header.len() + len, owner)
+                                sink.publish(honk_xsk::TxFrame::full(header.len() + len), owner)
                             },
                         )
                     },
@@ -312,15 +317,19 @@ pub(super) fn service_generated_output(
             if !no_credit {
                 let mut attempt = GeneratedAttempt::Idle;
                 match port.transmit_generated(class, max_length, |frame| {
-                    realm.generate_output(
-                        now,
-                        class,
-                        ifindex,
-                        #[cfg(test)]
-                        &[],
-                        frame,
-                        &mut attempt,
-                    )
+                    realm
+                        .generate_output(
+                            now,
+                            class,
+                            ifindex,
+                            #[cfg(test)]
+                            &[],
+                            frame,
+                            &mut attempt,
+                        )
+                        .map(|packet| {
+                            packet.map(|(len, owner)| (honk_xsk::TxFrame::full(len), owner))
+                        })
                 }) {
                     Ok(_) => match attempt {
                         GeneratedAttempt::Emitted => {
@@ -422,14 +431,19 @@ pub(super) fn submit_member_output(
     if !port.tx_packet_credit(class, length) {
         return Ok(Some(output));
     }
-    port.transmit_with(class, length, output.into_owner(), |owner, target| {
-        fill_output(
-            target,
-            &header,
-            owner
-                .cpu_bytes(length - header.len())
-                .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
-        )
-    })?;
+    port.transmit_with(
+        class,
+        honk_xsk::TxFrame::full(length),
+        output.into_owner(),
+        |owner, target| {
+            fill_output(
+                target,
+                &header,
+                owner
+                    .cpu_bytes(length - header.len())
+                    .ok_or_else(|| io::Error::other("missing Endpoint CPU packet"))?,
+            )
+        },
+    )?;
     Ok(None)
 }

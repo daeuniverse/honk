@@ -30,7 +30,7 @@ pub use rx::{RetainedRxHandle, RetainedRxIdentity, RxCompletion, RxDisposition};
 use tx::Sidecar;
 #[cfg(test)]
 use tx::TxReservation;
-pub use tx::{GeneratedTx, TxSink};
+pub use tx::{GeneratedTx, TxFrame, TxSink};
 
 /// Boundary at which this port must recheck outstanding TX wakeups.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,51 @@ pub enum TxBatchWake {
 pub const FRAME_SIZE: usize = 4096;
 pub const MAX_SEGMENTS: usize = 18;
 pub const METADATA_SIZE: usize = 32;
+pub const TX_METADATA_LEN: usize = 32;
+
+pub fn tx_metadata_fits(mtu: u32, l2_len: usize) -> bool {
+    l2_len
+        .checked_add(mtu as usize)
+        .is_some_and(|n| n <= FRAME_SIZE - TX_METADATA_LEN)
+}
+
+#[derive(Clone, Copy)]
+pub enum TxChecksumRequest {
+    Disabled,
+    Advertised,
+    #[cfg(test)]
+    CopyWitness,
+}
+
+impl TxChecksumRequest {
+    fn attempt(self, mode: BindMode, mtu: u32) -> bool {
+        tx_metadata_fits(mtu, 22)
+            && match self {
+                Self::Disabled => false,
+                Self::Advertised => mode == BindMode::ZeroCopy,
+                #[cfg(test)]
+                Self::CopyWitness => mode == BindMode::Copy,
+            }
+    }
+}
+
+/// Address convention fixed by the successful UMEM registration, independent of realm capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TxRegistration {
+    Disabled,
+    Registered,
+    Fallback(i32),
+}
+
+impl TxRegistration {
+    pub fn metadata_len(self) -> usize {
+        if self == Self::Registered {
+            TX_METADATA_LEN
+        } else {
+            0
+        }
+    }
+}
 
 pub(crate) fn rx_frame_capacity(metadata_len: usize) -> io::Result<usize> {
     if !matches!(metadata_len, 0 | 32 | 64 | 128) {
@@ -196,6 +241,7 @@ pub struct Port<L> {
     mtu: u32,
     scatter_gather: bool,
     metadata_len: usize,
+    tx_registration: TxRegistration,
     umem: Umem,
     rings: Rings,
     ledger: ManuallyDrop<FrameLedger<u32>>,
@@ -245,6 +291,7 @@ impl<L> Port<L> {
             1500,
             false,
             METADATA_SIZE,
+            TxChecksumRequest::Disabled,
             budget,
         )
     }
@@ -261,6 +308,7 @@ impl<L> Port<L> {
         mtu: u32,
         scatter_gather: bool,
         metadata_len: usize,
+        tx_request: TxChecksumRequest,
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Self> {
         let capacity = rx_frame_capacity(metadata_len)?;
@@ -288,13 +336,14 @@ impl<L> Port<L> {
         let ledger = FrameLedger::new(config.frame_config(), budget).map_err(io::Error::other)?;
         let sidecar = Sidecar::new(config, budget)?;
         let umem = Umem::map(config.umem_bytes()?, budget)?;
-        let (socket, rings, zerocopy) = ring::open(
+        let (socket, rings, zerocopy, tx_registration) = ring::open(
             ifindex,
             queue,
             mode,
             config,
             scatter_gather,
             metadata_len,
+            tx_request.attempt(mode, mtu),
             &umem,
             budget,
         )?;
@@ -305,6 +354,7 @@ impl<L> Port<L> {
             mtu,
             scatter_gather,
             metadata_len,
+            tx_registration,
             umem,
             rings,
             ledger: ManuallyDrop::new(ledger),
@@ -327,6 +377,10 @@ impl<L> Port<L> {
 
     pub fn zerocopy(&self) -> bool {
         self.zerocopy
+    }
+
+    pub fn tx_registration(&self) -> TxRegistration {
+        self.tx_registration
     }
 
     pub fn config(&self) -> PortConfig {

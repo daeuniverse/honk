@@ -1249,6 +1249,7 @@ fn kernel_private_host_vlan_marker_and_udp_segments() {
             1500,
             false,
             0,
+            crate::TxChecksumRequest::Disabled,
             &budget,
         )?;
         let mut injector = TestPort::open_device(
@@ -1259,6 +1260,7 @@ fn kernel_private_host_vlan_marker_and_udp_segments() {
             1500,
             false,
             0,
+            crate::TxChecksumRequest::Disabled,
             &budget,
         )?;
         ensure(
@@ -1301,7 +1303,7 @@ fn kernel_private_host_vlan_marker_and_udp_segments() {
                 ensure(
                     port.transmit_generated(TxClass::Bulk, golden.len(), |output| {
                         output.copy_from_slice(&golden);
-                        Ok(Some((golden.len(), 1)))
+                        Ok(Some((crate::TxFrame::full(golden.len()), 1)))
                     })?,
                     "AF_XDP negative was not published",
                 )
@@ -2110,6 +2112,7 @@ fn metadata_case(case: MetadataCase, record_negatives: bool) -> io::Result<()> {
         1500,
         false,
         32,
+        crate::TxChecksumRequest::Disabled,
         &budget,
     )?;
     let mut injector = TestPort::open_device(
@@ -2120,6 +2123,7 @@ fn metadata_case(case: MetadataCase, record_negatives: bool) -> io::Result<()> {
         1500,
         false,
         0,
+        crate::TxChecksumRequest::Disabled,
         &budget,
     )?;
     ensure(
@@ -2270,7 +2274,7 @@ fn metadata_case(case: MetadataCase, record_negatives: bool) -> io::Result<()> {
             ensure(
                 port.transmit_generated(TxClass::Bulk, golden.len(), |output| {
                     output.copy_from_slice(&golden);
-                    Ok(Some((golden.len(), 1)))
+                    Ok(Some((crate::TxFrame::full(golden.len()), 1)))
                 })?,
                 "metadata Copy negative was not published",
             )
