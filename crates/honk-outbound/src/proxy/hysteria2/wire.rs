@@ -117,39 +117,21 @@ enum UdpPeer {
     Domain { host: Range<usize>, port: u16 },
 }
 
-/// One inbound UDP message header, see `protocol/proxy.go:162-169`.
+/// One decoded inbound UDP message datagram, see `protocol/proxy.go:162-169`.
 #[derive(Debug)]
-pub(super) struct UdpMessage {
+pub(super) struct UdpInbound {
     pub(super) session_id: u32,
     pub(super) packet_id: u16,
     pub(super) frag_id: u8,
     pub(super) frag_total: u8,
     peer: UdpPeer,
     payload_offset: usize,
-}
-
-pub(super) struct UdpInbound {
-    pub(super) message: UdpMessage,
     data: Bytes,
-}
-
-pub(super) struct UdpPayload {
-    data: Bytes,
-    offset: usize,
-}
-
-impl UdpMessage {
-    pub(super) fn with_data(self, data: Bytes) -> UdpInbound {
-        UdpInbound {
-            message: self,
-            data,
-        }
-    }
 }
 
 impl UdpInbound {
     pub(super) fn peer(&self, dialed: Option<&str>, target: SocketAddr) -> Option<SocketAddr> {
-        match &self.message.peer {
+        match &self.peer {
             UdpPeer::Ip(peer) => Some(*peer),
             UdpPeer::Domain { host, port } => {
                 dialed_domain_peer(dialed, target, &self.data[host.clone()], *port)
@@ -157,22 +139,14 @@ impl UdpInbound {
         }
     }
 
-    pub(super) fn into_payload(self) -> UdpPayload {
-        UdpPayload {
-            data: self.data,
-            offset: self.message.payload_offset,
-        }
-    }
-}
-
-impl AsRef<[u8]> for UdpPayload {
-    fn as_ref(&self) -> &[u8] {
-        &self.data[self.offset..]
+    pub(super) fn into_payload(mut self) -> Bytes {
+        bytes::Buf::advance(&mut self.data, self.payload_offset);
+        self.data
     }
 }
 
 /// Decode a UDP message datagram (`protocol/proxy.go:195-221`).
-pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpMessage> {
+pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
     if data.len() < 9 {
         return None;
     }
@@ -217,13 +191,14 @@ pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpMessage> {
             }
         }
     };
-    Some(UdpMessage {
+    Some(UdpInbound {
         session_id,
         packet_id,
         frag_id,
         frag_total,
         peer,
         payload_offset: end,
+        data,
     })
 }
 

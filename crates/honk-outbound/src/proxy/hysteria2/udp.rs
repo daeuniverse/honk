@@ -18,7 +18,7 @@ pub struct Hy2UdpTransport {
 
 pub(super) struct UdpReceive {
     rx: mpsc::Receiver<UdpInbound>,
-    defrag: Defragmenter<wire::UdpPayload>,
+    defrag: Defragmenter,
 }
 
 impl UdpReceive {
@@ -115,9 +115,9 @@ impl PacketTransport for Hy2UdpTransport {
                 continue;
             };
             let complete = receive.defrag.feed(
-                msg.message.packet_id,
-                msg.message.frag_id,
-                msg.message.frag_total,
+                msg.packet_id,
+                msg.frag_id,
+                msg.frag_total,
                 Some(peer),
                 msg.into_payload(),
             );

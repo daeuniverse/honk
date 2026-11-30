@@ -797,7 +797,7 @@ pub struct TuicUdpTransport {
     session_id: u16,
     packet_id: AtomicU16,
     rx: tokio::sync::Mutex<mpsc::Receiver<UdpInbound>>,
-    defrag: tokio::sync::Mutex<Defragmenter<Vec<u8>>>,
+    defrag: tokio::sync::Mutex<Defragmenter>,
     target_addr: TuicAddr,
     target: SocketAddr,
     request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,

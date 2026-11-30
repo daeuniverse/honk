@@ -175,13 +175,13 @@ impl Hy2ConnState {
                     let Ok(data) = recv_conn.read_datagram().await else {
                         break;
                     };
-                    let Some(msg) = decode_udp_message(&data) else {
+                    let Some(msg) = decode_udp_message(data) else {
                         continue;
                     };
                     let tx = recv_sessions.lock().get(&msg.session_id).cloned();
                     if let Some(tx) = tx {
-                        match tx.try_reserve() {
-                            Ok(slot) => slot.send(msg.with_data(data)),
+                        match tx.try_send(msg) {
+                            Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 recv_health.record_session_rx_drop();
                             }

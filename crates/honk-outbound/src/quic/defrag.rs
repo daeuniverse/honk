@@ -6,48 +6,77 @@ const DEFRAG_MAX_PENDING: usize = 64;
 const DEFRAG_MAX_FRAGMENTS: usize = 64;
 const DEFRAG_MAX_AGE: Duration = Duration::from_secs(10);
 
-struct DefragBuffer<T> {
-    frags: Vec<Option<T>>,
+struct DefragBuffer {
+    frags: Vec<Option<Vec<u8>>>,
     peer: Option<SocketAddr>,
     count: usize,
     bytes: usize,
     updated: Instant,
 }
 
-pub(crate) enum PacketPayload<T> {
-    Single(T),
-    Fragmented { parts: Vec<Option<T>>, len: usize },
+/// Payload fragment accepted by [`Defragmenter::feed`].
+///
+/// Single-fragment datagrams stay zero-copy inside [`PacketPayload`];
+/// multi-fragment datagrams detach into compact owned buffers before entering
+/// the reassembly map so shared receive slabs cannot bypass the per-session
+/// memory cap.
+pub(crate) trait DefragFragment: AsRef<[u8]> {
+    fn into_owned_fragment(self) -> Vec<u8>;
 }
+
+impl DefragFragment for Vec<u8> {
+    fn into_owned_fragment(self) -> Vec<u8> {
+        self
+    }
+}
+
+impl DefragFragment for bytes::Bytes {
+    fn into_owned_fragment(self) -> Vec<u8> {
+        // Copy only the payload slice instead of calling `Vec::from(self)`,
+        // which could inherit the full capacity of an oversized receive slab.
+        self.as_ref().to_vec()
+    }
+}
+
+enum PacketPayloadInner<T> {
+    Single(T),
+    Fragmented {
+        parts: Vec<Option<Vec<u8>>>,
+        len: usize,
+    },
+}
+
+pub(crate) struct PacketPayload<T>(PacketPayloadInner<T>);
 
 impl<T: AsRef<[u8]>> PacketPayload<T> {
     pub(crate) fn copy_to(self, buf: &mut [u8]) -> Option<usize> {
-        match self {
-            Self::Single(data) => {
+        match self.0 {
+            PacketPayloadInner::Single(data) => {
                 let data = data.as_ref();
                 buf.get_mut(..data.len())?.copy_from_slice(data);
                 Some(data.len())
             }
-            Self::Fragmented { parts, len } => {
+            PacketPayloadInner::Fragmented { parts, len } => {
                 let mut remaining = buf.get_mut(..len)?;
                 for part in parts.iter().flatten() {
-                    let data = part.as_ref();
-                    let (out, rest) = remaining.split_at_mut(data.len());
-                    out.copy_from_slice(data);
+                    let (out, rest) = remaining.split_at_mut(part.len());
+                    out.copy_from_slice(part);
                     remaining = rest;
                 }
+                debug_assert!(remaining.is_empty());
                 Some(len)
             }
         }
     }
 }
 
-pub(crate) struct Defragmenter<T> {
-    map: HashMap<u64, DefragBuffer<T>>,
+pub(crate) struct Defragmenter {
+    map: HashMap<u64, DefragBuffer>,
     latest_packet: Option<u64>,
     max_payload: usize,
 }
 
-impl<T: AsRef<[u8]>> Defragmenter<T> {
+impl Defragmenter {
     pub(crate) fn new(max_payload: usize) -> Self {
         Self {
             map: HashMap::new(),
@@ -80,7 +109,7 @@ impl<T: AsRef<[u8]>> Defragmenter<T> {
         key
     }
 
-    pub(crate) fn feed(
+    pub(crate) fn feed<T: DefragFragment>(
         &mut self,
         packet_id: u16,
         frag_id: u8,
@@ -106,7 +135,7 @@ impl<T: AsRef<[u8]>> Defragmenter<T> {
         });
         let packet_key = self.packet_key(packet_id);
         if frag_total == 1 {
-            return peer.map(|peer| (PacketPayload::Single(data), peer));
+            return peer.map(|peer| (PacketPayload(PacketPayloadInner::Single(data)), peer));
         }
         let frag_total = usize::from(frag_total);
         let now = Instant::now();
@@ -157,17 +186,17 @@ impl<T: AsRef<[u8]>> Defragmenter<T> {
             return None;
         };
         entry.peer = entry.peer.or(peer);
-        entry.frags[frag_id] = Some(data);
+        entry.frags[frag_id] = Some(data.into_owned_fragment());
         entry.count += 1;
         entry.bytes = bytes;
         if entry.count == entry.frags.len() {
             let entry = self.map.remove(&packet_key).expect("entry just inserted");
             return entry.peer.map(|peer| {
                 (
-                    PacketPayload::Fragmented {
+                    PacketPayload(PacketPayloadInner::Fragmented {
                         parts: entry.frags,
                         len: bytes,
-                    },
+                    }),
                     peer,
                 )
             });
@@ -443,5 +472,101 @@ mod tests {
             assembled(defrag.feed(0, 0, 2, Some(other), vec![2])),
             Some((vec![2, 3], other))
         );
+    }
+
+    #[test]
+    fn copy_to_returns_none_when_buffer_is_too_short() {
+        let mut defrag = Defragmenter::new(8);
+
+        let (single, peer) = defrag
+            .feed(1, 0, 1, Some(PEER), vec![1, 2, 3])
+            .expect("single packet");
+        assert_eq!(peer, PEER);
+        let mut short = [0u8; 2];
+        assert_eq!(single.copy_to(&mut short), None);
+
+        let (single, _) = defrag
+            .feed(2, 0, 1, Some(PEER), vec![1, 2, 3])
+            .expect("single packet");
+        let mut exact = [0u8; 3];
+        assert_eq!(single.copy_to(&mut exact), Some(3));
+        assert_eq!(exact, [1, 2, 3]);
+
+        assert!(defrag.feed(3, 0, 2, Some(PEER), vec![1, 2]).is_none());
+        let (frag, peer) = defrag
+            .feed(3, 1, 2, Some(PEER), vec![3, 4])
+            .expect("fragmented packet");
+        assert_eq!(peer, PEER);
+        let mut short = [0u8; 3];
+        assert_eq!(frag.copy_to(&mut short), None);
+
+        assert!(defrag.feed(4, 0, 2, Some(PEER), vec![1, 2]).is_none());
+        let (frag, _) = defrag
+            .feed(4, 1, 2, Some(PEER), vec![3, 4])
+            .expect("fragmented packet");
+        let mut exact = [0u8; 4];
+        assert_eq!(frag.copy_to(&mut exact), Some(4));
+        assert_eq!(exact, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn multi_fragment_bytes_detaches_shared_slab_while_single_stays_zero_copy() {
+        let mut defrag = Defragmenter::new(4096);
+
+        // Single fragment keeps the caller's Bytes without copying.
+        let mut slab_single = bytes::BytesMut::zeroed(64 * 1024);
+        slab_single[2048..2052].copy_from_slice(b"solo");
+        let shared = slab_single.freeze();
+        let mut single_bytes = shared.slice(0..2052);
+        bytes::Buf::advance(&mut single_bytes, 2048);
+        let sibling_single = shared.slice(2052..2056);
+        drop(shared);
+        assert!(!sibling_single.is_unique());
+
+        let (payload, peer) = defrag
+            .feed(1, 0, 1, Some(PEER), single_bytes)
+            .expect("single packet");
+        assert_eq!(peer, PEER);
+        assert!(
+            !sibling_single.is_unique(),
+            "single-fragment fast path must stay zero-copy"
+        );
+        let mut out = [0u8; 4];
+        assert_eq!(payload.copy_to(&mut out), Some(4));
+        assert_eq!(&out, b"solo");
+        assert!(sibling_single.is_unique());
+
+        // Multi-fragment detaches from the 64 KiB slab and discards the 2 KiB
+        // prefix header so stored capacity stays strictly bounded by payload.
+        let mut slab_frag = bytes::BytesMut::zeroed(64 * 1024);
+        slab_frag[2048..2052].copy_from_slice(b"head");
+        let shared = slab_frag.freeze();
+        let mut frag0 = shared.slice(0..2052);
+        bytes::Buf::advance(&mut frag0, 2048);
+        let sibling_frag = shared.slice(2052..2056);
+        drop(shared);
+        assert!(!sibling_frag.is_unique());
+
+        assert!(defrag.feed(2, 0, 2, Some(PEER), frag0).is_none());
+        assert!(
+            sibling_frag.is_unique(),
+            "pending multi-fragment must detach from shared receive slab"
+        );
+        let key = defrag.packet_key(2);
+        let stored = defrag.map[&key].frags[0].as_ref().expect("stored frag 0");
+        assert_eq!(stored.len(), 4);
+        assert_eq!(
+            stored.capacity(),
+            4,
+            "stored fragment must not retain header or oversized slab capacity"
+        );
+
+        let (payload, peer) = defrag
+            .feed(2, 1, 2, Some(PEER), bytes::Bytes::from_static(b"tail"))
+            .expect("completed fragmented packet");
+        assert_eq!(peer, PEER);
+        let mut out = [0u8; 8];
+        assert_eq!(payload.copy_to(&mut out), Some(8));
+        assert_eq!(&out, b"headtail");
     }
 }

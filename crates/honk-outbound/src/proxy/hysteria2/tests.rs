@@ -678,12 +678,11 @@ async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
 fn test_udp_message_codec_roundtrip() {
     let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, "8.8.8.8:53", b"payload");
     assert_eq!(&pkt[..4], &[0xde, 0xad, 0xbe, 0xef]);
-    let msg = decode_udp_message(&pkt).unwrap();
+    let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
     assert_eq!(msg.session_id, 0xdead_beef);
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.frag_id, 0);
-    let msg = msg.with_data(Bytes::from(pkt));
     let peer = "8.8.8.8:53".parse().unwrap();
     assert_eq!(msg.peer(None, peer), Some(peer));
     assert_eq!(msg.into_payload().as_ref(), b"payload");
@@ -700,16 +699,14 @@ fn test_fragmentation_and_defrag() {
     let expected_peer = "8.8.8.8:53".parse().unwrap();
     for pkt in frags.rev() {
         assert!(pkt.len() <= 1200);
-        let msg = decode_udp_message(&pkt)
-            .unwrap()
-            .with_data(Bytes::from(pkt));
+        let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
         let peer = msg.peer(None, expected_peer);
         assert_eq!(peer, Some(expected_peer));
         out = defrag
             .feed(
-                msg.message.packet_id,
-                msg.message.frag_id,
-                msg.message.frag_total,
+                msg.packet_id,
+                msg.frag_id,
+                msg.frag_total,
                 peer,
                 msg.into_payload(),
             )
@@ -723,16 +720,74 @@ fn test_fragmentation_and_defrag() {
 }
 
 #[test]
+fn test_udp_defrag_detaches_large_address_header_and_receive_slab() {
+    // A 2 KiB domain address header sliced from a 64 KiB receive slab must not
+    // pin the slab or smuggle uncounted header bytes into the defragmenter.
+    let domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 3);
+    let addr = format!("{domain}:53");
+    assert_eq!(addr.len(), MAX_ADDRESS_LENGTH as usize);
+    let frag0_wire = encode_udp_message(1, 7, 0, 2, &addr, b"part1");
+    let frag1_wire = encode_udp_message(1, 7, 1, 2, &addr, b"part2");
+
+    let mut slab = bytes::BytesMut::zeroed(64 * 1024);
+    slab[..frag0_wire.len()].copy_from_slice(&frag0_wire);
+    let shared = slab.freeze();
+    let frag0_bytes = shared.slice(..frag0_wire.len());
+    let sibling = shared.slice(frag0_wire.len()..frag0_wire.len() + 4);
+    drop(shared);
+    assert!(!sibling.is_unique());
+
+    let expected_peer: SocketAddr = "1.1.1.1:53".parse().unwrap();
+    let msg0 = decode_udp_message(frag0_bytes).unwrap();
+    let peer0 = msg0.peer(Some(&domain), expected_peer);
+    assert_eq!(peer0, Some(expected_peer));
+
+    let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
+    assert!(
+        defrag
+            .feed(
+                msg0.packet_id,
+                msg0.frag_id,
+                msg0.frag_total,
+                peer0,
+                msg0.into_payload(),
+            )
+            .is_none()
+    );
+    assert!(
+        sibling.is_unique(),
+        "multi-fragment Hysteria2 payload must release the shared 64 KiB slab"
+    );
+
+    let msg1 = decode_udp_message(Bytes::from(frag1_wire)).unwrap();
+    let peer1 = msg1.peer(Some(&domain), expected_peer);
+    assert_eq!(peer1, Some(expected_peer));
+    let (payload, peer) = defrag
+        .feed(
+            msg1.packet_id,
+            msg1.frag_id,
+            msg1.frag_total,
+            peer1,
+            msg1.into_payload(),
+        )
+        .expect("reassembled payload");
+    let mut buf = [0u8; 16];
+    assert_eq!(payload.copy_to(&mut buf), Some(10));
+    assert_eq!(&buf[..10], b"part1part2");
+    assert_eq!(peer, expected_peer);
+}
+
+#[test]
 fn test_udp_message_rejects_invalid_fragments() {
     let mut zero_total = encode_udp_message(1, 2, 0, 1, "x:1", b"payload");
     zero_total[7] = 0;
-    assert!(decode_udp_message(&zero_total).is_none());
+    assert!(decode_udp_message(Bytes::from(zero_total)).is_none());
 
     let out_of_range = encode_udp_message(1, 2, 1, 1, "x:1", b"payload");
-    assert!(decode_udp_message(&out_of_range).is_none());
+    assert!(decode_udp_message(Bytes::from(out_of_range)).is_none());
 
     let empty = encode_udp_message(1, 2, 0, 1, "x:1", b"");
-    assert!(decode_udp_message(&empty).is_none());
+    assert!(decode_udp_message(Bytes::from(empty)).is_none());
 }
 
 #[tokio::test]
