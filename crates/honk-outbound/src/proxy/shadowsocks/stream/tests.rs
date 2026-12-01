@@ -1,5 +1,9 @@
 use super::*;
-use crate::proxy::shadowsocks::{CipherConf, ShadowsocksHandler, hkdf_sha1_derive};
+use crate::proxy::shadowsocks::tests::{CARRY_COMPACTION, DRAIN_SHIFT, PLAIN_COMPACTION};
+use crate::proxy::shadowsocks::{
+    CHUNK_MAX_LEN, CipherConf, ShadowsocksHandler, decrypt_chunks_in_place, hkdf_sha1_derive,
+    increment_nonce,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const METHOD: &str = "aes-128-gcm";
@@ -29,6 +33,222 @@ fn legacy_stream(
         recv_cipher,
         vec![0u8; 12],
     )
+}
+
+fn wire_stream(recv: AeadCipher) -> (SsStream<Box<dyn AsyncReadWrite>>, tokio::io::DuplexStream) {
+    let (io, peer) = tokio::io::duplex(2 * RECV_BUF_CAP);
+    let boxed: Box<dyn AsyncReadWrite> = Box::new(io);
+    let send = AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    (
+        SsStream::new(boxed, send, vec![0; 12], recv, vec![0; 12]),
+        peer,
+    )
+}
+
+fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut Vec<u8>) {
+    let len = u16::try_from(payload.len()).unwrap().to_be_bytes();
+    for part in [len.as_slice(), payload] {
+        cipher.seal_into(nonce, part, wire).unwrap();
+        increment_nonce(nonce);
+    }
+}
+
+#[tokio::test]
+async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
+    use crate::proxy::shadowsocks::aead2022::Ss2022Method;
+    use sha2::{Digest, Sha256};
+
+    let method = Ss2022Method::new("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
+    for (legacy, caller) in [
+        (false, 1),
+        (false, 17),
+        (false, 65535),
+        (false, 65536),
+        (true, 17),
+    ] {
+        let cipher = || {
+            if legacy {
+                AeadCipher::new(METHOD, &[7; 16]).unwrap()
+            } else {
+                method.aead(&method.session_subkey(&[7; 16])).unwrap()
+            }
+        };
+        let (mut stream, mut peer) = wire_stream(cipher());
+        let (size, tail, nonce_at_tail) = if legacy {
+            (2 * CHUNK_MAX_LEN + 37, 3, 6)
+        } else {
+            (65535, 8159, 3)
+        };
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut nonce = [0; 12];
+        let mut wire = Vec::new();
+        let key = cipher();
+        if legacy {
+            seal_chunks_into(&key, &mut nonce, &payload, &mut wire).unwrap();
+        } else {
+            record(&key, &mut nonce, &payload, &mut wire);
+        }
+        let split = wire.len() + tail;
+        let next = vec![0x6d; 9000];
+        record(&key, &mut nonce, &next, &mut wire);
+        peer.write_all(&wire[..split]).await.unwrap();
+        PLAIN_COMPACTION.set(0);
+        CARRY_COMPACTION.set(0);
+        DRAIN_SHIFT.set(0);
+        let mut out = vec![0; caller];
+        let mut received = Vec::new();
+        while received.len() < size {
+            let n = stream.read(&mut out).await.unwrap();
+            assert_ne!(n, 0);
+            received.extend_from_slice(&out[..n]);
+            if received.len() < size {
+                assert_eq!(
+                    DRAIN_SHIFT.get(),
+                    0,
+                    "unread plaintext still owns the batch"
+                );
+            }
+        }
+        assert_eq!(received, payload);
+        let moves = (
+            PLAIN_COMPACTION.get(),
+            CARRY_COMPACTION.get(),
+            DRAIN_SHIFT.get(),
+        );
+        let mut expected_nonce = [0; 12];
+        expected_nonce[0] = nonce_at_tail;
+        assert_eq!(stream.recv_nonce, expected_nonce);
+        assert_eq!(stream.recv_pending_len, (!legacy).then_some(9000));
+        let mut digest = String::with_capacity(64);
+        for byte in Sha256::digest(&received) {
+            use std::fmt::Write;
+            write!(digest, "{byte:02x}").unwrap();
+        }
+        eprintln!(
+            "staging legacy={legacy} caller={caller} moves={moves:?} nonce={nonce_at_tail} sha256={digest}"
+        );
+        assert_eq!(
+            moves,
+            (if legacy { size - CHUNK_MAX_LEN } else { 0 }, 0, tail),
+            "staging moves"
+        );
+        peer.write_all(&wire[split..]).await.unwrap();
+        drop(peer);
+        received.clear();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, next);
+        assert_eq!(stream.recv_nonce, nonce);
+    }
+}
+
+#[tokio::test]
+async fn empty_records_yield_progress_or_real_eof() {
+    for last in [b"".as_slice(), b"x"] {
+        let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+        let (mut stream, mut peer) = wire_stream(cipher());
+        let mut wire = Vec::new();
+        let mut nonce = [0; 12];
+        let key = cipher();
+        for _ in 0..=RECV_BUF_CAP / 34 {
+            record(&key, &mut nonce, b"", &mut wire);
+        }
+        if !last.is_empty() {
+            record(&key, &mut nonce, last, &mut wire);
+        }
+        peer.write_all(&wire).await.unwrap();
+        drop(peer);
+        let local = tokio::task::LocalSet::new();
+        let reader = local.spawn_local(async move {
+            let mut out = [0; 1];
+            let n = stream.read(&mut out).await.unwrap();
+            assert_eq!(&out[..n], last);
+            assert_eq!(stream.recv_nonce, nonce);
+            assert_eq!(stream.read(&mut out).await.unwrap(), 0);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), local.run_until(reader))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn staged_tail_distinguishes_truncation_from_failed_authentication() {
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let mut wire = Vec::new();
+    let mut nonce = [0; 12];
+    record(&cipher(), &mut nonce, b"first", &mut wire);
+    let first = wire.len();
+    record(&cipher(), &mut nonce, b"second", &mut wire);
+    let end = wire.len();
+    for keep in [first + 1, first + 17, first + 18, first + 21, end - 1] {
+        let (mut stream, mut peer) = wire_stream(cipher());
+        peer.write_all(&wire[..keep]).await.unwrap();
+        let mut out = [0; 17];
+        drop(peer);
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], b"first");
+        let error = stream.read(&mut out).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(
+            !error
+                .get_ref()
+                .is_some_and(|e| e.is::<crate::proxy::NodeFailure>())
+        );
+    }
+    let (mut stream, mut peer) = wire_stream(cipher());
+    peer.write_all(&wire[..end - 1]).await.unwrap();
+    let mut out = [0; 17];
+    let n = stream.read(&mut out).await.unwrap();
+    assert_eq!(&out[..n], b"first");
+    peer.write_all(&[wire[end - 1] ^ 1]).await.unwrap();
+    drop(peer);
+    let error = stream.read(&mut out).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.get_ref().unwrap().is::<crate::proxy::NodeFailure>());
+    assert_eq!(
+        (stream.recv_pending_len, stream.recv_nonce[0]),
+        (Some(6), 3)
+    );
+}
+
+#[tokio::test]
+async fn pending_read_releases_caller_and_publishes_only_the_unfilled_prefix() {
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let (mut stream, mut peer) = wire_stream(cipher());
+    let mut wire = Vec::new();
+    record(&cipher(), &mut [0; 12], b"one", &mut wire);
+    assert!(matches!(
+        futures_util::poll!(std::pin::pin!(stream.read(&mut []))),
+        Poll::Ready(Ok(0))
+    ));
+    peer.write_all(&wire[..20]).await.unwrap();
+    let mut old = [0; 64];
+    assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut old))).is_pending());
+    old.fill(0xff);
+    assert_eq!(
+        (stream.recv_pending_len, stream.recv_nonce[0]),
+        (Some(3), 1)
+    );
+    peer.write_all(&wire[20..]).await.unwrap();
+    let mut next = [0; 64];
+    let mut out = ReadBuf::new(&mut next);
+    out.put_slice(b"prefix:");
+    std::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out))
+        .await
+        .unwrap();
+    assert_eq!(out.filled(), b"prefix:one");
+    let mut nonce = [0; 12];
+    nonce[0] = 2;
+    wire.clear();
+    record(&cipher(), &mut nonce, b"two", &mut wire);
+    peer.write_all(&wire).await.unwrap();
+    std::future::poll_fn(|cx| Pin::new(&mut stream).poll_read(cx, &mut out))
+        .await
+        .unwrap();
+    assert_eq!(out.filled(), b"prefix:onetwo");
+    assert_eq!(stream.recv_nonce, nonce);
+    assert_eq!(old, [0xff; 64]);
 }
 
 #[tokio::test]

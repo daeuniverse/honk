@@ -16,8 +16,7 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::{
-    AeadCipher, CipherConf, RELAY_BATCH, decrypt_chunks_in_place, hkdf_sha1_derive,
-    seal_chunks_into,
+    AeadCipher, CipherConf, RELAY_BATCH, decrypt_batch, hkdf_sha1_derive, seal_chunks_into,
 };
 
 /// Send/recv batch buffers (64KB batch + chunk/tag overhead). Sized to keep
@@ -92,11 +91,11 @@ pub(crate) struct SsStream<T: SsTransport> {
     /// Pending response salt (legacy) or salt, header, and first chunk (2022).
     recv_prologue: Option<PrologueFuture<T::Read>>,
     recv_pending_len: Option<u16>,
-    /// Raw inbound bytes: plaintext at the front (`plain_start..plain_end`),
-    /// undecrypted carry right after it (`carry` bytes).
+    /// Authenticated plaintext and an incomplete wire record may be nonadjacent.
     recv_buf: Vec<u8>,
     plain_start: usize,
     plain_end: usize,
+    carry_start: usize,
     carry: usize,
 }
 
@@ -126,6 +125,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
+            carry_start: 0,
             carry: 0,
         }
     }
@@ -156,6 +156,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
+            carry_start: 0,
             carry: 0,
         }
     }
@@ -186,6 +187,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
+            carry_start: 0,
             carry: 0,
         }
     }
@@ -200,6 +202,20 @@ impl<T: SsTransport> SsStream<T> {
         self.recv_buf[..data.len()].copy_from_slice(data);
         self.plain_start = 0;
         self.plain_end = data.len();
+        self.carry_start = 0;
+        self.carry = 0;
+    }
+
+    fn finish_batch(&mut self) {
+        if self.carry != 0 && self.carry_start != 0 {
+            self.recv_buf
+                .copy_within(self.carry_start..self.carry_start + self.carry, 0);
+            #[cfg(test)]
+            super::tests::DRAIN_SHIFT.set(super::tests::DRAIN_SHIFT.get() + self.carry);
+        }
+        self.plain_start = 0;
+        self.plain_end = 0;
+        self.carry_start = 0;
     }
 
     fn observe_pressure(&mut self) {
@@ -225,6 +241,9 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         // The response prologue supplies the cipher before payload decryption.
         if self.recv_prologue.is_some() {
             let this = self.as_mut().get_mut();
@@ -260,7 +279,7 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                     Poll::Pending => return Poll::Pending,
                 }
             };
-            let (out_len, rest) = super::decrypt_batch(
+            let (_, out_len, tail, rest) = decrypt_batch::<false>(
                 this.recv_cipher.as_ref().expect("prologue completed"),
                 &mut this.recv_nonce,
                 &mut this.recv_pending_len,
@@ -276,7 +295,7 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             }
             if rest > 0 {
                 let buf = out.initialize_unfilled();
-                this.recv_buf[..rest].copy_from_slice(&buf[n - rest..n]);
+                this.recv_buf[..rest].copy_from_slice(&buf[tail..n]);
                 #[cfg(test)]
                 super::CARRY_BYTES.set(super::CARRY_BYTES.get() + rest);
                 this.carry = rest;
@@ -287,9 +306,7 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                 out.advance(out_len);
                 return Poll::Ready(Ok(()));
             }
-            // The caller's buffer was too small for even one chunk
-            // (everything landed in carry): fall through to the staging
-            // path — advancing 0 bytes here would look like EOF.
+            // Only empty records or a partial record: advancing zero would mean EOF.
         }
 
         if self.plain_start == self.plain_end {
@@ -326,27 +343,30 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             }
             let total = this.carry + filled;
             let tag_len = this.tag_len();
-            let (out_len, rest) = decrypt_chunks_in_place(
+            (
+                this.plain_start,
+                this.plain_end,
+                this.carry_start,
+                this.carry,
+            ) = decrypt_batch::<true>(
                 this.recv_cipher.as_ref().expect("prologue completed"),
                 &mut this.recv_nonce,
                 &mut this.recv_pending_len,
-                &mut this.recv_buf,
-                total,
+                &mut this.recv_buf[..total],
                 tag_len,
             )
             .map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, crate::proxy::NodeFailure(e))
             })?;
-            if out_len > 0 {
-                this.peer_authenticated = true;
-                this.observe_pressure();
+            #[cfg(test)]
+            if this.carry_start != total - this.carry {
+                super::tests::CARRY_COMPACTION
+                    .set(super::tests::CARRY_COMPACTION.get() + this.carry);
             }
-            this.plain_start = 0;
-            this.plain_end = out_len;
-            this.carry = rest;
-            if out_len == 0 {
+            if this.plain_start == this.plain_end {
+                this.finish_batch();
                 if eof {
-                    return Poll::Ready(if rest != 0 || this.recv_pending_len.is_some() {
+                    return Poll::Ready(if this.carry != 0 || this.recv_pending_len.is_some() {
                         Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "ss stream closed mid-chunk",
@@ -355,25 +375,21 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                         Ok(())
                     });
                 }
-                // Only an incomplete chunk so far: the socket poll above
-                // already registered the waker; it fires when more data
-                // arrives. (Waking ourselves here would busy-spin.)
+                // A full batch of empty records never polled the carrier to Pending.
+                if total == this.recv_buf.len() {
+                    cx.waker().wake_by_ref();
+                }
                 return Poll::Pending;
             }
+            this.peer_authenticated = true;
+            this.observe_pressure();
         }
         let avail = self.plain_end - self.plain_start;
         let n = avail.min(out.remaining());
         out.put_slice(&self.recv_buf[self.plain_start..self.plain_start + n]);
         self.plain_start += n;
         if self.plain_start == self.plain_end {
-            // Plaintext drained: prepend the carry for the next batch.
-            let rest = self.carry;
-            let plain_end = self.plain_end;
-            if rest > 0 {
-                self.recv_buf.copy_within(plain_end..plain_end + rest, 0);
-            }
-            self.plain_start = 0;
-            self.plain_end = 0;
+            self.finish_batch();
         }
         Poll::Ready(Ok(()))
     }

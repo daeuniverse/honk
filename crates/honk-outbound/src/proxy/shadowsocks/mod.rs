@@ -825,45 +825,19 @@ pub(crate) fn seal_chunks_into(
 #[cfg(test)]
 thread_local! { static CARRY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// Batched chunk-decrypting reader: reads whatever is available into
-/// `buf`, decrypts complete chunks in place, and compacts plaintext at the
-/// front; returns `(plaintext_len, carry)` — the first `plaintext_len`
-/// bytes of `buf` are ready for the client, and `carry` bytes after them
-/// hold an incomplete chunk to prepend to the next batch.
-///
-/// `pending_len` carries the already-decrypted length of an incomplete
-/// chunk across feeds: the length field is only ever decrypted once (the
-/// nonce must advance exactly once per chunk part).
-pub(crate) fn decrypt_chunks_in_place(
-    cipher: &AeadCipher,
-    nonce: &mut [u8],
-    pending_len: &mut Option<u16>,
-    buf: &mut [u8],
-    total: usize,
-    tag_len: usize,
-) -> anyhow::Result<(usize, usize)> {
-    let (plain, carry) = decrypt_batch(cipher, nonce, pending_len, &mut buf[..total], tag_len)?;
-    let pos = total - carry;
-    if carry > 0 && pos != plain {
-        buf.copy_within(pos..total, plain);
-        #[cfg(test)]
-        CARRY_BYTES.set(CARRY_BYTES.get() + carry);
-    }
-    Ok((plain, carry))
-}
-
-// Leave the incomplete tail in place: only the caller knows its next destination.
-fn decrypt_batch(
+// A caller's ReadBuf can publish only a prefix. Staging can serve the first
+// authenticated payload at its wire offset. In both layouts the tail stays put.
+fn decrypt_batch<const STAGED: bool>(
     cipher: &AeadCipher,
     nonce: &mut [u8],
     pending_len: &mut Option<u16>,
     buf: &mut [u8],
     tag_len: usize,
-) -> anyhow::Result<(usize, usize)> {
+) -> anyhow::Result<(usize, usize, usize, usize)> {
     let total = buf.len();
     let len_field = 2 + tag_len;
     let mut pos = 0;
-    let mut out_len = 0;
+    let (mut plain_start, mut plain_end) = (0, 0);
     loop {
         let len = match *pending_len {
             Some(len) => len as usize,
@@ -889,13 +863,23 @@ fn decrypt_batch(
             .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
         increment_nonce(nonce);
         *pending_len = None;
-        // Compact plaintext to the front (out_len < pos always holds, since
-        // plaintext is shorter than ciphertext).
-        buf.copy_within(pos + len_field..pos + len_field + len, out_len);
-        out_len += len;
+        if len != 0 {
+            let start = pos + len_field;
+            if STAGED && plain_end == 0 {
+                plain_start = start;
+                plain_end = start;
+            } else {
+                buf.copy_within(start..start + len, plain_end);
+                #[cfg(test)]
+                if STAGED {
+                    tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+                }
+            }
+            plain_end += len;
+        }
         pos = chunk_end;
     }
-    Ok((out_len, total - pos))
+    Ok((plain_start, plain_end, pos, total - pos))
 }
 
 /// Derive a per-session subkey with HKDF-SHA1.
@@ -1028,5 +1012,7 @@ impl SsUdpCrypto {
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::decode_peer_batch as decrypt_chunks_in_place;
 #[cfg(test)]
 mod tests;

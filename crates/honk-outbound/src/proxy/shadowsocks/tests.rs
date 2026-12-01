@@ -5,7 +5,31 @@ use super::*;
 use crate::test_support::{
     TCP_TARGET, TCP_TARGET_HEADER, assert_legacy_bulk_echo, mock_legacy_tcp_server,
 };
+use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddrV4};
+
+thread_local! {
+    pub(super) static PLAIN_COMPACTION: Cell<usize> = const { Cell::new(0) };
+    pub(super) static CARRY_COMPACTION: Cell<usize> = const { Cell::new(0) };
+    pub(super) static DRAIN_SHIFT: Cell<usize> = const { Cell::new(0) };
+}
+
+// The mock peers consume adjacent plaintext and carry, unlike the production reader.
+pub(crate) fn decode_peer_batch(
+    cipher: &AeadCipher,
+    nonce: &mut [u8],
+    pending_len: &mut Option<u16>,
+    buf: &mut [u8],
+    total: usize,
+    tag_len: usize,
+) -> anyhow::Result<(usize, usize)> {
+    let (_, end, tail, carry) =
+        decrypt_batch::<false>(cipher, nonce, pending_len, &mut buf[..total], tag_len)?;
+    if carry != 0 && tail != end {
+        buf.copy_within(tail..total, end);
+    }
+    Ok((end, carry))
+}
 
 #[test]
 fn test_evp_bytes_to_key() {
