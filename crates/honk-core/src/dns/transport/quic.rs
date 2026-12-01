@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use std::time::Duration;
 
 use super::dial::{DialContext, dial_candidates};
@@ -74,7 +75,7 @@ impl SharedQuicEndpoint {
     }
 
     /// Session ownership prevents a retired cached endpoint from blocking redial.
-    fn bind_direct(
+    async fn bind_direct(
         &self,
         ipv6: bool,
         permit: tokio::sync::OwnedSemaphorePermit,
@@ -86,7 +87,8 @@ impl SharedQuicEndpoint {
             &drivers,
             Some(&self.tasks),
         )
-        .map_err(|error| anyhow::anyhow!("QUIC client endpoint: {error}"))?;
+        .await
+        .context("QUIC client endpoint")?;
         Ok(QuicEndpoint::Direct { endpoint, drivers })
     }
 
@@ -185,10 +187,12 @@ async fn quic_connect(
         .map_err(|error| anyhow::anyhow!("{label} packet endpoint: {error}"))?;
         QuicEndpoint::Packet(owner)
     } else {
-        direct_endpoint.bind_direct(
-            addr.is_ipv6(),
-            permit.expect("direct QUIC has socket admission"),
-        )?
+        direct_endpoint
+            .bind_direct(
+                addr.is_ipv6(),
+                permit.expect("direct QUIC has socket admission"),
+            )
+            .await?
     };
     let endpoint = owner.endpoint();
     let mut observation = honk_outbound::runtime::flow_observation::TransportAttempt::start(
@@ -404,6 +408,7 @@ mod direct_endpoint_tests {
         let endpoints = SharedQuicEndpoint::new();
         let endpoint = endpoints
             .bind_direct(false, budget.try_acquire().unwrap())
+            .await
             .unwrap();
         drop(endpoint);
         assert_eq!(budget.available_sockets(), 0);

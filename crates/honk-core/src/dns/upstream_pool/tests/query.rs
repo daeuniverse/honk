@@ -754,12 +754,28 @@ async fn tcp_dns_through_a_chain_or_group_exit_crosses_both_hops_after_traffic_r
     use honk_outbound::group::GroupManager;
     use honk_outbound::runtime::OutboundRuntimeRegistry;
 
+    #[cfg(feature = "socket-protect")]
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "dns::upstream_pool::tests::query::tcp_dns_through_a_chain_or_group_exit_crosses_both_hops_after_traffic_retirement",
+    ) {
+        return;
+    }
+    #[cfg(feature = "socket-protect")]
+    let protected = crate::test_support::socket_protect::recorder(false);
     for (outbound, id) in [("via", 0x4321), ("proxy", 0x4322)] {
         tokio::time::timeout(Duration::from_secs(5), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let front = socks5_relay().await;
             let land = socks5_relay().await;
+            #[cfg(feature = "socket-protect")]
+            let front = crate::test_support::Socks5Relay {
+                addr: SocketAddr::from(([0, 0, 0, 0], front.addr.port())),
+                ..front
+            };
+            #[cfg(feature = "socket-protect")]
+            let before = protected.load(Ordering::SeqCst);
             let [chain, front_node, exit_node] = socks5_chain(&front, &land);
             let groups = if outbound == "proxy" {
                 vec![Group {
@@ -814,6 +830,12 @@ async fn tcp_dns_through_a_chain_or_group_exit_crosses_both_hops_after_traffic_r
             };
             let exchange = async {
                 assert_eq!(pool.query("private", &query).await.unwrap(), response);
+                #[cfg(feature = "socket-protect")]
+                assert_eq!(
+                    protected.load(Ordering::SeqCst) - before,
+                    1,
+                    "only the physical carrier is protected"
+                );
                 assert_eq!(*front.requests.lock(), [land.addr]);
                 assert_eq!(*land.requests.lock(), [address]);
                 pool.close().await;
@@ -939,4 +961,67 @@ fn parses_encrypted_upstream_at_construction() {
     ];
     let pool = UpstreamPool::new(&upstreams, make_router()).unwrap();
     assert_eq!(pool.upstream_count(), 4);
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_change_retires_dns_sockets_and_clears_answers() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "dns::upstream_pool::tests::query::network_change_retires_dns_sockets_and_clears_answers",
+    ) {
+        return;
+    }
+    use crate::dns::{cache::DnsCache, forwarder::DnsForwarder, service::DnsService};
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = SocketAddr::from(([0, 0, 0, 0], server.local_addr().unwrap().port()));
+    let calls = crate::test_support::socket_protect::recorder(false);
+    let pool = Arc::new(
+        UpstreamPool::new(
+            &[make_upstream("dns", &dst.to_string(), DnsProtocol::Udp)],
+            make_router(),
+        )
+        .unwrap(),
+    );
+    let cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
+    let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
+        pool.clone(),
+        cache.clone(),
+        make_router(),
+    )));
+    async fn roundtrip(pool: &UpstreamPool, server: &UdpSocket, id: u16) {
+        let q = mock_dns_query(id);
+        let exchange = pool.query("dns", &q);
+        let reply = async {
+            let mut buf = [0; 512];
+            let (n, addr) = server.recv_from(&mut buf).await.unwrap();
+            assert_eq!(buf[2..n], q[2..]);
+            server
+                .send_to(
+                    &mock_dns_response(u16::from_be_bytes([buf[0], buf[1]])),
+                    addr,
+                )
+                .await
+                .unwrap();
+        };
+        let (response, _) = tokio::join!(exchange, reply);
+        assert_eq!(response.unwrap(), mock_dns_response(id));
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        roundtrip(&pool, &server, 1).await;
+        roundtrip(&pool, &server, 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        cache
+            .lock()
+            .await
+            .put("old".into(), mock_dns_response(2), 60);
+        honk_outbound::util::advance_network_epoch();
+        service.invalidate_for_network_change().await.unwrap();
+        assert!(cache.lock().await.get("old").is_none());
+        roundtrip(&pool, &server, 3).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        pool.close().await;
+    })
+    .await
+    .unwrap();
 }

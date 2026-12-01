@@ -387,7 +387,7 @@ pub async fn client_config(
         Some(list) => Some(Arc::new(list)),
         None if tls.ech_enabled => {
             let name = tls.sni.clone().unwrap_or_else(|| node.host().to_string());
-            crate::tls::discover_ech_config(&name).await.map(Arc::new)
+            crate::tls::discover_ech_config(&name).await?.map(Arc::new)
         }
         None => None,
     };
@@ -500,6 +500,7 @@ struct State<C> {
     /// port; [`QuicClient::force_close`] also closes it.
     endpoint: Option<crate::runtime::RuntimeEndpoint>,
     conn: Option<(Connection, Arc<C>)>,
+    network_epoch: crate::util::NetworkEpoch,
     connections: Vec<TrackedConnection<C>>,
     next_connection_id: u64,
     quality: Option<Arc<TransportQuality>>,
@@ -526,15 +527,18 @@ pub struct QuicClient<C> {
     server_port: u16,
     server_name: String,
     config: ClientConfig,
-    /// Optional custom endpoint constructor, called with the address family
-    /// (`true` = IPv6) of the resolved server address. Hysteria2 uses this to
+    /// Optional endpoint constructor receiving the admitted physical socket. Hysteria2 uses this to
     /// run QUIC over a salamander-obfuscated socket; when unset the plain
     /// marked socket from [`client_endpoint`] is used.
-    endpoint_factory: Option<Arc<dyn Fn(bool) -> io::Result<Endpoint> + Send + Sync>>,
+    endpoint_factory:
+        Option<Arc<dyn Fn(std::net::UdpSocket) -> io::Result<Endpoint> + Send + Sync>>,
     /// Advertised `max_udp_payload_size` cap for the default endpoint (see
     /// [`client_endpoint`] for the safe 1252 default).
     mtu: u16,
     flow_control_profiles: Arc<AdaptiveFlowProfiles>,
+    // A cold dial remains single-flight while the embedder calls outside the state lock.
+    #[cfg(feature = "socket-protect")]
+    setup: tokio::sync::Semaphore,
     state: Arc<Mutex<State<C>>>,
     task_scope: crate::runtime::TaskScope,
 }

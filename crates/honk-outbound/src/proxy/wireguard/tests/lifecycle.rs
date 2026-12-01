@@ -590,6 +590,7 @@ async fn received_cookie_reply_does_not_roam() {
     let config = TunnelConfig::from_node(&fixture.node).unwrap();
     let tunnel = registry
         .install(config, vec![original_addr], &Limits::new(DEFAULT_SHARE))
+        .await
         .unwrap();
     tunnel.0.with(|inner| inner.request_handshake());
     tunnel.0.wake_owner();
@@ -631,14 +632,16 @@ async fn received_cookie_reply_does_not_roam() {
 
 /// A tunnel whose peer never answers, with its own key pair: it costs the registry a slot and the
 /// budget whatever flows its stack admits.
-fn silent(
+async fn silent(
     template: &TunnelConfig,
     registry: &Arc<Registry>,
     limits: &Limits,
 ) -> anyhow::Result<Tunnel> {
     let mut config = template.clone();
     config.wg.private_key = Some(wg_key(&key_pair().0));
-    registry.install(config, vec!["127.0.0.1:9".parse().unwrap()], limits)
+    registry
+        .install(config, vec!["127.0.0.1:9".parse().unwrap()], limits)
+        .await
 }
 
 /// Opens inner flows on `tunnel` until its stack or the shared budget refuses one.
@@ -669,9 +672,10 @@ async fn live_tunnels_are_bounded_by_their_fixed_cost() {
     assert_eq!(limits.max_tunnels, 4);
     let template = TunnelConfig::from_node(&Fixture::new().await.node).unwrap();
     let registry = Registry::new();
-    let mut tunnels: Vec<_> = (0..4)
-        .map(|_| silent(&template, &registry, &limits).unwrap())
-        .collect();
+    let mut tunnels = Vec::new();
+    for _ in 0..4 {
+        tunnels.push(silent(&template, &registry, &limits).await.unwrap());
+    }
     assert!(
         tunnels
             .iter()
@@ -679,7 +683,7 @@ async fn live_tunnels_are_bounded_by_their_fixed_cost() {
         "every stack may use the whole share, the shared budget keeps the sum"
     );
     // Full of unused tunnels: the oldest makes room.
-    tunnels.push(silent(&template, &registry, &limits).unwrap());
+    tunnels.push(silent(&template, &registry, &limits).await.unwrap());
     assert!(tunnels[0].is_dead());
     tunnels.remove(0);
     assert_eq!(tunnels.iter().filter(|tunnel| !tunnel.is_dead()).count(), 4);
@@ -689,12 +693,13 @@ async fn live_tunnels_are_bounded_by_their_fixed_cost() {
         .map(|tunnel| tunnel.hold(1).unwrap())
         .collect();
     let refused = silent(&template, &registry, &limits)
+        .await
         .err()
         .expect("no room while every tunnel is held");
     assert_eq!(packet_rejection(&refused), Some(PacketRejection::Capacity));
     assert!(!node_failure(&refused));
     drop(holds);
-    silent(&template, &registry, &limits).unwrap();
+    silent(&template, &registry, &limits).await.unwrap();
 }
 
 #[tokio::test]
@@ -704,9 +709,10 @@ async fn many_tunnels_live_under_one_budget_that_their_commitments_never_exceed(
     let limits = Limits::new(256 * MIB);
     let template = TunnelConfig::from_node(&Fixture::new().await.node).unwrap();
     let registry = Registry::new();
-    let tunnels: Vec<_> = (0..40)
-        .map(|_| silent(&template, &registry, &limits).unwrap())
-        .collect();
+    let mut tunnels = Vec::new();
+    for _ in 0..40 {
+        tunnels.push(silent(&template, &registry, &limits).await.unwrap());
+    }
     assert!(
         tunnels.iter().all(|tunnel| !tunnel.is_dead()),
         "40 tunnels fit: nothing was evicted to make room"
@@ -754,6 +760,7 @@ async fn a_flow_admitted_under_shared_pressure_still_progresses() {
             vec![fixture.peer.addr],
             &limits,
         )
+        .await
         .unwrap();
     tunnel
         .ready(TIMEOUT)
@@ -770,7 +777,7 @@ async fn a_flow_admitted_under_shared_pressure_still_progresses() {
 
     // Other tunnels take every flow the budget has room for.
     let template = TunnelConfig::from_node(&fixture.node).unwrap();
-    let hog = silent(&template, &registry, &limits).unwrap();
+    let hog = silent(&template, &registry, &limits).await.unwrap();
     while connect_once(&hog).is_ok() {}
     let refused = tunnel
         .dial_tcp(0, endpoint(PEER_IP, ECHO), deadline)
@@ -802,6 +809,7 @@ async fn an_unanswering_candidate_address_falls_back_to_the_next() {
         let candidates = vec![dead.parse().unwrap(), fixture.peer.addr];
         let tunnel = registry
             .install(config, candidates, &Limits::new(DEFAULT_SHARE))
+            .await
             .unwrap();
         assert!(tunnel.ready(Duration::from_secs(4)).await.is_ok(), "{dead}");
         assert_eq!(tunnel.endpoint(), fixture.peer.addr, "{dead}");
@@ -820,6 +828,7 @@ async fn a_tunnel_without_a_session_adopts_re_resolved_addresses() {
             vec!["127.0.0.1:9".parse().unwrap()],
             &Limits::new(DEFAULT_SHARE),
         )
+        .await
         .unwrap();
     assert!(tunnel.ready(Duration::from_millis(300)).await.is_err());
     assert!(
@@ -884,6 +893,7 @@ async fn local_flow_exhaustion_is_a_capacity_refusal_not_a_node_failure() {
             vec![fixture.peer.addr],
             &limits,
         )
+        .await
         .unwrap();
     assert!(tunnel.ready(TIMEOUT).await.is_ok());
     let deadline = std::time::Instant::now() + Duration::from_millis(1500);
@@ -899,4 +909,91 @@ async fn local_flow_exhaustion_is_a_capacity_refusal_not_a_node_failure() {
         .collect();
     assert!(!refused.is_empty(), "the stack ran out of flows");
     assert!(refused.iter().all(|error| !node_failure(error)));
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_epoch_rebinds_one_wireguard_peer_and_never_swallows_refusal() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::wireguard::tests::lifecycle::network_epoch_rebinds_one_wireguard_peer_and_never_swallows_refusal",
+    ) {
+        return;
+    }
+    let fixture = Fixture::new().await;
+    let old = generation(&fixture.node);
+    let slot = parking_lot::RwLock::new(old.clone());
+    let cfg = TunnelConfig::from_node(&fixture.node).unwrap();
+    let runtime = old.get(&fixture.node.id).unwrap();
+    let registry = runtime.wireguard().unwrap().registry().clone();
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = observed.clone();
+    let r = registry.clone();
+    let check = cfg.clone();
+    crate::util::protect_tests::install(move |_| {
+        // Re-enter the registry map from the blocking callback. It must not be locked.
+        r.contains(&check);
+        counter.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let e = registry
+        .install(
+            cfg.clone(),
+            vec!["[::1]:9".parse().unwrap(), fixture.peer.addr],
+            &Limits::new(DEFAULT_SHARE),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(e.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        1,
+        "IPv6 protect failure must not try IPv4"
+    );
+    let count = observed.clone();
+    crate::util::protect_tests::install(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let mut first = dial(&old, &fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut first, b"before").await;
+    let original = runtime.wireguard().unwrap().cached().unwrap();
+    drop(first);
+    OutboundRuntimeRegistry::invalidate_network_state(&slot)
+        .await
+        .unwrap();
+    assert!(old.is_shutdown() && original.is_dead());
+    let next = slot.read().clone();
+    let mut second = dial(&next, &fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut second, b"after").await;
+    let fork = Arc::new(next.fork_for_dns().unwrap());
+    let mut third = dial(&fork, &fixture.node, ECHO).await.unwrap();
+    echo_roundtrip(&mut third, b"same peer").await;
+    let tunnel = next
+        .get(&fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    assert!(
+        tunnel.same(
+            &fork
+                .get(&fixture.node.id)
+                .unwrap()
+                .wireguard()
+                .unwrap()
+                .cached()
+                .unwrap()
+        )
+    );
+    assert!(!tunnel.same(&original));
+    assert_eq!(observed.load(Ordering::SeqCst), 3);
+    drop((second, third));
+    fork.shutdown().await;
+    next.shutdown().await;
+    next.shutdown_wireguard_tunnels().await;
 }

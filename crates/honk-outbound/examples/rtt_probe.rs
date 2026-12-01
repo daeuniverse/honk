@@ -45,7 +45,7 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
     for i in 0..rounds {
-        let mut endpoint = quic::client_endpoint(addr.is_ipv6())?;
+        let mut endpoint = quic::client_endpoint(addr.is_ipv6()).await?;
         endpoint.set_default_client_config(config.clone());
         let t0 = Instant::now();
         match endpoint.connect(addr, &sni)?.await {

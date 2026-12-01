@@ -13,13 +13,13 @@ use quinn::{Endpoint, EndpointConfig};
 ///
 /// Public so protocol handlers that wrap the socket themselves (Hysteria2's
 /// salamander obfuscation) can reuse the same marking logic.
-pub fn marked_udp_socket(ipv6: bool) -> io::Result<std::net::UdpSocket> {
+pub async fn marked_udp_socket(ipv6: bool) -> io::Result<std::net::UdpSocket> {
     let bind_addr: SocketAddr = if ipv6 {
         "[::]:0".parse().expect("hardcoded IPv6 bind address")
     } else {
         "0.0.0.0:0".parse().expect("hardcoded IPv4 bind address")
     };
-    crate::util::marked_udp_socket(bind_addr)
+    crate::util::marked_udp_socket(bind_addr).await
 }
 
 /// Create a client-only quinn [`Endpoint`] on a marked UDP socket for the
@@ -33,15 +33,15 @@ pub fn marked_udp_socket(ipv6: bool) -> io::Result<std::net::UdpSocket> {
 /// lower (e.g. the RFC minimum 1200) shrinks the server's flight allowance
 /// below its anti-amplification budget (3× the client Initial) and can
 /// deadlock handshakes against large certificate chains.
-pub fn client_endpoint(ipv6: bool) -> io::Result<Endpoint> {
-    client_endpoint_with_mtu(ipv6, 1252)
+pub async fn client_endpoint(ipv6: bool) -> io::Result<Endpoint> {
+    client_endpoint_with_mtu(ipv6, 1252).await
 }
 
 /// [`client_endpoint`] retaining `owner` through socket/poller teardown and Quinn drivers in `tasks`.
 ///
 /// The caller must keep `tasks` alive through endpoint use. `parent` retains the
 /// same driver joins if endpoint setup or its closer is cancelled.
-pub fn client_endpoint_with_owner_and_tasks<T>(
+pub async fn client_endpoint_with_owner_and_tasks<T>(
     ipv6: bool,
     owner: T,
     tasks: &Arc<crate::runtime::TaskOwner>,
@@ -51,7 +51,7 @@ where
     T: Send + Sync + 'static,
 {
     let runtime = OwnedTaskRuntime::new(tasks, parent)?;
-    client_endpoint_with_mtu_and_owner(ipv6, 1252, owner, Some(runtime))
+    client_endpoint_with_socket(marked_udp_socket(ipv6).await?, 1252, owner, Some(runtime))
 }
 
 pub(super) fn clamp_quic_payload_size(mtu: u16) -> u16 {
@@ -76,12 +76,20 @@ pub(super) fn gso_transmit_segments(enabled: bool, kernel_max: usize) -> usize {
 /// An explicit MTU above the conservative 1252 default opts into UDP GSO:
 /// the operator has already declared that the path carries larger datagrams.
 /// `HONK_QUIC_GSO=0|1` overrides that policy process-wide.
-pub fn client_endpoint_with_mtu(ipv6: bool, max_udp_payload_size: u16) -> io::Result<Endpoint> {
-    client_endpoint_with_mtu_and_owner(ipv6, max_udp_payload_size, (), None)
+pub async fn client_endpoint_with_mtu(
+    ipv6: bool,
+    max_udp_payload_size: u16,
+) -> io::Result<Endpoint> {
+    client_endpoint_with_socket(
+        marked_udp_socket(ipv6).await?,
+        max_udp_payload_size,
+        (),
+        None,
+    )
 }
 
-fn client_endpoint_with_mtu_and_owner<T>(
-    ipv6: bool,
+pub(super) fn client_endpoint_with_socket<T>(
+    socket: std::net::UdpSocket,
     max_udp_payload_size: u16,
     owner: T,
     runtime: Option<Arc<dyn quinn::Runtime>>,
@@ -90,7 +98,6 @@ where
     T: Send + Sync + 'static,
 {
     let max_udp_payload_size = clamp_quic_payload_size(max_udp_payload_size);
-    let socket = marked_udp_socket(ipv6)?;
     let runtime = runtime
         .or_else(quinn::default_runtime)
         .ok_or_else(|| io::Error::other("no async runtime available for QUIC"))?;

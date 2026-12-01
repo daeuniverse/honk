@@ -80,7 +80,7 @@ async fn chacha20_handshake_and_echo() {
     let cfg = crate::quic::client_config(&node, &[b"h3"], Default::default())
         .await
         .unwrap();
-    let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+    let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
     endpoint.set_default_client_config(cfg);
     let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
     // The server prefers ChaCha20; if it negotiates AES anyway this test
@@ -104,7 +104,7 @@ async fn chacha20_handshake_and_echo() {
 #[tokio::test]
 async fn ticket_resumption_separates_certificate_verification_policies() {
     let addr = spawn_echo_server(&[b"h3"]);
-    let endpoint = crate::quic::client_endpoint(false).unwrap();
+    let endpoint = crate::quic::client_endpoint(false).await.unwrap();
     let identity = format!("verification-policy|{addr}");
     let crypto = |skip_cert_verify| {
         Arc::new(
@@ -208,7 +208,7 @@ async fn rejected_ticket_is_evicted() {
     let cfg1 = crate::quic::client_config(&node, &[b"h3"], Default::default())
         .await
         .unwrap();
-    let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+    let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
     endpoint.set_default_client_config(cfg1);
     let conn = endpoint.connect(addr, "evict.test").unwrap().await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -226,7 +226,7 @@ async fn rejected_ticket_is_evicted() {
         .await
         .unwrap();
     for attempt in 0..2 {
-        let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+        let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
         endpoint.set_default_client_config(cfg2.clone());
         match endpoint.connect(addr, "evict.test").unwrap().await {
             Ok(conn) => {
@@ -268,7 +268,7 @@ async fn session_resumption_reuses_ticket() {
         .await
         .unwrap();
     for i in 0..2 {
-        let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+        let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
         endpoint.set_default_client_config(cfg.clone());
         let conn = endpoint
             .connect(addr, "resumption.test")
@@ -313,7 +313,7 @@ async fn session_resumption_reuses_ticket() {
     // handshake under load), so allow one fallback attempt.
     let mut resumed = false;
     for _ in 0..2 {
-        let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+        let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
         endpoint.set_default_client_config(cfg.clone());
         let Ok(conn) = endpoint.connect(addr, "resumption.test").unwrap().await else {
             continue;
@@ -349,7 +349,7 @@ async fn pin_config_never_resumes_cached_ticket() {
     let cfg = crate::quic::client_config(&node, &[b"h3"], Default::default())
         .await
         .unwrap();
-    let mut endpoint = crate::quic::client_endpoint(false).unwrap();
+    let mut endpoint = crate::quic::client_endpoint(false).await.unwrap();
     endpoint.set_default_client_config(cfg);
     let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -392,7 +392,7 @@ async fn pin_config_never_resumes_cached_ticket() {
     let cfg = crate::quic::client_config(&pinned, &[b"h3"], Default::default())
         .await
         .unwrap();
-    let mut endpoint2 = crate::quic::client_endpoint(false).unwrap();
+    let mut endpoint2 = crate::quic::client_endpoint(false).await.unwrap();
     endpoint2.set_default_client_config(cfg);
     let conn = endpoint2
         .connect(addr2, "localhost")
@@ -434,7 +434,7 @@ async fn roundtrip_to(node: &Node, addr: std::net::SocketAddr) -> anyhow::Result
         .with_test_writer()
         .try_init();
     let cfg = crate::quic::client_config(node, &[b"h3"], Default::default()).await?;
-    let mut endpoint = crate::quic::client_endpoint(false)?;
+    let mut endpoint = crate::quic::client_endpoint(false).await?;
     endpoint.set_default_client_config(cfg);
     let conn = endpoint.connect(addr, "localhost")?.await?;
     let (mut send, mut recv) = conn.open_bi().await?;

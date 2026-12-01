@@ -132,6 +132,7 @@ async fn ready_pool_hit_does_not_wait_for_physical_dial_permit() {
     let pool = ConnectionPool::new();
     let key = ConnectionPool::ready_key(generation.generation(), node.id, target, None);
     pool.deposit_ready(
+        honk_outbound::util::current_network_epoch(),
         &key,
         crate::proxy::ProxyStream {
             stream: Box::new(tcp),
@@ -392,8 +393,12 @@ async fn marked_direct_dial_skips_bare_pool_and_rejects_retired_completion() {
         .unwrap();
     let (_peer, _) = listener.accept().await.unwrap();
     assert!(
-        pool.deposit_tcp(&format!("{}:{}", node.host(), node.port), unmarked)
-            .await
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &format!("{}:{}", node.host(), node.port),
+            unmarked
+        )
+        .await
     );
     let scope = generation.dial_scope(|| {});
 

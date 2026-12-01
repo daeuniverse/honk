@@ -233,7 +233,7 @@ impl TlsConnector {
     {
         let ech = match &self.ech_config_list {
             Some(list) => Some(list.clone()),
-            None if self.ech_discovery => discover_ech_config(domain).await.map(Arc::new),
+            None if self.ech_discovery => discover_ech_config(domain).await?.map(Arc::new),
             None => None,
         };
         let cfg = self.configuration(ech.clone())?;
@@ -445,6 +445,7 @@ pub fn chrome_mode() -> bool {
 
 /// Process-wide cache for DNS-discovered ECHConfigLists (RFC 9460 HTTPS RR).
 struct EchCacheEntry {
+    epoch: crate::util::NetworkEpoch,
     config: Option<Vec<u8>>,
     expires: std::time::Instant,
 }
@@ -479,14 +480,19 @@ fn insert_ech_cache_entry(
 
 /// Discover a domain's ECHConfigList via DNS HTTPS records (RFC 9460),
 /// cached per domain (positive: record TTL clamped to 60s..1d; negative:
-/// 5 min). Best-effort and fail-open: any failure yields `None`, unlike
+/// 5 min). Ordinary DNS failures yield `None`; a refused physical socket fails the dial, as does
 /// explicit `ech_config` which is fail-closed.
-pub async fn discover_ech_config(domain: &str) -> Option<Vec<u8>> {
-    let key = ech_discovery_name(domain)?.to_ascii_lowercase();
+pub async fn discover_ech_config(domain: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let Some(key) = ech_discovery_name(domain) else {
+        return Ok(None);
+    };
+    let key = key.to_ascii_lowercase();
+    let epoch = crate::util::current_network_epoch();
     if let Some(hit) = ECH_DISCOVERY_CACHE.lock().get(&key)
+        && hit.epoch == epoch
         && hit.expires > std::time::Instant::now()
     {
-        return hit.config.clone();
+        return Ok(hit.config.clone());
     }
     let (config, ttl) = match tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -495,22 +501,25 @@ pub async fn discover_ech_config(domain: &str) -> Option<Vec<u8>> {
     .await
     {
         Ok(Ok(Some((ech, ttl)))) => (Some(ech), ttl.clamp(60, 86400)),
+        Ok(Err(error)) if crate::util::socket_protection_refused(&error) => return Err(error),
         _ => (None, 300),
     };
     if config.is_some() {
         tracing::debug!(domain = %key, "discovered ECH config via DNS HTTPS RR");
     }
     let now = std::time::Instant::now();
+    epoch.check()?;
     insert_ech_cache_entry(
         &mut ECH_DISCOVERY_CACHE.lock(),
         key,
         EchCacheEntry {
+            epoch,
             config: config.clone(),
             expires: now + std::time::Duration::from_secs(ttl as u64),
         },
         now,
     );
-    config
+    Ok(config)
 }
 
 /// Build the shared BoringSSL trust and protocol defaults.

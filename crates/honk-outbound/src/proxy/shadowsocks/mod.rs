@@ -558,7 +558,9 @@ impl ShadowsocksHandler {
         } else {
             "[::]:0".parse().expect("hardcoded IPv6 bind address")
         };
-        let outbound = crate::util::udp_marked_bind(bind_addr).await?;
+        let outbound = tokio::net::UdpSocket::from_std(
+            crate::util::udp_bind_for_peer(bind_addr, server_addr).await?,
+        )?;
         outbound.connect(server_addr).await?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,

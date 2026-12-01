@@ -593,3 +593,53 @@ fn system_hosts_matches_aliases_and_address_families() {
     assert!(hosts_addresses(hosts, "ignored").is_empty());
     assert!(hosts_addresses(hosts, "hidden").is_empty());
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_fallback_supplies_addresses_and_https_records() {
+    if crate::bootstrap::run_global_test_in_child(
+        "bootstrap::tests::network_fallback_supplies_addresses_and_https_records",
+    ) {
+        return;
+    }
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    set_global(None);
+    set_fallback_resolvers(vec![socket.local_addr().unwrap()]);
+    let ips: [IpAddr; 2] = ["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+    let peer = tokio::spawn(async move {
+        let mut types = Vec::new();
+        let mut buf = [0; 512];
+        for _ in 0..3 {
+            let (n, addr) = socket.recv_from(&mut buf).await.unwrap();
+            let q = &buf[..n];
+            let ty = qtype(q);
+            types.push(ty);
+            let answer = if ty == 65 {
+                make_https_response(q, 1, Some(b"ECH"), 97)
+            } else {
+                addr_response(q, &ips)
+            };
+            socket.send_to(&answer, addr).await.unwrap();
+        }
+        types.sort_unstable();
+        types
+    });
+    assert_eq!(resolve("mobile.invalid").await.unwrap(), ips);
+    assert_eq!(
+        query_ech_config("mobile.invalid").await.unwrap(),
+        Some((b"ECH".to_vec(), 97))
+    );
+    assert_eq!(peer.await.unwrap(), [1, 28, 65]);
+    crate::util::protect_tests::install(|_| Err(io::Error::from_raw_os_error(libc::EPERM)));
+    set_fallback_resolvers(vec!["192.0.2.1:53".parse().unwrap()]);
+    // localhost is in /etc/hosts; a protection refusal must not fall through to it.
+    for error in [
+        resolve("localhost").await.unwrap_err(),
+        query_ech_config("mobile.invalid").await.unwrap_err(),
+        crate::tls::discover_ech_config("ech-mobile.invalid")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(crate::util::socket_protection_refused(&error));
+    }
+}

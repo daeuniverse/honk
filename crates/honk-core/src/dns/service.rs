@@ -166,6 +166,16 @@ impl DnsService {
             .map_err(Into::into)
     }
 
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
+        self.forwarder()
+            .upstream_pool
+            .invalidate_for_network_change()
+            .await?;
+        self.flush_cache().await?;
+        Ok(())
+    }
+
     pub async fn flush_cache(&self) -> anyhow::Result<bool> {
         Ok(self
             .invalidate_cache(crate::dns::cache::CacheInvalidation::All)

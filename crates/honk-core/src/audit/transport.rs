@@ -5,7 +5,7 @@ use std::io;
 use std::time::Duration;
 
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -31,15 +31,22 @@ impl Connector for TcpConnector {
     type Stream = TcpStream;
 
     async fn connect(&mut self) -> io::Result<TcpStream> {
-        let socket = if self.target.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        // Never let audit output recurse through honk's own interception path.
+        let (fd, admission) = honk_outbound::util::open_outbound_socket(
+            Some(self.target.ip()),
+            socket2::Domain::for_address(self.target),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .await?;
+        fd.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
-        socket2::SockRef::from(&socket).set_mark(self.mark)?;
-        let stream = socket.connect(self.target).await?;
+        if !admission.uses_protector() {
+            fd.set_mark(self.mark)?;
+        }
+        let stream = tokio::net::TcpSocket::from_std_stream(fd.into())
+            .connect(self.target)
+            .await?;
+        admission.epoch.check()?;
         stream.set_nodelay(true)?;
         Ok(stream)
     }

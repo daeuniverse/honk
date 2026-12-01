@@ -56,7 +56,7 @@ async fn real_quic_loser_connection_closes_when_fallback_wins() {
     let config = client_config(&node, &[b"h3"], QuicClientOptions::default())
         .await
         .unwrap();
-    let endpoint = client_endpoint(false).unwrap();
+    let endpoint = client_endpoint(false).await.unwrap();
     let first_connection = endpoint
         .connect_with(config.clone(), first_addr, "localhost")
         .unwrap()
@@ -68,6 +68,7 @@ async fn real_quic_loser_connection_closes_when_fallback_wins() {
     let winner = crate::address_race::race_resolved_addrs_with_stagger(
         &addrs,
         Duration::from_millis(20),
+        |_| false,
         |addr| {
             let held = (addr == first_addr).then(|| {
                 first_connection
@@ -708,8 +709,8 @@ async fn native_close_drains_endpoint_from_cancelled_unpublished_handshake() {
     let endpoint_observed = Arc::clone(&observed);
     let client = test_client(blackhole.local_addr().unwrap().port())
         .await
-        .with_endpoint_factory(move |ipv6| {
-            let endpoint = client_endpoint(ipv6)?;
+        .with_endpoint_factory(move |socket| {
+            let endpoint = super::endpoint::client_endpoint_with_socket(socket, 1252, (), None)?;
             *endpoint_observed.lock() = Some(endpoint.clone());
             Ok(endpoint)
         });
@@ -752,8 +753,9 @@ async fn native_production_close_drains_cancelled_quic_handshake() {
         .quic_client(|| async {
             let client = test_client(blackhole.local_addr().unwrap().port())
                 .await
-                .with_endpoint_factory(move |ipv6| {
-                    let endpoint = client_endpoint(ipv6)?;
+                .with_endpoint_factory(move |socket| {
+                    let endpoint =
+                        super::endpoint::client_endpoint_with_socket(socket, 1252, (), None)?;
                     *endpoint_observed.lock() = Some(endpoint.clone());
                     Ok(endpoint)
                 });
@@ -889,4 +891,41 @@ async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once()
     assert_eq!(physical[0].0, physical[1].0);
     assert_eq!((physical[0].1, physical[1].1), ("started", "cancelled"));
     client.force_close().await;
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_quic_before_handshake() {
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::client_tests::network_policy_refuses_quic_before_handshake",
+    ) {
+        return;
+    }
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = test_client(socket.local_addr().unwrap().port()).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    let state = Arc::clone(&client.state);
+    crate::util::protect_tests::install(move |_| {
+        assert!(
+            state.try_lock().is_ok(),
+            "protect called under QUIC client state lock"
+        );
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let error = client
+        .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(error.chain().any(|e| {
+        e.downcast_ref::<io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut [0; 64]))
+            .await
+            .is_err()
+    );
 }

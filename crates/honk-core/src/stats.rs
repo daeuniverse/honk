@@ -1847,7 +1847,12 @@ mod tests {
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _accepted = listener.accept().await.unwrap();
-        pool.deposit_tcp(&addr.to_string(), stream).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr.to_string(),
+            stream,
+        )
+        .await;
 
         let unmarked = stats.warm_snapshot(&generation, &pool);
         assert_eq!(unmarked.traffic_nodes, 1);
@@ -1866,7 +1871,12 @@ mod tests {
             WarmSnapshot::default()
         );
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        pool.deposit_tcp(&addr.to_string(), stream).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr.to_string(),
+            stream,
+        )
+        .await;
         let rewarmed = stats.warm_snapshot(&generation, &pool);
         assert_eq!(rewarmed.traffic_nodes, 1);
         assert_eq!(rewarmed.preconnect_nodes, 0);

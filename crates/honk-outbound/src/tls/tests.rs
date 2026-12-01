@@ -518,8 +518,8 @@ async fn discover_ech_config_caches_positive_and_negative() {
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
-    let first = discover_ech_config("ech-pos-unique.test").await;
-    let second = discover_ech_config("ech-pos-unique.test").await;
+    let first = discover_ech_config("ech-pos-unique.test").await.unwrap();
+    let second = discover_ech_config("ech-pos-unique.test").await.unwrap();
     assert_eq!(first.as_deref(), Some(b"\x00\x01ech-bytes".as_slice()));
     assert_eq!(second, first);
     assert_eq!(count.load(AOrd::SeqCst), 1, "second lookup must hit cache");
@@ -529,8 +529,14 @@ async fn discover_ech_config_caches_positive_and_negative() {
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
-    assert_eq!(discover_ech_config("ech-neg-unique.test").await, None);
-    assert_eq!(discover_ech_config("ech-neg-unique.test").await, None);
+    assert_eq!(
+        discover_ech_config("ech-neg-unique.test").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        discover_ech_config("ech-neg-unique.test").await.unwrap(),
+        None
+    );
     assert_eq!(
         count.load(AOrd::SeqCst),
         1,
@@ -538,7 +544,7 @@ async fn discover_ech_config_caches_positive_and_negative() {
     );
 
     // IP literals never query.
-    assert_eq!(discover_ech_config("203.0.113.7").await, None);
+    assert_eq!(discover_ech_config("203.0.113.7").await.unwrap(), None);
     crate::bootstrap::set_global(None);
 }
 
@@ -633,6 +639,7 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
 
     let now = Instant::now();
     let entry = |cfg: Option<&[u8]>, expires| EchCacheEntry {
+        epoch: crate::util::current_network_epoch(),
         config: cfg.map(<[u8]>::to_vec),
         expires,
     };
@@ -664,13 +671,13 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     )));
 
     assert_eq!(
-        discover_ech_config("fresh.test").await.as_deref(),
+        discover_ech_config("fresh.test").await.unwrap().as_deref(),
         Some(b"\x00\x01ech".as_slice())
     );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES - 1);
     assert!(!has("expired-1.test") && !has("expired-2.test") && has("tie-a.test"));
 
-    assert!(discover_ech_config("fill.test").await.is_some());
+    assert!(discover_ech_config("fill.test").await.unwrap().is_some());
     insert_ech_cache_entry(
         &mut ECH_DISCOVERY_CACHE.lock(),
         "fresh.test".into(),
@@ -680,18 +687,28 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(has("tie-a.test"));
     assert_eq!(
-        discover_ech_config("fresh.test").await.as_deref(),
+        discover_ech_config("fresh.test").await.unwrap().as_deref(),
         Some(b"updated".as_slice())
     );
     assert_eq!(count.load(AOrd::SeqCst), 2);
 
-    assert!(discover_ech_config("overflow-1.test").await.is_some());
+    assert!(
+        discover_ech_config("overflow-1.test")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-a.test") && has("tie-b.test") && has("overflow-1.test"));
-    assert!(discover_ech_config("overflow-1.test").await.is_some());
+    assert!(
+        discover_ech_config("overflow-1.test")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(count.load(AOrd::SeqCst), 3);
 
-    assert!(discover_ech_config("tie-a.test").await.is_some());
+    assert!(discover_ech_config("tie-a.test").await.unwrap().is_some());
     assert_eq!(count.load(AOrd::SeqCst), 4);
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-b.test") && has("tie-a.test"));

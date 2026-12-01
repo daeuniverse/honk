@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("resolve failed"))?;
         let addr = std::net::SocketAddr::new(ip, port);
-        let mut endpoint = quic::client_endpoint(ip.is_ipv6())?;
+        let mut endpoint = quic::client_endpoint(ip.is_ipv6()).await?;
         endpoint.set_default_client_config(config);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(8),

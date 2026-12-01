@@ -4,6 +4,8 @@ The outbound stack connects a selected leaf node to the proxy server or target a
 
 ## Scope
 
+With the opt-in `socket-protect` feature, an embedder can require permission for each physical outbound socket before bind or connect. Refusal closes the socket. Only a known loopback peer is exempt; shared and roaming sockets are always protected. Network changes retire cached transports and old preconnects. The Linux daemon retains its existing socket-mark policy by default.
+
 The stack starts after routing and group selection have produced one leaf
 `Node`. It owns capability dispatch, reusable protocol state, transport setup,
 TLS and REALITY, proxy framing, and the TCP or UDP-facing object returned to the

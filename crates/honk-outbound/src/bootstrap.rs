@@ -42,6 +42,14 @@ impl BootstrapResolver {
     }
 }
 
+#[cfg(feature = "socket-protect")]
+static FALLBACK: parking_lot::RwLock<Option<Arc<[SocketAddr]>>> = parking_lot::RwLock::new(None);
+
+#[cfg(feature = "socket-protect")]
+pub fn set_fallback_resolvers(resolvers: Vec<SocketAddr>) {
+    *FALLBACK.write() = (!resolvers.is_empty()).then(|| resolvers.into());
+}
+
 static GLOBAL: RwLock<Option<BootstrapResolver>> = RwLock::new(None);
 
 /// Install (or clear) the process-wide bootstrap resolver. Called by
@@ -155,7 +163,26 @@ where
         match result {
             Ok(ips) if !ips.is_empty() => return Ok(ips),
             Ok(_) => tracing::debug!("bootstrap resolver returned no records for '{}'", host),
+            Err(e) if crate::util::socket_protection_refused(&e) => return Err(e),
             Err(e) => tracing::debug!("bootstrap resolution of '{}' failed: {}", host, e),
+        }
+    }
+    #[cfg(feature = "socket-protect")]
+    {
+        let fallback = FALLBACK.read().clone();
+        for &server in fallback.as_deref().unwrap_or_default() {
+            let _guard = admit().await?;
+            match (BootstrapResolver {
+                server,
+                use_tcp: false,
+            })
+            .query_with_deadline(host, deadline)
+            .await
+            {
+                Ok(ips) if !ips.is_empty() => return Ok(ips),
+                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
+                _ => {}
+            }
         }
     }
     if let Ok(contents) = tokio::fs::read_to_string("/etc/hosts").await {
@@ -232,6 +259,7 @@ impl BootstrapResolver {
     pub async fn query(&self, host: &str) -> io::Result<Vec<IpAddr>> {
         // Separate budgets: a stalled or failing family must not discard the other's answer.
         match tokio::join!(self.query_family(host, 1), self.query_family(host, 28)) {
+            (Err(e), _) | (_, Err(e)) if crate::util::socket_protection_refused(&e) => Err(e),
             (Err(e), Err(_)) => Err(e),
             (a, aaaa) => Ok([a.unwrap_or_default(), aaaa.unwrap_or_default()].concat()),
         }
@@ -319,7 +347,9 @@ impl BootstrapResolver {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let socket = crate::util::udp_marked_bind(bind).await?;
+        let socket = tokio::net::UdpSocket::from_std(
+            crate::util::udp_bind_for_peer(bind, self.server).await?,
+        )?;
         socket.connect(self.server).await?;
         socket.send(query).await?;
         let mut buf = [0u8; 1500];
@@ -379,18 +409,54 @@ pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> 
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
-    let resolver = match global() {
-        Some(r) => r,
-        None => {
-            let Some(server) = system_nameserver() else {
-                return Ok(None);
-            };
-            BootstrapResolver {
-                server,
-                use_tcp: false,
+    #[cfg(feature = "socket-protect")]
+    let fallback = FALLBACK.read().clone();
+    #[cfg(feature = "socket-protect")]
+    if let Some(servers) = fallback {
+        let configured = global();
+        for resolver in
+            configured
+                .into_iter()
+                .chain(servers.iter().map(|&server| BootstrapResolver {
+                    server,
+                    use_tcp: false,
+                }))
+        {
+            match query_ech_with(resolver, host).await {
+                Ok(Some(answer)) => return Ok(Some(answer)),
+                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
+                _ => {}
             }
         }
+        return match system_nameserver() {
+            Some(server) => {
+                query_ech_with(
+                    BootstrapResolver {
+                        server,
+                        use_tcp: false,
+                    },
+                    host,
+                )
+                .await
+            }
+            None => Ok(None),
+        };
+    }
+    let Some(resolver) = global().or_else(|| {
+        system_nameserver().map(|server| BootstrapResolver {
+            server,
+            use_tcp: false,
+        })
+    }) else {
+        return Ok(None);
     };
+    query_ech_with(resolver, host).await
+}
+
+async fn query_ech_with(
+    resolver: BootstrapResolver,
+    host: &str,
+) -> io::Result<Option<(Vec<u8>, u32)>> {
     let mut observation = LookupObservation::start(
         host,
         "HTTPS",

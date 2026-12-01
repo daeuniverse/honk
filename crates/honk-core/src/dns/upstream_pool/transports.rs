@@ -220,7 +220,7 @@ impl UpstreamPool {
             }
             (Some(target), Some(registry)) => Some(ProxyDial {
                 registry: Arc::clone(registry),
-                generation: self.runtime_generation.get().cloned(),
+                generation: self.with_generation(Arc::clone),
                 node: target.node.clone(),
                 route: target.route().copied(),
             }),
@@ -300,6 +300,29 @@ impl UpstreamPool {
         let Some(close) = self.admission.acquire_close().await else {
             return;
         };
+        self.drain_network_transports().await;
+        if let Some(generation) = self.with_generation(Arc::clone) {
+            generation.shutdown().await;
+        }
+        close.complete();
+    }
+
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
+        let reset = self
+            .admission
+            .acquire_reset()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("DNS upstream pool is closing"))?;
+        self.drain_network_transports().await;
+        if let Some(fork) = self.runtime_generation.get() {
+            honk_outbound::runtime::OutboundRuntimeRegistry::invalidate_dns_sessions(fork).await?;
+        }
+        reset.reopen();
+        Ok(())
+    }
+
+    async fn drain_network_transports(&self) {
         self.admission.wait_for_idle().await;
         let mut udp_pools = Vec::new();
         for entry in self.entries.values() {
@@ -333,9 +356,5 @@ impl UpstreamPool {
             }
             entry.transports.lock().prune_closed();
         }
-        if let Some(generation) = self.runtime_generation.get() {
-            generation.shutdown().await;
-        }
-        close.complete();
     }
 }

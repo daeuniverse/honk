@@ -259,6 +259,7 @@ pub(super) struct Inner {
 }
 
 pub(super) struct Shared {
+    pub(super) epoch: crate::util::NetworkEpoch,
     pub(super) cfg: TunnelConfig,
     pub(super) inner: Mutex<Inner>,
     /// The per-packet outbound check needs no lock: it never changes.
@@ -290,13 +291,14 @@ impl Shared {
     pub(super) fn spawn(
         cfg: TunnelConfig,
         candidates: Vec<SocketAddr>,
+        io: OuterUdp,
+        epoch: crate::util::NetworkEpoch,
         budget: &Arc<MemoryBudget>,
         registry: Weak<Registry>,
     ) -> anyhow::Result<(Arc<Self>, JoinHandle<()>)> {
         // A flow's window may grow to the whole shared budget, so the queue that feeds the windows
         // is sized from it, up to the socket's own cap.
         let memory_limit = budget.limit();
-        let io = OuterUdp::bind(&candidates, memory_limit)?;
         let dual = io.is_v6();
         let candidates: Vec<_> = candidates
             .into_iter()
@@ -353,6 +355,7 @@ impl Shared {
             session_lifetime: SESSION_LIFETIME,
         };
         let shared = Arc::new(Self {
+            epoch,
             cfg,
             inner: Mutex::new(inner),
             allowed,
@@ -979,7 +982,7 @@ impl Drop for WarmHold {
 
 impl Tunnel {
     pub(crate) fn is_dead(&self) -> bool {
-        self.0.is_dead()
+        self.0.is_dead() || !self.0.epoch.is_current()
     }
 
     /// Whether a live session exists right now, not merely that one once did.

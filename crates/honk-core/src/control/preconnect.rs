@@ -86,6 +86,7 @@ impl ControlPlane {
                 let generation = Arc::clone(&generation);
                 let task_owner = Arc::clone(&generation);
                 let sem = semaphore.clone();
+                let epoch = honk_outbound::util::current_network_epoch();
                 let _ = task_owner.spawn_background(async move {
                     let _permit = sem.acquire_owned().await;
                     let reporter = feedback.map(|feedback| {
@@ -101,7 +102,7 @@ impl ControlPlane {
                         .await
                     {
                         Ok(stream) => {
-                            if pool.deposit_tcp(&addr, stream).await {
+                            if pool.deposit_tcp(epoch, &addr, stream).await {
                                 if let Some(reporter) = &reporter {
                                     reporter.setup_succeeded();
                                 }

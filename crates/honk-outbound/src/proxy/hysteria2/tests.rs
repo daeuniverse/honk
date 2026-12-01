@@ -1607,3 +1607,33 @@ fn test_hop_state_rotation() {
 
 mod quic_submission;
 mod source_udp;
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_protects_salamander_before_first_datagram() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::network_policy_protects_salamander_before_first_datagram",
+    ) {
+        return;
+    }
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut node = test_node(server.local_addr().unwrap().port(), TEST_PASSWORD);
+    if let honk_config::node::OutboundConfig::Hysteria2(hy) = &mut node.outbound {
+        hy.obfs = Some("test-salamander-password".into());
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let client = Hysteria2Handler::new()
+        .build_client(&node, None)
+        .await
+        .unwrap();
+    let attempt = client.connection(Duration::from_secs(2));
+    tokio::pin!(attempt);
+    let mut buf = [0; 1500];
+    tokio::select! {res=&mut attempt=>panic!("unexpected handshake result: {:?}",res.err()),packet=tokio::time::timeout(Duration::from_secs(1),server.recv_from(&mut buf))=>{let (n,_)=packet.unwrap().unwrap();assert!(n>=1200);}}
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

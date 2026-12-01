@@ -303,7 +303,8 @@ impl DnsForwarder {
                     let _ = socket;
                     Ok(())
                 }
-            })?;
+            })
+            .await?;
             let socket =
                 tokio::net::UdpSocket::from_std(sock2.into()).context("asis UDP from_std")?;
             socket

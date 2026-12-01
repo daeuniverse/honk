@@ -358,6 +358,7 @@ impl ControlPlaneHandle {
                 let pool_feedback = feedback.get(&candidate.key()).cloned();
                 let pool_health_family = ipver;
                 deposit_count += 1;
+                let epoch = honk_outbound::util::current_network_epoch();
                 let _ = runtime_generation.spawn_background(async move {
                     let (ready_capable, bare_capable) = registry
                         .find(node.protocol())
@@ -405,7 +406,7 @@ impl ControlPlaneHandle {
                                     reporter.setup_succeeded();
                                     reporter.finish_setup_only();
                                 }
-                                pool.deposit_ready(&key, stream).await;
+                                pool.deposit_ready(epoch, &key, stream).await;
                             }
                             Err(e) => {
                                 if let Some(reporter) = &pool_reporter {
@@ -445,7 +446,7 @@ impl ControlPlaneHandle {
                                 }
                                 return;
                             }
-                            if pool.deposit_tcp(&node_addr, stream).await {
+                            if pool.deposit_tcp(epoch, &node_addr, stream).await {
                                 if let Some(reporter) = &pool_reporter {
                                     reporter.setup_succeeded();
                                     reporter.finish_setup_only();
@@ -553,6 +554,7 @@ impl ControlPlaneHandle {
         let generation = Arc::clone(runtime_generation);
         let pool_feedback = score_reporter;
         let pool_health_family = health_ipver;
+        let epoch = honk_outbound::util::current_network_epoch();
         let _ = runtime_generation.spawn_background(async move {
             let (ready_capable, bare_capable) = registry
                 .find(node.protocol())
@@ -603,7 +605,7 @@ impl ControlPlaneHandle {
                             reporter.setup_succeeded();
                             reporter.finish_setup_only();
                         }
-                        pool.deposit_ready(&key, stream).await;
+                        pool.deposit_ready(epoch, &key, stream).await;
                     }
                     Err(e) => {
                         if let Some(reporter) = &pool_reporter {
@@ -647,7 +649,7 @@ impl ControlPlaneHandle {
                         }
                         return;
                     }
-                    if pool.deposit_tcp(&node_addr, stream).await {
+                    if pool.deposit_tcp(epoch, &node_addr, stream).await {
                         if let Some(reporter) = &pool_reporter {
                             reporter.setup_succeeded();
                             reporter.finish_setup_only();

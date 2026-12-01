@@ -760,7 +760,7 @@ mod tests {
         let config = quic::client_config(&node, &[b"h3"], quic::QuicClientOptions::default())
             .await
             .unwrap();
-        let endpoint = quic::client_endpoint(false).unwrap();
+        let endpoint = quic::client_endpoint(false).await.unwrap();
         let conn = endpoint
             .connect_with(config, remote, "localhost")
             .unwrap()

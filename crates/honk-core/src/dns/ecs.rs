@@ -73,7 +73,7 @@ pub(crate) async fn resolve_client_subnet(config: &mut DnsConfig) {
 }
 
 async fn first_public_hop(target: Ipv4Addr) -> io::Result<Option<Ipv4Addr>> {
-    let route_socket = probe_socket(target, PROBE_PORT)?;
+    let route_socket = probe_socket(target, PROBE_PORT).await?;
     if let SocketAddr::V4(local) = route_socket.local_addr()?
         && is_public_ipv4(*local.ip())
     {
@@ -97,18 +97,19 @@ async fn first_public_hop(target: Ipv4Addr) -> io::Result<Option<Ipv4Addr>> {
     Ok(None)
 }
 
-fn probe_socket(target: Ipv4Addr, port: u16) -> io::Result<std::net::UdpSocket> {
-    let socket = honk_outbound::util::marked_udp_socket(SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::UNSPECIFIED,
-        0,
-    )))?;
+async fn probe_socket(target: Ipv4Addr, port: u16) -> io::Result<std::net::UdpSocket> {
+    let socket = honk_outbound::util::udp_bind_for_peer(
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddrV4::new(target, port).into(),
+    )
+    .await?;
     setsockopt(&socket, sockopt::Ipv4RecvErr, &true).map_err(io::Error::from)?;
     socket.connect(SocketAddrV4::new(target, port))?;
     Ok(socket)
 }
 
 async fn probe_hop(target: Ipv4Addr, port: u16, ttl: u32) -> io::Result<Option<HopReply>> {
-    let socket = probe_socket(target, port)?;
+    let socket = probe_socket(target, port).await?;
     socket.set_ttl(ttl)?;
     let socket = tokio::net::UdpSocket::from_std(socket)?;
     socket.send(&[0]).await?;
@@ -588,4 +589,21 @@ mod tests {
         }
         assert!(is_public_ipv4("1.1.1.1".parse().unwrap()));
     }
+}
+
+#[cfg(all(test, feature = "socket-protect"))]
+#[tokio::test]
+async fn network_policy_refuses_ecs_probe() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "dns::ecs::network_policy_refuses_ecs_probe",
+    ) {
+        return;
+    }
+    let calls = crate::test_support::socket_protect::recorder(true);
+    let e = first_public_hop(Ipv4Addr::new(192, 0, 2, 1))
+        .await
+        .unwrap_err();
+    assert!(honk_outbound::util::socket_protection_refused(&e));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

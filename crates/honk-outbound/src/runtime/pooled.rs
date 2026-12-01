@@ -155,6 +155,13 @@ impl NodeRuntime {
         }
     }
 
+    #[cfg(feature = "socket-protect")]
+    pub(super) async fn release_network_holds(&self) {
+        let mut retention = self.warm_retention.lock().await;
+        *retention = 0;
+        self.sync_pooled_retention(0, false);
+    }
+
     pub(super) fn retire_pools(&self) {
         for pool in self.pooled_lifecycles() {
             pool.retire();

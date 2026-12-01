@@ -1,5 +1,15 @@
 //! Low-level outbound networking helpers.
 
+mod network;
+#[cfg(all(test, feature = "socket-protect"))]
+pub(crate) mod protect_tests;
+pub use network::{
+    NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
+    open_outbound_socket, socket_protection_refused,
+};
+#[cfg(feature = "socket-protect")]
+pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
@@ -130,24 +140,30 @@ fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
 /// Create a nonblocking TCP socket for `addr`, nodelay + keepalive tuned,
 /// optionally `SO_MARK`ed so the eBPF datapath treats it as control-plane
 /// traffic and does not re-route it.
-fn new_tcp_socket(addr: &SocketAddr, mark: Option<u32>) -> io::Result<socket2::Socket> {
+async fn new_tcp_socket(
+    addr: &SocketAddr,
+    mark: Option<u32>,
+) -> io::Result<(socket2::Socket, SocketAdmission)> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
     };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    let (socket, admission) =
+        open_outbound_socket(Some(addr.ip()), domain, socket2::Type::STREAM, None).await?;
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
     socket.set_keepalive(true)?;
     #[cfg(target_os = "linux")]
     {
-        if let Some(mark) = mark {
+        if !admission.uses_protector()
+            && let Some(mark) = mark
+        {
             set_mark_best_effort(&socket, mark)?;
         }
         apply_tcp_keepalive(&socket)?;
     }
-    Ok(socket)
+    Ok((socket, admission))
 }
 
 /// Create a TCP stream to `addr`, optionally setting `SO_MARK` before the
@@ -195,7 +211,7 @@ async fn connect_marked_addr_inner(
     connect_timeout: Duration,
     proxy: bool,
 ) -> io::Result<TcpStream> {
-    let socket = new_tcp_socket(&addr, mark)?;
+    let (socket, admission) = new_tcp_socket(&addr, mark).await?;
     let connect_error = |error: io::Error| {
         if proxy
             && matches!(
@@ -212,7 +228,7 @@ async fn connect_marked_addr_inner(
             error
         }
     };
-    match socket.connect(&addr.into()) {
+    let stream = match socket.connect(&addr.into()) {
         Ok(()) => {
             let std_stream: std::net::TcpStream = socket.into();
             TcpStream::from_std(std_stream)
@@ -233,7 +249,9 @@ async fn connect_marked_addr_inner(
             Ok(stream)
         }
         Err(e) => Err(connect_error(e)),
-    }
+    }?;
+    admission.epoch.check()?;
+    Ok(stream)
 }
 
 /// Resolve `addr` (`host:port`) and connect to the first available address
@@ -274,7 +292,7 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(&addrs, |addr| {
+    crate::address_race::race_resolved_addrs(&addrs, socket_protection_refused, |addr| {
         let selection = &selection;
         async move {
             if let Some(selection) = selection {
@@ -299,7 +317,7 @@ pub async fn connect_marked_resolved(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    crate::address_race::race_resolved_addrs(addrs, |addr| {
+    crate::address_race::race_resolved_addrs(addrs, socket_protection_refused, |addr| {
         connect_marked_addr(addr, mark, connect_timeout)
     })
     .await
@@ -335,23 +353,29 @@ pub(crate) async fn connect_proxy_addr(
 /// relay sockets, direct UDP, DNS upstream — otherwise `wan_egress` would
 /// classify and redirect the packets back into daens, creating a loop.
 /// Single bypass-mark implementation shared with `quic::marked_udp_socket`.
-pub fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    marked_udp_socket_with_mark(bind_addr, bypass_mark())
+pub async fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    Ok(marked_udp_socket_with_mark(bind_addr, None, bypass_mark())
+        .await?
+        .0)
 }
 
-pub(crate) fn marked_udp_socket_with_mark(
+pub(crate) async fn marked_udp_socket_with_mark(
     bind_addr: SocketAddr,
+    peer: Option<std::net::IpAddr>,
     mark: u32,
-) -> io::Result<std::net::UdpSocket> {
+) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
     };
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+    let (socket, admission) =
+        open_outbound_socket(peer, domain, socket2::Type::DGRAM, None).await?;
     socket.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
-    set_mark_best_effort(&socket, mark)?;
+    if !admission.uses_protector() {
+        set_mark_best_effort(&socket, mark)?;
+    }
     // QUIC throughput is buffer-bound: the default 208 KiB rmem caps a
     // ~1ms-RTT path at ~2 Gbps (quic-go sets ~7 MiB and lands dae at ~3
     // Gbps). Request 8 MiB; the kernel clamps to 2×rmem_max, and honk-core
@@ -365,12 +389,23 @@ pub(crate) fn marked_udp_socket_with_mark(
         let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
     }
     socket.bind(&bind_addr.into())?;
-    Ok(socket.into())
+    Ok((socket.into(), admission))
+}
+
+pub async fn udp_bind_for_peer(
+    bind: SocketAddr,
+    peer: SocketAddr,
+) -> io::Result<std::net::UdpSocket> {
+    Ok(
+        marked_udp_socket_with_mark(bind, Some(peer.ip()), bypass_mark())
+            .await?
+            .0,
+    )
 }
 
 /// [`marked_udp_socket`] as a tokio socket.
 pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    tokio::net::UdpSocket::from_std(marked_udp_socket(bind_addr)?)
+    tokio::net::UdpSocket::from_std(marked_udp_socket(bind_addr).await?)
 }
 
 #[cfg(all(test, target_os = "linux"))]

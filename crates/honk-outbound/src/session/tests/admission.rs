@@ -80,8 +80,10 @@ async fn late_janitor_start_uses_rebound_generation_limit() {
                     let started = Arc::clone(&started);
                     let started_notify = Arc::clone(&started_notify);
                     async move {
-                        let stream =
-                            crate::address_race::race_resolved_addrs(&[addr], move |addr| {
+                        let stream = crate::address_race::race_resolved_addrs(
+                            &[addr],
+                            |_| false,
+                            move |addr| {
                                 let started = Arc::clone(&started);
                                 let started_notify = Arc::clone(&started_notify);
                                 async move {
@@ -89,9 +91,10 @@ async fn late_janitor_start_uses_rebound_generation_limit() {
                                     started_notify.notify_one();
                                     tokio::net::TcpStream::connect(addr).await
                                 }
-                            })
-                            .await
-                            .expect("one address")?;
+                            },
+                        )
+                        .await
+                        .expect("one address")?;
                         drop(stream);
                         Ok(TestSession::new())
                     }

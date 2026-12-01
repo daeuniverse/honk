@@ -286,6 +286,7 @@ pub(in crate::control) async fn warm_selector_candidate(
                         .with_source(crate::group::ScoreSource::Warmup)
                         .start()
                 });
+            let epoch = honk_outbound::util::current_network_epoch();
             let stream = match generation
                 .scope_dials(honk_outbound::util::connect_outbound(
                     &addr,
@@ -312,7 +313,7 @@ pub(in crate::control) async fn warm_selector_candidate(
                     return;
                 }
             };
-            if connection_pool.deposit_tcp(&addr, stream).await {
+            if connection_pool.deposit_tcp(epoch, &addr, stream).await {
                 if let Some(reporter) = &reporter {
                     reporter.setup_succeeded();
                     reporter.finish_setup_only();

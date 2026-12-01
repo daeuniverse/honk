@@ -14,6 +14,7 @@ pub struct WireGuardRuntime {
     registry: Arc<TunnelRegistry>,
     scope: u64,
     /// Single-flight tunnel acquisition: first dial, warm-up and speculative commit converge.
+    #[cfg(not(feature = "socket-protect"))]
     acquiring: tokio::sync::Mutex<()>,
     slot: parking_lot::Mutex<Slot>,
 }
@@ -47,6 +48,7 @@ impl WireGuardRuntime {
         Self {
             registry,
             scope: NEXT_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(not(feature = "socket-protect"))]
             acquiring: tokio::sync::Mutex::new(()),
             slot: parking_lot::Mutex::new(Slot::default()),
         }
@@ -69,6 +71,7 @@ impl WireGuardRuntime {
                 return Ok(tunnel);
             }
         }
+        #[cfg(not(feature = "socket-protect"))]
         let _acquiring = self.acquiring.lock().await;
         if let Some(tunnel) = self.slot.lock().live() {
             return Ok(tunnel);
@@ -85,7 +88,7 @@ impl WireGuardRuntime {
     /// speculative commit cannot resurrect state in a terminal runtime.
     pub(crate) fn install(&self, tunnel: Tunnel) -> anyhow::Result<()> {
         let mut slot = self.slot.lock();
-        if slot.closed {
+        if slot.closed || tunnel.is_dead() {
             // The tunnel may have been created for this call alone; do not leave it running.
             tunnel.release(self.scope);
             anyhow::bail!("WireGuard runtime is closed");

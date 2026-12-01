@@ -750,9 +750,9 @@ impl ProxyRegistry {
             );
             Self::packet_for_runtime(&runtime, entry, target.port())?;
             Ok(async move {
-                Ok(Some(super::direct::DirectUdpCandidate::bind(
-                    generation, target, mark,
-                )?))
+                Ok(Some(
+                    super::direct::DirectUdpCandidate::bind(generation, target, mark).await?,
+                ))
             })
         })
         .await

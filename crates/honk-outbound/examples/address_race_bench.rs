@@ -87,22 +87,27 @@ async fn modeled_sequential(retries: usize) {
 }
 
 async fn raced(retries: usize, healthy_first: bool, counters: Arc<Counters>) {
-    address_race::race_resolved_addrs_with_stagger(&addresses(), STAGGER, move |addr| {
-        let guard = AttemptGuard::new(Arc::clone(&counters));
-        async move {
-            if addr.is_ipv4() && !healthy_first {
-                for _ in 0..retries {
-                    tokio::time::sleep(FAILED_ATTEMPT).await;
+    address_race::race_resolved_addrs_with_stagger(
+        &addresses(),
+        STAGGER,
+        |_| false,
+        move |addr| {
+            let guard = AttemptGuard::new(Arc::clone(&counters));
+            async move {
+                if addr.is_ipv4() && !healthy_first {
+                    for _ in 0..retries {
+                        tokio::time::sleep(FAILED_ATTEMPT).await;
+                    }
+                    guard.complete();
+                    Err::<(), ()>(())
+                } else {
+                    tokio::time::sleep(SUCCESSFUL_ATTEMPT).await;
+                    guard.complete();
+                    Ok(())
                 }
-                guard.complete();
-                Err::<(), ()>(())
-            } else {
-                tokio::time::sleep(SUCCESSFUL_ATTEMPT).await;
-                guard.complete();
-                Ok(())
             }
-        }
-    })
+        },
+    )
     .await
     .expect("benchmark addresses are non-empty")
     .expect("fallback must succeed");
@@ -112,6 +117,7 @@ async fn modeled_race(healthy_first: bool, counters: Arc<Counters>) {
     address_race::race_resolved_addrs_with_stagger(
         &addresses(),
         address_race::ADDRESS_RACE_DELAY,
+        |_| false,
         move |addr| {
             let guard = AttemptGuard::new(Arc::clone(&counters));
             async move {

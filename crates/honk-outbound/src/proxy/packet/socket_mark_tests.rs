@@ -101,7 +101,10 @@ fn socket_marks_preserve_global_and_direct_flow_isolation() {
     };
     let mark: u32 = mark.to_str().unwrap().parse().unwrap();
     assert_eq!(bypass_mark(), DAE_BYPASS_MARK);
-    let default = marked_udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+    let default =
+        futures_util::FutureExt::now_or_never(marked_udp_socket("127.0.0.1:0".parse().unwrap()))
+            .unwrap()
+            .unwrap();
     assert_eq!(
         socket2::SockRef::from(&default).mark().unwrap(),
         DAE_BYPASS_MARK
@@ -150,9 +153,12 @@ fn socket_marks_preserve_global_and_direct_flow_isolation() {
             );
         }
         assert_eq!(
-            marked_udp_socket("127.0.0.1:0".parse().unwrap())
-                .unwrap_err()
-                .raw_os_error(),
+            futures_util::FutureExt::now_or_never(marked_udp_socket(
+                "127.0.0.1:0".parse().unwrap()
+            ))
+            .unwrap()
+            .unwrap_err()
+            .raw_os_error(),
             Some(libc::EPERM)
         );
         assert_eq!(
@@ -208,9 +214,13 @@ async fn exercise_marks(ip: std::net::IpAddr, global: u32) {
 
     let server = UdpSocket::bind(SocketAddr::new(ip, 0)).await.unwrap();
     let target = server.local_addr().unwrap();
-    let first = DirectHandler::dial_udp_marked(target, DirectMark::new(0x321)).unwrap();
-    let second = DirectHandler::dial_udp_marked(target, DirectMark::new(0x456)).unwrap();
-    let ordinary = DirectHandler::dial_udp_marked(target, None).unwrap();
+    let first = DirectHandler::dial_udp_marked(target, DirectMark::new(0x321))
+        .await
+        .unwrap();
+    let second = DirectHandler::dial_udp_marked(target, DirectMark::new(0x456))
+        .await
+        .unwrap();
+    let ordinary = DirectHandler::dial_udp_marked(target, None).await.unwrap();
     assert_eq!(
         socket2::SockRef::from(first.socket.as_ref())
             .mark()
@@ -229,7 +239,7 @@ async fn exercise_marks(ip: std::net::IpAddr, global: u32) {
             .unwrap(),
         global
     );
-    let carrier = marked_udp_socket(SocketAddr::new(ip, 0)).unwrap();
+    let carrier = marked_udp_socket(SocketAddr::new(ip, 0)).await.unwrap();
     assert_eq!(socket2::SockRef::from(&carrier).mark().unwrap(), global);
     for (transport, payload) in [
         (&first, b"first".as_slice()),
@@ -250,4 +260,47 @@ async fn exercise_marks(ip: std::net::IpAddr, global: u32) {
             .unwrap(),
         0x4000_0321
     );
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_epoch_binds_direct_udp_evidence_to_socket() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::packet::socket_mark_tests::network_epoch_binds_direct_udp_evidence_to_socket",
+    ) {
+        return;
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    let mut cfg = honk_config::Config::default();
+    cfg.ensure_builtin_nodes();
+    let direct = crate::group::OwnedTarget::node(
+        cfg.nodes
+            .iter()
+            .find(|n| n.protocol() == honk_config::types::NodeProtocol::Direct)
+            .unwrap()
+            .clone(),
+    );
+    let g = Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&cfg.nodes).unwrap());
+    let registry = crate::proxy::ProxyRegistry::default_resolver().unwrap();
+    let target = "192.0.2.1:53".parse().unwrap();
+    let d = registry
+        .prepare_direct_udp(g.clone(), &direct, target, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(d.verified_for(&g));
+    assert!(
+        d.check_handoff(&g, "127.0.0.1:53".parse().unwrap())
+            .is_err()
+    );
+    crate::util::advance_network_epoch();
+    assert!(!d.verified_for(&g));
+    assert!(d.into_transport().is_err());
+    let _opened = DirectHandler::dial_udp_marked(target, None).await.unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }

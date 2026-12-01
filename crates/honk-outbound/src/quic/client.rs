@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::transport_quality::TransportQuality;
 
-use super::endpoint::{clamp_quic_payload_size, client_endpoint_with_mtu};
+use super::endpoint::{clamp_quic_payload_size, client_endpoint_with_socket, marked_udp_socket};
 use super::metrics::{QuicClientConnectionMonitor, spawn_quic_client_connection_monitor};
 use super::{
     AdaptiveFlowProfiles, QUIC_SAMPLE_INTERVAL, QuicClient, QuicConnState, State, TrackedConnection,
@@ -103,7 +103,10 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             mtu: 1252,
             flow_control_profiles: Arc::new(AdaptiveFlowProfiles::default()),
             task_scope: crate::runtime::TaskScope::capture(),
+            #[cfg(feature = "socket-protect")]
+            setup: tokio::sync::Semaphore::new(1),
             state: Arc::new(Mutex::new(State {
+                network_epoch: crate::util::current_network_epoch(),
                 endpoint: None,
                 conn: None,
                 connections: Vec::new(),
@@ -134,11 +137,10 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     }
 
     /// Use a custom endpoint constructor instead of [`super::client_endpoint`] (see
-    /// the field docs). The factory runs for every dial and must return a fresh
-    /// socket.
+    /// the field docs). Each dial supplies a fresh admitted socket.
     pub fn with_endpoint_factory(
         mut self,
-        factory: impl Fn(bool) -> io::Result<Endpoint> + Send + Sync + 'static,
+        factory: impl Fn(std::net::UdpSocket) -> io::Result<Endpoint> + Send + Sync + 'static,
     ) -> Self {
         self.endpoint_factory = Some(Arc::new(factory));
         self
@@ -206,12 +208,20 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         Fut: Future<Output = anyhow::Result<C>>,
         H: FnMut(&C, &Connection),
     {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
+        let epoch = crate::util::current_network_epoch();
         let mut state = self.state.lock().await;
         if state.closed {
             anyhow::bail!("QUIC client is closed");
         }
         state.prune_connections();
         if let Some((conn, ctx)) = &state.conn
+            && state.network_epoch == epoch
             && conn.close_reason().is_none()
         {
             let conn = conn.clone();
@@ -236,6 +246,8 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             return Ok((conn, ctx));
         }
         state.conn = None;
+        #[cfg(feature = "socket-protect")]
+        drop(state);
 
         let host = format!("{}:{}", self.server_host, self.server_port);
         let resolution = crate::bootstrap::resolve(&self.server_host);
@@ -250,7 +262,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             anyhow::bail!("resolve {host}: no addresses");
         }
 
-        let raced = crate::address_race::race_resolved_addrs(&addrs, |server_addr| {
+        let raced = crate::address_race::race_resolved_addrs(&addrs, crate::util::has_socket_protection_error, |server_addr| {
             let ipv6 = server_addr.is_ipv6();
             let dial_config = self.config.clone();
             let selection = selection.as_ref();
@@ -258,10 +270,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 // Every dial binds a fresh socket, so a redial does not inherit the
                 // local port of a black-holed flow: middleboxes keep dropping its NAT
                 // mapping for later connections.
+                let socket = marked_udp_socket(ipv6).await?;
                 let endpoint =
                     crate::runtime::new_owned_quic_endpoint(|| match &self.endpoint_factory {
-                        Some(factory) => factory(ipv6),
-                        None => client_endpoint_with_mtu(ipv6, self.mtu),
+                        Some(factory) => factory(socket),
+                        None => client_endpoint_with_socket(socket, self.mtu, (), None),
                     })
                     .with_context(|| format!("create QUIC endpoint (ipv6={ipv6})"))?;
                 if let Some(selection) = selection {
@@ -322,7 +335,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             Some(result) => result?,
             None => anyhow::bail!("resolve {host}: no addresses"),
         };
-        state.endpoint = Some(endpoint.clone());
+        #[cfg(feature = "socket-protect")]
+        {
+            self.state.lock().await.endpoint = Some(endpoint.clone());
+        }
+        #[cfg(not(feature = "socket-protect"))]
+        {
+            state.endpoint = Some(endpoint.clone());
+        }
         let mut close_guard = ConnectionCloseGuard::new(conn.clone());
         let ctx = match setup(conn.clone()).await {
             Ok(ctx) => ctx,
@@ -335,6 +355,10 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );
+        #[cfg(feature = "socket-protect")]
+        let mut state = self.state.lock().await;
+        epoch.check()?;
+        state.network_epoch = epoch;
         let ctx = Arc::new(ctx);
         if state.quality.is_some() {
             on_publish(ctx.as_ref(), &conn);
@@ -384,6 +408,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// Release the reusable holder without closing flows that already own
     /// connection/state clones. A later dial may rebuild this client.
     pub async fn release_cached(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         state.conn = None;
         state.endpoint = None;
@@ -395,6 +425,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// in-flight dial's single-flight section so its late connection is also
     /// closed; a try-lock skip would leak that connection and endpoint driver.
     pub async fn force_close(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let endpoint = {
             let mut state = self.state.lock().await;
             state.closed = true;

@@ -268,3 +268,26 @@ async fn a_body_may_fill_the_cap_but_not_pass_it() {
         assert_eq!(body, expected, "{}", String::from_utf8_lossy(response));
     }
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_download() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "marked_http::tests::network_policy_refuses_download",
+    ) {
+        return;
+    }
+    let calls = crate::test_support::socket_protect::recorder(true);
+    let uri = "http://192.0.2.1:80/sub".parse().unwrap();
+    let e = super::Client::plain()
+        .connect(&uri, std::time::Duration::from_secs(1))
+        .await
+        .err()
+        .unwrap();
+    assert!(e.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(honk_outbound::util::socket_protection_refused)
+    }));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -139,6 +139,8 @@ pub trait QuicRuntimeClient: Send + Sync + 'static {
 /// construction and promotion: first traffic, warm-up, and a finalized
 /// speculative transport must converge on one reusable client.
 pub struct QuicRuntime {
+    #[cfg(feature = "socket-protect")]
+    setup: tokio::sync::Semaphore,
     state: tokio::sync::Mutex<QuicRuntimeState>,
     flow_control_profiles: Arc<crate::quic::AdaptiveFlowProfiles>,
     transport_quality: Arc<crate::transport_quality::TransportQuality>,
@@ -163,6 +165,8 @@ impl QuicRuntime {
     ) -> Self {
         Self {
             flow_control_profiles: Arc::new(crate::quic::AdaptiveFlowProfiles::default()),
+            #[cfg(feature = "socket-protect")]
+            setup: tokio::sync::Semaphore::new(1),
             state: tokio::sync::Mutex::new(QuicRuntimeState {
                 metrics_enabled,
                 ..Default::default()
@@ -181,7 +185,15 @@ impl QuicRuntime {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<Arc<T>>>,
     {
-        let mut state = self.state.lock().await;
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
+        let state = self.state.lock().await;
+        #[cfg(not(feature = "socket-protect"))]
+        let mut state = state;
         if state.closed {
             anyhow::bail!("QUIC runtime is closed");
         }
@@ -191,7 +203,11 @@ impl QuicRuntime {
                 .downcast::<T>()
                 .map_err(|_| anyhow::anyhow!("QUIC client slot type mismatch"));
         }
+        #[cfg(feature = "socket-protect")]
+        drop(state);
         let client = build().await?;
+        #[cfg(feature = "socket-protect")]
+        let mut state = self.state.lock().await;
         if state.metrics_enabled {
             client
                 .enable_metrics(Arc::clone(&self.transport_quality))
@@ -210,6 +226,12 @@ impl QuicRuntime {
     where
         T: QuicRuntimeClient,
     {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         if state.closed {
             anyhow::bail!("QUIC runtime is closed");
@@ -239,6 +261,12 @@ impl QuicRuntime {
     /// Awaits the construction/promotion critical section, so a client
     /// completed just before close cannot leak into a terminal generation.
     pub(crate) async fn force_close(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let client = {
             let mut state = self.state.lock().await;
             state.closed = true;
@@ -254,6 +282,12 @@ impl QuicRuntime {
     /// stays held through the client release so a terminal close cannot
     /// observe the slot empty while that release is still in flight.
     async fn release_warm(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         if let Some(client) = state.client.as_ref() {
             client.release_warm().await;
@@ -1006,6 +1040,10 @@ impl OutboundRuntimeRegistry {
     /// lifecycle state, while sharing this generation's dial admission and
     /// startup dial/VLESS-carrier ceilings.
     pub fn fork_for_dns(&self) -> Result<Self, RuntimeRegistryError> {
+        self.fresh_sessions()
+    }
+
+    fn fresh_sessions(&self) -> Result<Self, RuntimeRegistryError> {
         let nodes: Vec<Node> = self
             .nodes
             .values()
@@ -1024,6 +1062,50 @@ impl OutboundRuntimeRegistry {
         )?;
         fork.dial_semaphore = Arc::clone(&self.dial_semaphore);
         Ok(fork)
+    }
+
+    /// Replace the traffic generation without transferring any old-network sessions. Existing
+    /// streams keep their handles. The plane's shared registry cell and dial ceilings survive.
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_network_state(
+        shared: &parking_lot::RwLock<Arc<Self>>,
+    ) -> anyhow::Result<()> {
+        Self::replace_network_sessions(shared, true).await
+    }
+
+    /// A DNS fork follows the traffic network transition; it must not advance the epoch twice.
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_dns_sessions(
+        shared: &parking_lot::RwLock<Arc<Self>>,
+    ) -> anyhow::Result<()> {
+        Self::replace_network_sessions(shared, false).await
+    }
+
+    #[cfg(feature = "socket-protect")]
+    async fn replace_network_sessions(
+        shared: &parking_lot::RwLock<Arc<Self>>,
+        advance: bool,
+    ) -> anyhow::Result<()> {
+        let previous = shared.read().clone();
+        let fresh = Arc::new(previous.fresh_sessions()?);
+        {
+            let mut slot = shared.write();
+            anyhow::ensure!(
+                Arc::ptr_eq(&previous, &slot) && !previous.is_shutdown(),
+                "outbound generation changed during network transition"
+            );
+            if advance {
+                crate::util::advance_network_epoch();
+            }
+            previous.begin_retirement();
+            *slot = fresh;
+        }
+        previous.wireguard.invalidate_network_state().await;
+        for runtime in previous.nodes.values() {
+            runtime.release_network_holds().await;
+        }
+        previous.retire_reusable_state().await;
+        Ok(())
     }
 
     /// Build while sharing immutable process-wide dial and VLESS carrier ceilings

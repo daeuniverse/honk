@@ -25,8 +25,8 @@ fn test_router() -> Arc<DnsRouter> {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn asis_socket_tolerates_only_permission_denied_mark_failure() {
+#[tokio::test]
+async fn asis_socket_tolerates_only_permission_denied_mark_failure() {
     // Given
     let destination = SocketAddr::from(([127, 0, 0, 1], 53));
 
@@ -36,15 +36,16 @@ fn asis_socket_tolerates_only_permission_denied_mark_failure() {
             std::io::ErrorKind::PermissionDenied,
             "injected EPERM",
         )))
-    });
+    })
+    .await;
 
     // Then
     assert!(socket.is_ok());
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn asis_socket_propagates_non_permission_mark_failure_as_typed_error() {
+#[tokio::test]
+async fn asis_socket_propagates_non_permission_mark_failure_as_typed_error() {
     // Given
     let destination = SocketAddr::from(([127, 0, 0, 1], 53));
 
@@ -55,6 +56,7 @@ fn asis_socket_propagates_non_permission_mark_failure_as_typed_error() {
             "injected EINVAL",
         )))
     })
+    .await
     .expect_err("non-EPERM mark failure");
 
     // Then
@@ -475,4 +477,51 @@ fn test_extract_answer_ips_a_record() {
     let resp = make_a_response([1, 2, 3, 4], 60);
     let ips = extract_answer_ips(&resp);
     assert_eq!(ips, vec![IpAddr::from([1, 2, 3, 4])]);
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn protected_udp_dns_refuses_before_sending() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "dns::forwarder::tests::protected_udp_dns_refuses_before_sending",
+    ) {
+        return;
+    }
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = SocketAddr::from(([0, 0, 0, 0], server.local_addr().unwrap().port()));
+    let calls = crate::test_support::socket_protect::recorder(true);
+    let f = DnsForwarder::new(
+        Arc::new(MockUpstream::new(vec![])),
+        test_cache(),
+        test_router(),
+    );
+    let error = f
+        .exchange(
+            &crate::dns::planner::RequestScope::AsIs(dst),
+            &[0; 12],
+            IngressProfile::Udp {
+                advertised_size: 512,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(honk_outbound::util::socket_protection_refused)
+    }));
+    let pooled = crate::dns::transport::UdpPool::new(dst, Duration::from_secs(1))
+        .await
+        .err()
+        .unwrap();
+    assert!(pooled.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(honk_outbound::util::socket_protection_refused)
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), server.recv_from(&mut [0; 64]))
+            .await
+            .is_err()
+    );
 }

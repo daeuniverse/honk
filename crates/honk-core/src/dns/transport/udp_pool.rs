@@ -225,10 +225,18 @@ impl UdpPool {
         } else {
             socket2::Domain::IPV6
         };
-        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+        let (socket, admission) = honk_outbound::util::open_outbound_socket(
+            Some(address.ip()),
+            domain,
+            socket2::Type::DGRAM,
+            None,
+        )
+        .await?;
         socket.set_nonblocking(true)?;
         #[cfg(target_os = "linux")]
-        honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
+        if !admission.uses_protector() {
+            honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
+        }
         #[cfg(target_os = "linux")]
         error_queue::enable(&socket, address.is_ipv6())?;
         let unspecified = if address.is_ipv4() {
@@ -243,6 +251,7 @@ impl UdpPool {
             _extra: extra,
         });
         socket.connect(address).await?;
+        admission.epoch.check()?;
         let pool = Arc::new(Self {
             socket: Arc::clone(&socket),
             state: Mutex::new(State::new()),

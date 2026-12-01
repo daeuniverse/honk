@@ -4917,6 +4917,7 @@ async fn ready_pool_reload_fixture() -> (
     let (peer, _) = listener.accept().await.unwrap();
     cp.connection_pool
         .deposit_ready(
+            honk_outbound::util::current_network_epoch(),
             &key,
             crate::proxy::ProxyStream {
                 stream: Box::new(client),

@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
     // otherwise (what a real browser does).
     tls::set_tls_mode("utls");
 
-    let discovered = tls::discover_ech_config(&host).await;
+    let discovered = tls::discover_ech_config(&host).await?;
     println!(
         "ech discovery: {}",
         if discovered.is_some() {

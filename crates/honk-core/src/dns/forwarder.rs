@@ -29,6 +29,11 @@ use honk_config::dns::{DnsConfig, DnsStrategy};
 /// DNS upstreams and route raw queries to the named upstream.
 #[async_trait]
 pub trait DnsUpstreamPool: Send + Sync {
+    #[cfg(feature = "socket-protect")]
+    async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
+        anyhow::bail!("DNS transport does not support network transitions")
+    }
+
     /// Send a raw DNS query to the named upstream and return the
     /// raw wire-format response.
     async fn query(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>>;
@@ -424,7 +429,7 @@ mod message {
 
     use super::AsIsExchangeError;
 
-    pub(super) fn new_asis_socket_with_mark(
+    pub(super) async fn new_asis_socket_with_mark(
         destination: SocketAddr,
         mark: impl FnOnce(&socket2::Socket) -> std::io::Result<()>,
     ) -> Result<socket2::Socket, AsIsExchangeError> {
@@ -433,12 +438,20 @@ mod message {
         } else {
             socket2::Domain::IPV6
         };
-        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)
-            .map_err(|source| AsIsExchangeError::Socket { source })?;
+        let (socket, admission) = honk_outbound::util::open_outbound_socket(
+            Some(destination.ip()),
+            domain,
+            socket2::Type::DGRAM,
+            None,
+        )
+        .await
+        .map_err(|source| AsIsExchangeError::Socket { source })?;
         socket
             .set_nonblocking(true)
             .map_err(|source| AsIsExchangeError::Nonblocking { source })?;
-        mark(&socket).map_err(|source| AsIsExchangeError::BypassMark { source })?;
+        if !admission.uses_protector() {
+            mark(&socket).map_err(|source| AsIsExchangeError::BypassMark { source })?;
+        }
         let bind_address = SocketAddr::new(
             if destination.is_ipv4() {
                 IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)

@@ -179,6 +179,8 @@ pub fn init_memory_share(bytes: u64) -> io::Result<()> {
 /// limits never see each other's tunnels.
 #[derive(Default)]
 pub(crate) struct Registry {
+    #[cfg(feature = "socket-protect")]
+    replacement: tokio::sync::Mutex<()>,
     tunnels: Mutex<HashMap<[u8; 32], Arc<Shared>>>,
     /// Every spawned tunnel with its owner task, replaced ones included, so shutdown joins them all.
     owners: Mutex<Vec<(Arc<Shared>, JoinHandle<()>)>>,
@@ -208,18 +210,26 @@ impl Registry {
     fn live_equal(&self, cfg: &TunnelConfig) -> Option<Tunnel> {
         let map = self.tunnels.lock();
         map.get(&cfg.key())
-            .filter(|shared| !shared.is_dead() && shared.cfg == *cfg)
+            .filter(|shared| !shared.is_dead() && shared.epoch.is_current() && shared.cfg == *cfg)
             .map(|shared| Tunnel(Arc::clone(shared)))
     }
 
-    pub(super) fn install(
+    pub(super) async fn install(
         self: &Arc<Self>,
         cfg: TunnelConfig,
         candidates: Vec<SocketAddr>,
         limits: &Limits,
     ) -> anyhow::Result<Tunnel> {
+        let epoch = crate::util::current_network_epoch();
+        let io = super::socket::OuterUdp::bind(&candidates, limits.budget.limit()).await?;
+        #[cfg(feature = "socket-protect")]
+        let _replace = self.replacement.lock().await;
+        #[cfg(feature = "socket-protect")]
+        self.shutdown_where(|shared| !shared.epoch.is_current())
+            .await;
         let key = cfg.key();
         let mut map = self.tunnels.lock();
+        epoch.check()?;
         if let Some(existing) = map.get(&key).filter(|shared| !shared.is_dead()) {
             if existing.cfg == cfg {
                 return Ok(Tunnel(Arc::clone(existing)));
@@ -241,7 +251,14 @@ impl Registry {
                 shared.fail(Failure::Idle);
             }
         }
-        let (shared, owner) = Shared::spawn(cfg, candidates, &limits.budget, Arc::downgrade(self))?;
+        let (shared, owner) = Shared::spawn(
+            cfg,
+            candidates,
+            io,
+            epoch,
+            &limits.budget,
+            Arc::downgrade(self),
+        )?;
         map.insert(key, Arc::clone(&shared));
         let mut owners = self.owners.lock();
         owners.retain(|(_, owner)| !owner.is_finished());
@@ -301,15 +318,24 @@ impl Registry {
             let ips = crate::bootstrap::resolve(&cfg.host).await?;
             anyhow::ensure!(!ips.is_empty(), "resolve {}: no addresses", cfg.host);
             let candidates = endpoints(&ips, cfg.port);
-            self.install(cfg, candidates, &Limits::current())
+            self.install(cfg, candidates, &Limits::current()).await
         })
         .await
+    }
+
+    #[cfg(feature = "socket-protect")]
+    pub(crate) async fn invalidate_network_state(&self) {
+        let _replace = self.replacement.lock().await;
+        self.shutdown_where(|shared| !shared.epoch.is_current())
+            .await;
     }
 
     /// Close every tunnel of this registry and wait for their owner tasks, replaced ones included.
     /// For teardown, after every runtime sharing the registry has been closed. Returns how many
     /// live tunnels it closed.
     pub(crate) async fn shutdown(&self) -> usize {
+        #[cfg(feature = "socket-protect")]
+        let _replace = self.replacement.lock().await;
         self.shutdown_where(|_| true).await
     }
 

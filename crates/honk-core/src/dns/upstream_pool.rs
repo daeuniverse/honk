@@ -7,6 +7,8 @@ mod admission {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum PoolState {
         Open,
+        #[cfg(feature = "socket-protect")]
+        Resetting,
         Closing,
         Closed,
     }
@@ -53,15 +55,43 @@ mod admission {
         }
 
         pub(super) async fn acquire_close(&self) -> Option<ClosePermit<'_>> {
+            self.acquire(true).await
+        }
+
+        #[cfg(feature = "socket-protect")]
+        pub(super) async fn acquire_reset(&self) -> Option<ClosePermit<'_>> {
+            self.acquire(false).await
+        }
+
+        async fn acquire(&self, closing: bool) -> Option<ClosePermit<'_>> {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
                     let mut state = self.state.lock();
+                    #[cfg(feature = "socket-protect")]
+                    if !closing && state.phase == PoolState::Closing {
+                        return None;
+                    }
+                    #[cfg(feature = "socket-protect")]
+                    if state.phase == PoolState::Resetting && closing {
+                        state.phase = PoolState::Closing;
+                    }
                     match state.phase {
                         PoolState::Open => {
-                            state.phase = PoolState::Closing;
+                            #[cfg(feature = "socket-protect")]
+                            let phase = if closing {
+                                PoolState::Closing
+                            } else {
+                                PoolState::Resetting
+                            };
+                            #[cfg(not(feature = "socket-protect"))]
+                            let phase = {
+                                let _ = closing;
+                                PoolState::Closing
+                            };
+                            state.phase = phase;
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
@@ -69,6 +99,13 @@ mod admission {
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
+                        #[cfg(feature = "socket-protect")]
+                        PoolState::Resetting if !state.close_owner => {
+                            state.close_owner = true;
+                            return Some(ClosePermit::new(self));
+                        }
+                        #[cfg(feature = "socket-protect")]
+                        PoolState::Resetting => {}
                         PoolState::Closing => {}
                         PoolState::Closed => return None,
                     };
@@ -101,6 +138,18 @@ mod admission {
     impl<'a> ClosePermit<'a> {
         fn new(gate: &'a AdmissionGate) -> Self {
             Self { gate, armed: true }
+        }
+
+        #[cfg(feature = "socket-protect")]
+        pub(super) fn reopen(mut self) {
+            let mut state = self.gate.state.lock();
+            if state.phase == PoolState::Resetting {
+                state.phase = PoolState::Open;
+            }
+            state.close_owner = false;
+            self.armed = false;
+            drop(state);
+            self.gate.changed.notify_waiters();
         }
 
         pub(super) fn complete(mut self) {
@@ -194,7 +243,7 @@ mod entries {
         pub(super) outbound: Option<String>,
         pub(super) transports: parking_lot::Mutex<TransportSlots>,
         pub(super) udp: parking_lot::Mutex<UdpState>,
-        pub(super) udp_creation: [tokio::sync::Mutex<()>; 2],
+        pub(super) udp_creation: [tokio::sync::Semaphore; 2],
     }
 
     pub(super) fn build_entries(
@@ -226,7 +275,7 @@ mod entries {
                     outbound: upstream.outbound.clone(),
                     transports: parking_lot::Mutex::default(),
                     udp: parking_lot::Mutex::new(UdpState::default()),
-                    udp_creation: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+                    udp_creation: std::array::from_fn(|_| tokio::sync::Semaphore::new(1)),
                 },
             );
         }
@@ -309,12 +358,17 @@ pub(crate) struct DnsIdleResources {
     transport_tasks_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(feature = "socket-protect")]
+type Fork = parking_lot::RwLock<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>;
+#[cfg(not(feature = "socket-protect"))]
+type Fork = Arc<honk_outbound::runtime::OutboundRuntimeRegistry>;
+
 pub struct UpstreamPool {
     entries: Arc<HashMap<String, UpstreamEntry>>,
     proxy_registry: Option<Arc<ProxyRegistry>>,
     client_subnet: Option<ipnet::Ipv4Net>,
     /// DNS-only session runtime fork; never the ordinary control-plane registry.
-    runtime_generation: std::sync::OnceLock<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>,
+    runtime_generation: std::sync::OnceLock<Fork>,
     nodes: Vec<Node>,
     groups: Vec<Group>,
     group_manager: parking_lot::RwLock<Option<SharedGroupManager>>,
@@ -449,9 +503,21 @@ impl UpstreamPool {
         generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     ) -> anyhow::Result<()> {
         let dns_generation = Arc::new(generation.fork_for_dns()?);
+        #[cfg(feature = "socket-protect")]
+        let dns_generation = parking_lot::RwLock::new(dns_generation);
         self.runtime_generation
             .set(dns_generation)
             .map_err(|_| anyhow::anyhow!("DNS upstream runtime generation is already set"))
+    }
+
+    fn with_generation<T>(
+        &self,
+        action: impl FnOnce(&Arc<honk_outbound::runtime::OutboundRuntimeRegistry>) -> T,
+    ) -> Option<T> {
+        let fork = self.runtime_generation.get()?;
+        #[cfg(feature = "socket-protect")]
+        let fork = &*fork.read();
+        Some(action(fork))
     }
 
     fn reap_udp_shards(&self, now: std::time::Instant) -> usize {
@@ -514,18 +580,16 @@ impl UpstreamPool {
         self.reap_udp_shards(std::time::Instant::now())
             + self.idle_resources.reap_idle(false)
             + self
-                .runtime_generation
-                .get()
-                .map_or(0, |generation| generation.reap_idle_resources())
+                .with_generation(|generation| generation.reap_idle_resources())
+                .unwrap_or(0)
     }
 
     pub(crate) fn tasks_failed(&self) -> bool {
         self.transport_tasks_failed
             .load(std::sync::atomic::Ordering::Acquire)
             || self
-                .runtime_generation
-                .get()
-                .is_some_and(|generation| generation.tasks_failed())
+                .with_generation(|generation| generation.tasks_failed())
+                .unwrap_or(false)
     }
 
     pub fn set_group_manager(&self, group_manager: Option<SharedGroupManager>) {

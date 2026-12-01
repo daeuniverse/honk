@@ -468,7 +468,12 @@ mod tests {
             .await
             .unwrap();
         let (peer, _) = listener.accept().await.unwrap();
-        assert!(plane.connection_pool.deposit_tcp("expired", tcp).await);
+        assert!(
+            plane
+                .connection_pool
+                .deposit_tcp(honk_outbound::util::current_network_epoch(), "expired", tcp)
+                .await
+        );
         drop(peer);
         let scope = honk_datapath::ScopeId::allocate().unwrap();
         let client = "192.0.2.1:40000".parse().unwrap();

@@ -118,17 +118,21 @@ impl OuterUdp {
     /// A dual-stack IPv6 socket when any candidate is IPv6 (IPv4 candidates are sent mapped),
     /// otherwise IPv4; an IPv6 socket that cannot be had falls back to IPv4 candidates.
     /// The receive queue is requested at `rcvbuf` bytes, at most [`RCVBUF_CAP`].
-    pub(super) fn bind(candidates: &[SocketAddr], rcvbuf: usize) -> io::Result<Self> {
+    pub(super) async fn bind(candidates: &[SocketAddr], rcvbuf: usize) -> io::Result<Self> {
         let v6_any = SocketAddr::from(([0u16; 8], 0));
         let v4_any = SocketAddr::from(([0, 0, 0, 0], 0));
-        let v6_socket = candidates
-            .iter()
-            .any(SocketAddr::is_ipv6)
-            .then(|| crate::util::marked_udp_socket(v6_any))
-            .and_then(Result::ok);
+        let v6_socket = if candidates.iter().any(SocketAddr::is_ipv6) {
+            match crate::util::marked_udp_socket(v6_any).await {
+                Ok(socket) => Some(socket),
+                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         let (std_socket, v6) = match v6_socket {
             Some(socket) => (socket, true),
-            None => (crate::util::marked_udp_socket(v4_any)?, false),
+            None => (crate::util::marked_udp_socket(v4_any).await?, false),
         };
         grow_rcvbuf(&std_socket, rcvbuf.min(RCVBUF_CAP));
         let socket = tokio::net::UdpSocket::from_std(std_socket)?;
@@ -246,7 +250,9 @@ mod tests {
             eprintln!("skipped: SO_RCVBUFFORCE needs CAP_NET_ADMIN");
             return;
         }
-        let outer = OuterUdp::bind(&[SocketAddr::from(([127, 0, 0, 1], 1))], 1 << 30).unwrap();
+        let outer = OuterUdp::bind(&[SocketAddr::from(([127, 0, 0, 1], 1))], 1 << 30)
+            .await
+            .unwrap();
         // The request is capped however large the memory limit is.
         let effective = socket2::SockRef::from(&outer.socket)
             .recv_buffer_size()

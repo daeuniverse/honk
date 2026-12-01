@@ -138,6 +138,7 @@ jemalloc-stats = ["jemalloc", "tikv-jemallocator/stats"]
 rprx = ["honk-outbound/rprx"]
 # Compile optional client DNS syslog auditing.
 dns-syslog = []
+socket-protect = ["honk-outbound/socket-protect"]
 dns-bench = []
 udp-bench = []
 reload-bench = []

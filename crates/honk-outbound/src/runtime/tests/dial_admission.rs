@@ -283,6 +283,7 @@ async fn one_dial_permit_serializes_real_tcp_fallbacks() {
                     crate::address_race::race_resolved_addrs_with_stagger(
                         &addrs,
                         Duration::ZERO,
+                        |_| false,
                         move |addr| {
                             let release_first = Arc::clone(&release_first);
                             let first_started = Arc::clone(&first_started);
@@ -374,6 +375,7 @@ async fn overlapping_generations_bound_physical_address_attempts() {
                 .scope_dials(crate::address_race::race_resolved_addrs_with_stagger(
                     &addrs,
                     Duration::ZERO,
+                    |_| false,
                     move |addr| {
                         let active = Arc::clone(&active);
                         let peak = Arc::clone(&peak);

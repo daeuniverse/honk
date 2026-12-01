@@ -892,6 +892,7 @@ impl ControlPlaneHandle {
                         .map(CommittedEndpointTransport::Flow),
                     #[cfg(target_os = "linux")]
                     PreparedEndpointTransport::Direct(candidate) => {
+                        candidate.check_handoff(&runtime_generation, original_dst)?;
                         let queue = lease.still_initializing().then(|| lease.packet_source()?.udp_queue(client_addr)).flatten();
                         match queue {
                             Some(queue) if candidate.verified_for(&runtime_generation) && candidate.target() == original_dst => match queue.register(candidate, &source_pool, native_terminal.as_ref()) {

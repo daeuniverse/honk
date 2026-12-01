@@ -387,7 +387,9 @@ impl Socks5Handler {
         } else {
             "[::]:0".parse().expect("hardcoded IPv6 bind address")
         };
-        let udp_socket = crate::util::udp_marked_bind(bind_addr).await?;
+        let udp_socket = tokio::net::UdpSocket::from_std(
+            crate::util::udp_bind_for_peer(bind_addr, relay_addr).await?,
+        )?;
         debug!("SOCKS5 UDP: bound to {}", udp_socket.local_addr()?);
 
         Ok((udp_socket, relay_addr, control))

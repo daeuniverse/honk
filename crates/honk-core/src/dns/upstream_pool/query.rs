@@ -39,7 +39,13 @@ fn udp_attempt_addresses(
 }
 
 fn retryable_error(error: anyhow::Error) -> anyhow::Result<anyhow::Error> {
-    if honk_outbound::proxy::is_packet_rejection(&error) {
+    if honk_outbound::proxy::is_packet_rejection(&error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(honk_outbound::util::socket_protection_refused)
+        })
+    {
         Err(error)
     } else {
         Ok(error)
@@ -122,12 +128,12 @@ impl UpstreamPool {
                     .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
             }
             let deadline = tokio::time::Instant::now() + self.dns_dial_timeout;
-            let _creation = tokio::time::timeout_at(deadline, entry.udp_creation[family].lock())
+            let _creation = tokio::time::timeout_at(deadline, entry.udp_creation[family].acquire())
                 .await
                 .map_err(|_| {
                     anyhow::Error::new(honk_outbound::proxy::PacketRejection::Capacity)
                         .context("UDP DNS shard creation timed out")
-                })?;
+                })??;
             let (cached, slot) = choose();
             let Some(slot) = slot else {
                 return cached
@@ -194,6 +200,9 @@ impl UpstreamPool {
             .await;
             let candidate = match candidate {
                 Ok(candidate) => candidate,
+                Err(error) if honk_outbound::util::has_socket_protection_error(&error) => {
+                    return Err(error);
+                }
                 Err(error) => return cached.map(|pool| (pool, true)).ok_or(error),
             };
             entry.udp.lock().pools[family]
@@ -770,6 +779,11 @@ impl UpstreamPool {
 
 #[async_trait::async_trait]
 impl DnsUpstreamPool for UpstreamPool {
+    #[cfg(feature = "socket-protect")]
+    async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
+        UpstreamPool::invalidate_for_network_change(self).await
+    }
+
     async fn query(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let query = self.query_inner(upstream_name, raw_query);
         crate::observe::scope_pin!(query);

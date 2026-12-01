@@ -800,3 +800,42 @@ mod fallible_factory_tests {
         );
     }
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_transition_retires_quic_and_replaces_mutable_node_sessions() {
+    if crate::bootstrap::run_global_test_in_child(
+        "runtime::tests::network_transition_retires_quic_and_replaces_mutable_node_sessions",
+    ) {
+        return;
+    }
+    let quic = node("mobile", NodeProtocol::Tuic);
+    let any = node("tls", NodeProtocol::AnyTLS);
+    let previous = Arc::new(OutboundRuntimeRegistry::build(&[quic.clone(), any.clone()]).unwrap());
+    let cell = parking_lot::RwLock::new(previous.clone());
+    let old_node = previous.get(&quic.id).unwrap();
+    let old_pool = previous.get(&any.id).unwrap().anytls_pool().unwrap();
+    let cached = old_node
+        .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+        .await
+        .unwrap();
+    OutboundRuntimeRegistry::invalidate_network_state(&cell)
+        .await
+        .unwrap();
+    let next = cell.read().clone();
+    assert!(previous.is_shutdown() && !next.is_shutdown());
+    assert!(cached.warm_released.load(Ordering::Acquire));
+    assert!(!cached.force_closed.load(Ordering::Acquire));
+    assert!(!Arc::ptr_eq(
+        &old_pool,
+        &next.get(&any.id).unwrap().anytls_pool().unwrap()
+    ));
+    let fresh = next
+        .get(&quic.id)
+        .unwrap()
+        .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&cached, &fresh));
+    next.shutdown().await;
+}

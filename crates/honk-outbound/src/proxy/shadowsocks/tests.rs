@@ -862,3 +862,35 @@ async fn shared_source_dispatch_builds_a_shadowsocks_association() {
         .unwrap();
     assert!(n > b"hi".len());
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_shadowsocks_udp() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::shadowsocks::tests::network_policy_refuses_shadowsocks_udp",
+    ) {
+        return;
+    }
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let node = Node::from_share_link("ss://YWVzLTEyOC1nY206dGVzdA@192.0.2.1:4141#peer").unwrap();
+    let err = ShadowsocksHandler::new()
+        .dial_udp_transport(
+            &node,
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

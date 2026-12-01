@@ -38,22 +38,24 @@ pub struct DirectUdpCandidate {
     socket: std::net::UdpSocket,
     target: SocketAddr,
     mark: u32,
+    admission: crate::util::SocketAdmission,
     generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
 }
 
 #[cfg(target_os = "linux")]
 impl DirectUdpCandidate {
-    pub(super) fn bind(
+    pub(super) async fn bind(
         generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
         target: SocketAddr,
         mark: Option<DirectMark>,
     ) -> std::io::Result<Self> {
-        let (socket, mark) = bind_udp(target, mark)?;
+        let (socket, mark, admission) = bind_udp(target, mark).await?;
         udp_transport_ready();
         Ok(Self {
             socket,
             target,
             mark,
+            admission,
             generation,
         })
     }
@@ -69,19 +71,41 @@ impl DirectUdpCandidate {
     pub fn verified_for(&self, generation: &Arc<crate::runtime::OutboundRuntimeRegistry>) -> bool {
         Arc::ptr_eq(generation, &self.generation)
             && !generation.is_shutdown()
-            && socket2::SockRef::from(&self.socket).mark().ok() == Some(self.mark)
+            && self.admission.epoch.is_current()
+            && (self.admission.uses_protector()
+                || socket2::SockRef::from(&self.socket).mark().ok() == Some(self.mark))
+    }
+
+    /// A protected candidate cannot fall back to Tokio for a different route or network.
+    pub fn check_handoff(
+        &self,
+        generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
+        target: SocketAddr,
+    ) -> std::io::Result<()> {
+        self.admission.epoch.check()?;
+        if self.admission.uses_protector()
+            && (self.target != target
+                || !Arc::ptr_eq(generation, &self.generation)
+                || generation.is_shutdown())
+        {
+            return Err(std::io::Error::other(
+                "protected UDP socket belongs to a different route",
+            ));
+        }
+        Ok(())
     }
 
     /// Registration was refused before any send. Move the same file description into Tokio.
     pub fn into_transport(self) -> std::io::Result<Arc<UdpSocketTransport>> {
+        self.admission.epoch.check()?;
         udp_transport(self.socket, self.target)
     }
 }
 
-fn bind_udp(
+async fn bind_udp(
     target: SocketAddr,
     mark: Option<DirectMark>,
-) -> std::io::Result<(std::net::UdpSocket, u32)> {
+) -> std::io::Result<(std::net::UdpSocket, u32, crate::util::SocketAdmission)> {
     debug!("Direct UDP to {}", target);
     let ip = if target.is_ipv4() {
         std::net::Ipv4Addr::UNSPECIFIED.into()
@@ -89,10 +113,10 @@ fn bind_udp(
         std::net::Ipv6Addr::UNSPECIFIED.into()
     };
     let mark = mark.map_or_else(crate::util::bypass_mark, DirectMark::socket_mark);
-    Ok((
-        crate::util::marked_udp_socket_with_mark(SocketAddr::new(ip, 0), mark)?,
-        mark,
-    ))
+    let (fd, admission) =
+        crate::util::marked_udp_socket_with_mark(SocketAddr::new(ip, 0), Some(target.ip()), mark)
+            .await?;
+    Ok((fd, mark, admission))
 }
 
 fn udp_transport(
@@ -147,11 +171,11 @@ impl DirectHandler {
     }
 
     /// Create an unpooled direct UDP flow with its mark set before the first send.
-    pub(crate) fn dial_udp_marked(
+    pub(crate) async fn dial_udp_marked(
         target: SocketAddr,
         mark: Option<DirectMark>,
     ) -> anyhow::Result<Arc<UdpSocketTransport>> {
-        let (socket, _) = bind_udp(target, mark)?;
+        let (socket, _, _) = bind_udp(target, mark).await?;
         let transport = udp_transport(socket, target)?;
         udp_transport_ready();
         Ok(transport)
@@ -191,7 +215,7 @@ impl PacketOutbound for DirectHandler {
         _target_domain: Option<&str>,
         _connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::dial_udp_marked(target, None)?)
+        Ok(Self::dial_udp_marked(target, None).await?)
     }
 
     async fn dial_udp_transport_runtime_marked(
@@ -202,7 +226,7 @@ impl PacketOutbound for DirectHandler {
         _connect_timeout: Duration,
         mark: DirectMark,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::dial_udp_marked(target, Some(mark))?)
+        Ok(Self::dial_udp_marked(target, Some(mark)).await?)
     }
 }
 

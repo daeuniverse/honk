@@ -367,3 +367,24 @@ async fn sender_preserves_plain_json_and_cee_modes() {
         worker.shutdown().await;
     }
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_syslog_connect() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "audit::transport::tests::network_policy_refuses_syslog_connect",
+    ) {
+        return;
+    }
+    let calls = crate::test_support::socket_protect::recorder(true);
+    let error = TcpConnector {
+        target: "192.0.2.1:514".parse().unwrap(),
+        mark: 0x100,
+    }
+    .connect()
+    .await
+    .unwrap_err();
+    assert!(honk_outbound::util::socket_protection_refused(&error));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

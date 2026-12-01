@@ -87,18 +87,20 @@ where
 
 pub(super) async fn race_resolved_addrs<T, E, F, Fut>(
     addrs: &[SocketAddr],
+    terminal: impl Fn(&E) -> bool,
     dial: F,
 ) -> Option<Result<T, E>>
 where
     F: FnMut(SocketAddr) -> Fut,
     Fut: Future<Output = Result<T, E>>,
 {
-    race_resolved_addrs_with_stagger(addrs, ADDRESS_RACE_DELAY, dial).await
+    race_resolved_addrs_with_stagger(addrs, ADDRESS_RACE_DELAY, terminal, dial).await
 }
 
 pub(super) async fn race_resolved_addrs_with_stagger<T, E, F, Fut>(
     addrs: &[SocketAddr],
     stagger: Duration,
+    terminal: impl Fn(&E) -> bool,
     mut dial: F,
 ) -> Option<Result<T, E>>
 where
@@ -123,6 +125,7 @@ where
                 };
                 match result {
                     Ok(value) => return Some(Ok(value)),
+                    Err(error) if terminal(&error) => return Some(Err(error)),
                     Err(error) => {
                         if last_error.as_ref().is_none_or(|(last_index, _)| index > *last_index) {
                             last_error = Some((index, error));
@@ -196,22 +199,23 @@ mod tests {
         let canceled = Arc::new(AtomicUsize::new(0));
         let addrs = [v4(1), v6(1)];
         let started = tokio::time::Instant::now();
-        let winner = race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), {
-            let canceled = Arc::clone(&canceled);
-            move |addr| {
-                let guard = Guard(Arc::clone(&canceled));
-                async move {
-                    let _guard = guard;
-                    if addr.is_ipv4() {
-                        std::future::pending::<Result<SocketAddr, usize>>().await
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok(addr)
+        let winner =
+            race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), |_| false, {
+                let canceled = Arc::clone(&canceled);
+                move |addr| {
+                    let guard = Guard(Arc::clone(&canceled));
+                    async move {
+                        let _guard = guard;
+                        if addr.is_ipv4() {
+                            std::future::pending::<Result<SocketAddr, usize>>().await
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(addr)
+                        }
                     }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         assert_eq!(winner, Some(Ok(v6(1))));
         assert_eq!(started.elapsed(), Duration::from_millis(270));
         assert_eq!(canceled.load(Ordering::SeqCst), 2);
@@ -222,17 +226,18 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let addrs = [v4(1), v6(1)];
         let started = tokio::time::Instant::now();
-        let result = race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), {
-            let starts = Arc::clone(&starts);
-            move |addr| {
-                starts.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    Ok::<_, usize>(addr)
+        let result =
+            race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), |_| false, {
+                let starts = Arc::clone(&starts);
+                move |addr| {
+                    starts.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok::<_, usize>(addr)
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         assert_eq!(result, Some(Ok(v4(1))));
         assert_eq!(started.elapsed(), Duration::from_millis(20));
         assert_eq!(starts.load(Ordering::SeqCst), 1);
@@ -243,24 +248,25 @@ mod tests {
         let addrs = [v4(1), v4(2), v6(1)];
         let launches = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let started = tokio::time::Instant::now();
-        let result = race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), {
-            let launches = Arc::clone(&launches);
-            move |addr| {
-                launches.lock().push((addr, started.elapsed()));
-                async move {
-                    let delay = if addr == v4(1) {
-                        5
-                    } else if addr == v6(1) {
-                        10
-                    } else {
-                        1
-                    };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                    Err::<(), _>(addr)
+        let result =
+            race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(250), |_| false, {
+                let launches = Arc::clone(&launches);
+                move |addr| {
+                    launches.lock().push((addr, started.elapsed()));
+                    async move {
+                        let delay = if addr == v4(1) {
+                            5
+                        } else if addr == v6(1) {
+                            10
+                        } else {
+                            1
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        Err::<(), _>(addr)
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         assert_eq!(result, Some(Err(v6(1))));
         assert_eq!(
             *launches.lock(),
@@ -284,21 +290,22 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let addrs = [v4(1), v4(2), v6(1), v6(2)];
-        let result = race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(10), {
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            move |addr| {
-                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                peak.fetch_max(now, Ordering::SeqCst);
-                let guard = Active(Arc::clone(&active));
-                async move {
-                    let _guard = guard;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    Err::<(), _>(addr)
+        let result =
+            race_resolved_addrs_with_stagger(&addrs, Duration::from_millis(10), |_| false, {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                move |addr| {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    let guard = Active(Arc::clone(&active));
+                    async move {
+                        let _guard = guard;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err::<(), _>(addr)
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
         assert_eq!(result, Some(Err(v6(2))));
         assert_eq!(peak.load(Ordering::SeqCst), MAX_IN_FLIGHT);
         assert_eq!(active.load(Ordering::SeqCst), 0);
@@ -315,6 +322,7 @@ mod tests {
         let winner = race_resolved_addrs_with_stagger(
             &addrs,
             Duration::from_millis(20),
+            |_| false,
             move |addr| async move {
                 let stream = tokio::net::TcpStream::connect(addr).await?;
                 if addr == first_addr {

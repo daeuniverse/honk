@@ -892,3 +892,34 @@ async fn target_refusals_are_scoped_only_to_valid_connect_replies() {
 mod connect;
 mod datagram;
 mod shared_source;
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_physical_udp_relay() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::socks5::tests::network_policy_refuses_physical_udp_relay",
+    ) {
+        return;
+    }
+    let server =
+        run_udp_associate_test_server(socks5_udp_associate_reply("192.0.2.1:41".parse().unwrap()))
+            .await;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let err = Socks5Handler::udp_association(
+        &socks5_test_node(server.proxy_addr),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
