@@ -44,7 +44,7 @@ impl<'a> SourceBurst<'a> {
         cx: &mut Context<'_>,
         limit: usize,
     ) -> Poll<io::Result<Submitted>> {
-        // Retirement takes the view gate before source state. No guard escapes this syscall.
+        // Fence view retirement through submission, not reply admission on the shared source.
         let _view = endpoint.send_gate.lock();
         let state = self.view.owner.state.lock();
         if endpoint.dead.load(Ordering::Acquire)
@@ -56,6 +56,7 @@ impl<'a> SourceBurst<'a> {
                 "UDP source or view retired before batch send",
             )));
         }
+        drop(state);
         let now = queue_now();
         let mut data = [&[][..]; CAP];
         let mut bytes = 0;
@@ -187,5 +188,58 @@ impl<'a> SourceBurst<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::udp_endpoint::source_shared_tests::with_queued_source_packet;
+    use honk_outbound::proxy::DatagramSlot;
+
+    struct ReplyProbe<'a>(&'a SourceOwner);
+    impl NativeDatagrams for ReplyProbe<'_> {
+        fn poll_send(
+            &self,
+            _: &mut Context<'_>,
+            _: SocketAddr,
+            _: Option<&str>,
+            payloads: &[&[u8]],
+        ) -> Poll<io::Result<usize>> {
+            assert!(
+                self.0.state.try_lock().is_some(),
+                "batch send blocked reply admission"
+            );
+            assert_eq!(payloads, [b"queued".as_slice()]);
+            Poll::Ready(Ok(1))
+        }
+        fn receive_backlog(&self) -> bool {
+            unreachable!()
+        }
+        fn poll_recv(
+            &self,
+            _: &mut Context<'_>,
+            _: &mut [DatagramSlot],
+        ) -> Poll<io::Result<usize>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn native_send_leaves_reply_admission_unlocked() {
+        with_queued_source_packet(|endpoint, packet| {
+            let EndpointTransport::Source(view) = &endpoint.transport else {
+                panic!()
+            };
+            let io = ReplyProbe(&view.owner);
+            let mut batch = SourceBurst::new(endpoint, &io).unwrap();
+            batch.packets.push_back(packet);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                batch.submit(endpoint, &mut cx, CAP),
+                Poll::Ready(Ok(Submitted::Sent(1, _)))
+            ));
+        })
+        .await;
     }
 }

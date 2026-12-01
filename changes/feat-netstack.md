@@ -62,3 +62,4 @@ Added
 - Embed the engine without an HTTP listener. Manage and recover stored configurations while capture is off; stop and restart a bare TUN without closing the control plane.
 - Keep QUIC warm attribution while protected client setup is still in flight.
 - Fix musl datagram batch flags and Android IPv6 packet information; Android HTTPS downloads now use bundled roots without JNI initialization.
+- Keep shared UDP reply admission available during batch sends, reuse idle TCP buffers across size tiers, and report truncated Shadowsocks stream EOF without waiting for another wakeup.

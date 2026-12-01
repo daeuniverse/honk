@@ -324,18 +324,6 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                     }
                 }
             }
-            if filled == 0 && eof {
-                // EOF: a truncated tail (incomplete chunk or a decrypted
-                // length without its payload) is a stream error, not a
-                // clean close.
-                if this.carry > 0 || this.recv_pending_len.is_some() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "ss stream closed mid-chunk",
-                    )));
-                }
-                return Poll::Ready(Ok(()));
-            }
             let total = this.carry + filled;
             let tag_len = this.tag_len();
             let (out_len, rest) = decrypt_chunks_in_place(
@@ -357,6 +345,16 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             this.plain_end = out_len;
             this.carry = rest;
             if out_len == 0 {
+                if eof {
+                    return Poll::Ready(if rest != 0 || this.recv_pending_len.is_some() {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "ss stream closed mid-chunk",
+                        ))
+                    } else {
+                        Ok(())
+                    });
+                }
                 // Only an incomplete chunk so far: the socket poll above
                 // already registered the waker; it fires when more data
                 // arrives. (Waking ourselves here would busy-spin.)

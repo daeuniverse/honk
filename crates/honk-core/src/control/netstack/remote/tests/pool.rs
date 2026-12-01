@@ -273,9 +273,9 @@ fn mixed_size_cache_shares_one_ceiling_and_refunds_both_lists() {
         let large = pool.allocate_large().unwrap();
         let bulk = pool.allocate(true).unwrap();
         let extra = pool.allocate(true).unwrap();
-        pool.recycle(large);
         pool.recycle(bulk);
         pool.recycle(extra);
+        pool.recycle(large);
         assert_eq!(
             budget.used() - baseline,
             LARGE_CHUNK + BULK_CHUNK + 2 * size_of::<Chunk>()
@@ -287,6 +287,31 @@ fn mixed_size_cache_shares_one_ceiling_and_refunds_both_lists() {
         }
         assert_eq!(budget.used(), baseline);
     }
+    drop(pool);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn full_cache_reuses_a_returned_chunk_from_either_tier() {
+    let budget = MemoryBudget::new(16 * LARGE_CHUNK);
+    let pool = RemoteChunkPool::new(&budget, 1).unwrap();
+    let bulk =
+        std::array::from_fn::<_, { LARGE_CHUNK / BULK_CHUNK }, _>(|_| pool.allocate(true).unwrap());
+    for chunk in bulk {
+        pool.recycle(chunk);
+    }
+    assert_eq!(pool.free.lock().cached_bytes, pool.cap_bytes);
+    for size in [LARGE_CHUNK, BULK_CHUNK] {
+        let mut chunk = pool.cached_or_new(size).unwrap();
+        chunk.bytes[0] = 0x71;
+        pool.recycle(chunk);
+        assert_eq!(pool.free.lock().cached_bytes, size);
+        let reused = pool.cached_or_new(size).unwrap();
+        assert_eq!(reused.bytes[0], 0x71, "returned tier missed the cache");
+        assert_eq!(pool.free.lock().cached_bytes, 0);
+        pool.recycle(reused);
+    }
+    assert_eq!(pool.drains(), 0);
     drop(pool);
     assert_eq!(budget.used(), 0);
 }

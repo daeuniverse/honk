@@ -186,8 +186,25 @@ impl RemoteChunkPool {
         {
             return;
         }
+        let mut evicted = [const { None }; LARGE_CHUNK / BULK_CHUNK];
         let mut free = self.free.lock();
-        if !self.closed.load(Ordering::Acquire) && free.cached_bytes + size <= self.cap_bytes {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        for slot in &mut evicted {
+            if free.cached_bytes + size <= self.cap_bytes {
+                break;
+            }
+            let opposite = if size == LARGE_CHUNK {
+                &mut free.bulk
+            } else {
+                &mut free.large
+            };
+            let Some(old) = opposite.pop() else { break };
+            free.cached_bytes -= old.target();
+            *slot = Some(old);
+        }
+        if free.cached_bytes + size <= self.cap_bytes {
             chunk.len = 0;
             free.cached_bytes += size;
             if size == LARGE_CHUNK {
@@ -196,8 +213,9 @@ impl RemoteChunkPool {
                 free.bulk.push(chunk);
             }
         }
-        // When full or closed, release the lock before dropping the caller's chunk.
+        // Returning budget credit and freeing buffers must not stall another flow under the lock.
         drop(free);
+        drop(evicted);
     }
 }
 

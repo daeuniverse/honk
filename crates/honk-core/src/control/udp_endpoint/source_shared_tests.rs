@@ -499,6 +499,15 @@ impl Fixture {
     }
 }
 
+pub(super) async fn with_queued_source_packet(check: impl FnOnce(&UdpEndpoint, QueuedDatagram)) {
+    let f = Fixture::new(false, 4).await;
+    let view = f.flow(0, b"first").await;
+    let mut lease = f.reserve(f.client(), f.target(1), b"queued");
+    check(&view, lease.take_first().unwrap());
+    drop((lease, view));
+    f.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_deadlines_are_local_to_each_source_view() {
     let f = Fixture::new(false, 4).await;

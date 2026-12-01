@@ -18,6 +18,25 @@ use tokio::net::TcpStream;
 
 const EINPROGRESS: i32 = libc::EINPROGRESS;
 
+#[inline]
+pub(crate) fn retry_interrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Retry only a syscall that committed nothing; even a short positive prefix is final.
+#[inline]
+pub fn datagram_syscall(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+    retry_interrupted(|| match call() {
+        n if n < 0 => Err(io::Error::last_os_error()),
+        n => Ok(n as usize),
+    })
+}
+
 /// A failed TCP connect to the proxy endpoint, before any proxy handshake.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

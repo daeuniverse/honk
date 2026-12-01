@@ -3,6 +3,7 @@
 use super::DatagramSlot;
 #[cfg(target_os = "linux")]
 use super::MAX_NATIVE_DATAGRAMS as CAP;
+use crate::util::retry_interrupted;
 use socket2::{MaybeUninitSlice, SockRef};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -35,22 +36,23 @@ pub(super) fn send<'a, const N: usize>(
             msg.msg_hdr.msg_iovlen = N as _;
         }
         // SAFETY: socket, descriptors and all borrowed parts stay live through the syscall.
-        let n = unsafe {
+        let n = crate::util::datagram_syscall(|| unsafe {
             libc::sendmmsg(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 len as _,
                 (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as _,
-            )
-        };
-        return match n {
-            -1 => Err(io::Error::last_os_error()),
-            0 => Err(io::ErrorKind::WriteZero.into()),
-            n => Ok(n as usize),
+            ) as isize
+        })?;
+        return if n == 0 {
+            Err(io::ErrorKind::WriteZero.into())
+        } else {
+            Ok(n)
         };
     }
     let iov = parts(0).map(IoSlice::new);
-    if SockRef::from(socket).send_vectored(&iov)? != iov.iter().map(|p| p.len()).sum::<usize>() {
+    let sent = retry_interrupted(|| SockRef::from(socket).send_vectored(&iov))?;
+    if sent != iov.iter().map(|p| p.len()).sum::<usize>() {
         return Err(io::Error::other("short UDP datagram send"));
     }
     Ok(1)
@@ -59,8 +61,8 @@ pub(super) fn send<'a, const N: usize>(
 pub(super) fn recv_one(socket: &UdpSocket, wire: &mut [u8]) -> io::Result<Option<usize>> {
     let mut buf = ReadBuf::new(wire);
     // SAFETY: recv_vectored writes only initialized bytes and cannot uninitialize the slot.
-    let dst = MaybeUninitSlice::new(unsafe { buf.unfilled_mut() });
-    let (n, flags) = SockRef::from(socket).recv_vectored(&mut [dst])?;
+    let mut dst = [MaybeUninitSlice::new(unsafe { buf.unfilled_mut() })];
+    let (n, flags) = retry_interrupted(|| SockRef::from(socket).recv_vectored(&mut dst))?;
     Ok((!flags.is_truncated()).then_some(n))
 }
 
@@ -88,29 +90,26 @@ pub(super) fn receive(
             msg.msg_hdr.msg_iovlen = 1;
         }
         // SAFETY: all pointers remain valid until recvmmsg returns; no timeout or control buffers.
-        let n = unsafe {
+        let n = crate::util::datagram_syscall(|| unsafe {
             libc::recvmmsg(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 len as _,
                 libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
+            ) as isize
+        })?;
         if n == 0 {
             return Err(io::Error::other("empty nonblocking recvmmsg result"));
         }
-        for (slot, msg) in slots.iter_mut().zip(&msgs[..n as usize]) {
+        for (slot, msg) in slots.iter_mut().zip(&msgs[..n]) {
             slot.packet = if msg.msg_hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
                 Ok(None)
             } else {
                 decode(&mut slot.wire[..msg.msg_len as usize])
             };
         }
-        return Ok(n as usize);
+        return Ok(n);
     }
     let slot = &mut slots[0];
     slot.packet = match recv_one(socket, &mut slot.wire)? {

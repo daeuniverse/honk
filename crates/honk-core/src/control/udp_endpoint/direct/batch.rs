@@ -1,5 +1,6 @@
 //! Pointer-bearing descriptors exist only during the synchronous syscall. They never move with a flow.
 use super::{BUFFERS, Buffer, TURN};
+use honk_outbound::util::datagram_syscall;
 use socket2::{SockAddr, SockAddrStorage};
 use std::io;
 use std::net::UdpSocket;
@@ -32,18 +33,14 @@ pub(in crate::control::udp_endpoint) fn send(
         msg.msg_hdr.msg_iovlen = 1;
     }
     // SAFETY: the FD, target and immutable datagrams outlive all descriptors and this call.
-    let n = unsafe {
+    let n = datagram_syscall(|| unsafe {
         libc::sendmmsg(
             socket.as_raw_fd(),
             msgs.as_mut_ptr(),
             payloads.len() as _,
             libc::MSG_DONTWAIT as _,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let n = n as usize;
+        ) as isize
+    })?;
     if n == 0 {
         return Err(io::ErrorKind::WriteZero.into());
     }
@@ -89,19 +86,15 @@ pub(in crate::control::udp_endpoint) fn receive(
         msg.msg_hdr.msg_controllen = buf.control.bytes.len() as _;
     }
     // SAFETY: all output ranges are disjoint and fully writable for their stated extents.
-    let n = unsafe {
+    let n = datagram_syscall(|| unsafe {
         libc::recvmmsg(
             socket.as_raw_fd(),
             msgs.as_mut_ptr(),
             buffers.len() as _,
             libc::MSG_DONTWAIT as _,
             std::ptr::null_mut(),
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let n = n as usize;
+        ) as isize
+    })?;
     if n == 0 {
         return Err(io::Error::other("empty nonblocking recvmmsg result"));
     }

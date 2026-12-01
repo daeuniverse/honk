@@ -73,6 +73,19 @@ async fn caller_carry_is_copied_once_across_pending_reads() {
 }
 
 #[tokio::test]
+async fn truncated_tail_and_eof_in_one_read_turn_report_unexpected_eof() {
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let (io, mut peer) = tokio::io::duplex(64);
+    let transport: Box<dyn AsyncReadWrite> = Box::new(io);
+    let mut stream = SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+    peer.write_all(&[1, 2]).await.unwrap();
+    drop(peer);
+    let mut byte = [0];
+    let read = futures_util::poll!(std::pin::pin!(stream.read(&mut byte)));
+    assert!(matches!(read, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::UnexpectedEof));
+}
+
+#[tokio::test]
 async fn authenticated_stream_corruption_is_a_node_failure() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())

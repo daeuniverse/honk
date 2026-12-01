@@ -107,23 +107,21 @@ pub(in crate::control::udp_endpoint) fn send(
                 (*h).cmsg_type = libc::UDP_SEGMENT;
                 (*h).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as _) as _;
                 libc::CMSG_DATA(h).cast::<u16>().write_unaligned(stride);
-                libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT)
+                datagram_syscall(|| libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT))
             };
-            if rc >= 0 {
-                return if rc as usize == bytes {
-                    Ok(n)
-                } else {
-                    Err(io::Error::other("short UDP_SEGMENT submission"))
-                };
+            match rc {
+                Ok(sent) if sent == bytes => return Ok(n),
+                Ok(_) => return Err(io::Error::other("short UDP_SEGMENT submission")),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
+                    ) =>
+                {
+                    *enabled = false
+                }
+                Err(e) => return Err(e),
             }
-            let e = io::Error::last_os_error();
-            if !matches!(
-                e.raw_os_error(),
-                Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
-            ) {
-                return Err(e);
-            }
-            *enabled = false;
         }
     }
     super::send(socket, target, payloads)
