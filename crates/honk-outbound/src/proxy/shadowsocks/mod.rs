@@ -820,6 +820,9 @@ pub(crate) fn seal_chunks_into(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! { static CARRY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Batched chunk-decrypting reader: reads whatever is available into
 /// `buf`, decrypts complete chunks in place, and compacts plaintext at the
 /// front; returns `(plaintext_len, carry)` — the first `plaintext_len`
@@ -837,6 +840,25 @@ pub(crate) fn decrypt_chunks_in_place(
     total: usize,
     tag_len: usize,
 ) -> anyhow::Result<(usize, usize)> {
+    let (plain, carry) = decrypt_batch(cipher, nonce, pending_len, &mut buf[..total], tag_len)?;
+    let pos = total - carry;
+    if carry > 0 && pos != plain {
+        buf.copy_within(pos..total, plain);
+        #[cfg(test)]
+        CARRY_BYTES.set(CARRY_BYTES.get() + carry);
+    }
+    Ok((plain, carry))
+}
+
+// Leave the incomplete tail in place: only the caller knows its next destination.
+fn decrypt_batch(
+    cipher: &AeadCipher,
+    nonce: &mut [u8],
+    pending_len: &mut Option<u16>,
+    buf: &mut [u8],
+    tag_len: usize,
+) -> anyhow::Result<(usize, usize)> {
+    let total = buf.len();
     let len_field = 2 + tag_len;
     let mut pos = 0;
     let mut out_len = 0;
@@ -871,12 +893,7 @@ pub(crate) fn decrypt_chunks_in_place(
         out_len += len;
         pos = chunk_end;
     }
-    // Move the unparsed remainder behind the plaintext.
-    let carry = total - pos;
-    if carry > 0 && pos != out_len {
-        buf.copy_within(pos..total, out_len);
-    }
-    Ok((out_len, carry))
+    Ok((out_len, total - pos))
 }
 
 /// Derive a per-session subkey with HKDF-SHA1.

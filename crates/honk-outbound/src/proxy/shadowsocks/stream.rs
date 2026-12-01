@@ -260,12 +260,11 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                     Poll::Pending => return Poll::Pending,
                 }
             };
-            let (out_len, rest) = decrypt_chunks_in_place(
+            let (out_len, rest) = super::decrypt_batch(
                 this.recv_cipher.as_ref().expect("prologue completed"),
                 &mut this.recv_nonce,
                 &mut this.recv_pending_len,
                 &mut out.initialize_unfilled()[..n],
-                n,
                 tag_len,
             )
             .map_err(|e| {
@@ -275,13 +274,11 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                 // Clean EOF (the fast path runs only with an empty carry).
                 return Poll::Ready(Ok(()));
             }
-            // Plaintext is compacted at the front of the caller's buffer
-            // and the incomplete tail sits right behind it
-            // (decrypt_chunks_in_place already moved it): hand the tail to
-            // the staging buffer as carry.
             if rest > 0 {
                 let buf = out.initialize_unfilled();
-                this.recv_buf[..rest].copy_from_slice(&buf[out_len..out_len + rest]);
+                this.recv_buf[..rest].copy_from_slice(&buf[n - rest..n]);
+                #[cfg(test)]
+                super::CARRY_BYTES.set(super::CARRY_BYTES.get() + rest);
                 this.carry = rest;
             }
             if out_len > 0 {

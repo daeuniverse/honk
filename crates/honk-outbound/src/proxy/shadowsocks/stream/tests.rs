@@ -32,6 +32,47 @@ fn legacy_stream(
 }
 
 #[tokio::test]
+async fn caller_carry_is_copied_once_across_pending_reads() {
+    let mut copies = Vec::new();
+    for (r, truncate) in [(0, false), (3, false), (20, false), (3, true), (20, true)] {
+        let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+        let (io, mut peer) = tokio::io::duplex(256);
+        let transport: Box<dyn AsyncReadWrite> = Box::new(io);
+        let mut stream = SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+        let (a, b) = (b"first", b"second");
+        let mut nonce = [0; 12];
+        let (mut prefix, mut next) = (Vec::new(), Vec::new());
+        seal_chunks_into(&cipher(), &mut nonce, a, &mut prefix).unwrap();
+        seal_chunks_into(&cipher(), &mut nonce, b, &mut next).unwrap();
+        prefix.extend_from_slice(&next[..r]);
+        peer.write_all(&prefix).await.unwrap();
+        let mut out = [0; 128];
+        super::super::CARRY_BYTES.set(0);
+        let n = stream.read(&mut out).await.unwrap();
+        assert_eq!(&out[..n], a);
+        copies.push(super::super::CARRY_BYTES.get());
+        assert_eq!(stream.recv_pending_len, (r >= 18).then_some(b.len() as u16));
+        assert_eq!(stream.recv_nonce[0], 2 + u8::from(r >= 18));
+        assert!(futures_util::poll!(std::pin::pin!(stream.read(&mut out))).is_pending());
+        if truncate {
+            drop(peer);
+            assert_eq!(
+                stream.read(&mut out).await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        } else {
+            peer.write_all(&next[r..]).await.unwrap();
+            let n = stream.read(&mut out).await.unwrap();
+            assert_eq!(&out[..n], b);
+            assert_eq!(&stream.recv_nonce[..], &nonce);
+            drop(peer);
+            assert_eq!(stream.read(&mut out).await.unwrap(), 0);
+        }
+    }
+    assert_eq!(copies, [0, 3, 20, 3, 20], "caller carry bytes copied");
+}
+
+#[tokio::test]
 async fn authenticated_stream_corruption_is_a_node_failure() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())
