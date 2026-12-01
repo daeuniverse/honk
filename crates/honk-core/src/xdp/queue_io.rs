@@ -267,11 +267,7 @@ impl Runtime {
         let mut now = Instant::now();
         if !self.closing {
             if !self.admission.load(Ordering::Acquire) {
-                if let Some(error) = self
-                    .gateway
-                    .as_deref()
-                    .and_then(GatewayPublisher::capture_error)
-                {
+                if let Some(error) = self.gateway.capture_error() {
                     return Poll::Ready(Err(error.into()));
                 }
                 return Poll::Ready(Err(anyhow::anyhow!("XDP publication admission closed")));
@@ -285,14 +281,10 @@ impl Runtime {
                 || readable;
             if readable || (!self.devices.is_empty() && now >= self.link_check_at) {
                 let event = if readable {
-                    current_topology(
-                        &mut self.topology,
-                        self.gateway.as_deref(),
-                        &self.devices,
-                        &mut self.topology_lost,
-                    )
+                    current_topology(&mut self.topology, &self.gateway, &mut self.topology_lost)
                 } else {
-                    verify_link_fds(self.gateway.as_deref(), &self.devices)
+                    self.gateway
+                        .verify_link_fds()
                         .map(|()| TopologyEvent::Quiet)
                 };
                 match event {

@@ -242,7 +242,7 @@ pub(super) async fn prepare(
     }
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let dns_projection = datapath.effective_dns_projection();
-    let mut zones = if gateway_enabled {
+    let zones = if gateway_enabled {
         match ZoneAdmission::read(&budget, dns_projection) {
             Ok(zones) => Some(zones),
             Err(error) => {
@@ -441,6 +441,7 @@ pub(super) async fn prepare(
     let plan_memory = plan_memory.context("capture plan budget was not checked")?;
     let memory = memory.context("capture metadata budget was not checked")?;
     let (workers, inboxes) = workers.context("capture workers were not checked")?;
+    let mut zones = zones.context("gateway zones were not checked")?;
     let realm_keys = plan.realm_keys();
     let mut placements = worker::Placements::new(realm_keys.len(), &budget)?;
     let (namespace, links) = fib?;
@@ -532,9 +533,7 @@ pub(super) async fn prepare(
     let local_memory = budget
         .reserve(honk_xsk::kernel_memory_bytes(maps.local_map_fd()?.as_fd())?)
         .context("gateway local map memory capacity")?;
-    if let Some(zones) = &mut zones {
-        zones.revalidate(&budget)?;
-    }
+    zones.revalidate(&budget)?;
     let dns_bind = if has_host {
         PacketEndpoints::prepare_dns_bind(config)?
     } else {
@@ -816,7 +815,7 @@ pub(super) async fn prepare(
                 Arc::clone(&diagnostics),
                 Arc::clone(&admission),
                 &budget,
-                zones.as_ref().is_some_and(ZoneAdmission::notrack_seen),
+                zones.notrack_seen(),
             );
             let mut publisher = GatewayPublisher::new(
                 (policy, policy_memory),
@@ -855,11 +854,11 @@ pub(super) async fn prepare(
         topology,
         capture_plan: plan,
         plan_memory,
-        gateway: Some(gateway),
-        gateway_maps: Some(maps),
+        gateway,
+        gateway_maps: maps,
         zones,
         local_addresses,
-        local_memory: Some(local_memory),
+        local_memory,
         kernel_memory,
         realm_scopes,
         auxiliary,

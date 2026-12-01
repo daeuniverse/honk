@@ -286,9 +286,9 @@ struct Runtime {
     link_check_at: Instant,
     capture_plan: Option<CapturePlan>,
     capture_plan_memory: Option<MemoryReservation>,
-    gateway: Option<Arc<GatewayPublisher>>,
-    gateway_maps: Option<Arc<honk_xsk::GatewayMaps>>,
-    zones: Option<ZoneAdmission>,
+    gateway: Arc<GatewayPublisher>,
+    gateway_maps: Arc<honk_xsk::GatewayMaps>,
+    zones: ZoneAdmission,
     links: AddressObserver,
     local_addresses: Vec<LocalAddressKey>,
     local_memory: Option<MemoryReservation>,
@@ -431,9 +431,7 @@ impl Runtime {
             AddressState::Synchronizing => self.links.synchronize()?,
             AddressState::Ready => {}
         }
-        let Some(maps) = &self.gateway_maps else {
-            return Ok(());
-        };
+        let maps = &self.gateway_maps;
         let mut addresses: Vec<_> = self
             .links
             .local_addresses()
@@ -455,23 +453,16 @@ impl Runtime {
     }
 
     fn revalidate_gateway_zones(&mut self) -> io::Result<()> {
-        let Some(zones) = &mut self.zones else {
-            return Ok(());
-        };
-        let result = zones.revalidate(&self.polling_budget);
+        let result = self.zones.revalidate(&self.polling_budget);
         // A notification can supply evidence before a hard inventory failure.
-        if zones.notrack_seen()
-            && let Some(publisher) = &self.gateway
-        {
-            publisher.latch_notrack();
+        if self.zones.notrack_seen() {
+            self.gateway.latch_notrack();
         }
         result
     }
 
     fn maintain_gateway(&mut self, now: Instant) -> anyhow::Result<()> {
-        if self.gateway_maps.is_none()
-            || now.duration_since(self.gateway_maintenance_checked) < Duration::from_secs(1)
-        {
+        if now.duration_since(self.gateway_maintenance_checked) < Duration::from_secs(1) {
             return Ok(());
         }
         self.revalidate_gateway_zones()?;
@@ -487,26 +478,20 @@ impl Runtime {
             .checked_mul(1_000_000_000)
             .and_then(|seconds| seconds.checked_add(clock.tv_nsec as u64))
             .context("MONOTONIC clock overflow")?;
-        if let Some(maps) = &self.gateway_maps {
-            ensure!(
-                maps.lookup_errors()? == 0,
-                "conntrack lookup contract failure"
-            );
-        }
-        if let Some(publisher) = &self.gateway {
-            let scopes = &self.realm_scopes;
-            let endpoints = &self.endpoints;
-            publisher.maintain_holds(&mut self.hold_collector, now_ns, &mut |key| {
+        ensure!(
+            self.gateway_maps.lookup_errors()? == 0,
+            "conntrack lookup contract failure"
+        );
+        let scopes = &self.realm_scopes;
+        let endpoints = &self.endpoints;
+        self.gateway
+            .maintain_holds(&mut self.hold_collector, now_ns, &mut |key| {
                 let Some(&scope) = scopes.get(&key.realm_id) else {
                     return true;
                 };
                 let source = IpAddr::V6(key.src.into()).to_canonical();
                 #[cfg(feature = "packet-ebpf")]
-                if self
-                    .gateway_maps
-                    .as_ref()
-                    .is_some_and(|m| m.host_realms().contains(&key.realm_id))
-                {
+                if self.gateway_maps.host_realms().contains(&key.realm_id) {
                     return endpoints.retains_host_flow(
                         scope,
                         (source, u16::from_be(key.sport)).into(),
@@ -520,7 +505,6 @@ impl Runtime {
                 }
                 endpoints.retains_source(scope, source)
             })?;
-        }
         self.gateway_maintenance_checked = now;
         Ok(())
     }
@@ -580,9 +564,7 @@ impl Runtime {
         }
         let deadline = Instant::now() + DETACH_BUDGET;
         self.workers.begin_close();
-        if let Some(publisher) = &self.gateway {
-            publisher.stop_dns();
-        }
+        self.gateway.stop_dns();
         if self.topology_lost {
             for device in &mut self.devices {
                 device.vlan_offload.abandon();
@@ -595,13 +577,11 @@ impl Runtime {
         self.context_recheck = false;
         self.polling.leave("closing");
         let mut failure: Option<anyhow::Error> = None;
-        if let Some(gateway) = &self.gateway
-            && !self.topology_lost
-        {
+        if !self.topology_lost {
             let unregister = async {
                 backend.write().await.install_gateway(None)?;
                 loop {
-                    match gateway.verify_attachments() {
+                    match self.gateway.verify_attachments() {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             tokio::time::sleep(Duration::from_millis(1)).await;
                         }
@@ -657,9 +637,7 @@ impl Runtime {
         if failure.is_some() {
             self.workers.close();
         }
-        if let Some(gateway) = &self.gateway {
-            fold_capture_result(&mut failure, gateway.detach_all().map_err(Into::into));
-        }
+        fold_capture_result(&mut failure, self.gateway.detach_all().map_err(Into::into));
         for device in self.devices.iter_mut().rev() {
             if let Some(link) = device.attachment.take() {
                 fold_capture_result(&mut failure, link.detach().map_err(Into::into));
@@ -734,7 +712,7 @@ impl Runtime {
         if !self.closing && !self.devices.is_empty() {
             include(self.link_check_at);
         }
-        if !self.closing && self.gateway_maps.is_some() {
+        if !self.closing {
             include(self.gateway_maintenance_checked + Duration::from_secs(1));
         }
         for realm in &self.realms {
@@ -764,9 +742,7 @@ impl Drop for Runtime {
         self.workers.close();
         *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
         self.diagnostics.lifecycle(Lifecycle::FailedRetained);
-        if let Some(gateway) = &self.gateway {
-            let _ = gateway.detach_all();
-        }
+        let _ = self.gateway.detach_all();
         for device in &mut self.devices {
             device.vlan_offload.abandon();
             device.attachment.take();
@@ -796,7 +772,7 @@ impl Device {
 
     fn publish_programs(
         &mut self,
-        publisher: Option<&GatewayPublisher>,
+        publisher: &GatewayPublisher,
         ipv4_broadcasts: &[std::net::Ipv4Addr],
     ) -> anyhow::Result<u32> {
         let programs = self.unpublished_programs()?;
@@ -806,30 +782,28 @@ impl Device {
             .context("XDP link already detached")?
             .replace(programs.discover_fd(), programs.data_fd())?;
         self.active = true;
-        if let Some(publisher) = publisher {
-            let queues = self
-                .info
-                .queues
-                .last()
-                .copied()
-                .context("XDP queues vanished")?
-                .checked_add(1)
-                .context("XDP queue overflow")?;
-            publisher.register(
-                self.info.ifindex,
-                self.attachment
-                    .take()
-                    .context("XDP link already detached")?,
-                self.programs
-                    .take()
-                    .context("XDP program generation already transferred")?,
-                GatewayReload {
-                    capture: self.capture.clone(),
-                    queues,
-                    ipv4_broadcasts: ipv4_broadcasts.to_vec(),
-                },
-            )?;
-        }
+        let queues = self
+            .info
+            .queues
+            .last()
+            .copied()
+            .context("XDP queues vanished")?
+            .checked_add(1)
+            .context("XDP queue overflow")?;
+        publisher.register(
+            self.info.ifindex,
+            self.attachment
+                .take()
+                .context("XDP link already detached")?,
+            self.programs
+                .take()
+                .context("XDP program generation already transferred")?,
+            GatewayReload {
+                capture: self.capture.clone(),
+                queues,
+                ipv4_broadcasts: ipv4_broadcasts.to_vec(),
+            },
+        )?;
         Ok(id)
     }
 
@@ -848,41 +822,17 @@ impl Device {
     }
 }
 
-fn verify_link_fds(gateway: Option<&GatewayPublisher>, devices: &[Device]) -> io::Result<()> {
-    if let Some(gateway) = gateway {
-        return gateway.verify_link_fds();
-    }
-    for device in devices {
-        let (link, program) = device.owned_link()?;
-        link.verify_fd(program)?;
-    }
-    Ok(())
-}
-
 fn current_topology(
     topology: &mut CaptureIo<CaptureTopology>,
-    gateway: Option<&GatewayPublisher>,
-    devices: &[Device],
+    gateway: &GatewayPublisher,
     lost: &mut bool,
 ) -> io::Result<TopologyEvent> {
-    let result = (|| {
-        if let Some(gateway) = gateway {
-            return gateway.validate_programs(|programs| {
-                for &(ifindex, program) in programs {
-                    topology.get_mut().expect_program(ifindex, program);
-                }
-                topology.get_mut().check()
-            });
-        }
-        for device in devices {
-            let (link, program) = device.owned_link()?;
-            link.verify(program)?;
-            topology
-                .get_mut()
-                .expect_program(device.info.ifindex, program);
+    let result = gateway.validate_programs(|programs| {
+        for &(ifindex, program) in programs {
+            topology.get_mut().expect_program(ifindex, program);
         }
         topology.get_mut().check()
-    })();
+    });
     if result.is_err() {
         *lost = true;
     }
@@ -1162,7 +1112,7 @@ async fn run_capture(
         zones,
         links,
         local_addresses,
-        local_memory,
+        local_memory: Some(local_memory),
         _kernel_memory: kernel_memory,
         realm_scopes,
         hold_collector: HoldCollector,
@@ -1259,7 +1209,7 @@ async fn run_capture(
             let epoll = runtime.register_worker_epoll()?;
             for device in &mut runtime.devices {
                 let id = device.publish_programs(
-                    runtime.gateway.as_deref(),
+                    &runtime.gateway,
                     runtime.topology.get_ref().ipv4_broadcasts(),
                 )?;
                 runtime
@@ -1267,7 +1217,8 @@ async fn run_capture(
                     .get_mut()
                     .expect_program(device.info.ifindex, id);
             }
-            if let Some(publisher) = &runtime.gateway {
+            {
+                let publisher = &runtime.gateway;
                 let mut backend = backend.write().await;
                 let plan = active_routing_plan.read().plan.clone();
                 publisher.prepare_start(&plan)?;
@@ -1276,8 +1227,7 @@ async fn run_capture(
             }
             current_topology(
                 &mut runtime.topology,
-                runtime.gateway.as_deref(),
-                &runtime.devices,
+                &runtime.gateway,
                 &mut runtime.topology_lost,
             )?;
             runtime.rebuild_polling_context();
@@ -1308,16 +1258,14 @@ async fn run_capture(
                         .widen_startup_output(base_bulk_frames);
                 }
             }
-            if let Some(publisher) = &runtime.gateway {
+            {
                 let mut backend = backend.write().await;
                 runtime.activate_capture(&shutdown, direct)?;
                 backend.activate_gateway_start(
-                    publisher,
+                    &runtime.gateway,
                     active_routing_plan.read().plan.fingerprint,
                     diagnostics_generation.read().generation,
                 )?;
-            } else {
-                runtime.activate_capture(&shutdown, direct)?;
             }
             runtime.activate_auxiliary(aux_startup, &shutdown).await?;
             Ok(Some(epoll))
@@ -1404,7 +1352,7 @@ async fn run_capture(
     if let Some(tasks) = workers.auxiliary.get() {
         fold_capture_result(&mut failure, tasks.join().await);
     }
-    // An endpoint join cannot release Core TX leases; drain those same descriptor owners too.
+    // Joining endpoints does not return descriptor ownership; only real CQ completions do.
     if let Err(error) = drain_transmit(
         || runtime.complete_physical_tx(None),
         close_started,
@@ -1470,11 +1418,11 @@ struct PreparedRuntime {
     topology: CaptureIo<CaptureTopology>,
     capture_plan: CapturePlan,
     plan_memory: MemoryReservation,
-    gateway: Option<Arc<GatewayPublisher>>,
-    gateway_maps: Option<Arc<honk_xsk::GatewayMaps>>,
-    zones: Option<ZoneAdmission>,
+    gateway: Arc<GatewayPublisher>,
+    gateway_maps: Arc<honk_xsk::GatewayMaps>,
+    zones: ZoneAdmission,
     local_addresses: Vec<LocalAddressKey>,
-    local_memory: Option<MemoryReservation>,
+    local_memory: MemoryReservation,
     kernel_memory: Vec<MemoryReservation>,
     realm_scopes: std::collections::HashMap<u32, ScopeId>,
     auxiliary: Vec<tcx_aux::PreparedAux>,

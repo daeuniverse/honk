@@ -112,12 +112,7 @@ impl Runtime {
     }
 
     pub(in crate::xdp) fn refresh_polling_context(&mut self) {
-        if self.devices.is_empty()
-            || self
-                .gateway_maps
-                .as_ref()
-                .is_some_and(|maps| !maps.host_realms().is_empty())
-        {
+        if self.devices.is_empty() || !self.gateway_maps.host_realms().is_empty() {
             self.polling_affinity = None;
             self.workers.polling_context(0, Err("context_unavailable"));
             self.polling.context(Err("context_unavailable"));
@@ -255,12 +250,7 @@ impl Runtime {
         interval: &BusyInterval,
         shutdown: &ShutdownIntent,
     ) -> Result<(), &'static str> {
-        if self.devices.is_empty()
-            || self
-                .gateway_maps
-                .as_ref()
-                .is_some_and(|maps| !maps.host_realms().is_empty())
-        {
+        if self.devices.is_empty() || !self.gateway_maps.host_realms().is_empty() {
             return Err("context_unavailable");
         }
         let deadline = self.next_deadline(Instant::now());

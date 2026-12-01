@@ -972,7 +972,7 @@ async fn serve(
                             proto: wire::PROTO_TCP,
                             reserved: [0; 3],
                         };
-                        let maps = runtime.gateway_maps.as_ref().context("B gateway hold map")?;
+                        let maps = &runtime.gateway_maps;
                         ensure!(maps.lookup_hold(&key)?.is_some(), "missing live B TCP hold: {client} -> {target}");
                         Ok(!runtime.endpoints.retains(realm.driver.scope(), client.into(), target.into(), wire::PROTO_TCP))
                     })();

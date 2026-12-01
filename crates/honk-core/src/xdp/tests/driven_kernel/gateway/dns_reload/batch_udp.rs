@@ -133,11 +133,7 @@ async fn quota(fixture: &mut Fixture, attached: &Attached, lan: u32) -> anyhow::
     let (_, control) = attached.arbitration.context("attached LAN arbitration")?;
     let control = Array::<_, [u64; 8]>::try_from(Map::Array(MapData::from_id(control)?))?;
     let pending = || -> anyhow::Result<u64> { Ok(control.get(&0, 0)?[0]) };
-    let maps = fixture
-        .runtime
-        .gateway_maps
-        .clone()
-        .context("gateway maps")?;
+    let maps = fixture.runtime.gateway_maps.clone();
     let native = maps.reason_count(GatewayReason::PassDnsD1)?;
     let capped = maps.reason_count(GatewayReason::DnsNativePendingCapped)?;
     let overflow = GatewayKey {
@@ -159,11 +155,7 @@ async fn quota(fixture: &mut Fixture, attached: &Attached, lan: u32) -> anyhow::
     let bank = attached.bank.context("attached LAN DNS bank")?;
     let epoch = bank.epoch(lan)?;
     ensure!(epoch != 0, "LAN DNS epoch is closed");
-    let publisher = fixture
-        .runtime
-        .gateway
-        .as_ref()
-        .context("gateway publisher")?;
+    let publisher = &fixture.runtime.gateway;
     let probe = publisher.unbound_quota_programs(ifindex, live)?;
     let unbound = probe.0.data_prog_id();
     ensure!(
@@ -245,11 +237,7 @@ async fn observation(at_capacity: bool) -> anyhow::Result<()> {
         if at_capacity {
             quota(&mut fixture, &attached, lan).await?;
         } else {
-            let maps = fixture
-                .runtime
-                .gateway_maps
-                .clone()
-                .context("gateway maps")?;
+            let maps = &fixture.runtime.gateway_maps;
             let native = maps.reason_count(GatewayReason::PassDnsD1)?;
             batch(&attached)?;
             ensure!(

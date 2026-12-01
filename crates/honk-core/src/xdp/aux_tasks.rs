@@ -113,7 +113,6 @@ impl Runtime {
             .auxiliary
             .get()
             .expect("funded auxiliary tasks");
-        let gateway = self.gateway.as_ref().expect("auxiliary gateway publisher");
         let mut jobs = tasks.jobs.try_lock().expect("exclusive auxiliary startup");
         for aux in prepared {
             let i = drivers
@@ -126,7 +125,7 @@ impl Runtime {
                 aux,
                 driver: drivers.swap_remove(i),
                 endpoints: self.endpoints.clone(),
-                gateway: Arc::clone(gateway),
+                gateway: Arc::clone(&self.gateway),
                 admission: Arc::clone(&self.admission),
                 shutdown: Arc::clone(&tasks.shutdown),
                 activate,
@@ -174,7 +173,6 @@ impl Runtime {
                 result = &mut ready => { result?; break; }
                 result = poll_fn(|cx| self.poll_service(cx, shutdown, timer.as_mut(), changed.as_mut())) => {
                     result?;
-                    // Auxiliary capture is Endpoint-only; no pending Core reader needs discarding.
                     self.policy_recheck = false;
                     tokio::task::yield_now().await;
                 }

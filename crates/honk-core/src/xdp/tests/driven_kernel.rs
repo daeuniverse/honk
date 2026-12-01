@@ -389,7 +389,7 @@ async fn start_runtime(
         zones,
         links,
         local_addresses,
-        local_memory,
+        local_memory: Some(local_memory),
         _kernel_memory: kernel_memory,
         realm_scopes,
         hold_collector: HoldCollector,
@@ -460,7 +460,7 @@ async fn start_runtime(
     .await?;
     for device in &mut runtime.devices {
         let id = device.publish_programs(
-            runtime.gateway.as_deref(),
+            &runtime.gateway,
             runtime.topology.get_ref().ipv4_broadcasts(),
         )?;
         std::fs::write(
@@ -471,15 +471,8 @@ async fn start_runtime(
     let topology = runtime.admit_final_topology()?;
     ensure!(topology.ipv4_broadcasts() == runtime.topology.get_ref().ipv4_broadcasts());
     runtime.topology = CapturePoll::Driven.wrap(topology)?;
-    if runtime.gateway.is_none() {
-        for device in &runtime.devices {
-            runtime.topology.get_mut().expect_program(
-                device.info.ifindex,
-                device.unpublished_programs()?.data_prog_id(),
-            );
-        }
-    }
-    if !defer_gateway && let Some(publisher) = &runtime.gateway {
+    if !defer_gateway {
+        let publisher = &runtime.gateway;
         let mut backend = backend.write().await;
         let plan = active_plan.read().plan.clone();
         publisher.prepare_start(&plan)?;
@@ -506,8 +499,7 @@ async fn start_runtime(
     }
     current_topology(
         &mut runtime.topology,
-        runtime.gateway.as_deref(),
-        &runtime.devices,
+        &runtime.gateway,
         &mut runtime.topology_lost,
     )?;
     runtime.capture_plan.take();
@@ -528,7 +520,8 @@ async fn start_runtime(
         .datapath
         .as_ref()
         .and_then(|datapath| datapath.direct);
-    if let Some(publisher) = &runtime.gateway {
+    {
+        let publisher = &runtime.gateway;
         let mut backend = backend.write().await;
         runtime.activate_capture(&shutdown, direct)?;
         backend.activate_gateway_start(
@@ -551,8 +544,6 @@ async fn start_runtime(
             }
             Ok(())
         })?;
-    } else {
-        runtime.activate_capture(&shutdown, direct)?;
     }
     runtime.activate_auxiliary(aux_startup, &shutdown).await?;
     runtime.diagnostics.lifecycle(Lifecycle::Active);

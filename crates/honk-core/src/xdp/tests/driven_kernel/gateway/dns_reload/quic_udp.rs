@@ -482,11 +482,7 @@ async fn revoke(
 ) -> Result<()> {
     let attached = Attached::read(fixture)?;
     let bank = attached.bank.context("live DNS bank")?;
-    let maps = fixture
-        .runtime
-        .gateway_maps
-        .clone()
-        .context("gateway maps")?;
+    let maps = Arc::clone(&fixture.runtime.gateway_maps);
     let key = key(&flight, lan)?;
     ensure!(
         maps.lookup_hold(&key)?.is_none(),
@@ -618,11 +614,7 @@ async fn exercise(
         let lan = realm(fixture, "dut0")?;
         let bank = Attached::read(fixture)?.bank.context("live DNS bank")?;
         let epoch = assert_fact(fixture, bank, lan, OLD_IP).await?;
-        let maps = fixture
-            .runtime
-            .gateway_maps
-            .clone()
-            .context("gateway maps")?;
+        let maps = Arc::clone(&fixture.runtime.gateway_maps);
         fixture
             .drive(warm(&server, warm_socket, client_config.clone()))
             .await

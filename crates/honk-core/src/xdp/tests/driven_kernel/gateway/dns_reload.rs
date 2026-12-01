@@ -293,7 +293,7 @@ async fn shadow_hosts_reload_keeps_kernel_bank_and_rebinds_generation() -> anyho
         let wan = realm(&fixture, "dut1")?;
         let before = Attached::read(&fixture)?;
         let bank = before.bank.context("startup must attach a shadow bank")?;
-        let publisher = fixture.runtime.gateway.as_ref().context("gateway")?.clone();
+        let publisher = fixture.runtime.gateway.clone();
         let plan = ControlPlane::compile_routing_plan(
             &fixture.config,
             &Router::from_config(&fixture.config.routing)?,
@@ -343,7 +343,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         let mut domain_config = baseline.clone();
         domain_config.routing = domain.routing;
         reload(&mut fixture, domain_config.clone()).await?;
-        let publisher = fixture.runtime.gateway.as_ref().context("gateway")?.clone();
+        let publisher = fixture.runtime.gateway.clone();
         let old = Attached::read(&fixture)?;
         let old_bank = old
             .bank
@@ -588,7 +588,7 @@ fn activate_capture(
     plan: &RoutingPushPlan,
     generation: u64,
 ) -> anyhow::Result<()> {
-    let publisher = fixture.runtime.gateway.as_ref().context("gateway")?;
+    let publisher = &fixture.runtime.gateway;
     fixture.runtime.activate_capture(
         &fixture.shutdown,
         fixture
@@ -620,7 +620,7 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             let fixture = Fixture::start_config_inner(config(&hosts)?, true).await?;
             let lan = realm(&fixture, "dut0")?;
             let wan = realm(&fixture, "dut1")?;
-            let publisher = fixture.runtime.gateway.as_ref().context("gateway")?;
+            let publisher = &fixture.runtime.gateway;
             let plan = compile(&fixture.config)?;
             let generation = fixture.diagnostics.read().generation + 1;
 
@@ -719,7 +719,7 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         config.routing.rules.push(long_rule);
         let mut fixture = Fixture::start_config_inner(config, true).await?;
         let initial = compile(&fixture.config)?;
-        let publisher = fixture.runtime.gateway.as_ref().context("gateway")?.clone();
+        let publisher = fixture.runtime.gateway.clone();
         let early = Attached::read(&fixture)?;
         assert_eq!(early.bank, None);
         {

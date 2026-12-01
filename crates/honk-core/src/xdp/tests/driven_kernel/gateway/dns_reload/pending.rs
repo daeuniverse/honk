@@ -103,11 +103,7 @@ pub(super) async fn downshift() -> anyhow::Result<()> {
     let control = Array::<_, [u64; 8]>::try_from(Map::Array(MapData::from_id(control_id)?))?;
     assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
     assert_eq!(control.get(&0, 0)?[0], 0);
-    let maps = fixture
-        .runtime
-        .gateway_maps
-        .clone()
-        .context("gateway maps")?;
+    let maps = fixture.runtime.gateway_maps.clone();
     let key = GatewayKey {
         realm_id: lan,
         family: 4,
@@ -159,7 +155,7 @@ pub(super) async fn downshift() -> anyhow::Result<()> {
     assert_eq!(budget.used(), static_used);
     {
         let _backend = fixture.backend.write().await;
-        let publisher = fixture.runtime.gateway.as_ref().context("gateway")?;
+        let publisher = &fixture.runtime.gateway;
         publisher.publish(&plan)?;
         let next = Attached::read(&fixture)?;
         assert_ne!(next.arbitration, active.arbitration);

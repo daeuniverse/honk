@@ -456,7 +456,7 @@ async fn gateway_close_detaches_links_after_backend_unregister_timeout() -> anyh
         for device in &fixture.runtime.devices {
             let state = honk_xsk::xdp_state(device.info.ifindex)
                 .with_context(|| format!("reading {} XDP state before close", device.info.name))?;
-            let expected = fixture_program_id(fixture.runtime.gateway.as_deref(), device)?;
+            let expected = fixture_program_id(&fixture.runtime.gateway, device)?;
             ensure!(
                 expected != 0 && state.prog_id == expected,
                 "{} XDP program before close: expected {expected}, got {state:?}",
@@ -505,24 +505,18 @@ async fn gateway_close_detaches_links_after_backend_unregister_timeout() -> anyh
     .context("bounded gateway unregister timeout fixture")?
 }
 
-fn fixture_program_id(publisher: Option<&GatewayPublisher>, device: &Device) -> io::Result<u32> {
-    match publisher {
-        Some(publisher) => publisher.validate_programs(|members| {
-            members
-                .iter()
-                .find(|(idx, _)| *idx == device.info.ifindex)
-                .map(|(_, prog)| *prog)
-                .ok_or_else(|| io::Error::other("fixture gateway member missing"))
-        }),
-        None => Ok(device.unpublished_programs()?.data_prog_id()),
-    }
+fn fixture_program_id(publisher: &GatewayPublisher, device: &Device) -> io::Result<u32> {
+    publisher.validate_programs(|members| {
+        members
+            .iter()
+            .find(|(idx, _)| *idx == device.info.ifindex)
+            .map(|(_, prog)| *prog)
+            .ok_or_else(|| io::Error::other("fixture gateway member missing"))
+    })
 }
 
 // Detach only the link belonging to this fixture.
-fn revoke_fixture_link(
-    publisher: Option<&GatewayPublisher>,
-    device: &Device,
-) -> anyhow::Result<()> {
+fn revoke_fixture_link(publisher: &GatewayPublisher, device: &Device) -> anyhow::Result<()> {
     let ifindex = format!("ifindex:\t{}", device.info.ifindex);
     let program = format!("prog_id:\t{}", fixture_program_id(publisher, device)?);
     let mut owned = None;
@@ -626,7 +620,7 @@ async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
             .iter()
             .find(|d| d.info.name == "dut0")
             .context("dut0")?;
-        revoke_fixture_link(f.runtime.gateway.as_deref(), device)?;
+        revoke_fixture_link(&f.runtime.gateway, device)?;
         let error = tokio::time::timeout_at((due + Duration::from_secs(1)).into(), async {
             loop {
                 match owner_step(
@@ -681,7 +675,7 @@ async fn kernel_gateway_auxiliary_mixed_rollback() -> anyhow::Result<()> {
          routing { fallback: direct }",
     )?;
     let fixture = Fixture::start_config(config).await?;
-    let publisher = fixture.runtime.gateway.as_ref().context("gateway")?;
+    let publisher = &fixture.runtime.gateway;
     let physical = fixture
         .runtime
         .devices
