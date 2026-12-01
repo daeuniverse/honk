@@ -772,17 +772,27 @@ def start_daemon(owned, daemon, config, pins, log):
     return process
 
 
+def log_cursor(path):
+    return path.stat().st_size
+
+
+def read_log_tail(path, offset=0):
+    with path.open('rb') as stream:
+        stream.seek(offset)
+        return stream.read().decode('utf-8', errors='replace')
+
+
 def wait_log(process, log, marker, *, offset=0):
     def check():
         assert process.poll() is None, ('daemon exited', process.returncode, log)
-        text = log.read_text()[offset:]
+        text = read_log_tail(log, offset)
         return text if marker in text else None
 
     return until(check, f'{marker}: {log}')
 
 
 def reload_policy(process, log, config, source, request, *, rejected=False):
-    offset = len(log.read_text())
+    offset = log_cursor(log)
     pending = config.with_suffix('.candidate')
     pending.write_text(source)
     pending.replace(config)
@@ -949,7 +959,7 @@ def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, p
                 assert physical()[0] == physical_committed and OUTER not in links()
                 config.write_text(committed)
                 progress('delete-offline-second-progress')
-                offset = len(log.read_text())
+                offset = log_cursor(log)
                 wg_outer(keys, peer_keys)
                 wg_reset_peer(keys)
                 rebound = binding(process, log, offset, 1420, previous=current)
@@ -1036,7 +1046,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
 
         with physical_progress(hold, physical_realm) as progress:
             progress('physical-up-with-wg-missing')
-            offset = len(log.read_text())
+            offset = log_cursor(log)
             wg_outer(keys, peer_keys)
             if workers == 1:
                 wg_reset_peer(keys)
@@ -1078,7 +1088,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
             assert epoch(maps, current['realm']) == 0 and epoch(maps, physical_realm) == physical_epoch
             progress('physical-while-wg-down')
             trial('physical-fact-survives-aux-down', 'client', TARGETS[1][1], socket.SOCK_STREAM, 'dns')
-            offset = len(log.read_text())
+            offset = log_cursor(log)
             ip('dut', 'link', 'set', OUTER, 'up')
             current = binding(process, log, offset, 1420, previous=current)
             assert epoch(maps, current['realm']) > old_epoch
@@ -1096,7 +1106,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
                 assert tcx('wgmoved', OUTER) == [] and (slot(devices, 0), slot(devices, 1)) == (None, None)
                 progress('physical-while-wg-moved')
                 reload_policy(process, log, config, initial, 3)
-                offset = len(log.read_text())
+                offset = log_cursor(log)
                 wg_outer(keys, peer_keys)
                 wg_reset_peer(keys)
                 current = binding(process, log, offset, 1420, previous=current)
@@ -1108,7 +1118,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
 
             old = current
             progress('physical-before-mtu-change')
-            offset = len(log.read_text())
+            offset = log_cursor(log)
             ip('wgpeer', 'link', 'set', 'wpeer0', 'mtu', 1280)
             ip('dut', 'link', 'set', OUTER, 'mtu', 1280)
             current = binding(process, log, offset, 1280, previous=old)

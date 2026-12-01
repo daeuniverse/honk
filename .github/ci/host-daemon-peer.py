@@ -484,7 +484,7 @@ routing {{
         field = re.compile(r'\b(interface|realm|binding_id|ifindex|mtu|private_mtu)=([^\s]+)')
         def observe():
             assert self.process.poll() is None, ('daemon exited waiting for egress', device, self.log)
-            rows = [dict(field.findall(line)) for line in self.log.read_text()[after:].splitlines()
+            rows = [dict(field.findall(line)) for line in wg.read_log_tail(self.log, after).splitlines()
                     if 'Host egress active' in line]
             matches = [row for row in rows if row.get('interface') == device]
             if not matches or device not in (links := wg.links()) or tun_name not in links:
@@ -601,7 +601,7 @@ routing {{
         pending.write_text(self.text(rules))
         pending.replace(self.config)
         self.generation += 1
-        offset = self.log.stat().st_size
+        offset = wg.log_cursor(self.log)
         self.process.send_signal(signal.SIGHUP)
         text = wg.wait_log(self.process, self.log, f'SIGHUP reload request {self.generation} applied', offset=offset)
         assert 'degraded' not in text.lower(), text
@@ -949,7 +949,7 @@ def large_udp_reply(fixture):
     fixture.mode('Direct')
     previous = fixture.primary
     external_mtu = 32000
-    start = len(fixture.log.read_text())
+    start = wg.log_cursor(fixture.log)
     wg.ip('server', 'link', 'set', 'su', 'mtu', external_mtu)
     wg.ip('dut', 'link', 'set', 'dev', previous['device'], 'mtu', external_mtu)
     try:
@@ -1004,7 +1004,7 @@ def large_udp_reply(fixture):
                     fragment_bytes=[fragment[3] for fragment in fragments], original_response_source=source,
                     response_bytes=len(reply), response_sha256=hashlib.sha256(reply).hexdigest())
     finally:
-        start = len(fixture.log.read_text())
+        start = wg.log_cursor(fixture.log)
         wg.ip('dut', 'link', 'set', 'dev', previous['device'], 'mtu', previous['mtu'])
         wg.ip('server', 'link', 'set', 'su', 'mtu', previous['mtu'])
         fixture.primary = fixture.binding(0, after=start)
@@ -1440,14 +1440,14 @@ def coexistence(fixture):
 
     previous = wg0_ingress()
     assert previous is not None, 'missing wg0 ingress before creating wwan0'
-    start = len(fixture.log.read_text())
+    start = wg.log_cursor(fixture.log)
     wan_wg(*fixture.wan_keys)
     physical, maps, index = wg.physical()
     assert wg.links()['dut0']['num_rx_queues'] == maps['honk_xdp_count'][4] - 4 == 2
 
     def rebound():
         assert fixture.process.poll() is None, ('daemon exited waiting for wg0 rebind', fixture.log)
-        return 'L3 LAN active interface=wg0 ' in fixture.log.read_text()[start:] and wg0_ingress()
+        return 'L3 LAN active interface=wg0 ' in wg.read_log_tail(fixture.log, start) and wg0_ingress()
 
     current = wg.until(rebound, 'wg0 ingress rebound after wwan0 creation')
     record('wg0-coexistence-rebind', previous=previous, current=current)
@@ -1604,7 +1604,7 @@ def dns_scopes(fixture):
         assert epoch(fixture) > 0 and fixture.binding(0)['incarnation'] == fixture.primary['incarnation']
         dns_exchange(owned, upstream, 'dut', UPLINK[0], (TARGET[0], 53), 'fresh.host-ci.test', delayed)
         wg.until(lambda: fact(fixture, delayed), 'fresh surviving Host binding DNS projection')
-        start = len(fixture.log.read_text())
+        start = wg.log_cursor(fixture.log)
         wg.ip('dut', 'link', 'set', HOSTS[1], 'up')
         returned = fixture.binding(1, after=start)
         assert returned['incarnation'] != fixture.secondary['incarnation'] and returned['mtu'] == mtu
@@ -1704,7 +1704,7 @@ def topology_rebind(fixture):
                 send(server, b'delayed response for old binding', remote)
                 wg.until(lambda: nft_count('wg_underlay') > incoming, 'delayed encrypted peer packet arrival')
                 progress('physical-flow-during-unrelated-ifindex-reuse')
-                start = len(fixture.log.read_text())
+                start = wg.log_cursor(fixture.log)
                 wan_wg(*fixture.wan_keys, rebuild=True)
                 fixture.wan = fixture.binding(2, after=start)
                 assert fixture.wan['ifindex'] != previous['ifindex'] and fixture.wan['incarnation'] != previous['incarnation']
@@ -1730,7 +1730,7 @@ def topology_rebind(fixture):
     assert fixture.binding(0) == previous, 'MAC-only change replaced its active binding'
     after_mac = udp_trial(fixture, UPLINK[0], (TARGET[0], PROXY), 'proxy')
     progress('physical-flow-after-host-mac-change')
-    start = len(fixture.log.read_text())
+    start = wg.log_cursor(fixture.log)
     wg.ip('dut', 'link', 'set', 'dev', 'up', 'mtu', 1400)
     fixture.primary = fixture.binding(0, after=start)
     assert fixture.primary['incarnation'] != previous['incarnation'] and fixture.primary['mtu'] == 1400
@@ -1863,7 +1863,7 @@ def last_link(fixture):
         if binding != fixture.wan:
             assert epoch(fixture) == active
     wg.until(lambda: epoch(fixture) == 0, 'last Host egress did not withdraw shared DNS epoch')
-    start = len(fixture.log.read_text())
+    start = wg.log_cursor(fixture.log)
     for device in HOSTS:
         wg.ip('dut', 'link', 'set', 'dev', device, 'up')
     wg.ip('dut', '-4', 'route', 'replace', 'default', 'via', SERVER, 'dev', HOSTS[0])
