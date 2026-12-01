@@ -1,6 +1,8 @@
 use super::*;
 use super::{UdpTerminal, UplinkStall};
-use honk_outbound::proxy::{DialFailureScope, QuicSendAttempt, dial_failure_scope};
+use honk_outbound::proxy::{
+    DialFailureScope, PacketRejection, QuicSendAttempt, dial_failure_scope,
+};
 use std::task::Poll;
 
 #[cfg(test)]
@@ -882,6 +884,9 @@ async fn send_source_followers(
                     Err(PacketSendFailure::Congestion(error)) => {
                         debug!("UDP endpoint packet dropped under send congestion: {}", error);
                     }
+                    Err(PacketSendFailure::Rejected(error)) if native.is_some()
+                        && error.get_ref().and_then(|e| e.downcast_ref::<PacketRejection>())
+                            == Some(&PacketRejection::InvalidSize) => {}
                     Err(PacketSendFailure::Rejected(error))
                     | Err(PacketSendFailure::Transport(error)) => return Err(error),
                 }

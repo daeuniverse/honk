@@ -109,6 +109,123 @@ async fn native_ready_prefix_has_no_replay_and_keeps_the_unsubmitted_tail() {
 }
 
 #[tokio::test]
+async fn native_follower_size_refusal_preserves_view_with_or_without_burst_credit() {
+    let burst_bytes = honk_outbound::proxy::MAX_NATIVE_DATAGRAMS * size_of::<QueuedDatagram>();
+    for grant in [burst_bytes, 0] {
+        let budget = honk_netstack::MemoryBudget::new(16 << 20);
+        let w = Wire::new(Some(&budget)).await;
+        let (client, target) = (w.f.client(), w.f.target(2));
+        let mut lease = w.f.reserve(client, target, b"prime");
+        let reply = Arc::new(
+            w.f.pool
+                .create_reply_socket(ScopeId::HOST, target, None)
+                .unwrap(),
+        );
+        let tracker =
+            w.f.stats
+                .outbound_tracker(&w.f.node.name, crate::stats::OutboundKind::Node);
+        let endpoint = UdpEndpoint::new_source_scored(
+            w.f.attach(client, target, None).await,
+            target,
+            None,
+            reply.clone(),
+            tracker.clone(),
+            w.f.node.id,
+            w.f.family,
+            None,
+        );
+        #[cfg(feature = "native-api")]
+        let (endpoint, observation, id) = {
+            let observation = crate::native_api::observation::NativeObservation::new(
+                &honk_config::Config::default(),
+            );
+            let flows = &observation.core.flows;
+            flows.set_recording(true);
+            let flow = Arc::new(
+                flows
+                    .begin(crate::observe::vocab::Network::Udp, client, target)
+                    .unwrap(),
+            );
+            let id = flow.id().to_owned();
+            let mut endpoint = endpoint;
+            endpoint
+                .native
+                .set_flow(Some(flow), &w.f.pool, None)
+                .unwrap();
+            (endpoint, observation, id)
+        };
+        let endpoint = Arc::new(endpoint);
+        let mut driver = w.f.pool.spawn_driver(
+            ScopeId::HOST,
+            client,
+            target,
+            lease.generation(),
+            lease.decision_token(),
+            endpoint.clone(),
+            lease.take_queue_receiver().unwrap(),
+            reply,
+            w.f.alive.clone(),
+            w.f.stats.clone(),
+            tracker,
+        );
+        driver.wait_ready().await.unwrap();
+        assert!(lease.commit_ready(endpoint.clone()));
+        let first = lease.take_first().unwrap();
+        // Keep the first payload's backing alive: only the burst can consume the remaining grant.
+        let backing = first.data.clone();
+        let hold = budget
+            .reserve(budget.limit() - budget.used() - grant)
+            .unwrap();
+        let before = budget.used();
+        driver.start(first).unwrap();
+        driver.wait_first_ack().await.unwrap();
+        assert_eq!(w.next().await, (target.port(), b"prime".to_vec()));
+        assert_eq!(budget.used() - before, grant, "actual TX burst grant");
+        drop((hold, backing));
+
+        let permits = w.f.pool.global_payload_bytes.available_permits();
+        for data in [b"one".as_slice(), &vec![0x55; 65_498], b"tail"] {
+            w.f.enqueue(client, target, data);
+        }
+        w.f.wait_until("all three follower permits", || {
+            w.f.pool.global_payload_bytes.available_permits() == permits
+        })
+        .await;
+        assert!(
+            w.f.pool
+                .get(ScopeId::HOST, client, target)
+                .is_some_and(|view| Arc::ptr_eq(&view, &endpoint)),
+            "oversize retired the Ready native view (burst grant {grant})"
+        );
+        for data in [b"one".as_slice(), b"tail"] {
+            assert_eq!(w.next().await, (target.port(), data.to_vec()));
+        }
+        assert_eq!(
+            w.relay.try_recv(&mut [0; 128]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(endpoint.upload.load(Ordering::Acquire), 5 + 3 + 4);
+        #[cfg(feature = "native-api")]
+        {
+            let detail = observation.core.flows.test_detail(&id);
+            let drops: Vec<_> = detail["trace"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|step| step["data"]["action"] == "drop")
+                .map(|step| &step["data"])
+                .collect();
+            assert_eq!(drops.len(), 1);
+            assert_eq!(drops[0]["reason"], "send_failed");
+            assert_eq!(drops[0]["error"], "packet_rejected");
+        }
+        drop((lease, endpoint, w.a, w.b, w.owner, w.control));
+        w.f.shutdown().await;
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
 async fn native_view_gate_waits_share_deadlines_and_only_admission_clears_stall() {
     let w = Wire::new(None).await;
     w.owner.set_send_timeout_for_test(Duration::from_millis(25));
