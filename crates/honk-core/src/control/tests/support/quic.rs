@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context as _;
 
 const QUIC_PEER_STREAM_WINDOW: u32 = 64;
 
@@ -395,8 +396,11 @@ async fn run_quic_udp_peer(
         let (socket, next_reply) = if let Some((socket, counter)) = sockets.get(&session) {
             (Arc::clone(socket), Arc::clone(counter))
         } else {
-            let socket =
-                Arc::new(honk_outbound::util::udp_marked_bind(SocketAddr::new(bind, 0)).await?);
+            let socket = Arc::new(
+                honk_outbound::util::udp_marked_bind(SocketAddr::new(bind, 0))
+                    .await
+                    .context("QUIC UDP peer udp_marked_bind")?,
+            );
             let counter = Arc::new(std::sync::atomic::AtomicU16::new(0));
             sockets.insert(session, (Arc::clone(&socket), Arc::clone(&counter)));
             let next_reply = Arc::clone(&counter);
@@ -405,7 +409,10 @@ async fn run_quic_udp_peer(
             tasks.spawn(async move {
                 let mut buffer = [0; 65536];
                 loop {
-                    let (size, source) = receiver.recv_from(&mut buffer).await?;
+                    let (size, source) = receiver
+                        .recv_from(&mut buffer)
+                        .await
+                        .context("QUIC UDP peer recv_from")?;
                     let id = next_reply.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     send_quic_udp_reply(mode, &carrier, session, id, source, &buffer[..size])
                         .await?;
@@ -413,12 +420,15 @@ async fn run_quic_udp_peer(
             });
             (socket, counter)
         };
-        socket.send_to(&payload, target).await?;
+        socket
+            .send_to(&payload, target)
+            .await
+            .context("QUIC UDP peer send_to")?;
         events.send(QuicUdpPacket {
             connection: serial,
             session,
             target,
-            mapping: socket.local_addr()?,
+            mapping: socket.local_addr().context("QUIC UDP peer local_addr")?,
             payload,
             carrier: conn.clone(),
             next_reply,

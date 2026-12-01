@@ -149,7 +149,7 @@ fn registry_admission_rechecks_dns_fork_source_state() {
 }
 
 #[derive(Default)]
-struct FakeQuicClient {
+pub(super) struct FakeQuicClient {
     force_closed: AtomicBool,
     warm_released: AtomicBool,
 }

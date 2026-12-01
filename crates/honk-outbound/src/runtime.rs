@@ -295,9 +295,11 @@ impl QuicRuntime {
         state.client = None;
     }
 
-    /// Occupancy (zero or one), or `None` while the slot lock is held.
+    /// Occupancy (zero or one), or `None` while a slot operation is in flight.
     /// Gauges treat contention as unknown rather than pruning attribution.
     pub(crate) fn client_count(&self) -> Option<usize> {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self.setup.try_acquire().ok()?;
         self.state
             .try_lock()
             .map(|state| usize::from(state.client.is_some()))
@@ -742,8 +744,7 @@ impl NodeRuntime {
     }
 
     /// Live reusable state: AnyTLS/VLESS sessions or one occupied QUIC client slot.
-    /// `clients` is `None` while the slot lock is held; callers treat that
-    /// in-flight state as warm rather than pruning its attribution.
+    /// `clients` is `None` while occupancy is unknown; callers preserve warm attribution.
     pub fn warm_counts(&self) -> WarmCounts {
         WarmCounts {
             sessions: self.pooled_session_count(),
@@ -1464,6 +1465,24 @@ impl OutboundRuntimeRegistry {
             runtime.close().await;
         }
     }
+}
+
+#[cfg(all(test, feature = "socket-protect"))]
+#[tokio::test]
+async fn quic_client_count_is_unknown_during_unlocked_setup() {
+    let runtime = QuicRuntime::new(false, Arc::default());
+    let (finish, waiting) = tokio::sync::oneshot::channel();
+    let build = runtime.client(|| async {
+        waiting.await?;
+        Ok(Arc::new(tests::FakeQuicClient::default()))
+    });
+    tokio::pin!(build);
+    assert!(futures_util::poll!(build.as_mut()).is_pending());
+    assert!(runtime.state.try_lock().is_ok());
+    assert_eq!(runtime.client_count(), None);
+    finish.send(()).unwrap();
+    build.await.unwrap();
+    assert_eq!(runtime.client_count(), Some(1));
 }
 
 #[cfg(test)]
