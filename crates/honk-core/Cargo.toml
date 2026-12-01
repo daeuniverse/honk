@@ -154,7 +154,7 @@ aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.
 md-5.workspace = true
 sha1.workspace = true
-nix = { workspace = true, features = ["signal"] }
+nix = { workspace = true, features = ["event", "signal"] }
 # Test utilities
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

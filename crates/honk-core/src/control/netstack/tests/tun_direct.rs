@@ -1,6 +1,6 @@
 use super::*;
+use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome};
 use crate::relay::RelayProgress;
-use crate::xdp::worker::direct::{DirectAttach, DirectObserver, DirectOutcome};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::task::Wake;

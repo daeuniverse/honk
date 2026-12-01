@@ -1,5 +1,6 @@
-use super::epoll::{TOKEN_DIRECT_BIT, WorkerEpoll};
+use super::epoll::WorkerEpoll;
 use super::*;
+use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
 use std::task::Waker;
 
 impl WorkerRuntime {

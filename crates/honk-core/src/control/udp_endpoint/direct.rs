@@ -1,7 +1,7 @@
 //! Private Direct sockets are serviced synchronously by the device queue that owns their epoll.
 use super::*;
+use crate::control::direct_io::epoll::{BudgetedEpollFd, WATCH_BYTES};
 use crate::control::netstack::{DirectRelayFence, DirectRelayLease, PacketScope};
-use crate::xdp::worker::epoll::{BudgetedEpollFd, WATCH_BYTES};
 use driver::{DirectUdpFlow, DriverLaunch};
 use futures::future::Abortable;
 use futures::task::AtomicWaker;

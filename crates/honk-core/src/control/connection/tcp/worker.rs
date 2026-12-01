@@ -1,11 +1,11 @@
 use super::input::{DirectFallback, RemoteAccounting, WorkerRemote};
 use super::*;
+use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome, DirectSnapshot};
 use crate::control::netstack::{DirectRelayLease, FlowRetirement, local::LocalFlow};
 use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
 use crate::group::{ScoreOutcome, ScoreReporter};
 use crate::stats::{OutboundKind, StatsManager};
-use crate::xdp::worker::direct::{DirectAttach, DirectObserver, DirectOutcome, DirectSnapshot};
 use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
 use std::future::poll_fn;

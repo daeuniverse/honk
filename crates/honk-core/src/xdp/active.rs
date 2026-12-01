@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
 use std::pin::pin;
 use std::task::Waker;
 
@@ -77,8 +78,8 @@ impl Runtime {
     fn dispatch_events(&mut self, events: &[libc::epoll_event]) {
         for event in events {
             let token = event.u64;
-            if token & epoll::TOKEN_DIRECT_BIT != 0 {
-                let index = ((token & !epoll::TOKEN_DIRECT_BIT) >> 56) as usize;
+            if token & TOKEN_DIRECT_BIT != 0 {
+                let index = ((token & !TOKEN_DIRECT_BIT) >> 56) as usize;
                 self.realms[index]
                     .driver
                     .direct_socket_ready(token, event.events);

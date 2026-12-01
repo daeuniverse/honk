@@ -22,11 +22,11 @@ fn connect(stack: &mut Stack) -> FlowId {
         .unwrap()
 }
 
-fn new_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
+pub(crate) fn new_reactor(max_slots: usize, budget: &Arc<MemoryBudget>) -> DirectReactor {
     DirectReactor::new(max_slots, |bytes| budget.reserve(bytes)).unwrap()
 }
 
-fn attach_flow(
+pub(crate) fn attach_flow(
     reactor: &mut DirectReactor,
     id: FlowId,
     attach: DirectAttach,
@@ -41,7 +41,7 @@ fn attach(budget: &Arc<MemoryBudget>) -> (DirectAttach, DirectObserver, TcpStrea
     attach_with_live_observation(budget, true)
 }
 
-fn attach_with_live_observation(
+pub(crate) fn attach_with_live_observation(
     budget: &Arc<MemoryBudget>,
     observe_live: bool,
 ) -> (DirectAttach, DirectObserver, TcpStream, RelayProgress) {
@@ -74,7 +74,11 @@ fn attach_to(
     (attach, observer, peer, progress)
 }
 
-fn wait_for_fd(fd: RawFd, event: libc::c_short) {
+pub(crate) fn attachment_fd(attach: &DirectAttach) -> RawFd {
+    attach.socket.as_raw_fd()
+}
+
+pub(crate) fn wait_for_fd(fd: RawFd, event: libc::c_short) {
     let mut descriptor = libc::pollfd {
         fd,
         events: event,
@@ -233,7 +237,7 @@ fn close_discards_ready_entries_and_cancels_the_remaining_pump() {
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
 }
 
-fn transfer(from: &mut Stack, to: &mut Stack, now: Instant) {
+pub(crate) fn transfer(from: &mut Stack, to: &mut Stack, now: Instant) {
     let mut packet = [0; 2048];
     from.handle_timeout(now);
     while let Some(len) = from.poll_transmit(now, &mut packet) {
@@ -241,7 +245,7 @@ fn transfer(from: &mut Stack, to: &mut Stack, now: Instant) {
     }
 }
 
-fn connected() -> (Stack, FlowId, Stack, FlowId, Instant) {
+pub(crate) fn connected() -> (Stack, FlowId, Stack, FlowId, Instant) {
     let mut now = Instant::now();
     let mut client = client();
     let mut cfg = Config::new([19; 32]);

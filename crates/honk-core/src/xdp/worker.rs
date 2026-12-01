@@ -1,7 +1,6 @@
 use super::*;
 use crate::control::netstack::{RealmRxBatch, TcpClaim};
 mod adaptive;
-pub(crate) mod direct;
 pub(crate) mod epoll;
 mod runtime;
 #[cfg(test)]

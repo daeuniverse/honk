@@ -1,5 +1,6 @@
 //! One wait set for worker-owned descriptors and cross-thread task notifications.
 
+use crate::control::direct_io::epoll::{BudgetedEpollFd, WATCH_BYTES};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use nix::errno::Errno;
 use std::cell::Cell;
@@ -14,7 +15,6 @@ use std::time::{Duration, Instant};
 const TOKEN_WAKE: u64 = 0;
 pub(crate) const TOKEN_TOPOLOGY: u64 = 1;
 pub(crate) const TOKEN_XSK_BASE: u64 = 1 << 62;
-pub(crate) const TOKEN_DIRECT_BIT: u64 = 1 << 63;
 pub(crate) const MAX_CONSECUTIVE_TURNS: usize = 16;
 const DIRECT_EPOLL_TURNS: usize = 4;
 
@@ -26,52 +26,12 @@ pub(in crate::xdp) fn direct_epoll_due(turns: usize, realms: &[crate::xdp::Realm
             .any(|realm| realm.driver.direct_epoll_waiters() != 0)
 }
 
-// Direct pays for its socket watches separately at slot admission. Fixed worker watches use
-// the same 256-byte epitem allowance. Each anonymous fd also has kernel and Arc storage.
-pub(crate) const WATCH_BYTES: usize = 256;
 const FD_BYTES: usize = 1024;
 
 const RUNNING: u8 = 0;
 const WOKEN: u8 = 1;
 const SLEEPING: u8 = 2;
 const NOTIFIED: u8 = 3;
-
-pub(crate) struct BudgetedEpollFd {
-    fd: OwnedFd,
-    credit: parking_lot::Mutex<MemoryReservation>,
-}
-
-impl BudgetedEpollFd {
-    pub(super) fn new(fd: OwnedFd, credit: MemoryReservation) -> Self {
-        Self {
-            fd,
-            credit: parking_lot::Mutex::new(credit),
-        }
-    }
-
-    pub(super) fn notification_fd(&self) -> io::Result<OwnedFd> {
-        self.fd.try_clone()
-    }
-
-    pub(crate) fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
-        let mut event = libc::epoll_event { events, u64: token };
-        // SAFETY: epoll_ctl copies the initialized event before returning.
-        Errno::result(unsafe {
-            libc::epoll_ctl(self.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event)
-        })?;
-        Ok(())
-    }
-
-    pub(crate) fn retain_watch_credit(&self, credit: MemoryReservation) {
-        self.credit.lock().absorb(credit);
-    }
-}
-
-impl AsRawFd for BudgetedEpollFd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-}
 
 pub(crate) struct WakeFd {
     fd: OwnedFd,
@@ -521,3 +481,6 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 }
+
+#[cfg(test)]
+mod shared_direct;

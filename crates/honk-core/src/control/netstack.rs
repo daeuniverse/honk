@@ -2297,7 +2297,7 @@ pub(crate) struct PacketDriver {
     #[cfg(target_os = "linux")]
     local: Option<Box<local::LocalOwner>>,
     #[cfg(target_os = "linux")]
-    tun_pump: Option<Box<crate::xdp::worker::direct::DirectReactor>>,
+    tun_pump: Option<Box<crate::control::direct_io::tcp::DirectReactor>>,
     scope: PacketScope,
     // Kept until serviced so frequent unrelated device polls cannot postpone it.
     fallback: Option<Instant>,

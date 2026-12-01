@@ -735,4 +735,4 @@ impl Drop for DirectReactor {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

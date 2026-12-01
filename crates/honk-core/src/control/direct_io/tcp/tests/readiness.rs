@@ -1,22 +1,31 @@
 use super::*;
-use crate::xdp::worker::epoll::{TOKEN_TOPOLOGY, WorkerEpoll};
+use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent};
 use std::sync::atomic::AtomicBool;
 use std::task::{Wake, Waker};
 
 const FULL_CREDIT: [u8; 4096] = [0x7e; 4096];
 
-fn wait_for_direct_event(worker: &WorkerEpoll, token: u64, flag: u32, missing: &str) -> u32 {
+fn shared_epoll(budget: &Arc<MemoryBudget>) -> (Epoll, Arc<BudgetedEpollFd>) {
+    let epoll = Epoll::new(EpollCreateFlags::EPOLL_CLOEXEC).unwrap();
+    let fd = BudgetedEpollFd::new(epoll.0.try_clone().unwrap(), budget.reserve(1024).unwrap());
+    (epoll, Arc::new(fd))
+}
+
+fn wait_for_direct_event(epoll: &Epoll, token: u64, flag: u32, missing: &str) -> u32 {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
+    let mut events = [EpollEvent::empty(); BATCH];
     loop {
-        let now = Instant::now();
-        let count = worker.wait(Some(deadline), now, &mut events).unwrap();
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u16;
+        let count = epoll.wait(&mut events, ms).unwrap();
         for event in &events[..count] {
-            if event.u64 == token && event.events & flag != 0 {
-                return event.events;
+            let flags = event.events().bits() as u32;
+            if event.data() == token && flags & flag != 0 {
+                return flags;
             }
         }
-        assert!(count != 0 && now < deadline, "{missing}");
+        assert!(count != 0, "{missing}");
     }
 }
 
@@ -283,132 +292,19 @@ fn full_batches_keep_draining_until_the_last_waiter_is_satisfied() {
 }
 
 #[test]
-fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
-    let (mut left_client, left_client_id, mut left_stack, left_id, now) = connected();
-    let (mut right_client, right_client_id, mut right_stack, right_id, _) = connected();
-    let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 1).unwrap();
-    let mut left = new_reactor(1, &budget);
-    let mut right = new_reactor(1, &budget);
-    left.bind_worker_epoll(Arc::clone(&worker.fd), 3).unwrap();
-    right
-        .bind_worker_epoll(Arc::clone(&worker.fd), 127)
-        .unwrap();
-    let left_tag = TOKEN_DIRECT_BIT | (3 << 56);
-    let right_tag = TOKEN_DIRECT_BIT | (127 << 56);
-
-    let (old, _, mut old_peer, _) = attach_with_live_observation(&budget, false);
-    old_peer.write_all(b"x").unwrap();
-    let old_handle = attach_flow(&mut left, left_id, old, now);
-    let old_token = left_tag | (1 << 32);
-    let old_events = wait_for_direct_event(
-        &worker,
-        old_token,
-        libc::EPOLLIN as u32,
-        "old Direct socket did not report its read edge",
-    );
-    left.abort(old_handle);
-
-    let (attach, _, mut left_peer, left_counts) = attach_with_live_observation(&budget, false);
-    let left_socket = attach.socket.as_raw_fd();
-    assert!(left.attach(left_id, attach, now).is_ok());
-    let (attach, _, mut right_peer, right_counts) = attach_with_live_observation(&budget, false);
-    let right_socket = attach.socket.as_raw_fd();
-    assert!(right.attach(right_id, attach, now).is_ok());
-    left_peer.write_all(b"l").unwrap();
-    right_peer.write_all(b"r").unwrap();
-    wait_for_fd(left_socket, libc::POLLIN);
-    wait_for_fd(right_socket, libc::POLLIN);
-    let (watch, writer) = std::os::unix::net::UnixStream::pair().unwrap();
-    worker
-        .add_fd(
-            watch.as_raw_fd(),
-            (libc::EPOLLIN | libc::EPOLLET) as u32,
-            TOKEN_TOPOLOGY,
-        )
-        .unwrap();
-    drop(writer);
-    Waker::from(Arc::clone(&worker.wake)).wake();
-
-    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    assert!(left.poll_ready(&mut cx).unwrap());
-    assert!(left.service(&mut left_stack, now).unwrap());
-    assert!(!left.poll_ready(&mut cx).unwrap());
-    assert!(!left.service(&mut left_stack, now).unwrap());
-    assert!(right.service(&mut right_stack, now).unwrap());
-    assert!(left.watched_pump(old_token).is_none());
-    assert!(right.watched_pump(old_token).is_none());
-    left.socket_ready(old_token, old_events);
-    right.socket_ready(old_token, old_events);
-    assert!(!left.has_pending_work());
-    assert!(!right.has_pending_work());
-    assert_eq!(left_counts.download.load(Ordering::Relaxed), 0);
-    assert_eq!(right_counts.download.load(Ordering::Relaxed), 0);
-    assert_eq!(left.epoll_waiters(), 1);
-    assert_eq!(right.epoll_waiters(), 1);
-    assert!(
-        worker.wake.is_pending(),
-        "Shared Direct consumed a running worker wake"
-    );
-    worker.wake.drain().unwrap();
-
-    let left_token = left_tag | (2 << 32);
-    let right_token = right_tag | (1 << 32);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 3];
-    let mut saw_topology = false;
-    for _ in 0..3 {
-        let count = worker
-            .wait(Some(deadline), Instant::now(), &mut events)
-            .unwrap();
-        assert_ne!(count, 0, "Shared Direct consumed a worker source");
-        for event in &events[..count] {
-            let token = event.u64;
-            match token {
-                TOKEN_TOPOLOGY => {
-                    assert_ne!(event.events & libc::EPOLLIN as u32, 0);
-                    saw_topology = true;
-                }
-                token if token == left_token => left.socket_ready(token, event.events),
-                token if token == right_token => right.socket_ready(token, event.events),
-                _ => panic!("unexpected worker token {token:#x}"),
-            }
-        }
-        if saw_topology && left.has_pending_work() && right.has_pending_work() {
-            break;
-        }
-    }
-    assert!(saw_topology);
-    assert_eq!(left.epoll_waiters(), 0);
-    assert_eq!(right.epoll_waiters(), 0);
-    assert!(left.service(&mut left_stack, now).unwrap());
-    assert!(right.service(&mut right_stack, now).unwrap());
-    let ack_at = now + Duration::from_millis(10);
-    transfer(&mut left_stack, &mut left_client, ack_at);
-    transfer(&mut right_stack, &mut right_client, ack_at);
-    let mut bytes = [0];
-    assert_eq!(left_client.tcp_read(left_client_id, &mut bytes), Ok(1));
-    assert_eq!(&bytes, b"l");
-    assert_eq!(right_client.tcp_read(right_client_id, &mut bytes), Ok(1));
-    assert_eq!(&bytes, b"r");
-}
-
-#[test]
 fn shared_watch_generation_wraps_after_proven_removal() {
     let (_, _, mut stack, id, now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 0).unwrap();
+    let (epoll, shared) = shared_epoll(&budget);
     let mut reactor = new_reactor(1, &budget);
     assert_eq!(
         reactor
-            .bind_worker_epoll(Arc::clone(&worker.fd), 128)
+            .bind_worker_epoll(Arc::clone(&shared), 128)
             .unwrap_err()
             .kind(),
         io::ErrorKind::InvalidInput
     );
-    reactor
-        .bind_worker_epoll(Arc::clone(&worker.fd), 0)
-        .unwrap();
+    reactor.bind_worker_epoll(Arc::clone(&shared), 0).unwrap();
     reactor.slots[0].watch_generation = POISONED_WATCH_GENERATION - 2;
 
     let (attach, _, mut peer, _) = attach_with_live_observation(&budget, false);
@@ -416,7 +312,7 @@ fn shared_watch_generation_wraps_after_proven_removal() {
     let old_handle = attach_flow(&mut reactor, id, attach, now);
     let old_token = TOKEN_DIRECT_BIT | (u64::from(POISONED_WATCH_GENERATION - 1) << 32);
     let old_events = wait_for_direct_event(
-        &worker,
+        &epoll,
         old_token,
         libc::EPOLLIN as u32,
         "last valid Direct generation was not registered",
@@ -437,7 +333,7 @@ fn shared_watch_generation_wraps_after_proven_removal() {
 
     peer.write_all(b"y").unwrap();
     let new_events = wait_for_direct_event(
-        &worker,
+        &epoll,
         TOKEN_DIRECT_BIT | (1 << 32),
         libc::EPOLLIN as u32,
         "Direct generation did not wrap to one",
@@ -450,25 +346,23 @@ fn shared_watch_generation_wraps_after_proven_removal() {
     drop(reactor);
     peer.write_all(b"z").unwrap();
     wait_for_fd(duplicate.as_raw_fd(), libc::POLLIN);
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }];
-    assert_eq!(worker.poll_nonblocking(&mut events).unwrap(), 0);
+    let mut events = [EpollEvent::empty()];
+    assert_eq!(epoll.wait(&mut events, 0u8).unwrap(), 0);
 }
 
 #[test]
 fn shared_unblocked_upload_leaves_epollout_unarmed() {
     let (mut client, client_id, mut server, id, now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 0).unwrap();
+    let (epoll, shared) = shared_epoll(&budget);
     let mut reactor = new_reactor(1, &budget);
-    reactor
-        .bind_worker_epoll(Arc::clone(&worker.fd), 0)
-        .unwrap();
+    reactor.bind_worker_epoll(Arc::clone(&shared), 0).unwrap();
     let (attach, _, mut peer, _) = attach_with_live_observation(&budget, false);
     let socket = attach.socket.as_raw_fd();
     wait_for_fd(socket, libc::POLLOUT);
     let handle = attach_flow(&mut reactor, id, attach, now);
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }];
-    assert_eq!(worker.poll_nonblocking(&mut events).unwrap(), 0);
+    let mut events = [EpollEvent::empty()];
+    assert_eq!(epoll.wait(&mut events, 0u8).unwrap(), 0);
 
     assert_eq!(client.tcp_write(client_id, b"request"), Ok(7));
     deliver_client_turn(
@@ -482,18 +376,16 @@ fn shared_unblocked_upload_leaves_epollout_unarmed() {
     peer.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"request");
     assert!(!reactor.slots[0].epoll_out_armed);
-    assert_eq!(worker.poll_nonblocking(&mut events).unwrap(), 0);
+    assert_eq!(epoll.wait(&mut events, 0u8).unwrap(), 0);
 }
 
 #[test]
 fn shared_second_mod_preserves_epollout_and_resumes_upload() {
     let (mut client, client_id, mut server, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 0).unwrap();
+    let (epoll, shared) = shared_epoll(&budget);
     let mut reactor = new_reactor(1, &budget);
-    reactor
-        .bind_worker_epoll(Arc::clone(&worker.fd), 19)
-        .unwrap();
+    reactor.bind_worker_epoll(Arc::clone(&shared), 19).unwrap();
     let (attach, mut observer, mut peer, counters) = constrained_socket(&budget);
     let socket = attach.socket.as_raw_fd();
     let handle = attach_flow(&mut reactor, id, attach, now);
@@ -533,7 +425,7 @@ fn shared_second_mod_preserves_epollout_and_resumes_upload() {
         if reactor.slots[0].pump.as_ref().unwrap().wants_write_epoll() {
             wait_for_fd(socket, libc::POLLOUT);
             let ready = wait_for_direct_event(
-                &worker,
+                &epoll,
                 token,
                 libc::EPOLLOUT as u32,
                 "blocked Direct upload did not receive EPOLLOUT after peer drain",
@@ -567,7 +459,7 @@ fn shared_second_mod_preserves_epollout_and_resumes_upload() {
     assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     peer.shutdown(Shutdown::Write).unwrap();
     let ready = wait_for_direct_event(
-        &worker,
+        &epoll,
         token,
         libc::EPOLLRDHUP as u32,
         "Direct socket did not receive the peer's FIN after upload",
@@ -584,11 +476,9 @@ fn shared_second_mod_preserves_epollout_and_resumes_upload() {
 fn shared_mod_failure_finishes_and_releases_the_absent_watch() {
     let (mut client, client_id, mut server, id, mut now) = connected();
     let budget = MemoryBudget::new(1 << 20);
-    let worker = WorkerEpoll::new(&budget, 0).unwrap();
+    let (_epoll, shared) = shared_epoll(&budget);
     let mut reactor = new_reactor(1, &budget);
-    reactor
-        .bind_worker_epoll(Arc::clone(&worker.fd), 0)
-        .unwrap();
+    reactor.bind_worker_epoll(shared, 0).unwrap();
     let (attach, mut observer, _peer, _) = constrained_socket(&budget);
     let handle = attach_flow(&mut reactor, id, attach, now);
     let socket = &reactor.slots[0].pump.as_ref().unwrap().socket;
@@ -654,11 +544,9 @@ fn finish_callback_precedes_observer_wake_on_success_error_and_drain() {
     for (reset, peer_fin) in [(false, true), (true, false), (false, false)] {
         let (mut client, client_id, mut server, id, mut now) = connected();
         let budget = MemoryBudget::new(1 << 20);
-        let worker = WorkerEpoll::new(&budget, 0).unwrap();
+        let (epoll, shared) = shared_epoll(&budget);
         let mut reactor = new_reactor(1, &budget);
-        reactor
-            .bind_worker_epoll(Arc::clone(&worker.fd), 0)
-            .unwrap();
+        reactor.bind_worker_epoll(Arc::clone(&shared), 0).unwrap();
         let (attach, mut observer, peer, _) = attach_with_live_observation(&budget, false);
         let handle = attach_flow(&mut reactor, id, attach, now);
         assert!(expect_update(&mut observer).0.attached);
@@ -679,7 +567,7 @@ fn finish_callback_precedes_observer_wake_on_success_error_and_drain() {
             peer.shutdown(Shutdown::Write).unwrap();
             let token = TOKEN_DIRECT_BIT | (1 << 32);
             let ready = wait_for_direct_event(
-                &worker,
+                &epoll,
                 token,
                 libc::EPOLLRDHUP as u32,
                 "Direct socket did not report the peer's FIN",

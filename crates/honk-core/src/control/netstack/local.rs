@@ -2,11 +2,9 @@
 use super::remote::RemoteChunkPool;
 use super::*;
 use crate::connection_tracker::CloseSignal;
+use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor};
 use crate::sniffing::{MAX_CLIENT_HELLO_SIZE, SNIFF_TIMEOUT, SniffResult};
-use crate::xdp::worker::{
-    PeerHold,
-    direct::{DirectAttach, DirectHandle, DirectReactor},
-};
+use crate::xdp::worker::PeerHold;
 use futures::task::AtomicWaker;
 use honk_netstack::{StreamError, TcpState};
 use std::collections::{BTreeMap, HashMap, HashSet, LinkedList, VecDeque};
@@ -907,7 +905,7 @@ impl PacketDriver {
     }
     pub(crate) fn bind_worker_epoll(
         &mut self,
-        epoll: Arc<crate::xdp::worker::epoll::BudgetedEpollFd>,
+        epoll: Arc<crate::control::direct_io::epoll::BudgetedEpollFd>,
         realm_index: usize,
     ) -> io::Result<()> {
         if let Some(owner) = &mut self.local {
@@ -3377,7 +3375,7 @@ mod source_work_tests {
         budget: &Arc<MemoryBudget>,
     ) -> (
         DirectAttach,
-        crate::xdp::worker::direct::DirectObserver,
+        crate::control::direct_io::tcp::DirectObserver,
         crate::relay::RelayProgress,
         tokio::net::TcpStream,
     ) {
@@ -3409,7 +3407,7 @@ mod source_work_tests {
 
     #[tokio::test]
     async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
-        use crate::xdp::worker::direct::DirectOutcome;
+        use crate::control::direct_io::tcp::DirectOutcome;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (scope, owner, mut driver) = super::tests::physical();
@@ -3516,7 +3514,7 @@ mod source_work_tests {
 
     #[tokio::test]
     async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
-        use crate::xdp::worker::direct::DirectOutcome;
+        use crate::control::direct_io::tcp::DirectOutcome;
         use std::sync::Barrier;
         use tokio::io::AsyncReadExt;
 
@@ -3596,7 +3594,7 @@ mod source_work_tests {
 
     #[tokio::test]
     async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
-        use crate::xdp::worker::direct::DirectOutcome;
+        use crate::control::direct_io::tcp::DirectOutcome;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (scope, owner, mut driver) = super::tests::physical();
@@ -3692,7 +3690,7 @@ mod source_work_tests {
                 }
                 let Poll::Ready((
                     snapshot,
-                    Some(crate::xdp::worker::direct::DirectOutcome::Cancelled),
+                    Some(crate::control::direct_io::tcp::DirectOutcome::Cancelled),
                 )) = observer.poll_update(&mut cx)
                 else {
                     panic!("rejected Direct socket")
@@ -3842,7 +3840,7 @@ mod source_work_tests {
         let (_, direct_outcome) = poll_fn(|cx| observer.poll_update(cx)).await;
         assert!(matches!(
             direct_outcome,
-            Some(crate::xdp::worker::direct::DirectOutcome::Cancelled)
+            Some(crate::control::direct_io::tcp::DirectOutcome::Cancelled)
         ));
         let mut byte = [0];
         assert_eq!(

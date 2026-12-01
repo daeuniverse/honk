@@ -1,5 +1,5 @@
 use super::*;
-use crate::xdp::worker::direct::{DirectAttach, DirectHandle, DirectReactor, DirectStep};
+use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor, DirectStep};
 use std::collections::VecDeque;
 
 #[derive(Default)]

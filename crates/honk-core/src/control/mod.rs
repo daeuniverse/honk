@@ -4,6 +4,8 @@ mod bootstrap;
 mod cache;
 pub(crate) mod client;
 mod connection;
+#[cfg(target_os = "linux")]
+pub(crate) mod direct_io;
 pub mod dns_control;
 pub(crate) mod dns_listener;
 pub mod drain;
