@@ -54,16 +54,19 @@ fn index_cells(needed: usize) -> usize {
     needed.max(KEEP_SLOTS).next_power_of_two()
 }
 
-fn fund_indices<T>(pool: &mut Pool, reserved: &mut u32, needed: usize) -> bool {
-    if !pool.account_indices {
-        return true;
-    }
+fn fund_ring<T>(pool: &mut Pool, reserved: &mut u32, needed: usize, shared_chunks: usize) -> bool {
     let old = (*reserved as usize).max(KEEP_SLOTS);
-    let new = index_cells(needed).max(old);
-    if new != old && !pool.charge_indices((new - old) * std::mem::size_of::<T>()) {
+    let new = if pool.account_indices {
+        index_cells(needed).max(old)
+    } else {
+        old
+    };
+    if !pool.reserve_storage(shared_chunks * pool.chunk, (new - old) * size_of::<T>()) {
         return false;
     }
-    *reserved = new as u32;
+    if pool.account_indices {
+        *reserved = new as u32;
+    }
     true
 }
 
@@ -77,15 +80,16 @@ fn materialize_indices<T>(chunks: &mut VecDeque<T>, reserved: u32, needed: usize
     }
 }
 
-fn retain_indices<T>(pool: &mut Pool, reserved: &mut u32, needed: usize) {
-    if !pool.account_indices {
-        return;
+fn refund_ring<T>(pool: &mut Pool, reserved: &mut u32, needed: usize, shared_chunks: usize) {
+    let mut indices = 0;
+    if pool.account_indices {
+        let old = (*reserved as usize).max(KEEP_SLOTS);
+        let new = index_cells(needed);
+        debug_assert!(new <= old);
+        indices = (old - new) * size_of::<T>();
+        *reserved = new as u32;
     }
-    let old = (*reserved as usize).max(KEEP_SLOTS);
-    let new = index_cells(needed);
-    debug_assert!(new <= old);
-    pool.refund_indices((old - new) * std::mem::size_of::<T>());
-    *reserved = new as u32;
+    pool.release_storage(shared_chunks * pool.chunk, indices);
 }
 
 /// `Box<[u8]>` of the pool's chunk size.
@@ -153,19 +157,6 @@ impl Pool {
         crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(memory_limit)
     }
 
-    fn charge_indices(&mut self, bytes: usize) -> bool {
-        if !self.charge(bytes) {
-            return false;
-        }
-        self.index_held += bytes;
-        true
-    }
-
-    fn refund_indices(&mut self, bytes: usize) {
-        self.index_held -= bytes;
-        self.refund(bytes);
-    }
-
     /// Chunk size for every chunk this pool hands out; call before the first allocation.
     pub fn with_chunk(mut self, chunk: usize) -> Pool {
         self.chunk = chunk;
@@ -201,11 +192,14 @@ impl Pool {
     }
 
     fn refund(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
         if let Some(b) = &self.budget {
             debug_assert!(bytes <= self.held);
             b.refund(bytes);
             self.held -= bytes;
-        } else if bytes != 0 {
+        } else {
             self.local_release_epoch = self.local_release_epoch.wrapping_add(1);
         }
     }
@@ -222,10 +216,16 @@ impl Pool {
     }
 
     pub fn reserve_bytes(&mut self, bytes: usize) -> bool {
-        if bytes > self.shared_limit.saturating_sub(self.shared_used) || !self.charge(bytes) {
+        self.reserve_storage(bytes, 0)
+    }
+
+    fn reserve_storage(&mut self, payload: usize, indices: usize) -> bool {
+        let bytes = payload + indices;
+        if payload > self.shared_limit - self.shared_used || (bytes != 0 && !self.charge(bytes)) {
             return false;
         }
-        self.shared_used += bytes;
+        self.shared_used += payload;
+        self.index_held += indices;
         true
     }
 
@@ -235,9 +235,13 @@ impl Pool {
 
     pub fn release_bytes(&mut self, bytes: usize) {
         debug_assert!(bytes <= self.shared_used);
-        let bytes = bytes.min(self.shared_used);
-        self.shared_used -= bytes;
-        self.refund(bytes);
+        self.release_storage(bytes.min(self.shared_used), 0);
+    }
+
+    fn release_storage(&mut self, payload: usize, indices: usize) {
+        self.shared_used -= payload;
+        self.index_held -= indices;
+        self.refund(payload + indices);
     }
 
     pub fn shared_free(&self) -> usize {
@@ -376,39 +380,46 @@ impl SendRing {
 
     pub fn write(&mut self, pool: &mut Pool, data: &[u8]) -> usize {
         let chunk = pool.chunk();
-        let mut done = 0;
-        while done < data.len() {
-            let end = self.head + self.len as usize;
-            let (ci, co) = (end / chunk, end % chunk);
-            if ci == self.chunks.len() && !self.push_chunk(pool) {
-                break;
-            }
-            let n = (chunk - co).min(data.len() - done);
-            self.chunks[ci][co..co + n].copy_from_slice(&data[done..done + n]);
-            done += n;
-            self.len += n as u32;
+        if data.is_empty() {
+            return 0;
         }
+        let end = self.head + self.len();
+        self.grow_to(pool, (end + data.len()).div_ceil(chunk));
+        let mut offset = end % chunk;
+        let mut done = 0;
+        for part in self.chunks.range_mut(end / chunk..) {
+            let n = (chunk - offset).min(data.len() - done);
+            part[offset..offset + n].copy_from_slice(&data[done..done + n]);
+            done += n;
+            offset = 0;
+        }
+        self.len += done as u32;
         done
     }
 
-    fn push_chunk(&mut self, pool: &mut Pool) -> bool {
-        if !self.can_append(pool, 1) {
-            return false;
+    fn grow_to(&mut self, pool: &mut Pool, needed: usize) {
+        let old = self.chunks.len();
+        if needed <= old || self.try_grow(pool, needed) || needed == old + 1 {
+            return;
         }
-        // The first chunk is the progress floor; later ones use shared credit.
-        let shared = !self.chunks.is_empty();
-        if shared && !pool.reserve(1) {
-            return false;
-        }
-        let needed = self.chunks.len() + 1;
-        if !fund_indices::<Chunk>(pool, &mut self.index_reserved, needed) {
-            if shared {
-                pool.release(1);
+        // A refused batch must not strand a funded prefix, including the progress floor.
+        for end in old + 1..=needed {
+            if !self.try_grow(pool, end) {
+                break;
             }
+        }
+    }
+
+    fn try_grow(&mut self, pool: &mut Pool, needed: usize) -> bool {
+        let old = self.chunks.len();
+        let shared = (needed - 1) - old.saturating_sub(1);
+        if !fund_ring::<Chunk>(pool, &mut self.index_reserved, needed, shared) {
             return false;
         }
         materialize_indices(&mut self.chunks, self.index_reserved, needed);
-        self.chunks.push_back(pool.alloc());
+        for _ in old..needed {
+            self.chunks.push_back(pool.alloc());
+        }
         true
     }
 
@@ -428,7 +439,7 @@ impl SendRing {
             ring: self,
             pool,
         };
-        while spare.ring.chunks.len() < last && spare.ring.push_chunk(spare.pool) {}
+        spare.ring.grow_to(spare.pool, last);
         let offered = limit.min(spare.ring.chunks.len() * chunk_len - end);
         if offered == 0 {
             return None;
@@ -509,29 +520,31 @@ impl SendRing {
             return;
         }
         let chunk = pool.chunk();
-        while self.head >= chunk {
-            self.pop_front(pool);
-            self.head -= chunk;
+        let freed = self.head / chunk;
+        if freed != 0 {
+            for part in self.chunks.drain(..freed) {
+                pool.free(part);
+            }
+            self.head %= chunk;
+            // A nonempty remainder still owns the floor chunk.
+            pool.release(freed);
         }
     }
 
     pub fn clear(&mut self, pool: &mut Pool) {
-        while !self.chunks.is_empty() {
-            self.pop_front(pool);
+        let shared = self.chunks.len().saturating_sub(1);
+        for part in self.chunks.drain(..) {
+            pool.free(part);
         }
         trim(&mut self.chunks);
-        retain_indices::<Chunk>(pool, &mut self.index_reserved, self.chunks.capacity());
+        refund_ring::<Chunk>(
+            pool,
+            &mut self.index_reserved,
+            self.chunks.capacity(),
+            shared,
+        );
         self.head = 0;
         self.len = 0;
-    }
-
-    fn pop_front(&mut self, pool: &mut Pool) {
-        if self.chunks.len() > 1 {
-            pool.release(1);
-        }
-        if let Some(c) = self.chunks.pop_front() {
-            pool.free(c);
-        }
     }
 
     #[cfg(feature = "fuzz-checks")]
@@ -571,18 +584,21 @@ impl Drop for SendSpare<'_> {
         if ring.chunks.len() == keep {
             return;
         }
+        let shared = ring.chunks.len().saturating_sub(1) - keep.saturating_sub(1);
         while ring.chunks.len() > keep {
             let chunk = ring.chunks.pop_back().unwrap();
-            if !ring.chunks.is_empty() {
-                self.pool.release(1);
-            }
             self.pool.free(chunk);
         }
         let capacity = self.old_capacity.max(index_cells(keep));
         if ring.chunks.capacity() > capacity {
             ring.chunks.shrink_to(capacity);
         }
-        retain_indices::<Chunk>(self.pool, &mut ring.index_reserved, ring.chunks.capacity());
+        refund_ring::<Chunk>(
+            self.pool,
+            &mut ring.index_reserved,
+            ring.chunks.capacity(),
+            shared,
+        );
     }
 }
 
@@ -627,7 +643,7 @@ impl RecvRing {
         if !pool.reserve(extra) {
             return false;
         }
-        if !fund_indices::<Option<Chunk>>(pool, &mut self.index_reserved, want + 1) {
+        if !fund_ring::<Option<Chunk>>(pool, &mut self.index_reserved, want + 1, 0) {
             pool.release(extra);
             return false;
         }
@@ -641,10 +657,11 @@ impl RecvRing {
             pool.release(self.charged - want);
             self.charged = want;
         }
-        retain_indices::<Option<Chunk>>(
+        refund_ring::<Option<Chunk>>(
             pool,
             &mut self.index_reserved,
             self.chunks.capacity().max(want + 1),
+            0,
         );
     }
 
@@ -737,7 +754,7 @@ impl RecvRing {
         self.free_chunks(pool);
         pool.release(self.charged);
         self.charged = 0;
-        retain_indices::<Option<Chunk>>(pool, &mut self.index_reserved, self.chunks.capacity());
+        refund_ring::<Option<Chunk>>(pool, &mut self.index_reserved, self.chunks.capacity(), 0);
     }
 
     fn free_chunks(&mut self, pool: &mut Pool) {
@@ -766,6 +783,8 @@ impl RecvRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod send_batch;
 
     fn pattern(n: usize, seed: u8) -> Vec<u8> {
         (0..n)

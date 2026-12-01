@@ -3,6 +3,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+#[cfg(test)]
+thread_local! { pub(crate) static CHARGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Growth may retain the old backing while allocating a doubled replacement.
 pub(crate) fn collection_peak<T>(len: usize) -> Option<usize> {
     let cells = len.max(4).checked_next_power_of_two()?;
@@ -24,8 +27,8 @@ pub(crate) fn map_peak<K, V>(len: usize) -> Option<usize> {
 /// A byte limit shared by every [`Stack`](crate::Stack) whose [`Config`](crate::Config) holds
 /// the same `Arc`. It counts the same commitments a stack's own `memory_limit` counts (per-flow
 /// floors, shared chunk commitments, descriptor storage), so a stack admits a flow or grows a
-/// window only when both limits have room, and gives everything back as its flows retire or
-/// the stack is dropped. Lock-free: one atomic update per chunk-sized charge, never per byte.
+/// window only when both limits have room, and refunds its commitments at retirement or drop.
+/// A send-ring batch charges new chunks and index growth in one atomic update.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: usize,
@@ -130,6 +133,8 @@ impl MemoryBudget {
     }
 
     pub(crate) fn try_charge(&self, bytes: usize) -> bool {
+        #[cfg(test)]
+        CHARGE_CALLS.set(CHARGE_CALLS.get() + 1);
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|&n| n <= self.limit)

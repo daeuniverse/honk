@@ -131,6 +131,33 @@ fn ack_promotes_a_pool_waiter_until_another_stack_refunds() {
 }
 
 #[test]
+fn cumulative_ack_returns_batch_credit_to_a_writer_on_another_stack() {
+    let now = Instant::now();
+    let budget = MemoryBudget::new(1 << 20);
+    let mut donor = stack(Some(budget.clone()), 128 << 10, now);
+    let mut waiter = stack(Some(budget.clone()), 128 << 10, now);
+    let tx = open(&mut donor, 443, u16::MAX);
+    let rx = open(&mut waiter, 8443, u16::MAX);
+    assert_eq!(donor.tcp_write(tx, &[3; 3 * CHUNK]), Ok(3 * CHUNK));
+    assert_eq!(waiter.tcp_write(rx, &[4; CHUNK]), Ok(CHUNK));
+    let _held = budget.reserve(budget.available()).unwrap();
+    assert_eq!(waiter.tcp_write(rx, &[5]), Err(StreamError::WouldBlock));
+    assert!(waiter.poll_event().is_none());
+    let mut packet = [0; MSS as usize + 40];
+    for i in 0..16 {
+        donor.poll_transmit(now + std::time::Duration::from_millis(i), &mut packet);
+    }
+    let Some(Flow::Tcp(t)) = donor.table.get(tx) else {
+        unreachable!()
+    };
+    assert_eq!(t.snd_nxt.wrapping_sub(t.snd_una) as usize, 3 * CHUNK);
+    let ack = t.snd_nxt;
+    peer_ack(&mut donor, tx, ack, false, u16::MAX);
+    assert_eq!(waiter.poll_event(), Some((rx, Ready::WRITABLE)));
+    assert_eq!(waiter.tcp_write(rx, &[5; 2 * CHUNK]), Ok(2 * CHUNK));
+}
+
+#[test]
 fn returned_tx_loan_credit_wakes_a_borrowed_writer_on_another_stack() {
     let now = Instant::now();
     let budget = MemoryBudget::new(1 << 20);
@@ -148,12 +175,12 @@ fn returned_tx_loan_credit_wakes_a_borrowed_writer_on_another_stack() {
             .unwrap(),
         CHUNK
     );
-    let _held = budget.reserve(budget.available() - CHUNK).unwrap();
+    let _held = budget.reserve(budget.available() - 3 * CHUNK).unwrap();
     let epoch = budget.release_epoch();
     assert_eq!(
         donor
-            .tcp_reserve_tx(donor_id, 2 * CHUNK, |parts| {
-                assert_eq!(parts.len(), 2);
+            .tcp_reserve_tx(donor_id, 4 * CHUNK, |parts| {
+                assert_eq!(parts.len(), 4);
                 assert_eq!(budget.available(), 0);
                 assert!(matches!(
                     waiter.tcp_reserve_tx_chunk(waiter_id, CHUNK, |_| panic!("unfunded loan")),
@@ -167,20 +194,22 @@ fn returned_tx_loan_credit_wakes_a_borrowed_writer_on_another_stack() {
             .unwrap(),
         0
     );
-    assert_eq!(budget.available(), CHUNK);
-    assert_ne!(budget.release_epoch(), epoch);
+    assert_eq!(budget.available(), 3 * CHUNK);
+    assert_eq!(budget.release_epoch(), epoch.wrapping_add(1));
     assert_eq!(waiter.poll_event(), Some((waiter_id, Ready::WRITABLE)));
     assert!(!waiter.has_pending_writers());
     assert!(waiter.poll_event().is_none());
     assert_eq!(
         waiter
-            .tcp_reserve_tx_chunk(waiter_id, CHUNK, |parts| {
-                parts[0].fill(2);
-                Ok(CHUNK)
+            .tcp_reserve_tx(waiter_id, 3 * CHUNK, |parts| {
+                for part in parts {
+                    part.fill(2);
+                }
+                Ok(3 * CHUNK)
             })
             .unwrap()
             .unwrap(),
-        CHUNK
+        3 * CHUNK
     );
     assert_eq!(budget.available(), 0);
 }
