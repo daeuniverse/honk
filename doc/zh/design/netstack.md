@@ -182,7 +182,7 @@ AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEE
 
 `control::packet_endpoint::PacketEndpoints` 消费未启动的控制面及共享同一预算的显式 scopes。supervisor 会 join scope、TCP、UDP 和退休工作；取消 shutdown 等待者不会取消已接纳清理。TCP 复用既有路由/dial/Score 路径，采用 copy relay，不伪造内核接纳或 splice。UDP 复用同一个 endpoint/source pool 和捕获的 packet reply sender，不占 reply FD。endpoint/source/foreign-reply/sniffer 键均包含 scope；packet 退休不能修改碰巧相同的内核状态。DNS 仍先执行流量策略，must/Block 保持终端性。
 
-物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（一或两个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。只有选中的内建 Direct 连接器没有代理路由时，才能把已连接的普通 socket 交给该 owner。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。代理链仍逐跳执行。
+物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（一或两个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。队列可接管没有代理路由的内建 Direct 连接，也可在没有路由证据的内建单跳 SOCKS5 完成 CONNECT 后接管原 socket。代理链、折叠的 SOCKS5 出口及自定义代理处理器不满足条件。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。
 
 Remote TCP 每个方向各有一个单生产者、单消费者环，最多容纳 32 个块。每个分片的所有流共享一个缓存，只接纳已足额扣账的 16 KiB 或 64 KiB 块。每个分片最多保留 64 个块，所有分片共同分配捕获根预算的十六分之一用于缓存载荷。普通 4 KiB 小块消费完即归还额度，但用于接替借出预读块的那一块仍按实际容量计费。预留失败时，owner 先归还缓存，再重试一次。分片关闭时清空缓存，晚到的归还也释放额度。
 
@@ -222,7 +222,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 单队列 TUN 选择 bulk 128 与配置的逻辑 MTU（默认 1500），使用一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU frame 各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列使用一个非物理 realm，在各归属者之间划分 Stack 与输出容量，realm 内共享半开 TCP、待处理 UDP 和 ICMP 限额。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
-未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。只有内置 Direct 胜出且嗅探缓冲区为空时，队列才接管已连接的出站 socket。注册被拒时，共享中继继续使用同一 socket。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
+未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 
 普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、WireGuard 和 `udp_send_from` 仍使用完整校验和。物理 XDP 仅在 realm 已协商 TX 校验和元数据且报文符合条件时请求补全，否则使用完整校验和。普通 TUN 或能直接生成输出的 XDP Endpoint 队列使用现有 epoll 驱动符合条件的私有 Direct socket，各流共用队列接收缓冲区。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重拨、不重发已接受的数据报。
 

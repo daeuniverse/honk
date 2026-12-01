@@ -1175,6 +1175,21 @@ impl ControlPlaneHandle {
                     && self
                         .proxy_registry
                         .can_handoff_packet_direct(&runtime_generation, &target);
+                let pool_refill = |domain, generation| dial::TcpPoolRefill {
+                    pool: Arc::clone(&self.connection_pool),
+                    registry: Arc::clone(&self.proxy_registry),
+                    generation,
+                    target: (original_dst, domain),
+                    connect_timeout,
+                    health_ipver,
+                };
+                #[cfg(packet_datapath)]
+                let proxy_relay_node = if worker.is_some() && !handoff_direct {
+                    self.proxy_registry
+                        .plain_packet_relay_node(&runtime_generation, &target)
+                } else {
+                    None
+                };
                 let mut conn_progress = relay::RelayProgress {
                     upload: conn_upload,
                     download: conn_download,
@@ -1186,7 +1201,7 @@ impl ControlPlaneHandle {
                 let mut direct_fallback = None;
                 #[cfg(packet_datapath)]
                 if let Some(worker) = worker.as_deref_mut().filter(|_| {
-                    handoff_direct
+                    (handoff_direct || proxy_relay_node.is_some())
                         && (flow.is_local()
                             || (sniff_result.buffered.is_empty() && route_traffic.is_none()))
                         && proxy_stream.stream.as_ref().as_any().is::<TcpStream>()
@@ -1203,6 +1218,12 @@ impl ControlPlaneHandle {
                     ) {
                         Ok(worker::DirectStart::Submitted(observer, credit, tun_lease)) => {
                             let job = worker::WorkerDirect {
+                                refill: proxy_relay_node
+                                    .filter(|_| replenishes_pool(&outbound_name, &target))
+                                    .cloned()
+                                    .map(|node| {
+                                        (pool_refill(target_domain, runtime_generation), node)
+                                    }),
                                 tun_lease,
                                 tun_copy: None,
                                 flow,
@@ -1419,14 +1440,8 @@ impl ControlPlaneHandle {
                 );
 
                 if relay_succeeded && replenishes_pool(&outbound_name, &target) {
-                    self.replenish_tcp_pool(
-                        target.node,
-                        (original_dst, target_domain),
-                        &runtime_generation,
-                        connect_timeout,
-                        score_reporter,
-                        health_ipver,
-                    );
+                    pool_refill(target_domain, runtime_generation)
+                        .replenish_tcp_pool(target.node, score_reporter);
                 }
 
                 Ok(())

@@ -196,6 +196,7 @@ fn reserve_job<F: Future<Output = ()>>(
 }
 
 pub(super) struct WorkerDirect {
+    pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
     pub(super) tun_lease: Option<DirectRelayLease>,
     pub(super) tun_copy: Option<MemoryReservation>,
     pub(super) flow: TcpFlow,
@@ -296,6 +297,7 @@ impl WorkerDirect {
         }
         #[cfg(feature = "native-api")]
         let terminal = completion.terminal();
+        let relay_succeeded = !closing && matches!(completion, RelayCompletion::Relayed(Ok(_)));
         let outcome = match completion {
             RelayCompletion::Closed => ScoreOutcome::Cancelled,
             RelayCompletion::LocalError(error) => {
@@ -334,8 +336,12 @@ impl WorkerDirect {
             .outcome();
             self.observation.finish(state, reason);
         }
-        #[cfg(not(feature = "native-api"))]
-        let _ = retired;
+        if retired
+            && relay_succeeded
+            && let Some((refill, node)) = self.refill
+        {
+            refill.replenish_tcp_pool(node, self.score);
+        }
     }
 
     fn tun_fallback(
@@ -576,6 +582,7 @@ mod tests {
                     panic!("Direct refusal must return the original socket");
                 };
                 let mut job = WorkerDirect {
+                    refill: None,
                     tun_lease:None,tun_copy:None,
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
                     observer,

@@ -21,6 +21,15 @@ pub(super) struct TcpDialWinner {
     pub(super) observer: Option<honk_outbound::runtime::flow_observation::FlowObserver>,
 }
 
+pub(super) struct TcpPoolRefill {
+    pub(super) pool: Arc<ConnectionPool>,
+    pub(super) registry: Arc<ProxyRegistry>,
+    pub(super) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    pub(super) target: (SocketAddr, Option<String>),
+    pub(super) connect_timeout: Duration,
+    pub(super) health_ipver: IpVersion,
+}
+
 impl ControlPlaneHandle {
     /// Race the candidate dials: the first success wins, losers are
     /// cancelled, and fresh connections for losers are deposited into the
@@ -538,30 +547,32 @@ impl ControlPlaneHandle {
             }
         })
     }
+}
 
+impl TcpPoolRefill {
     pub(super) fn replenish_tcp_pool(
-        &self,
-        node: Node,
-        target: (SocketAddr, Option<String>),
-        runtime_generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-        connect_timeout: Duration,
-        score_reporter: Option<crate::group::ScoreReporter>,
-        health_ipver: IpVersion,
+        self,
+        node: impl std::borrow::Borrow<Node> + Send + 'static,
+        pool_feedback: Option<crate::group::ScoreReporter>,
     ) {
-        let (original_dst, target_domain) = target;
-        let pool = self.connection_pool.clone();
-        let registry = self.proxy_registry.clone();
-        let generation = Arc::clone(runtime_generation);
-        let pool_feedback = score_reporter;
-        let pool_health_family = health_ipver;
+        let Self {
+            pool,
+            registry,
+            generation: runtime_generation,
+            target: (original_dst, target_domain),
+            connect_timeout,
+            health_ipver: pool_health_family,
+        } = self;
+        let generation = Arc::clone(&runtime_generation);
         let epoch = honk_outbound::util::current_network_epoch();
         let _ = runtime_generation.spawn_background(async move {
+            let node = node.borrow();
             let (ready_capable, bare_capable) = registry
                 .find(node.protocol())
                 .map(|entry| {
                     (
-                        (entry.descriptor.pool_ready_streams)(&node),
-                        (entry.descriptor.pool_bare_tcp)(&node),
+                        (entry.descriptor.pool_ready_streams)(node),
+                        (entry.descriptor.pool_bare_tcp)(node),
                     )
                 })
                 .unwrap_or((false, false));
@@ -676,7 +687,9 @@ impl ControlPlaneHandle {
             }
         });
     }
+}
 
+impl ControlPlaneHandle {
     /// Dial a selected target: a route over the generation's hop runtimes,
     /// which no pool or mark applies to, or a node through
     /// [`Self::dial_pooled`].

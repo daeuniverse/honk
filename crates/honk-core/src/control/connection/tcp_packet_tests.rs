@@ -920,6 +920,10 @@ fn config() -> Config {
 }
 
 fn plane(config: Config) -> anyhow::Result<ControlPlane> {
+    plane_with_registry(config, ProxyRegistry::default_resolver()?)
+}
+
+fn plane_with_registry(config: Config, registry: ProxyRegistry) -> anyhow::Result<ControlPlane> {
     let resolver = DnsResolver::new(&config.dns)?;
     let forwarder = resolver.forwarder();
     let router = Router::from_config(&config.routing)?;
@@ -927,7 +931,7 @@ fn plane(config: Config) -> anyhow::Result<ControlPlane> {
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
-        Arc::new(ProxyRegistry::default_resolver()?),
+        Arc::new(registry),
         resolver,
         forwarder,
     )

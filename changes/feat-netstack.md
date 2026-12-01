@@ -67,3 +67,4 @@ Added
 - Charge and refund TCP send-ring payload and index storage in batches without blocking writes that can still accept a prefix.
 - Let ordinary packet-stream flush check stack liveness without waiting for the scope mutex; auxiliary rebinds and physical stream drains keep their existing fences.
 - Encode TUN offload headers directly for validated TCP send-ring slices; other output retains the general wire validator.
+- Relay eligible single-hop built-in SOCKS5 TCP connections on their packet queue after CONNECT, preserving the original socket on capacity refusal and replenishing hot targets only after successful retirement.

@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::netstack::{CAPTURE_MEMORY, PacketDriver, capture_realm, capture_tun_realm};
-use crate::control::packet_endpoint::PacketEndpoints;
+use crate::control::packet_endpoint::{PacketEndpointOwner, PacketEndpoints};
 use crate::test_support::{Socks5Relay, socks5_chain, socks5_relay};
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
 use honk_datapath::{ScopeId, buffer::TxClass};
@@ -8,14 +8,59 @@ use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+#[path = "worker/socks5.rs"]
+mod socks5;
+
 struct WorkerWire {
     endpoints: PacketEndpoints,
     driver: PacketDriver,
     peers: Option<Arc<PeerAuthority>>,
     client: Stack,
+    hold_bulk: bool,
+    held: Option<OutputLease>,
 }
 
 impl WorkerWire {
+    async fn start(
+        plane: ControlPlane,
+        plain: bool,
+    ) -> anyhow::Result<(Self, PacketEndpointOwner, Arc<MemoryBudget>)> {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) = if plain {
+            capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget)?
+        } else {
+            capture_realm(1500, 1, 16, 1, 1, &budget)?
+        };
+        let admission = Arc::new(AtomicBool::new(false));
+        realm.install_admission_fence(Arc::clone(&admission))?;
+        let (endpoints, mut owner, mut drivers) =
+            PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
+                .await?;
+        let mut driver = drivers.pop().unwrap();
+        let peers = if plain {
+            PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)?
+                .expect("TUN Direct funded");
+            None
+        } else {
+            driver.make_local(1)?;
+            Some(PeerAuthority::new(Arc::clone(&admission), &budget)?)
+        };
+        let mut client_config = honk_netstack::Config::new([61; 32]);
+        client_config.local_v4 = Some("10.0.0.2".parse()?);
+        let mut wire = Self {
+            endpoints,
+            driver,
+            peers,
+            client: Stack::new(client_config, Instant::now()),
+            hold_bulk: false,
+            held: None,
+        };
+        wire.driving(poll_fn(|cx| owner.poll_ready(cx))).await??;
+        admission.store(true, Ordering::Release);
+        wire.endpoints.capture_ready()?;
+        Ok((wire, owner, budget))
+    }
+
     fn attached(&self, source: SocketAddr, destination: SocketAddr) -> bool {
         if self.peers.is_some() {
             self.driver.local_direct_attached(source, destination)
@@ -69,7 +114,12 @@ impl WorkerWire {
             {
                 let output = batch[0].take().unwrap();
                 let _ = self.client.receive(now, output.packet());
-                output.release();
+                if self.hold_bulk && class == TxClass::Bulk {
+                    self.hold_bulk = false;
+                    self.held = Some(output);
+                } else {
+                    output.release();
+                }
             }
         }
         while self.client.poll_event().is_some() {}
@@ -217,36 +267,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         "validate Direct authorization before establishing the packet flow"
     );
 
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = if plain {
-        capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget)?
-    } else {
-        capture_realm(1500, 1, 16, 1, 1, &budget)?
-    };
-    let admission = Arc::new(AtomicBool::new(false));
-    realm.install_admission_fence(Arc::clone(&admission))?;
-    let (endpoints, mut owner, mut drivers) =
-        PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST).await?;
-    let mut driver = drivers.pop().unwrap();
-    let peers = if plain {
-        PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)?
-            .expect("TUN Direct funded");
-        None
-    } else {
-        driver.make_local(1)?;
-        Some(PeerAuthority::new(Arc::clone(&admission), &budget)?)
-    };
-    let mut client_config = honk_netstack::Config::new([61; 32]);
-    client_config.local_v4 = Some("10.0.0.2".parse()?);
-    let mut wire = WorkerWire {
-        endpoints,
-        driver,
-        peers,
-        client: Stack::new(client_config, Instant::now()),
-    };
-    wire.driving(poll_fn(|cx| owner.poll_ready(cx))).await??;
-    admission.store(true, Ordering::Release);
-    wire.endpoints.capture_ready()?;
+    let (mut wire, owner, budget) = WorkerWire::start(plane, plain).await?;
     let id = wire
         .client
         .tcp_connect(Instant::now(), destination)

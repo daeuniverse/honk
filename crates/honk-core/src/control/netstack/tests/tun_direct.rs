@@ -1,9 +1,18 @@
 use super::*;
-use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome};
+use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome, DirectReactor};
 use crate::relay::RelayProgress;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::task::Wake;
+
+impl PacketDriver {
+    pub(in crate::control) fn use_one_tun_tcp_slot(&mut self) -> io::Result<()> {
+        self.tun_pump = Some(Box::new(DirectReactor::new(1, |bytes| {
+            self.scope.0.budget.reserve(bytes)
+        })?));
+        Ok(())
+    }
+}
 
 struct Reentrant(PacketScope, AtomicUsize);
 impl Wake for Reentrant {

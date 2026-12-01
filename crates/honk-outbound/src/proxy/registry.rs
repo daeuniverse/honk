@@ -41,6 +41,8 @@ macro_rules! rprx_handlers {
 pub struct ProtocolEntry {
     pub descriptor: &'static crate::descriptor::ProtocolDescriptor,
     pub tcp: Arc<dyn TcpOutbound>,
+    // Set only by the built-in registration whose CONNECT leaves no buffered protocol bytes.
+    plain_packet_relay: bool,
     /// Handshakes with an intermediate hop on a supplied UDP carrier stream.
     pub(super) tunneled_tcp: Option<Arc<dyn TcpOutbound>>,
     pub packet: Option<Arc<dyn PacketOutbound>>,
@@ -60,6 +62,7 @@ impl ProtocolEntry {
         Self {
             descriptor: crate::descriptor::descriptor(protocol),
             tcp: handler,
+            plain_packet_relay: false,
             tunneled_tcp: None,
             packet: None,
             tunneled_packet: None,
@@ -202,13 +205,14 @@ impl ProxyRegistry {
         let mut registry = Self::new();
 
         let socks5 = Arc::new(Socks5Handler::new());
-        registry.register(
-            ProtocolEntry::new(NodeProtocol::Socks5, socks5.clone())
+        registry.register(ProtocolEntry {
+            plain_packet_relay: true,
+            ..ProtocolEntry::new(NodeProtocol::Socks5, socks5.clone())
                 .with_tunneled_tcp(socks5.clone())
                 .with_packet(socks5.clone())
                 .with_shared(socks5.clone())
-                .with_probeable(socks5),
-        );
+                .with_probeable(socks5)
+        });
         let direct = Arc::new(DirectHandler::new());
         registry.register(
             ProtocolEntry::new(NodeProtocol::Direct, direct.clone())
@@ -324,6 +328,21 @@ impl ProxyRegistry {
             && generation
                 .get_ref(&target.node.id)
                 .is_none_or(|runtime| runtime.node.protocol() == NodeProtocol::Direct)
+    }
+
+    /// The pinned proxy node whose successful single-hop dial leaves a bare worker socket.
+    pub fn plain_packet_relay_node<'a>(
+        &self,
+        generation: &'a crate::runtime::OutboundRuntimeRegistry,
+        target: &crate::group::OwnedTarget,
+    ) -> Option<&'a Arc<Node>> {
+        if target.uses_route_evidence() || generation.is_shutdown() {
+            return None;
+        }
+        let node = &generation.get_ref(&target.node.id)?.node;
+        let protocol = node.protocol();
+        (protocol == target.node.protocol() && self.find(protocol)?.plain_packet_relay)
+            .then_some(node)
     }
 
     pub(super) fn register_chain(&mut self) {
