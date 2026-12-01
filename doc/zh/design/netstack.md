@@ -139,7 +139,7 @@ TCP 退役观察者和等待发送额度的 UDP 发送者共用 scope 的有界�
 
 只有任务计费成功后才从原列表取走 scope owner。接纳失败时，已计费 supervisor 保留所有未启动 owner，在 producer、应用和退休工作结束后完成其真实清理；任何已导出输出尚未归还时，就绪等待都不能结束。panic payload 保留到全部原 owner 和已接纳任务 join 完成。
 
-对于已准入的 XDP realm，仅当经过溢出检查的完整长度 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才在最终单个 UMEM frame 内生成输出；既有物理端口最大长度限制继续生效。Stack 使用完整 scope L3 容量和 启动时协商的单包能力，不能缩短容量以强行满足资格。符合资格的 driver 只禁用 CPU 拉取：timer、pending close、event、唤醒注册、退休和真实 finish 继续运行。有界直接输出轮次结束后才刷新最终 deadline/event/reap/finish 状态，包括无输出和本地处置的结果。普通 owner、显式时钟 CPU drive 及不符合资格/jumbo realm 继续 CPU 物化，包括控制输出和 SG 提交。
+对于已准入的 XDP realm，仅当经过溢出检查的完整长度 `14 + 4 * vlan_count + logical_mtu.max(1280)` 不超过 `FRAME_SIZE` 时，Endpoint 才在最终单个 UMEM frame 内生成输出；既有物理端口最大长度限制继续生效。Stack 使用完整 scope L3 容量和启动时协商的单包能力，不能缩短容量以强行满足资格。符合资格的 driver 只禁用 CPU 拉取：timer、pending close、event、唤醒注册、退休和真实 finish 继续运行。有界直接输出轮次结束后才刷新最终 deadline/event/reap/finish 状态，包括无输出和本地处置的结果。普通 owner、显式时钟 CPU drive 及不符合资格/jumbo realm 继续 CPU 物化，包括控制输出和 SG 提交。
 
 物理 XDP 只在启动时协商 TX 校验和元数据。同一 realm 的所有出口队列都必须实际绑定 ZeroCopy、通告 netdev XSK TX 校验和位并注册 32 字节前缀，物理和带标签逻辑 MTU 也都必须能放入单个块。否则由栈计算完整校验和。每个队列和 realm 的 `XDP queue bound` 日志记录通告位、注册长度、有效状态和回退原因。前缀使所有 TX 地址后移；即使是 Full 报文也会显式清零标志。只有未分片的 TCP 数据和 UDP 数据报请求 L4 校验和补全，IPv4 首部校验和仍由软件计算。Linux 6.12.0 和 7.2.5 的 veth Copy 仅在测试中验证此 ABI；上游 i40e X710 不通告此位，走软件路径。Copy 测试不能认证通告此位的网卡或固件。
 
@@ -149,7 +149,7 @@ TCP 退役观察者和等待发送额度的 UDP 发送者共用 scope 的有界�
 
 Stack 发包前，Port 与 scope 均先预留 frame 和 descriptor credit；无输出、错误或 unwind 时取消未发布预留。driver 在 scope 锁内安装原始 `Transmit::flow`、peer 和 slot 所有权，并从已持有的 peer 取得物理回程路径快照与报文地址族。随后由同一回调在锁外校验设备、VLAN 并填写以太网头，中间不 await 或处理 RX。没有 peer 所有权则处置输出，不重放；头部或长度不符是错误。后续 QoS 变更不能改动已发布字节。
 
-CPU 与直接生成输出共用 `Retained::Endpoint(OutputOwner)`，在同一 CQ batch 内按精确 scope 混合归还。TCP 重传 ring 和 ACK 生命周期仍与 UMEM/CQ 分离：ACK 不能释放在途 DMA owner，CQ 不能确认 TCP。既有 CPU backing 与进程生命周期 UMEM 仍完整计费。符合资格的直接生成输出只移除一次中间 Endpoint CPU-IP-frame 到 UMEM 的复制；TCP payload 复制/校验和及 socket/relay 复制仍存在。这不是免 payload 复制的 TCP、通用 UDP zero-copy、更低常驻内存或已测性能收益；既有 E3.1 driver handoff 不变。
+CPU 与直接生成输出共用 `Retained`（`OutputOwner` 的别名），在同一 CQ batch 内按精确 scope 混合归还。TCP 重传 ring 和 ACK 生命周期仍与 UMEM/CQ 分离：ACK 不能释放在途 DMA owner，CQ 不能确认 TCP。既有 CPU backing 与进程生命周期 UMEM 仍完整计费。符合资格的直接生成输出只移除一次中间 Endpoint CPU-IP-frame 到 UMEM 的复制；TCP payload 复制/校验和及 socket/relay 复制仍存在。这不是免 payload 复制的 TCP、通用 UDP zero-copy、更低常驻内存或已测性能收益；既有 E3.1 driver handoff 不变。
 
 物理 XDP 关停时，driver 可丢弃仍在 CPU 队列、尚未发布的输出，不再向设备补包。已发布的描述符保留原 owner，只有真实 CQ 才能归还；停止 worker 不能代替完成。
 
@@ -180,9 +180,9 @@ AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEE
 
 物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（一或两个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。只有选中的内建 Direct 连接器没有代理路由时，才能把已连接的普通 socket 交给该 owner。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。代理链仍逐跳执行。
 
-Remote TCP 每个方向各有一个单生产者、单消费者环，最多容纳 32 个块。每个分片的所有流共享一个缓存，只接纳已足额扣账的 16 KiB 块。每个分片最多保留 64 个块，所有分片共同分配捕获根预算的十六分之一用于缓存载荷。普通 4 KiB 小块消费完即归还额度，但用于接替借出预读块的那一块仍按实际容量计费。预留失败时，owner 先归还缓存，再重试一次。分片关闭时清空缓存，晚到的归还也释放额度。
+Remote TCP 每个方向各有一个单生产者、单消费者环，最多容纳 32 个块。每个分片的所有流共享一个缓存，只接纳已足额扣账的 16 KiB 或 64 KiB 块。每个分片最多保留 64 个块，所有分片共同分配捕获根预算的十六分之一用于缓存载荷。普通 4 KiB 小块消费完即归还额度，但用于接替借出预读块的那一块仍按实际容量计费。预留失败时，owner 先归还缓存，再重试一次。分片关闭时清空缓存，晚到的归还也释放额度。
 
-Worker Remote TCP 借用上传块直到出站接受。下行直接读入已计费的 4 KiB 或 16 KiB 环形队列块。Worker 准入和 Direct 回退都预留一个 4 KiB 预读块及其元数据、句柄，避免写环满时看不到首回包或 EOF。块一直计费到消费完毕；仅 TCP 栈实际接受的字节计为交付。
+Worker Remote TCP 借用上传块直到出站接受。下行直接读入已计费的 4 KiB 或 16 KiB 环形队列块。持续读满批量块且额度充足时，可升至 64 KiB。Worker 准入和 Direct 回退都预留一个 4 KiB 预读块及其元数据、句柄，避免写环满时看不到首回包或 EOF。块一直计费到消费完毕；仅 TCP 栈实际接受的字节计为交付。
 
 worker 的 epoll 同时等待队列、socket 和唤醒描述符。Direct 软件句柄同时核验槽位和代际。旧代仍有输出在途时，同一 TCP 槽位可以接纳新流。旧流的退役回调须等应用关闭、协议退出（包括 TIME_WAIT）及原代际最后一份输出归还后才执行。
 
@@ -220,7 +220,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。只有内置 Direct 胜出且嗅探缓冲区为空时，队列才接管已连接的出站 socket。注册被拒时，共享中继继续使用同一 socket。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 
-普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、XDP、WireGuard 和 `udp_send_from` 仍使用完整校验和。普通 TUN 或能直接生成输出的 XDP Endpoint 队列使用现有 epoll 驱动符合条件的私有 Direct socket，各流共用队列接收缓冲区。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重拨、不重发已接受的数据报。
+普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、WireGuard 和 `udp_send_from` 仍使用完整校验和。物理 XDP 仅在 realm 已协商 TX 校验和元数据且报文符合条件时请求补全，否则使用完整校验和。普通 TUN 或能直接生成输出的 XDP Endpoint 队列使用现有 epoll 驱动符合条件的私有 Direct socket，各流共用队列接收缓冲区。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重拨、不重发已接受的数据报。
 
 队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
 
