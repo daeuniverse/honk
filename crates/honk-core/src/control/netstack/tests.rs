@@ -1620,11 +1620,21 @@ fn stale_or_closing_flow_marker_does_not_admit_another_incarnation() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mobile_budget_funds_the_configured_stack_share() {
-    for (mib, stack_mib) in [(24, 12), (32, 16)] {
+    for realms in 1..=64 {
+        assert_eq!(
+            super::realm::flow_limits(CAPTURE_MEMORY, realms),
+            ((4096 / realms).min(1024), 256)
+        );
+    }
+    for (mib, stack_mib, expected_slots, waiters) in [(24, 12, 256, 64), (32, 16, 341, 85)] {
         let budget = MemoryBudget::new(mib << 20);
         let (scope, owner) = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &budget)
             .expect("mobile capture must fit without a desktop-sized reservation");
         let slots = scope.0.configured_slots;
+        assert_eq!(
+            (slots, scope.0.inner.lock().waiters.len()),
+            (expected_slots, waiters)
+        );
         let mut expected = Config::new([3; 32]);
         expected.mode = Mode::Transparent {
             exclude: Default::default(),

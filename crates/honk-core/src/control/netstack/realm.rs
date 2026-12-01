@@ -389,6 +389,16 @@ pub(crate) fn capture_tun_realm(
 }
 
 #[cfg(packet_datapath)]
+pub(super) fn flow_limits(bytes: usize, realms: usize) -> (usize, usize) {
+    let bytes_per_slot = CAPTURE_MEMORY / 2 / 4096;
+    let slots = (bytes / 2 / realms / bytes_per_slot).min((4096 / realms).min(1024));
+    let waiters = (bytes.min(CAPTURE_MEMORY) / (CAPTURE_MEMORY / 256))
+        .max(slots / 4)
+        .min(256);
+    (slots, waiters)
+}
+
+#[cfg(packet_datapath)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn capture_partition(
     mtu: u32,
@@ -423,9 +433,7 @@ pub(super) fn capture_partition(
     );
     let scope = ScopeId::allocate().ok_or_else(|| invalid("scope identities exhausted"))?;
     let now = Instant::now();
-    let scale = |n: usize| n * budget.limit().min(CAPTURE_MEMORY) / CAPTURE_MEMORY;
-    let slots = scale((4096 / realms).min(1024));
-    let waiters = scale(256);
+    let (slots, waiters) = flow_limits(budget.limit(), realms);
     if slots < workers || waiters < workers {
         return Err(capacity().into());
     }

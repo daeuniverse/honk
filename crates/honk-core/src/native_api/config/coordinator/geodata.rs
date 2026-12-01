@@ -363,6 +363,7 @@ fn prepare_and_replace(
         &crate::dns::routing::DnsRouter::geo_requirements(&loaded.config.dns),
     );
     let mut captured = offline::capture_for_coordinator(
+        service.profile,
         loaded,
         store.dependency_root(),
         active,
@@ -518,7 +519,7 @@ fn prepare_and_replace(
     .map_err(|_| failure("asset_validation_failed", &writes))?;
     let validated = captured
         .with_geo(geo)
-        .and_then(offline::CapturedConfig::validate)
+        .and_then(|captured| captured.validate_for(service.profile))
         .map_err(|_| failure("candidate_validation_failed", &writes))?;
     if diagnostics
         .iter()

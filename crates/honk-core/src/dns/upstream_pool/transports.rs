@@ -318,7 +318,7 @@ impl UpstreamPool {
         if let Some(fork) = self.runtime_generation.get() {
             honk_outbound::runtime::OutboundRuntimeRegistry::invalidate_dns_sessions(fork).await?;
         }
-        reset.reopen();
+        drop(reset);
         Ok(())
     }
 

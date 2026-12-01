@@ -179,16 +179,67 @@ impl DbStore {
     /// Opens or creates the db. `entry` names the main source when the db is still
     /// empty; otherwise the active revision's own entry wins.
     pub(crate) fn open(state: Arc<StateDb>, entry: &Path) -> Result<Self, StoreError> {
+        Self::open_for(state, entry, super::super::AdmissionProfile::Daemon)
+    }
+
+    pub(crate) fn open_for(
+        state: Arc<StateDb>,
+        entry: &Path,
+        profile: super::super::AdmissionProfile,
+    ) -> Result<Self, StoreError> {
         let import_entry = lexical(entry)?;
         let (root_entry, head, secrets) = {
             let connection = state.strict();
-            let root_entry = match active_revision(&connection)? {
+            let active = match active_revision(&connection) {
+                Ok(revision) => revision,
+                Err(StoreError::Corrupt) if profile.in_process() => None,
+                Err(e) => return Err(e),
+            };
+            let active = if active.is_none() && profile.in_process() {
+                let mut stmt = connection
+                    .prepare("SELECT number FROM revision ORDER BY number DESC")
+                    .map_err(sql)?;
+                let mut valid = None;
+                for number in stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(sql)? {
+                    let n = number.map_err(sql)?;
+                    match revision(&connection, n) {
+                        Ok(Some((root, r))) => {
+                            valid = Some((n, root, r));
+                            break;
+                        }
+                        Err(StoreError::Corrupt) => continue,
+                        Err(e) => return Err(e),
+                        Ok(None) => return Err(StoreError::Corrupt),
+                    }
+                }
+                valid
+            } else {
+                active
+            };
+            let root_entry = match active {
                 Some((_, root, revision)) => root.join(&revision.sources[0].name),
                 None => import_entry.clone(),
             };
             (
                 root_entry,
-                head_and_parent(&connection)?,
+                if profile.in_process() {
+                    head(&connection)?
+                        .map(|n| -> Result<_, StoreError> {
+                            let parent = connection
+                                .query_row(
+                                    "SELECT parent FROM revision WHERE number=?1",
+                                    [n],
+                                    |r| r.get::<_, Option<i64>>(0),
+                                )
+                                .optional()
+                                .map_err(sql)?
+                                .flatten();
+                            Ok((n, parent))
+                        })
+                        .transpose()?
+                } else {
+                    head_and_parent(&connection)?
+                },
                 listener_secrets(&connection)?,
             )
         };
@@ -263,6 +314,13 @@ impl DbStore {
 
     /// The durable head and its revision list, newest first, from one read transaction.
     pub(crate) fn revisions(&self) -> Result<(Option<i64>, Vec<RevisionInfo>), StoreError> {
+        self.revision_rows(false)
+    }
+
+    pub(crate) fn revision_rows(
+        &self,
+        tolerate_corrupt_sources: bool,
+    ) -> Result<(Option<i64>, Vec<RevisionInfo>), StoreError> {
         let mut connection = self.state.strict();
         let transaction = connection.transaction().map_err(sql)?;
         let active = head(&transaction)?;
@@ -273,7 +331,10 @@ impl DbStore {
         let revisions = rows
             .map(|row| {
                 let (mut info, sources) = row.map_err(sql)?;
-                let sources = checked_sources(&sources, &info.content_sha256, info.bytes)?;
+                let sources = match checked_sources(&sources, &info.content_sha256, info.bytes) {
+                    Err(StoreError::Corrupt) if tolerate_corrupt_sources => return Ok(info),
+                    result => result?,
+                };
                 info.sources = sources
                     .into_iter()
                     .map(|source| (source.name, source.sha256))
@@ -339,6 +400,26 @@ impl DbStore {
         self.load_sources(&sources, &secrets, diagnostics)
             .map(Some)
             .map_err(|_| StoreError::Invalid)
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn restore_head(
+        &self,
+        expected: Option<i64>,
+        selected: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.state.strict();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        if head(&tx)? != expected || revision(&tx, selected)?.is_none() {
+            return Err(StoreError::Invalid);
+        }
+        tx.execute("INSERT INTO head(id,active) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET active=excluded.active",[selected]).map_err(sql)?;
+        let restored = head_and_parent(&tx)?;
+        tx.commit().map_err(sql)?;
+        *self.head.lock() = restored;
+        Ok(())
     }
 
     /// A candidate that did not come from editing one pinned source.

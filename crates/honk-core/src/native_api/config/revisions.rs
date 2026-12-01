@@ -116,7 +116,7 @@ fn archive_body(service: &ConfigService, sources: &[SourceSnapshot]) -> Result<S
     }
     .filter(|keys| !keys.native_api.is_empty() || !keys.clash_api.is_empty());
 
-    if !service.settings.credentialed() {
+    if !service.profile.credentialed(&service.settings) {
         // An anonymous listener can have a Clash key or superseded declarations in file sources.
         let mut contains_secret = stored.is_some() || !service.clash_secret.is_empty();
         for source in sources.iter().filter(|source| source.contains_api_secret) {
@@ -136,7 +136,10 @@ fn archive_body(service: &ConfigService, sources: &[SourceSnapshot]) -> Result<S
     }
 }
 
-fn metadata(row: &crate::native_api::store::db::RevisionInfo, secrets: &ListenerSecrets) -> Value {
+pub(super) fn metadata(
+    row: &crate::native_api::store::db::RevisionInfo,
+    secrets: &ListenerSecrets,
+) -> Value {
     let created_at = SystemTime::UNIX_EPOCH
         + std::time::Duration::from_secs(u64::try_from(row.created_at).unwrap_or(0));
     json!({"revision":row.number, "parent":row.parent, "name":row.name.as_deref().map(|name| secrets.mask_borrowed(name)),
@@ -255,10 +258,17 @@ pub(in crate::native_api) async fn revisions(
     parse_query(uri, &[], id)?;
     let service = &state.observation.configuration;
     let store = service.revision_store()?;
-    let (active, rows) = tokio::task::spawn_blocking(move || store.revisions())
-        .await
-        .map_err(|_| storage_error())?
-        .map_err(|_| storage_error())?;
+    let in_process = service.profile.in_process();
+    let (active, rows) = tokio::task::spawn_blocking(move || {
+        if in_process {
+            store.revision_rows(true)
+        } else {
+            store.revisions()
+        }
+    })
+    .await
+    .map_err(|_| storage_error())?
+    .map_err(|_| storage_error())?;
     let secrets = service.current_secrets();
     let revisions: Vec<_> = rows.iter().map(|row| metadata(row, &secrets)).collect();
     Ok(

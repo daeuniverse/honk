@@ -37,6 +37,8 @@ pub(super) fn separate_reply(command: &mut ControlCommand) -> Option<CommandRepl
         ControlCommand::SetSelector { reply, .. } => CommandReply::Selector(replace(reply)),
         #[cfg(feature = "native-api")]
         ControlCommand::SetRuntimeMode { reply, .. } => CommandReply::Mode(replace(reply)),
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        ControlCommand::Embedded(_) => return None,
         ControlCommand::NetworkChanged | ControlCommand::Shutdown => return None,
     })
 }
@@ -126,6 +128,8 @@ pub(super) async fn handle_command(
                 rejection: Some("packet_endpoint_unsupported"),
             });
         }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        ControlCommand::Embedded(command) => command.refuse(),
         ControlCommand::NetworkChanged => {
             if !closing {
                 plane.alive_set.notify_network_change();

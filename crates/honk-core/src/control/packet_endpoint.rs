@@ -208,6 +208,8 @@ struct Shared {
     stats: Arc<crate::stats::StatsManager>,
     admission: AtomicU8,
     shutdown: Arc<super::ShutdownIntent>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    reversible: bool,
     capture_ready: AtomicBool,
     changed: Notify,
     closed: Arc<crate::connection_tracker::CloseSignal>,
@@ -218,6 +220,16 @@ struct Shared {
 }
 
 impl Shared {
+    fn reversible(&self) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        {
+            self.reversible
+        }
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        {
+            false
+        }
+    }
     fn is_closing(&self) -> bool {
         self.admission.load(Ordering::Acquire) == CLOSING
     }
@@ -462,8 +474,15 @@ impl PacketEndpoints {
         scopes: Vec<(PacketScope, PacketOwner)>,
         udp_capacity: usize,
     ) -> anyhow::Result<(Self, PacketEndpointOwner)> {
-        let (endpoints, mut owner, _) =
-            Self::start(plane, scopes, udp_capacity, false, None, ScopeId::HOST).await?;
+        let (endpoints, mut owner, _) = Self::start(
+            &mut Some(plane),
+            scopes,
+            udp_capacity,
+            false,
+            None,
+            ScopeId::HOST,
+        )
+        .await?;
         std::future::poll_fn(|cx| owner.poll_ready(cx)).await?;
         Ok((endpoints, owner))
     }
@@ -479,7 +498,7 @@ impl PacketEndpoints {
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
         Self::start(
-            plane,
+            &mut Some(plane),
             scopes,
             udp_capacity,
             true,
@@ -489,8 +508,18 @@ impl PacketEndpoints {
         .await
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn start_bare(
+        plane: &mut Option<ControlPlane>,
+        scope: (PacketScope, PacketOwner),
+        udp_capacity: usize,
+    ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
+        let id = scope.0.scope();
+        Self::start(plane, vec![scope], udp_capacity, true, None, id).await
+    }
+
     async fn start<P: Into<PacketRealmPlan>>(
-        plane: ControlPlane,
+        plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
         udp_capacity: usize,
         driven: bool,
@@ -559,7 +588,7 @@ impl PacketEndpoints {
     }
 
     fn prepare_start(
-        mut plane: ControlPlane,
+        owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
         udp_capacity: usize,
@@ -567,6 +596,7 @@ impl PacketEndpoints {
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
+        let plane = owner_plane.as_ref().expect("packet control plane");
         let scopes = &*pending_scopes;
         anyhow::ensure!(
             plane.command_rx.is_some() && plane.health_task.is_none(),
@@ -663,12 +693,9 @@ impl PacketEndpoints {
             .iter()
             .map(|realm| realm.owners()[0].clone())
             .collect();
-        plane
-            .dns_controller
-            .register_packet_scopes(&logical_scopes)?;
         let scopes: Arc<[PacketScope]> = scopes.iter().map(|(scope, _)| scope.clone()).collect();
         let realms: Arc<[PacketRealm]> = realms.into();
-        plane.udp_pool = Arc::new(
+        let udp_pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 udp_capacity,
                 Arc::new(Replies(Arc::clone(&realms))),
@@ -682,19 +709,25 @@ impl PacketEndpoints {
                 )
             })?,
         );
-        plane.install_node_death_callback();
+        let reversible = plane.reversible_capture();
         let shared = Arc::new(Shared {
             scopes,
             realms,
             budget,
-            udp_pool: Arc::clone(&plane.udp_pool),
+            udp_pool: Arc::clone(&udp_pool),
             #[cfg(packet_datapath)]
             sniffer_pool: Arc::clone(&plane.sniffer_pool),
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
             stats: Arc::clone(&plane.stats),
             admission: AtomicU8::new(STARTING),
-            shutdown: plane.shutdown_intent(),
+            shutdown: if reversible {
+                Arc::default()
+            } else {
+                plane.shutdown_intent()
+            },
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            reversible,
             capture_ready: AtomicBool::new(false),
             changed: Notify::new(),
             closed: crate::connection_tracker::CloseSignal::new(),
@@ -709,25 +742,10 @@ impl PacketEndpoints {
         let (direct_completions, direct_rx) = mpsc::unbounded_channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let mut drivers = Vec::new();
-        let mut runtime = EndpointRuntime {
-            shared: Arc::clone(&shared),
-            plane,
-            receiver,
-            initializers: initializer_rx,
-            owners: Vec::new(),
-            driven,
-            prepared_dns_addresses,
-            standalone_dns_scope,
-            scope_tasks,
-            tcp_tasks,
-            #[cfg(packet_datapath)]
-            direct_completions,
-            startup: Some(started),
-        };
         // As with scope-task factories, fund the concrete future before taking any owner.
         fn spawn_supervisor<F>(
             shared: &Arc<Shared>,
-            create: impl FnOnce() -> F,
+            create: impl FnOnce() -> anyhow::Result<F>,
         ) -> anyhow::Result<tokio::task::JoinHandle<F::Output>>
         where
             F: Future<Output = (ControlPlane, anyhow::Result<()>)> + Send + 'static,
@@ -740,9 +758,39 @@ impl PacketEndpoints {
                 .reserve(bytes)
                 .ok_or_else(|| anyhow::anyhow!("packet supervisor memory capacity"))?;
             assert!(shared.supervisor_memory.set(memory).is_ok());
-            Ok(tokio::spawn(create()))
+            Ok(tokio::spawn(create()?))
         }
         let task = spawn_supervisor(&shared, || {
+            owner_plane
+                .as_ref()
+                .unwrap()
+                .dns_controller
+                .register_packet_scopes(&logical_scopes)?;
+            let mut plane = owner_plane.take().unwrap();
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            if reversible {
+                plane
+                    .packet_routing_projection()
+                    .bind_bare_scope(standalone_dns_scope);
+            }
+            plane.udp_pool = udp_pool;
+            plane.install_node_death_callback();
+            let mut runtime = EndpointRuntime {
+                shared: Arc::clone(&shared),
+                plane,
+                receiver,
+                initializers: initializer_rx,
+                owners: Vec::new(),
+                driven,
+                prepared_dns_addresses,
+                standalone_dns_scope,
+                scope_tasks,
+                tcp_tasks,
+                #[cfg(packet_datapath)]
+                direct_completions,
+                startup: Some(started),
+            };
+
             runtime.owners = std::mem::take(pending_scopes)
                 .into_iter()
                 .map(|(_, owner)| owner)
@@ -752,7 +800,7 @@ impl PacketEndpoints {
             }
             let completed = Arc::clone(&shared.closed);
             let commands_closed = Arc::clone(&shared.commands_closed);
-            async move {
+            Ok(async move {
                 let _completion =
                     crate::connection_tracker::CloseCompletion(Arc::clone(&completed));
                 let _commands = crate::connection_tracker::CloseCompletion(commands_closed);
@@ -763,7 +811,7 @@ impl PacketEndpoints {
                 let (plane, result) = runtime.run().await;
                 completed.finish(result.is_ok());
                 (plane, result)
-            }
+            })
         })?;
         let owner = PacketEndpointOwner {
             shared: Arc::clone(&shared),
@@ -1372,6 +1420,13 @@ impl PacketEndpoints {
     }
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+impl ControlPlane {
+    pub(crate) async fn finish_embedded(&mut self) -> anyhow::Result<()> {
+        maintenance::shutdown(self, None, None).await
+    }
+}
+
 impl PacketEndpointOwner {
     pub async fn run(self) -> anyhow::Result<()> {
         self.join_plane().await?.1
@@ -1379,6 +1434,15 @@ impl PacketEndpointOwner {
 
     pub(crate) async fn join_plane(mut self) -> anyhow::Result<(ControlPlane, anyhow::Result<()>)> {
         std::future::poll_fn(|cx| self.poll_join_plane(cx)).await
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn bare_ready(&mut self) -> anyhow::Result<()> {
+        self.ready
+            .take()
+            .expect("one readiness owner")
+            .await
+            .map_err(|_| anyhow::anyhow!("packet startup failed"))
     }
 
     pub(crate) fn is_joined(&self) -> bool {
@@ -1472,6 +1536,7 @@ impl EndpointRuntime {
         tokio::pin!(operation);
         let continued = loop {
             if shared.is_closing()
+                && !shared.reversible()
                 && let Some(commands) = commands.as_mut()
             {
                 commands.close();
@@ -1547,68 +1612,85 @@ impl EndpointRuntime {
             }
         }
         let fallback_fatal = (!self.owners.is_empty()).then(|| fatal.clone());
-        let (configured_packet, egress_mark, mut authorizations, endpoint) = if failure.is_none()
-            && !self.shared.is_closing()
-        {
-            let config = self.plane.config.read().await;
-            let backend = config.datapath.as_ref().map(|datapath| datapath.backend);
-            let configured_packet = matches!(
-                backend,
-                Some(honk_config::datapath::Backend::Xdp | honk_config::datapath::Backend::Tun)
-            );
-            let tun = backend == Some(honk_config::datapath::Backend::Tun);
-            if tun {
-                let tun_config = config
-                    .datapath
-                    .as_ref()
-                    .and_then(|value| value.tun.as_ref());
-                let host_facts = tun_config.is_some_and(|tun| tun.host_facts);
-                let expected_queues = tun_config.map_or(0, |tun| usize::from(tun.queues));
-                let realms = &self.shared.realms;
-                let scopes = &self.shared.scopes;
-                let host_realms = realms
-                    .iter()
-                    .filter(|realm| realm.owners()[0].is_host())
-                    .count();
-                let host_owners = scopes.iter().filter(|owner| owner.is_host()).count();
-                let plain_realms = realms.len() - host_realms;
-                let plain_owners = scopes.len() - host_owners;
-                let dns_realm_valid = realms.iter().any(|realm| {
-                    realm.scope() == self.standalone_dns_scope
-                        && realm.owners().len() == expected_queues
-                        && realm.owners().iter().all(|owner| !owner.is_host())
-                });
-                if expected_queues == 0
-                    || (host_facts && expected_queues != 1)
-                    || plain_realms != 1
-                    || plain_owners != expected_queues
-                    || host_realms != usize::from(host_facts)
-                    || host_owners != usize::from(host_facts)
-                    || !dns_realm_valid
-                {
-                    failure = Some(anyhow::anyhow!(
-                        "TUN requires its plain scope and configured Host scope"
-                    ));
+        let (configured_packet, egress_mark, mut authorizations, endpoint) =
+            if failure.is_none() && !self.shared.is_closing() {
+                let config = self.plane.config.read().await;
+                let backend = config.datapath.as_ref().map(|datapath| datapath.backend);
+                let configured_packet = matches!(
+                    backend,
+                    Some(honk_config::datapath::Backend::Xdp | honk_config::datapath::Backend::Tun)
+                );
+                let tun = !self.shared.reversible()
+                    && backend == Some(honk_config::datapath::Backend::Tun);
+                if tun {
+                    let tun_config = config
+                        .datapath
+                        .as_ref()
+                        .and_then(|value| value.tun.as_ref());
+                    let host_facts = tun_config.is_some_and(|tun| tun.host_facts);
+                    let expected_queues = tun_config.map_or(0, |tun| usize::from(tun.queues));
+                    let realms = &self.shared.realms;
+                    let scopes = &self.shared.scopes;
+                    let host_realms = realms
+                        .iter()
+                        .filter(|realm| realm.owners()[0].is_host())
+                        .count();
+                    let host_owners = scopes.iter().filter(|owner| owner.is_host()).count();
+                    let plain_realms = realms.len() - host_realms;
+                    let plain_owners = scopes.len() - host_owners;
+                    let dns_realm_valid = realms.iter().any(|realm| {
+                        realm.scope() == self.standalone_dns_scope
+                            && realm.owners().len() == expected_queues
+                            && realm.owners().iter().all(|owner| !owner.is_host())
+                    });
+                    if expected_queues == 0
+                        || (host_facts && expected_queues != 1)
+                        || plain_realms != 1
+                        || plain_owners != expected_queues
+                        || host_realms != usize::from(host_facts)
+                        || host_owners != usize::from(host_facts)
+                        || !dns_realm_valid
+                    {
+                        failure = Some(anyhow::anyhow!(
+                            "TUN requires its plain scope and configured Host scope"
+                        ));
+                    }
                 }
-            }
-            let egress_mark = config.required_socket_mark();
-            let authorizations =
-                match crate::subscription::SubscriptionAuthorizations::new(&config.subscriptions) {
+                let egress_mark = config.required_socket_mark();
+                let initial =
+                    || crate::subscription::SubscriptionAuthorizations::new(&config.subscriptions);
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                let owned = if let Some(session) = self.plane.embedded.as_mut() {
+                    Ok(session
+                        .authorizations
+                        .take()
+                        .expect("exclusive embedded publisher"))
+                } else {
+                    initial()
+                };
+                #[cfg(not(all(feature = "embedded", packet_datapath)))]
+                let owned = initial();
+                let authorizations = match owned {
                     Ok(authorizations) => Some(authorizations),
                     Err(error) => {
                         failure = Some(error);
                         None
                     }
                 };
-            let endpoint = if configured_packet {
-                config.dns.bind_endpoint().map_err(anyhow::Error::from)
+                let endpoint = if configured_packet {
+                    config.dns.bind_endpoint().map_err(anyhow::Error::from)
+                } else {
+                    Ok(None)
+                };
+                (
+                    configured_packet || self.shared.reversible(),
+                    egress_mark,
+                    authorizations,
+                    endpoint,
+                )
             } else {
-                Ok(None)
+                (false, None, None, Ok(None))
             };
-            (configured_packet, egress_mark, authorizations, endpoint)
-        } else {
-            (false, None, None, Ok(None))
-        };
         let fact_scope = self.standalone_dns_scope;
         if failure.is_none() && !self.shared.is_closing() {
             failure = match self.plane.ensure_datapath_flags_coordinator() {
@@ -1617,7 +1699,11 @@ impl EndpointRuntime {
             };
         }
         let mut dns_listener = None;
-        if configured_packet && failure.is_none() && !self.shared.is_closing() {
+        if configured_packet
+            && !self.shared.reversible()
+            && failure.is_none()
+            && !self.shared.is_closing()
+        {
             let bound = endpoint.and_then(|endpoint| {
                 let Some(endpoint) = endpoint else {
                     return Ok(None);
@@ -1658,7 +1744,11 @@ impl EndpointRuntime {
             }
         }
         let mut maintenance = if failure.is_none() && !self.shared.is_closing() {
-            maintenance::start(&mut self.plane).await
+            if self.shared.reversible() {
+                super::lifecycle::OwnedTasks(vec![self.plane.udp_pool.spawn_janitor()])
+            } else {
+                maintenance::start(&mut self.plane).await
+            }
         } else {
             Default::default()
         };
@@ -1673,6 +1763,8 @@ impl EndpointRuntime {
                 .expect("unstarted packet control receiver"),
         );
         let handle = self.plane.spawn_handle();
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let mut handle = handle;
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
             Arc::clone(&self.plane.connection_tracker),
@@ -1723,13 +1815,17 @@ impl EndpointRuntime {
                 _ = self.shared.changed.notified() => {},
                 command = commands.as_mut().expect("open command receiver").recv() => match command {
                     Some(command) => {
-                        if self.shared.is_closing() {
+                        if self.shared.is_closing() && !self.shared.reversible() {
                             if !self.shared.fatal_control.load(Ordering::Acquire) {
                                 let _ = maintenance::handle_command(&mut self.plane, command).await;
                             }
                             break;
                         }
+                        #[cfg(all(feature="embedded",packet_datapath))]
+                        let refresh_uid = matches!(command, super::ControlCommand::Embedded(super::embedded::Command::SetUid(..)));
                         if self.handle_command(command, authorizations.as_mut(), &mut commands).await == maintenance::CommandAction::Shutdown { break; }
+                        #[cfg(all(feature="embedded",packet_datapath))]
+                        if refresh_uid { handle.uid = self.plane.uid_worker.as_ref().and_then(|w|w.admission.clone()); }
                     }
                     None => break,
                 },
@@ -1849,7 +1945,9 @@ impl EndpointRuntime {
         } else {
             super::EnginePhase::Draining
         });
-        if let Some(mut commands) = commands.take() {
+        if self.shared.reversible() {
+            self.plane.command_rx = commands.take();
+        } else if let Some(mut commands) = commands.take() {
             commands.close();
             // Pre-close permits must relinquish their acknowledgements too.
             while let Some(command) = commands.recv().await {
@@ -1920,6 +2018,22 @@ impl EndpointRuntime {
         }
         if let Err(error) = maintenance.abort_and_join().await {
             failure.get_or_insert(error);
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(session) = self.plane.embedded.as_mut() {
+            if authorizations.is_some() {
+                session.authorizations = authorizations;
+            }
+            self.plane.udp_pool = Arc::clone(&session.standby_udp);
+            self.plane.install_node_death_callback();
+            self.plane
+                .packet_routing_projection()
+                .retire_bare_scope(self.standalone_dns_scope);
+            self.plane.drain_tracker.stop_rejecting();
+            if !shutdown.graceful {
+                failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
+            }
+            return (self.plane, failure.map_or(Ok(()), Err));
         }
         let result = maintenance::shutdown(&mut self.plane, failure, Some(shutdown)).await;
         drop(panics);

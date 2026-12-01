@@ -445,6 +445,8 @@ impl ControlPlane {
                     rejection,
                 });
             }
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            ControlCommand::Embedded(command) => self.embedded_command(command).await,
             ControlCommand::NetworkChanged => {
                 let _reload = self.reload_lock.lock().await;
                 let current = self.config.read().await.clone();

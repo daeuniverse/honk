@@ -69,6 +69,8 @@ pub(crate) enum ControlCommand {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         result: tokio::sync::oneshot::Sender<crate::subscription::SubscriptionMergeReply>,
     },
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Embedded(super::embedded::Command),
     /// Refresh interface-dependent runtime state and bypass stale health
     /// backoff after a link, address, route, or interface-role change.
     NetworkChanged,

@@ -13,7 +13,7 @@ use serde_path_to_error::{Path, Segment};
 use super::ApiError;
 
 /// The HTTP boundary already read the whole body within `MAX_BODY_BYTES`, so this cannot fail.
-pub(super) async fn buffered(body: Body) -> Bytes {
+pub(crate) async fn buffered(body: Body) -> Bytes {
     axum::body::to_bytes(body, usize::MAX)
         .await
         .expect("the HTTP boundary buffers every API body")
@@ -50,7 +50,7 @@ pub(super) fn decode_value<T: DeserializeOwned>(
 }
 
 /// Accepts an empty body or `{}`, the only bodies an action without inputs takes.
-pub(super) fn no_inputs(bytes: &[u8], invalid: impl FnOnce() -> ApiError) -> Result<(), ApiError> {
+pub(crate) fn no_inputs(bytes: &[u8], invalid: impl FnOnce() -> ApiError) -> Result<(), ApiError> {
     if bytes.is_empty() {
         return Ok(());
     }

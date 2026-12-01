@@ -11,7 +11,7 @@ use honk_config::error::DetailedConfigError;
 use honk_config::parser::source_edit::strip_listener_secrets;
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
-use super::super::secrets::ListenerSecrets;
+use super::super::{AdmissionProfile, secrets::ListenerSecrets};
 use super::db::{DbStore, StoreError, StoredSecrets};
 use crate::configuration::SourceUpdate;
 use crate::state::{DB_FILE, STATE_DIR, StateDb};
@@ -23,6 +23,12 @@ pub(crate) struct DatabaseStartup {
     import: Option<Import>,
     /// The revision `config` was loaded from.
     head: Option<i64>,
+}
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) enum EmbeddedStartup {
+    Ready(Box<DatabaseStartup>),
+    Recovery(Arc<DbStore>, crate::embed::EmbedStartError),
 }
 
 struct Import {
@@ -135,7 +141,7 @@ impl DatabaseStartup {
             !exists
         };
         let fresh = if needs_import {
-            let fresh = FreshImport::load(entry, data_dir, diagnostics)?;
+            let fresh = FreshImport::load(entry, data_dir, diagnostics, AdmissionProfile::Daemon)?;
             claim(&fresh.config)?;
             if !exists {
                 std::fs::create_dir_all(data_dir)?;
@@ -165,7 +171,12 @@ impl DatabaseStartup {
         }
         let fresh = match fresh {
             Some(fresh) => fresh,
-            None => FreshImport::load(store.entry(), data_dir, diagnostics)?,
+            None => FreshImport::load(
+                store.entry(),
+                data_dir,
+                diagnostics,
+                AdmissionProfile::Daemon,
+            )?,
         };
         Ok(Self {
             store,
@@ -178,6 +189,110 @@ impl DatabaseStartup {
             }),
             head: None,
         })
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn open_embedded(
+        entry: &Path,
+        data_dir: &Path,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> anyhow::Result<EmbeddedStartup> {
+        let profile = AdmissionProfile::EmbeddedBareTun;
+        std::fs::create_dir_all(data_dir)?;
+        let store = Arc::new(DbStore::open_for(
+            Arc::new(StateDb::open(data_dir)?),
+            entry,
+            profile,
+        )?);
+        let (head, rows) = store.revision_rows(true)?;
+        if head.is_none() && rows.is_empty() {
+            let fresh = FreshImport::load(entry, data_dir, diagnostics, profile)?;
+            let sources = update(fresh.stripped);
+            Self::check_embedded_sources(&fresh.config, &sources.sources, data_dir, diagnostics)?;
+            store.initialize(
+                &sources.sources,
+                &fresh.forbidden,
+                &fresh.secrets,
+                "startup",
+            )?;
+            return Ok(EmbeddedStartup::Ready(Box::new(Self {
+                head: store.head()?,
+                store,
+                config: fresh.config,
+                sources,
+                import: None,
+            })));
+        }
+        let error = match head {
+            Some(n) => match Self::embedded_revision(&store, n, data_dir, diagnostics) {
+                Ok(ready) => return Ok(EmbeddedStartup::Ready(Box::new(ready))),
+                Err(e) => e,
+            },
+            None => anyhow!("configuration database has no active revision"),
+        };
+        for row in rows {
+            if Some(row.number) != head
+                && !row.sources.is_empty()
+                && Self::embedded_revision(&store, row.number, data_dir, &mut Vec::new()).is_ok()
+            {
+                return Ok(EmbeddedStartup::Recovery(
+                    store,
+                    crate::embed::EmbedStartError::startup(&error, head, diagnostics),
+                ));
+            }
+        }
+        Err(error)
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn embedded_revision(
+        store: &Arc<DbStore>,
+        number: i64,
+        data_dir: &Path,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> anyhow::Result<Self> {
+        let loaded = store
+            .load_revision(number, diagnostics)?
+            .ok_or(StoreError::Invalid)?;
+        let profile = AdmissionProfile::EmbeddedBareTun;
+        let config =
+            profile.admit_operator(loaded.config, loaded.sources[0].source.clone(), diagnostics)?;
+        same_data_dir(&config, data_dir)?;
+        no_clash_api(&config)?;
+        Self::check_embedded_sources(&config, &loaded.sources, data_dir, diagnostics)?;
+        Ok(Self {
+            store: store.clone(),
+            config,
+            sources: update(loaded.sources),
+            import: None,
+            head: Some(number),
+        })
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    fn check_embedded_sources(
+        config: &Config,
+        sources: &[SourceSnapshot],
+        dir: &Path,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(), DetailedConfigError> {
+        let loaded = LoadedConfig {
+            config: config.clone(),
+            sources: sources.to_vec(),
+        };
+        super::super::offline::validate_for_coordinator(
+            AdmissionProfile::EmbeddedBareTun,
+            loaded,
+            sources[0].path.parent(),
+            config,
+            dir,
+            SourceLimits::DEFAULT,
+            diagnostics,
+            &[],
+            None,
+            &[],
+        )?;
+        Ok(())
     }
 
     /// Call with the instance lock held: records the imported tree as revision 1,
@@ -218,20 +333,31 @@ impl FreshImport {
         entry: &Path,
         data_dir: &Path,
         diagnostics: &mut Vec<DetailedDiagnostic>,
+        profile: AdmissionProfile,
     ) -> anyhow::Result<Self> {
-        let (config, sources) = crate::load_operator_config_captured(entry, diagnostics)
-            .with_context(|| {
-                format!(
-                    "the configuration db is empty and {} cannot be imported",
-                    entry.display()
-                )
-            })?;
+        let captured = match profile {
+            AdmissionProfile::Daemon => crate::load_operator_config_captured(entry, diagnostics),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            AdmissionProfile::EmbeddedBareTun => Config::from_dae_file_with_sources(
+                entry,
+                &HashMap::new(),
+                SourceLimits::DEFAULT,
+                diagnostics,
+            )
+            .map(|loaded| (loaded.config, Some(update(loaded.sources)))),
+        };
+        let (config, sources) = captured.with_context(|| {
+            format!(
+                "the configuration db is empty and {} cannot be imported",
+                entry.display()
+            )
+        })?;
         let originals = sources
             .ok_or_else(|| anyhow!("--store db imports a dae source tree"))?
             .sources;
         let native = &config.experimental.native_api;
         ensure!(
-            native.enabled && native.config_write && native.credentialed(),
+            (profile.in_process() || native.enabled) && profile.can_write(native),
             "--store db needs experimental.native_api with enabled, config_write and a credential"
         );
         no_clash_api(&config)?;
@@ -248,6 +374,12 @@ impl FreshImport {
                     entry.display()
                 ),
             })?;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let config = if profile.in_process() {
+            profile.admit_operator(config, originals[0].source.clone(), diagnostics)?
+        } else {
+            config
+        };
         let secrets = StoredSecrets {
             native_api: config.experimental.native_api.secret.clone(),
             clash_api: config.experimental.clash_api.secret.clone(),
@@ -274,7 +406,7 @@ fn update(sources: Vec<SourceSnapshot>) -> SourceUpdate {
     }
 }
 
-fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
+pub(crate) fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
     ensure!(
         Path::new(&config.global.data_dir) == data_dir,
         "global.data_dir {} differs from --data-dir {}",
@@ -284,7 +416,7 @@ fn same_data_dir(config: &Config, data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn no_clash_api(config: &Config) -> anyhow::Result<()> {
+pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
     ensure!(
         config.experimental.clash_api.external_controller.is_empty(),
         "experimental.clash_api.external_controller is set; --store db runs without the Clash API"

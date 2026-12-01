@@ -9,6 +9,7 @@ impl Worker {
         let generation = self.diagnostics.read().generation;
         let instance = self.service.instance_id.clone();
         let store = self.store.clone();
+        let profile = self.service.profile;
         let accepted = self.service.sources.accepted.read().clone();
         let data_dir = self.data_dir.clone();
         let deferred = if request.mode == "syntax" {
@@ -46,7 +47,7 @@ impl Worker {
                             check_dae_source(path,content)?;
                         }
                     }
-                    let validated=offline::validate_for_coordinator(loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
+                    let validated=offline::validate_for_coordinator(profile,loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
                     // A save of this candidate would be refused; a dry run only warns.
                     diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&startup_downgrades,&validated.sources[0].source,Severity::Warning));
                     Ok(LoadedConfig {config:validated.config,sources:validated.sources})
@@ -66,6 +67,7 @@ impl Worker {
     pub(super) async fn candidate_check(&self) -> Result<CandidateCheck, ApiError> {
         let active = self.active.read().await.clone();
         Ok(CandidateCheck {
+            profile: self.service.profile,
             store: self.store.clone(),
             secrets: self.service.secrets_with(&active),
             active,
@@ -83,6 +85,7 @@ impl Worker {
 
 /// What a candidate validates against, captured before blocking work.
 pub(super) struct CandidateCheck {
+    pub(super) profile: crate::native_api::AdmissionProfile,
     pub(super) store: SourceStore,
     /// The set the source listing's `writable` uses, so a write it offers is not refused here.
     pub(super) secrets: ListenerSecrets,
@@ -108,6 +111,7 @@ impl CandidateCheck {
         let active = &self.active;
         let parsed_sources = loaded.sources.clone();
         let validated = offline::validate_for_coordinator(
+            self.profile,
             loaded,
             self.store.dependency_root(),
             active,

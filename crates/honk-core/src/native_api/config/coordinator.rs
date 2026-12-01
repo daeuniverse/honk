@@ -408,6 +408,7 @@ impl Worker {
                     !accepted.update.dependencies.is_empty(),
                 )
             });
+        let profile = self.service.profile;
         let capture = if accepted.as_ref().is_some_and(|(_, _, captured)| *captured) {
             let active = self.active.read().await.clone();
             let deferred = self
@@ -444,6 +445,7 @@ impl Worker {
             let dependencies = capture
                 .and_then(|(active, data_dir, deferred)| {
                     offline::capture_for_coordinator(
+                        profile,
                         loaded.clone(),
                         store.dependency_root(),
                         &active,
@@ -457,12 +459,13 @@ impl Worker {
                     .map(|captured| captured.dependencies)
                 })
                 .unwrap_or_default();
-            let mut config = crate::admit_operator_config(
-                loaded.config,
-                loaded.sources[0].source.clone(),
-                &mut diagnostics,
-            )
-            .map_err(|error| reject(error, &diagnostics, &loaded.sources))?;
+            let mut config = profile
+                .admit_operator(
+                    loaded.config,
+                    loaded.sources[0].source.clone(),
+                    &mut diagnostics,
+                )
+                .map_err(|error| reject(error, &diagnostics, &loaded.sources))?;
             config.ensure_builtin_nodes();
             Ok((
                 config,

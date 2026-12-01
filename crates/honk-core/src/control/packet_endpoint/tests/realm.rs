@@ -108,7 +108,7 @@ async fn tun_sharded_receive_preserves_routed_rxmeta_and_verifies_reassembly() {
     let (realm, owners) = capture_tun_realm(1280, 3, TxCaps::NONE, &budget).unwrap();
     let (plane, _health) = local_plane().await;
     let (endpoints, mut supervisor, drivers) = PacketEndpoints::start(
-        plane,
+        &mut Some(plane),
         vec![(realm.clone(), owners)],
         4,
         false,
@@ -326,7 +326,7 @@ async fn one_logical_realm_drives_two_owners_through_the_shared_udp_pool() {
         });
         let (plane, _health) = local_plane().await;
         let (endpoints, mut owner, drivers) = PacketEndpoints::start(
-            plane,
+            &mut Some(plane),
             vec![(realm.clone(), owners)],
             4,
             false,
@@ -408,7 +408,7 @@ async fn realm_start_refuses_swapped_original_owner_capabilities() {
     owners.swap(0, 1);
     let (plane, _health) = local_plane().await;
     let result = PacketEndpoints::start(
-        plane,
+        &mut Some(plane),
         vec![(realm.clone(), owners)],
         4,
         false,

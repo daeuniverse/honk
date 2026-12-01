@@ -609,7 +609,11 @@ pub(super) async fn patch(
     let mut value = super::body::value(&bytes, || invalid(id))?;
     let object = value.as_object_mut().ok_or_else(|| invalid(id))?;
     if (object.contains_key("geodata") || object.contains_key("subscriptions"))
-        && !state.settings.credentialed()
+        && !state
+            .observation
+            .configuration
+            .profile
+            .credentialed(&state.settings)
     {
         return Err(super::error(
             StatusCode::FORBIDDEN,

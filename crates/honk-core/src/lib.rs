@@ -28,6 +28,8 @@ pub(crate) mod degradations;
 pub mod dns;
 pub(crate) mod download_route;
 pub mod ebpf;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub mod embed;
 mod logging;
 mod marked_http;
 pub mod mode;
@@ -804,14 +806,131 @@ impl Cli {
     }
 }
 
+async fn build_policy_plane(
+    mut config: Config,
+    ebpf_backend: Box<dyn ebpf::PolicyBackend>,
+    resource_budget: control::ResourceBudget,
+    degradations: Arc<degradations::Degradations>,
+    report_pname: bool,
+    host: control::PlaneHost,
+) -> anyhow::Result<(control::ControlPlane, Arc<dns::upstream_pool::UpstreamPool>)> {
+    let dns_socket_budget = dns::transport::DnsSocketBudget::new(resource_budget.dns_sockets);
+    dns::ecs::resolve_client_subnet(&mut config.dns).await;
+    let dns_client_subnet = config
+        .dns
+        .effective_client_subnet()
+        .map_err(anyhow::Error::new)?;
+
+    let traffic_geo = routing::GeoRequirements::for_traffic(&config.routing.rules);
+    let dns_geo = dns::routing::DnsRouter::geo_requirements(&config.dns);
+    let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
+    let mut shared = routing::SharedMatchers::default();
+    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
+    info!("Router ready with {} compiled routes", router.route_count());
+    if report_pname {
+        ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);
+    }
+
+    let proxy_registry = std::sync::Arc::new(proxy::ProxyRegistry::default_resolver()?);
+    info!(
+        "Proxy registry ready ({} handlers)",
+        proxy_registry.handler_count()
+    );
+
+    let dns_cache = std::sync::Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(
+        config.dns.cache.max_size,
+    )));
+    let dns_router = std::sync::Arc::new(dns::routing::DnsRouter::new_sharing(
+        &config.dns,
+        &geo_sources,
+        &mut shared,
+    )?);
+    drop((geo_sources, shared));
+    // Keep a concrete Arc so we can attach SharedGroupManager after the
+    // control plane builds it (same cell traffic dials use).
+    let dns_upstream_pool = std::sync::Arc::new(
+        dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
+            &config.dns.upstream,
+            dns_router.clone(),
+            Some(proxy_registry.clone()),
+            config.nodes.clone(),
+            config.groups.clone(),
+            honk_outbound::bootstrap::BootstrapResolver::parse(&config.global.bootstrap_resolver),
+            config.dns.strategy,
+        )?
+        .with_socket_budget(dns_socket_budget.clone())
+        .with_client_subnet(dns_client_subnet)
+        .with_timeouts(
+            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
+            std::time::Duration::from_millis(config.global.connect_timeout_ms),
+        ),
+    );
+    for u in &config.dns.upstream {
+        info!(
+            "DNS upstream config: name={} addr={} proto={:?} outbound={:?}",
+            u.name, u.address, u.protocol, u.outbound
+        );
+    }
+    let hosts_sources = dns::forwarder::HostsSourceSet::load(&config.dns)?;
+    let dns_policy = dns::policy::PolicyId::from_config_with_artifacts(
+        &config.dns,
+        &hosts_sources.fingerprint(),
+        &dns_router.geo_fingerprint(),
+    )?;
+    let hosts_snapshot = hosts_sources.parse()?;
+    let dns_forwarder = std::sync::Arc::new(
+        dns::forwarder::DnsForwarder::new(
+            dns_upstream_pool.clone() as std::sync::Arc<dyn dns::forwarder::DnsUpstreamPool>,
+            dns_cache,
+            dns_router,
+        )
+        .with_socket_budget(dns_socket_budget)
+        .with_configured_upstreams(&config.dns)
+        .with_timeouts(
+            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
+            std::time::Duration::from_millis(config.global.connect_timeout_ms),
+        )
+        .with_strategy(config.dns.strategy)
+        .with_cache_enabled(config.dns.cache.enabled)
+        .with_cache_ttl(config.dns.cache.ttl.min(u64::from(u32::MAX)) as u32)
+        .with_stale_reply_ttl(config.dns.cache.stale_reply_ttl)
+        .with_policy_id(dns_policy)
+        .with_hosts_snapshot(hosts_snapshot)
+        .with_node_hosts(dns::node_host::index(&config)),
+    );
+    info!("DNS forwarder ready");
+
+    let control_plane = control::ControlPlane::new_with_upstream_pool_and_budget(
+        config,
+        ebpf_backend,
+        router,
+        proxy_registry,
+        dns_forwarder,
+        dns_upstream_pool.clone(),
+        resource_budget,
+        degradations,
+        host,
+    )?;
+    Ok((control_plane, dns_upstream_pool))
+}
+
 fn admit_operator_config(
     config: Config,
     source: honk_config::diagnostic::SourceRef,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<Config, DetailedConfigError> {
+    admit_operator_with(config, source, diagnostics, validate_packet_build)
+}
+
+fn admit_operator_with(
+    config: Config,
+    source: honk_config::diagnostic::SourceRef,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+    check: impl FnOnce(&Config, &honk_config::diagnostic::SourceRef) -> Result<(), DetailedConfigError>,
+) -> Result<Config, DetailedConfigError> {
     config.append_diagnostics(source.clone(), diagnostics);
     let result = config.validate_detailed().and_then(|()| {
-        validate_packet_build(&config, &source)?;
+        check(&config, &source)?;
         subscription::validate_subscription_ids(&config.subscriptions).map_err(|_| {
             DetailedConfigError::new(
                 ErrorCategory::Validation,
@@ -1200,7 +1319,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             "Failed to read MemTotal; using descriptor-only UDP endpoints and the default DNS query ceiling"
         ),
     }
-    let dns_socket_budget = dns::transport::DnsSocketBudget::new(resource_budget.dns_sockets);
     #[cfg(target_os = "linux")]
     let process_polling = if xdp_mode {
         Some(control::ProcessPollBudget::initialize_process(
@@ -1438,103 +1556,17 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         info!("Skipping eBPF datapath setup (mock mode)");
     }
 
-    dns::ecs::resolve_client_subnet(&mut config.dns).await;
-    let dns_client_subnet = config
-        .dns
-        .effective_client_subnet()
-        .map_err(anyhow::Error::new)?;
-
-    let traffic_geo = routing::GeoRequirements::for_traffic(&config.routing.rules);
-    let dns_geo = dns::routing::DnsRouter::geo_requirements(&config.dns);
-    let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
-    let mut shared = routing::SharedMatchers::default();
-    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
-    info!("Router ready with {} compiled routes", router.route_count());
-    if backend == Backend::Tc {
-        ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);
-    }
-
-    let proxy_registry = std::sync::Arc::new(proxy::ProxyRegistry::default_resolver()?);
-    info!(
-        "Proxy registry ready ({} handlers)",
-        proxy_registry.handler_count()
-    );
-
-    let dns_cache = std::sync::Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(
-        config.dns.cache.max_size,
-    )));
-    let dns_router = std::sync::Arc::new(dns::routing::DnsRouter::new_sharing(
-        &config.dns,
-        &geo_sources,
-        &mut shared,
-    )?);
-    drop((geo_sources, shared));
-    // Keep a concrete Arc so we can attach SharedGroupManager after the
-    // control plane builds it (same cell traffic dials use).
-    let dns_upstream_pool = std::sync::Arc::new(
-        dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
-            &config.dns.upstream,
-            dns_router.clone(),
-            Some(proxy_registry.clone()),
-            config.nodes.clone(),
-            config.groups.clone(),
-            honk_outbound::bootstrap::BootstrapResolver::parse(&config.global.bootstrap_resolver),
-            config.dns.strategy,
-        )?
-        .with_socket_budget(dns_socket_budget.clone())
-        .with_client_subnet(dns_client_subnet)
-        .with_timeouts(
-            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
-            std::time::Duration::from_millis(config.global.connect_timeout_ms),
-        ),
-    );
-    for u in &config.dns.upstream {
-        info!(
-            "DNS upstream config: name={} addr={} proto={:?} outbound={:?}",
-            u.name, u.address, u.protocol, u.outbound
-        );
-    }
-    let hosts_sources = dns::forwarder::HostsSourceSet::load(&config.dns)?;
-    let dns_policy = dns::policy::PolicyId::from_config_with_artifacts(
-        &config.dns,
-        &hosts_sources.fingerprint(),
-        &dns_router.geo_fingerprint(),
-    )?;
-    let hosts_snapshot = hosts_sources.parse()?;
-    let dns_forwarder = std::sync::Arc::new(
-        dns::forwarder::DnsForwarder::new(
-            dns_upstream_pool.clone() as std::sync::Arc<dyn dns::forwarder::DnsUpstreamPool>,
-            dns_cache,
-            dns_router,
-        )
-        .with_socket_budget(dns_socket_budget)
-        .with_configured_upstreams(&config.dns)
-        .with_timeouts(
-            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
-            std::time::Duration::from_millis(config.global.connect_timeout_ms),
-        )
-        .with_strategy(config.dns.strategy)
-        .with_cache_enabled(config.dns.cache.enabled)
-        .with_cache_ttl(config.dns.cache.ttl.min(u64::from(u32::MAX)) as u32)
-        .with_stale_reply_ttl(config.dns.cache.stale_reply_ttl)
-        .with_policy_id(dns_policy)
-        .with_hosts_snapshot(hosts_snapshot)
-        .with_node_hosts(dns::node_host::index(&config)),
-    );
-    info!("DNS forwarder ready");
-
     #[cfg(feature = "native-api")]
     let native_enabled = config.experimental.native_api.enabled;
-    let mut control_plane = control::ControlPlane::new_with_upstream_pool_and_budget(
+    let (mut control_plane, dns_upstream_pool) = build_policy_plane(
         config,
         ebpf_backend,
-        router,
-        proxy_registry,
-        dns_forwarder,
-        dns_upstream_pool.clone(),
         resource_budget,
         Arc::clone(&degradations),
-    )?;
+        backend == Backend::Tc,
+        control::PlaneHost::Daemon,
+    )
+    .await?;
     #[cfg(target_os = "linux")]
     if let Some(publisher) = process_polling {
         control_plane =

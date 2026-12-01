@@ -972,10 +972,29 @@ impl SubscriptionSupervisor {
         static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         auto_update: Arc<AtomicBool>,
     ) -> anyhow::Result<Self> {
+        #[cfg(feature = "native-api")]
+        let owned = config.experimental.native_api.enabled;
+        Self::prepare_owned(
+            config,
+            store,
+            static_diagnostics,
+            auto_update,
+            #[cfg(feature = "native-api")]
+            owned,
+        )
+        .await
+    }
+    pub(crate) async fn prepare_owned(
+        config: &mut Config,
+        store: Option<SubscriptionStore>,
+        static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+        auto_update: Arc<AtomicBool>,
+        #[cfg(feature = "native-api")] owned: bool,
+    ) -> anyhow::Result<Self> {
         let authorizations = SubscriptionAuthorizations::new(&config.subscriptions)?;
         let initial = authorizations.committed(&config.subscriptions);
         #[cfg(feature = "native-api")]
-        let manager = if config.experimental.native_api.enabled {
+        let manager = if owned {
             SubscriptionManager::new_owned().await?
         } else {
             SubscriptionManager::new()?

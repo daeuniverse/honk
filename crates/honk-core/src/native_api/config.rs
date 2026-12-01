@@ -1,11 +1,40 @@
 //! Native file permissions, HTTP projections and configuration work admission.
 
 mod coordinator;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) use coordinator::ConfigCoordinator;
 mod http;
 mod revisions;
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) async fn recovery_validate(
+    store: Arc<super::store::DbStore>,
+    data_dir: PathBuf,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let request = http::decode_validation(request).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut docs=Vec::new();let mut ids=HashMap::new();
+        for (i,s) in request.sources.into_iter().enumerate(){let path=match s.path {Some(p)=>store.resolve(&p)?,None if i==0=>store.entry().to_owned(),None=>store.entry().with_file_name(format!("source-{}.dae",i+1))};if ids.insert(path.clone(),s.id.unwrap_or_else(||format!("source-{}",i+1))).is_some(){return Err(invalid());} docs.push((path,Arc::<str>::from(s.content)));}
+        let mut notices=Vec::new();let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {Config::from_dae_sources_in_memory(store.entry(),&docs.into_iter().collect(),SourceLimits::DEFAULT,&mut notices).and_then(|loaded| {
+            super::offline::validate_for_coordinator(super::AdmissionProfile::EmbeddedBareTun,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[]).map(|v|honk_config::parser::LoadedConfig{config:v.config,sources:v.sources})
+        })};
+        if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
+        let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
+        Ok(Json(json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())})).into_response())
+    }).await.map_err(|_|unavailable())?
+}
+
 pub(super) use http::{administrative_projection, create, get, reload, replace, source, validate};
 pub(super) use revisions::{activate, export, import, revisions};
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn recovery_rows(store: &super::store::DbStore) -> anyhow::Result<Value> {
+    let (active, rows) = store.revision_rows(true)?;
+    let secrets = ListenerSecrets::empty().with_all(&store.listener_secrets());
+    Ok(
+        json!({"active":active,"max_revisions":MAX_REVISIONS,"revisions":rows.iter().map(|r|revisions::metadata(r,&secrets)).collect::<Vec<_>>()}),
+    )
+}
 
 use axum::body::HttpBody;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +94,7 @@ fn source_path(accepted: &Accepted, index: usize) -> &Path {
 }
 
 pub(crate) struct ConfigService {
+    pub(super) profile: super::AdmissionProfile,
     settings: NativeApiConfig,
     /// Restart-required like every listener secret, so the startup value masks every response.
     clash_secret: String,
@@ -137,12 +167,14 @@ enum Work {
 
 impl ConfigService {
     pub(crate) fn new(
+        profile: super::AdmissionProfile,
         settings: NativeApiConfig,
         clash_secret: String,
         instance_id: String,
         operations: Arc<OperationStore>,
     ) -> Self {
         Self {
+            profile,
             settings,
             clash_secret,
             instance_id,
@@ -162,7 +194,7 @@ impl ConfigService {
 
     /// The principal recorded for writes that carry no reservation.
     pub(crate) fn principal(&self) -> &'static str {
-        if self.settings.credentialed() {
+        if self.profile.credentialed(&self.settings) {
             "control"
         } else {
             "anonymous"
@@ -175,7 +207,7 @@ impl ConfigService {
 
     /// Why no configuration write is admitted now; `None` when writes are.
     pub(crate) fn write_refusal(&self) -> Option<WriteRefusal> {
-        if !self.settings.config_write || !self.settings.credentialed() {
+        if !self.profile.can_write(&self.settings) {
             Some(WriteRefusal::WritesDisabled)
         } else if !self.sources.available()
             || self
@@ -351,7 +383,7 @@ impl ConfigService {
         secrets: &ListenerSecrets,
     ) -> Option<WriteRefusal> {
         let source = &accepted.update.sources[index];
-        if !self.settings.config_write || !self.settings.credentialed() {
+        if !self.profile.can_write(&self.settings) {
             Some(WriteRefusal::WritesDisabled)
         } else if source.contains_api_secret {
             Some(WriteRefusal::ListenerSecretSource)
@@ -536,10 +568,12 @@ impl ConfigService {
         )
     }
 
-    /// Only validation runs while the engine is not running.
+    /// Validation is also available while publication is stopped.
     fn check_phase(&self, work: &Work) -> Result<(), ApiError> {
         if matches!(work, Work::Validate { .. })
-            || self.engine_phase() == Some(crate::control::EnginePhase::Running)
+            || self
+                .engine_phase()
+                .is_some_and(crate::control::EnginePhase::serves_management)
         {
             return Ok(());
         }
@@ -667,7 +701,7 @@ fn stale() -> ApiError {
     )
 }
 
-pub(super) fn request_header<'a>(
+pub(crate) fn request_header<'a>(
     request: &'a Request,
     name: &str,
 ) -> Result<Option<&'a str>, ApiError> {
@@ -747,7 +781,7 @@ impl IfMatch {
     }
 }
 
-pub(super) fn json_type(request: &Request) -> Result<(), ApiError> {
+pub(crate) fn json_type(request: &Request) -> Result<(), ApiError> {
     if request_header(request, "content-type")?
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))

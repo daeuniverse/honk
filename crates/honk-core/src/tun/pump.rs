@@ -221,11 +221,25 @@ impl TunPump<false> {
         admission: Arc<AtomicBool>,
         budget: &Arc<MemoryBudget>,
     ) -> anyhow::Result<Self> {
+        Self::from_drivers(fd, mtu, [driver], endpoints, scope, admission, budget)
+    }
+}
+
+impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D> {
+    pub(crate) fn from_drivers(
+        fd: OwnedFd,
+        mtu: u16,
+        drivers: D,
+        endpoints: PacketEndpoints,
+        scope: ScopeId,
+        admission: Arc<AtomicBool>,
+        budget: &Arc<MemoryBudget>,
+    ) -> anyhow::Result<Self> {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
         let size = usize::from(mtu.max(1500)) + 1;
         let setup = (|| -> anyhow::Result<_> {
             ensure!(
-                driver.scope() == scope && driver.bare_tun_budget(budget),
+                matches!(drivers.as_ref(), [driver] if driver.scope() == scope && driver.bare_tun_budget(budget)),
                 "bare TUN driver scope, capabilities or budget mismatch"
             );
             let memory = budget
@@ -249,7 +263,7 @@ impl TunPump<false> {
         };
         let mut pump = Self {
             io: Some(io),
-            drivers: [driver],
+            drivers,
             direct_fence: None,
             endpoints,
             admission,
@@ -259,13 +273,14 @@ impl TunPump<false> {
             _memory: memory,
         };
         pump.direct_fence = Some(
-            PacketDriver::prepare_tun_direct(&mut pump.drivers, budget)?
+            PacketDriver::prepare_tun_direct(pump.drivers.as_mut(), budget)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
         );
-        if !pump.drivers[0].tun_direct_udp_ready() {
+        if !pump.drivers.as_ref()[0].tun_direct_udp_ready() {
             return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
         }
-        pump.drivers[0].register_tun_direct(&mut Context::from_waker(std::task::Waker::noop()))?;
+        pump.drivers.as_mut()[0]
+            .register_tun_direct(&mut Context::from_waker(std::task::Waker::noop()))?;
         Ok(pump)
     }
 
@@ -292,7 +307,7 @@ impl TunPump<false> {
         let joined = self.endpoints.shutdown();
         tokio::pin!(joined);
         let result = poll_fn(|cx| {
-            service_turn(&mut self.drivers, cx, Instant::now(), |_, _| Ok(false))?;
+            service_turn(self.drivers.as_mut(), cx, Instant::now(), |_, _| Ok(false))?;
             joined.as_mut().poll(cx)
         })
         .await;

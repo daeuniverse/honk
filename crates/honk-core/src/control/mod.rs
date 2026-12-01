@@ -9,6 +9,8 @@ pub(crate) mod direct_io;
 pub mod dns_control;
 pub(crate) mod dns_listener;
 pub mod drain;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) mod embedded;
 pub mod janitor;
 pub mod netstack;
 #[cfg(feature = "legacy-tc")]
@@ -161,6 +163,8 @@ impl Drop for ClashPublicationPause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnginePhase {
     Starting,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Standby,
     Running,
     Draining,
     Failed,
@@ -168,12 +172,20 @@ pub(crate) enum EnginePhase {
 
 #[cfg(feature = "native-api")]
 impl EnginePhase {
+    pub(crate) fn serves_management(self) -> bool {
+        match self {
+            Self::Running => true,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Standby => true,
+            _ => false,
+        }
+    }
     pub(crate) fn mode_write_status(
         self,
         shutdown: &ShutdownIntent,
         healthy: bool,
     ) -> Result<(), client::ControlError> {
-        if self != Self::Running || shutdown.requested() {
+        if !self.serves_management() || shutdown.requested() {
             return Err(client::ControlError::Conflict);
         }
         if !healthy {
@@ -238,6 +250,29 @@ impl ShutdownIntent {
     }
 }
 
+pub(crate) enum PlaneHost {
+    Daemon,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Embedded(Arc<ConnectionTracker>),
+}
+
+impl PlaneHost {
+    fn embedded(&self) -> bool {
+        match self {
+            Self::Daemon => false,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Embedded(_) => true,
+        }
+    }
+    fn tracker(self) -> Arc<ConnectionTracker> {
+        match self {
+            Self::Daemon => Arc::new(ConnectionTracker::new()),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Embedded(tracker) => tracker,
+        }
+    }
+}
+
 /// The main control plane.
 pub struct ControlPlane {
     dns_audit: Option<crate::audit::DnsAuditWorker>,
@@ -271,6 +306,8 @@ pub struct ControlPlane {
     connection_pool: Arc<ConnectionPool>,
     connection_tracker: Arc<ConnectionTracker>,
     uid_worker: Option<uid::Worker>,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    embedded: Option<embedded::Session>,
     tcp_flow_pins: Arc<TcpFlowPins>,
     retirement: Arc<retirement_worker::RetirementPort>,
     /// Persistent cache (selector choices, delay samples); opened by `run()`
@@ -452,6 +489,17 @@ impl ControlPlane {
     pub fn config_handle(&self) -> Arc<RwLock<Arc<Config>>> {
         self.config.clone()
     }
+    fn reversible_capture(&self) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        {
+            self.embedded.is_some()
+        }
+        #[cfg(not(all(feature = "embedded", packet_datapath)))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn packet_udp_capacity(&self) -> usize {
         self.resource_budget.udp_endpoints.min(64)
     }
@@ -522,7 +570,12 @@ impl ControlPlane {
     pub fn set_uid_resolver(&mut self, resolver: Option<UidResolver>) {
         self.uid_worker.take();
         self.uid_worker = resolver.and_then(|resolver| {
-            match uid::Worker::start(resolver, Arc::clone(&self.connection_tracker)) {
+            match uid::Worker::start(
+                resolver,
+                Arc::clone(&self.connection_tracker),
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                self.embedded.as_ref().map(|session| session.hooks.clone()),
+            ) {
                 Ok(worker) => Some(worker),
                 Err(error) => {
                     warn!(%error, "connection UID attribution is unavailable");

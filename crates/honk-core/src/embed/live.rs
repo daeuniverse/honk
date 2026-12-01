@@ -1,0 +1,387 @@
+use super::{EmbedOptions, EmbedStartError, TunnelConfig, tunnel::Tunnel};
+use crate::{
+    control::{
+        EnginePhase, ResourceBudget,
+        embedded::{Background, Command, Standby},
+    },
+    ebpf::{PnameSupport, userspace::UserspaceBackend},
+    native_api::{
+        AdmissionProfile, NativeState,
+        config::ConfigCoordinator,
+        observation::NativeObservation,
+        store::{DatabaseStartup, SourceStore},
+    },
+    subscription::{SubscriptionSettings, SubscriptionStore, SubscriptionSupervisor},
+};
+use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources};
+use honk_outbound::{
+    bootstrap,
+    util::{ProtectPolicy, set_protect_policy},
+};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::{Instant, SystemTime},
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+
+enum Capture {
+    Standby(Standby),
+    Running(Tunnel),
+}
+pub(super) struct Live {
+    pub(super) state: Arc<NativeState>,
+    capture: Option<Capture>,
+    background: Background,
+    subscriptions: SubscriptionSupervisor,
+    coordinator: ConfigCoordinator,
+    commands: mpsc::Sender<crate::control::ControlCommand>,
+    stop_probes: watch::Sender<bool>,
+    probes: JoinHandle<()>,
+    pub(super) router: axum::Router,
+    fallback: Vec<std::net::SocketAddr>,
+    gate: Arc<AtomicBool>,
+    udp_capacity: usize,
+    limit: usize,
+    store: Arc<crate::native_api::store::DbStore>,
+}
+impl Live {
+    pub(super) async fn new(
+        database: DatabaseStartup,
+        mut diagnostics: Vec<DetailedDiagnostic>,
+        options: &EmbedOptions,
+        tracker: Arc<crate::connection_tracker::ConnectionTracker>,
+    ) -> anyhow::Result<Self> {
+        let mut config = database.config;
+        config.ensure_builtin_nodes();
+        let db = database.store.state();
+        let auto = SubscriptionSettings::load(Some(db.clone())).await?;
+        let store = config
+            .global
+            .store_subscribe
+            .then(|| SubscriptionStore::new(db.clone()));
+        let mut subscriptions = SubscriptionSupervisor::prepare_owned(
+            &mut config,
+            store,
+            std::mem::take(&mut diagnostics),
+            auto,
+            true,
+        )
+        .await?;
+        let config = config.assemble(honk_config::parser::resolve_group_filters)?;
+        let soft = nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE)?.0;
+        let budget = ResourceBudget::for_nofile(usize::try_from(soft).unwrap_or(usize::MAX));
+        bootstrap::set_global(bootstrap::BootstrapResolver::parse(
+            &config.global.bootstrap_resolver,
+        ));
+        honk_outbound::proxy::wireguard::init_memory_share(budget.wireguard_memory)?;
+        let gate = Arc::new(AtomicBool::new(false));
+        let backend = UserspaceBackend::new(
+            gate.clone(),
+            Arc::new(parking_lot::RwLock::new(PnameSupport::Unavailable)),
+        );
+        let (mut plane, dns) = crate::build_policy_plane(
+            config,
+            Box::new(backend),
+            budget,
+            Arc::default(),
+            false,
+            crate::control::PlaneHost::Embedded(tracker),
+        )
+        .await?;
+        dns.set_group_manager(Some(plane.group_manager()));
+        dns.set_traffic_router(Some(plane.traffic_router()));
+        drop(dns);
+        let attach = async {
+            plane.init_cache_db(Some(db), None).await;
+            plane
+                .install_startup_diagnostics(subscriptions.take_startup_diagnostics())
+                .await;
+            plane.set_mode_state(Arc::new(parking_lot::RwLock::new(
+                crate::mode::ModeState::native(),
+            )));
+            plane.start_datapath_flags_coordinator()?;
+            plane
+                .ensure_datapath_flags_coordinator()?
+                .ensure_initialized(false, false)
+                .await?;
+            let observation =
+                NativeObservation::attach_for(&mut plane, AdmissionProfile::EmbeddedBareTun).await;
+            let state = NativeState::with_observation(
+                &mut plane,
+                observation.clone(),
+                ([127, 0, 0, 1], 0).into(),
+                SystemTime::now(),
+                Instant::now(),
+            )
+            .await?;
+            let background = plane
+                .embedded_background(options.thread_hooks.clone())
+                .await?;
+            Ok::<_, anyhow::Error>((observation, Arc::new(state), background))
+        }
+        .await;
+        let (observation, state, background) = match attach {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = subscriptions.shutdown().await;
+                let _ = plane.finish_embedded().await;
+                return Err(e);
+            }
+        };
+        bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
+            &plane.dns_service(),
+        )));
+        subscriptions.route_through(crate::download_route::SharedOutbounds {
+            router: plane.traffic_router(),
+            config: plane.config_handle(),
+            group_manager: plane.group_manager(),
+            proxy_registry: plane.proxy_registry(),
+            runtime_registry: plane.runtime_registry(),
+        });
+        let commands = plane.command_sender();
+        subscriptions.start(commands.clone());
+        let handle = subscriptions.handle();
+        plane.attach_subscriptions(handle.clone());
+        observation.providers.attach(handle.clone());
+        let coordinator = observation
+            .configuration
+            .start(
+                SourceStore::Db(database.store.clone()),
+                Some(database.sources),
+                options.data_dir.clone(),
+                plane.config_handle(),
+                plane.log_files(),
+                plane.startup_downgrades(),
+                plane.diagnostics_handle(),
+                commands.clone(),
+                handle,
+            )
+            .await;
+        let (stop_probes, rx) = watch::channel(false);
+        let probes = observation.probes.start(state.clone(), rx);
+        let udp_capacity = options.max_udp_endpoints.min(plane.packet_udp_capacity());
+        let router = crate::native_api::router_in_process(state.clone());
+        Ok(Self {
+            state,
+            router,
+            commands,
+            gate,
+            fallback: options.fallback_dns.clone(),
+            store: database.store,
+            background,
+            capture: Some(Capture::Standby(Standby::start(plane))),
+            subscriptions,
+            coordinator,
+            probes,
+            stop_probes,
+            udp_capacity,
+            limit: options.tun_memory_budget_bytes,
+        })
+    }
+    pub(super) fn phase(&self) -> &'static str {
+        match &self.capture {
+            Some(Capture::Standby(_)) => "standby",
+            Some(Capture::Running(_)) => "running",
+            None => "failed",
+        }
+    }
+    pub(super) async fn network_changed(
+        &mut self,
+        servers: Vec<std::net::SocketAddr>,
+    ) -> anyhow::Result<()> {
+        self.fallback = servers;
+        bootstrap::set_fallback_resolvers(self.fallback.clone());
+        honk_outbound::util::advance_network_epoch();
+        self.flush().await
+    }
+    pub(super) async fn flush(&self) -> anyhow::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(crate::control::ControlCommand::Embedded(Command::Flush(tx)))
+            .await
+            .map_err(|_| anyhow::anyhow!("embedded command receiver closed"))?;
+        rx.await?
+    }
+    pub(super) async fn uid(
+        &self,
+        resolver: Option<crate::control::UidResolver>,
+    ) -> anyhow::Result<()> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(crate::control::ControlCommand::Embedded(Command::SetUid(
+                resolver, tx,
+            )))
+            .await
+            .map_err(|_| anyhow::anyhow!("embedded command receiver closed"))?;
+        Ok(rx.await?)
+    }
+    pub(super) async fn start(&mut self, cfg: TunnelConfig) -> Result<(), EmbedStartError> {
+        if !matches!(self.capture, Some(Capture::Standby(_))) {
+            return Err(EmbedStartError::internal("tunnel is not in Standby"));
+        }
+        let config = self.state.active_config().await;
+        let source = DiagnosticSources::new(Some(self.store.entry().into())).root();
+        if let Err(e) = crate::tun::admission::validate_embedded_tun_config(&config, &source) {
+            return Err(EmbedStartError::startup(
+                &e.into(),
+                self.store.cached_head().map(|v| v.0),
+                &[],
+            ));
+        }
+        if self.udp_capacity == 0 || self.limit == 0 {
+            return Err(EmbedStartError::budget(self.limit));
+        }
+        let preceding = std::mem::replace(&mut self.fallback, cfg.fallback_dns);
+        set_protect_policy(ProtectPolicy::Active(cfg.protector));
+        bootstrap::set_fallback_resolvers(self.fallback.clone());
+        let start = async {
+            self.flush()
+                .await
+                .map_err(|_| EmbedStartError::internal("network invalidation failed"))?;
+            let Some(Capture::Standby(standby)) = self.capture.take() else {
+                unreachable!()
+            };
+            let mut plane = Some(
+                standby
+                    .reclaim()
+                    .await
+                    .map_err(|_| EmbedStartError::internal("Standby command loop failed"))?,
+            );
+            let start = Tunnel::start(
+                &mut plane,
+                cfg.tun_fd,
+                cfg.mtu,
+                self.udp_capacity,
+                self.limit,
+                self.gate.clone(),
+            )
+            .await;
+            match start {
+                Ok(t) => {
+                    self.capture = Some(Capture::Running(t));
+                    Ok(())
+                }
+                Err(e) => {
+                    self.capture = plane.map(|p| Capture::Standby(Standby::start(p)));
+                    Err(e)
+                }
+            }
+        }
+        .await;
+        if start.is_err() {
+            self.gate.store(false, std::sync::atomic::Ordering::Release);
+            self.fallback = preceding;
+            bootstrap::set_fallback_resolvers(self.fallback.clone());
+            if self.capture.is_some() {
+                let _ = self.flush().await;
+            }
+            set_protect_policy(ProtectPolicy::Inactive);
+        }
+        start
+    }
+    pub(super) async fn stop(&mut self) -> anyhow::Result<()> {
+        if !matches!(self.capture, Some(Capture::Running(_))) {
+            return Ok(());
+        }
+        let Some(Capture::Running(tunnel)) = self.capture.take() else {
+            unreachable!()
+        };
+        let reclaimed = tunnel.stop().await;
+        let result = match reclaimed {
+            Ok((plane, joined)) => {
+                self.capture = Some(Capture::Standby(Standby::start(plane)));
+                let usage = self.state.flush_usage().await;
+                let net = self.flush().await;
+                joined.and(usage).and(net)
+            }
+            Err(e) => Err(e),
+        };
+        set_protect_policy(ProtectPolicy::Inactive);
+        result
+    }
+    pub(super) async fn shutdown(mut self) -> anyhow::Result<()> {
+        let mut result = self.stop().await;
+        self.coordinator.shutdown().await;
+        result = result.and(self.subscriptions.shutdown().await.map(|_| ()));
+        let _ = self.stop_probes.send(true);
+        result = result.and(self.probes.await.map_err(Into::into));
+        result = result.and(self.state.flush_usage().await);
+        self.state.observation.logs.shutdown();
+        if let Some(Capture::Standby(owner)) = self.capture {
+            let mut plane = owner.reclaim().await?;
+            plane.publish_phase(EnginePhase::Draining);
+            result = result.and(self.background.stop(&mut plane).await);
+        }
+        bootstrap::set_node_host_resolver(None);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::EmbeddedRuntime;
+    use std::io::Read;
+    async fn resolve_at(socket: tokio::net::UdpSocket, octet: u8) {
+        let server = async {
+            for _ in 0..2 {
+                let mut buf = [0u8; 512];
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                let a = buf[n - 4..n - 2] == [0, 1];
+                let mut reply = buf[..n].to_vec();
+                reply[2..4].copy_from_slice(&[0x81, 0x80]);
+                if a {
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 0, 2, octet,
+                    ]);
+                }
+                socket.send_to(&reply, peer).await.unwrap();
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let (answer, ()) = tokio::join!(
+                bootstrap::resolve_with(None, "mobile-network.invalid"),
+                server
+            );
+            assert_eq!(
+                answer.unwrap(),
+                vec![std::net::IpAddr::from([192, 0, 2, octet])]
+            );
+        })
+        .await
+        .unwrap();
+    }
+    #[test]
+    fn starts_and_network_changes_retire_standby_resources() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::live::tests::starts_and_network_changes_retire_standby_resources",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::embed::tests::options(dir.path());
+        let rt = EmbeddedRuntime::open(opts).unwrap();
+        rt.handle().block_on(async { let engine=rt.engine();let (pool,dns,registry,config,store)={let mut slot=engine.inner.life.lock().await;let crate::embed::Mode::Live(l)=&mut slot.mode else{panic!()};let Some(Capture::Standby(s))=l.capture.take() else {panic!()};let plane=s.reclaim().await.unwrap();let h=(plane.connection_pool(),plane.dns_service(),plane.runtime_registry(),plane.config_handle(),l.store.clone());l.capture=Some(Capture::Standby(Standby::start(plane)));h};
+            let p=crate::embed::tests::Protect::new();let r=engine.api_router();crate::embed::tests::update(&r,"before bad runtime").await;let orig=config.read().await.clone();let mut bad=(*orig).clone();bad.routing.default_mark=Some(7);*config.write().await=Arc::new(bad);let (cfg,mut peer)=crate::embed::tests::pair(p.clone());let error=engine.start_tunnel(cfg).await.unwrap_err();assert!(matches!(error,EmbedStartError::ConfigInvalid{ref diagnostics,..} if diagnostics.iter().any(|d|d.code=="unsupported-embedded-tun-setting")));assert_eq!(peer.read(&mut [0;1]).unwrap(),0);assert_eq!(engine.state().await,"standby");
+            assert_ne!(store.cached_head().unwrap().0,1);let op=crate::embed::tests::ok(&r,axum::http::Method::POST,"/api/v1/x-honk/config/revisions/1/activate",None).await;crate::embed::tests::terminal(&r,op).await;assert_eq!(config.read().await.routing.default_mark.unwrap_or(0),0);
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let address=listener.local_addr().unwrap();let cache=dns.cache();let (cfg,_peer)=crate::embed::tests::pair(p);
+            let mut cfg=Some(cfg);
+            for octet in 1..=2 {
+                let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let next=vec![socket.local_addr().unwrap()];
+                let (client,accepted)=tokio::join!(tokio::net::TcpStream::connect(address),listener.accept());let _server=accepted.unwrap();assert!(pool.deposit_tcp(honk_outbound::util::current_network_epoch(),"idle",client.unwrap()).await);
+                cache.lock().await.put("before".into(),vec![0;12],60);assert!(cache.lock().await.get("before").is_some());let old=registry.read().clone();
+                if let Some(mut cfg)=cfg.take(){cfg.fallback_dns=next;engine.start_tunnel(cfg).await.unwrap();} else {engine.network_changed(next).await.unwrap();}
+                resolve_at(socket,octet).await;assert!(old.is_shutdown());
+                assert!(pool.acquire_tcp("idle").await.is_none());assert!(cache.lock().await.get("before").is_none());assert!(!Arc::ptr_eq(&old,&registry.read()));
+            }
+            engine.stop_tunnel().await.unwrap();
+        });
+        rt.shutdown().unwrap();
+    }
+}

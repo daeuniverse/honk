@@ -283,7 +283,7 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
             let worker = queues - 1;
             let client = udp_client_on(&realm, client_ip.parse().unwrap(), worker);
             let (endpoints, mut supervisor, _) = PacketEndpoints::start(
-                plane,
+                &mut Some(plane),
                 vec![(realm.clone(), owners)],
                 4,
                 false,

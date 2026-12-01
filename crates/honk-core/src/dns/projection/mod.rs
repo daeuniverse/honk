@@ -402,6 +402,15 @@ impl RoutingProjection {
         self.state.lock().project(snapshot).into_iter().collect()
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn bind_bare_scope(&self, scope: ScopeId) {
+        self.state.lock().bind_bare_scope(scope);
+    }
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn retire_bare_scope(&self, scope: ScopeId) {
+        self.state.lock().retire_bare_scope(scope);
+    }
+
     pub(crate) fn register_packet_scopes(
         &self,
         scopes: impl ExactSizeIterator<Item = ScopeId> + Clone,

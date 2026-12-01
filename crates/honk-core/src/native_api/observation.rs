@@ -27,15 +27,23 @@ pub(crate) struct NativeObservation {
 impl NativeObservation {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Self {
-        Self::with_degradations(config, Arc::default())
+        Self::with_degradations(config, Arc::default(), super::AdmissionProfile::Daemon)
     }
 
     /// Builds the observation for `control` and wires the engine to record into it.
     pub(crate) async fn attach(control: &mut ControlPlane) -> Arc<Self> {
+        Self::attach_for(control, super::AdmissionProfile::Daemon).await
+    }
+
+    pub(crate) async fn attach_for(
+        control: &mut ControlPlane,
+        profile: super::AdmissionProfile,
+    ) -> Arc<Self> {
         let config = Arc::clone(&*control.config_handle().read().await);
         let native = Arc::new(Self::with_degradations(
             &config,
             control.degradations_handle(),
+            profile,
         ));
         control
             .attach_observation(
@@ -51,6 +59,7 @@ impl NativeObservation {
     pub(crate) fn with_degradations(
         config: &Config,
         degradations: Arc<crate::degradations::Degradations>,
+        profile: super::AdmissionProfile,
     ) -> Self {
         let instance_id = uuid::Uuid::new_v4().to_string();
         let events = Arc::new(EventHub::new(instance_id.clone()));
@@ -64,6 +73,7 @@ impl NativeObservation {
             Arc::clone(&events),
         ));
         let configuration = Arc::new(super::config::ConfigService::new(
+            profile,
             config.experimental.native_api.clone(),
             config.experimental.clash_api.secret.clone(),
             instance_id.clone(),

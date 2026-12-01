@@ -150,7 +150,7 @@ impl super::ControlPlane {
         #[cfg(feature = "native-api")]
         if self.native.is_some() {
             match self.phase.as_ref().map(|phase| *phase.borrow()) {
-                Some(super::EnginePhase::Running) if self.is_datapath_healthy() => {}
+                Some(phase) if phase.serves_management() && self.is_datapath_healthy() => {}
                 _ => return Err(ControlError::Unavailable),
             }
         }

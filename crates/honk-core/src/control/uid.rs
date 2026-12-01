@@ -96,6 +96,7 @@ impl Worker {
     pub(super) fn start(
         resolver: UidResolver,
         tracker: Arc<ConnectionTracker>,
+        #[cfg(all(feature = "embedded", packet_datapath))] hooks: Option<crate::embed::ThreadHooks>,
     ) -> io::Result<Self> {
         let queue = Arc::new(SharedQueue {
             state: Mutex::new(QueueState::default()),
@@ -107,6 +108,8 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("honk-uid".into())
             .spawn(move || {
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                let _attach = hooks.as_ref().map(crate::embed::ThreadHooks::enter);
                 loop {
                     let job = {
                         let mut state = worker_queue.state.lock();

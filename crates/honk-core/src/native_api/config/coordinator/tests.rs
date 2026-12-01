@@ -105,6 +105,7 @@ fn candidate_secret_refusals_precede_listener_settings_changes() {
         .accept(owner.configuration.sources.prepare_accept(&update), 0);
     let accepted = owner.configuration.sources.accepted.read().clone().unwrap();
     let check = CandidateCheck {
+        profile: crate::native_api::AdmissionProfile::Daemon,
         store: SourceStore::File(entry.clone().into()),
         secrets: ListenerSecrets::from_config(&loaded.config),
         active: Arc::new(loaded.config),

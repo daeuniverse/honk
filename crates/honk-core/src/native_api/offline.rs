@@ -1,6 +1,7 @@
 //! Offline admission consumes captured bytes; it never starts runtime owners.
 
 mod admission;
+use super::AdmissionProfile;
 
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -49,6 +50,7 @@ pub(crate) struct CapturedConfig {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_for_coordinator(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -59,6 +61,7 @@ pub(crate) fn capture_for_coordinator(
     geo: Option<&GeoSourceSet>,
 ) -> Result<CapturedConfig, DetailedConfigError> {
     let result = capture_inner(
+        profile,
         loaded,
         dependency_root,
         active,
@@ -74,6 +77,7 @@ pub(crate) fn capture_for_coordinator(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_for_coordinator(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -85,6 +89,7 @@ pub(crate) fn validate_for_coordinator(
     submitted: &[(PathBuf, Arc<str>)],
 ) -> Result<ValidatedConfig, DetailedConfigError> {
     let result = capture_inner(
+        profile,
         loaded,
         dependency_root,
         active,
@@ -95,7 +100,7 @@ pub(crate) fn validate_for_coordinator(
         deferred,
         submitted,
     )
-    .and_then(CapturedConfig::validate);
+    .and_then(|captured| captured.validate_for(profile));
     finish_attempt(result, diagnostics)
 }
 
@@ -113,6 +118,7 @@ pub(crate) fn validate_with_data_dir(
         .and_then(|source| source.path.parent())
         .map(Path::to_path_buf);
     let result = capture_inner(
+        AdmissionProfile::Daemon,
         loaded,
         entry_dir.as_deref(),
         active,
@@ -123,12 +129,13 @@ pub(crate) fn validate_with_data_dir(
         &[],
         &[],
     )
-    .and_then(CapturedConfig::validate);
+    .and_then(|captured| captured.validate_for(AdmissionProfile::Daemon));
     finish_attempt(result, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn capture_inner(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -143,6 +150,7 @@ fn capture_inner(
         mut config,
         sources,
     } = loaded;
+    profile.configure_listener(&mut config);
     let Some(entry) = sources.first() else {
         return Err(error(
             &honk_config::diagnostic::DiagnosticSources::new(None).root(),

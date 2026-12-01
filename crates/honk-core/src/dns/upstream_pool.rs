@@ -100,11 +100,6 @@ mod admission {
                             return Some(ClosePermit::new(self));
                         }
                         #[cfg(feature = "socket-protect")]
-                        PoolState::Resetting if !state.close_owner => {
-                            state.close_owner = true;
-                            return Some(ClosePermit::new(self));
-                        }
-                        #[cfg(feature = "socket-protect")]
                         PoolState::Resetting => {}
                         PoolState::Closing => {}
                         PoolState::Closed => return None,
@@ -140,18 +135,6 @@ mod admission {
             Self { gate, armed: true }
         }
 
-        #[cfg(feature = "socket-protect")]
-        pub(super) fn reopen(mut self) {
-            let mut state = self.gate.state.lock();
-            if state.phase == PoolState::Resetting {
-                state.phase = PoolState::Open;
-            }
-            state.close_owner = false;
-            self.armed = false;
-            drop(state);
-            self.gate.changed.notify_waiters();
-        }
-
         pub(super) fn complete(mut self) {
             {
                 let mut state = self.gate.state.lock();
@@ -170,10 +153,35 @@ mod admission {
             }
             {
                 let mut state = self.gate.state.lock();
+                #[cfg(feature = "socket-protect")]
+                if state.phase == PoolState::Resetting {
+                    state.phase = PoolState::Open;
+                }
                 state.close_owner = false;
             }
             self.gate.changed.notify_waiters();
         }
+    }
+
+    #[cfg(all(test, feature = "socket-protect"))]
+    #[tokio::test]
+    async fn cancelled_reset_readmits_but_terminal_close_never_does() {
+        let gate = AdmissionGate::new();
+        let query = gate.admit().unwrap();
+        let reset = gate.acquire_reset().await.unwrap();
+        assert!(gate.admit().is_none());
+        drop(reset);
+        assert!(gate.admit().is_some());
+        let reset = gate.acquire_reset().await.unwrap();
+        let mut closing = Box::pin(gate.acquire_close());
+        assert!(futures::poll!(&mut closing).is_pending());
+        drop(reset);
+        assert!(gate.admit().is_none());
+        drop(closing.await.unwrap());
+        assert!(gate.admit().is_none());
+        drop(query);
+        gate.acquire_close().await.unwrap().complete();
+        assert!(gate.admit().is_none());
     }
 
     impl Drop for AdmissionPermit<'_> {

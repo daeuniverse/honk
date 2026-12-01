@@ -633,26 +633,49 @@ impl DesiredState {
         }
         entry.binding = next;
         if !active {
-            let scope = scope.as_u64();
-            for family in &mut self.owners {
-                if let Some(owners) = family.remove(&scope) {
-                    for owner in owners.into_values() {
-                        for ip in owner.ips {
-                            let key = ProjectionIp::in_scope(scope, ip);
-                            if self.reverse.remove(&key).is_some() {
-                                self.desired.remove(&key);
-                                self.zero_ips.remove(&key);
-                            }
+            self.remove_scope_facts(scope.as_u64());
+        }
+        Ok(())
+    }
+
+    #[cfg(packet_datapath)]
+    fn remove_scope_facts(&mut self, scope: u64) {
+        for family in &mut self.owners {
+            if let Some(owners) = family.remove(&scope) {
+                for owner in owners.into_values() {
+                    for ip in owner.ips {
+                        let key = ProjectionIp::in_scope(scope, ip);
+                        if self.reverse.remove(&key).is_some() {
+                            self.desired.remove(&key);
+                            self.zero_ips.remove(&key);
                         }
                     }
                 }
             }
-            self.expiry_deadlines
-                .retain(|Reverse(row)| row.scope != scope);
-            self.eviction_order
-                .retain(|Reverse((_, owner_scope, _, _))| *owner_scope != scope);
         }
-        Ok(())
+        self.expiry_deadlines
+            .retain(|Reverse(row)| row.scope != scope);
+        self.eviction_order
+            .retain(|Reverse((_, owner_scope, _, _))| *owner_scope != scope);
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) fn bind_bare_scope(&mut self, scope: ScopeId) {
+        let [entry] = &mut *self.packet_scopes.entries else {
+            unreachable!("one embedded packet scope")
+        };
+        assert_eq!(entry.scope, scope);
+        entry.binding = 2;
+    }
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) fn retire_bare_scope(&mut self, scope: ScopeId) {
+        assert!(
+            self.packet_scopes.entries.len() == 1 && self.packet_scopes.entries[0].scope == scope
+        );
+        self.packet_scopes.entries = Default::default();
+        self.remove_scope_facts(scope.as_u64());
+        self._packet_scope_charge.take();
+        self.structure.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(target_os = "linux")]

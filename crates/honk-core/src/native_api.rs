@@ -1,7 +1,7 @@
 //! Independent, opt-in native observation API.
 
 pub(crate) mod auth;
-mod body;
+pub(crate) mod body;
 pub(crate) mod catalog;
 pub(crate) mod config;
 mod config_write;
@@ -25,7 +25,7 @@ pub(crate) mod probes;
 pub(crate) mod providers;
 pub(crate) mod routing;
 pub(crate) mod secrets;
-mod security;
+pub(crate) mod security;
 mod server;
 mod settings;
 mod startup;
@@ -58,9 +58,41 @@ use crate::observe::timestamp;
 use crate::stats::StatsManager;
 use types::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionProfile {
+    Daemon,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    EmbeddedBareTun,
+}
+
+impl AdmissionProfile {
+    fn in_process(self) -> bool {
+        match self {
+            Self::Daemon => false,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::EmbeddedBareTun => true,
+        }
+    }
+
+    fn credentialed(self, settings: &NativeApiConfig) -> bool {
+        self.in_process() || settings.credentialed()
+    }
+
+    fn can_write(self, settings: &NativeApiConfig) -> bool {
+        (self.in_process() || settings.config_write) && self.credentialed(settings)
+    }
+}
+
 /// Keeps connection tracking and per-rule accounting active for this consumer.
 #[must_use = "dropping the guard stops native connection tracking"]
 pub struct ConnectionTrackingGuard(Arc<ConnectionTracker>);
+
+impl ConnectionTrackingGuard {
+    pub(crate) fn new(tracker: &Arc<ConnectionTracker>) -> Self {
+        tracker.enable_native();
+        Self(Arc::clone(tracker))
+    }
+}
 
 impl Drop for ConnectionTrackingGuard {
     fn drop(&mut self) {
@@ -256,10 +288,14 @@ impl NativeState {
         })
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn active_config(&self) -> Arc<Config> {
+        self.config.read().await.clone()
+    }
+
     /// Enable tracking without starting an HTTP listener. Each caller owns an independent guard.
     pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
-        self.tracker.enable_native();
-        ConnectionTrackingGuard(Arc::clone(&self.tracker))
+        ConnectionTrackingGuard::new(&self.tracker)
     }
 
     /// Sample visible traffic for an embedded runtime that drives its own timer.
@@ -295,11 +331,7 @@ impl NativeState {
     /// Who owns the operations this listener's callers start: the administrator when a credential protects the
     /// listener, the anonymous loopback caller otherwise. Sessions are not principals: an operation survives logout.
     pub(crate) fn principal(&self) -> &'static str {
-        if self.settings.credentialed() {
-            "control"
-        } else {
-            "anonymous"
-        }
+        self.observation.configuration.principal()
     }
 
     /// The bearer token a request carries, for the endpoints that need to name a session.
@@ -328,7 +360,7 @@ impl NativeState {
 
     pub(crate) fn require_running(&self) -> Result<(), ApiError> {
         match *self.phase.borrow() {
-            EnginePhase::Running if self.healthy.load(Ordering::Acquire) => Ok(()),
+            phase if phase.serves_management() && self.healthy.load(Ordering::Acquire) => Ok(()),
             _ => Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::TemporarilyUnavailable,
@@ -355,6 +387,20 @@ impl Peer {
             }
         }
     }
+}
+
+/// Local capability; no listener constructs the state or serves this router.
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn router_in_process(state: Arc<NativeState>) -> Router {
+    assert!(state.observation.configuration.profile.in_process());
+    handlers::routes()
+        .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            observation_request,
+        ))
+        .layer(axum::middleware::from_fn(security::in_process_boundary))
+        .with_state(state)
 }
 
 pub fn router(state: Arc<NativeState>) -> Router {
@@ -519,6 +565,8 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     };
     let lifecycle = match phase {
         EnginePhase::Starting => "starting",
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        EnginePhase::Standby => "standby",
         EnginePhase::Running if !healthy => "degraded",
         EnginePhase::Running if reloading => "reloading",
         EnginePhase::Running => "running",

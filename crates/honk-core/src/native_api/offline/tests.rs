@@ -294,6 +294,7 @@ fn unused_submissions_share_exact_materialization_byte_and_count_limits() {
     };
     let validate = |limits| {
         validate_for_coordinator(
+            crate::native_api::AdmissionProfile::Daemon,
             loaded.clone(),
             loaded.sources[0].path.parent(),
             &active,
@@ -942,6 +943,7 @@ fn geodata_overlay_compiles_and_retains_verified_bytes_instead_of_disk() {
         GeoSourceSet::from_assets(&requirements, vec![(expected.clone(), bytes.into())]).unwrap();
     assert!(admit(loaded.clone(), &active).is_err());
     let admitted = validate_for_coordinator(
+        crate::native_api::AdmissionProfile::Daemon,
         loaded.clone(),
         loaded.sources[0].path.parent(),
         &active,

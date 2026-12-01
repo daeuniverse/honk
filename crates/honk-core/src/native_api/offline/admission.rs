@@ -1,5 +1,77 @@
 use super::*;
 
+impl AdmissionProfile {
+    pub(crate) fn configure_listener(self, config: &mut Config) {
+        if self.in_process() {
+            config.experimental.native_api.enabled = false;
+            config.experimental.native_api.config_write = false;
+        }
+    }
+
+    pub(crate) fn validate_datapath(
+        self,
+        config: &Config,
+        source: &SourceRef,
+    ) -> Result<(), DetailedConfigError> {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if self == Self::EmbeddedBareTun {
+            return crate::tun::admission::validate_embedded_tun_config(config, source);
+        }
+        crate::validate_packet_build(config, source)?;
+        #[cfg(target_os = "linux")]
+        crate::xdp::validate_config(config).map_err(|_| {
+            error(
+                source,
+                "datapath",
+                "invalid-datapath-config",
+                "datapath policy is unsupported by its execution profile",
+            )
+        })?;
+        #[cfg(target_os = "linux")]
+        crate::tun::validate_config(config).map_err(|_| {
+            error(
+                source,
+                "datapath",
+                "invalid-datapath-config",
+                "datapath policy is unsupported by its execution profile",
+            )
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        if config
+            .datapath
+            .as_ref()
+            .is_some_and(|datapath| datapath.backend == honk_config::datapath::Backend::Tun)
+        {
+            return Err(error(
+                source,
+                "datapath",
+                "invalid-datapath-config",
+                "TUN requires Linux",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn admit_operator(
+        self,
+        mut config: Config,
+        source: SourceRef,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<Config, DetailedConfigError> {
+        self.configure_listener(&mut config);
+        match self {
+            Self::Daemon => crate::admit_operator_config(config, source, diagnostics),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::EmbeddedBareTun => crate::admit_operator_with(
+                config,
+                source,
+                diagnostics,
+                crate::tun::admission::validate_embedded_tun_config,
+            ),
+        }
+    }
+}
+
 impl CapturedConfig {
     /// Drops the captured asset bytes that [`Self::with_geo`] replaces, so a
     /// geodata update does not hold the loaded files beside the downloads.
@@ -22,7 +94,10 @@ impl CapturedConfig {
         Ok(self)
     }
 
-    pub(crate) fn validate(self) -> Result<ValidatedConfig, DetailedConfigError> {
+    pub(crate) fn validate_for(
+        self,
+        profile: AdmissionProfile,
+    ) -> Result<ValidatedConfig, DetailedConfigError> {
         let Self {
             config,
             sources,
@@ -34,44 +109,7 @@ impl CapturedConfig {
             dependency_root,
         } = self;
         let source = &sources[0].source;
-        #[cfg(not(all(not(target_os = "linux"), packet_datapath, feature = "embedded")))]
-        crate::validate_packet_build(&config, source)?;
-        #[cfg(all(not(target_os = "linux"), packet_datapath, feature = "embedded"))]
-        crate::tun::admission::validate_embedded_tun_config(&config, source)?;
-        #[cfg(target_os = "linux")]
-        crate::xdp::validate_config(&config).map_err(|_| {
-            error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "datapath policy is unsupported by its execution profile",
-            )
-        })?;
-        #[cfg(target_os = "linux")]
-        crate::tun::validate_config(&config).map_err(|_| {
-            error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "datapath policy is unsupported by its execution profile",
-            )
-        })?;
-        #[cfg(all(
-            not(target_os = "linux"),
-            not(all(packet_datapath, feature = "embedded"))
-        ))]
-        if config
-            .datapath
-            .as_ref()
-            .is_some_and(|datapath| datapath.backend == honk_config::datapath::Backend::Tun)
-        {
-            return Err(error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "TUN requires Linux",
-            ));
-        }
+        profile.validate_datapath(&config, source)?;
         let dns_requirements = DnsRouter::geo_requirements(&config.dns);
         let requirements =
             GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);

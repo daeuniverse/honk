@@ -59,6 +59,7 @@ impl ControlPlane {
             dns_upstream_pool,
             ResourceBudget::for_nofile(MAX_EFFECTIVE_NOFILE),
             Arc::default(),
+            PlaneHost::Daemon,
         )
     }
 
@@ -72,6 +73,7 @@ impl ControlPlane {
         dns_upstream_pool: Arc<crate::dns::upstream_pool::UpstreamPool>,
         resource_budget: ResourceBudget,
         degradations: Arc<crate::degradations::Degradations>,
+        host: PlaneHost,
     ) -> anyhow::Result<Self> {
         #[cfg(not(feature = "dns-syslog"))]
         crate::audit::validate_config(&config.global)?;
@@ -87,7 +89,7 @@ impl ControlPlane {
         );
         honk_outbound::util::init_dae_socket_mark(
             config.global.effective_so_mark(),
-            config.required_socket_mark().is_some(),
+            !host.embedded() && config.required_socket_mark().is_some(),
         )?;
         let (tx, rx) = mpsc::channel(256);
         let effective_log_file = crate::resolved_log_file_path(&config, None);
@@ -147,7 +149,7 @@ impl ControlPlane {
                 dial_limit,
                 resource_budget.transient_dials,
                 resource_budget.vless_carriers,
-                config.experimental.native_api.enabled,
+                host.embedded() || config.experimental.native_api.enabled,
                 None,
             )
             .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
@@ -194,7 +196,7 @@ impl ControlPlane {
         let initial_generation = ebpf.routing_policy_generation();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
         let diagnostics = crate::config_diagnostics::ActiveDiagnostics::default();
-        let connection_tracker = Arc::new(ConnectionTracker::new());
+        let connection_tracker = host.tracker();
         #[cfg(feature = "native-api")]
         connection_tracker.reset_rule_traffic(diagnostics.generation, router.route_count() + 1);
         let router_arc = Arc::new(RwLock::new(router));
@@ -302,6 +304,8 @@ impl ControlPlane {
             )),
             connection_tracker,
             uid_worker: None,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            embedded: None,
             tcp_flow_pins: Arc::new(TcpFlowPins::default()),
             retirement: Arc::new(retirement_worker::RetirementPort::default()),
             cache_db: None,

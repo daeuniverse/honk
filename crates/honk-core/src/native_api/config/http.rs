@@ -224,6 +224,16 @@ pub(in crate::native_api) async fn validate(
         return Err(unsupported());
     }
     parse_query(request.uri(), &[], id)?;
+    let request = decode_validation(request).await?;
+    let (response, result) = oneshot::channel();
+    state
+        .observation
+        .configuration
+        .enqueue(Work::Validate { request, response })?;
+    Ok(Json(result.await.map_err(|_| unavailable())??).into_response())
+}
+
+pub(super) async fn decode_validation(request: Request) -> Result<ValidationRequest, ApiError> {
     json_type(&request)?;
     let bytes = body::buffered(request.into_body()).await;
     let request: ValidationRequest = body::decode(&bytes, invalid)?;
@@ -271,10 +281,5 @@ pub(in crate::native_api) async fn validate(
     if total > MAX_SOURCE_BYTES {
         return Err(too_large());
     }
-    let (response, result) = oneshot::channel();
-    state
-        .observation
-        .configuration
-        .enqueue(Work::Validate { request, response })?;
-    Ok(Json(result.await.map_err(|_| unavailable())??).into_response())
+    Ok(request)
 }

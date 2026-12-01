@@ -301,31 +301,35 @@ impl ControlPlane {
             return Ok(ReloadOutcome::Rejected);
         }
         #[cfg(target_os = "linux")]
-        if let Err(error) = crate::xdp::validate_config(&new_config) {
+        if !self.reversible_capture()
+            && let Err(error) = crate::xdp::validate_config(&new_config)
+        {
             warn!(%error, "reload rejected: unsupported XDP policy facts or execution profile");
             return Ok(ReloadOutcome::Rejected);
         }
         #[cfg(target_os = "linux")]
-        if let Err(error) = crate::tun::validate_config(&new_config) {
+        if !self.reversible_capture()
+            && let Err(error) = crate::tun::validate_config(&new_config)
+        {
             warn!(%error, "reload rejected: unsupported TUN policy facts or execution profile");
             return Ok(ReloadOutcome::Rejected);
         }
-        #[cfg(all(not(target_os = "linux"), packet_datapath, feature = "embedded"))]
-        if let Err(error) = crate::tun::admission::validate_embedded_tun_config(
-            &new_config,
-            &honk_config::diagnostic::DiagnosticSources::new(None).root(),
-        ) {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if self.reversible_capture()
+            && let Err(error) = crate::tun::admission::validate_embedded_tun_config(
+                &new_config,
+                &honk_config::diagnostic::DiagnosticSources::new(None).root(),
+            )
+        {
             warn!(%error,"reload rejected: unsupported embedded TUN setting");
             return Ok(ReloadOutcome::Rejected);
         }
-        #[cfg(all(
-            not(target_os = "linux"),
-            not(all(packet_datapath, feature = "embedded"))
-        ))]
-        if new_config
-            .datapath
-            .as_ref()
-            .is_some_and(|datapath| datapath.backend == honk_config::datapath::Backend::Tun)
+        #[cfg(not(target_os = "linux"))]
+        if !self.reversible_capture()
+            && new_config
+                .datapath
+                .as_ref()
+                .is_some_and(|datapath| datapath.backend == honk_config::datapath::Backend::Tun)
         {
             warn!("reload rejected: TUN requires Linux");
             return Ok(ReloadOutcome::Rejected);
@@ -673,7 +677,7 @@ impl ControlPlane {
                 dial_limit,
                 self.resource_budget.transient_dials,
                 self.resource_budget.vless_carriers,
-                new_config.experimental.native_api.enabled,
+                new_config.experimental.native_api.enabled || self.reversible_capture(),
                 Some(&self.runtime_registry.read()),
             ) {
                 Ok((registry, reused)) => (Arc::new(registry), reused),
