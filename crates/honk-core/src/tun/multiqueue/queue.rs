@@ -308,7 +308,7 @@ impl QueueIo {
         let tx_now = Instant::now();
         let direct_more = driver.service_tun_direct(cx, tx_now)?;
         driver.begin_turn(tx_now);
-        let write_more = poll_outputs(
+        let write_more = poll_outputs::<true, _>(
             io,
             std::slice::from_mut(driver),
             &mut self.first_group,

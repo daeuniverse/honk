@@ -1,6 +1,6 @@
 use super::Owner;
 use crate::control::netstack::OutputLease;
-use crate::tun::{self, BATCH};
+use crate::tun::{self, pump::BATCH};
 use anyhow::{Context as _, ensure};
 use honk_datapath::buffer::TxClass;
 use honk_netstack::{MemoryBudget, MemoryReservation};
@@ -33,10 +33,10 @@ pub(super) struct Records {
 impl Records {
     pub(super) fn new(budget: &Arc<MemoryBudget>, name_bytes: usize) -> anyhow::Result<Box<Self>> {
         let memory = budget
-            .reserve(tun::RX_BYTES + size_of::<Self>() + name_bytes)
+            .reserve(tun::pump::RX_BYTES + size_of::<Self>() + name_bytes)
             .context("auxiliary full vnet record and pending output capacity")?;
         Ok(Box::new(Self {
-            rx: vec![0; tun::RX_BYTES].into_boxed_slice(),
+            rx: vec![0; tun::pump::RX_BYTES].into_boxed_slice(),
             pending: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             first: 0,
             #[cfg(feature = "packet-ebpf")]
@@ -66,10 +66,10 @@ impl Records {
         let now = Instant::now();
         let mut bytes = 0;
         for attempt in 0..BATCH {
-            if tun::turn_limit(attempt, bytes, now, BATCH) {
+            if tun::pump::turn_limit(attempt, bytes, now, BATCH) {
                 break;
             }
-            match tun::read_packet(fd, &mut self.rx) {
+            match tun::pump::read_packet(fd, &mut self.rx) {
                 Ok(0) => anyhow::bail!("EOF draining closed Host TUN"),
                 Ok(length) => bytes += length,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -131,8 +131,8 @@ impl Records {
             now,
             || owner.open(),
             |record| {
-                if let Some((packet, meta)) = tun::decode_record(record) {
-                    tun::admit_packet(
+                if let Some((packet, meta)) = tun::pump::decode_record(record) {
+                    tun::pump::admit_packet(
                         &owner.endpoints,
                         owner.driver.scope(),
                         packet,
@@ -200,11 +200,11 @@ impl Records {
             if !open() {
                 return Ok(false);
             }
-            if tun::turn_limit(attempts, bytes, now, BATCH) {
+            if tun::pump::turn_limit(attempts, bytes, now, BATCH) {
                 break;
             }
             attempts += 1;
-            let length = match tun::read_packet(io.get_ref().as_raw_fd(), &mut self.rx) {
+            let length = match tun::pump::read_packet(io.get_ref().as_raw_fd(), &mut self.rx) {
                 Ok(length) => length,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                     #[cfg(feature = "packet-ebpf")]
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn full_record_and_both_pending_classes_must_fit_the_same_slice() {
         let names = 20;
-        let bytes = tun::RX_BYTES + size_of::<Records>() + names;
+        let bytes = tun::pump::RX_BYTES + size_of::<Records>() + names;
         let root = MemoryBudget::new(4 << 20);
         let slice = root.child(root.limit()).unwrap();
         let other = slice.reserve(slice.limit() - bytes + 1).unwrap();
@@ -342,7 +342,7 @@ mod tests {
         assert_eq!(slice.used(), slice.limit() - bytes + 1);
         drop(other);
         let io = Records::new(&slice, names).unwrap();
-        assert_eq!(io.rx.len(), tun::RX_BYTES);
+        assert_eq!(io.rx.len(), tun::pump::RX_BYTES);
         assert_eq!(slice.used(), bytes);
         drop(slice);
         assert_eq!(root.used(), root.limit());

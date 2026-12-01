@@ -316,20 +316,20 @@ fn scatter_writev_sends_one_exact_record_and_checks_its_iovec_bound() {
     let len = wire::udp::emit_packet(&mut packet, src, dst, &payload).unwrap();
     let header = &packet[..28];
     let parts: Vec<_> = payload.iter().map(std::slice::from_ref).collect();
-    write_packet_iov(writer.as_raw_fd(), header, &parts, tx(len)).unwrap();
+    write_packet_iov::<true>(writer.as_raw_fd(), header, &parts, tx(len)).unwrap();
     let expected = [&[0; VNET_BYTES][..], &packet[..len]].concat();
     let mut received = [0; 128];
     let n = reader.recv(&mut received).unwrap();
     assert_eq!(&received[..n], expected);
     let mut with_empty = parts.clone();
     with_empty[0] = &[];
-    assert!(write_packet_iov(writer.as_raw_fd(), header, &with_empty, tx(len)).is_err());
+    assert!(write_packet_iov::<true>(writer.as_raw_fd(), header, &with_empty, tx(len)).is_err());
     with_empty[1] = &payload[..2];
-    write_packet_iov(writer.as_raw_fd(), header, &with_empty, tx(len)).unwrap();
+    write_packet_iov::<true>(writer.as_raw_fd(), header, &with_empty, tx(len)).unwrap();
     let n = reader.recv(&mut received).unwrap();
     assert_eq!(&received[..n], expected);
     with_empty.push(&[]);
-    assert!(write_packet_iov(writer.as_raw_fd(), header, &with_empty, tx(len)).is_err());
+    assert!(write_packet_iov::<true>(writer.as_raw_fd(), header, &with_empty, tx(len)).is_err());
     assert_eq!(
         reader.recv(&mut received).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
@@ -360,9 +360,14 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                 );
                 flow = Some(scope.poll_accept().unwrap().1);
                 assert!(scope.poll_output(cx).is_pending());
-                Ok(poll_outputs(&writer, drivers, &mut first, cx, now, || {
-                    true
-                })?)
+                Ok(poll_outputs::<true, _>(
+                    &writer,
+                    drivers,
+                    &mut first,
+                    cx,
+                    now,
+                    || true,
+                )?)
             },
         )
         .unwrap();
@@ -395,7 +400,7 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                         scope.poll_output(cx).is_pending(),
                         "protocol output stays in the send ring"
                     );
-                    Ok(write_output_turn(
+                    Ok(write_output_turn::<true>(
                         drivers,
                         &mut first,
                         now,
@@ -412,7 +417,12 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                             assert!(offered > start);
                             assert_eq!(header.len() + offered - start, tx.len);
                             saw_scatter_tso |= parts.len() >= 2 && tx.gso.is_some();
-                            write_packet_iov(writer.get_ref().as_raw_fd(), header, parts, tx)
+                            write_packet_iov::<true>(
+                                writer.get_ref().as_raw_fd(),
+                                header,
+                                parts,
+                                tx,
+                            )
                         },
                     )?)
                 },
@@ -474,9 +484,14 @@ async fn standalone_turn_writes_after_rx_and_recovers_borrowed_tcp_and_udp_credi
                 &mut cx,
                 now,
                 |drivers, cx| {
-                    Ok(poll_outputs(&writer, drivers, &mut first, cx, now, || {
-                        true
-                    })?)
+                    Ok(poll_outputs::<true, _>(
+                        &writer,
+                        drivers,
+                        &mut first,
+                        cx,
+                        now,
+                        || true,
+                    )?)
                 },
             )
             .unwrap();
@@ -509,14 +524,14 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
         let now = Instant::now() + Duration::from_secs(10);
         let mut record = [0; RX_BYTES];
         // Accept the CPU first fragment, then block the scatter continuation on stale readiness.
-        write_output_turn(
+        write_output_turn::<true>(
             std::slice::from_mut(&mut driver),
             &mut first,
             now,
             || true,
             |header, parts, tx| {
                 if parts.is_empty() {
-                    write_packet_iov(writer.get_ref().as_raw_fd(), header, parts, tx)
+                    write_packet_iov::<true>(writer.get_ref().as_raw_fd(), header, parts, tx)
                 } else {
                     Err(io::ErrorKind::WouldBlock.into())
                 }
@@ -539,9 +554,14 @@ async fn standalone_eagain_registers_writable_and_retries_the_uncommitted_fragme
             let retry = poll_fn(|cx| {
                 let more =
                     service_turn(std::slice::from_mut(&mut driver), cx, now, |drivers, cx| {
-                        Ok(poll_outputs(&writer, drivers, &mut first, cx, now, || {
-                            true
-                        })?)
+                        Ok(poll_outputs::<true, _>(
+                            &writer,
+                            drivers,
+                            &mut first,
+                            cx,
+                            now,
+                            || true,
+                        )?)
                     })
                     .unwrap();
                 if scope.stats().unwrap().tx_packets != before {
@@ -612,7 +632,16 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
             std::slice::from_mut(&mut driver),
             &mut cx,
             now,
-            |drivers, cx| Ok(poll_outputs(&setup, drivers, &mut first, cx, now, || true)?),
+            |drivers, cx| {
+                Ok(poll_outputs::<true, _>(
+                    &setup,
+                    drivers,
+                    &mut first,
+                    cx,
+                    now,
+                    || true,
+                )?)
+            },
         )
         .unwrap();
         let mut record = [0; RX_BYTES];
@@ -633,9 +662,14 @@ async fn standalone_positive_short_write_is_fatal_without_replay() {
             &mut cx,
             now,
             |drivers, cx| {
-                Ok(poll_outputs(&writer, drivers, &mut first, cx, now, || {
-                    true
-                })?)
+                Ok(poll_outputs::<true, _>(
+                    &writer,
+                    drivers,
+                    &mut first,
+                    cx,
+                    now,
+                    || true,
+                )?)
             },
         )
         .unwrap_err();
@@ -712,7 +746,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
         ] {
             let mut calls = 0;
             assert!(
-                write_output_turn(
+                write_output_turn::<true>(
                     &mut drivers,
                     &mut first_group,
                     now,
@@ -730,7 +764,7 @@ async fn standalone_write_turn_rotates_realms_and_classes_under_interruptions() 
             assert!((BATCH * 2 - 2..=BATCH * 2).contains(&calls));
         }
         let mut calls = 0;
-        let error = write_output_turn(
+        let error = write_output_turn::<true>(
             &mut drivers,
             &mut first_group,
             now,

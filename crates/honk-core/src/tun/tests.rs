@@ -96,7 +96,7 @@ async fn driven_endpoints() -> (
     (endpoints, owner, drivers.pop().unwrap(), scope, budget)
 }
 
-async fn start_driven_scopes(
+pub(super) async fn start_driven_scopes(
     scopes: Vec<(PacketScope, PacketOwner)>,
 ) -> (PacketEndpoints, PacketEndpointOwner, Vec<PacketDriver>) {
     let mut config = Config::default();

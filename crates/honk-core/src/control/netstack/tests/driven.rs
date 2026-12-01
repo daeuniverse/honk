@@ -169,7 +169,7 @@ fn write_tun_datagram(
     class: TxClass,
     writer: &std::os::unix::net::UnixDatagram,
 ) -> io::Result<TunOutput> {
-    for _ in 0..crate::tun::BATCH {
+    for _ in 0..crate::tun::pump::BATCH {
         let result = driver.write_tun(now, class, |header, parts, tx| {
             let packet: Vec<_> = std::iter::once(header)
                 .chain(parts.iter().copied())
@@ -214,7 +214,7 @@ async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
             writer.set_nonblocking(true).unwrap();
             reader.set_nonblocking(true).unwrap();
             let mut cx = context();
-            let more = crate::tun::service_turn(
+            let more = crate::tun::pump::service_turn(
                 std::slice::from_mut(&mut driver),
                 &mut cx,
                 now,
@@ -241,7 +241,7 @@ async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
             tokio::time::sleep_until(tokio::time::Instant::from_std(driver.deadline().unwrap())).await;
             let mut emitted = 0;
             let now = Instant::now();
-            crate::tun::service_turn(
+            crate::tun::pump::service_turn(
                 std::slice::from_mut(&mut driver),
                 &mut cx,
                 now,
@@ -264,7 +264,7 @@ async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
             assert!(matches!(reader.recv(&mut packet), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
             assert_eq!(driver.deadline(), None);
             scope.shutdown(true);
-            crate::tun::service_turn(std::slice::from_mut(&mut driver), &mut cx, now, |_, _| {
+            crate::tun::pump::service_turn(std::slice::from_mut(&mut driver), &mut cx, now, |_, _| {
                 Ok(false)
             })
             .unwrap();
@@ -317,7 +317,7 @@ async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked(
                 Err(error) => panic!("fill shared output: {error}"),
             }
         }
-        crate::tun::service_turn(&mut drivers, &mut context(), now, |drivers, _| {
+        crate::tun::pump::service_turn(&mut drivers, &mut context(), now, |drivers, _| {
             for driver in drivers {
                 assert_eq!(
                     write_tun_datagram(driver, now, TxClass::Bulk, &writer)
@@ -330,7 +330,7 @@ async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked(
         })
         .unwrap();
         assert!(drivers.iter().all(|driver| driver.deadline() == Some(due)));
-        crate::tun::service_turn(&mut drivers, &mut context(), due, |drivers, _| {
+        crate::tun::pump::service_turn(&mut drivers, &mut context(), due, |drivers, _| {
             for driver in drivers {
                 assert_eq!(
                     write_tun_datagram(driver, due, TxClass::Control, &writer)
@@ -355,7 +355,8 @@ async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked(
         for scope in &scopes {
             scope.shutdown(true);
         }
-        crate::tun::service_turn(&mut drivers, &mut context(), due, |_, _| Ok(false)).unwrap();
+        crate::tun::pump::service_turn(&mut drivers, &mut context(), due, |_, _| Ok(false))
+            .unwrap();
         for scope in &scopes {
             assert!(
                 !scope.0.inner.lock().finished,
@@ -365,7 +366,8 @@ async fn tun_dual_turn_services_timers_and_close_while_shared_output_is_blocked(
         for output in pending {
             output.release();
         }
-        crate::tun::service_turn(&mut drivers, &mut context(), due, |_, _| Ok(false)).unwrap();
+        crate::tun::pump::service_turn(&mut drivers, &mut context(), due, |_, _| Ok(false))
+            .unwrap();
         for owner in owners {
             assert!(owner.reclaim().await);
             owner.run().await;
@@ -410,7 +412,7 @@ async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
             .reserve_tx(TxClass::Control)
             .unwrap();
         let mut cx = context();
-        crate::tun::service_turn(
+        crate::tun::pump::service_turn(
             std::slice::from_mut(&mut driver),
             &mut cx,
             now,
@@ -441,7 +443,7 @@ async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
             failed.extend_from_slice(header);
             Err(io::ErrorKind::WouldBlock.into())
         };
-        let error = (0..crate::tun::BATCH)
+        let error = (0..crate::tun::pump::BATCH)
             .find_map(
                 |_| match driver.write_tun(now, TxClass::Control, &mut sink) {
                     Ok(TunOutput::Progress) => None,
@@ -487,7 +489,7 @@ async fn tun_scatter_progress_yields_without_an_fd_write() {
     let mut cfg = config();
     cfg.icmp_limits.burst = 0;
     let (scope, owner) = PacketScope::new(cfg, Arc::clone(&budget), limits(), now).unwrap();
-    let refusals = (crate::tun::BATCH * 2 + 5) as u16;
+    let refusals = (crate::tun::pump::BATCH * 2 + 5) as u16;
     let ids: Vec<_> = scope.0.with_silent(|inner| {
         let stack = inner.stack.as_mut().unwrap();
         (0..refusals)
@@ -514,12 +516,12 @@ async fn tun_scatter_progress_yields_without_an_fd_write() {
     let mut first = 0;
     let mut cx = context();
     let mut maintenance = || {
-        crate::tun::service_turn(
+        crate::tun::pump::service_turn(
             std::slice::from_mut(&mut driver),
             &mut cx,
             now,
             |drivers, _| {
-                Ok(crate::tun::write_output_turn(
+                Ok(crate::tun::pump::write_output_turn::<true>(
                     drivers,
                     &mut first,
                     now,
@@ -1713,7 +1715,7 @@ async fn auxiliary_rebind_waits_for_output_and_invalidates_retained_senders() {
     let record = scope
         .auxiliary_budget()
         .unwrap()
-        .reserve(crate::tun::MAX_IP_BYTES + 11)
+        .reserve(crate::tun::pump::MAX_IP_BYTES + 11)
         .unwrap();
     let (other, other_owner) = auxiliary_scope(1500, &root).unwrap();
     assert_eq!(root.used(), 8 << 20);

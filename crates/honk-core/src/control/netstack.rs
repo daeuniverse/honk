@@ -2293,7 +2293,7 @@ pub(crate) struct DirectOutput {
 
 /// The exclusive driving right handed to one device owner. Not Clone; only `hand_off` makes
 /// one. Keep it in the outer device owner, never inside a scope callback or lock holder.
-pub(crate) struct PacketDriver {
+pub struct PacketDriver {
     #[cfg(target_os = "linux")]
     local: Option<Box<local::LocalOwner>>,
     #[cfg(target_os = "linux")]
@@ -2332,6 +2332,17 @@ impl std::ops::DerefMut for DrivingInner<'_> {
 }
 
 impl PacketDriver {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bare_tun_budget(&self, budget: &Arc<MemoryBudget>) -> bool {
+        Arc::ptr_eq(&self.scope.0.budget, budget)
+            && self.scope.0.inner.lock().cpu_tx_caps == TxCaps::NONE
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn tun_direct_udp_ready(&self) -> bool {
+        self.tun_pump.is_some() && self.scope.direct_udp_queue().is_some()
+    }
+
     fn driving_inner(&mut self) -> DrivingInner<'_> {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.local {

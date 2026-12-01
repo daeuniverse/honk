@@ -421,7 +421,12 @@ pub(super) fn capture_partition(
     );
     let scope = ScopeId::allocate().ok_or_else(|| invalid("scope identities exhausted"))?;
     let now = Instant::now();
-    let slots = (4096 / realms).min(1024);
+    let scale = |n: usize| n * budget.limit().min(CAPTURE_MEMORY) / CAPTURE_MEMORY;
+    let slots = scale((4096 / realms).min(1024));
+    let waiters = scale(256);
+    if slots < workers || waiters < workers {
+        return Err(capacity().into());
+    }
     let shared_realm = workers > 1 || physical;
     let resources = if shared_realm {
         let directory_slots = if local {
@@ -470,7 +475,7 @@ pub(super) fn capture_partition(
         };
         cfg.mtu = u16::try_from(mtu)?;
         cfg.max_flows = partition(slots, worker) as u32;
-        cfg.memory_limit = partition(CAPTURE_MEMORY / 2 / realms, worker);
+        cfg.memory_limit = partition(budget.limit() / 2 / realms, worker);
         let (owner_scope, owner) = PacketScope::new_partition(
             cfg,
             Arc::clone(budget),
@@ -478,7 +483,7 @@ pub(super) fn capture_partition(
                 max_slots: partition(slots, worker),
                 control_frames: partition(CAPTURE_CONTROL_FRAMES, worker),
                 bulk_frames: partition(bulk_frames, worker),
-                max_waiters: partition(256, worker),
+                max_waiters: partition(waiters, worker),
             },
             now,
             caps,

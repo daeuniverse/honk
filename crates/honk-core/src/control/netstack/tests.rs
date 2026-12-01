@@ -1616,3 +1616,46 @@ fn stale_or_closing_flow_marker_does_not_admit_another_incarnation() {
             .qualified_rx
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mobile_budget_funds_the_configured_stack_share() {
+    for (mib, stack_mib) in [(24, 12), (32, 16)] {
+        let budget = MemoryBudget::new(mib << 20);
+        let (scope, owner) = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &budget)
+            .expect("mobile capture must fit without a desktop-sized reservation");
+        let slots = scope.0.configured_slots;
+        let mut expected = Config::new([3; 32]);
+        expected.mode = Mode::Transparent {
+            exclude: Default::default(),
+        };
+        expected.mtu = 1500;
+        expected.max_flows = slots as u32;
+        expected.memory_limit = stack_mib << 20;
+        expected.shared_budget = Some(MemoryBudget::new(mib << 20));
+        let reference = Stack::new_accounted(expected, Instant::now(), slots).unwrap();
+        assert_eq!(
+            scope
+                .0
+                .inner
+                .lock()
+                .stack
+                .as_ref()
+                .unwrap()
+                .overhead_reserved(),
+            reference.overhead_reserved()
+        );
+        owner.shutdown().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
+    let tiny = MemoryBudget::new(128 << 10);
+    let err = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &tiny)
+        .err()
+        .expect("unfunded packet stack accepted");
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    assert_eq!(tiny.used(), 0);
+}

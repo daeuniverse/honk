@@ -74,9 +74,15 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             assert_eq!(budget.used(), required);
             drop((singleton, owner));
         }
-        let short = MemoryBudget::new(required - 1);
-        assert!(capture_tun_realm(1280, queues, caps, &short).is_err());
-        assert_eq!(short.used(), 0, "failed reservation must refund all owners");
+        // Keep the negotiated profile fixed; leave its available credit one byte short.
+        let held = budget.reserve(CAPTURE_MEMORY - required + 1).unwrap();
+        assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());
+        assert_eq!(
+            budget.used(),
+            held.bytes(),
+            "failed reservation must refund all owners"
+        );
+        drop(held);
     }
     for queues in [0, honk_netstack::MAX_ACCOUNTED_SHARDS + 1] {
         assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());

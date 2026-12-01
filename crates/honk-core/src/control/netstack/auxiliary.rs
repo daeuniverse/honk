@@ -177,7 +177,7 @@ pub(crate) fn auxiliary_scope(
         LIMITS,
         Instant::now(),
         crate::tun::TX_CAPS,
-        crate::tun::MAX_IP_BYTES,
+        crate::tun::pump::MAX_IP_BYTES,
         scope,
         0,
         1,

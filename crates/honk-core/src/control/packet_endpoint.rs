@@ -16,6 +16,8 @@ use super::udp_endpoint::{
     DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplySocketFd,
     UdpEndpointPool, UdpInitLease, UdpReplySocketFactory,
 };
+#[cfg(target_os = "linux")]
+pub use crate::tun::pump::TunPump;
 use futures::FutureExt;
 use honk_datapath::ScopeId;
 use honk_ebpf_common::host::HostSourceFacts;

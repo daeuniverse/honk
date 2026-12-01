@@ -403,7 +403,9 @@ impl PreparedAux {
             if owner.driver.is_returned() {
                 return Poll::Ready(());
             }
-            if more || tun::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() {
+            if more
+                || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready()
+            {
                 cx.waker().wake_by_ref();
             }
             Poll::Pending
@@ -437,7 +439,7 @@ impl PreparedAux {
             _ = poll_fn(|cx| {
                 let more = owner.driver.service(cx, Instant::now());
                 if owner.endpoints.is_closing() { return Poll::Ready(()); }
-                if more || tun::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
                 Poll::Pending
             }) => return Ok(()),
         }
@@ -514,7 +516,7 @@ impl PreparedAux {
                             Err(e) => return Poll::Ready(Event::Lost(e.into())),
                         }
                     }
-                    if tun::poll_deadline(check.as_mut(), due, cx).is_ready() {
+                    if tun::pump::poll_deadline(check.as_mut(), due, cx).is_ready() {
                         return Poll::Ready(Event::Check);
                     }
                     let more = if matches!(state, State::Active | State::Refreshing) {
@@ -533,7 +535,7 @@ impl PreparedAux {
                             Err(error) => return Poll::Ready(Event::Lost(error)),
                         }
                     } else { owner.driver.service(cx, Instant::now()) };
-                    if more || tun::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
+                    if more || tun::pump::poll_deadline(timer.as_mut(), owner.driver.deadline(), cx).is_ready() { cx.waker().wake_by_ref(); }
                     Poll::Pending
                 }) => event,
             };
