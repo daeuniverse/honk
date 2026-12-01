@@ -581,11 +581,19 @@ impl AsyncWrite for FlowIo {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = cx;
-        if self.open && self.scope.0.inner.lock().stack.is_some() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Ready(Err(closed()))
+        if !self.open {
+            return Poll::Ready(Err(closed()));
         }
+        let shared = &self.scope.0;
+        let present = if shared.auxiliary.is_some() {
+            // Rebind takes, validates and replaces the Stack in one locked transaction.
+            shared.inner.lock().stack.is_some()
+        } else {
+            shared
+                .stack_present
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        Poll::Ready(if present { Ok(()) } else { Err(closed()) })
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

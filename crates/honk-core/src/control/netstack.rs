@@ -19,7 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
 #[cfg(packet_datapath)]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
 
@@ -265,6 +265,8 @@ struct Shared {
     budget: Arc<MemoryBudget>,
     auxiliary: Option<Arc<Auxiliary>>,
     inner: Mutex<Inner>,
+    // Mirrors only the stack in this mutex, not a physical worker's private Stack.
+    stack_present: AtomicBool,
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
     owner_wake: Notify,
@@ -697,6 +699,7 @@ impl PacketScope {
             configured_slots: limits.max_slots,
             budget,
             auxiliary,
+            stack_present: AtomicBool::new(true),
             inner: Mutex::new(Inner {
                 #[cfg(packet_datapath)]
                 tun_direct: None,
@@ -1219,6 +1222,7 @@ impl PacketScope {
             inner.turn_needs_scan = None;
             let output = inner.output_waker.take();
             inner.abort();
+            self.0.stack_present.store(false, Ordering::Release);
             output
         } else {
             None
@@ -2228,6 +2232,7 @@ impl PacketOwner {
             {
                 let mut inner = self.scope.0.inner.lock();
                 if inner.finish() {
+                    self.scope.0.stack_present.store(false, Ordering::Release);
                     let output = inner.output_waker.take();
                     drop(inner);
                     if let Some(waker) = output {
@@ -2451,6 +2456,7 @@ impl PacketDriver {
         let mut inner = shared.inner.lock();
         let armed = inner.output_waker.take();
         if inner.finish() {
+            shared.stack_present.store(false, Ordering::Release);
             inner.turn_needs_scan = None;
             inner.rights = Rights::Returned;
             drop(inner);

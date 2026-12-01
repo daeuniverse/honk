@@ -764,6 +764,68 @@ fn flush_is_a_noop_until_scope_abort_discards_queued_output() {
     }
 }
 
+fn flush_with_scope_locked(
+    scope: &PacketScope,
+    flow: &mut FlowIo,
+    timeout: Duration,
+) -> (bool, Poll<io::Result<()>>) {
+    let (started, entered) = std::sync::mpsc::sync_channel(0);
+    let (sent, result) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let guard = scope.0.inner.lock();
+        threads.spawn(move || {
+            started.send(()).unwrap();
+            sent.send(std::pin::Pin::new(flow).poll_flush(&mut context()))
+                .unwrap();
+        });
+        entered.recv().unwrap();
+        let early = result.recv_timeout(timeout);
+        drop(guard);
+        match early {
+            Ok(poll) => (true, poll),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (false, result.recv().unwrap()),
+            Err(error) => panic!("flush thread exited: {error}"),
+        }
+    })
+}
+
+#[test]
+fn ordinary_flush_completes_under_the_held_scope_lock() {
+    let now = Instant::now();
+    let (scope, _owner, _) = runtime(now);
+    let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+    let (early, poll) = flush_with_scope_locked(&scope, &mut flow, Duration::from_secs(2));
+    assert!(early, "ordinary flush waited for the scope lock");
+    assert!(matches!(poll, Poll::Ready(Ok(()))));
+    flow.abort();
+    assert!(
+        matches!(std::pin::Pin::new(&mut flow).poll_flush(&mut context()), Poll::Ready(Err(e)) if e.kind()==closed().kind())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auxiliary_flush_waits_for_the_binding_transaction_and_observes_pause() {
+    let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+    let mut driver = owner.hand_off();
+    driver.resume_auxiliary(1420, || true).unwrap();
+    let (mut flow, _) = handshake(
+        &scope,
+        Instant::now(),
+        "192.0.2.4:40000".parse().unwrap(),
+        1,
+    );
+    let (early, poll) = flush_with_scope_locked(&scope, &mut flow, Duration::from_millis(50));
+    assert!(!early, "auxiliary flush bypassed the binding lock");
+    assert!(matches!(poll, Poll::Ready(Ok(()))));
+    driver.begin_auxiliary_pause().unwrap();
+    assert!(
+        matches!(std::pin::Pin::new(&mut flow).poll_flush(&mut context()), Poll::Ready(Err(e)) if e.kind()==closed().kind())
+    );
+    drop(flow);
+    driver.drain_auxiliary().await.unwrap();
+}
+
 fn export_final_ack(scope: &PacketScope, io: &mut FlowIo, now: Instant) -> OutputLease {
     let client = io.peer_addr();
     assert!(matches!(

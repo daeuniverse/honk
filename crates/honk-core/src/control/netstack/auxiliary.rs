@@ -232,6 +232,7 @@ impl PacketDriver {
         aux.close();
         inner.turn_needs_scan = None;
         inner.abort();
+        shared.stack_present.store(false, Ordering::Release);
         let mut wakes = Shared::events(&mut inner, None);
         Shared::wake_terminal_waiters(&mut inner, WaitFor::Credit, &mut wakes);
         drop(inner);
@@ -313,6 +314,7 @@ impl PacketDriver {
         // Only the initially prepared, never-admitted Stack can still exist here.
         // Release it before allocating a different MTU against the same grant.
         let prepared = inner.stack.take().filter(|_| aux.prepared_mtu == mtu);
+        shared.stack_present.store(false, Ordering::Release);
         let mut stack = match prepared {
             Some(stack) => stack,
             None => Stack::new_accounted(
@@ -327,6 +329,7 @@ impl PacketDriver {
         }
         stack.set_accepting(true);
         inner.stack = Some(stack);
+        shared.stack_present.store(true, Ordering::Release);
         inner.pending_closes = 0;
         inner.reap_pending = false;
         inner.next_tx = TxClass::Control;

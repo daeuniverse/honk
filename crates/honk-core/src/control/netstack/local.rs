@@ -701,6 +701,7 @@ impl PacketDriver {
             _memory: memory,
         };
         let mut inner = std::mem::replace(&mut *guard, parked);
+        shared.stack_present.store(false, Ordering::Release);
         std::mem::swap(&mut inner.source_work, &mut guard.source_work);
         inner.local_slots = Some(SlotIndex::new(max_slots, frames));
         inner.local_pending = Vec::with_capacity(inner.half_open.len());

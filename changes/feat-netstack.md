@@ -65,3 +65,4 @@ Added
 - Keep shared UDP reply admission available during batch sends, reuse idle TCP buffers across size tiers, and report truncated Shadowsocks stream EOF without waiting for another wakeup.
 - Report fatal embedded TUN exits, release socket protection before flushing network state, and discard stale QUIC setup without blocking cache release.
 - Charge and refund TCP send-ring payload and index storage in batches without blocking writes that can still accept a prefix.
+- Let ordinary packet-stream flush check stack liveness without waiting for the scope mutex; auxiliary rebinds and physical stream drains keep their existing fences.
