@@ -16,7 +16,7 @@ pub(super) enum TcpInput {
 }
 
 // Bound what each shared connection future carries, including non-Host connections.
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(packet_datapath, target_pointer_width = "64"))]
 const _: () = assert!(size_of::<TcpFlow>() <= 448);
 
 pub(super) enum TcpFlow {
@@ -63,7 +63,7 @@ impl DirectRelayOwner {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl FlowIo {
     pub(in crate::control) fn worker_completion_credit(&self) -> Option<MemoryReservation> {
         self.try_reserve_memory(size_of::<PacketCompletion>())
@@ -160,12 +160,17 @@ impl TcpFlow {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(super) fn packet_stream(&self) -> Option<&FlowIo> {
         match self {
             Self::Packet(p) => Some(&p.stream),
             Self::Kernel(_) => None,
         }
+    }
+
+    #[cfg(packet_datapath)]
+    pub(super) fn is_local(&self) -> bool {
+        self.packet_stream().is_some_and(FlowIo::is_local)
     }
 
     pub(super) fn is_kernel(&self) -> bool {

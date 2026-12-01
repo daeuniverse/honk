@@ -160,7 +160,7 @@ impl ForeignReplySockets {
         expired.len()
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(super) fn clear_scope(&self, scope: ScopeId) {
         let mut cache = self.cache.lock();
         let keys: Vec<_> = cache

@@ -1,7 +1,7 @@
 use super::*;
 
 mod direct;
-pub(in crate::control) use direct::DirectReplySink;
+pub(in crate::control::netstack) use direct::PhysicalReceipts;
 
 pub(super) struct ReplyRoute {
     pub source: SocketAddr,

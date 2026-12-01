@@ -167,7 +167,7 @@ impl ConnectionObservation {
         previous
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     #[inline]
     pub(super) fn tcp_first_response(&self) {}
 

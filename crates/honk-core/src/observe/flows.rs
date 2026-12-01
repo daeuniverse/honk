@@ -377,7 +377,7 @@ impl FlowStore {
         self.record_with(id, generation, |_| Some(data))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     fn record_step_at(&self, id: &Uuid, data: StepData, at: (Instant, SystemTime)) -> bool {
         self.record_with_at(id, None, Some(at), |_| Some(data))
     }

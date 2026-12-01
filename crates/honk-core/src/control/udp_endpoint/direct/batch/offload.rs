@@ -189,6 +189,7 @@ mod tests {
             (2, 8)
         );
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();

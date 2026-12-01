@@ -1,5 +1,7 @@
 # Userspace network stack and WireGuard tunnel
 
+The `embedded` build supports a single externally owned bare-IP TUN queue. Its caller supplies a shared capture budget: a single stack gets half, unlike the daemon’s fixed 384 MiB aggregate. Bare records have no virtio header, always verify checksums, and do not advertise segmentation offload. The profile requires NFQUEUE off and rejects interface capture, traffic marks, Host facts, and process or MAC rules. It does not create a VPN service.
+
 `honk-netstack` is a sans-I/O IPv4/IPv6 TCP/UDP stack. `Mode::Endpoint` remains the default WireGuard client behavior. `Mode::Transparent` provides passive TCP, stateless UDP, bounded reassembly and ICMP generation. Core's packet embedding and explicitly configured [XDP](./datapath.md#full-xdp-startup)/[TUN Endpoint](./datapath.md#linux-tun-endpoint) consume it; the Stack API itself grants no capture authority. Unless stated otherwise, this page describes unchanged Endpoint behavior. Like the other userspace subsystems, this code is largely AI-authored and requires maintainer review.
 
 The outbound-side behavior (registry, flows, failure provenance) is summarized from the stack's point of view below and specified in [Outbound design](./outbound.md#wireguard-tunnel). Node fields and share links are in the [node reference](../reference/nodes.md).

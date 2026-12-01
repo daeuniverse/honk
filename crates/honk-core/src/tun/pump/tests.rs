@@ -132,6 +132,7 @@ fn bare_writev_sends_one_exact_record_and_rejects_offload() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
     tokio::time::timeout(Duration::from_secs(5), async {

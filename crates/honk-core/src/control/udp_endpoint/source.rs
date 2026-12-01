@@ -881,7 +881,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
 }
 
 impl UdpEndpointPool {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(super) fn retire_scope_sources(&self, domain: ScopeId) {
         for entry in self.sources.iter() {
             if entry.key().domain == domain {

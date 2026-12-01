@@ -525,7 +525,7 @@ async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
 }
 #[tokio::test]
 async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
-    use crate::control::netstack::{RuntimeLimits, local::DirectReplySink};
+    use crate::control::netstack::{RuntimeLimits, direct_reply::DirectReplySink};
     let budget = MemoryBudget::new(8 << 20);
     let mut cfg = honk_netstack::Config::new([7; 32]);
     cfg.mode = honk_netstack::Mode::Transparent {

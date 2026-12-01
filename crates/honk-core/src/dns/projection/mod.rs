@@ -418,7 +418,7 @@ impl RoutingProjection {
         self.state.lock().register_packet_scopes(scopes, budget)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn register_aux_scopes(
         &self,
         scopes: &[ScopeId],
@@ -455,7 +455,7 @@ impl RoutingProjection {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn set_aux_binding(&self, scope: ScopeId, active: bool) -> std::io::Result<()> {
         self.state.lock().set_aux_binding(scope, active)?;
         self.publication_released.notify_waiters();

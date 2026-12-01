@@ -1,6 +1,6 @@
 use super::super::direct::{BUFFERS, Buffer, Buffers, READ, Socket, Start, TURN, Turn, WRITE};
 use super::*;
-use crate::control::netstack::local::DirectReplySink;
+use crate::control::netstack::direct_reply::DirectReplySink;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};

@@ -58,3 +58,4 @@ Added
 - Direct sockets batch ready datagrams with Linux GRO and per-message GSO. If segmentation is refused, only the unsent suffix is retried on the same socket. Separately, plain TUN can offload single UDP checksums or coalesce compatible replies when the device negotiated USO.
 
 - Let embedders protect physical outbound sockets before use, supply bootstrap resolvers, and invalidate connections across network changes.
+- Add a bare-IP TUN packet pump with budget-proportional stack reservations and explicit embedded configuration admission.

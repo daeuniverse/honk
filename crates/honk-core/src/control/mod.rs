@@ -4,7 +4,7 @@ mod bootstrap;
 mod cache;
 pub(crate) mod client;
 mod connection;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) mod direct_io;
 pub mod dns_control;
 pub(crate) mod dns_listener;
@@ -187,7 +187,7 @@ impl EnginePhase {
 pub(crate) struct ShutdownIntent {
     requested: std::sync::atomic::AtomicBool,
     // Orders XDP relay binding and capture admission against shutdown.
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     capture_start: parking_lot::Mutex<()>,
     changed: tokio::sync::Notify,
 }
@@ -199,7 +199,7 @@ impl ShutdownIntent {
 
     pub(crate) fn request(&self) {
         {
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             let _start = self.capture_start.lock();
             self.requested
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -207,7 +207,7 @@ impl ShutdownIntent {
         self.changed.notify_waiters();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn lock_capture_start(&self) -> std::io::Result<parking_lot::MutexGuard<'_, ()>> {
         let start = self.capture_start.lock();
         if self.requested() {
@@ -218,7 +218,7 @@ impl ShutdownIntent {
         Ok(start)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn open_capture(
         &self,
         admission: &std::sync::atomic::AtomicBool,
@@ -378,7 +378,7 @@ impl ControlPlane {
         Arc::clone(&self.degradations)
     }
 
-    #[cfg(any(target_os = "linux", feature = "native-api"))]
+    #[cfg(any(packet_datapath, feature = "native-api"))]
     pub(crate) fn datapath_health_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.datapath_healthy)
     }
@@ -545,7 +545,7 @@ impl ControlPlane {
         self.dns_controller.dns_service()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn packet_routing_projection(
         &self,
     ) -> Arc<crate::dns::projection::RoutingProjection> {

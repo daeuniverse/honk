@@ -45,7 +45,7 @@ pub mod state;
 pub mod stats;
 pub mod subscription;
 mod sysctl;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) mod tun;
 #[cfg(target_os = "linux")]
 pub(crate) mod xdp;
@@ -1100,6 +1100,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .datapath
         .as_ref()
         .map_or(Backend::Tc, |datapath| datapath.backend);
+    #[cfg(target_os = "linux")]
     let xdp_mode = backend == Backend::Xdp;
     let packet_mode = matches!(backend, Backend::Xdp | Backend::Tun);
     if !PACKET_ONLY {

@@ -28,7 +28,7 @@ fn kernel_enforcement(
 
 enum CommittedEndpointTransport {
     Flow(Arc<dyn honk_outbound::proxy::PacketTransport>),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     Direct(Arc<crate::control::udp_endpoint::direct::Socket>),
     Source(crate::control::udp_endpoint::SourceAttachment),
 }
@@ -741,7 +741,7 @@ impl ControlPlaneHandle {
             tokio::time::Instant::now() + overall_dial_timeout(connect_timeout);
         let scheduler_ipver = plan.health_family;
         observation.udp_preparing();
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let plain_numeric = skip_sniff
             && original_dst.port() != 53
             && sniffed_followers.is_empty()
@@ -756,7 +756,7 @@ impl ControlPlaneHandle {
             .prepare_udp_candidates(
                 lease.scope(),
                 lease.packet_source().cloned(),
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 plain_numeric,
                 plan,
                 mark.and_then(honk_outbound::proxy::DirectMark::new),
@@ -890,7 +890,7 @@ impl ControlPlaneHandle {
                         .commit()
                         .await
                         .map(CommittedEndpointTransport::Flow),
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     PreparedEndpointTransport::Direct(candidate) => {
                         candidate.check_handoff(&runtime_generation, original_dst)?;
                         let queue = lease.still_initializing().then(|| lease.packet_source()?.udp_queue(client_addr)).flatten();
@@ -993,7 +993,7 @@ impl ControlPlaneHandle {
                 endpoint.record_pending_reply_peer(relay_addr);
                 endpoint
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             CommittedEndpointTransport::Direct(socket) => {
                 UdpEndpoint::new_direct(socket, health_id, scheduler_ipver, score_reporter)
             }

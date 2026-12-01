@@ -310,7 +310,18 @@ impl ControlPlane {
             warn!(%error, "reload rejected: unsupported TUN policy facts or execution profile");
             return Ok(ReloadOutcome::Rejected);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(not(target_os = "linux"), packet_datapath, feature = "embedded"))]
+        if let Err(error) = crate::tun::admission::validate_embedded_tun_config(
+            &new_config,
+            &honk_config::diagnostic::DiagnosticSources::new(None).root(),
+        ) {
+            warn!(%error,"reload rejected: unsupported embedded TUN setting");
+            return Ok(ReloadOutcome::Rejected);
+        }
+        #[cfg(all(
+            not(target_os = "linux"),
+            not(all(packet_datapath, feature = "embedded"))
+        ))]
         if new_config
             .datapath
             .as_ref()

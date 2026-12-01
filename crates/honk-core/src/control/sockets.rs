@@ -24,8 +24,6 @@ pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
     Ok(cookie)
 }
 
-#[cfg(target_os = "linux")]
-const IPV6_ORIGDSTADDR_OPT: libc::c_int = 74;
 #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 const SO_RCVPRIORITY_OPT: libc::c_int = 82;
 
@@ -186,12 +184,12 @@ pub(super) fn bind_tproxy_udp_listeners(
     )?)
 }
 
-pub(super) fn new_udp_listener_socket(domain: Domain, reuse_port: bool) -> io::Result<Socket> {
+pub(super) fn new_udp_listener_socket(domain: Domain, _reuse_port: bool) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     socket.set_cloexec(true)?;
     #[cfg(target_os = "linux")]
-    if reuse_port {
+    if _reuse_port {
         socket.set_reuse_port(true)?;
     }
     socket.set_reuse_address(true)?;
@@ -542,7 +540,7 @@ async fn send_dns_reply_cached(
     };
     let first = sock
         .async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
+            pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
         })
         .await;
     match first {
@@ -572,96 +570,14 @@ async fn send_dns_reply_cached(
     };
     Some(
         sock.async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
+            pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
         })
         .await,
     )
 }
 
-/// Send a datagram to `dst` with `src_ip` as the source address via pktinfo
-/// ancillary data. The source port is the socket's bound port (53).
-#[cfg(target_os = "linux")]
-fn sendmsg_with_src(
-    fd: RawFd,
-    data: &[u8],
-    src_ip: std::net::IpAddr,
-    src_ifindex: u32,
-    dst: SocketAddr,
-) -> io::Result<usize> {
-    let dst_addr = socket2::SockAddr::from(dst);
-    let mut iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let mut cmsg_buf = CmsgStorage::new();
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
-    msg.msg_namelen = dst_addr.len();
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.bytes.as_mut_ptr() as *mut libc::c_void;
-
-    let payload_len = match src_ip {
-        std::net::IpAddr::V4(_) => std::mem::size_of::<libc::in_pktinfo>(),
-        std::net::IpAddr::V6(_) => std::mem::size_of::<libc::in6_pktinfo>(),
-    };
-    // Exact control length for a single cmsg (a receive buffer would use the
-    // full buffer length instead).
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len as _) } as _;
-
-    unsafe {
-        let hdr = libc::CMSG_FIRSTHDR(&msg);
-        if hdr.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pktinfo cmsg buffer too small",
-            ));
-        }
-        match src_ip {
-            std::net::IpAddr::V4(ip) => {
-                (*hdr).cmsg_level = libc::IPPROTO_IP;
-                (*hdr).cmsg_type = libc::IP_PKTINFO;
-                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
-                let pktinfo = libc::CMSG_DATA(hdr) as *mut libc::in_pktinfo;
-                (*pktinfo).ipi_ifindex = src_ifindex as libc::c_int;
-                (*pktinfo).ipi_spec_dst = libc::in_addr {
-                    s_addr: u32::from(ip).to_be(),
-                };
-                (*pktinfo).ipi_addr = libc::in_addr { s_addr: 0 };
-            }
-            std::net::IpAddr::V6(ip) => {
-                (*hdr).cmsg_level = libc::IPPROTO_IPV6;
-                (*hdr).cmsg_type = libc::IPV6_PKTINFO;
-                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
-                let pktinfo = libc::CMSG_DATA(hdr) as *mut libc::in6_pktinfo;
-                (*pktinfo).ipi6_addr = libc::in6_addr {
-                    s6_addr: ip.octets(),
-                };
-                (*pktinfo).ipi6_ifindex = src_ifindex;
-            }
-        }
-        let n = libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(n as usize)
-    }
-}
-
-pub(super) async fn send_to_with_src(
-    socket: &UdpSocket,
-    data: &[u8],
-    src_ip: std::net::IpAddr,
-    src_ifindex: u32,
-    dst: SocketAddr,
-) -> io::Result<usize> {
-    socket
-        .async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(socket.as_raw_fd(), data, src_ip, src_ifindex, dst)
-        })
-        .await
-}
-
+#[cfg(packet_datapath)]
+pub(super) mod pktinfo;
 // Accommodate IPv6 ORIGDST, PKTINFO, packet mark and optional priority records.
 // Capacity is validated when each batch is built.
 const CMSG_CONTROL_CAPACITY: usize = 256;
@@ -1035,7 +951,7 @@ pub(super) fn parse_cmsg_control(
                     io::Error::new(io::ErrorKind::InvalidData, "malformed IPv4 ORIGDST cmsg")
                 })?;
             original_dst_cmsg = Some(original_dst);
-        } else if cmsg.cmsg_level == libc::SOL_IPV6 && cmsg.cmsg_type == IPV6_ORIGDSTADDR_OPT {
+        } else if cmsg.cmsg_level == libc::SOL_IPV6 && cmsg.cmsg_type == libc::IPV6_ORIGDSTADDR {
             if original_dst_cmsg.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1136,7 +1052,7 @@ fn original_dst_from_cmsg(
             u16::from_be(sin.sin_port),
         ));
     }
-    if cmsg_level == libc::SOL_IPV6 && cmsg_type == IPV6_ORIGDSTADDR_OPT {
+    if cmsg_level == libc::SOL_IPV6 && cmsg_type == libc::IPV6_ORIGDSTADDR {
         if data.len() != std::mem::size_of::<libc::sockaddr_in6>() {
             return None;
         }

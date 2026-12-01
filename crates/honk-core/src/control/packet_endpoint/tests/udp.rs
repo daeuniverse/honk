@@ -306,7 +306,12 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
                 endpoints
                     .receive(realm.scope(), &packet[..n], Instant::now())
                     .unwrap();
-                let event = peer.packets.recv().await.unwrap();
+                let Some(event) = peer.packets.recv().await else {
+                    panic!(
+                        "{queues}-queue TUIC peer closed before forwarding to {destination}: {:?}",
+                        peer.close().await
+                    );
+                };
                 assert_eq!(
                     (event.target, event.payload.as_slice()),
                     (destination, payload)

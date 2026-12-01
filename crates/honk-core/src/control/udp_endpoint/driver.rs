@@ -9,9 +9,9 @@ use std::task::Poll;
 mod deadline_tests;
 mod reply;
 use reply::{is_local_reply_error, receive_loop};
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod direct_flow;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) use direct_flow::DirectUdpFlow;
 
 /// How long the endpoint driver waits for proxy data before giving up.
@@ -486,9 +486,9 @@ impl DriverLaunch {
                         .expect("one first-send acknowledgement")
                         .send(result);
                 });
-                #[cfg(all(target_os = "linux", feature = "native-api"))]
+                #[cfg(all(packet_datapath, feature = "native-api"))]
                 let operation = std::pin::pin!(operation);
-                #[cfg(all(target_os = "linux", feature = "native-api"))]
+                #[cfg(all(packet_datapath, feature = "native-api"))]
                 let operation =
                     super::observation::observe_packet_drops(endpoint.native.terminal(), operation);
                 let UdpDriverResult { result, outcome } = operation.await;
@@ -569,7 +569,7 @@ impl UdpEndpointPool {
                 task: None,
             };
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let direct = match &endpoint.transport {
             EndpointTransport::Direct(socket) => Some(Arc::clone(socket)),
             _ => None,
@@ -595,14 +595,14 @@ impl UdpEndpointPool {
                 health_family: endpoint.health_family,
             },
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let spawned = match direct {
             Some(socket) => socket.launch(launch).map(|()| None),
             None => drivers
                 .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
                 .map(Some),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(packet_datapath))]
         let spawned = drivers
             .spawn_with(|| launch.run(), super::budget::RECEIVE_BYTES)
             .map(Some);
@@ -1130,7 +1130,7 @@ pub(super) fn settle_send(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) fn monotonic_nanos() -> i64 {
     // Queue expiry is second-scale; the coarse clock keeps receive-batch stamping cheap.
     let mut ts = libc::timespec {
@@ -1146,7 +1146,7 @@ pub(super) fn monotonic_nanos() -> i64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(packet_datapath))]
 pub(super) fn monotonic_nanos() -> i64 {
     fallback_monotonic_nanos()
 }

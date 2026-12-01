@@ -5,7 +5,7 @@ const WORK_CLOSED: usize = 1 << (usize::BITS - 1);
 
 pub(super) struct Auxiliary {
     pub(super) root: Arc<MemoryBudget>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     prepared_mtu: u32,
     // Even stamps admit work. Closing sets the low bit; reopening always uses a new pair.
     stamp: AtomicU64,
@@ -120,13 +120,13 @@ impl PacketScope {
         Ok(Some(work))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn auxiliary_budget(&self) -> Option<&Arc<MemoryBudget>> {
         self.is_auxiliary().then_some(&self.0.budget)
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 const LIMITS: RuntimeLimits = RuntimeLimits {
     max_slots: 16,
     control_frames: 2,
@@ -134,7 +134,7 @@ const LIMITS: RuntimeLimits = RuntimeLimits {
     max_waiters: 32,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config> {
     let mut cfg = Config::new(rand::random());
     cfg.mtu = u16::try_from(mtu)
@@ -152,7 +152,7 @@ pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config>
     Ok(cfg)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) fn auxiliary_scope(
     mtu: u32,
     root: &Arc<MemoryBudget>,
@@ -176,7 +176,7 @@ pub(crate) fn auxiliary_scope(
         budget,
         LIMITS,
         Instant::now(),
-        crate::tun::TX_CAPS,
+        crate::tun::pump::TX_CAPS,
         crate::tun::pump::MAX_IP_BYTES,
         scope,
         0,
@@ -187,7 +187,7 @@ pub(crate) fn auxiliary_scope(
     )?)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl PacketDriver {
     pub(crate) fn is_returned(&self) -> bool {
         // The parked owner may already have reclaimed the returned right.
@@ -271,7 +271,7 @@ impl PacketDriver {
     }
 
     fn release_host_lookup(&self) {
-        #[cfg(feature = "packet-ebpf")]
+        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         {
             let mut inner = self.scope.0.inner.lock();
             if inner.finished {
@@ -339,7 +339,7 @@ impl PacketDriver {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl Inner {
     pub(super) fn binding_drained(&self) -> bool {
         self.slots.iter().all(Option::is_none)

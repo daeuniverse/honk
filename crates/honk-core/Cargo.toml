@@ -114,8 +114,10 @@ flate2 = { workspace = true, optional = true }
 # External UI auto-download (clash-api)
 zip = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 crossbeam-utils = "0.8.23"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 honk-xsk.workspace = true
 libsystemd.workspace = true
 
@@ -139,6 +141,7 @@ rprx = ["honk-outbound/rprx"]
 # Compile optional client DNS syslog auditing.
 dns-syslog = []
 socket-protect = ["honk-outbound/socket-protect"]
+embedded = ["native-api", "socket-protect"]
 dns-bench = []
 udp-bench = []
 reload-bench = []

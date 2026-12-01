@@ -33,28 +33,37 @@ impl DirectMark {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub struct DirectUdpCandidate {
     socket: std::net::UdpSocket,
     target: SocketAddr,
+    #[cfg(target_os = "linux")]
     mark: u32,
     admission: crate::util::SocketAdmission,
     generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl DirectUdpCandidate {
     pub(super) async fn bind(
         generation: Arc<crate::runtime::OutboundRuntimeRegistry>,
         target: SocketAddr,
         mark: Option<DirectMark>,
     ) -> std::io::Result<Self> {
-        let (socket, mark, admission) = bind_udp(target, mark).await?;
+        let (socket, _mark, admission) = bind_udp(target, mark).await?;
+        #[cfg(target_os = "android")]
+        if !admission.uses_protector() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Android Direct UDP requires an active socket protector",
+            ));
+        }
         udp_transport_ready();
         Ok(Self {
             socket,
             target,
-            mark,
+            #[cfg(target_os = "linux")]
+            mark: _mark,
             admission,
             generation,
         })
@@ -72,8 +81,17 @@ impl DirectUdpCandidate {
         Arc::ptr_eq(generation, &self.generation)
             && !generation.is_shutdown()
             && self.admission.epoch.is_current()
-            && (self.admission.uses_protector()
-                || socket2::SockRef::from(&self.socket).mark().ok() == Some(self.mark))
+            && {
+                #[cfg(target_os = "linux")]
+                {
+                    self.admission.uses_protector()
+                        || socket2::SockRef::from(&self.socket).mark().ok() == Some(self.mark)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.admission.uses_protector()
+                }
+            }
     }
 
     /// A protected candidate cannot fall back to Tokio for a different route or network.

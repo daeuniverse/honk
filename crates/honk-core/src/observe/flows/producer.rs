@@ -288,7 +288,7 @@ impl FlowGuard {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn udp_queue_drop_at(
         &self,
         reason: &'static str,

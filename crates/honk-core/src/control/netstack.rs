@@ -17,7 +17,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use honk_datapath::ScopeId;
 use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use honk_netstack::IovTransmit;
 use honk_netstack::{
     AcceptOpts, Config, DropReason, FlowId, MemoryBudget, MemoryReservation, Mode, Ready,
@@ -37,15 +37,17 @@ use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
 mod burst;
+#[cfg(packet_datapath)]
+pub(in crate::control) mod direct_reply;
 #[cfg(target_os = "linux")]
 mod fragment_peer;
 #[cfg(target_os = "linux")]
 pub(crate) mod local;
 mod realm;
 mod realm_receive;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(in crate::control) mod remote;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod tun_direct;
 #[cfg(target_os = "linux")]
 use fragment_peer::FragmentPeer;
@@ -58,7 +60,9 @@ pub(crate) use realm::{capture_realm_for_workers, capture_tun_realm};
 #[cfg(target_os = "linux")]
 pub(crate) use realm_receive::RealmRxBatch;
 #[cfg(target_os = "linux")]
-pub(in crate::control) use remote::{RemoteCounters, RemoteProgress};
+pub(in crate::control) use remote::RemoteCounters;
+#[cfg(packet_datapath)]
+pub(in crate::control) use remote::RemoteProgress;
 
 mod auxiliary;
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
@@ -74,7 +78,7 @@ pub(in crate::control) use source::SourceWork;
 use source::Sources;
 
 mod stream;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) use stream::stream_error;
 pub use stream::{FlowIo, FlowRetirement};
 
@@ -85,9 +89,9 @@ const BATCH: usize = 64;
 // Budget refunds in another scope have no protocol event in this Stack.
 const READINESS_FALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 const CAPTURE_CONTROL_FRAMES: usize = 32;
 #[cfg(target_os = "linux")]
 pub(crate) const CAPTURE_WIDE_BULK_FRAMES: usize = 256;
@@ -109,8 +113,8 @@ pub(crate) fn capture_scope(
     )
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn capture_scope_with_output(
+#[cfg(packet_datapath)]
+pub fn capture_scope_with_output(
     mtu: u32,
     realms: usize,
     bulk_frames: usize,
@@ -197,7 +201,7 @@ impl Drop for DirectRelayLease {
 }
 
 impl DirectRelayFence {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(crate) fn new(budget: &Arc<MemoryBudget>) -> io::Result<Arc<Self>> {
         let memory = budget
             .reserve(size_of::<Self>() + 2 * size_of::<usize>())
@@ -226,7 +230,7 @@ impl DirectRelayFence {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(crate) fn close(&self) {
         let previous = self.state.fetch_or(RELAY_CLOSED, Ordering::AcqRel);
         if previous != 0 && previous & RELAY_CLOSED == 0 {
@@ -234,7 +238,7 @@ impl DirectRelayFence {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(crate) async fn join_closed(&self) {
         loop {
             let notified = self.changed.notified();
@@ -245,7 +249,7 @@ impl DirectRelayFence {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     pub(crate) async fn close_and_join(&self) {
         self.close();
         self.join_closed().await;
@@ -256,7 +260,7 @@ struct Shared {
     scope: ScopeId,
     worker: usize,
     workers: usize,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     configured_slots: usize,
     budget: Arc<MemoryBudget>,
     auxiliary: Option<Arc<Auxiliary>>,
@@ -264,9 +268,9 @@ struct Shared {
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
     owner_wake: Notify,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     direct_relay_runtime: OnceLock<DirectRelayOwner>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     udp_queue: Mutex<std::sync::Weak<super::udp_endpoint::direct::Queue>>,
     #[cfg(all(test, feature = "native-api"))]
     startup_pause: Mutex<
@@ -376,7 +380,7 @@ enum Rights {
 }
 
 struct Inner {
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     tun_direct: Option<Box<tun_direct::Bindings>>,
     #[cfg(target_os = "linux")]
     local_slots: Option<local::SlotIndex>,
@@ -689,12 +693,12 @@ impl PacketScope {
             scope,
             worker,
             workers,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             configured_slots: limits.max_slots,
             budget,
             auxiliary,
             inner: Mutex::new(Inner {
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 tun_direct: None,
                 #[cfg(target_os = "linux")]
                 local_slots: None,
@@ -755,9 +759,9 @@ impl PacketScope {
             owner_wake: Notify::new(),
             #[cfg(target_os = "linux")]
             local: OnceLock::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             direct_relay_runtime: OnceLock::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             udp_queue: Mutex::default(),
             #[cfg(all(test, feature = "native-api"))]
             startup_pause: Mutex::new(None),
@@ -837,7 +841,7 @@ impl PacketScope {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn install_udp_queue(
         &self,
         queue: &Arc<super::udp_endpoint::direct::Queue>,
@@ -850,19 +854,19 @@ impl PacketScope {
         true
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn direct_udp_queue(
         &self,
     ) -> Option<Arc<super::udp_endpoint::direct::Queue>> {
         self.0.udp_queue.lock().upgrade()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn direct_relay_published(&self) -> bool {
         self.0.direct_relay_runtime.get().is_some()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn publish_direct_relay_runtime(
         &self,
         runtime: tokio::runtime::Handle,
@@ -1520,7 +1524,7 @@ impl Inner {
         Ok(payload.len())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     fn send_reserved_udp_gso(
         &mut self,
         lease: FrameLease,
@@ -1935,7 +1939,7 @@ impl Inner {
         self.release(queued);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     fn tun_idle(&mut self, class_index: usize) -> TunOutput {
         if self.pending_closes == 0
             && !self.closing
@@ -2050,7 +2054,7 @@ impl Inner {
             }
         }
         while let Some((id, ready)) = self.stack.as_mut().and_then(Stack::poll_event) {
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             if self
                 .tun_direct
                 .as_mut()
@@ -2161,7 +2165,7 @@ impl PacketOwner {
         PacketDriver {
             #[cfg(target_os = "linux")]
             local: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             tun_pump: None,
             scope: self.scope.clone(),
             fallback: None,
@@ -2259,7 +2263,7 @@ impl Drop for PacketOwner {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TunOutput {
     Idle,
@@ -2296,7 +2300,7 @@ pub(crate) struct DirectOutput {
 pub struct PacketDriver {
     #[cfg(target_os = "linux")]
     local: Option<Box<local::LocalOwner>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     tun_pump: Option<Box<crate::control::direct_io::tcp::DirectReactor>>,
     scope: PacketScope,
     // Kept until serviced so frequent unrelated device polls cannot postpone it.
@@ -2332,13 +2336,18 @@ impl std::ops::DerefMut for DrivingInner<'_> {
 }
 
 impl PacketDriver {
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
+    pub(crate) fn owner_scope(&self) -> &PacketScope {
+        &self.scope
+    }
+
+    #[cfg(packet_datapath)]
     pub(crate) fn bare_tun_budget(&self, budget: &Arc<MemoryBudget>) -> bool {
         Arc::ptr_eq(&self.scope.0.budget, budget)
             && self.scope.0.inner.lock().cpu_tx_caps == TxCaps::NONE
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn tun_direct_udp_ready(&self) -> bool {
         self.tun_pump.is_some() && self.scope.direct_udp_queue().is_some()
     }
@@ -2361,7 +2370,7 @@ impl PacketDriver {
 
     /// The protocol or conditional refund-readiness deadline found by the last service.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         if let Some(pump) = &self.tun_pump {
             return self.deadline.into_iter().chain(pump.deadline()).min();
         }
@@ -2469,7 +2478,7 @@ impl PacketDriver {
             .turn_needs_scan
             .take()
             .is_some_and(|classes| classes.contains(&true));
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let rescan = rescan
             || inner
                 .tun_direct
@@ -2502,7 +2511,7 @@ impl PacketDriver {
     }
 
     /// Discard only locally queued packets. Exported owners still need their actual CQ.
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn service_closing(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         let more = self.begin(now, Some(cx), |inner| {
             for _ in 0..BATCH {
@@ -2643,7 +2652,7 @@ impl PacketDriver {
 
     /// Write a single standalone TUN record with the exclusive scope lock held. The sink
     /// can only do synchronous device I/O and reports success after accepting the whole record.
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn write_tun(
         &mut self,
         now: Instant,
@@ -2768,7 +2777,7 @@ impl PacketDriver {
 impl Drop for PacketDriver {
     /// The parked original owner retains protocol/output cleanup after abandonment.
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         self.close_tun_direct();
         #[cfg(target_os = "linux")]
         if let Some(owner) = self.local.take() {

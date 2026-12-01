@@ -119,7 +119,7 @@ impl UdpTerminal {
 
 mod admission;
 mod budget;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) mod direct;
 mod evidence;
 mod foreign_reply;
@@ -197,7 +197,7 @@ pub(crate) const MAX_ENDPOINTS: usize = 32_768;
 pub(in crate::control) const MAX_REPLY_SOCKETS_PER_ENDPOINT: usize = 8;
 enum EndpointTransport {
     Flow(Arc<dyn honk_outbound::proxy::PacketTransport>),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     Direct(Arc<direct::Socket>),
     Source(SourceEndpoint),
 }
@@ -352,7 +352,7 @@ impl UdpEndpoint {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn new_direct(
         socket: Arc<direct::Socket>,
         node: uuid::Uuid,
@@ -584,7 +584,7 @@ impl UdpEndpoint {
         }
         match &self.transport {
             EndpointTransport::Source(source) => source.retire(&self.dead, fence_peer),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             EndpointTransport::Direct(socket) => {
                 self.dead.store(true, Ordering::Release);
                 socket.wake();
@@ -628,7 +628,7 @@ impl UdpEndpoint {
         match &self.transport {
             EndpointTransport::Flow(transport) => transport.send_timeout(),
             EndpointTransport::Source(source) => source.send_timeout(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             EndpointTransport::Direct(_) => driver::TRANSPORT_SEND_TIMEOUT,
         }
     }
@@ -647,7 +647,7 @@ impl UdpEndpoint {
         match &self.transport {
             EndpointTransport::Flow(transport) => Some(transport.as_ref()),
             EndpointTransport::Source(source) => Some(source.packet_transport()),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             EndpointTransport::Direct(_) => None,
         }
     }
@@ -656,7 +656,7 @@ impl UdpEndpoint {
         match self.transport {
             EndpointTransport::Flow(_) => "flow_driver",
             EndpointTransport::Source(_) => "shared_source",
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             EndpointTransport::Direct(_) => "queue_direct",
         }
     }
@@ -684,7 +684,7 @@ impl UdpEndpoint {
     ) -> io::Result<Option<Instant>> {
         let operation = async {
             match &self.transport {
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 EndpointTransport::Direct(_) => {
                     unreachable!("queue-owned Direct has one synchronous sender")
                 }

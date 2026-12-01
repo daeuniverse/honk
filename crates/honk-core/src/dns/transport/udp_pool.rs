@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, oneshot};
 use super::budget::{DnsSocketBudget, IdlePressureRelease};
 use super::owned_task::OwnedTask;
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod error_queue;
 
 const MAX_PENDING: usize = 1024;
@@ -78,7 +78,7 @@ struct Pending {
 
 enum Received {
     Datagram(usize),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     ErrorQuote(usize, Option<io::Error>),
 }
 
@@ -237,7 +237,7 @@ impl UdpPool {
         if !admission.uses_protector() {
             honk_outbound::util::set_mark_best_effort(&socket, honk_outbound::util::bypass_mark())?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         error_queue::enable(&socket, address.is_ipv6())?;
         let unspecified = if address.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -401,18 +401,18 @@ impl UdpPool {
 
     async fn receive_loop(pool: Weak<Self>, socket: Arc<SocketOwner>, budget: DnsSocketBudget) {
         let mut buffer = vec![0; 65535];
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let mut quote = [0; 512];
         loop {
             let receive = async {
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 {
                     tokio::select! {
                         datagram = error_queue::receive_datagram(&socket, &mut buffer) => datagram.map(Received::Datagram),
                         error = error_queue::receive(&socket, &mut quote) => error.map(|(length, error)| Received::ErrorQuote(length, error)),
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(packet_datapath))]
                 {
                     socket.recv(&mut buffer).await.map(Received::Datagram)
                 }
@@ -435,7 +435,7 @@ impl UdpPool {
                         let _ = pending.reply.send(Ok(response));
                     }
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 Ok(Received::ErrorQuote(length, error)) => {
                     if let Some(error) = error
                         && let Some(pending) =

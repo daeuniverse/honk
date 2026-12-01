@@ -128,7 +128,7 @@ pub fn bind_tcp_listener(
 /// inside a server's idle-kill window (AnyTLS servers drop idle sessions
 /// around 30s): with a 60s first probe, warm mux sessions silently became
 /// corpses that only a real flow would discover (mihomo #1891).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
@@ -142,7 +142,7 @@ fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
 /// traffic and does not re-route it.
 async fn new_tcp_socket(
     addr: &SocketAddr,
-    mark: Option<u32>,
+    _mark: Option<u32>,
 ) -> io::Result<(socket2::Socket, SocketAdmission)> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
@@ -157,12 +157,13 @@ async fn new_tcp_socket(
     #[cfg(target_os = "linux")]
     {
         if !admission.uses_protector()
-            && let Some(mark) = mark
+            && let Some(mark) = _mark
         {
             set_mark_best_effort(&socket, mark)?;
         }
-        apply_tcp_keepalive(&socket)?;
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    apply_tcp_keepalive(&socket)?;
     Ok((socket, admission))
 }
 
@@ -362,7 +363,7 @@ pub async fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::Ud
 pub(crate) async fn marked_udp_socket_with_mark(
     bind_addr: SocketAddr,
     peer: Option<std::net::IpAddr>,
-    mark: u32,
+    _mark: u32,
 ) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
@@ -374,7 +375,7 @@ pub(crate) async fn marked_udp_socket_with_mark(
     socket.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
     if !admission.uses_protector() {
-        set_mark_best_effort(&socket, mark)?;
+        set_mark_best_effort(&socket, _mark)?;
     }
     // QUIC throughput is buffer-bound: the default 208 KiB rmem caps a
     // ~1ms-RTT path at ~2 Gbps (quic-go sets ~7 MiB and lands dae at ~3
@@ -382,7 +383,7 @@ pub(crate) async fn marked_udp_socket_with_mark(
     // raises rmem_max/wmem_max at startup when auto-config is enabled.
     // Best-effort: sockets that don't need it (DNS queries) waste nothing
     // because buffers grow on demand.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         const QUIC_SOCK_BUF: usize = 8 << 20;
         let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);

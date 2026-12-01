@@ -74,7 +74,16 @@ async fn send_bound_udp_response(
     response_source: (IpAddr, u32),
     client_addr: SocketAddr,
 ) -> io::Result<usize> {
-    super::sockets::send_to_with_src(
+    #[cfg(not(packet_datapath))]
+    {
+        let _ = (socket, response, response_source, client_addr);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "UDP source selection unavailable",
+        ))
+    }
+    #[cfg(packet_datapath)]
+    super::sockets::pktinfo::send_to_with_src(
         socket,
         response,
         response_source.0,

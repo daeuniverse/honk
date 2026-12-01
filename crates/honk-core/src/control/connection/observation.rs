@@ -853,7 +853,7 @@ impl ConnectionObservation {
         }))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(super) fn tcp_first_response(&self) {
         if let Some(flow) = self.flow() {
             tcp_first_response(flow);

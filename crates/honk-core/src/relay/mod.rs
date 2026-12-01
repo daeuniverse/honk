@@ -27,17 +27,17 @@ pub(crate) mod remote_memory_tests;
 
 use self::drain::{CopyProgress, drain_idle};
 use futures::FutureExt;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use tokio::io::{AsyncBufRead, ReadBuf};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -486,7 +486,7 @@ where
 
 /// Copies directly from the source's retained slice and advances it only for
 /// bytes accepted by the writer.
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 async fn copy_buf_way<R, W>(
     rd: &mut R,
     wr: &mut W,
@@ -576,16 +576,16 @@ where
     relay_outcome(result, start, client_addr, target_addr)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 #[derive(Debug, thiserror::Error)]
 #[error("packet relay drain stalled")]
 pub(crate) struct DrainExpired;
 
 // The same task polls both halves. Each guard covers just one I/O poll.
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 struct ProxyRead<'a, S>(&'a Mutex<S>);
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl<S: AsyncRead + Unpin> AsyncRead for ProxyRead<'_, S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -596,10 +596,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyRead<'_, S> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 struct ProxyWrite<'a, S>(&'a Mutex<S>);
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyWrite<'_, S> {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -618,7 +618,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyWrite<'_, S> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) trait DownloadSink {
     fn writer(&mut self) -> &mut (impl AsyncWrite + Send + Unpin);
     fn poll_read_from<R: AsyncRead + Unpin>(
@@ -629,7 +629,7 @@ pub(crate) trait DownloadSink {
     fn poll_publish(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>>;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
     rd: &mut R,
     wr: &mut W,
@@ -675,7 +675,7 @@ async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
     wr.writer().shutdown().await.map_err(client)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, packet_datapath))]
 impl<W: DownloadSink> DownloadSink for RelayIo<W> {
     fn writer(&mut self) -> &mut (impl AsyncWrite + Send + Unpin) {
         self.inner.writer()
@@ -694,7 +694,7 @@ impl<W: DownloadSink> DownloadSink for RelayIo<W> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(crate) async fn relay_remote_tcp<R, W, S>(
     (mut client_rd, mut client_wr): (R, W),
     proxy: S,

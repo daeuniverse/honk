@@ -388,7 +388,7 @@ pub(crate) fn capture_tun_realm(
     Ok((PacketRealm::from_owners(scopes, false)?, owners))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn capture_partition(
     mtu: u32,
@@ -401,6 +401,8 @@ pub(super) fn capture_partition(
     members: usize,
     local: bool,
 ) -> anyhow::Result<(Vec<PacketScope>, Vec<PacketOwner>)> {
+    #[cfg(not(target_os = "linux"))]
+    anyhow::ensure!(members == 0 && !local, "physical capture requires Linux");
     let physical = members != 0;
     let max_workers = if physical {
         2
@@ -429,6 +431,7 @@ pub(super) fn capture_partition(
     }
     let shared_realm = workers > 1 || physical;
     let resources = if shared_realm {
+        #[cfg(target_os = "linux")]
         let directory_slots = if local {
             // Exported generations can overlap their replacements and in-flight ingress claims.
             let per_worker_outputs = bulk_frames
@@ -449,11 +452,14 @@ pub(super) fn capture_partition(
         } else {
             0
         };
+        #[cfg(target_os = "linux")]
         let shared_claims = if !local && members == 1 && workers == 2 {
             crate::xdp::worker::CELLS + workers
         } else {
             0
         };
+        #[cfg(not(target_os = "linux"))]
+        let (directory_slots, shared_claims) = (0, 0);
         Some(RealmResources::new(
             budget,
             now,

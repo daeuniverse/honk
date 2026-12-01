@@ -3,12 +3,34 @@
 
 mod queue;
 
-use super::*;
+use super::{
+    linux::{STANDALONE_TX_CAPS, finish_failed_setup},
+    poll_topology,
+    pump::poll_deadline,
+    setup::{TunDevice, TunSetup},
+};
+use crate::control::{ControlPlane, netstack::PacketDriver, packet_endpoint::PacketEndpoints};
 use crate::control::{
     dns_listener::PreparedDnsBind,
     netstack::{DirectRelayFence, PacketRealm, capture_tun_realm},
 };
+use anyhow::{Context as _, ensure};
+use honk_config::Config;
+use honk_netstack::MemoryBudget;
+use honk_xsk::topology::Topology;
 use queue::QueueIo;
+use std::{
+    future::poll_fn,
+    io,
+    os::fd::AsRawFd,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+    time::Instant,
+};
+use tokio::io::unix::AsyncFd;
 use tokio::{
     sync::{oneshot, watch},
     task::JoinSet,

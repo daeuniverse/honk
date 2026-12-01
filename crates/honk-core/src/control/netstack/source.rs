@@ -725,7 +725,7 @@ impl SourceWork {
     pub(in crate::control) fn owner(&self) -> &PacketScope {
         &self.scope
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn direct_udp_owner(&self, client: SocketAddr) -> bool {
         if self.context.is_some()
             || self.scope.0.auxiliary.is_some()
@@ -747,20 +747,24 @@ impl SourceWork {
         }
         match self.origin {
             SourceOrigin::Plain => inner.tun_direct.is_some(),
+            #[cfg(target_os = "linux")]
             SourceOrigin::Physical(_) => self.scope.0.local.get().is_some(),
             #[cfg(any(test, feature = "packet-ebpf"))]
             SourceOrigin::Gateway { .. } => false,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn udp_queue(
         &self,
         client: SocketAddr,
     ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
-        if !self.direct_udp_owner(client)
-            || self
-                .peer()
-                .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
+        if !self.direct_udp_owner(client) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .peer()
+            .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
         {
             return None;
         }

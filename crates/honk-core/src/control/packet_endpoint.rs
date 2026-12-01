@@ -16,7 +16,9 @@ use super::udp_endpoint::{
     DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplySocketFd,
     UdpEndpointPool, UdpInitLease, UdpReplySocketFactory,
 };
-#[cfg(target_os = "linux")]
+#[cfg(all(packet_datapath, feature = "embedded"))]
+pub use crate::tun::admission::validate_embedded_tun_config;
+#[cfg(packet_datapath)]
 pub use crate::tun::pump::TunPump;
 use futures::FutureExt;
 use honk_datapath::ScopeId;
@@ -48,10 +50,10 @@ fn report_tcp_completion(result: Result<(), tokio::task::JoinError>) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) type DirectCompletion = futures::future::BoxFuture<'static, ()>;
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 async fn run_direct_completions(mut receiver: mpsc::UnboundedReceiver<DirectCompletion>) {
     use futures::{StreamExt, stream::FuturesUnordered};
 
@@ -199,7 +201,7 @@ struct Shared {
     realms: Arc<[PacketRealm]>,
     budget: Arc<MemoryBudget>,
     udp_pool: Arc<UdpEndpointPool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     sniffer_pool: Arc<super::packet_sniffer::PacketSnifferPool>,
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
@@ -325,7 +327,7 @@ struct EndpointRuntime {
     standalone_dns_scope: ScopeId,
     scope_tasks: TaskRegistry,
     tcp_tasks: TaskRegistry,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     // Each queued or active completion holds its funded TCP admission.
     direct_completions: mpsc::UnboundedSender<DirectCompletion>,
     startup: Option<tokio::sync::oneshot::Sender<()>>,
@@ -652,7 +654,7 @@ impl PacketEndpoints {
             })
             .and_then(|n| n.checked_add(size_of::<Shared>() + maintenance::COMMAND_MEMORY))
             .ok_or_else(|| anyhow::anyhow!("packet ingress capacity overflows"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let bytes = bytes + INGRESS_CAPACITY * size_of::<DirectCompletion>();
         let memory = budget
             .reserve(bytes)
@@ -686,7 +688,7 @@ impl PacketEndpoints {
             realms,
             budget,
             udp_pool: Arc::clone(&plane.udp_pool),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             sniffer_pool: Arc::clone(&plane.sniffer_pool),
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
@@ -703,7 +705,7 @@ impl PacketEndpoints {
         });
         let (sender, receiver) = mpsc::channel(INGRESS_CAPACITY);
         let (initializers, initializer_rx) = mpsc::channel(INGRESS_CAPACITY);
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let (direct_completions, direct_rx) = mpsc::unbounded_channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let mut drivers = Vec::new();
@@ -718,7 +720,7 @@ impl PacketEndpoints {
             standalone_dns_scope,
             scope_tasks,
             tcp_tasks,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             direct_completions,
             startup: Some(started),
         };
@@ -754,10 +756,10 @@ impl PacketEndpoints {
                 let _completion =
                     crate::connection_tracker::CloseCompletion(Arc::clone(&completed));
                 let _commands = crate::connection_tracker::CloseCompletion(commands_closed);
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 let ((plane, result), ()) =
                     tokio::join!(runtime.run(), run_direct_completions(direct_rx));
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(packet_datapath))]
                 let (plane, result) = runtime.run().await;
                 completed.finish(result.is_ok());
                 (plane, result)
@@ -1755,8 +1757,8 @@ impl EndpointRuntime {
                             report_tcp_completion(result);
                         }
                         self.plane.udp_pool.reap_tasks();
-                        #[cfg(target_os = "linux")]
-                        let (flow, permit) = if flow.local().is_some() || (auxiliary.is_none() && flow.tun_direct_fence().is_some()) {
+                        #[cfg(packet_datapath)]
+                        let (flow, permit) = if flow.is_local() || (auxiliary.is_none() && flow.tun_direct_fence().is_some()) {
                             let Some(pair) = self.dispatch_worker_connection(&handle, flow, permit) else { continue };
                             pair
                         } else { (flow, permit) };
@@ -1924,14 +1926,14 @@ impl EndpointRuntime {
         (self.plane, result)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     fn dispatch_worker_connection(
         &mut self,
         handle: &ControlPlaneHandle,
         flow: FlowIo,
         permit: OwnedSemaphorePermit,
     ) -> Option<(FlowIo, OwnedSemaphorePermit)> {
-        let plain = flow.local().is_none();
+        let plain = !flow.is_local();
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
@@ -1944,7 +1946,7 @@ impl EndpointRuntime {
             } else {
                 crate::control::netstack::remote::LOOKAHEAD_MEMORY
             })?;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             worker_copy_tests::observe(&copy);
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {

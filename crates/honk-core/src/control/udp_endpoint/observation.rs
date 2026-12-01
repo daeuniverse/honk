@@ -4,15 +4,15 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use std::time::{Instant, SystemTime};
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use honk_netstack::MemoryBudget;
 use honk_netstack::MemoryReservation;
 use honk_outbound::runtime::flow_observation::FlowObserver;
 use parking_lot::Mutex;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 use tokio::sync::Notify;
 
 use super::{UdpEndpointPool, UdpTerminal};
@@ -22,7 +22,7 @@ use crate::observe::flows::FlowGuard;
 pub(in crate::control) struct NativeUdpTerminal {
     flow: Arc<FlowGuard>,
     state: Mutex<NativeUdpState>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     packet_drops: PacketDropSink,
 }
 
@@ -32,23 +32,23 @@ struct NativeUdpState {
     initializer_done: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 const PACKET_DROP_CAPACITY: usize = 8;
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 struct PacketDrop {
     reason: &'static str,
     at: (Instant, SystemTime),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 #[derive(Default)]
 struct PacketDropBatch {
     entries: [Option<PacketDrop>; PACKET_DROP_CAPACITY],
     len: usize,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 struct PacketDropBuffer {
     batch: Mutex<PacketDropBatch>,
     lost: AtomicBool,
@@ -56,14 +56,14 @@ struct PacketDropBuffer {
     _memory: MemoryReservation,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 enum PacketDropSink {
     Inline,
     Deferred(Box<PacketDropBuffer>),
     Unfunded(AtomicBool),
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl PacketDropSink {
     fn new(budget: Option<&Arc<MemoryBudget>>) -> Self {
         let Some(budget) = budget else {
@@ -93,7 +93,7 @@ impl PacketDropSink {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 impl PacketDropBuffer {
     fn push(&self, reason: &'static str) {
         // The worker may hold UDP admission state. Recorder publication runs on Tokio.
@@ -123,7 +123,7 @@ impl PacketDropBuffer {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) async fn observe_packet_drops<T>(
     terminal: Option<&SharedTerminal>,
     mut operation: std::pin::Pin<&mut impl Future<Output = T>>,
@@ -166,13 +166,13 @@ impl InitializerTerminalSlot {
     pub(super) fn get_or_init(
         &self,
         flow: &Arc<FlowGuard>,
-        #[cfg(target_os = "linux")] packet_budget: Option<&Arc<MemoryBudget>>,
+        #[cfg(packet_datapath)] packet_budget: Option<&Arc<MemoryBudget>>,
     ) -> SharedTerminal {
         Arc::clone(self.0.get_or_init(|| {
             NativeUdpTerminal::new(
                 Arc::clone(flow),
                 false,
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 packet_budget,
             )
         }))
@@ -222,11 +222,11 @@ impl NativeUdpTerminal {
     fn new(
         flow: Arc<FlowGuard>,
         initializer_done: bool,
-        #[cfg(target_os = "linux")] packet_budget: Option<&Arc<MemoryBudget>>,
+        #[cfg(packet_datapath)] packet_budget: Option<&Arc<MemoryBudget>>,
     ) -> SharedTerminal {
         Arc::new(Self {
             flow,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             packet_drops: PacketDropSink::new(packet_budget),
             state: Mutex::new(NativeUdpState {
                 outcome: None,
@@ -245,7 +245,7 @@ impl NativeUdpTerminal {
     }
 
     pub(super) fn packet_drop(&self, reason: &'static str) {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         match &self.packet_drops {
             PacketDropSink::Inline => (),
             PacketDropSink::Deferred(drops) => return drops.push(reason),
@@ -284,7 +284,7 @@ impl NativeUdpTerminal {
             (Some(outcome), Some(true)) => outcome,
             _ => return,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         self.packet_drops.publish(&self.flow);
         let (state, reason) = outcome.outcome();
         self.flow.finish(state, reason);
@@ -365,7 +365,7 @@ impl EndpointObservation {
                 NativeUdpTerminal::new(
                     flow,
                     true,
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     None,
                 )
             })

@@ -726,7 +726,7 @@ impl ProxyRegistry {
     }
 
     /// Prepare the stock per-flow UDP socket without registering it on a Tokio reactor.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub async fn prepare_direct_udp(
         &self,
         generation: Arc<crate::runtime::OutboundRuntimeRegistry>,

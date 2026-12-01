@@ -2,7 +2,7 @@ use crate::control::{
     netstack::{PacketDriver, PacketRealm},
     packet_endpoint::PacketEndpoints,
 };
-use crate::tun::{
+use crate::tun::pump::{
     BATCH, MAX_IP_BYTES, RX_BYTES, decode_record_with_uso, poll_outputs, read_packet, turn_limit,
 };
 use anyhow::{Context as _, ensure};

@@ -348,7 +348,7 @@ impl PacketSnifferPool {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn clear_scope(&self, scope: honk_datapath::ScopeId) {
         for shard in &self.sessions {
             shard.lock().retain(|key, _| key.scope != scope);

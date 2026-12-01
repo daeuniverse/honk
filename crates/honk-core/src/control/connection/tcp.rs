@@ -24,7 +24,7 @@ mod direct_relay;
 mod input;
 mod score;
 mod terminal;
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 mod worker;
 
 use direct_relay::{DirectRelay, RelayPublication};
@@ -253,7 +253,7 @@ impl ControlPlaneHandle {
             original_dst,
             None,
             None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             None,
         )
         .await
@@ -271,7 +271,7 @@ impl ControlPlaneHandle {
             destination,
             None,
             None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             None,
         )
         .await
@@ -294,7 +294,7 @@ impl ControlPlaneHandle {
             destination,
             None,
             Some((binding, cancel)),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             None,
         )
         .await
@@ -320,7 +320,7 @@ impl ControlPlaneHandle {
                 destination,
                 Some((&mut relay, credit)),
                 None,
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 None,
             ));
             let mut stop = std::pin::pin!(Abortable::new(std::future::pending::<()>(), cancel));
@@ -360,10 +360,10 @@ impl ControlPlaneHandle {
         original_dst: SocketAddr,
         direct: Option<(&mut DirectRelay<'_>, honk_netstack::MemoryReservation)>,
         auxiliary: Option<(&AuxiliaryWork, AbortRegistration)>,
-        #[cfg(target_os = "linux")] mut worker: Option<&mut worker::WorkerTcp<'_>>,
+        #[cfg(packet_datapath)] mut worker: Option<&mut worker::WorkerTcp<'_>>,
     ) -> anyhow::Result<()> {
         let (direct, credit) = direct.unzip();
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let credit = credit.or_else(|| {
             worker
                 .as_deref_mut()
@@ -504,7 +504,7 @@ impl ControlPlaneHandle {
                         .as_ref()
                         .is_some_and(|handoff| handoff.outbound == OutboundIndex::Block as u8)
                 {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     if let Some(worker) = worker.as_deref_mut() {
                         worker.release_copy_credit();
                     }
@@ -1040,7 +1040,7 @@ impl ControlPlaneHandle {
                     }
                 };
                 let proxy_stream = winner.stream;
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 let mut proxy_stream = proxy_stream;
                 let target = winner.target;
                 let node = &target.node;
@@ -1169,7 +1169,7 @@ impl ControlPlaneHandle {
                 );
 
                 let has_direct_owner = direct.is_some();
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 let has_direct_owner = has_direct_owner || worker.is_some();
                 let handoff_direct = has_direct_owner
                     && self
@@ -1184,10 +1184,10 @@ impl ControlPlaneHandle {
                 };
                 #[cfg(target_os = "linux")]
                 let mut direct_fallback = None;
-                #[cfg(target_os = "linux")]
+                #[cfg(packet_datapath)]
                 if let Some(worker) = worker.as_deref_mut().filter(|_| {
                     handoff_direct
-                        && (flow.local().is_some()
+                        && (flow.is_local()
                             || (sniff_result.buffered.is_empty() && route_traffic.is_none()))
                         && proxy_stream.stream.as_ref().as_any().is::<TcpStream>()
                 }) {
@@ -1220,7 +1220,8 @@ impl ControlPlaneHandle {
                         }
                         Ok(worker::DirectStart::Remote(proxy)) => {
                             proxy_stream = proxy;
-                            if flow.local().is_some() {
+                            #[cfg(target_os = "linux")]
+                            if flow.is_local() {
                                 direct_fallback = Some(input::DirectFallback::new(&self.stats));
                             } else {
                                 self.stats.record_direct_attach_fallback(true);

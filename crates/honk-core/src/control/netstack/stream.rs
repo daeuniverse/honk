@@ -8,11 +8,12 @@ use honk_datapath::ScopeId;
 use honk_netstack::{FlowId, MemoryReservation, StreamError, SynInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, register};
 #[cfg(target_os = "linux")]
+use super::local::LocalFlow;
+use super::{PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, register};
+#[cfg(packet_datapath)]
 use super::{
     RemoteProgress,
-    local::LocalFlow,
     remote::{RemoteEndpoint, RemoteReadHalf, RemoteWriteHalf},
 };
 
@@ -23,7 +24,7 @@ pub struct FlowIo {
     pub(super) binding: u64,
     #[cfg(target_os = "linux")]
     physical: Option<LocalFlow>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     remote: Option<RemoteEndpoint>,
     id: FlowId,
     local: SocketAddr,
@@ -47,7 +48,7 @@ impl FlowIo {
             scope,
             #[cfg(target_os = "linux")]
             physical: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             remote: None,
             id: syn.id,
             local: syn.original_dst,
@@ -58,6 +59,18 @@ impl FlowIo {
             routing: None,
             packet_source: None,
             process,
+        }
+    }
+
+    #[cfg(packet_datapath)]
+    pub(in crate::control) fn is_local(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.physical.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
@@ -113,12 +126,12 @@ impl FlowIo {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn remote_progress(&self) -> Option<RemoteProgress> {
         self.remote.as_ref().map(RemoteEndpoint::progress)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn split_remote_mut(
         &mut self,
     ) -> io::Result<(RemoteReadHalf<'_>, RemoteWriteHalf<'_>)> {
@@ -148,14 +161,15 @@ impl FlowIo {
     }
 
     pub(in crate::control) fn direct_relay_runtime(&self) -> Option<&super::DirectRelayOwner> {
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         {
+            #[cfg(target_os = "linux")]
             if self.physical.is_some() {
                 return None;
             }
             self.scope.0.direct_relay_runtime.get()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(packet_datapath))]
         {
             None
         }
@@ -345,7 +359,7 @@ pub struct FlowRetirement {
 }
 
 impl FlowRetirement {
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn cancel_tun_direct(&self) {
         self.scope.0.with(|inner| {
             if let Some(b) = &mut inner.tun_direct {
@@ -371,7 +385,7 @@ impl FlowRetirement {
         set_callback(&self.scope, self.id, self.binding, callback)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) fn transfer(mut self) {
         self.completed = true;
     }
@@ -405,7 +419,7 @@ fn abort_retirement(scope: &PacketScope, id: FlowId, binding: u64) {
     if let Some(stack) = &mut inner.stack {
         stack.tcp_abort(id);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     if let Some(b) = &mut inner.tun_direct {
         b.cancel(id);
     }

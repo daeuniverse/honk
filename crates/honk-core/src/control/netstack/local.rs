@@ -30,7 +30,7 @@ const FAILED: u8 = 16;
 const FLOW_SIGNAL_BYTES: usize = size_of::<FlowSignal>() + 384;
 
 mod replies;
-pub(in crate::control) use replies::DirectReplySink;
+pub(super) use replies::PhysicalReceipts;
 pub(crate) use replies::ReplyBatch;
 use replies::{Replies, ReplyRoute};
 
@@ -536,9 +536,6 @@ impl PacketDriver {
             state.changed.notify_waiters();
         }
         self.scope.0.owner_wake.notify_one();
-    }
-    pub(crate) fn owner_scope(&self) -> &PacketScope {
-        &self.scope
     }
     pub(crate) fn complete_local(&mut self, output: &mut OutputOwner) -> bool {
         let Some(owner) = &mut self.local else {

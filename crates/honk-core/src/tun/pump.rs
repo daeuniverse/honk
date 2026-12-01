@@ -26,6 +26,11 @@ pub(super) const VNET_BYTES: usize = 10;
 const TUN_IOVECS: usize = 20;
 pub(super) const GSO_UDP_L4: u8 = 5;
 pub(crate) const MAX_IP_BYTES: usize = 40 + u16::MAX as usize;
+pub(crate) const TX_CAPS: honk_netstack::TxCaps = honk_netstack::TxCaps {
+    tso4: true,
+    tso6: true,
+    ..honk_netstack::TxCaps::NONE
+};
 pub(crate) const RX_BYTES: usize = VNET_BYTES + MAX_IP_BYTES + 1;
 pub(super) const TURN_BYTES: usize = 1 << 20;
 pub(super) const TURN_TIME: Duration = Duration::from_millis(1);

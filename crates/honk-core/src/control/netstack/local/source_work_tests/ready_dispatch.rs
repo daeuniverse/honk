@@ -72,7 +72,8 @@ async fn ready_batch_services_outside_lock_and_preserves_reenqueue() {
 
 #[tokio::test]
 async fn ready_batch_rearms_for_last_waiting_flow() {
-    let budget = MemoryBudget::new(32 << 20);
+    // This physical-worker fixture needs more than a full turn of live flows in one of 32 realms.
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (realm, mut owners) = capture_realm(1280, 32, 1, 1, 1, &budget).unwrap();
     let scope = realm.owners()[0].clone();
     let owner = owners.pop().unwrap();

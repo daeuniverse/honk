@@ -286,7 +286,7 @@ impl UdpEndpointPool {
         self.flush_removal_dirty();
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(packet_datapath, test))]
     /// The caller has closed this binding. Existing tombstones keep their source
     /// work until the removal worker acknowledges the exact incarnation.
     pub(in crate::control) fn retire_auxiliary_scope(&self, scope: ScopeId) {

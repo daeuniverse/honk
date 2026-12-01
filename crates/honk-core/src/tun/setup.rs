@@ -38,7 +38,7 @@ const VNET_SETTINGS: [(libc::Ioctl, libc::Ioctl, libc::c_int, &str); 2] = [
     (
         libc::TUNSETVNETHDRSZ,
         libc::TUNGETVNETHDRSZ,
-        super::VNET_BYTES as libc::c_int,
+        super::pump::VNET_BYTES as libc::c_int,
         "10-byte vnet header",
     ),
     (
@@ -680,7 +680,7 @@ impl Journal {
                 };
                 json!({
                     "kind": "link", "queue": 0, "name": self.name, "ifindex": self.ifindex,
-                    "flags": flags, "offloads": self.offloads, "vnet_header_bytes": super::VNET_BYTES,
+                    "flags": flags, "offloads": self.offloads, "vnet_header_bytes": super::pump::VNET_BYTES,
                     "vnet_endian": "little", "persistent": false, "expected_queues": self.queues,
                     "expected_disabled_queues": 0,
                     "observed_counts": self.observed_counts.map(|(active, disabled)| json!({

@@ -292,7 +292,7 @@ impl DesiredState {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(super) fn register_aux_scopes(
         &mut self,
         scopes: &[ScopeId],
@@ -590,8 +590,9 @@ impl DesiredState {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(super) fn set_aux_binding(&mut self, scope: ScopeId, active: bool) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
         if self
             .packet_scopes
             .host
@@ -606,7 +607,7 @@ impl DesiredState {
         self.set_fact_binding(scope, active)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     fn set_fact_binding(&mut self, scope: ScopeId, active: bool) -> std::io::Result<()> {
         let entry = self
             .packet_scopes
@@ -626,6 +627,7 @@ impl DesiredState {
             .binding
             .checked_add(1)
             .ok_or_else(|| std::io::Error::other("auxiliary DNS binding identity exhausted"))?;
+        #[cfg(target_os = "linux")]
         if let Some(bank) = &self.packet_scopes.bank {
             bank.set_binding(scope, active)?;
         }

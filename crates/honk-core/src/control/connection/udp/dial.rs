@@ -21,7 +21,7 @@ pub(super) struct PreparedEndpoint {
 )]
 pub(super) enum PreparedEndpointTransport {
     Flow(honk_outbound::proxy::PreparedUdpTransport),
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     Direct(honk_outbound::proxy::direct::DirectUdpCandidate),
     Source(crate::control::udp_endpoint::SourcePreparation),
 }
@@ -79,7 +79,7 @@ impl ControlPlaneHandle {
         &self,
         scope: honk_datapath::ScopeId,
         packet_source: Option<crate::control::netstack::SourceWork>,
-        #[cfg(target_os = "linux")] plain_numeric: bool,
+        #[cfg(packet_datapath)] plain_numeric: bool,
         plan: ResolvedScorePlan,
         mark: Option<honk_outbound::proxy::DirectMark>,
         client_addr: SocketAddr,
@@ -201,7 +201,7 @@ impl ControlPlaneHandle {
                     let flow_transport = async {
                         let generation = Arc::clone(&runtime_generation);
                         let domain = target_domain.as_deref();
-                        #[cfg(target_os = "linux")]
+                        #[cfg(packet_datapath)]
                         if plain_numeric
                             && domain.is_none()
                             && path.is_none()

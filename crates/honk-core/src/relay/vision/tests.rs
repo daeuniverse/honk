@@ -602,6 +602,7 @@ async fn vision_idle_cut_reports_only_accepted_uplink_plus_sniffed_bytes() {
     .expect("Vision cutoff fixture stalled");
 }
 
+#[cfg(target_os = "linux")]
 fn send_window(socket: &socket2::Socket) -> u32 {
     use std::os::fd::AsRawFd as _;
 
@@ -625,12 +626,14 @@ fn send_window(socket: &socket2::Socket) -> u32 {
     info.tcpi_snd_wnd
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_for_send_window(socket: &socket2::Socket, closed: bool) {
     while (send_window(socket) == 0) != closed {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vision_error_returns_while_framed_proxy_shutdown_is_pending() {
     let _lock = TEST_LOCK.lock().await;

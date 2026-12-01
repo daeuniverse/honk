@@ -8,6 +8,13 @@
 //! Missing or stale objects are built together using the nightly toolchain.
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(packet_datapath)");
+    if matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux" | "android")
+    ) {
+        println!("cargo:rustc-cfg=packet_datapath");
+    }
     emit_version();
 
     #[cfg(feature = "packet-ebpf")]
