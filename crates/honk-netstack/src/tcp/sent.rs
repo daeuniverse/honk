@@ -34,8 +34,7 @@ pub struct Acked {
     min_rtt: Duration,
     /// Newly delivered bytes (cumulative plus SACK).
     pub delivered: u32,
-    /// Karn-safe RTT from a completely acknowledged, never-retransmitted segment.
-    pub rtt: Option<Duration>,
+    rtt_xmit_ts: Option<Instant>,
     /// Rate-sample source: the newly delivered segment sent last.
     pub sample: Option<RateSource>,
     /// The most recently transmitted newly delivered segment that RACK may trust.
@@ -67,12 +66,21 @@ impl Acked {
             now,
             min_rtt,
             delivered: 0,
-            rtt: None,
+            rtt_xmit_ts: None,
             sample: None,
             newest: None,
             orig_end: None,
             reordered: false,
         }
+    }
+
+    /// Karn-safe sample from the last eligible segment of this cumulative ACK.
+    pub fn rtt(&self) -> Option<Duration> {
+        self.rtt_xmit_ts.map(|ts| {
+            #[cfg(test)]
+            tests::RTT_SUBTRACTIONS.set(tests::RTT_SUBTRACTIONS.get() + 1);
+            self.now.saturating_duration_since(ts)
+        })
     }
 
     /// `n` bytes of `d` were newly delivered; `complete` means all of it.
@@ -93,7 +101,7 @@ impl Acked {
             self.orig_end = Some(self.orig_end.map_or(d.end_seq, |e| seq::max(e, d.end_seq)));
             self.reordered |= below_highest_sack;
             if cum {
-                self.rtt = Some(self.now.saturating_duration_since(d.xmit_ts));
+                self.rtt_xmit_ts = Some(d.xmit_ts);
             }
         }
         // A retransmission acknowledged sooner than the minimum RTT answers the original.
@@ -644,6 +652,10 @@ pub struct Stamp {
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static RTT_SUBTRACTIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
     fn sent(n: usize) -> (Sent, Instant) {
         let now = Instant::now();
         let mut s = Sent::new(1000);
@@ -683,7 +695,11 @@ mod tests {
         let mut a = acked(now + Duration::from_millis(50));
         s.ack(1050, &mut a);
         assert_eq!(a.delivered, 50);
-        assert_eq!(a.rtt, None, "a partially acknowledged segment gives no RTT");
+        assert_eq!(
+            a.rtt(),
+            None,
+            "a partially acknowledged segment gives no RTT"
+        );
         assert_eq!(s.outstanding, 450);
         let mut a = acked(now + Duration::from_millis(60));
         s.ack(1400, &mut a);
@@ -708,7 +724,7 @@ mod tests {
         let mut a = acked(now + Duration::from_secs(1));
         s.ack(1100, &mut a);
         assert_eq!((s.outstanding, s.lost, s.retrans), (200, 0, 0));
-        assert_eq!(a.rtt, None, "Karn: no RTT from a retransmitted segment");
+        assert_eq!(a.rtt(), None, "Karn: no RTT from a retransmitted segment");
     }
 
     #[test]
@@ -825,7 +841,51 @@ mod tests {
             (src.prior_delivered, src.xmit_ts),
             (200, now + Duration::from_millis(7))
         );
-        assert_eq!(a.rtt, Some(Duration::from_millis(43)));
+        assert_eq!(a.rtt(), Some(Duration::from_millis(43)));
+    }
+
+    #[test]
+    fn cumulative_ack_subtracts_only_the_last_eligible_timestamp() {
+        for (count, staggered) in [(0, false), (1, false), (44, false), (44, true)] {
+            let (mut s, now) = sent(count);
+            if staggered {
+                for (i, d) in s.queue.iter_mut().enumerate() {
+                    d.xmit_ts = now + Duration::from_millis((i % 7) as u64);
+                }
+            }
+            let mut a = acked(now + Duration::from_millis(50));
+            RTT_SUBTRACTIONS.set(0);
+            s.ack(1000 + count as u32 * 100, &mut a);
+            let sample = a.rtt();
+            let expected_ms = if staggered { 49 } else { 50 };
+            assert_eq!(
+                sample,
+                (count != 0).then(|| Duration::from_millis(expected_ms))
+            );
+            let subtractions = RTT_SUBTRACTIONS.get();
+            eprintln!(
+                "cumulative segments={count} staggered={staggered} subtractions={subtractions} rtt={sample:?}"
+            );
+            assert_eq!(
+                subtractions,
+                u32::from(count != 0),
+                "cumulative RTT subtractions"
+            );
+        }
+    }
+
+    #[test]
+    fn sack_and_retransmission_do_not_replace_the_cumulative_rtt() {
+        let (mut s, now) = sent(4);
+        let mut sack = acked(now + Duration::from_millis(10));
+        s.sack(1100, 1200, 1400, &mut sack);
+        assert_eq!(sack.rtt(), None);
+        s.queue[2].xmit_ts = now + Duration::from_millis(5);
+        s.mark_lost_index(3);
+        s.retransmitted(3, now + Duration::from_millis(20), &stamp(now));
+        let mut a = acked(now + Duration::from_millis(50));
+        s.ack(1400, &mut a);
+        assert_eq!(a.rtt(), Some(Duration::from_millis(45)));
     }
 
     #[cfg(debug_assertions)]

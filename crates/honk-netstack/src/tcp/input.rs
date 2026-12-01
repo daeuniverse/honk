@@ -398,8 +398,9 @@ impl Tcb {
             self.sample_rate(now, &info);
             self.delivered_ts = now;
         }
+        let rtt = info.rtt();
         if acked != 0 {
-            if let Some(sample) = info.rtt {
+            if let Some(sample) = rtt {
                 self.rtt.sample(sample);
             } else if self.timestamps
                 && let Some((_, echo)) = h.options.timestamps
@@ -462,7 +463,7 @@ impl Tcb {
             mss,
             cwnd_limited: limited,
             in_recovery: was_recovery || self.recovery.in_recovery(),
-            rtt: info.rtt,
+            rtt,
             srtt,
             snd_una: self.snd_una,
             snd_nxt: self.snd_nxt,
