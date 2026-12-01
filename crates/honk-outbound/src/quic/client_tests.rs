@@ -488,6 +488,51 @@ async fn force_close_covers_connection_cached_by_in_flight_dial() {
     );
 }
 
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_release_does_not_wait_for_or_publish_a_stale_dial() {
+    use futures_util::FutureExt as _;
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::client_tests::network_release_does_not_wait_for_or_publish_a_stale_dial",
+    ) {
+        return;
+    }
+    let (server, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    spawn_accept_loop(server);
+    let client = Arc::new(test_client(addr.port()).await);
+    let (entered, parked) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let dial = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .connection_with(Duration::from_secs(5), |conn| async move {
+                    entered.send(conn).unwrap();
+                    wait.await?;
+                    Ok(())
+                })
+                .await
+        }
+    });
+    let conn = parked.await.unwrap();
+    let premature = client.state.lock().await.endpoint.is_some();
+    crate::util::advance_network_epoch();
+    assert!(
+        client.release_cached().now_or_never().is_some(),
+        "cache release waited for blocked setup"
+    );
+    resume.send(()).unwrap();
+    let err = dial.await.unwrap().unwrap_err();
+    assert!(crate::util::has_socket_protection_error(&err));
+    assert!(
+        conn.close_reason().is_some(),
+        "stale connection stayed open"
+    );
+    let state = client.state.lock().await;
+    assert!(state.conn.is_none() && state.endpoint.is_none());
+    assert!(!premature, "endpoint escaped before setup completed");
+}
+
 #[tokio::test]
 async fn release_cached_keeps_client_reusable_for_a_fresh_connection() {
     let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();

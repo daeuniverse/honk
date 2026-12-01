@@ -184,8 +184,8 @@ impl Live {
     pub(super) fn phase(&self) -> &'static str {
         match &self.capture {
             Some(Capture::Standby(_)) => "standby",
-            Some(Capture::Running(_)) => "running",
-            None => "failed",
+            Some(Capture::Running(tunnel)) if !tunnel.is_finished() => "running",
+            Some(Capture::Running(_)) | None => "failed",
         }
     }
     pub(super) async fn network_changed(
@@ -194,7 +194,6 @@ impl Live {
     ) -> anyhow::Result<()> {
         self.fallback = servers;
         bootstrap::set_fallback_resolvers(self.fallback.clone());
-        honk_outbound::util::advance_network_epoch();
         self.flush().await
     }
     pub(super) async fn flush(&self) -> anyhow::Result<()> {
@@ -275,10 +274,10 @@ impl Live {
             self.gate.store(false, std::sync::atomic::Ordering::Release);
             self.fallback = preceding;
             bootstrap::set_fallback_resolvers(self.fallback.clone());
+            set_protect_policy(ProtectPolicy::Inactive);
             if self.capture.is_some() {
                 let _ = self.flush().await;
             }
-            set_protect_policy(ProtectPolicy::Inactive);
         }
         start
     }
@@ -290,7 +289,8 @@ impl Live {
             unreachable!()
         };
         let reclaimed = tunnel.stop().await;
-        let result = match reclaimed {
+        set_protect_policy(ProtectPolicy::Inactive);
+        match reclaimed {
             Ok((plane, joined)) => {
                 self.capture = Some(Capture::Standby(Standby::start(plane)));
                 let usage = self.state.flush_usage().await;
@@ -298,9 +298,7 @@ impl Live {
                 joined.and(usage).and(net)
             }
             Err(e) => Err(e),
-        };
-        set_protect_policy(ProtectPolicy::Inactive);
-        result
+        }
     }
     pub(super) async fn shutdown(mut self) -> anyhow::Result<()> {
         let mut result = self.stop().await;
@@ -310,11 +308,17 @@ impl Live {
         result = result.and(self.probes.await.map_err(Into::into));
         result = result.and(self.state.flush_usage().await);
         self.state.observation.logs.shutdown();
-        if let Some(Capture::Standby(owner)) = self.capture {
-            let mut plane = owner.reclaim().await?;
-            plane.publish_phase(EnginePhase::Draining);
-            result = result.and(self.background.stop(&mut plane).await);
-        }
+        let plane = match self.capture {
+            Some(Capture::Standby(owner)) => owner.reclaim().await,
+            _ => Err(anyhow::anyhow!("embedded control plane was lost")),
+        };
+        result = result.and(match plane {
+            Ok(mut plane) => {
+                plane.publish_phase(EnginePhase::Draining);
+                self.background.stop(&mut plane).await
+            }
+            Err(e) => self.background.abort_without_plane().await.and(Err(e)),
+        });
         bootstrap::set_node_host_resolver(None);
         result
     }
@@ -376,11 +380,33 @@ mod tests {
                 let next=vec![socket.local_addr().unwrap()];
                 let (client,accepted)=tokio::join!(tokio::net::TcpStream::connect(address),listener.accept());let _server=accepted.unwrap();assert!(pool.deposit_tcp(honk_outbound::util::current_network_epoch(),"idle",client.unwrap()).await);
                 cache.lock().await.put("before".into(),vec![0;12],60);assert!(cache.lock().await.get("before").is_some());let old=registry.read().clone();
-                if let Some(mut cfg)=cfg.take(){cfg.fallback_dns=next;engine.start_tunnel(cfg).await.unwrap();} else {engine.network_changed(next).await.unwrap();}
+                if let Some(mut cfg) = cfg.take() {
+                    cfg.fallback_dns = next;
+                    engine.start_tunnel(cfg).await.unwrap();
+                } else {
+                    let held = cache.lock().await;
+                    let mut change = std::pin::pin!(engine.network_changed(next));
+                    assert!(futures::poll!(&mut change).is_pending());
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while Arc::ptr_eq(&old, &registry.read()) { tokio::task::yield_now().await; }
+                    }).await.expect("traffic generation waited for DNS cache cleanup");
+                    drop(held);
+                    change.await.unwrap();
+                }
                 resolve_at(socket,octet).await;assert!(old.is_shutdown());
                 assert!(pool.acquire_tcp("idle").await.is_none());assert!(cache.lock().await.get("before").is_none());assert!(!Arc::ptr_eq(&old,&registry.read()));
             }
-            engine.stop_tunnel().await.unwrap();
+            let held = cache.lock().await;
+            let old = registry.read().clone();
+            let mut stop = std::pin::pin!(engine.stop_tunnel());
+            assert!(futures::poll!(&mut stop).is_pending());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while Arc::ptr_eq(&old, &registry.read()) { tokio::task::yield_now().await; }
+            }).await.expect("stop failed to reach the network flush");
+            let (_, next) = honk_outbound::util::open_outbound_socket(None, socket2::Domain::IPV4, socket2::Type::DGRAM, None).await.unwrap();
+            assert!(!next.uses_protector(), "stop kept protecting sockets during DNS cleanup");
+            drop(held);
+            stop.await.unwrap();
         });
         rt.shutdown().unwrap();
     }

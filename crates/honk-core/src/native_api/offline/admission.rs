@@ -3,8 +3,11 @@ use super::*;
 impl AdmissionProfile {
     pub(crate) fn configure_listener(self, config: &mut Config) {
         if self.in_process() {
-            config.experimental.native_api.enabled = false;
-            config.experimental.native_api.config_write = false;
+            let listener = &mut config.experimental.native_api;
+            listener.enabled = false;
+            listener.config_write = false;
+            listener.password_auth = false;
+            listener.ui.clear();
         }
     }
 

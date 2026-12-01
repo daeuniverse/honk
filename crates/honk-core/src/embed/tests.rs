@@ -387,6 +387,114 @@ fn management_survives_two_packet_epochs() {
 }
 
 #[test]
+fn failed_thread_entry_does_not_run_the_exit_hook() {
+    let exits = Arc::new(AtomicUsize::new(0));
+    let stopped = exits.clone();
+    let hooks = ThreadHooks {
+        on_start: Some(Arc::new(|| panic!("entry refused"))),
+        on_stop: Some(Arc::new(move || {
+            stopped.fetch_add(1, Ordering::SeqCst);
+        })),
+    };
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(hooks.enter()))).is_err()
+    );
+    assert_eq!(
+        exits.load(Ordering::SeqCst),
+        0,
+        "exit hook ran after entry panicked"
+    );
+}
+
+#[test]
+fn reopen_uses_new_embedded_config_without_installing_a_process_mark() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::reopen_uses_new_embedded_config_without_installing_a_process_mark",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (mark, ui) in [(0x111u32, "external"), (0x222, "embedded")] {
+        let opts = options(dir.path());
+        let source = format!(
+            "global {{\n nfqueue_enable: false\n data_dir: '{}'\n so_mark_from_dae: {mark:#x}\n}}\n\
+             experimental {{ native_api {{\n enabled: true\n password_auth: true\n ui: '{ui}'\n}} }}\n\
+             routing {{ fallback: direct }}\n",
+            dir.path().display()
+        );
+        std::fs::write(&opts.initial_config, source).unwrap();
+        let rt = EmbeddedRuntime::open(opts)
+            .unwrap_or_else(|e| panic!("embedded startup failed for {mark:#x}/{ui}: {e}"));
+        rt.handle().block_on(async {
+            let life = rt.engine().inner.life.lock().await;
+            let Mode::Live(live) = &life.mode else {
+                panic!("embedded startup failed to reach Standby")
+            };
+            let config = live.state.active_config().await;
+            assert_eq!(config.global.so_mark_from_dae, mark);
+            let listener = &config.experimental.native_api;
+            assert!(
+                !listener.enabled
+                    && !listener.config_write
+                    && !listener.password_auth
+                    && listener.ui.is_empty(),
+                "embedded startup failed to discard listener-only settings"
+            );
+        });
+        rt.shutdown().unwrap();
+        if ui == "external" {
+            // A present database owns the configuration; the second seed needs a fresh revision 1.
+            std::fs::rename(dir.path().join("state"), dir.path().join("first-state")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fatal_tun_exit_withdraws_socket_protection() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::fatal_tun_exit_withdraws_socket_protection",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rt = EmbeddedRuntime::open(options(dir.path())).unwrap();
+    rt.handle().block_on(async {
+        let engine = rt.engine();
+        let (cfg, peer) = pair(Protect::new());
+        engine.start_tunnel(cfg).await.unwrap();
+        let admission = || {
+            honk_outbound::util::open_outbound_socket(
+                None,
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                None,
+            )
+        };
+        assert!(admission().await.unwrap().1.uses_protector());
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while engine.state().await != "failed" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dead packet pump still reports running");
+        assert!(
+            !admission().await.unwrap().1.uses_protector(),
+            "failed tunnel still protects new sockets"
+        );
+        assert!(
+            engine.stop_tunnel().await.is_err(),
+            "fatal packet read was acknowledged as a clean stop"
+        );
+        assert_eq!(engine.state().await, "standby");
+    });
+    rt.shutdown().unwrap();
+}
+
+#[test]
 fn corrupt_head_recovers_without_reimport() {
     if crate::test_support::run_exact_in_child(
         "HONK_EMBED_CHILD",

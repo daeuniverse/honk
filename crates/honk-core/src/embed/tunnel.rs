@@ -15,6 +15,18 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+// start/stop hold the process lease until this worker joins. An unexpected exit,
+// including unwind, must withdraw its gate and protector without waiting for stop.
+struct UnexpectedExit<'a>(Option<&'a AtomicBool>);
+impl Drop for UnexpectedExit<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.store(false, Ordering::Release);
+            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
+        }
+    }
+}
+
 pub(super) struct Tunnel {
     stop: oneshot::Sender<()>,
     thread: thread::JoinHandle<anyhow::Result<()>>,
@@ -22,6 +34,10 @@ pub(super) struct Tunnel {
     budget: Arc<MemoryBudget>,
 }
 impl Tunnel {
+    pub(super) fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
         fd: std::os::fd::OwnedFd,
@@ -60,7 +76,8 @@ impl Tunnel {
         let admission = gate.clone();
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
-                let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission, &memory)?;
+                let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
+                let mut unexpected = UnexpectedExit(Some(&admission));
                 let _ = armed.send(());
                 let timer = None;
                 tokio::pin!(timer);
@@ -68,18 +85,24 @@ impl Tunnel {
                 let result = loop {
                     tokio::select! {
                         biased;
-                        _ = &mut stopping => break Ok(()),
+                        signal = &mut stopping => {
+                            if signal.is_err() { break Err(anyhow::anyhow!("tunnel stop owner dropped")); }
+                            unexpected.0 = None;
+                            break Ok(());
+                        },
                         signal = &mut activated, if !opened => {
                             if signal.is_err() { break Ok(()); }
                             opened = true;
                         },
                         turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())) => match turn {
                             Err(e) => break Err(e),
-                            Ok(()) if worker_ep.is_closing() => break Ok(()),
+                            Ok(()) if worker_ep.is_closing() => break Err(anyhow::anyhow!("packet endpoint closed before stop")),
                             Ok(()) => {},
                         },
                     }
                 };
+                drop(activated);
+                drop(unexpected);
                 result.and(pump.shutdown().await)
             })
         });

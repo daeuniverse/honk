@@ -335,14 +335,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             Some(result) => result?,
             None => anyhow::bail!("resolve {host}: no addresses"),
         };
-        #[cfg(feature = "socket-protect")]
-        {
-            self.state.lock().await.endpoint = Some(endpoint.clone());
-        }
-        #[cfg(not(feature = "socket-protect"))]
-        {
-            state.endpoint = Some(endpoint.clone());
-        }
         let mut close_guard = ConnectionCloseGuard::new(conn.clone());
         let ctx = match setup(conn.clone()).await {
             Ok(ctx) => ctx,
@@ -388,6 +380,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             owner,
             monitor,
         );
+        state.endpoint = Some(endpoint);
         state.conn = Some((conn.clone(), Arc::clone(&ctx)));
         Ok((conn, ctx))
     }
@@ -408,12 +401,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// Release the reusable holder without closing flows that already own
     /// connection/state clones. A later dial may rebuild this client.
     pub async fn release_cached(&self) {
-        #[cfg(feature = "socket-protect")]
-        let _setup = self
-            .setup
-            .acquire()
-            .await
-            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         state.conn = None;
         state.endpoint = None;

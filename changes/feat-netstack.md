@@ -63,3 +63,4 @@ Added
 - Keep QUIC warm attribution while protected client setup is still in flight.
 - Fix musl datagram batch flags and Android IPv6 packet information; Android HTTPS downloads now use bundled roots without JNI initialization.
 - Keep shared UDP reply admission available during batch sends, reuse idle TCP buffers across size tiers, and report truncated Shadowsocks stream EOF without waiting for another wakeup.
+- Report fatal embedded TUN exits, release socket protection before flushing network state, and discard stale QUIC setup without blocking cache release.

@@ -2,6 +2,8 @@
 
 `embedded` 构建支持调用方移交的单队列裸 IP TUN。单栈使用共享捕获预算的一半；Linux 守护进程仍使用固定的 384 MiB 总预算。裸帧不含 virtio 头，始终校验和，不启用分段卸载。必须关闭 NFQUEUE，不支持接口捕获、流量标记、Host 身份以及进程或 MAC 规则。该配置不会创建 VPN 服务。
 
+嵌入式启动忽略守护进程监听器的密码和 UI 设置。裸 TUN 读取线程意外退出时，引擎报告 `failed` 并撤销套接字保护。停止隧道仍会等待该线程退出并返回其错误。
+
 `honk-netstack` 是 sans-I/O IPv4/IPv6 TCP/UDP 栈。`Mode::Endpoint` 仍是 WireGuard 默认客户端行为；`Mode::Transparent` 提供被动 TCP、无状态 UDP、有界重组和 ICMP。core packet 嵌入及显式配置的 [XDP](./datapath.md#full-xdp-启动)/[TUN Endpoint](./datapath.md#linux-tun-endpoint) 使用它，Stack API 本身不授予抓包权威。除非另有说明，本页描述未改变的 Endpoint 行为。与其他用户态子系统一样，代码主要由 AI 编写，仍须维护者审查。
 
 出站侧的行为（注册表、流、失败归因）在下文从栈的角度概述，规范见[出站设计](./outbound.md#wireguard-隧道)。节点字段和分享链接见[节点参考](../reference/nodes.md)。

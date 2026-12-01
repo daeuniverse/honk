@@ -332,7 +332,9 @@ async fn join_retirement_owner<T: Default>(
     result.map_err(anyhow::Error::from)
 }
 
-async fn abort_and_join(task: &mut Option<tokio::task::JoinHandle<()>>) -> anyhow::Result<()> {
+pub(super) async fn abort_and_join(
+    task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> anyhow::Result<()> {
     if let Some(handle) = task.as_ref() {
         handle.abort();
     }

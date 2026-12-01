@@ -42,6 +42,11 @@ impl Background {
         let shutdown = plane.finish_embedded().await;
         maintenance.and(shutdown)
     }
+
+    pub(crate) async fn abort_without_plane(mut self) -> anyhow::Result<()> {
+        let health = lifecycle::abort_and_join(&mut self.health).await;
+        health.and(self.maintenance.abort_and_join().await)
+    }
 }
 
 pub(crate) struct Standby {
@@ -118,15 +123,15 @@ impl ControlPlane {
                 let _ = reply.send(());
             }
             Command::Flush(reply) => {
-                self.connection_pool.clear();
-                let dns = self.dns_service().invalidate_for_network_change().await;
                 let out =
                     honk_outbound::runtime::OutboundRuntimeRegistry::invalidate_network_state(
                         &self.runtime_registry,
                     )
                     .await;
+                self.connection_pool.clear();
+                let dns = self.dns_service().invalidate_for_network_change().await;
                 self.alive_set.notify_network_change();
-                let _ = reply.send(dns.and(out));
+                let _ = reply.send(out.and(dns));
             }
         }
     }

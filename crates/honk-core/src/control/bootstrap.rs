@@ -87,10 +87,12 @@ impl ControlPlane {
             dns_socket_budget.limit() <= resource_budget.dns_sockets,
             "DNS socket admission exceeds its descriptor partition"
         );
-        honk_outbound::util::init_dae_socket_mark(
-            config.global.effective_so_mark(),
-            !host.embedded() && config.required_socket_mark().is_some(),
-        )?;
+        if !host.embedded() {
+            honk_outbound::util::init_dae_socket_mark(
+                config.global.effective_so_mark(),
+                config.required_socket_mark().is_some(),
+            )?;
+        }
         let (tx, rx) = mpsc::channel(256);
         let effective_log_file = crate::resolved_log_file_path(&config, None);
 

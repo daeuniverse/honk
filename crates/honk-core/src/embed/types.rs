@@ -18,11 +18,10 @@ pub struct ThreadHooks {
 pub(crate) struct ThreadExit<'a>(&'a ThreadHooks);
 impl ThreadHooks {
     pub(crate) fn enter(&self) -> ThreadExit<'_> {
-        let guard = ThreadExit(self);
         if let Some(f) = &self.on_start {
             f();
         }
-        guard
+        ThreadExit(self)
     }
 }
 impl Drop for ThreadExit<'_> {
