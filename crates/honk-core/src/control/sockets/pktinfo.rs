@@ -59,7 +59,7 @@ pub(super) fn sendmsg_with_src(
                 (*pktinfo).ipi6_addr = libc::in6_addr {
                     s6_addr: ip.octets(),
                 };
-                (*pktinfo).ipi6_ifindex = src_ifindex;
+                (*pktinfo).ipi6_ifindex = src_ifindex as _;
             }
         }
         let n = libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT);

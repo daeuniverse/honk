@@ -104,19 +104,35 @@ pub(crate) struct Client {
     tls: Option<TlsConnector>,
 }
 
+#[cfg(any(test, target_os = "android"))]
+fn android_download_roots() -> Result<rustls::RootCertStore, rustls::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .reserve_exact(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        roots.add(der.clone())?;
+    }
+    Ok(roots)
+}
+
 impl Client {
     /// Fallible where `reqwest::Client::new` panics: a TLS setup failure must
     /// fail the download, not the task running it.
     pub(crate) fn new() -> anyhow::Result<Self> {
+        #[cfg(not(target_os = "android"))]
         use rustls_platform_verifier::BuilderVerifierExt;
 
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
             .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_platform_verifier()?
-            .with_no_client_auth();
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?;
+        #[cfg(not(target_os = "android"))]
+        let builder = builder.with_platform_verifier()?;
+        #[cfg(target_os = "android")]
+        let builder = builder.with_root_certificates(android_download_roots()?);
+        let mut config = builder.with_no_client_auth();
         config.alpn_protocols.push(b"http/1.1".to_vec());
         Ok(Self {
             tls: Some(TlsConnector::from(Arc::new(config))),

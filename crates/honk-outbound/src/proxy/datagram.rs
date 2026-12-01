@@ -40,7 +40,7 @@ pub(super) fn send<'a, const N: usize>(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 len as _,
-                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                (libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) as _,
             )
         };
         return match n {
@@ -93,7 +93,7 @@ pub(super) fn receive(
                 socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 len as _,
-                libc::MSG_DONTWAIT,
+                libc::MSG_DONTWAIT as _,
                 std::ptr::null_mut(),
             )
         };

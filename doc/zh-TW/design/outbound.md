@@ -385,8 +385,8 @@ idle maintenance 負責，沒有新增協定 janitor，也不產生逐包 teleme
 給 bootstrap 或代理 carrier。WAN egress 識別這兩類標記。只有在沒有正式 datapath
 的非特權 `EPERM` 環境裡，mark 應用才是 best-effort；其他錯誤都會向上傳播。
 
-訂閱和直連 UI 下載也走同樣的帶 mark TCP 撥號，之後用 Hyper HTTP/1 處理幀，並沿用
-既有的 rustls/platform-verifier TLS 策略。掛接 eBPF 之前的首次訂閱抓取也一樣。
+訂閱與直連 UI 下載使用帶 mark 的 TCP 撥號和 Hyper HTTP/1，包括掛載 eBPF 前的首次擷取。
+下載 TLS 在 Android 上使用內建的 Mozilla 根憑證，不需初始化 JNI；其他平台仍使用平台驗證器。
 TLS 初始化失敗會返回下載錯誤，不會 panic。訂閱 URL 裡的認證資訊會轉成標記為敏感的
 Basic Authorization header；顯式設定的 Authorization 優先。同源重新導向保留認證資
 訊；host、埠或 scheme 一旦變化，認證資訊就永久移除，即使之後又跳回原始源也不會

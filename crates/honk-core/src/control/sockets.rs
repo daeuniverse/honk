@@ -1093,9 +1093,13 @@ fn packet_info_from_cmsg(
         }
         let pktinfo =
             unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<libc::in6_pktinfo>()) };
+        #[cfg(target_os = "android")]
+        let ifindex = u32::try_from(pktinfo.ipi6_ifindex).ok()?;
+        #[cfg(not(target_os = "android"))]
+        let ifindex = pktinfo.ipi6_ifindex;
         return Some((
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)),
-            pktinfo.ipi6_ifindex,
+            ifindex,
         ));
     }
     None

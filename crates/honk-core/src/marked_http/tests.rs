@@ -1,5 +1,16 @@
 use std::time::Duration;
 
+#[test]
+fn android_download_roots_match_the_published_trust_anchors() {
+    let roots = super::android_download_roots().unwrap();
+    let expected = webpki_roots::TLS_SERVER_ROOTS;
+    assert_eq!(roots.len(), expected.len());
+    for anchor in expected {
+        assert!(roots.roots.iter().any(|root| root.subject == anchor.subject
+            && root.subject_public_key_info == anchor.subject_public_key_info));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root and an isolated network namespace"]

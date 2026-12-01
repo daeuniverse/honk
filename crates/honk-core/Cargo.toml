@@ -57,7 +57,6 @@ reqwest.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tokio-rustls.workspace = true
-rustls-platform-verifier.workspace = true
 socket2.workspace = true
 bytes.workspace = true
 pin-project-lite.workspace = true
@@ -114,6 +113,12 @@ flate2 = { workspace = true, optional = true }
 # External UI auto-download (clash-api)
 zip = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier.workspace = true
+
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 crossbeam-utils = "0.8.23"
 
@@ -166,6 +171,7 @@ tokio-tungstenite.workspace = true
 rcgen.workspace = true
 tokio-boring.workspace = true
 rustls-pemfile.workspace = true
+webpki-root-certs.workspace = true
 webpki-roots.workspace = true
 brotli.workspace = true
 criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }

@@ -37,7 +37,7 @@ pub(in crate::control::udp_endpoint) fn send(
             socket.as_raw_fd(),
             msgs.as_mut_ptr(),
             payloads.len() as _,
-            libc::MSG_DONTWAIT,
+            libc::MSG_DONTWAIT as _,
         )
     };
     if n < 0 {
@@ -94,7 +94,7 @@ pub(in crate::control::udp_endpoint) fn receive(
             socket.as_raw_fd(),
             msgs.as_mut_ptr(),
             buffers.len() as _,
-            libc::MSG_DONTWAIT,
+            libc::MSG_DONTWAIT as _,
             std::ptr::null_mut(),
         )
     };

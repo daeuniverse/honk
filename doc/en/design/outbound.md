@@ -429,9 +429,10 @@ management listeners also set/read back the exact mark before bind/listen, so
 accepted children and remote replies use the bypass route from the handshake.
 
 Subscription and direct UI downloads use the same marked TCP dialer before Hyper
-HTTP/1 framing and the existing rustls/platform-verifier TLS policy. This
-includes the first subscription fetch before eBPF attachment. TLS setup failures
-return download errors rather than panicking. Subscription URL credentials
+HTTP/1 framing, including the first subscription fetch before eBPF attachment.
+Download TLS uses the platform verifier except on Android, where it uses the
+bundled Mozilla roots without JNI initialization. TLS setup failures return
+download errors rather than panicking. Subscription URL credentials
 become sensitive Basic Authorization headers unless explicitly overridden. They
 survive same-origin redirects but are permanently removed on a host, port, or
 scheme change, even if a later hop returns to the original origin. Redirect

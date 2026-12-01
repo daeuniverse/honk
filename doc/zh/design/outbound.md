@@ -393,8 +393,8 @@ download socket 通过共享 setter 保持 required。其他后端使用 `requir
 在 bind/listen 前设置并回读精确 mark，让 accepted child 与远端回复从握手时起
 就经旁路路由。
 
-订阅和直连 UI 下载也走同样的带 mark TCP 拨号，之后用 Hyper HTTP/1 处理帧，并沿用
-既有的 rustls/platform-verifier TLS 策略。挂接 eBPF 之前的首次订阅抓取也一样。
+订阅和直连 UI 下载使用带 mark 的 TCP 拨号和 Hyper HTTP/1，包括挂接 eBPF 前的首次抓取。
+下载 TLS 在 Android 上使用内置 Mozilla 根证书，无需 JNI 初始化；其他平台仍使用平台验证器。
 TLS 初始化失败会返回下载错误，不会 panic。订阅 URL 里的凭据会转成标记为敏感的
 Basic Authorization header；显式配置的 Authorization 优先。同源重定向保留认证信
 息；host、端口或 scheme 一旦变化，认证信息就永久移除，即使之后又跳回原始源也不会
