@@ -4,6 +4,8 @@ use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 
+mod vnet_scatter;
+
 fn pair() -> (OwnedFd, UnixStream) {
     let (a, b) = socketpair(
         AddressFamily::Unix,

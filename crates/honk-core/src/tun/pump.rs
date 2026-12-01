@@ -753,6 +753,69 @@ pub(super) fn write_packet(
     unsafe { write_vectors(fd, &[io_vector(header), io_vector(packet)]) }
 }
 
+#[cfg(test)]
+thread_local! { static TCP_SCATTER_HEADERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn scatter_vnet_header(hdr: &[u8], len: usize, tx: Transmit) -> io::Result<[u8; VNET_BYTES]> {
+    let reference = || vnet_header_iov(hdr, len, tx);
+    // Queued records arrive whole; a TCP ring loan has a flow owner and separate payload.
+    if tx.flow.is_none() || hdr.len() >= len {
+        return reference();
+    }
+    let (start, tso_type) = match hdr.first().map(|b| b >> 4) {
+        Some(4) if hdr.get(9) == Some(&wire::PROTO_TCP) && hdr[6] & !0x40 == 0 && hdr[7] == 0 => {
+            let ihl = usize::from(hdr[0] & 15) * 4;
+            if ihl < wire::ipv4::HEADER_LEN
+                || hdr
+                    .get(..ihl)
+                    .is_none_or(|ip| wire::checksum::checksum(ip) != 0)
+            {
+                return Err(invalid_transmit());
+            }
+            (ihl, 1)
+        }
+        Some(6) if hdr.get(6) == Some(&wire::PROTO_TCP) => (wire::ipv6::HEADER_LEN, 4),
+        _ => return reference(),
+    };
+    if len != tx.len || !exact_record_len(hdr, len) {
+        return Err(invalid_transmit());
+    }
+    let tcp_len = usize::from(*hdr.get(start + 12).ok_or_else(invalid_transmit)? >> 4) * 4;
+    if tcp_len < 20 || start + tcp_len > hdr.len() {
+        return Err(invalid_transmit());
+    }
+    if start + tcp_len != hdr.len() {
+        return reference();
+    }
+
+    let mut vnet = [0; VNET_BYTES];
+    if let TxCsum::Partial { start: at, offset } = tx.csum {
+        if usize::from(at) != start || offset != 16 {
+            return Err(invalid_transmit());
+        }
+        vnet[0] = 1;
+        vnet[6..8].copy_from_slice(&at.to_le_bytes());
+        vnet[8..10].copy_from_slice(&offset.to_le_bytes());
+    }
+    if let Some(gso) = tx.gso {
+        if gso.kind != GsoKind::Tcp
+            || tx.csum == TxCsum::Full
+            || usize::from(gso.hdr_len) != hdr.len()
+            || gso.size == 0
+            || usize::from(gso.size) >= len - hdr.len()
+        {
+            return Err(invalid_transmit());
+        }
+        vnet[1] = tso_type;
+        vnet[2..4].copy_from_slice(&gso.hdr_len.to_le_bytes());
+        vnet[4..6].copy_from_slice(&gso.size.to_le_bytes());
+    }
+    debug_assert_eq!(vnet, reference().expect("validated TCP scatter header"));
+    #[cfg(test)]
+    TCP_SCATTER_HEADERS.set(TCP_SCATTER_HEADERS.get() + 1);
+    Ok(vnet)
+}
+
 pub(super) fn write_packet_iov<const VNET: bool>(
     fd: RawFd,
     header: &[u8],
@@ -777,7 +840,7 @@ pub(super) fn write_packet_iov<const VNET: bool>(
     }
     let vnet;
     if VNET {
-        vnet = vnet_header_iov(header, len, transmit)?;
+        vnet = scatter_vnet_header(header, len, transmit)?;
         buffers[0] = io_vector(&vnet);
     } else if transmit.csum != TxCsum::Full
         || transmit.gso.is_some()
