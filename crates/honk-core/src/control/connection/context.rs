@@ -32,6 +32,8 @@ impl ControlPlaneHandle {
 #[derive(Clone)]
 pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) config: Arc<RwLock<Arc<Config>>>,
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) buffered_tun_scope: Option<honk_datapath::ScopeId>,
     pub(in crate::control) diagnostics: crate::config_diagnostics::SharedDiagnostics,
     pub(in crate::control) native: Option<Arc<crate::observe::Observation>>,
     pub(in crate::control) router: Arc<RwLock<Router>>,

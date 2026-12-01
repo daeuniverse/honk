@@ -291,6 +291,7 @@ impl TcpFlow {
         prefix: SniffPrefix,
         close: Option<&Arc<CloseSignal>>,
         #[cfg(target_os = "linux")] worker: Option<WorkerRemote<'_>>,
+        #[cfg(target_os = "linux")] buffered_tun: bool,
         #[cfg(feature = "native-api")] observer: Option<&FlowObserver>,
     ) -> Option<(Self, RelayCompletion)> {
         #[cfg(target_os = "linux")]
@@ -372,6 +373,17 @@ impl TcpFlow {
                 return early;
             }
             drop(prefix);
+            #[cfg(target_os = "linux")]
+            if buffered_tun && let Self::Packet(flow) = &mut self {
+                let relay = relay::relay_plain_proxy(
+                    &mut flow.stream,
+                    proxy,
+                    client,
+                    destination,
+                    progress,
+                );
+                return relay_until_close(close, relay).await;
+            }
             relay_until_close(close, self.relay(proxy, client, destination, progress)).await
         };
         #[cfg(feature = "native-api")]

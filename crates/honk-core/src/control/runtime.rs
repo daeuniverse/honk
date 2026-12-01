@@ -513,6 +513,8 @@ impl ControlPlane {
         self.connection_tracker.enable();
         ControlPlaneHandle {
             config: self.config.clone(),
+            #[cfg(target_os = "linux")]
+            buffered_tun_scope: None,
             diagnostics: self.diagnostics.clone(),
             native: self.native.clone(),
             router: self.router.clone(),

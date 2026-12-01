@@ -70,3 +70,4 @@ Added
 - Relay eligible single-hop built-in SOCKS5 TCP connections on their packet queue after CONNECT, preserving the original socket on capacity refusal and replenishing hot targets only after successful retirement.
 - Serve the first staged Shadowsocks record in place and move its incomplete tail only after the plaintext drains.
 - Compute the cumulative ACK RTT once per ACK instead of once per eligible TCP segment.
+- Relay authenticated Shadowsocks downlink slices directly to plain standalone TUN and legacy TC clients without a second download buffer.

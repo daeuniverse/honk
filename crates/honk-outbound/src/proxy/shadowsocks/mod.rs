@@ -48,8 +48,9 @@ use super::addr;
 use super::datagram as wire;
 use super::packet::send_with_admission_check;
 use super::{
-    AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport,
-    ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
+    AsyncReadWrite, BufferedDuplex, MultiTargetTransport, PacketOutbound, PacketTransport,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, RuntimeOwnedIo, SharedSourceOutbound,
+    TcpOutbound, TunnelDialOptions,
 };
 use aead2022::{Ss2022Method, Ss2022UdpSession};
 
@@ -326,6 +327,22 @@ impl fmt::Debug for AeadCipher {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShadowsocksHandler;
 
+type OwnerSlot = Option<Box<dyn Send + Unpin>>;
+type BufferedSs<T> = RuntimeOwnedIo<stream::SsStream<T>, OwnerSlot>;
+
+pub(super) fn buffered_parts(
+    io: &mut dyn AsyncReadWrite,
+) -> Option<(&mut dyn BufferedDuplex, &mut OwnerSlot)> {
+    let any = io.as_any_mut()?;
+    if any.is::<BufferedSs<TcpStream>>() {
+        let io = any.downcast_mut::<BufferedSs<TcpStream>>()?;
+        Some((&mut io.inner, &mut io._owner))
+    } else {
+        let io = any.downcast_mut::<BufferedSs<Box<dyn AsyncReadWrite>>>()?;
+        Some((&mut io.inner, &mut io._owner))
+    }
+}
+
 impl ShadowsocksHandler {
     pub fn new() -> Self {
         Self
@@ -359,9 +376,9 @@ impl ShadowsocksHandler {
         target_domain: Option<&str>,
     ) -> anyhow::Result<ProxyStream> {
         let prologue = async {
-            let stream: Box<dyn AsyncReadWrite> = if is_2022_method(method) {
+            let stream = if is_2022_method(method) {
                 let method_2022 = Ss2022Method::new(method, password)?;
-                Box::new(aead2022::dial_stream(server, method_2022, header).await?)
+                aead2022::dial_stream(server, method_2022, header).await?
             } else {
                 let conf = CipherConf::for_method(method)?;
                 let master_key = Self::master_key(password, conf.key_len);
@@ -388,14 +405,11 @@ impl ShadowsocksHandler {
                     master_key,
                     method: method.to_string(),
                 };
-                Box::new(stream::SsStream::new_legacy(
-                    server,
-                    send_cipher,
-                    send_nonce,
-                    prologue,
-                ))
+                stream::SsStream::new_legacy(server, send_cipher, send_nonce, prologue)
             };
-            anyhow::Ok(stream)
+            anyhow::Ok(
+                Box::new(RuntimeOwnedIo::new(stream, OwnerSlot::None)) as Box<dyn AsyncReadWrite>
+            )
         };
         let stream =
             crate::runtime::flow_observation::request_write(std::pin::pin!(prologue)).await?;

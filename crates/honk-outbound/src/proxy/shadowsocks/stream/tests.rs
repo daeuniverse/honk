@@ -9,6 +9,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const METHOD: &str = "aes-128-gcm";
 const PASSWORD: &str = "test-password";
 
+thread_local! {
+    pub(super) static STAGING_TO_CALLER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn ciphers(master: &[u8], c2s_salt: &[u8], s2c_salt: &[u8]) -> (AeadCipher, AeadCipher) {
     let conf = CipherConf::for_method(METHOD).unwrap();
     let mut c2s_subkey = vec![0u8; conf.key_len];
@@ -139,6 +143,115 @@ async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
         assert_eq!(received, next);
         assert_eq!(stream.recv_nonce, nonce);
     }
+}
+
+#[tokio::test]
+async fn fill_buf_drains_without_copy() {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncBufReadExt;
+
+    let method = crate::proxy::shadowsocks::aead2022::Ss2022Method::new(
+        "2022-blake3-aes-128-gcm",
+        "AAAAAAAAAAAAAAAAAAAAAA==",
+    )
+    .unwrap();
+    let cipher = || method.aead(&method.session_subkey(&[7; 16])).unwrap();
+    let first: Vec<_> = (0..65535).map(|i| (i % 251) as u8).collect();
+    let second = vec![0x6d; 9000];
+    let mut nonce = [0; 12];
+    let mut wire = Vec::new();
+    record(&cipher(), &mut nonce, &first, &mut wire);
+    record(&cipher(), &mut nonce, &second, &mut wire);
+    for (mode, expected_copies) in [("read", 65535), ("buffered", 0), ("interleaved", 9)] {
+        let (mut stream, mut peer) = wire_stream(cipher());
+        peer.write_all(&wire[..RECV_BUF_CAP]).await.unwrap();
+        let mut plain = vec![0; first.len()];
+        STAGING_TO_CALLER.set(0);
+        if mode == "read" {
+            stream.read_exact(&mut plain[..1]).await.unwrap();
+            stream.read_exact(&mut plain[1..]).await.unwrap();
+        } else {
+            let mut pos = 0;
+            for step in [0, 1, 17] {
+                let slice = stream.fill_buf().await.unwrap();
+                assert_eq!(slice, &first[pos..]);
+                plain[pos..pos + step].copy_from_slice(&slice[..step]);
+                Pin::new(&mut stream).consume(step);
+                pos += step;
+            }
+            if mode == "interleaved" {
+                stream.read_exact(&mut plain[pos..pos + 9]).await.unwrap();
+                pos += 9;
+            }
+            let rest = stream.fill_buf().await.unwrap();
+            plain[pos..].copy_from_slice(rest);
+            let n = rest.len();
+            Pin::new(&mut stream).consume(n);
+        }
+        assert_eq!(plain, first);
+        let digest = Sha256::digest(&plain);
+        assert_eq!(digest, Sha256::digest(&first));
+        let copies = STAGING_TO_CALLER.get();
+        assert_eq!(
+            (
+                stream.carry_start,
+                stream.carry,
+                stream.recv_pending_len,
+                stream.recv_nonce[0]
+            ),
+            (0, 8159, Some(9000), 3)
+        );
+        eprintln!(
+            "A2_CODEC mode={mode} copied={copies} tail={} nonce={} digest={:02x?}",
+            stream.carry,
+            stream.recv_nonce[0],
+            digest.as_slice()
+        );
+        assert_eq!(copies, expected_copies, "staging-to-caller copy bytes");
+        peer.write_all(&wire[RECV_BUF_CAP..]).await.unwrap();
+        drop(peer);
+        assert_eq!(stream.fill_buf().await.unwrap(), second);
+        Pin::new(&mut stream).consume(second.len());
+        assert!(stream.fill_buf().await.unwrap().is_empty());
+        assert_eq!(stream.recv_nonce, nonce);
+    }
+}
+
+#[tokio::test]
+async fn buffered_owners_outlive_the_erased_socket_in_attachment_order() {
+    use crate::proxy::{ProxyStream, RuntimeOwnedIo};
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    struct Owner(u8, UnixStream, Arc<Mutex<Vec<(u8, bool)>>>);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let closed = matches!(self.1.read(&mut [0]), Ok(0));
+            self.2.lock().unwrap().push((self.0, closed));
+        }
+    }
+    let (socket, peer) = UnixStream::pair().unwrap();
+    socket.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let carrier: Box<dyn AsyncReadWrite> =
+        Box::new(tokio::net::UnixStream::from_std(socket).unwrap());
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let codec = SsStream::new(carrier, cipher(), vec![0; 12], cipher(), vec![0; 12]);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut proxy = ProxyStream {
+        stream: Box::new(RuntimeOwnedIo::new(codec, super::super::OwnerSlot::None)),
+        target_addr: "127.0.0.1:80".parse().unwrap(),
+        target_domain: None,
+    }
+    .with_owner(Owner(1, peer.try_clone().unwrap(), observed.clone()))
+    .with_owner(Owner(2, peer, observed.clone()));
+    assert!(proxy.buffered_duplex_mut().is_some());
+    let (reader, writer) = tokio::io::split(proxy.stream);
+    drop(writer);
+    assert!(observed.lock().unwrap().is_empty());
+    drop(reader);
+    assert_eq!(*observed.lock().unwrap(), [(1, true), (2, true)]);
 }
 
 #[tokio::test]

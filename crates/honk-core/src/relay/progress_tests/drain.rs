@@ -90,6 +90,31 @@ async fn copy_to(
     }
 }
 
+async fn monitored<C, P>(
+    buffered: bool,
+    client: C,
+    proxy: P,
+    addr: SocketAddr,
+    progress: RelayProgress,
+) -> anyhow::Result<RelayStats>
+where
+    C: AsyncRead + AsyncWrite + Send + Unpin,
+    P: AsyncRead + AsyncWrite + Send + Unpin,
+{
+    if buffered {
+        relay_buffered(
+            client,
+            &mut tokio::io::BufReader::new(proxy),
+            addr,
+            addr,
+            &progress,
+        )
+        .await
+    } else {
+        splice::relay_auto(client, proxy, addr, addr, Some(progress)).await
+    }
+}
+
 // Keep polling the relay while time advances so each idle sample can run.
 async fn assert_pending_for(
     relay: Pin<&mut impl Future<Output = anyhow::Result<RelayStats>>>,
@@ -107,7 +132,9 @@ async fn first_eof_bounds_final_flush_and_shutdown_in_both_directions() {
     const REVERSE: &[u8] = b"reply";
     const REVERSE_CAPACITY: usize = 3;
 
-    for client_destination in [false, true] {
+    for (client_destination, buffered) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         for point in [FinalOp::Flush, FinalOp::Shutdown] {
             for released in [true, false] {
                 let (mut sender, source) = tokio::io::duplex(REVERSE_CAPACITY);
@@ -123,7 +150,18 @@ async fn first_eof_bounds_final_flush_and_shutdown_in_both_directions() {
                     Ok(())
                 });
                 let start = Instant::now();
-                let relay = copy_to(source, destination, client_destination);
+                let relay = async {
+                    if !buffered {
+                        return copy_to(source, destination, client_destination).await;
+                    }
+                    let addr = "127.0.0.1:80".parse().unwrap();
+                    let progress = CopyCounters::new((0, 0)).progress;
+                    if client_destination {
+                        monitored(true, destination, source, addr, progress).await
+                    } else {
+                        monitored(true, source, destination, addr, progress).await
+                    }
+                };
                 tokio::pin!(relay);
                 assert_pending_for(relay.as_mut(), WINDOW / 2).await;
 
@@ -252,7 +290,7 @@ fn directional_counts(upload: bool, survivor: u64, reverse: u64) -> (u64, u64) {
 #[tokio::test(start_paused = true)]
 async fn idle_before_eof_stays_open_and_accepted_short_writes_renew_the_drain() {
     const PAYLOAD: &[u8] = b"active";
-    for upload in [true, false] {
+    for (upload, buffered) in [(true, false), (false, false), (true, true), (false, true)] {
         let (mut receiver, destination) = tokio::io::duplex(1);
         let (source, mut sender) = tokio::io::duplex(64);
         let (client, proxy) = if upload {
@@ -263,7 +301,7 @@ async fn idle_before_eof_stays_open_and_accepted_short_writes_renew_the_drain() 
         let addr = "127.0.0.1:80".parse().unwrap();
         let counters = CopyCounters::new((0, 0));
         receiver.write_u8(b'!').await.unwrap();
-        let relay = splice::relay_auto(client, proxy, addr, addr, Some(counters.progress.clone()));
+        let relay = monitored(buffered, client, proxy, addr, counters.progress.clone());
         tokio::pin!(relay);
         assert_pending_for(relay.as_mut(), WINDOW * 2).await;
         assert_eq!(sender.read_u8().now_or_never().unwrap().unwrap(), b'!');
@@ -289,11 +327,15 @@ async fn idle_before_eof_stays_open_and_accepted_short_writes_renew_the_drain() 
 
 #[tokio::test(start_paused = true)]
 async fn a_read_without_a_write_renews_once_and_the_cut_reports_only_accepted_bytes() {
-    for (upload, read_delay) in [
-        (true, WINDOW * 3 / 4),
-        (false, WINDOW * 3 / 4),
-        (true, WINDOW * 2),
-        (false, WINDOW * 2),
+    for (upload, read_delay, buffered) in [
+        (true, WINDOW * 3 / 4, false),
+        (false, WINDOW * 3 / 4, false),
+        (true, WINDOW * 2, false),
+        (false, WINDOW * 2, false),
+        (true, WINDOW * 3 / 4, true),
+        (false, WINDOW * 3 / 4, true),
+        (true, WINDOW * 2, true),
+        (false, WINDOW * 2, true),
     ] {
         let (mut receiver, destination) = tokio::io::duplex(3);
         let (source, mut sender) = tokio::io::duplex(64);
@@ -305,7 +347,7 @@ async fn a_read_without_a_write_renews_once_and_the_cut_reports_only_accepted_by
         let addr = "127.0.0.1:80".parse().unwrap();
         let counters = CopyCounters::new(directional_counts(upload, 17, 0));
         sender.write_all(b"123").await.unwrap();
-        let relay = splice::relay_auto(client, proxy, addr, addr, Some(counters.progress.clone()));
+        let relay = monitored(buffered, client, proxy, addr, counters.progress.clone());
         tokio::pin!(relay);
         assert!(futures::poll!(relay.as_mut()).is_pending());
         let accepted = directional_counts(upload, 20, 0);

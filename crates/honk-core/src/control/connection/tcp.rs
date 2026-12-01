@@ -1324,6 +1324,10 @@ impl ControlPlaneHandle {
                 let remote = worker
                     .filter(|_| flow.local().is_some())
                     .map(|worker| worker.remote(score_reporter.as_ref(), direct_fallback));
+                #[cfg(target_os = "linux")]
+                let buffered_tun = auxiliary.is_none()
+                    && !flow.is_local()
+                    && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope);
                 let Some((flow, relay_result)) = flow
                     .relay_owned(
                         direct,
@@ -1335,6 +1339,8 @@ impl ControlPlaneHandle {
                         close_signal.as_ref(),
                         #[cfg(target_os = "linux")]
                         remote,
+                        #[cfg(target_os = "linux")]
+                        buffered_tun,
                         #[cfg(feature = "native-api")]
                         winner_observer.as_ref(),
                     )

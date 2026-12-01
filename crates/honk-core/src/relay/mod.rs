@@ -27,19 +27,17 @@ pub(crate) mod remote_memory_tests;
 
 use self::drain::{CopyProgress, drain_idle};
 use futures::FutureExt;
-#[cfg(packet_datapath)]
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(packet_datapath)]
 use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
 };
 #[cfg(packet_datapath)]
-use tokio::io::{AsyncBufRead, ReadBuf};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::ReadBuf;
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -76,14 +74,7 @@ pub async fn relay_proxy(
         }
         Err(proxy) => proxy,
     };
-    splice::relay_auto(
-        client,
-        proxy.stream,
-        client_addr,
-        target_addr,
-        Some(progress),
-    )
-    .await
+    relay_plain_proxy(client, proxy, client_addr, target_addr, progress).await
 }
 
 /// Check whether a connection error is ignorable (normal connection closure).
@@ -427,6 +418,11 @@ where
     wr.flush().await.map_err(write_error)?;
     {
         let mut buffer = vec![0; RELAY_BUF_MIN];
+        #[cfg(test)]
+        if !upload {
+            progress_tests::DOWNLINK_COPY_ALLOCS
+                .set(progress_tests::DOWNLINK_COPY_ALLOCS.get() + 1);
+        }
         let mut idle_shrink: Option<IdleShrink> = None;
         let mut n = 0;
         loop {
@@ -477,6 +473,11 @@ where
             }
             if read == buffer.len() && read < RELAY_BUF_SIZE {
                 buffer = vec![0; RELAY_BUF_SIZE];
+                #[cfg(test)]
+                if !upload {
+                    progress_tests::DOWNLINK_COPY_ALLOCS
+                        .set(progress_tests::DOWNLINK_COPY_ALLOCS.get() + 1);
+                }
             }
         }
     }
@@ -576,6 +577,120 @@ where
     relay_outcome(result, start, client_addr, target_addr)
 }
 
+pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
+    client: C,
+    mut proxy: honk_outbound::ProxyStream,
+    client_addr: SocketAddr,
+    target_addr: SocketAddr,
+    progress: RelayProgress,
+) -> anyhow::Result<RelayStats> {
+    if let Some(buffered) = proxy.buffered_duplex_mut() {
+        relay_buffered(client, buffered, client_addr, target_addr, &progress).await
+    } else {
+        splice::relay_auto(
+            client,
+            proxy.stream,
+            client_addr,
+            target_addr,
+            Some(progress),
+        )
+        .await
+    }
+}
+
+async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
+    mut client: C,
+    proxy: &mut dyn honk_outbound::proxy::BufferedDuplex,
+    client_addr: SocketAddr,
+    target_addr: SocketAddr,
+    progress: &RelayProgress,
+) -> anyhow::Result<RelayStats> {
+    let start = tokio::time::Instant::now();
+    let proxy = Mutex::new(proxy);
+    let result = {
+        let (cr, mut cw) = tokio::io::split(&mut client);
+        let (mut cr, mut pw) = relay_io_pair(cr, ProxyWrite(&proxy), progress);
+        let (up, down) = (CopyProgress::default(), CopyProgress::default());
+        let eof = tokio::sync::Notify::new();
+        let upload = copy_way(&mut cr, &mut pw, &up, &eof, true, None, (|| {}, |_| {}));
+        let download = buffered_download(&proxy, &mut cw, &down, &eof, progress);
+        join_copy(upload, download, &up, &down, &eof, None, || 0).await
+    };
+    let _ = client.shutdown().now_or_never();
+    let _ = proxy.into_inner().shutdown().now_or_never();
+    relay_outcome(
+        result.map(|(bytes, _)| bytes),
+        start,
+        client_addr,
+        target_addr,
+    )
+}
+
+async fn buffered_download<W: AsyncWrite + Unpin>(
+    proxy: &Mutex<&mut dyn honk_outbound::proxy::BufferedDuplex>,
+    cw: &mut W,
+    down: &CopyProgress,
+    eof: &tokio::sync::Notify,
+    live: &RelayProgress,
+) -> Result<(), RelayError> {
+    let client_err = |e| RelayError::new(e, true);
+    let mut first = live.first_response.as_deref();
+    let (mut written, mut seen_read) = (0u64, 0u64);
+    cw.flush().await.map_err(client_err)?;
+    loop {
+        let n = std::future::poll_fn(|cx| {
+            loop {
+                let mut p = proxy.lock();
+                let buf = match Pin::new(&mut **p).poll_fill_buf(cx) {
+                    Poll::Pending => {
+                        drop(p);
+                        ready!(Pin::new(&mut *cw).poll_flush(cx)).map_err(client_err)?;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(r) => r.map_err(|e| RelayError::new(e, false))?,
+                };
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
+                let delta = (written + buf.len() as u64).saturating_sub(seen_read);
+                if delta != 0 {
+                    seen_read += delta;
+                    down.read.store(seen_read, Ordering::Relaxed);
+                    live.download.fetch_add(delta, Ordering::Relaxed);
+                    if let Some(outbound) = &live.outbound {
+                        outbound.rx_bytes.fetch_add(delta, Ordering::Relaxed);
+                    }
+                    if let Some(notify) = first.take() {
+                        // Observation may call user code. Reborrow the same unconsumed slice afterward.
+                        drop(p);
+                        notify();
+                        continue;
+                    }
+                }
+                let n = ready!(Pin::new(&mut *cw).poll_write(cx, buf)).map_err(client_err)?;
+                if n == 0 {
+                    return Poll::Ready(Err(client_err(io::ErrorKind::WriteZero.into())));
+                }
+                Pin::new(&mut **p).consume(n);
+                return Poll::Ready(Ok(n));
+            }
+        })
+        .await?;
+        if n == 0 {
+            eof.notify_one();
+            break;
+        }
+        if let Some(notify) = &live.on_transfer {
+            notify(0, n as u64);
+        }
+        written += n as u64;
+        down.written.store(written, Ordering::Relaxed);
+        tokio::task::consume_budget().await;
+    }
+    cw.flush().await.map_err(client_err)?;
+    cw.shutdown().await.map_err(client_err)
+}
+
 #[cfg(packet_datapath)]
 #[derive(Debug, thiserror::Error)]
 #[error("packet relay drain stalled")]
@@ -596,10 +711,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyRead<'_, S> {
     }
 }
 
-#[cfg(packet_datapath)]
 struct ProxyWrite<'a, S>(&'a Mutex<S>);
 
-#[cfg(packet_datapath)]
 impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyWrite<'_, S> {
     fn poll_write(
         self: Pin<&mut Self>,

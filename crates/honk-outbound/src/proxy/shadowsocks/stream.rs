@@ -1,17 +1,15 @@
-//! Shadowsocks TCP stream as an inline codec: `AsyncRead`/`AsyncWrite`
-//! implemented directly over the carrier without a relay task or duplex bridge.
-//! The control plane's `copy_bidirectional` drives
-//! encryption/decryption in the caller's task, removing two task hops and
-//! two copies per byte from the old `shadowsocks_relay` data path (single
-//! core saturated ~1.15Gbps → target dae's 1.5Gbps+).
+//! Inline Shadowsocks TCP codec. Buffered readers borrow authenticated staging bytes; ordinary
+//! readers can decrypt directly into their caller’s buffer.
 
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use crate::proxy::AsyncReadWrite;
 use crate::transport_quality::tcp::TcpPressure;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{
+    AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf,
+};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -235,6 +233,117 @@ impl<T: SsTransport> std::fmt::Debug for SsStream<T> {
     }
 }
 
+impl<T: SsTransport> SsStream<T> {
+    fn poll_prologue(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(fut) = self.recv_prologue.as_mut() {
+            let (read_half, cipher, nonce, first) = ready!(fut.as_mut().poll(cx))?;
+            self.read_half = Some(read_half);
+            self.recv_cipher = Some(cipher);
+            self.recv_nonce = nonce;
+            self.recv_prologue = None;
+            self.prefill_plaintext(&first);
+            if !first.is_empty() {
+                self.peer_authenticated = true;
+                self.observe_pressure();
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_staged(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.plain_start != self.plain_end {
+            return Poll::Ready(Ok(()));
+        }
+        let mut filled = 0usize;
+        let mut eof = false;
+        loop {
+            let end = self.carry + filled;
+            if end >= self.recv_buf.len() {
+                break; // batch full
+            }
+            let read_half = self.read_half.as_mut().expect("prologue completed");
+            let mut read_buf = ReadBuf::new(&mut self.recv_buf[end..]);
+            match Pin::new(read_half).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        eof = true;
+                        break;
+                    }
+                    filled += n;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if filled == 0 {
+                        return Poll::Pending;
+                    }
+                    break;
+                }
+            }
+        }
+        let total = self.carry + filled;
+        let tag_len = self.tag_len();
+        (
+            self.plain_start,
+            self.plain_end,
+            self.carry_start,
+            self.carry,
+        ) = decrypt_batch::<true>(
+            self.recv_cipher.as_ref().expect("prologue completed"),
+            &mut self.recv_nonce,
+            &mut self.recv_pending_len,
+            &mut self.recv_buf[..total],
+            tag_len,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, crate::proxy::NodeFailure(e)))?;
+        #[cfg(test)]
+        if self.carry_start != total - self.carry {
+            super::tests::CARRY_COMPACTION.set(super::tests::CARRY_COMPACTION.get() + self.carry);
+        }
+        if self.plain_start == self.plain_end {
+            self.finish_batch();
+            if eof {
+                return Poll::Ready(if self.carry != 0 || self.recv_pending_len.is_some() {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ss stream closed mid-chunk",
+                    ))
+                } else {
+                    Ok(())
+                });
+            }
+            // A full batch of empty records never polled the carrier to Pending.
+            if total == self.recv_buf.len() {
+                cx.waker().wake_by_ref();
+            }
+            return Poll::Pending;
+        }
+        self.peer_authenticated = true;
+        self.observe_pressure();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: SsTransport> AsyncBufRead for SsStream<T> {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        ready!(this.poll_prologue(cx))?;
+        ready!(this.poll_staged(cx))?;
+        Poll::Ready(Ok(&this.recv_buf[this.plain_start..this.plain_end]))
+    }
+
+    fn consume(self: Pin<&mut Self>, amt: usize) {
+        let this = self.get_mut();
+        assert!(amt <= this.plain_end - this.plain_start);
+        if amt != 0 {
+            this.plain_start += amt;
+            if this.plain_start == this.plain_end {
+                this.finish_batch();
+            }
+        }
+    }
+}
+
 impl<T: SsTransport> AsyncRead for SsStream<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -244,27 +353,7 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        // The response prologue supplies the cipher before payload decryption.
-        if self.recv_prologue.is_some() {
-            let this = self.as_mut().get_mut();
-            let fut = this.recv_prologue.as_mut().expect("checked above");
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok((read_half, cipher, nonce, first_payload))) => {
-                    this.read_half = Some(read_half);
-                    this.recv_cipher = Some(cipher);
-                    this.recv_nonce = nonce;
-                    this.recv_prologue = None;
-                    this.prefill_plaintext(&first_payload);
-                    if !first_payload.is_empty() {
-                        this.peer_authenticated = true;
-                        this.observe_pressure();
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
+        ready!(self.poll_prologue(cx))?;
         if self.plain_start == self.plain_end && self.carry == 0 {
             // Fast path (steady state): read the batch straight into the
             // caller's buffer and decrypt in place — no staging-buffer copy.
@@ -308,89 +397,12 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             }
             // Only empty records or a partial record: advancing zero would mean EOF.
         }
-
-        if self.plain_start == self.plain_end {
-            // No buffered plaintext: pull and decrypt the next batch.
-            // Greedily drain the socket while data is immediately
-            // available — decrypt once per wakeup, not per read call.
-            let this = self.as_mut().get_mut();
-            let mut filled = 0usize;
-            let mut eof = false;
-            loop {
-                let end = this.carry + filled;
-                if end >= this.recv_buf.len() {
-                    break; // batch full
-                }
-                let read_half = this.read_half.as_mut().expect("prologue completed");
-                let mut read_buf = ReadBuf::new(&mut this.recv_buf[end..]);
-                match Pin::new(read_half).poll_read(cx, &mut read_buf) {
-                    Poll::Ready(Ok(())) => {
-                        let n = read_buf.filled().len();
-                        if n == 0 {
-                            eof = true;
-                            break;
-                        }
-                        filled += n;
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        if filled == 0 {
-                            return Poll::Pending;
-                        }
-                        break;
-                    }
-                }
-            }
-            let total = this.carry + filled;
-            let tag_len = this.tag_len();
-            (
-                this.plain_start,
-                this.plain_end,
-                this.carry_start,
-                this.carry,
-            ) = decrypt_batch::<true>(
-                this.recv_cipher.as_ref().expect("prologue completed"),
-                &mut this.recv_nonce,
-                &mut this.recv_pending_len,
-                &mut this.recv_buf[..total],
-                tag_len,
-            )
-            .map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, crate::proxy::NodeFailure(e))
-            })?;
-            #[cfg(test)]
-            if this.carry_start != total - this.carry {
-                super::tests::CARRY_COMPACTION
-                    .set(super::tests::CARRY_COMPACTION.get() + this.carry);
-            }
-            if this.plain_start == this.plain_end {
-                this.finish_batch();
-                if eof {
-                    return Poll::Ready(if this.carry != 0 || this.recv_pending_len.is_some() {
-                        Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "ss stream closed mid-chunk",
-                        ))
-                    } else {
-                        Ok(())
-                    });
-                }
-                // A full batch of empty records never polled the carrier to Pending.
-                if total == this.recv_buf.len() {
-                    cx.waker().wake_by_ref();
-                }
-                return Poll::Pending;
-            }
-            this.peer_authenticated = true;
-            this.observe_pressure();
-        }
-        let avail = self.plain_end - self.plain_start;
-        let n = avail.min(out.remaining());
+        ready!(self.poll_staged(cx))?;
+        let n = (self.plain_end - self.plain_start).min(out.remaining());
         out.put_slice(&self.recv_buf[self.plain_start..self.plain_start + n]);
-        self.plain_start += n;
-        if self.plain_start == self.plain_end {
-            self.finish_batch();
-        }
+        #[cfg(test)]
+        tests::STAGING_TO_CALLER.set(tests::STAGING_TO_CALLER.get() + n);
+        self.consume(n);
         Poll::Ready(Ok(()))
     }
 }

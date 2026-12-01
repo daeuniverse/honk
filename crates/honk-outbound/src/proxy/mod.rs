@@ -76,7 +76,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite};
 
 /// Trait object-compatible combination of async I/O traits used for proxy streams.
 ///
@@ -90,6 +90,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin + Debug {
     /// Borrow this stream as `Any` for type checks.
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
     /// Consume this boxed stream as `Any` for owned downcasts.
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
 }
@@ -102,10 +105,19 @@ where
         self
     }
 
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
     }
 }
+
+/// A duplex stream that can lend its next readable bytes without a caller buffer.
+pub trait BufferedDuplex: AsyncBufRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncBufRead + AsyncWrite + Send + Unpin> BufferedDuplex for T {}
 
 /// Keeps an owner alive until after the inner I/O is dropped.
 ///
@@ -137,6 +149,19 @@ impl<S: AsyncRead + Unpin, T: Unpin> AsyncRead for RuntimeOwnedIo<S, T> {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncBufRead + Unpin, T: Unpin> AsyncBufRead for RuntimeOwnedIo<S, T> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        std::pin::Pin::new(&mut self.get_mut().inner).consume(amt);
     }
 }
 
@@ -229,11 +254,22 @@ impl ProxyStream {
         }
         None
     }
+
+    /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.
+    pub fn buffered_duplex_mut(&mut self) -> Option<&mut dyn BufferedDuplex> {
+        shadowsocks::buffered_parts(&mut *self.stream).map(|(io, _)| io)
+    }
+
     pub(crate) fn with_owner<T>(mut self, owner: T) -> Self
     where
         T: Send + Unpin + 'static,
     {
-        self.stream = Box::new(RuntimeOwnedIo::new(self.stream, owner));
+        if let Some((_, slot)) = shadowsocks::buffered_parts(&mut *self.stream) {
+            // Match nested RuntimeOwnedIo drop order without hiding the buffered reader.
+            *slot = Some(Box::new((slot.take(), owner)));
+        } else {
+            self.stream = Box::new(RuntimeOwnedIo::new(self.stream, owner));
+        }
         self
     }
 }

@@ -1612,6 +1612,8 @@ impl EndpointRuntime {
             }
         }
         let fallback_fatal = (!self.owners.is_empty()).then(|| fatal.clone());
+        #[cfg(target_os = "linux")]
+        let mut buffered_tun_scope = None;
         let (configured_packet, egress_mark, mut authorizations, endpoint) =
             if failure.is_none() && !self.shared.is_closing() {
                 let config = self.plane.config.read().await;
@@ -1654,6 +1656,10 @@ impl EndpointRuntime {
                         failure = Some(anyhow::anyhow!(
                             "TUN requires its plain scope and configured Host scope"
                         ));
+                    }
+                    #[cfg(target_os = "linux")]
+                    if failure.is_none() && self.driven && !host_facts {
+                        buffered_tun_scope = Some(self.standalone_dns_scope);
                     }
                 }
                 let egress_mark = config.required_socket_mark();
@@ -1763,8 +1769,12 @@ impl EndpointRuntime {
                 .expect("unstarted packet control receiver"),
         );
         let handle = self.plane.spawn_handle();
-        #[cfg(all(feature = "embedded", packet_datapath))]
+        #[cfg(any(target_os = "linux", all(feature = "embedded", packet_datapath)))]
         let mut handle = handle;
+        #[cfg(target_os = "linux")]
+        {
+            handle.buffered_tun_scope = buffered_tun_scope;
+        }
         let removals = super::retirement_worker::spawn_packet_retirement_worker(
             Arc::clone(&self.plane.udp_pool),
             Arc::clone(&self.plane.connection_tracker),
