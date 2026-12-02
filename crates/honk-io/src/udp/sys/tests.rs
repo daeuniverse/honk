@@ -66,7 +66,7 @@ fn receive_distinguishes_mapped_peers_and_truncation_per_message() {
     let mut buf = buffers(2, 2);
     let mut meta = [UdpRxMeta::default(); 2];
     assert_eq!(IO.receive_with_meta(&peer, &mut buf, &mut meta).unwrap(), 2);
-    assert_eq!(buf[0].invalid, Some("truncated_direct_udp"));
+    assert_eq!(buf[0].invalid, Some("truncated_udp_datagram"));
     assert_eq!(buf[0].peer(), v4.local_addr().unwrap());
     assert!(buf[0].segments().next().is_none());
     assert_eq!(buf[1].segments().next(), Some(&b""[..]));
@@ -177,7 +177,7 @@ fn truncated_ancillary_data_is_not_delivered_as_plain_udp() {
     assert_eq!(IO.receive(&peer, &mut b).unwrap(), 1);
     assert_eq!(
         b[0].invalid,
-        Some("truncated_direct_udp"),
+        Some("truncated_udp_datagram"),
         "partial ancillary record was accepted"
     );
     assert!(b[0].segments().next().is_none());

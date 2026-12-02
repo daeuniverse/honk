@@ -357,6 +357,7 @@ impl Socket {
             start,
             signal.index,
             Waker::from(signal.clone()),
+            usize::from(self.watch.queue.rx_buffers),
         )?);
         let mut table = self.watch.queue.table.lock();
         if table.closed {
@@ -483,10 +484,10 @@ impl DirectUdpReactor {
         #[cfg(target_os = "linux")]
         if let Some(n) = &self.native {
             return n.0.with(|r| {
-                r.prepare();
+                r.prepare(now);
                 r.harvest(&self.queue);
                 let more = self.service_ready(cx, now, Some(r));
-                r.flush(self.buffers.as_mut()) || more
+                r.flush(self.buffers.as_mut(), now, &mut self.deadline) || more
             });
         }
         self.service_ready(

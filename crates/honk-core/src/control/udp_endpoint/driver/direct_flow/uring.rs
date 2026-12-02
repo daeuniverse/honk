@@ -23,7 +23,7 @@ impl DirectUdpFlow {
             self.settle_closing(n, t);
             return Ok(Some(false));
         }
-        n.attach(&self.socket, &mut self.rx)?;
+        n.attach(&self.socket, self.rx.capacity())?;
         let stopped = self.socket.stopped() || self.context.endpoint.retired();
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
             match result {

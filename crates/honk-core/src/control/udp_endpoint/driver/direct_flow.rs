@@ -53,6 +53,7 @@ impl DirectUdpFlow {
         owner: Start,
         index: usize,
         waker: Waker,
+        rx_buffers: usize,
     ) -> io::Result<Self> {
         let DriverLaunch {
             pool,
@@ -92,7 +93,7 @@ impl DirectUdpFlow {
             single_head: false,
             rx_first: true,
             gso: true,
-            rx: VecDeque::with_capacity(BUFFERS),
+            rx: VecDeque::with_capacity(rx_buffers),
             sink,
             sink_error: None,
             send_started: None,

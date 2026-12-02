@@ -31,6 +31,8 @@ impl Map {
         } else {
             libc::MAP_SHARED
         };
+        let offset =
+            libc::off_t::try_from(u64::from(offset)).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: len is a positive funded page extent. No fixed address or executable mapping is used.
         let p = unsafe {
             libc::mmap(
@@ -39,7 +41,7 @@ impl Map {
                 libc::PROT_READ | libc::PROT_WRITE,
                 flags,
                 fd,
-                offset.into(),
+                offset,
             )
         };
         if p == libc::MAP_FAILED {
@@ -102,6 +104,8 @@ pub(super) struct Kernel {
     pending: u32,
     #[cfg(test)]
     pub successful_enters: usize,
+    #[cfg(test)]
+    pub(super) next_enter_error: Option<rustix::io::Errno>,
     pub fd: OwnedFd,
     _memory: MemoryReservation,
 }
@@ -150,6 +154,8 @@ impl Kernel {
             pending: 0,
             #[cfg(test)]
             successful_enters: 0,
+            #[cfg(test)]
+            next_enter_error: None,
             fd,
             _memory: credit,
         };
@@ -172,20 +178,25 @@ impl Kernel {
         }
         self.pending += 1;
     }
-    pub fn pending(&self) -> bool {
-        self.pending != 0
+    pub fn pending(&self) -> u32 {
+        self.pending
     }
     pub fn overflow(&self) -> bool {
         // SAFETY: setup supplies the aligned shared SQ flags; the kernel publishes its overflow bit.
         let flags = unsafe { &*self.sq.at::<AtomicU32>(self.p.sq_off.flags as usize) };
         flags.load(Acquire) & u::IORING_SQ_CQ_OVERFLOW != 0
     }
+    fn enter_once(&mut self, min: u32) -> rustix::io::Result<u32> {
+        #[cfg(test)]
+        if let Some(error) = self.next_enter_error.take() {
+            return Err(error);
+        }
+        // SAFETY: SQEs were release-published. All referenced storage is retained until its target CQE.
+        unsafe { r::io_uring_enter(&self.fd, self.pending, min, r::IoringEnterFlags::GETEVENTS) }
+    }
     pub fn enter(&mut self, min: u32) -> io::Result<()> {
         loop {
-            // SAFETY: SQEs were release-published. All referenced storage is retained until its target CQE.
-            match unsafe {
-                r::io_uring_enter(&self.fd, self.pending, min, r::IoringEnterFlags::GETEVENTS)
-            } {
+            match self.enter_once(min) {
                 Ok(n) => {
                     #[cfg(test)]
                     {
@@ -195,9 +206,6 @@ impl Kernel {
                     return Ok(());
                 }
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(rustix::io::Errno::BUSY | rustix::io::Errno::AGAIN) if self.ready() => {
-                    return Ok(());
-                }
                 Err(e) => return Err(e.into()),
             }
         }

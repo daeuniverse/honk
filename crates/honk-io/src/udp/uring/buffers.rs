@@ -213,7 +213,7 @@ fn decode(
     let b = b
         .get(..used)
         .filter(|s| s.len() >= prefix)
-        .ok_or("truncated_direct_udp")?;
+        .ok_or("truncated_udp_datagram")?;
     // SAFETY: a CQE released this descriptor and the complete initialized header lies in the bounded slice.
     let o = unsafe {
         b.as_ptr()
@@ -225,17 +225,45 @@ fn decode(
         || n != o.payloadlen as usize
         || n > cap
     {
-        return Err("truncated_direct_udp");
+        return Err("truncated_udp_datagram");
     }
     m.peer = peer(
         b[HEADER..HEADER + NAME]
             .get(..o.namelen as usize)
-            .ok_or("malformed_direct_peer")?,
+            .ok_or("malformed_udp_peer")?,
     )
-    .ok_or("malformed_direct_peer")?;
+    .ok_or("malformed_udp_peer")?;
     let control = b[HEADER + NAME..prefix]
         .get(..o.controllen as usize)
         .ok_or("malformed_udp_cmsg")?;
     m.gro_stride = sys::control::decode(control, full.then_some(&mut *m))?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_flowinfo_scope_and_mapped_peer_match_socket2() {
+        let mapped = Ipv4Addr::new(192, 0, 2, 5);
+        for ip in [Ipv6Addr::LOCALHOST, mapped.to_ipv6_mapped()] {
+            let address = SocketAddrV6::new(ip, 4791, 0x1234_5678, 0x3456);
+            let raw = socket2::SockAddr::from(address);
+            // SAFETY: socket2 initializes the entire Linux sockaddr_in6, including flowinfo and scope.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len() as usize)
+            };
+            let expected = raw.as_socket().unwrap();
+            assert_eq!(expected, SocketAddr::V6(address));
+            assert_eq!(
+                peer(bytes),
+                Some(if ip == Ipv6Addr::LOCALHOST {
+                    expected
+                } else {
+                    (mapped, address.port()).into()
+                })
+            );
+        }
+    }
 }

@@ -134,9 +134,7 @@ fn mmsg(
         .zip(payloads)
         .any(|(m, b)| m.msg_len as usize != b.len())
     {
-        return Err(io::Error::other(
-            "short Direct UDP message in submitted prefix",
-        ));
+        return Err(io::Error::other("short UDP message in submitted prefix"));
     }
     Ok(n)
 }
@@ -291,7 +289,7 @@ pub(super) fn receive<const N: usize>(
         b.offset = 0;
         b.stride = None;
         b.invalid = (flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || reported > b.data.len())
-            .then_some("truncated_direct_udp");
+            .then_some("truncated_udp_datagram");
         if N != 0 {
             meta[i] = UdpRxMeta::default();
         }
@@ -323,7 +321,7 @@ pub(super) fn receive<const N: usize>(
             _ => 0,
         };
         if size == 0 || m.msg_hdr.msg_namelen as usize != size {
-            b.invalid = Some("malformed_direct_peer");
+            b.invalid = Some("malformed_udp_peer");
             continue;
         }
         // SAFETY: recvmmsg initialized an IP sockaddr of the validated family and length.

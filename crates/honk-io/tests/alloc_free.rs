@@ -67,3 +67,106 @@ fn warmed_direct_batch_borrows_the_original_receive_slab_without_allocating() {
     drop((cells, owner));
     assert_eq!(credit.used(), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warmed_io_uring_batch_round_trips_without_allocating() {
+    use honk_io::udp::{RingEvent, UdpRing, UdpTxMeta};
+    use std::{
+        collections::VecDeque,
+        time::{Duration, Instant},
+    };
+
+    let budget = MemoryBudget::new(2 << 20);
+    let mut ring = match UdpRing::<UdpSocket, Box<[u8]>>::new(&budget, 2, 4, 1024) {
+        Ok(r) => r,
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(
+                    libc::EPERM
+                        | libc::EACCES
+                        | libc::ENOSYS
+                        | libc::EINVAL
+                        | libc::ENOMEM
+                        | libc::EOPNOTSUPP
+                )
+            ) =>
+        {
+            assert_eq!(budget.used(), 0);
+            eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
+            return;
+        }
+        Err(e) => panic!("ring setup: {e}"),
+    };
+    let [a, b] = std::array::from_fn(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let addresses = [a.local_addr().unwrap(), b.local_addr().unwrap()];
+    for socket in [&a, &b] {
+        BackendKind::Epoll.enable_gro(socket).unwrap();
+    }
+    let handles = [
+        ring.register(0, a, false).unwrap(),
+        ring.register(1, b, false).unwrap(),
+    ];
+    let mut packets: VecDeque<Box<[u8]>> =
+        [32, 32, 7].map(|n| vec![0; n].into_boxed_slice()).into();
+    let mut round_trip = |nonce: u8| {
+        for (from, to) in [(0, 1), (1, 0)] {
+            let tag = nonce | ((from as u8) << 7);
+            for (i, payload) in packets.iter_mut().enumerate() {
+                payload.fill(tag.wrapping_add(i as u8));
+            }
+            assert_eq!(
+                ring.send(
+                    handles[from],
+                    UdpTxMeta::new(addresses[to].into()),
+                    &mut packets,
+                    3
+                )
+                .unwrap(),
+                (3, 71)
+            );
+            let (mut sent, mut received) = (false, false);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !sent || !received {
+                assert!(Instant::now() < deadline, "ring did not finish the batch");
+                ring.drive(false).unwrap();
+                match ring.next_event() {
+                    Some(RingEvent::Ready(h)) => {
+                        if let Some(rc) = ring.take_send(h, &mut packets) {
+                            assert!(!sent);
+                            assert_eq!((h, rc.unwrap(), packets.len()), (handles[from], 3, 3));
+                            sent = true;
+                        }
+                    }
+                    Some(RingEvent::Received(h, cell, meta)) => {
+                        assert!(!received);
+                        assert_eq!(
+                            (h, meta.peer, cell.invalid),
+                            (handles[to], addresses[from], None)
+                        );
+                        assert_eq!(cell.gro_stride().unwrap().get(), 32);
+                        assert!(cell.segments().eq([
+                            &[tag; 32][..],
+                            &[tag.wrapping_add(1); 32][..],
+                            &[tag.wrapping_add(2); 7][..],
+                        ]));
+                        ring.recycle(cell);
+                        received = true;
+                    }
+                    Some(RingEvent::ReceiveError(_, e)) => panic!("unexpected RX: {e}"),
+                    None => std::thread::yield_now(),
+                }
+            }
+        }
+    };
+    round_trip(0);
+    COUNT.set(Some(0));
+    for nonce in 1..=64 {
+        round_trip(nonce);
+    }
+    assert_eq!(COUNT.replace(None), Some(0));
+    drop(ring);
+    assert_eq!(budget.used(), 0);
+    println!("HOST_URING_ALLOC_FREE_EXECUTED");
+}

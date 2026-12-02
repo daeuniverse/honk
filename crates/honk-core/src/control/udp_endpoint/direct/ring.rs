@@ -68,6 +68,7 @@ impl Owner {
                 entries,
                 epoll: epoll.clone(),
                 readable: false,
+                drive_status: DriveStatus::Idle,
                 _credit: credit,
             }));
             Ok(Self(Place {
@@ -106,28 +107,49 @@ pub(in crate::control::udp_endpoint) struct Entry {
     pub finished: bool,
     pub timed_out: bool,
 }
+enum DriveStatus {
+    Idle,
+    Progress,
+    RetryAt(Instant),
+}
+impl DriveStatus {
+    fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) {
+        if matches!(self, Self::RetryAt(at) if now < *at) {
+            return;
+        }
+        *self = match drive() {
+            Ok(true) => Self::Progress,
+            Ok(false) => Self::Idle,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
+                Self::RetryAt(now + Duration::from_millis(1))
+            }
+            Err(e) => panic!("active UDP issuer failed; no replay on another backend: {e}"),
+        };
+    }
+    fn schedule(&self, deadline: &mut Option<Instant>) -> bool {
+        if let Self::RetryAt(at) = *self {
+            *deadline = Some(deadline.map_or(at, |d| d.min(at)));
+        }
+        matches!(self, Self::Progress)
+    }
+}
 pub(in crate::control::udp_endpoint) struct Native {
     io: UdpRing<Arc<Socket>, QueuedDatagram>,
     buffers: usize,
     entries: Box<[Entry]>,
     epoll: Arc<BudgetedEpollFd>,
     pub(super) readable: bool,
+    drive_status: DriveStatus,
     _credit: MemoryReservation,
 }
 impl Native {
     pub fn entry(&mut self, s: &Socket) -> &mut Entry {
         &mut self.entries[s.watch.signal.index]
     }
-    pub fn attach(&mut self, s: &Arc<Socket>, rx: &mut VecDeque<Buffer>) -> io::Result<()> {
+    pub fn attach(&mut self, s: &Arc<Socket>, rx_capacity: usize) -> io::Result<()> {
         let i = s.watch.signal.index;
         if self.entries[i].handle.is_none() {
-            if self.buffers > rx.capacity() {
-                // Registration funded these handles. Release the empty epoll allocation before
-                // allocating its replacement so the peak never exceeds the flow's reservation.
-                debug_assert!(rx.is_empty());
-                *rx = VecDeque::new();
-                rx.reserve_exact(self.buffers);
-            }
+            debug_assert!(rx_capacity >= self.buffers);
             self.entries[i].handle = Some(self.io.register(i, s.clone(), false)?);
         }
         Ok(())
@@ -180,12 +202,15 @@ impl Native {
         *e = Entry::default();
         false
     }
-    pub(super) fn prepare(&mut self) {
-        // Flush overflow or an empty-CQ wake before harvesting visible completions.
-        if std::mem::take(&mut self.readable) {
-            self.io
-                .drive(true)
-                .expect("active UDP issuer failed; no replay on another backend");
+    fn drive(&mut self, now: Instant) {
+        self.drive_status.run(now, || self.io.drive(self.readable));
+        if !matches!(self.drive_status, DriveStatus::RetryAt(_)) {
+            self.readable = false;
+        }
+    }
+    pub(super) fn prepare(&mut self, now: Instant) {
+        if self.readable {
+            self.drive(now);
         }
     }
     pub(super) fn harvest(&mut self, q: &Queue) {
@@ -218,15 +243,19 @@ impl Native {
             }
         }
     }
-    pub(super) fn flush(&mut self, buffers: Option<&mut Buffers>) -> bool {
+    pub(super) fn flush(
+        &mut self,
+        buffers: Option<&mut Buffers>,
+        now: Instant,
+        deadline: &mut Option<Instant>,
+    ) -> bool {
         if let Some(b) = buffers {
             for cell in b.free.drain(..) {
                 self.io.recycle(cell);
             }
         }
-        self.io
-            .drive(false)
-            .expect("active UDP issuer failed; no replay on another backend")
+        self.drive(now);
+        self.drive_status.schedule(deadline)
     }
     fn collect_closing(&mut self, q: &Queue, i: usize, turn: &Turn) {
         if self.entries[i].offered != 0 {
@@ -275,6 +304,33 @@ impl Drop for Native {
     fn drop(&mut self) {
         if let Err(error) = self.epoll.delete(&self.io) {
             tracing::error!(%error,"failed to remove Direct UDP ring watch");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cq_backpressure_retries_at_deadline_without_spinning() {
+        let now = Instant::now();
+        let retry = now + Duration::from_millis(1);
+        for errno in [libc::EAGAIN, libc::EBUSY] {
+            let mut status = DriveStatus::Idle;
+            status.run(now, || Err(io::Error::from_raw_os_error(errno)));
+            let mut deadline = None;
+            assert!(!status.schedule(&mut deadline));
+            assert_eq!(deadline, Some(retry));
+            let earlier = retry - Duration::from_micros(1);
+            status.run(earlier, || panic!("retried before deadline"));
+            let mut flow_deadline = Some(earlier);
+            assert!(!status.schedule(&mut flow_deadline));
+            assert_eq!(flow_deadline, Some(earlier));
+            status.run(retry, || Ok(true));
+            let mut deadline = None;
+            assert!(status.schedule(&mut deadline));
+            assert_eq!(deadline, None);
         }
     }
 }

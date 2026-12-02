@@ -373,3 +373,68 @@ fn rejected_segmentation_retries_only_unsubmitted_datagrams() {
     drop(r);
     assert_eq!(b.used(), 0);
 }
+
+#[test]
+fn transient_enter_preserves_staged_sqes_and_blocking_errors() {
+    for errno in [rustix::io::Errno::AGAIN, rustix::io::Errno::BUSY] {
+        let budget = MemoryBudget::new(2 << 20);
+        let Some(mut r) = open(&budget, 2, 4) else {
+            return;
+        };
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let address = socket.local_addr().unwrap();
+        let h = r.register(0, socket, false).unwrap();
+        let mut q = VecDeque::from([Box::from(*b"staged") as Box<[u8]>]);
+        assert_eq!(
+            r.send(h, UdpTxMeta::new(address.into()), &mut q, 1)
+                .unwrap(),
+            (1, 6)
+        );
+        assert_eq!(r.state().k.pending(), 2);
+        assert!(!r.state().k.ready());
+        r.state().k.next_enter_error = Some(errno);
+        assert_eq!(
+            r.drive(false).unwrap_err().raw_os_error(),
+            Some(errno.raw_os_error())
+        );
+        r.state().k.next_enter_error = Some(errno);
+        assert!(matches!(r.wait_event(), Err(e) if e.raw_os_error() == Some(errno.raw_os_error())));
+        assert_eq!(r.state().k.pending(), 2);
+        r.drive(false).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !r.state().k.ready() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let other = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        r.register(1, other, false).unwrap();
+        r.state().k.next_enter_error = Some(errno);
+        assert!(
+            r.drive(false).unwrap(),
+            "visible completion must be harvested"
+        );
+        assert_eq!(r.state().k.pending(), 1);
+        let (mut sent, mut received) = (false, false);
+        while !sent || !received {
+            match next(&mut r) {
+                RingEvent::Ready(owner) => {
+                    if let Some(result) = r.take_send(owner, &mut q) {
+                        assert_eq!((owner, result.unwrap()), (h, 1));
+                        assert!(!sent);
+                        sent = true;
+                    }
+                }
+                RingEvent::Received(owner, b, _) => {
+                    assert_eq!(owner, h);
+                    assert!(b.segments().eq([b"staged".as_slice()]));
+                    assert!(!received);
+                    received = true;
+                    r.recycle(b);
+                }
+                RingEvent::ReceiveError(_, e) => panic!("unexpected RX: {e}"),
+            }
+        }
+        r.drive(false).unwrap();
+        assert_eq!(r.state().k.pending(), 0);
+    }
+}

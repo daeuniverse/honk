@@ -220,10 +220,18 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
                 st.arm(h)
             }
         }
-        if st.k.pending() || st.k.overflow() || (readable && !st.k.ready()) {
-            st.k.enter(0)?;
+        if st.k.pending() != 0 || st.k.overflow() || (readable && !st.k.ready()) {
+            match st.k.enter(0) {
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY))
+                        && st.k.ready() =>
+                {
+                    return Ok(true);
+                }
+                result => result?,
+            }
         }
-        Ok(st.k.ready() || st.k.pending() || st.k.overflow())
+        Ok(st.k.ready() || st.k.pending() != 0 || st.k.overflow())
     }
     /// Wait for a real completion on the issuer, submitting queued cancellations if necessary.
     pub fn wait_event(&mut self) -> io::Result<RingEvent> {
