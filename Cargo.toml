@@ -134,6 +134,7 @@ nix = { version = "0.31", features = [
     "time",
     "fs",
     "net",
+    "poll",
     "sched",
     "mount",
     "resource",

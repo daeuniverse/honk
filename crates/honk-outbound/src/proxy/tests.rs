@@ -441,6 +441,50 @@ async fn test_raw_fd_none_for_non_tcp() {
 }
 
 #[tokio::test]
+async fn test_raw_fd_batched_tls_trojan() {
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.cert.der().clone()], key)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let _ = tls.shutdown().await;
+    });
+
+    let mut node = Node::from_share_link(&format!(
+        "trojan://secret@{server_addr}?sni=localhost&allowInsecure=1#tls-fd"
+    ))
+    .unwrap();
+    node.id = node.derive_id();
+    let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let ps = crate::proxy::trojan::TrojanHandler::new()
+        .dial(&node, target, None, Duration::from_secs(3))
+        .await
+        .unwrap();
+
+    let fd = ps
+        .borrowed_fd()
+        .expect("TLS Trojan stream wrapped in BatchRead<TlsStream<ObservedTcp>> must expose fd");
+    assert_eq!(ps.raw_fd(), Some(fd.as_raw_fd()));
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn warm_udp_is_not_applicable_without_reusable_udp_state() {
     let mut nodes = vec![registry_test_node("direct", NodeProtocol::Direct)];
     for (name, protocol) in [
