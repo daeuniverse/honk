@@ -1846,6 +1846,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "honk-io"
+version = "0.1.0"
+dependencies = [
+ "honk-netstack",
+ "libc",
+ "socket2",
+]
+
+[[package]]
 name = "honk-netstack"
 version = "0.1.0"
 dependencies = [

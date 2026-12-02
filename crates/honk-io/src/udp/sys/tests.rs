@@ -1,0 +1,306 @@
+use super::*;
+use crate::udp::{BackendKind, BatchGrant};
+use honk_netstack::MemoryBudget;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::{Duration, Instant},
+};
+const IO: BackendKind = BackendKind::Epoll;
+fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
+    BatchGrant::reserve(&MemoryBudget::new(1 << 20), n, cap, 0)
+        .unwrap()
+        .allocate()
+        .0
+}
+
+#[test]
+fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
+    for ip in ["127.0.0.1:0", "[::1]:0"] {
+        let peer = UdpSocket::bind(ip).unwrap();
+        let sender = UdpSocket::bind(ip).unwrap();
+        let other = UdpSocket::bind(ip).unwrap();
+        let target = peer.local_addr().unwrap().into();
+        let oversized = vec![0; 65_536];
+        let data: &[&[u8]] = &[b"first", b"", &oversized, b"last"];
+        assert_eq!(IO.send(&sender, &target, data, &mut false).unwrap(), 2);
+        assert_eq!(
+            IO.send(&sender, &target, &data[2..3], &mut false)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EMSGSIZE)
+        );
+        other.send_to(b"last", peer.local_addr().unwrap()).unwrap();
+        let mut buf = buffers(MAX_RECEIVE, 128);
+        assert_eq!(IO.receive(&peer, &mut buf).unwrap(), 3);
+        for ((b, bytes), source) in buf
+            .iter()
+            .zip([b"first".as_slice(), b"", b"last"])
+            .zip([&sender, &sender, &other])
+        {
+            assert_eq!(
+                (b.segments().next().unwrap(), b.peer()),
+                (bytes, source.local_addr().unwrap())
+            );
+            assert!(b.invalid.is_none());
+        }
+        assert_eq!(
+            IO.receive(&peer, &mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+#[test]
+fn receive_distinguishes_mapped_peers_and_truncation_per_message() {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+    socket.set_only_v6(false).unwrap();
+    socket
+        .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let peer: UdpSocket = socket.into();
+    IO.enable_packet_info(&peer).unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let v6 = UdpSocket::bind("[::1]:0").unwrap();
+    v4.send_to(b"too long", ("127.0.0.1", port)).unwrap();
+    v6.send_to(b"", ("::1", port)).unwrap();
+    let mut buf = buffers(2, 2);
+    let mut meta = [UdpRxMeta::default(); 2];
+    assert_eq!(IO.receive_with_meta(&peer, &mut buf, &mut meta).unwrap(), 2);
+    assert_eq!(buf[0].invalid, Some("truncated_direct_udp"));
+    assert_eq!(buf[0].peer(), v4.local_addr().unwrap());
+    assert!(buf[0].segments().next().is_none());
+    assert_eq!(buf[1].segments().next(), Some(&b""[..]));
+    assert_eq!(meta[1].peer, v6.local_addr().unwrap());
+    assert_eq!(meta[1].local_ip, Some(Ipv6Addr::LOCALHOST.into()));
+    v4.send_to(b"v4", ("127.0.0.1", port)).unwrap();
+    assert_eq!(IO.receive_with_meta(&peer, &mut buf, &mut meta).unwrap(), 1);
+    assert_eq!(buf[0].invalid, None);
+    assert_eq!(meta[0].peer, v4.local_addr().unwrap());
+    assert_eq!(meta[0].local_ip, Some(Ipv4Addr::LOCALHOST.into()));
+    assert_ne!(meta[0].ifindex, 0);
+}
+#[test]
+#[should_panic(expected = "invalid UDP offload batch size")]
+fn oversized_batch_is_refused_before_selecting_a_syscall() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = IO.send(
+        &socket,
+        &socket.local_addr().unwrap().into(),
+        &[&[][..]; MAX_SEND + 1],
+        &mut true,
+    );
+}
+#[test]
+fn gso_keeps_empty_short_tail_and_next_size_separate() {
+    use honk_netstack::udp_gso_prefix as prefix;
+    assert_eq!(prefix(&[b"abcd", b"efgh", b"i", b"jklm"], 65507), (3, 9));
+    assert_eq!(prefix(&[b"abcd", b"", b"efgh"], 65507), (1, 4));
+    assert_eq!(prefix(&[b"", b"abcd"], 65507), (1, 0));
+    assert_eq!(prefix(&[b"abcd", b"efgh", b"jklm"], 8), (2, 8));
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = peer.local_addr().unwrap().into();
+    // Linux rejects UDP_SEGMENT on a socket without TX checksums, but accepts ordinary IPv4 datagrams.
+    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    let mut gso = true;
+    let data: &[&[u8]] = &[b"left", b"next", b"!"];
+    assert_eq!(
+        IO.send(&sender, &target, data, &mut gso)
+            .expect("refused GSO must retry the unsent datagrams"),
+        3
+    );
+    assert!(!gso, "refused GSO must disable segmentation for this flow");
+    assert_eq!(
+        IO.send(&sender, &target, &[b"", b"end"], &mut gso).unwrap(),
+        2
+    );
+    peer.set_nonblocking(true).unwrap();
+    let mut buf = [0; 32];
+    for expected in [b"left".as_slice(), b"next", b"!", b"", b"end"] {
+        let (n, remote) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            (&buf[..n], remote),
+            (expected, sender.local_addr().unwrap())
+        )
+    }
+    assert_eq!(
+        peer.recv(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+#[test]
+fn real_gro_keeps_the_unaccepted_cursor_and_short_tail() {
+    for ip in ["127.0.0.1:0", "[::1]:0"] {
+        let sender = UdpSocket::bind(ip).unwrap();
+        let peer = UdpSocket::bind(ip).unwrap();
+        IO.enable_gro(&peer).unwrap();
+        let packets: &[&[u8]] = &[b"first", b"other", b"!"];
+        let mut enabled = true;
+        assert_eq!(
+            IO.send(
+                &sender,
+                &peer.local_addr().unwrap().into(),
+                packets,
+                &mut enabled
+            )
+            .unwrap(),
+            3
+        );
+        assert!(enabled);
+        let mut buf = buffers(2, 128);
+        assert_eq!(IO.receive(&peer, &mut buf).unwrap(), 1);
+        let b = &mut buf[0];
+        assert!(b.invalid.is_none());
+        assert_eq!(b.peer(), sender.local_addr().unwrap());
+        assert_eq!(b.gro_stride().unwrap().get(), 5);
+        for (i, p) in packets.iter().enumerate() {
+            assert!(b.segments().eq(packets[i..].iter().copied()));
+            assert_eq!(b.next_len(), p.len());
+            assert_eq!(b.advance(), i + 1 == packets.len())
+        }
+    }
+}
+#[test]
+fn truncated_ancillary_data_is_not_delivered_as_plain_udp() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set(&peer, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1).unwrap();
+    set(&peer, libc::IPPROTO_IP, libc::IP_PKTINFO, 1).unwrap();
+    sender
+        .send_to(b"not a complete record", peer.local_addr().unwrap())
+        .unwrap();
+    let mut b = buffers(1, 128);
+    assert_eq!(IO.receive(&peer, &mut b).unwrap(), 1);
+    assert_eq!(
+        b[0].invalid,
+        Some("truncated_direct_udp"),
+        "partial ancillary record was accepted"
+    );
+    assert!(b[0].segments().next().is_none());
+}
+#[test]
+fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
+    // SAFETY: this NUL-terminated name is valid for the duration of the interface lookup.
+    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    assert_ne!(index, 0);
+    for (peer_ip, bind_ip, source) in [
+        (
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+        ),
+        (
+            Ipv6Addr::LOCALHOST.into(),
+            Ipv6Addr::UNSPECIFIED.into(),
+            Ipv6Addr::LOCALHOST.into(),
+        ),
+    ] {
+        let peer = UdpSocket::bind((peer_ip, 0)).unwrap();
+        let sender = UdpSocket::bind((bind_ip, 0)).unwrap();
+        IO.enable_gro(&peer).unwrap();
+        IO.enable_packet_info(&peer).unwrap();
+        let mut tx = UdpTxMeta::new(peer.local_addr().unwrap().into());
+        tx.local_ip = Some(source);
+        tx.ifindex = index;
+        tx.ecn = Some(3);
+        tx.gso_stride = NonZeroU16::new(4);
+        let mut enabled = true;
+        assert_eq!(
+            IO.send_with_meta(&sender, &tx, &[b"abcd", b"EFGH", b"!"], &mut enabled)
+                .unwrap(),
+            3
+        );
+        assert!(enabled);
+        let mut b = buffers(1, 128);
+        let mut m = [UdpRxMeta::default()];
+        assert_eq!(IO.receive_with_meta(&peer, &mut b, &mut m).unwrap(), 1);
+        assert_eq!(b[0].invalid, None);
+        assert!(b[0].segments().eq([b"abcd".as_slice(), b"EFGH", b"!"]));
+        assert_eq!(
+            m[0],
+            UdpRxMeta {
+                peer: (source, sender.local_addr().unwrap().port()).into(),
+                local_ip: Some(peer_ip),
+                ifindex: index,
+                ecn: Some(3),
+                gro_stride: NonZeroU16::new(4)
+            }
+        );
+        tx.ecn = Some(0);
+        assert_eq!(
+            IO.send_with_meta(&sender, &tx, &[b""], &mut enabled)
+                .unwrap(),
+            1
+        );
+        assert_eq!(IO.receive_with_meta(&peer, &mut b, &mut m).unwrap(), 1);
+        assert_eq!(
+            (m[0].ecn, m[0].gro_stride, b[0].segments().next()),
+            (Some(0), None, Some(&b""[..]))
+        );
+        tx.ecn = Some(4);
+        assert_eq!(
+            IO.send_with_meta(&sender, &tx, &[b"no"], &mut enabled)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        tx.ecn = None;
+        tx.not_before = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            IO.send_with_meta(&sender, &tx, &[b"late"], &mut enabled)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            IO.receive(&peer, &mut b).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+}
+#[test]
+fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
+    let budget = MemoryBudget::new(1 << 20);
+    let (cells, owner) = BatchGrant::reserve(&budget, 2, 4096, 64)
+        .unwrap()
+        .allocate();
+    let bytes = owner.bytes();
+    assert!(bytes >= 2 * (4096 + size_of::<Buffer>()) + SCRATCH_BYTES + 64);
+    let tight = MemoryBudget::new(bytes - 1);
+    assert!(BatchGrant::reserve(&tight, 2, 4096, 64).is_none());
+    assert_eq!(tight.used(), 0);
+    let mut cells = cells;
+    let last = cells.pop().unwrap();
+    drop((cells, owner));
+    assert_eq!(budget.used(), bytes);
+    drop(last);
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_gso_retains_source_and_ecn_on_each_plain_datagram() {
+    let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    IO.enable_packet_info(&peer).unwrap();
+    let mut tx = UdpTxMeta::new(peer.local_addr().unwrap().into());
+    let source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    tx.local_ip = Some(source);
+    tx.ecn = Some(2);
+    let mut gso = true;
+    let data: &[&[u8]] = &[b"abcd", b"efgh", b"!"];
+    assert_eq!(IO.send_with_meta(&sender, &tx, data, &mut gso).unwrap(), 3);
+    assert!(!gso);
+    let mut b = buffers(3, 128);
+    let mut meta = [UdpRxMeta::default(); 3];
+    assert_eq!(IO.receive_with_meta(&peer, &mut b, &mut meta).unwrap(), 3);
+    for ((cell, m), expected) in b.iter().zip(meta).zip(data) {
+        assert_eq!(cell.segments().next(), Some(*expected));
+        assert_eq!((m.peer.ip(), m.ecn, m.gro_stride), (source, Some(2), None));
+    }
+}

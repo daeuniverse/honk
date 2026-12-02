@@ -5,6 +5,7 @@ members = [
     "crates/honk-config",
     "crates/honk-ebpf-common",
     "crates/honk-netstack",
+    "crates/honk-io",
     "crates/honk-datapath",
     "crates/honk-xsk",
     "crates/honk-nfqueue",
@@ -26,6 +27,7 @@ authors = ["glassyiris <honk@catmint.cc> and honk contributors"]
 honk-config = { path = "crates/honk-config" }
 honk-ebpf-common = { path = "crates/honk-ebpf-common" }
 honk-netstack = { path = "crates/honk-netstack" }
+honk-io = { path = "crates/honk-io" }
 honk-datapath = { path = "crates/honk-datapath" }
 honk-xsk = { path = "crates/honk-xsk" }
 honk-nfqueue = { path = "crates/honk-nfqueue" }
@@ -194,6 +196,8 @@ quinn-proto = { git = "https://github.com/Glassyiris/quinn", rev = "d98acc02b8c2
 # Packet-processing crates use O3, honk-core uses O2, and other crates keep workspace Os.
 # Cargo 1.100.0 needs explicit symbol stripping on the honk-core package override.
 [profile.release.package.honk-netstack]
+opt-level = 3
+[profile.release.package.honk-io]
 opt-level = 3
 [profile.release.package.honk-xsk]
 opt-level = 3
