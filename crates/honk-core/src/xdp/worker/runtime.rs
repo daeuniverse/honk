@@ -31,8 +31,17 @@ impl WorkerRuntime {
         }
         self.bind_realms(&epoll, &mut cx)?;
         self.drive(&epoll, &mut cx, relay_runtime)?;
-        futures::executor::block_on(self.shared.join_secondary_relays());
-        self.close_sockets()
+        futures::executor::block_on(self.shared.join_relay(self.owner_id));
+        if self.shared.lifecycle.lock().rollback {
+            Ok(())
+        } else {
+            self.close_sockets()
+        }
+    }
+
+    pub(super) fn drain_startup_mailbox(&mut self) {
+        self.receiver.close();
+        futures::executor::block_on(async { while self.receiver.recv().await.is_some() {} });
     }
 
     fn bind_realms(&mut self, epoll: &WorkerEpoll, cx: &mut Context<'_>) -> io::Result<()> {
@@ -53,7 +62,8 @@ impl WorkerRuntime {
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
         let mut setup = {
-            let mut state = self.shared.states[1].lock();
+            let mut lifecycle = self.shared.lifecycle.lock();
+            let state = &mut lifecycle.owners[self.owner_id];
             state.queues_registered = true;
             state.startup.take()
         };
@@ -61,16 +71,15 @@ impl WorkerRuntime {
             // Queue registration and final driver/relay readiness have distinct startup fences.
             self.shared.wake_worker(0);
         } else {
-            self.shared.ready(1);
+            self.shared.ready(self.owner_id);
         }
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
         let mut ready = 0;
         let mut turns = TurnBudget::native();
         loop {
             #[cfg(test)]
-            if self
-                .shared
-                .close_before_secondary_drain
+            if self.shared.slots[self.owner_id]
+                .close_before_drain
                 .swap(false, Ordering::AcqRel)
             {
                 self.shared.begin_close();
@@ -90,7 +99,7 @@ impl WorkerRuntime {
             }
             // AtomicWaker::wake takes the registration. Rearm after clearing old wakes,
             // before observing close, quiesce or stop, including when already closing.
-            self.shared.wakers[1].register(cx.waker());
+            self.shared.slots[self.owner_id].wake.register(cx.waker());
             if let Some(permission) = &mut setup
                 && let Poll::Ready(permission) = Pin::new(permission).poll(cx)
             {
@@ -102,8 +111,8 @@ impl WorkerRuntime {
                         self.bind_realms(epoll, cx)?;
                     }
                     if !self.shared.is_closing() {
-                        *relay_runtime = self.shared.start_secondary_relays()?;
-                        self.shared.ready(1);
+                        *relay_runtime = self.shared.start_relay(self.owner_id)?;
+                        self.shared.ready(self.owner_id);
                     }
                 }
             }
@@ -111,16 +120,25 @@ impl WorkerRuntime {
             let closing = self.shared.is_closing();
             turns.charge();
             let (progress, outstanding, drain_until) = if closing {
-                let (stop, drain_until) = {
-                    let state = self.shared.states[1].lock();
-                    (state.stop, state.drain.deadline())
+                let (stop, drain_until, rollback) = {
+                    let lifecycle = self.shared.lifecycle.lock();
+                    let state = &lifecycle.owners[self.owner_id];
+                    (state.stop, state.drain.deadline(), lifecycle.rollback)
                 };
+                if rollback {
+                    // No admission was published. The coordinator takes the Ports back
+                    // and drains their real completions under its common detach deadline.
+                    self.drain_startup_mailbox();
+                    return Ok(());
+                }
                 let draining = drain_until.is_some_and(|deadline| Instant::now() < deadline);
                 let (progress, outstanding, mailbox_closed) = self.poll_closing(cx, draining)?;
                 if stop && !outstanding && mailbox_closed {
                     return Ok(());
                 }
                 (progress, outstanding, drain_until)
+            } else if setup.is_some() {
+                (false, false, None)
             } else {
                 (self.poll_service(cx, &mut turns)?, false, None)
             };
@@ -146,7 +164,7 @@ impl WorkerRuntime {
                 .min();
             #[cfg(test)]
             {
-                let control = self.shared.secondary_test_control();
+                let control = self.shared.test_control(self.owner_id);
                 let wait = polling::testing::PendingWait {
                     driver_deadline: self
                         .realms
@@ -170,7 +188,7 @@ impl WorkerRuntime {
             }
             let result = epoll.wait(deadline, now, &mut events);
             #[cfg(test)]
-            self.shared.secondary_test_control().clear_pending();
+            self.shared.test_control(self.owner_id).clear_pending();
             ready = result?;
         }
     }
@@ -207,13 +225,13 @@ impl WorkerRuntime {
             if counters.submitted != counters.completed {
                 outstanding = true;
                 // Check permission per attempt without holding the status lock over the syscall.
-                if draining && self.shared.can_kick_outstanding() {
+                if draining && self.shared.can_kick_outstanding(self.owner_id) {
                     port.kick_outstanding_tx()?;
                 }
             }
         }
         if draining && !outstanding {
-            self.shared.acknowledge_quiescence();
+            self.shared.acknowledge_quiescence(self.owner_id);
         }
 
         let mut mailbox_closed = false;
@@ -248,7 +266,8 @@ impl WorkerRuntime {
                         .get_ref()
                         .drain_state()
                         .ready_for_backend_teardown(),
-                    "XDP worker 1 device {} queue {} ownership is not terminal",
+                    "XDP worker {} device {} queue {} ownership is not terminal",
+                    self.owner_id,
                     device.info.name,
                     queue.id
                 );
@@ -302,7 +321,7 @@ impl WorkerRuntime {
             if polling_segment_stop(&self.polling, interval, &self.shutdown, deadline).is_some() {
                 break;
             }
-            let mut envelope = match self.receiver.poll_recv(cx) {
+            let envelope = match self.receiver.poll_recv(cx) {
                 Poll::Ready(Some(envelope)) => envelope,
                 _ => break,
             };
@@ -411,7 +430,7 @@ impl WorkerRuntime {
                                     batch,
                                     endpoints,
                                     &placement.realm,
-                                    1,
+                                    self.owner_id,
                                     &l3[..count],
                                     view,
                                     staging,
@@ -513,9 +532,8 @@ impl WorkerRuntime {
                 .unwrap();
             let queue = device
                 .queues
-                .iter_mut()
-                .find(|queue| queue.id == 1)
-                .expect("shard 1 owns queue 1");
+                .first_mut()
+                .expect("realm has an owned output queue");
             progress |= service_output(
                 realm,
                 queue.io.get_mut(),
@@ -594,7 +612,7 @@ fn service_output(
             let count = match selected {
                 Poll::Ready(Some(count)) => count,
                 Poll::Ready(None) if !endpoints.is_closing() => {
-                    anyhow::bail!("worker 1 Stack ended before common close")
+                    anyhow::bail!("worker Stack ended before common close")
                 }
                 _ => 0,
             };

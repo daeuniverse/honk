@@ -336,10 +336,11 @@ async fn start_runtime(
     plane.stats_handle().install_xdp(Arc::clone(&diagnostics));
     let (endpoints, mut owner, mut drivers) =
         PacketEndpoints::start_driven(plane, scopes, 64, dns_bind, standalone_dns_scope).await?;
-    let mut realms = Vec::with_capacity(plans.len());
-    let mut remote_realms = Vec::with_capacity(plans.len());
+    let mut realm_sets: Vec<Vec<Realm>> = (0..workers.workers)
+        .map(|_| Vec::with_capacity(plans.len()))
+        .collect();
     for (device, link, scope) in plans {
-        for worker_index in 0..usize::from(workers.workers) {
+        for (worker_index, owned) in realm_sets.iter_mut().enumerate() {
             let Some(index) = drivers
                 .iter()
                 .position(|driver| driver.scope() == scope && driver.worker() == worker_index)
@@ -369,14 +370,13 @@ async fn start_runtime(
                 driver: drivers.swap_remove(index),
                 pending: [None, None],
             };
-            if worker_index == 0 {
-                realms.push(realm);
-            } else {
-                remote_realms.push(realm);
-            }
+            owned.push(realm);
         }
     }
-    let [inbox, remote_inbox] = inboxes;
+    let (primary, remote_realms) = realm_sets.split_first_mut().unwrap();
+    let realms = std::mem::take(primary);
+    let mut inboxes = inboxes.into_iter();
+    let inbox = inboxes.next().unwrap();
     let mut runtime = Runtime {
         devices,
         topology,
@@ -397,7 +397,7 @@ async fn start_runtime(
         pname_support,
         realms,
         workers,
-        worker: None,
+        secondaries: Vec::with_capacity(remote_realms.len()),
         inbox,
         endpoints,
         staging,
@@ -423,95 +423,85 @@ async fn start_runtime(
         context_revision: 0,
         _memory: Some(memory),
     };
-    runtime.prepare_local_workers(&mut remote_realms)?;
+    runtime.prepare_local_workers(remote_realms)?;
     poll_fn(|cx| Poll::Ready(runtime.arm_local_workers(cx))).await?;
     let aux_startup =
         runtime.start_auxiliary(auxiliary, &mut drivers, &tokio::runtime::Handle::current());
     assert!(drivers.is_empty());
-    let deferred = remote_realms.iter().any(|r| r.driver.is_local());
-    let setup = deferred.then(|| runtime.workers.defer_secondary_ready());
-    if runtime.workers.workers == 2 {
-        runtime.worker = Some(worker::Worker::start(
-            Arc::clone(&runtime.workers),
-            &mut runtime.devices,
-            if deferred {
-                Vec::new()
-            } else {
-                std::mem::take(&mut remote_realms)
-            },
-            runtime.endpoints.clone(),
-            remote_inbox,
-            runtime.polling.participant(),
-            Arc::clone(&runtime.polling_budget),
-            Arc::clone(&shutdown),
-        )?);
-    }
-    runtime.workers.ready(0);
-    let readiness = Arc::clone(&runtime.workers);
-    let timer = None;
-    tokio::pin!(timer);
-    wait_capture_startup(
-        &readiness,
-        deferred,
-        &shutdown,
-        |cx| owner.poll_ready(cx),
-        |cx| runtime.poll_scopes(cx, timer.as_mut(), &mut remote_realms),
-    )
-    .await?;
-    for device in &mut runtime.devices {
-        let id = device.publish_programs(
-            &runtime.gateway,
-            runtime.topology.get_ref().ipv4_broadcasts(),
-        )?;
-        std::fs::write(
-            artifacts.join(format!("driven-runtime.{}.data-id", device.info.name)),
-            id.to_string(),
-        )?;
-    }
-    let topology = runtime.admit_final_topology()?;
-    ensure!(topology.ipv4_broadcasts() == runtime.topology.get_ref().ipv4_broadcasts());
-    runtime.topology = CapturePoll::Driven.wrap(topology)?;
-    if !defer_gateway {
-        let publisher = &runtime.gateway;
-        let mut backend = backend.write().await;
-        let plan = active_plan.read().plan.clone();
-        publisher.prepare_start(&plan)?;
-        backend.install_gateway(Some(Arc::clone(publisher)))?;
-        publisher.commit();
-    }
-    let zero_copy = config
-        .datapath
-        .as_ref()
-        .context("XDP configuration missing")?
-        .effective_xsk_mode()
-        == XskMode::ZeroCopy;
-    for device in &runtime.devices {
-        device.info.validate_current()?;
-        for queue in &device.queues {
-            assert_eq!(
-                queue.io.get_ref().zerocopy(),
-                zero_copy,
-                "actual AF_XDP mode differs from configuration on {} queue {}",
-                device.info.name,
-                queue.id
-            );
+    let startup = async {
+        let grants = runtime.start_workers(inboxes, &shutdown)?;
+        runtime.workers.ready(0);
+        let readiness = Arc::clone(&runtime.workers);
+        let timer = None;
+        tokio::pin!(timer);
+        wait_capture_startup(
+            &readiness,
+            true,
+            &shutdown,
+            |cx| owner.poll_ready(cx),
+            |cx| runtime.poll_scopes(cx, timer.as_mut(), remote_realms),
+        )
+        .await?;
+        for device in &mut runtime.devices {
+            let id = device.publish_programs(
+                &runtime.gateway,
+                runtime.topology.get_ref().ipv4_broadcasts(),
+            )?;
+            std::fs::write(
+                artifacts.join(format!("driven-runtime.{}.data-id", device.info.name)),
+                id.to_string(),
+            )?;
         }
+        let topology = runtime.admit_final_topology()?;
+        ensure!(topology.ipv4_broadcasts() == runtime.topology.get_ref().ipv4_broadcasts());
+        runtime.topology = CapturePoll::Driven.wrap(topology)?;
+        if !defer_gateway {
+            let publisher = &runtime.gateway;
+            let mut backend = backend.write().await;
+            let plan = active_plan.read().plan.clone();
+            publisher.prepare_start(&plan)?;
+            backend.install_gateway(Some(Arc::clone(publisher)))?;
+            publisher.commit();
+        }
+        let zero_copy = config
+            .datapath
+            .as_ref()
+            .context("XDP configuration missing")?
+            .effective_xsk_mode()
+            == XskMode::ZeroCopy;
+        for device in &runtime.devices {
+            device.info.validate_current()?;
+            for queue in &device.queues {
+                assert_eq!(
+                    queue.io.get_ref().zerocopy(),
+                    zero_copy,
+                    "actual AF_XDP mode differs from configuration on {} queue {}",
+                    device.info.name,
+                    queue.id
+                );
+            }
+        }
+        current_topology(
+            &mut runtime.topology,
+            &runtime.gateway,
+            &mut runtime.topology_lost,
+        )?;
+        runtime.capture_plan.take();
+        runtime.capture_plan_memory.take();
+        runtime.rebuild_polling_context();
+        *runtime.pname_support.write() = source_support;
+        runtime.grant_workers(grants, remote_realms).await
     }
-    current_topology(
-        &mut runtime.topology,
-        &runtime.gateway,
-        &mut runtime.topology_lost,
-    )?;
-    runtime.capture_plan.take();
-    runtime.capture_plan_memory.take();
-    runtime.rebuild_polling_context();
-    *runtime.pname_support.write() = source_support;
-    if let Some(setup) = setup {
-        runtime.widen_local_workers(&mut remote_realms);
-        setup
-            .send(remote_realms)
-            .map_err(|_| anyhow::anyhow!("secondary registration failed"))?;
-        poll_fn(|cx| readiness.all_ready(cx)).await?;
+    .await;
+    if let Err(error) = startup {
+        worker::Worker::stop_and_join(
+            &runtime.workers,
+            &mut runtime.secondaries,
+            &mut runtime.devices,
+            true,
+        )
+        .await?;
+        return Err(error);
     }
     if defer_gateway {
         return Ok((runtime, owner));
@@ -662,7 +652,7 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
             let control = if actual_owner == 0 {
                 runtime.polling.test_control()
             } else {
-                runtime.worker.as_ref().unwrap().test_control()
+                runtime.secondaries[actual_owner - 1].test_control()
             };
             let router_writer = if label == "router" { Some(router.write().await) } else { None };
             let config_writer = if label == "config" { Some(publication.write().await) } else { None };
@@ -714,7 +704,7 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
             Instant::now(),
             &mut warned,
         ).await?;
-        if let Some(worker) = &mut runtime.worker { worker.join().await?; }
+        worker::Worker::stop_and_join(&runtime.workers, &mut runtime.secondaries, &mut runtime.devices, false).await?;
         assert_eq!(wakeups(&runtime), after_detach, "physical wakeup after detach");
         for device in &mut runtime.devices {
             assert!(honk_xsk::xdp_absent(device.info.ifindex)?);

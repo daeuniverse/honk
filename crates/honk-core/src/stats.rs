@@ -637,7 +637,7 @@ pub(crate) mod xdp {
     pub(crate) struct Diagnostics {
         state: Mutex<State>,
         count: usize,
-        handoffs: [[HandoffCounts; 2]; 2],
+        handoffs: Box<[[HandoffCounts; 2]]>,
         worker_pressure: [AtomicU64; 3],
         pub(super) direct_attach_fallback: AtomicU64,
         pub(super) direct_attach_fallback_failed: AtomicU64,
@@ -647,11 +647,18 @@ pub(crate) mod xdp {
     impl Diagnostics {
         pub(crate) fn new(
             budget: &Arc<MemoryBudget>,
+            workers: u8,
             count: usize,
             queues: impl Iterator<Item = QueueObservation>,
         ) -> io::Result<Arc<Self>> {
+            if workers == 0 {
+                return Err(io::Error::other("missing XDP diagnostic owner"));
+            }
             let bytes = count
                 .checked_mul(size_of::<QueueObservation>())
+                .and_then(|bytes| {
+                    bytes.checked_add(usize::from(workers) * size_of::<[HandoffCounts; 2]>())
+                })
                 .and_then(|bytes| bytes.checked_add(size_of::<Self>() + 2 * size_of::<usize>()))
                 .ok_or_else(|| io::Error::other("XDP diagnostics extent overflow"))?;
             let memory = budget
@@ -677,7 +684,7 @@ pub(crate) mod xdp {
                     dns_bank: std::sync::Weak::new(),
                 }),
                 count,
-                handoffs: Default::default(),
+                handoffs: (0..workers).map(|_| Default::default()).collect(),
                 worker_pressure: Default::default(),
                 direct_attach_fallback: AtomicU64::new(0),
                 direct_attach_fallback_failed: AtomicU64::new(0),
@@ -804,8 +811,10 @@ pub(crate) mod xdp {
                 }
             }
             let mut total = 0u64;
-            let handoffs = self.handoffs.each_ref().map(|kinds| {
-                kinds.each_ref().map(|counts| {
+            // The original wire format always included destination 1, even on a singleton.
+            let empty = Default::default();
+            let handoffs = self.handoffs.iter().chain((self.handoffs.len() == 1).then_some(&empty)).map(|kinds| {
+                Value::Array(kinds.iter().map(|counts| {
                     let packets = counts.packets.load(Ordering::Relaxed);
                     total = total.saturating_add(packets);
                     json!({
@@ -814,11 +823,11 @@ pub(crate) mod xdp {
                         "refused": counts.refused.load(Ordering::Relaxed).to_string(),
                         "refused_l3_bytes": counts.refused_bytes.load(Ordering::Relaxed).to_string(),
                     })
-                })
-            });
+                }).collect())
+            }).collect();
             let mut value = json!({
                 "state": lifecycle.as_str(), "queue_count": self.count,
-                "cross_worker_handoffs": total.to_string(), "handoffs": handoffs,
+                "cross_worker_handoffs": total.to_string(), "handoffs": [],
                 "ownership_dir_full": self.worker_pressure[0].load(Ordering::Relaxed).to_string(),
                 "udp_reply_queue_full": self.worker_pressure[1].load(Ordering::Relaxed).to_string(),
                 "remote_backpressure": self.worker_pressure[2].load(Ordering::Relaxed).to_string(),
@@ -833,6 +842,7 @@ pub(crate) mod xdp {
                 }).collect::<serde_json::Map<_, _>>()),
                 "state_changed_at_unix_ms": changed_at.duration_since(SystemTime::UNIX_EPOCH).ok().map(|at| at.as_millis().to_string()),
             });
+            value["handoffs"] = Value::Array(handoffs);
             if full {
                 if let Some(bank) = bank {
                     let mut realms = [(0u32, 0u64); 64];
@@ -875,7 +885,7 @@ pub(crate) mod xdp {
         #[test]
         fn error_recovery_passive_reads_and_terminal_state_preserve_evidence() {
             let budget = MemoryBudget::new(1 << 20);
-            let diagnostics = Diagnostics::new(&budget, 1, std::iter::once(queue())).unwrap();
+            let diagnostics = Diagnostics::new(&budget, 1, 1, std::iter::once(queue())).unwrap();
             let stats = StatsManager::new();
             assert!(stats.xdp_json(true).is_null());
             stats.install_xdp(Arc::clone(&diagnostics));
@@ -931,12 +941,46 @@ pub(crate) mod xdp {
         }
 
         #[test]
+        fn handoff_counts_keep_each_destination_and_kind() {
+            for workers in [1u8, 2, 3, 4] {
+                let stats =
+                    Diagnostics::new(&MemoryBudget::new(1 << 20), workers, 0, std::iter::empty())
+                        .unwrap();
+                for dest in 0..usize::from(workers) {
+                    stats.record_worker_handoff(dest, false, 1 + dest, true);
+                    stats.record_worker_handoff(dest, true, 64 - dest, false);
+                }
+                let observation = stats.json(true);
+                let rows = observation["handoffs"].as_array().unwrap();
+                assert_eq!(rows.len(), usize::from(workers.max(2)));
+                assert_eq!(
+                    observation["cross_worker_handoffs"],
+                    workers.to_string(),
+                    "aggregate must include every destination"
+                );
+                for (dest, row) in rows.iter().enumerate() {
+                    let active = dest < usize::from(workers);
+                    let n = usize::from(active);
+                    assert_eq!(
+                        row,
+                        &json!([
+                            {"packets": n.to_string(), "l3_bytes": (n*(dest+1)).to_string(), "refused":"0", "refused_l3_bytes":"0"},
+                            {"packets":"0", "l3_bytes":"0", "refused":n.to_string(), "refused_l3_bytes":(n*(64-dest)).to_string()}
+                        ]),
+                        "handoff counters must retain the actual destination {dest}"
+                    );
+                }
+            }
+        }
+
+        #[test]
         fn allocation_admission_saturation_and_projection_are_bounded() {
             let empty = MemoryBudget::new(0);
             let mut consumed = 0;
             assert!(
                 Diagnostics::new(
                     &empty,
+                    1,
                     1,
                     std::iter::once_with(|| {
                         consumed += 1;
@@ -951,7 +995,7 @@ pub(crate) mod xdp {
             observation.sequence = u64::MAX;
             observation.read_errors = u64::MAX;
             let diagnostics =
-                Diagnostics::new(&budget, 4096, std::iter::repeat_n(observation, 4096)).unwrap();
+                Diagnostics::new(&budget, 1, 4096, std::iter::repeat_n(observation, 4096)).unwrap();
             diagnostics.sample(
                 0,
                 SystemTime::UNIX_EPOCH,

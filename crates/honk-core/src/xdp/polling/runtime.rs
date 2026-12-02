@@ -356,7 +356,7 @@ impl Runtime {
     ) -> anyhow::Result<bool> {
         turns.charge();
         if self.polling.poll_change(notification, cx) {
-            self.workers.wake_worker(1);
+            self.workers.wake_others(0);
         }
         self.polling.synchronize();
         #[cfg(test)]
@@ -368,7 +368,7 @@ impl Runtime {
         {
             self.rebuild_polling_context();
         }
-        if self.workers.workers == 2 {
+        if self.workers.workers > 1 {
             self.workers.apply_polling_context(0, &mut self.polling);
         }
         let had_clock = self.polling.last_clock.is_some();

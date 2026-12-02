@@ -299,7 +299,7 @@ struct Runtime {
     pname_support: crate::ebpf::PnameSupportCell,
     realms: Vec<Realm>,
     workers: Arc<worker::Shared>,
-    worker: Option<worker::Worker>,
+    secondaries: Vec<worker::Worker>,
     inbox: tokio::sync::mpsc::Receiver<worker::Envelope>,
     endpoints: PacketEndpoints,
     staging: Vec<u8>,
@@ -326,7 +326,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn prepare_local_workers(&mut self, secondary: &mut [Realm]) -> io::Result<()> {
+    fn prepare_local_workers(&mut self, secondary: &mut [Vec<Realm>]) -> io::Result<()> {
         let eligible = |realm: &Realm| {
             self.endpoints
                 .realm(realm.driver.scope())
@@ -336,13 +336,13 @@ impl Runtime {
         let total_pools = self
             .realms
             .iter()
-            .chain(secondary.iter())
+            .chain(secondary.iter().flatten())
             .filter(|r| eligible(r))
             .count();
         for realm in self
             .realms
             .iter_mut()
-            .chain(secondary.iter_mut())
+            .chain(secondary.iter_mut().flatten())
             .filter(|r| eligible(r))
         {
             realm.driver.make_local(total_pools)?;
@@ -353,7 +353,11 @@ impl Runtime {
         Ok(())
     }
 
-    fn widen_local_workers(&mut self, secondary: &mut [Realm]) {
+    fn widen_local_workers(&mut self, secondary: &mut [Vec<Realm>]) {
+        // Wider output remains the funded pair optimization; other layouts stay narrow.
+        let [secondary] = secondary else {
+            return;
+        };
         for primary in self.realms.iter_mut().filter(|r| r.driver.is_local()) {
             if let Some(other) = secondary
                 .iter_mut()
@@ -363,6 +367,21 @@ impl Runtime {
                 PacketDriver::widen_local_pair(&mut primary.driver, &mut other.driver, frames);
             }
         }
+    }
+
+    async fn grant_workers(
+        &mut self,
+        grants: Vec<tokio::sync::oneshot::Sender<Vec<Realm>>>,
+        secondary: &mut [Vec<Realm>],
+    ) -> anyhow::Result<()> {
+        assert_eq!(grants.len(), secondary.len());
+        self.widen_local_workers(secondary);
+        for (grant, realms) in grants.into_iter().zip(secondary) {
+            grant
+                .send(std::mem::take(realms))
+                .map_err(|_| anyhow::anyhow!("XDP worker stopped before final registration"))?;
+        }
+        poll_fn(|cx| self.workers.all_ready(cx)).await
     }
 
     #[cfg(test)]
@@ -563,6 +582,7 @@ impl Runtime {
             tasks.stop();
         }
         let deadline = Instant::now() + DETACH_BUDGET;
+        self.inbox.close();
         self.workers.begin_close();
         self.gateway.stop_dns();
         if self.topology_lost {
@@ -619,7 +639,7 @@ impl Runtime {
         if failure.is_none() {
             self.workers.quiesce(deadline);
             let workers = Arc::clone(&self.workers);
-            let has_worker = self.worker.is_some();
+            let has_worker = !self.secondaries.is_empty();
             let result = drain_before_detach(
                 deadline,
                 || self.complete_physical_tx(Some(deadline)),
@@ -666,17 +686,22 @@ impl Runtime {
         &mut self,
         cx: &mut Context<'_>,
         timer: Pin<&mut Option<tokio::time::Sleep>>,
-        secondary: &mut [Realm],
+        secondary: &mut [Vec<Realm>],
     ) -> Poll<()> {
         let now = Instant::now();
         let mut more = self.service_scopes(cx, now);
-        for realm in secondary.iter_mut() {
+        for realm in secondary.iter_mut().flatten() {
             more |= realm.driver.service(cx, now);
         }
         let deadline = self
             .scope_deadline()
             .into_iter()
-            .chain(secondary.iter().filter_map(|realm| realm.driver.deadline()))
+            .chain(
+                secondary
+                    .iter()
+                    .flatten()
+                    .filter_map(|realm| realm.driver.deadline()),
+            )
             .min();
         poll_deadline(timer, if more { Some(now) } else { deadline }, now, cx)
     }
@@ -753,7 +778,7 @@ impl Drop for Runtime {
             std::mem::forget((
                 std::mem::take(&mut self.devices),
                 std::mem::take(&mut self.realms),
-                self.worker.take(),
+                std::mem::take(&mut self.secondaries),
                 self._memory.take(),
                 self.endpoints.clone(),
                 Arc::clone(&self.workers),
@@ -1051,10 +1076,11 @@ async fn run_capture(
     // The outer coordinator retains every relay registration and the endpoint close authority
     // even if the rest of capture unwinds or must retain its actual NIC owners.
     *capture = Some((Arc::clone(&workers), endpoints.clone()));
-    let mut local_realms = Vec::with_capacity(realms.len());
-    let mut remote_realms = Vec::with_capacity(realms.len());
+    let mut realm_sets: Vec<Vec<Realm>> = (0..workers.workers)
+        .map(|_| Vec::with_capacity(realms.len()))
+        .collect();
     for (device, link, scope) in realms {
-        for worker_index in 0..usize::from(workers.workers) {
+        for (worker_index, owned) in realm_sets.iter_mut().enumerate() {
             let Some(index) = drivers
                 .iter()
                 .position(|driver| driver.scope() == scope && driver.worker() == worker_index)
@@ -1091,15 +1117,13 @@ async fn run_capture(
                 driver: drivers.swap_remove(index),
                 pending: [None, None],
             };
-            if worker_index == 0 {
-                local_realms.push(realm);
-            } else {
-                remote_realms.push(realm);
-            }
+            owned.push(realm);
         }
     }
-    let realms = local_realms;
-    let [inbox, remote_inbox] = inboxes;
+    let (primary, remote_realms) = realm_sets.split_first_mut().expect("capture coordinator");
+    let realms = std::mem::take(primary);
+    let mut inboxes = inboxes.into_iter();
+    let inbox = inboxes.next().expect("coordinator mailbox");
     let mut runtime = Runtime {
         devices: std::mem::take(&mut devices.0),
         topology,
@@ -1120,7 +1144,7 @@ async fn run_capture(
         pname_support,
         realms,
         workers: Arc::clone(&workers),
-        worker: None,
+        secondaries: Vec::with_capacity(remote_realms.len()),
         inbox,
         endpoints,
         staging,
@@ -1150,8 +1174,8 @@ async fn run_capture(
         .datapath
         .as_ref()
         .and_then(|datapath| datapath.direct);
-    if let Err(error) = runtime.prepare_local_workers(&mut remote_realms) {
-        workers.failed(0, error.into());
+    if let Err(error) = runtime.prepare_local_workers(remote_realms) {
+        workers.reject_startup(error.into());
     }
     let relay_candidate = runtime.relay_candidates(direct).next().is_some();
     let aux_startup = runtime.start_auxiliary(auxiliary, &mut drivers, &shared_runtime);
@@ -1159,38 +1183,23 @@ async fn run_capture(
         drivers.is_empty(),
         "every prepared scope has its exact service owner"
     );
-    let deferred = remote_realms.iter().any(|r| r.driver.is_local());
-    let mut setup = (workers.workers == 2 && (deferred || relay_candidate))
-        .then(|| workers.defer_secondary_ready());
-    if workers.workers == 2 {
-        match worker::Worker::start(
-            Arc::clone(&workers),
-            &mut runtime.devices,
-            if deferred {
-                Vec::new()
-            } else {
-                std::mem::take(&mut remote_realms)
-            },
-            runtime.endpoints.clone(),
-            remote_inbox,
-            runtime.polling.participant(),
-            Arc::clone(&runtime.polling_budget),
-            Arc::clone(&shutdown),
-        ) {
-            Ok(worker) => runtime.worker = Some(worker),
-            Err(error) => workers.failed(1, error.into()),
+    let mut grants = match runtime.start_workers(inboxes, &shutdown) {
+        Ok(grants) => grants,
+        Err(error) => {
+            workers.reject_startup(error.into());
+            Vec::new()
         }
-    }
+    };
     workers.ready(0);
     let timer = None;
     tokio::pin!(timer);
     // The drivers already exist: a failed start's supervisor cleanup waits on their service.
     let startup_failure = wait_capture_startup(
         &workers,
-        setup.is_some(),
+        true,
         &shutdown,
         |cx| owner.poll_ready(cx),
-        |cx| runtime.poll_scopes(cx, timer.as_mut(), &mut remote_realms),
+        |cx| runtime.poll_scopes(cx, timer.as_mut(), remote_realms),
     )
     .await
     .err();
@@ -1235,17 +1244,9 @@ async fn run_capture(
             if relay_candidate {
                 *primary_relay = workers.prepare_relays(&runtime.polling_budget)?;
             }
-            if let Some(setup) = setup.take() {
-                // Both native watch sets and gateway/relay grants now exist. Grow a local pair
-                // together while both unused drivers are still in the coordinator's custody.
-                runtime.widen_local_workers(&mut remote_realms);
-                setup
-                    .send(std::mem::take(&mut remote_realms))
-                    .map_err(|_| {
-                        anyhow::anyhow!("XDP secondary stopped before final registration")
-                    })?;
-                poll_fn(|cx| workers.all_ready(cx)).await?;
-            }
+            runtime
+                .grant_workers(std::mem::take(&mut grants), remote_realms)
+                .await?;
             // Mandatory startup reservations must fit before either output window grows.
             if workers.workers == 2 && !runtime.endpoints.is_closing() {
                 for realm in runtime.realms.iter().filter(|r| !r.driver.is_local()) {
@@ -1272,14 +1273,24 @@ async fn run_capture(
         }
         .await
     };
-    drop(setup);
+    drop(grants);
     // Startup may have failed before handoff. Return these unused driver rights to their
     // joined endpoint owners before closing capture and waiting for those owners.
-    drop(remote_realms);
+    drop(realm_sets);
     let (epoll, mut failure) = match activate {
         Ok(poll) => (poll, startup_failure),
         Err(error) => (None, Some(error)),
     };
+    if failure.is_some() {
+        let joined = worker::Worker::stop_and_join(
+            &workers,
+            &mut runtime.secondaries,
+            &mut runtime.devices,
+            true,
+        )
+        .await;
+        fold_capture_result(&mut failure, joined);
+    }
     runtime.capture_plan.take();
     runtime.capture_plan_memory.take();
     if failure.is_none() {
@@ -1368,8 +1379,13 @@ async fn run_capture(
         std::mem::forget((runtime, plane));
         return (None, Err(failure.unwrap()));
     }
-    if let Some(worker) = &mut runtime.worker
-        && let Err(error) = worker.join().await
+    if let Err(error) = worker::Worker::stop_and_join(
+        &workers,
+        &mut runtime.secondaries,
+        &mut runtime.devices,
+        false,
+    )
+    .await
     {
         fail_local_applications(&mut runtime.realms);
         fold_capture_result(&mut failure, Err(error));
@@ -1377,6 +1393,7 @@ async fn run_capture(
         std::mem::forget((runtime, plane));
         return (None, Err(failure.unwrap()));
     }
+    while runtime.inbox.recv().await.is_some() {}
     runtime.sample_queues();
     let ports_ready = runtime.ports_ready_for_backend_teardown();
     if !ports_ready {
@@ -1431,7 +1448,7 @@ struct PreparedRuntime {
     source_support: crate::ebpf::PnameSupport,
     realms: Vec<RealmPlan>,
     workers: Arc<worker::Shared>,
-    inboxes: [tokio::sync::mpsc::Receiver<worker::Envelope>; 2],
+    inboxes: Vec<tokio::sync::mpsc::Receiver<worker::Envelope>>,
     scope_pairs: Vec<(PacketRealm, Vec<crate::control::netstack::PacketOwner>)>,
     memory: MemoryReservation,
     staging: Vec<u8>,

@@ -81,10 +81,12 @@ pub(super) const READ_EDGE: u32 = (libc::EPOLLIN | libc::EPOLLET) as u32;
 
 pub(super) fn diagnostics(
     devices: &[Device],
+    workers: u8,
     budget: &Arc<MemoryBudget>,
 ) -> io::Result<Arc<Diagnostics>> {
     Diagnostics::new(
         budget,
+        workers,
         devices.iter().map(|device| device.queues.len()).sum(),
         devices.iter().flat_map(|device| {
             device.queues.iter().map(|queue| QueueObservation {

@@ -137,7 +137,7 @@ pub(super) fn run_active_epoll_loop(
             }
             if !progress && !poll.wake.is_pending() {
                 if runtime.polling.poll_change(notification.as_mut(), cx) {
-                    runtime.workers.wake_worker(1);
+                    runtime.workers.wake_others(0);
                 } else {
                     let now = Instant::now();
                     let count = poll.wait(runtime.next_deadline(now), now, &mut events)?;

@@ -13,10 +13,10 @@ impl Shared {
         }
         contexts[worker] = Some(context);
         drop(contexts);
-        for changed in &self.context_changed {
-            changed.store(true, Ordering::Release);
+        for slot in &self.slots {
+            slot.context_changed.store(true, Ordering::Release);
         }
-        self.wake_worker(1 - worker);
+        self.wake_others(worker);
     }
 
     pub(in crate::xdp) fn combined_polling_context(&self) -> Result<String, &'static str> {
@@ -24,7 +24,7 @@ impl Shared {
         let mut hash = Sha256::new();
         hash.update(b"honk-xdp-fixed-owner-v1");
         hash.update([self.workers]);
-        for (worker, context) in contexts.iter().take(usize::from(self.workers)).enumerate() {
+        for (worker, context) in contexts.iter().enumerate() {
             let context = context
                 .as_ref()
                 .ok_or("context_unavailable")?
@@ -37,7 +37,10 @@ impl Shared {
     }
 
     pub(in crate::xdp) fn apply_polling_context(&self, worker: usize, polling: &mut AdaptivePoll) {
-        if self.context_changed[worker].swap(false, Ordering::AcqRel) {
+        if self.slots[worker]
+            .context_changed
+            .swap(false, Ordering::AcqRel)
+        {
             polling.context(self.combined_polling_context());
         }
     }
@@ -61,7 +64,7 @@ impl WorkerRuntime {
             let mut context = self.polling_prefix.clone()?;
             let affinity = polling::owner_affinity()?;
             context.bytes(&affinity);
-            context.number(1);
+            context.number(self.owner_id as u64);
             context.number(self.devices.len() as u64);
             context.number(self.realms.len() as u64);
             context.number(FRAME_SIZE as u64);
@@ -101,7 +104,7 @@ impl WorkerRuntime {
             self.polling_affinity = Some(affinity);
             Ok(context.finish())
         })();
-        self.shared.polling_context(1, context);
+        self.shared.polling_context(self.owner_id, context);
         self.polling.context(self.shared.combined_polling_context());
         self.context_revision = self.polling.revision();
         self.context_recheck = false;
@@ -172,7 +175,8 @@ impl WorkerRuntime {
         if self.context_revision != self.polling.revision() || self.context_recheck {
             self.rebuild_polling_context();
         }
-        self.shared.apply_polling_context(1, &mut self.polling);
+        self.shared
+            .apply_polling_context(self.owner_id, &mut self.polling);
         let had_clock = self.polling.last_clock.is_some();
         self.polling.boundary(0, 0);
         if self.polling.clock_requires_policy_recheck(had_clock) {
@@ -281,7 +285,7 @@ impl WorkerRuntime {
         };
         match interval.finish() {
             Ok(record) => tracing::debug!(
-                worker = 1,
+                worker = self.owner_id,
                 reason,
                 elapsed_ns = record.elapsed_ns,
                 charged_ns = record.charged_ns,

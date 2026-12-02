@@ -1503,7 +1503,7 @@ mod tests {
         let budget = MemoryBudget::new(4096);
         let shadow = GatewayShadow {
             projection: Weak::new(),
-            diagnostics: Diagnostics::new(&budget, 0, std::iter::empty()).unwrap(),
+            diagnostics: Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap(),
             admission: Arc::new(AtomicBool::new(true)),
             healthy: Arc::new(AtomicBool::new(true)),
             shutdown: Arc::new(ShutdownIntent::default()),

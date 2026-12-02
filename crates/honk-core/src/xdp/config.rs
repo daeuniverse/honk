@@ -783,9 +783,9 @@ pub(super) async fn prepare(
     for aux in &auxiliary {
         realm_scopes.insert(aux.realm(), aux.scope());
     }
-    // Worker 1 takes its immutable reference before registering its queues.
+    // Every queue owner takes this immutable reference before registering its watches.
     assert!(workers.placements.set(Arc::new(placements)).is_ok());
-    let diagnostics = diagnostics(&devices, &budget)?;
+    let diagnostics = diagnostics(&devices, workers.workers, &budget)?;
     workers
         .diagnostics
         .set(Arc::clone(&diagnostics))

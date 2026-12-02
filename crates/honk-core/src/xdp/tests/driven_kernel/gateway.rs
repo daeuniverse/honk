@@ -142,9 +142,13 @@ impl Fixture {
             &mut warned,
         )
         .await?;
-        if let Some(worker) = &mut self.runtime.worker {
-            worker.join().await?;
-        }
+        worker::Worker::stop_and_join(
+            &self.runtime.workers,
+            &mut self.runtime.secondaries,
+            &mut self.runtime.devices,
+            false,
+        )
+        .await?;
         ensure!(
             self.runtime.ports_ready_for_backend_teardown(),
             "XDP queues still own buffers at fixture teardown"

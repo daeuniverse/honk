@@ -201,76 +201,88 @@ fn envelope(shared: &Shared, number: u8, scope: ScopeId, at: Instant) -> Envelop
         peer: None,
         l3_offset: 0,
         l3_length: 7,
-        payload: Payload::Ingress,
+        payload: Payload::Ingress { source_owner: 0 },
     }
 }
 
 #[test]
 fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
     let budget = MemoryBudget::new(32 << 20);
-    let (shared, [mut first, mut second]) =
-        Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(false))).unwrap();
-    let diagnostics = Diagnostics::new(&budget, 0, std::iter::empty()).unwrap();
-    shared.diagnostics.set(Arc::clone(&diagnostics)).unwrap();
-    assert_eq!(diagnostics.json(false)["cross_worker_handoffs"], "0");
-    let scope = ScopeId::allocate().unwrap();
-    let at = Instant::now();
-    for number in 0..64 {
-        assert!(
-            shared
-                .send(
-                    usize::from(number >= 32),
-                    envelope(&shared, number, scope, at)
-                )
-                .is_ok()
-        );
-    }
-    assert!(
-        matches!(shared.handoff_cell(1, true, || 23), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-        "queued and processing storage share the same 64 cells"
-    );
-    let processing = first.try_recv().unwrap();
-    assert!(
-        shared.pool.take().is_none(),
-        "dequeue does not refund storage still being processed"
-    );
-    assert_eq!(processing.ingress_at, at);
-    assert_eq!(&processing.cell.bytes.as_ref().unwrap()[..8], &[2; 8]);
-    assert_eq!(processing.ip(), &[0, 0, 0, 0, 1, 1, 1]);
-    drop(processing);
-    let returned = shared.pool.take().unwrap();
-    assert!(shared.pool.take().is_none());
-    drop(returned);
-    for number in 1..32 {
-        let packet = first.try_recv().unwrap();
-        assert_eq!(packet.ip()[0], number);
-        assert_eq!(packet.path, path());
-    }
-    for number in 32..64 {
-        assert_eq!(second.try_recv().unwrap().ip()[0], number);
-    }
-    assert_eq!(shared.pool.free.lock().len(), CELLS);
-    for number in 0..32 {
-        assert!(shared.send(0, envelope(&shared, number, scope, at)).is_ok());
-    }
-    let refused = shared
-        .send(0, envelope(&shared, 32, scope, at))
-        .err()
+    for workers in 2..=4 {
+        let (shared, inboxes) = Shared::new(
+            workers,
+            128,
+            usize::from(workers),
+            &budget,
+            Arc::new(AtomicBool::new(false)),
+        )
         .unwrap();
-    assert_eq!(
-        refused.ip()[0],
-        32,
-        "a full destination returns the actual owned envelope"
-    );
-    drop(refused);
-    let full = diagnostics.json(true);
-    assert_eq!(full["cross_worker_handoffs"], "96");
-    assert_eq!(
-        full["handoffs"][0][0],
-        serde_json::json!({"packets":"64", "l3_bytes":"448", "refused":"1", "refused_l3_bytes":"7"})
-    );
-    assert_eq!(full["handoffs"][1][0]["l3_bytes"], "224");
-    assert_eq!(full["handoffs"][1][1]["refused_l3_bytes"], "23");
+        let mut inboxes = inboxes.into_iter();
+        let mut first = inboxes.next().unwrap();
+        let mut last = inboxes.next_back().unwrap();
+        let dest = usize::from(workers - 1);
+        let diagnostics = Diagnostics::new(&budget, workers, 0, std::iter::empty()).unwrap();
+        shared.diagnostics.set(Arc::clone(&diagnostics)).unwrap();
+        assert_eq!(diagnostics.json(false)["cross_worker_handoffs"], "0");
+        let scope = ScopeId::allocate().unwrap();
+        let at = Instant::now();
+        for number in 0..64 {
+            assert!(
+                shared
+                    .send(
+                        if number < 32 { 0 } else { dest },
+                        envelope(&shared, number, scope, at)
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(
+            matches!(shared.handoff_cell(dest, true, || 23), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+            "queued and processing storage share the same 64 cells"
+        );
+        let processing = first.try_recv().unwrap();
+        assert!(
+            shared.pool.take().is_none(),
+            "dequeue does not refund storage still being processed"
+        );
+        assert_eq!(processing.ingress_at, at);
+        assert_eq!(&processing.cell.bytes.as_ref().unwrap()[..8], &[2; 8]);
+        assert_eq!(processing.ip(), &[0, 0, 0, 0, 1, 1, 1]);
+        drop(processing);
+        let returned = shared.pool.take().unwrap();
+        assert!(shared.pool.take().is_none());
+        drop(returned);
+        for number in 1..32 {
+            let packet = first.try_recv().unwrap();
+            assert_eq!(packet.ip()[0], number);
+            assert_eq!(packet.path, path());
+        }
+        for number in 32..64 {
+            assert_eq!(last.try_recv().unwrap().ip()[0], number);
+        }
+        assert_eq!(shared.pool.free.lock().len(), CELLS);
+        for number in 0..32 {
+            assert!(shared.send(0, envelope(&shared, number, scope, at)).is_ok());
+        }
+        let refused = shared
+            .send(0, envelope(&shared, 32, scope, at))
+            .err()
+            .unwrap();
+        assert_eq!(
+            refused.ip()[0],
+            32,
+            "a full destination returns the actual owned envelope"
+        );
+        drop(refused);
+        let full = diagnostics.json(true);
+        assert_eq!(full["cross_worker_handoffs"], "96");
+        assert_eq!(
+            full["handoffs"][0][0],
+            serde_json::json!({"packets":"64", "l3_bytes":"448", "refused":"1", "refused_l3_bytes":"7"})
+        );
+        assert_eq!(full["handoffs"][dest][0]["l3_bytes"], "224");
+        assert_eq!(full["handoffs"][dest][1]["refused_l3_bytes"], "23");
+    }
 }
 
 #[test]
@@ -700,10 +712,8 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                 )
                 .unwrap()
         };
-        let deliver = |inboxes: &mut [mpsc::Receiver<Envelope>; 2],
-                       worker: usize,
-                       original: &[u8]| {
-            let mut queued = inboxes[worker].try_recv().unwrap();
+        let deliver = |inboxes: &mut [mpsc::Receiver<Envelope>], worker: usize, original: &[u8]| {
+            let queued = inboxes[worker].try_recv().unwrap();
             if queued.body.is_some() {
                 let ip = wire::parse_ip(queued.ip()).unwrap();
                 let expected = wire::parse_ip(original).unwrap();
@@ -965,8 +975,9 @@ async fn idle_secondary_rearms_quiesce_after_begin_close_during_wake_drain() {
 async fn quiesce_mailbox(close_before_start: bool) {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let admission = Arc::new(AtomicBool::new(true));
-    let (shared, [_, receiver]) = Shared::new(2, 128, 2, &budget, Arc::clone(&admission)).unwrap();
-    let permit = shared.senders[1].clone().try_reserve_owned().unwrap();
+    let (shared, mut inboxes) = Shared::new(2, 128, 2, &budget, Arc::clone(&admission)).unwrap();
+    let receiver = inboxes.pop().unwrap();
+    let permit = shared.slots[1].sender.clone().try_reserve_owned().unwrap();
     assert!(
         shared
             .placements
@@ -992,9 +1003,9 @@ async fn quiesce_mailbox(close_before_start: bool) {
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
 
     let mut worker = Worker::start(
+        1,
         Arc::clone(&shared),
-        &mut [],
-        Vec::new(),
+        &mut Vec::new(),
         endpoints.clone(),
         receiver,
         polling,
@@ -1012,12 +1023,12 @@ async fn quiesce_mailbox(close_before_start: bool) {
         .await
         .unwrap();
         // Force begin_close into the first pass after idle, before it drains old wakes.
-        shared
-            .close_before_secondary_drain
+        shared.slots[1]
+            .close_before_drain
             .store(true, Ordering::Release);
         shared.wake_worker(1);
     }
-    tokio::time::timeout(Duration::from_secs(5), shared.senders[1].closed())
+    tokio::time::timeout(Duration::from_secs(5), shared.slots[1].sender.closed())
         .await
         .unwrap();
     // Once the receiver closes, this pass has already sampled an unarmed drain.
@@ -1032,10 +1043,10 @@ async fn quiesce_mailbox(close_before_start: bool) {
     let rejected = shared.send(1, envelope(&shared, 7, scope.scope(), Instant::now()));
     assert!(rejected.is_err());
     drop(rejected);
-    assert!(!shared.states[1].lock().exited);
+    assert!(!shared.lifecycle.lock().owners[1].exited);
     endpoints.close();
     supervisor.run().await.unwrap();
-    let mut joining = std::pin::pin!(worker.join());
+    let mut joining = std::pin::pin!(worker.join(&mut []));
     assert!(
         futures::poll!(joining.as_mut()).is_pending(),
         "a producer's reserved mailbox slot keeps the closed receiver nonterminal"
@@ -1055,12 +1066,12 @@ fn emergency_close_revokes_worker_drain_permission() {
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     shared.quiesce(deadline);
-    assert!(shared.can_kick_outstanding());
+    assert!(shared.can_kick_outstanding(1));
 
     shared.close();
     shared.quiesce(deadline);
-    assert!(!shared.can_kick_outstanding());
-    shared.acknowledge_quiescence();
+    assert!(!shared.can_kick_outstanding(1));
+    shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(shared.poll_quiesced(&mut cx).is_pending());
 }
@@ -1070,8 +1081,8 @@ fn elapsed_quiesce_deadline_prevents_a_late_acknowledgement() {
     let budget = MemoryBudget::new(32 << 20);
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
     shared.quiesce(Instant::now());
-    assert!(!shared.can_kick_outstanding());
-    shared.acknowledge_quiescence();
+    assert!(!shared.can_kick_outstanding(1));
+    shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(shared.poll_quiesced(&mut cx).is_pending());
 }
@@ -1088,11 +1099,13 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
         failed.recv().unwrap();
         thread_shared.failed(1, anyhow::anyhow!("injected retained worker failure"));
         let _ = retained.recv();
-        thread_shared.states[1].lock().exited = true;
+        thread_shared.lifecycle.lock().owners[1].exited = true;
         thread_shared.wake_worker(0);
         let _ = finished.send(());
+        Vec::new()
     });
     let mut worker = Worker {
+        owner_id: 1,
         shared: Arc::clone(&shared),
         thread: Some(thread),
     };
@@ -1101,7 +1114,7 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
     tokio::pin!(quiescing);
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
     let result = {
-        let joining = worker.join();
+        let joining = worker.join(&mut []);
         tokio::pin!(joining);
         poll_fn(|cx| match joining.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
@@ -1118,7 +1131,7 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
         .thread
         .as_ref()
         .is_some_and(|thread| !thread.is_finished());
-    let still_nonterminal = !shared.states[1].lock().exited;
+    let still_nonterminal = !shared.lifecycle.lock().owners[1].exited;
     release.send(()).unwrap();
     terminal.await.unwrap();
     if let Some(thread) = worker.thread.take() {
@@ -1156,7 +1169,8 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
     const WAIT: Duration = Duration::from_secs(5);
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let admission = Arc::new(AtomicBool::new(false));
-    let (shared, [_, receiver]) = Shared::new(2, 128, 2, &budget, Arc::clone(&admission)).unwrap();
+    let (shared, mut inboxes) = Shared::new(2, 128, 2, &budget, Arc::clone(&admission)).unwrap();
+    let receiver = inboxes.pop().unwrap();
     assert!(
         shared
             .placements
@@ -1184,9 +1198,9 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
             .is_pending()
     );
     let mut worker = Worker::start(
+        1,
         Arc::clone(&shared),
-        &mut [],
-        Vec::new(),
+        &mut Vec::new(),
         endpoints.clone(),
         receiver,
         polling,
@@ -1224,12 +1238,12 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         shared.all_ready(&mut Context::from_waker(std::task::Waker::noop())),
         Poll::Ready(Err(_))
     ));
-    let joined = tokio::time::timeout(WAIT, worker.join())
+    let joined = tokio::time::timeout(WAIT, worker.join(&mut []))
         .await
         .expect("join must report failure without waiting for the retained thread")
         .unwrap_err();
     assert_eq!(joined.to_string(), failure.to_string());
-    assert!(!shared.states[1].lock().exited);
+    assert!(!shared.lifecycle.lock().owners[1].exited);
     assert!(
         worker
             .thread
@@ -1243,7 +1257,7 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         .unwrap()
         .unwrap();
     assert!(
-        !shared.senders[1].is_closed(),
+        !shared.slots[1].sender.is_closed(),
         "the retained worker still owns its mailbox"
     );
 }

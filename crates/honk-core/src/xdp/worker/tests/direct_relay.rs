@@ -51,7 +51,8 @@ impl Capture {
     async fn start(primary: &mut Option<TokioRuntime>) -> Self {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let admission = Arc::new(AtomicBool::new(false));
-        let (shared, [_, receiver]) = Shared::new(2, 1500, 2, &budget, admission.clone()).unwrap();
+        let (shared, mut inboxes) = Shared::new(2, 1500, 2, &budget, admission.clone()).unwrap();
+        let receiver = inboxes.pop().unwrap();
         let (realm, owners) = capture_realm(1500, 1, 16, 2, 1, &budget).unwrap();
         realm.install_admission_fence(admission).unwrap();
         assert!(
@@ -85,11 +86,11 @@ impl Capture {
         )
         .await
         .unwrap();
-        let setup = shared.defer_secondary_ready();
+        let setup = shared.defer_ready(1);
         let worker = Worker::start(
+            1,
             shared.clone(),
-            &mut [],
-            Vec::new(),
+            &mut Vec::new(),
             endpoints.clone(),
             receiver,
             polling,
@@ -120,15 +121,8 @@ impl Capture {
         assert!(setup.send(Vec::new()).is_ok());
         poll_fn(|cx| shared.all_ready(cx)).await.unwrap();
         let owners = shared.relays.get().unwrap();
-        let first = owners.primary.handle.get().unwrap().id();
-        let second = owners
-            .secondary
-            .as_ref()
-            .unwrap()
-            .handle
-            .get()
-            .unwrap()
-            .id();
+        let first = owners[0].handle.get().unwrap().id();
+        let second = owners[1].handle.get().unwrap().id();
         let control = tokio::runtime::Handle::current().id();
         assert_eq!(first, primary.as_ref().unwrap().handle().id());
         assert_ne!(first, control);
@@ -261,11 +255,7 @@ impl Capture {
         let (parked, entered) = sync_channel::channel();
         let (resume, resumed) = sync_channel::channel();
         let owners = self.shared.relays.get().unwrap();
-        let owner = match shard {
-            0 => &owners.primary,
-            1 => owners.secondary.as_ref().unwrap(),
-            _ => unreachable!(),
-        };
+        let owner = &owners[shard];
         owner.handle.get().unwrap().spawn(async move {
             parked.send(()).unwrap();
             let _ = resumed.recv_timeout(WAIT * 2);
@@ -450,7 +440,7 @@ fn both_shards_relay_bytes_and_fin_on_their_own_runtime() {
     capture.endpoints.close();
     capture.assert_closed();
     run(&parent, capture.join_endpoints());
-    run(&primary, capture.worker.join()).unwrap();
+    run(&primary, capture.worker.join(&mut [])).unwrap();
     drop(primary);
     drop(capture);
     assert_eq!(budget.used(), 0);
@@ -478,7 +468,7 @@ fn secondary_mailbox_runs_while_legacy_scheduler_is_parked() {
     let failure = run(&observer, capture.secondary_error());
     capture.assert_closed();
     assert!(failure.to_string().contains("coordinator-only ingress"));
-    assert!(!capture.shared.states[1].lock().exited);
+    assert!(!capture.shared.lifecycle.lock().owners[1].exited);
     parked.send(()).unwrap();
     capture.endpoints.close();
     run(&parent, capture.join_endpoints());
@@ -533,7 +523,7 @@ fn secondary_error_after_ready_or_live_relay_closes_admission() {
                 .contains("coordinator-only ingress")
         );
         assert!(capture.endpoints.is_closing());
-        assert!(!capture.shared.states[1].lock().exited);
+        assert!(!capture.shared.lifecycle.lock().owners[1].exited);
         run(&parent, capture.join_endpoints());
     }
 }
@@ -601,5 +591,5 @@ fn unwind_with_parked_relay(shard: usize) {
         "terminal result retained the original upstream FD"
     );
     run(&parent, capture.join_endpoints());
-    run(&primary, capture.worker.join()).unwrap();
+    run(&primary, capture.worker.join(&mut [])).unwrap();
 }
