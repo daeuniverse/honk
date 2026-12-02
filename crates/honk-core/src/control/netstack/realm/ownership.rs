@@ -102,7 +102,7 @@ pub(super) struct OwnershipDir {
     placement: RandomState,
     shards: [RwLock<Shard>; 2],
     per_shard: usize,
-    workers: usize,
+    stripes: usize,
     full: std::sync::atomic::AtomicU64,
 }
 
@@ -111,23 +111,23 @@ impl OwnershipDir {
         count.checked_mul(size_of::<Cell>() + size_of::<usize>())
     }
 
-    pub(super) fn new(count: usize, workers: usize) -> Self {
-        assert!((1..=2).contains(&workers) && count.is_multiple_of(workers));
-        let per_shard = count / workers;
+    pub(super) fn new(count: usize, stripes: usize) -> Self {
+        assert!((1..=2).contains(&stripes) && count.is_multiple_of(stripes));
+        let per_shard = count / stripes;
         Self {
             placement: RandomState::new(),
-            shards: std::array::from_fn(|worker| {
-                RwLock::new(Shard::new(if worker < workers { per_shard } else { 0 }))
+            shards: std::array::from_fn(|stripe| {
+                RwLock::new(Shard::new(if stripe < stripes { per_shard } else { 0 }))
             }),
             per_shard,
-            workers,
+            stripes,
             full: 0.into(),
         }
     }
 
     fn location(&self, tuple: Tuple) -> (usize, usize) {
         let hash = self.placement.hash_one(tuple) as usize;
-        (hash % self.workers, (hash / self.workers) % self.per_shard)
+        (hash % self.stripes, (hash / self.stripes) % self.per_shard)
     }
 
     fn owner(&self, tuple: Tuple, published: bool) -> Option<usize> {
@@ -137,7 +137,7 @@ impl OwnershipDir {
             Some(shard.cells[index].entry.as_ref().unwrap().worker)
         };
         let local = lookup(&self.shards[home].read());
-        if local.is_some() || self.workers == 1 {
+        if local.is_some() || self.stripes == 1 {
             return local;
         }
         // During TIME_WAIT reuse the replacement can enter the home shard before an
@@ -157,7 +157,7 @@ impl OwnershipDir {
                 })
             })
         };
-        if self.workers == 1 {
+        if self.stripes == 1 {
             return retains(&self.shards[0].read());
         }
         let shards = [self.shards[0].read(), self.shards[1].read()];
@@ -172,7 +172,7 @@ impl OwnershipDir {
         admission: bool,
     ) -> io::Result<(usize, TcpClaim)> {
         let (home, bucket) = self.location(tuple);
-        if self.workers == 1 {
+        if self.stripes == 1 {
             let mut shard = self.shards[0].write();
             if shard.free == END {
                 return Err(self.refuse());
@@ -189,7 +189,7 @@ impl OwnershipDir {
             ));
         }
         // A home bucket can overflow into the other shard. Serialize first reservation
-        // and replacement in the same lock order, without reading either worker's Stack.
+        // and replacement in the same lock order, without reading a worker's Stack.
         let mut shards = [self.shards[0].write(), self.shards[1].write()];
         let mut target = None;
         let mut owner = local;
@@ -238,7 +238,7 @@ impl OwnershipDir {
 
     fn retire(&self, worker: usize, tuple: Tuple, id: FlowId) {
         let (home, bucket) = self.location(tuple);
-        for which in [home, 1 - home].into_iter().take(self.workers) {
+        for which in [home, 1 - home].into_iter().take(self.stripes) {
             let mut shard = self.shards[which].write();
             if let Some(index) = shard.find(bucket, tuple, |entry| {
                 entry.worker == worker && entry.flow == Some(id)
@@ -407,13 +407,12 @@ impl PacketRealm {
         drop(state);
         // Shared embeddings receive under the scope mutex and then take half_open.
         // This temporary dispatch pin keeps the cell stable across the reverse lookup.
-        let worker = if self.owners()[preferred].retains_tcp(tuple.0, tuple.1)
-            || !self.owners()[1 - preferred].retains_tcp(tuple.0, tuple.1)
-        {
-            preferred
-        } else {
-            1 - preferred
-        };
+        let (before, from_preferred) = self.owners().split_at(preferred);
+        let worker = from_preferred
+            .iter()
+            .chain(before)
+            .find(|owner| owner.retains_tcp(tuple.0, tuple.1))
+            .map_or(preferred, PacketScope::worker);
         let mut state = resources.half_open.lock();
         let entry = state.claims[index]
             .as_mut()

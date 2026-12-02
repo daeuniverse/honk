@@ -92,6 +92,8 @@ const READINESS_FALLBACK: std::time::Duration = std::time::Duration::from_millis
 #[cfg(packet_datapath)]
 pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
 #[cfg(packet_datapath)]
+pub(crate) const MAX_XDP_WORKERS: u8 = 4;
+#[cfg(packet_datapath)]
 const CAPTURE_CONTROL_FRAMES: usize = 32;
 #[cfg(target_os = "linux")]
 pub(crate) const CAPTURE_WIDE_BULK_FRAMES: usize = 256;

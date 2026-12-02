@@ -39,8 +39,8 @@ use crate::control::netstack::{capture_realm, capture_scope};
 use crate::control::{
     ControlPlane,
     netstack::{
-        CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput,
-        OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
+        CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MAX_XDP_WORKERS,
+        MaterializedOutput, OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
         capture_realm_for_workers,
     },
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},

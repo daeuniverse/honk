@@ -6,20 +6,31 @@ mod retention;
 #[test]
 fn bond_realm_workers_fit_every_member() {
     assert_eq!(realm_worker_count(2, [1, 2].into_iter()), 1);
+    assert_eq!(realm_worker_count(4, [4, 1].into_iter()), 1);
+    assert_eq!(realm_worker_count(4, [4, 3].into_iter()), 3);
 }
 
 #[test]
 fn direct_relay_requires_matching_physical_owners_and_one_endpoint_member() {
     let endpoint = Some(DirectProfile::Endpoint);
-    assert!(direct_relay_eligible(endpoint, 1, 1, 1, true));
-    assert!(direct_relay_eligible(endpoint, 2, 2, 1, true));
+    for workers in 1..=4 {
+        assert!(direct_relay_eligible(
+            endpoint,
+            workers,
+            usize::from(workers),
+            1,
+            true
+        ));
+    }
     for (profile, workers, owners, members, physical) in [
         (endpoint, 1, 1, 1, false),
         (endpoint, 2, 2, 1, false),
         (endpoint, 2, 1, 1, true),
         (endpoint, 1, 2, 1, true),
         (endpoint, 2, 3, 1, true),
-        (endpoint, 3, 3, 1, true),
+        (endpoint, 4, 3, 1, true),
+        (endpoint, 5, 5, 1, true),
+        (endpoint, 8, 8, 1, true),
         (endpoint, 0, 0, 1, true),
         (endpoint, 2, 2, 2, true),
         (endpoint, 1, 1, 0, true),

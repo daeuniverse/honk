@@ -649,11 +649,39 @@ fn ipv4_halves(packet: &[u8]) -> [Vec<u8>; 2] {
 async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_and_fragments() {
     use futures::FutureExt as _;
     use tokio::io::AsyncReadExt;
-    for members in [1, 2] {
+    for (w, queues, syn_queue, owner) in [
+        (2u8, &[2][..], 1, 1),
+        (2, &[2, 2], 1, 0),
+        (3, &[6], 5, 2),
+        (4, &[4], 2, 2),
+        (4, &[4, 1], 3, 0),
+    ] {
+        let workers = usize::from(w);
+        let members = queues.len();
+        let last_rx = workers - 1;
+        let incoming = queue_owner(syn_queue, workers);
+        let migrated = if owner == 0 { last_rx } else { 0 };
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (shared, mut inboxes) =
-            Shared::new(2, 1600, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
-        let (realm, owners) = capture_realm(1500, 1, 16, 2, members, &budget).unwrap();
+        let (shared, mut inboxes) = Shared::new(
+            w,
+            1600,
+            queues.iter().sum(),
+            &budget,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .unwrap();
+        let count = realm_worker_count(workers, queues.iter().copied());
+        let (realm, owners) = capture_realm_for_workers(
+            1500,
+            1,
+            16,
+            count,
+            members,
+            queues == [workers],
+            honk_netstack::TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
         let plane = crate::control::tests::support::control_plane(Config::default());
         let slots = crate::control::tests::support::tcp_slots(&plane);
         let (endpoints, mut supervisor, mut drivers) = PacketEndpoints::start_driven(
@@ -732,15 +760,19 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                 .receive_endpoint(&shared, &endpoints, at, None)
                 .unwrap();
         };
-        let owner = usize::from(members == 1);
         let first = syn(client, destination);
-        input(1, &[&first[..21], &first[21..]]);
-        if owner == 0 {
+        input(incoming, &[&first[..21], &first[21..]]);
+        if incoming != owner {
             deliver(&mut inboxes, owner, &first);
         }
         assert!(inboxes.iter_mut().all(|inbox| inbox.try_recv().is_err()));
         let actual = &realm.owners()[owner];
-        let other = &realm.owners()[1 - owner];
+        let others = || {
+            realm
+                .owners()
+                .iter()
+                .filter(|scope| scope.worker() != owner)
+        };
         assert!(endpoints.retains_with_lineage(scope, client, destination, wire::PROTO_TCP, None));
         assert!(!endpoints.retains_with_lineage(
             scope,
@@ -749,7 +781,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             wire::PROTO_TCP,
             std::num::NonZeroU64::new(1)
         ));
-        assert!(other.poll_accept().is_none());
+        assert!(others().all(|other| other.poll_accept().is_none()));
         let (_, mut flow) = actual.poll_accept().unwrap();
         actual.drive(at);
         let reply = actual.next_output().await.unwrap();
@@ -768,53 +800,61 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
         .unwrap();
         reply.release();
         let quoted = [&ptb[..21], &ptb[21..n]];
-        input(1 - owner, &quoted);
+        input(migrated, &quoted);
         deliver(&mut inboxes, owner, &ptb[..n]);
         let ack = tcp_segment(client, destination, 101, server, tcp::ACK, &[]);
-        input(1 - owner, &[&ack]);
+        input(migrated, &[&ack]);
         deliver(&mut inboxes, owner, &ack);
         let data = tcp_segment(client, destination, 101, server, tcp::ACK, b"physical data");
         let [head, tail] = ipv4_halves(&data);
-        input(1, &[&head]);
+        input(last_rx, &[&head]);
         let head = inboxes[0].try_recv().unwrap();
         shared.dispatch_envelope(&endpoints, head, None).unwrap();
-        input(0, &[&tail]);
+        if w == 4 {
+            input(last_rx, &[&tail]);
+            let tail = inboxes[0].try_recv().unwrap();
+            shared.dispatch_envelope(&endpoints, tail, None).unwrap();
+        } else {
+            input(0, &[&tail]);
+        }
         if owner != 0 {
             deliver(&mut inboxes, owner, &data);
         }
         let mut bytes = [0; 13];
         flow.read_exact(&mut bytes).now_or_never().unwrap().unwrap();
         assert_eq!(&bytes, b"physical data");
-        other.drive(at);
-        assert!(
-            other
-                .poll_output(&mut Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        );
+        for other in others() {
+            other.drive(at);
+            assert!(
+                other
+                    .poll_output(&mut Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+        }
 
         let next_client = clients.next().unwrap();
         let next = syn(next_client, destination);
-        input(1, &[&next]);
-        if owner == 0 {
+        input(incoming, &[&next]);
+        if incoming != owner {
             deliver(&mut inboxes, owner, &next);
         }
-        input(1 - owner, &[&next]);
+        input(migrated, &[&next]);
         deliver(&mut inboxes, owner, &next);
         assert!(actual.poll_accept().is_some());
         assert!(actual.poll_accept().is_none());
-        assert!(other.poll_accept().is_none());
+        assert!(others().all(|other| other.poll_accept().is_none()));
         if members == 1 {
             let fresh = (41000..60000)
                 .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
                 .find(|client| realm.worker_for_tcp(*client, destination) == 1)
                 .unwrap();
             let [head, tail] = ipv4_halves(&syn(fresh, destination));
-            input(1, &[&head]);
+            input(last_rx, &[&head]);
             let head = inboxes[0].try_recv().unwrap();
             shared.dispatch_envelope(&endpoints, head, None).unwrap();
             input(0, &[&tail]);
             assert_eq!(realm.owners()[0].poll_accept().unwrap().0.client, fresh);
-            assert!(inboxes[1].try_recv().is_err());
+            assert!(inboxes.iter_mut().all(|inbox| inbox.try_recv().is_err()));
         }
         drop(flow);
         endpoints.close();

@@ -1103,22 +1103,30 @@ impl Shared {
     }
 }
 
-pub(super) fn admit(workers: u8, infos: &[DeviceInfo]) -> anyhow::Result<()> {
+pub(super) fn queue_owner(id: u32, workers: usize) -> usize {
+    id as usize % workers
+}
+
+pub(super) fn admit(
+    workers: u8,
+    mut queues: impl Iterator<Item = usize>,
+    affinity: impl FnOnce() -> Result<[u8; libc::CPU_SETSIZE as usize / 8], &'static str>,
+) -> anyhow::Result<()> {
     ensure!(
-        (1..=2).contains(&workers),
-        "XDP requires one or two physical owners"
+        (1..=MAX_XDP_WORKERS).contains(&workers),
+        "XDP requires 1..={MAX_XDP_WORKERS} physical workers"
     );
     if workers == 1 {
         return Ok(());
     }
     ensure!(
-        infos.iter().any(|info| info.queues.len() >= 2),
-        "workers: 2 requires two actual physical queue owners"
+        queues.any(|count| count >= usize::from(workers)),
+        "workers: {workers} requires at least {workers} bidirectional queues on one physical member"
     );
-    let affinity = polling::owner_affinity().map_err(anyhow::Error::msg)?;
+    let affinity = affinity().map_err(anyhow::Error::msg)?;
     ensure!(
-        affinity.iter().map(|byte| byte.count_ones()).sum::<u32>() >= 2,
-        "workers: 2 requires at least two online CPUs in the inherited effective cpuset"
+        affinity.iter().map(|byte| byte.count_ones()).sum::<u32>() >= u32::from(workers),
+        "workers: {workers} requires at least {workers} CPUs in the inherited effective cpuset"
     );
     Ok(())
 }
@@ -1617,7 +1625,7 @@ impl WorkerDevice {
                 Vec::with_capacity(count.div_ceil(workers)),
             );
             for queue in original {
-                let id = queue.id as usize % workers;
+                let id = queue_owner(queue.id, workers);
                 if id == 0 {
                     device.queues.push(queue);
                 } else {

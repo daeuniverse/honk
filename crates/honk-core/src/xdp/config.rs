@@ -176,7 +176,7 @@ pub(super) fn direct_relay_eligible(
     physical: bool,
 ) -> bool {
     direct == Some(DirectProfile::Endpoint)
-        && (1..=2).contains(&workers)
+        && (1..=MAX_XDP_WORKERS).contains(&workers)
         && owners == usize::from(workers)
         && members == 1
         && physical
@@ -298,7 +298,11 @@ pub(super) async fn prepare(
         {
             record("gateway_uplink", "namespace", error.to_string());
         }
-        if let Err(error) = worker::admit(datapath.effective_workers(), &infos) {
+        if let Err(error) = worker::admit(
+            datapath.effective_workers(),
+            infos.iter().map(|info| info.queues.len()),
+            polling::owner_affinity,
+        ) {
             record("workers", "capture", format!("{error:#}"));
         }
         for info in &infos {
@@ -635,7 +639,7 @@ pub(super) async fn prepare(
             programs.insert_xsk(id, port.as_fd())?;
             let observed = port.counters();
             let observed_rings = port.rings();
-            let io = if id % u32::from(datapath.effective_workers()) == 0 {
+            let io = if worker::queue_owner(id, usize::from(datapath.effective_workers())) == 0 {
                 mode.wrap(port)?
             } else {
                 QueueIo::Epoll(port)

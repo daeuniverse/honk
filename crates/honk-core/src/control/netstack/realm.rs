@@ -133,7 +133,7 @@ impl PacketRealm {
     }
 
     pub(crate) fn queue_affine(&self) -> bool {
-        self.0.owners.len() == 2 && self.0.affinity.is_some()
+        self.0.owners.len() > 1 && self.0.affinity.is_some()
     }
 
     pub(crate) fn datagram_sender(&self, source: SocketAddr) -> DatagramSender {
@@ -243,7 +243,7 @@ impl RealmResources {
         budget: &Arc<MemoryBudget>,
         now: Instant,
         directory_slots: usize,
-        workers: usize,
+        stripes: usize,
         shared_claims: usize,
     ) -> io::Result<Arc<Self>> {
         let limits = honk_netstack::IcmpLimits::default();
@@ -266,7 +266,7 @@ impl RealmResources {
                 sources: (0..1024).map(|_| None).collect(),
                 claims: (0..shared_claims).map(|_| None).collect(),
             }),
-            directory: (directory_slots != 0).then(|| OwnershipDir::new(directory_slots, workers)),
+            directory: (directory_slots != 0).then(|| OwnershipDir::new(directory_slots, stripes)),
             icmp: Mutex::new((honk_netstack::IcmpState::new(limits), now)),
             udp_pending: MemoryBudget::new(512 * 1024),
             _memory: memory,
@@ -362,7 +362,7 @@ pub(crate) fn capture_realm_for_workers(
         local,
     )?;
     Ok((
-        PacketRealm::from_owners(scopes, workers == 2 && members == 1)?,
+        PacketRealm::from_owners(scopes, workers > 1 && members == 1)?,
         owners,
     ))
 }
@@ -415,7 +415,7 @@ pub(super) fn capture_partition(
     anyhow::ensure!(members == 0 && !local, "physical capture requires Linux");
     let physical = members != 0;
     let max_workers = if physical {
-        2
+        usize::from(MAX_XDP_WORKERS)
     } else {
         honk_netstack::MAX_ACCOUNTED_SHARDS
     };
@@ -437,31 +437,36 @@ pub(super) fn capture_partition(
     if slots < workers || waiters < workers {
         return Err(capacity().into());
     }
+    let (control_frames, bulk_frames) = if physical && workers > 2 {
+        (8 * workers, bulk_frames.min(64 * workers))
+    } else {
+        (CAPTURE_CONTROL_FRAMES, bulk_frames)
+    };
     let shared_realm = workers > 1 || physical;
     let resources = if shared_realm {
+        let stripes = workers.min(2);
         #[cfg(target_os = "linux")]
         let directory_slots = if local {
-            // Exported generations can overlap their replacements and in-flight ingress claims.
-            let per_worker_outputs = bulk_frames
-                .checked_add(CAPTURE_CONTROL_FRAMES)
-                .ok_or_else(capacity)?;
-            per_worker_outputs
-                .checked_mul(workers)
+            // Only the pair can widen to a whole realm window per owner. Count in-flight
+            // dispatch claims separately from the generations held by that output.
+            let windows = if workers == 2 { 2 } else { 1 };
+            let claims = if workers > 1 {
+                crate::xdp::worker::CELLS + workers
+            } else {
+                0
+            };
+            bulk_frames
+                .checked_add(control_frames)
+                .and_then(|n| n.checked_mul(windows))
                 .and_then(|n| n.checked_add(slots))
-                .and_then(|n| {
-                    n.checked_add(if workers == 2 {
-                        crate::xdp::worker::CELLS + workers
-                    } else {
-                        0
-                    })
-                })
-                .and_then(|n| n.checked_next_multiple_of(workers))
+                .and_then(|n| n.checked_add(claims))
+                .and_then(|n| n.checked_next_multiple_of(stripes))
                 .ok_or_else(capacity)?
         } else {
             0
         };
         #[cfg(target_os = "linux")]
-        let shared_claims = if !local && members == 1 && workers == 2 {
+        let shared_claims = if !local && members == 1 && workers > 1 {
             crate::xdp::worker::CELLS + workers
         } else {
             0
@@ -472,7 +477,7 @@ pub(super) fn capture_partition(
             budget,
             now,
             directory_slots,
-            workers,
+            stripes,
             shared_claims,
         )?)
     } else {
@@ -495,7 +500,7 @@ pub(super) fn capture_partition(
             Arc::clone(budget),
             RuntimeLimits {
                 max_slots: partition(slots, worker),
-                control_frames: partition(CAPTURE_CONTROL_FRAMES, worker),
+                control_frames: partition(control_frames, worker),
                 bulk_frames: partition(bulk_frames, worker),
                 max_waiters: partition(waiters, worker),
             },

@@ -87,7 +87,12 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
     for queues in [0, honk_netstack::MAX_ACCOUNTED_SHARDS + 1] {
         assert!(capture_tun_realm(1280, queues, caps, &budget).is_err());
     }
-    assert!(capture_realm_for_workers(1280, 1, 128, 3, 1, true, TxCaps::NONE, &budget).is_err());
+    for workers in [0, 5, 8] {
+        assert!(
+            capture_realm_for_workers(1280, 1, 128, workers, 1, true, TxCaps::NONE, &budget)
+                .is_err()
+        );
+    }
     assert_eq!(budget.used(), 0);
 }
 
@@ -1067,52 +1072,122 @@ async fn simultaneous_syn_dispatch_holds_one_owner_until_the_last_handoff_return
 }
 
 #[tokio::test]
-async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner() {
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let (realm, owners) = capture_realm(1280, 1, 16, 2, 1, &budget).unwrap();
-    let client = client_for(&realm, 0);
-    let now = Instant::now();
-    let scope = &realm.owners()[1];
-    let (flow, server) = handshake(scope, now, client, 100);
-    drop(flow);
-    scope.drive(now);
-    let fin = output(scope);
-    assert_eq!(decode(&fin).0.flags, tcp::FIN | tcp::ACK);
-    fin.release();
-    let server = server.wrapping_add(1);
-    let late_fin = segment(client, 101, server, tcp::FIN | tcp::ACK, &[]);
-    scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now);
-    scope.receive(&late_fin, now);
-    scope.drive(now);
-    output(scope).release();
-    assert_eq!(scope.stats().unwrap().timewait_entries, 1);
-    for packet in [&late_fin, &segment(client, 100, 0, tcp::SYN, &[])] {
-        let (owner, _claim) = realm
-            .dispatch_owner(0, wire::PacketView::from_slice(packet))
-            .unwrap();
-        assert_eq!(owner.worker(), 1);
-        owner.receive(packet, now);
+async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
+    for directory in [true, false] {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) =
+            capture_realm_for_workers(1280, 1, 16, 4, 1, directory, TxCaps::NONE, &budget).unwrap();
+        let client = client_for(&realm, 0);
+        let packet = segment(client, 100, 0, tcp::SYN, &[]);
+        let view = wire::PacketView::from_slice(&packet);
+        let barrier = std::sync::Barrier::new(4);
+        let claims = std::thread::scope(|threads| {
+            [0, 1, 2, 3]
+                .map(|local| {
+                    let (realm, barrier) = (&realm, &barrier);
+                    threads.spawn(move || {
+                        barrier.wait();
+                        let (owner, claim) = realm.dispatch_owner(local, view).unwrap();
+                        (owner.worker(), claim.unwrap())
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        assert!(claims.iter().all(|(owner, _)| *owner == claims[0].0));
+        drop(claims);
+        let (owner, claim) = realm.dispatch_owner(3, view).unwrap();
+        assert_eq!(
+            owner.worker(),
+            3,
+            "cold SYN must retain RX owner 3, not its lock stripe"
+        );
+        assert_eq!(owner.receive(&packet, Instant::now()), Rx::Consumed);
+        drop(claim);
+        let (_, flow) = owner.poll_accept().unwrap();
+        for rx in 0..4 {
+            assert_eq!(realm.dispatch_owner(rx, view).unwrap().0.worker(), 3);
+        }
+        if directory {
+            let dst = flow.local_addr();
+            let mut held = Vec::new();
+            for port in 1..client.port() {
+                match realm.tcp_dispatch(2, SocketAddr::new(client.ip(), port), dst, true) {
+                    Ok((2, Some(claim))) => held.push(claim),
+                    Err(error) if error.kind() == io::ErrorKind::OutOfMemory => break,
+                    _ => panic!("foreign or missing TCP claim"),
+                }
+            }
+            assert!(held.len() >= 1024);
+            assert_eq!(realm.ownership_dir_full(), 1);
+            assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 3);
+            drop(held);
+        }
+        drop(flow);
+        for owner in owners {
+            owner.shutdown().await;
+        }
+        drop(realm);
+        assert_eq!(budget.used(), 0);
     }
-    scope.drive(now);
-    let final_ack = output(scope);
-    assert_eq!(decode(&final_ack).0.flags, tcp::ACK);
-    let dst: SocketAddr = "203.0.113.9:443".parse().unwrap();
-    let mut ptb = [0; 128];
-    let size =
-        wire::icmp::emit_packet_too_big(&mut ptb, client.ip(), dst.ip(), 1280, final_ack.packet())
-            .unwrap();
-    let quote = wire::PacketView::from_slice(&ptb[..size]);
-    assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), 1);
-    assert!(realm.tcp_directory_retains_source(client.ip()));
-    scope.shutdown(true);
-    let view = wire::PacketView::from_slice(&late_fin);
-    assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 1);
-    final_ack.release();
-    assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 0);
-    assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), 0);
-    assert!(!realm.tcp_directory_retains_source(client.ip()));
-    for owner in owners {
-        owner.shutdown().await;
+}
+
+#[tokio::test]
+async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner() {
+    for (workers, directory) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) =
+            capture_realm_for_workers(1280, 1, 16, workers, 1, directory, TxCaps::NONE, &budget)
+                .unwrap();
+        let client = client_for(&realm, 0);
+        let now = Instant::now();
+        let last = workers - 1;
+        let scope = &realm.owners()[last];
+        let (flow, server) = handshake(scope, now, client, 100);
+        drop(flow);
+        scope.drive(now);
+        let fin = output(scope);
+        assert_eq!(decode(&fin).0.flags, tcp::FIN | tcp::ACK);
+        fin.release();
+        let server = server.wrapping_add(1);
+        let late_fin = segment(client, 101, server, tcp::FIN | tcp::ACK, &[]);
+        scope.receive(&segment(client, 101, server, tcp::ACK, &[]), now);
+        scope.receive(&late_fin, now);
+        scope.drive(now);
+        output(scope).release();
+        assert_eq!(scope.stats().unwrap().timewait_entries, 1);
+        for packet in [&late_fin, &segment(client, 100, 0, tcp::SYN, &[])] {
+            let (owner, _claim) = realm
+                .dispatch_owner(0, wire::PacketView::from_slice(packet))
+                .unwrap();
+            assert_eq!(owner.worker(), last);
+            owner.receive(packet, now);
+        }
+        scope.drive(now);
+        let final_ack = output(scope);
+        assert_eq!(decode(&final_ack).0.flags, tcp::ACK);
+        let dst: SocketAddr = "203.0.113.9:443".parse().unwrap();
+        let mut ptb = [0; 128];
+        let size = wire::icmp::emit_packet_too_big(
+            &mut ptb,
+            client.ip(),
+            dst.ip(),
+            1280,
+            final_ack.packet(),
+        )
+        .unwrap();
+        let quote = wire::PacketView::from_slice(&ptb[..size]);
+        assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), last);
+        assert_eq!(realm.tcp_directory_retains_source(client.ip()), directory);
+        scope.shutdown(true);
+        let view = wire::PacketView::from_slice(&late_fin);
+        assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), last);
+        final_ack.release();
+        assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 0);
+        assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), 0);
+        assert!(!realm.tcp_directory_retains_source(client.ip()));
+        for owner in owners {
+            owner.shutdown().await;
+        }
     }
 }
 
@@ -1377,13 +1452,13 @@ async fn local_window_pair_preserves_parked_source_work_and_funds_both_drivers()
 
 #[tokio::test]
 async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_directory() {
-    for (workers, members) in [(1, 1), (2, 1), (2, 2)] {
+    for (workers, members) in [(1, 1), (2, 1), (2, 2), (3, 1), (4, 1), (4, 2)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) =
             capture_realm_for_workers(1280, 64, 16, workers, members, false, TxCaps::NONE, &budget)
                 .unwrap();
         assert!(!realm.tracks_tcp());
-        assert_eq!(realm.queue_affine(), workers == 2 && members == 1);
+        assert_eq!(realm.queue_affine(), workers > 1 && members == 1);
         let client = client_for(&realm, 0);
         let destination = "203.0.113.9:443".parse().unwrap();
         let syn = segment(client, 100, 0, tcp::SYN, &[]);
@@ -1391,7 +1466,7 @@ async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_dir
         let (scope, claim) = realm
             .dispatch_owner(workers - 1, wire::PacketView::from_slice(&syn))
             .unwrap();
-        let worker = usize::from(realm.queue_affine());
+        let worker = if members == 1 { workers - 1 } else { 0 };
         assert_eq!(scope.worker(), worker);
         assert_eq!(scope.receive(&syn, Instant::now()), Rx::Consumed);
         drop(claim);
@@ -1418,6 +1493,8 @@ async fn sharded_output_window_keeps_other_capture_layouts() {
     for (mtu, base, workers, members, control, bulk) in [
         (1500, 256, 1, 1, 32, 256),
         (1500, 256, 2, 2, 16, 128),
+        (1500, 256, 3, 1, 8, 64),
+        (1500, 256, 4, 1, 8, 64),
         (9000, 128, 2, 1, 16, 64),
         (1500, 16, 2, 1, 16, 8),
     ] {

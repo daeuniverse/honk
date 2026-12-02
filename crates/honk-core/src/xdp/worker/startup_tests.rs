@@ -7,6 +7,56 @@ fn shared(workers: u8, budget: &Arc<MemoryBudget>) -> Arc<Shared> {
         .0
 }
 
+#[test]
+fn admission_needs_one_member_and_enough_inherited_cpus() {
+    let admitted = |workers, queues: &[usize], cpus: u8| {
+        admit(workers, queues.iter().copied(), || {
+            let mut mask = [0; libc::CPU_SETSIZE as usize / 8];
+            mask[3] = cpus;
+            Ok(mask)
+        })
+        .is_ok()
+    };
+    for w in 1..=4 {
+        assert!(admitted(w, &[1, usize::from(w)], 0b10101010));
+        if w > 1 {
+            assert!(!admitted(w, &[usize::from(w - 1), 1], 0xff));
+            assert!(!admitted(w, &[4], (1 << (w - 1)) - 1));
+        }
+    }
+    for w in [0, 5, 8] {
+        assert!(!admitted(w, &[8], 0xff));
+    }
+}
+
+#[test]
+fn four_relay_bindings_wait_for_the_last_runtime() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let workers = shared(4, &budget);
+    let shutdown = ShutdownIntent::default();
+    let (realm, _owners) = capture_realm(1500, 16, 16, 4, 1, &budget).unwrap();
+    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    let _secondary: Vec<_> = (1..3)
+        .map(|id| workers.start_relay(id).unwrap().unwrap())
+        .collect();
+    assert!(workers.publish_relays(&realm, &shutdown).is_err());
+    assert!(
+        !realm
+            .owners()
+            .iter()
+            .any(PacketScope::direct_relay_published)
+    );
+    let _last = workers.start_relay(3).unwrap().unwrap();
+    workers.publish_relays(&realm, &shutdown).unwrap();
+    assert!(
+        realm
+            .owners()
+            .iter()
+            .all(PacketScope::direct_relay_published)
+    );
+    futures::executor::block_on(workers.close_and_join_relays());
+}
+
 #[tokio::test]
 async fn secondary_startup_failure_interrupts_pending_endpoint_readiness() {
     let workers = shared(2, &MemoryBudget::new(CAPTURE_MEMORY));
