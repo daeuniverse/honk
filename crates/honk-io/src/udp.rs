@@ -15,47 +15,70 @@ pub enum OwnerKind {
     MigratableTask,
 }
 
-/// The backend actually available to a readiness owner, not an unfulfilled preference.
-/// `io_uring` is a recognized preference but is not an implemented backend in this build.
+/// Preferred backend. A Linux native owner must still create and register its ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BackendKind {
     Epoll,
+    #[cfg(target_os = "linux")]
+    IoUring,
 }
 
 impl BackendKind {
-    /// Read once when constructing a queue, never per socket or packet. On error the
-    /// caller may report the refusal and keep its existing epoll owner.
-    pub fn from_env(owner: OwnerKind) -> io::Result<Self> {
+    fn preference() -> io::Result<String> {
         match std::env::var("HONK_UDP_IO_BACKEND") {
-            Ok(value) => Self::resolve(owner, &value),
-            Err(std::env::VarError::NotPresent) => Self::resolve(owner, "auto"),
+            Ok(value) => Ok(value),
+            Err(std::env::VarError::NotPresent) => Ok("auto".into()),
             Err(std::env::VarError::NotUnicode(_)) => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
-
+    pub fn from_env(owner: OwnerKind) -> io::Result<Self> {
+        Self::resolve(owner, &Self::preference()?)
+    }
     fn resolve(owner: OwnerKind, value: &str) -> io::Result<Self> {
-        match value {
-            "auto" | "epoll" if cfg!(any(target_os = "linux", target_os = "android")) => {
+        match (owner, value) {
+            #[cfg(target_os = "linux")]
+            (OwnerKind::NativeThread, "auto" | "io_uring") => Ok(Self::IoUring),
+            (_, "auto" | "epoll") if cfg!(any(target_os = "linux", target_os = "android")) => {
                 Ok(Self::Epoll)
             }
-            "auto" | "epoll" => Err(io::ErrorKind::Unsupported.into()),
-            "io_uring" => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                match owner {
-                    OwnerKind::NativeThread => {
-                        "io_uring UDP backend is not available in this build"
-                    }
-                    OwnerKind::MigratableTask => "io_uring UDP backend requires a fixed OS thread",
-                },
-            )),
+            (_, "auto" | "epoll" | "io_uring") => Err(io::ErrorKind::Unsupported.into()),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected HONK_UDP_IO_BACKEND=auto, epoll, or io_uring",
             )),
         }
     }
+    /// None selects epoll without probing for an explicit epoll or migratable owner.
+    /// An explicit unavailable ring reports the original OS error; auto just falls back.
+    #[cfg(target_os = "linux")]
+    pub fn open_native<T>(
+        owner: OwnerKind,
+        open: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        Self::activate(owner, &Self::preference()?, open)
+    }
+    #[cfg(target_os = "linux")]
+    fn activate<T>(
+        owner: OwnerKind,
+        value: &str,
+        open: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        match Self::resolve(owner, value)? {
+            Self::Epoll => Ok(None),
+            Self::IoUring => match open() {
+                Ok(ring) => Ok(Some(ring)),
+                Err(_) if value == "auto" => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
+    }
 }
+
+#[cfg(target_os = "linux")]
+mod uring;
+#[cfg(target_os = "linux")]
+pub use uring::{RingEvent, SocketHandle, UdpRing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpRxMeta {
@@ -114,21 +137,60 @@ pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND};
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_probe_keeps_epoll_and_strict_requests_report_errno() {
+        for errno in [libc::EPERM, libc::ENOSYS, libc::ENOMEM, libc::EINVAL] {
+            let fail = || Err::<u8, _>(io::Error::from_raw_os_error(errno));
+            assert!(
+                matches!(
+                    BackendKind::activate(OwnerKind::NativeThread, "auto", fail),
+                    Ok(None)
+                ),
+                "automatic probe refusal must keep epoll"
+            );
+            assert_eq!(
+                BackendKind::activate(OwnerKind::NativeThread, "io_uring", fail)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(errno)
+            );
+        }
+        for (o, v) in [
+            (OwnerKind::NativeThread, "epoll"),
+            (OwnerKind::MigratableTask, "auto"),
+            (OwnerKind::MigratableTask, "epoll"),
+        ] {
+            assert_eq!(
+                BackendKind::activate::<()>(o, v, || panic!("must not call setup")).unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            BackendKind::activate::<()>(OwnerKind::MigratableTask, "io_uring", || panic!(
+                "must not call setup"
+            ))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
     #[test]
     fn backend_selection_distinguishes_unavailable_from_invalid() {
         for owner in [OwnerKind::NativeThread, OwnerKind::MigratableTask] {
-            for value in ["auto", "epoll"] {
-                let result = BackendKind::resolve(owner, value);
-                if cfg!(any(target_os = "linux", target_os = "android")) {
-                    assert_eq!(result.unwrap(), BackendKind::Epoll)
+            for value in ["auto", "epoll", "io_uring"] {
+                let actual = BackendKind::resolve(owner, value);
+                #[cfg(target_os = "linux")]
+                if owner == OwnerKind::NativeThread && value != "epoll" {
+                    assert_eq!(actual.unwrap(), BackendKind::IoUring);
+                    continue;
+                }
+                if cfg!(any(target_os = "linux", target_os = "android")) && value != "io_uring" {
+                    assert_eq!(actual.unwrap(), BackendKind::Epoll);
                 } else {
-                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported)
+                    assert_eq!(actual.unwrap_err().kind(), io::ErrorKind::Unsupported);
                 }
             }
-            assert_eq!(
-                BackendKind::resolve(owner, "io_uring").unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
             for bad in ["", "EPOLL", "uring", " epoll"] {
                 assert_eq!(
                     BackendKind::resolve(owner, bad).unwrap_err().kind(),

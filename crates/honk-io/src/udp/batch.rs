@@ -52,6 +52,8 @@ impl BatchGrant {
                 stride: None,
                 invalid: None,
                 control: sys::Control::default(),
+                #[cfg(target_os = "linux")]
+                provided: None,
                 _credit: Arc::clone(&credit),
             })
             .collect();
@@ -68,7 +70,9 @@ pub struct Buffer {
     pub(super) stride: Option<NonZeroU16>,
     pub invalid: Option<&'static str>,
     pub(super) control: sys::Control<32>,
-    _credit: Arc<MemoryReservation>,
+    #[cfg(target_os = "linux")]
+    pub(super) provided: Option<NonZeroU16>,
+    pub(super) _credit: Arc<MemoryReservation>,
 }
 
 impl Buffer {

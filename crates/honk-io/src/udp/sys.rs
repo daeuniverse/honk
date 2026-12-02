@@ -9,7 +9,7 @@ use std::{
     os::fd::AsRawFd,
     ptr,
 };
-mod control;
+pub(super) mod control;
 pub(super) use control::Control;
 pub(super) const FULL_CONTROL: usize = 128;
 const TX_SCRATCH: usize = MAX_SEND
@@ -49,7 +49,7 @@ fn syscall(mut call: impl FnMut() -> isize) -> io::Result<usize> {
         }
     }
 }
-fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Result<()> {
+pub(super) fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Result<()> {
     // SAFETY: the borrowed socket is live and each option here reads exactly one native int.
     let rc = unsafe {
         libc::setsockopt(

@@ -4,7 +4,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 #[repr(C)]
 pub(in crate::udp) struct Control<const N: usize> {
     align: [libc::cmsghdr; 0],
-    pub(super) bytes: [u8; N],
+    pub(in crate::udp) bytes: [u8; N],
 }
 
 impl<const N: usize> Default for Control<N> {
@@ -38,11 +38,11 @@ fn append<const N: usize, T: Copy>(
     }
 }
 
-pub(super) fn segment<const N: usize>(bytes: &mut Control<N>, used: &mut usize, stride: u16) {
+pub(in crate::udp) fn segment<const N: usize>(bytes: &mut Control<N>, used: &mut usize, stride: u16) {
     append(bytes, used, libc::SOL_UDP, libc::UDP_SEGMENT, stride);
 }
 
-pub(super) fn encode(meta: &UdpTxMeta, bytes: &mut Control<FULL_CONTROL>) -> io::Result<usize> {
+pub(in crate::udp) fn encode(meta: &UdpTxMeta, bytes: &mut Control<FULL_CONTROL>) -> io::Result<usize> {
     let target = meta
         .peer
         .as_socket()
@@ -124,7 +124,7 @@ fn local(meta: &mut UdpRxMeta, ip: IpAddr, index: u32) -> Result<(), &'static st
 }
 
 #[inline]
-pub(super) fn decode(
+pub(in crate::udp) fn decode(
     mut bytes: &[u8],
     mut meta: Option<&mut UdpRxMeta>,
 ) -> Result<Option<NonZeroU16>, &'static str> {

@@ -62,6 +62,14 @@ impl MemoryReservation {
         true
     }
 
+    /// Refund the excess after a kernel or allocator reports the actual size of a commitment.
+    pub fn shrink_to(&mut self, bytes: usize) {
+        if bytes < self.bytes {
+            self.budget.refund(self.bytes - bytes);
+            self.bytes = bytes;
+        }
+    }
+
     /// Transfers another live charge from the same budget without refunding either one.
     pub fn absorb(&mut self, mut other: Self) {
         assert!(Arc::ptr_eq(&other.budget, &self.budget));
