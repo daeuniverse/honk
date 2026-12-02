@@ -280,7 +280,7 @@ async fn partial_startup_failure_joins_registered_worker() {
     let polling = AdaptivePoll::new(polling::PollingPublication::new(&Config::default()), None);
     let mut inboxes = receivers.into_iter().skip(1);
     let permit = shared.slots[1].sender.clone().try_reserve_owned().unwrap();
-    let grant = shared.defer_ready(1);
+    let (grant, startup) = oneshot::channel();
     let mut workers = vec![
         Worker::start(
             1,
@@ -288,6 +288,7 @@ async fn partial_startup_failure_joins_registered_worker() {
             &mut Vec::new(),
             endpoints.clone(),
             inboxes.next().unwrap(),
+            startup,
             polling.participant(),
             budget.clone(),
             shutdown.clone(),
@@ -309,7 +310,7 @@ async fn partial_startup_failure_joins_registered_worker() {
     .await
     .unwrap();
     // Worker 2 cannot fund its real epoll; worker 1 has queue registration but no driver grant.
-    let refused = shared.defer_ready(2);
+    let (refused, startup) = oneshot::channel();
     workers.push(
         Worker::start(
             2,
@@ -317,6 +318,7 @@ async fn partial_startup_failure_joins_registered_worker() {
             &mut Vec::new(),
             endpoints.clone(),
             inboxes.next().unwrap(),
+            startup,
             polling,
             MemoryBudget::new(0),
             shutdown.clone(),

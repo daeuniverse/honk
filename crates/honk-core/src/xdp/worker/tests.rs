@@ -201,7 +201,7 @@ fn envelope(shared: &Shared, number: u8, scope: ScopeId, at: Instant) -> Envelop
         peer: None,
         l3_offset: 0,
         l3_length: 7,
-        payload: Payload::Ingress { source_owner: 0 },
+        payload: Payload::Fragment,
     }
 }
 
@@ -1042,12 +1042,15 @@ async fn quiesce_mailbox(close_before_start: bool) {
     tokio::pin!(quiescing);
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
 
+    let (grant, startup) = oneshot::channel();
+    assert!(grant.send(Vec::new()).is_ok());
     let mut worker = Worker::start(
         1,
         Arc::clone(&shared),
         &mut Vec::new(),
         endpoints.clone(),
         receiver,
+        startup,
         polling,
         budget,
         shutdown,
@@ -1237,12 +1240,15 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
             .all_ready(&mut Context::from_waker(std::task::Waker::noop()))
             .is_pending()
     );
+    let (grant, startup) = oneshot::channel();
+    assert!(grant.send(Vec::new()).is_ok());
     let mut worker = Worker::start(
         1,
         Arc::clone(&shared),
         &mut Vec::new(),
         endpoints.clone(),
         receiver,
+        startup,
         polling,
         budget,
         shutdown,

@@ -813,7 +813,7 @@ pub(crate) mod xdp {
             let mut total = 0u64;
             // The original wire format always included destination 1, even on a singleton.
             let empty = Default::default();
-            let handoffs = self.handoffs.iter().chain((self.handoffs.len() == 1).then_some(&empty)).map(|kinds| {
+            let handoffs: Vec<Value> = self.handoffs.iter().chain((self.handoffs.len() == 1).then_some(&empty)).map(|kinds| {
                 Value::Array(kinds.iter().map(|counts| {
                     let packets = counts.packets.load(Ordering::Relaxed);
                     total = total.saturating_add(packets);
@@ -827,7 +827,7 @@ pub(crate) mod xdp {
             }).collect();
             let mut value = json!({
                 "state": lifecycle.as_str(), "queue_count": self.count,
-                "cross_worker_handoffs": total.to_string(), "handoffs": [],
+                "cross_worker_handoffs": total.to_string(),
                 "ownership_dir_full": self.worker_pressure[0].load(Ordering::Relaxed).to_string(),
                 "udp_reply_queue_full": self.worker_pressure[1].load(Ordering::Relaxed).to_string(),
                 "remote_backpressure": self.worker_pressure[2].load(Ordering::Relaxed).to_string(),

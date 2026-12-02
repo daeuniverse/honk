@@ -117,54 +117,13 @@ impl Fixture {
     }
 
     async fn finish_after_capture_close(&mut self) -> anyhow::Result<()> {
-        let timer = None;
-        tokio::pin!(timer);
-        let notification = self.runtime.polling.notification();
-        tokio::pin!(notification);
-        let mut warned = false;
-        let (_plane, result) = join_endpoints(
+        super::finish_after_capture_close(
+            &mut self.runtime,
             &mut self.owner,
-            |cx| {
-                self.runtime
-                    .poll_service(cx, &self.shutdown, timer.as_mut(), notification.as_mut())
-            },
-            Instant::now(),
-            &mut warned,
+            &self.shutdown,
+            &self.backend,
         )
-        .await??;
-        if let Some(tasks) = self.runtime.workers.auxiliary.get() {
-            tasks.join().await?;
-        }
-        result?;
-        drain_transmit(
-            || self.runtime.complete_physical_tx(None),
-            Instant::now(),
-            &mut warned,
-        )
-        .await?;
-        worker::Worker::stop_and_join(
-            &self.runtime.workers,
-            &mut self.runtime.secondaries,
-            &mut self.runtime.devices,
-            false,
-        )
-        .await?;
-        ensure!(
-            self.runtime.ports_ready_for_backend_teardown(),
-            "XDP queues still own buffers at fixture teardown"
-        );
-        for device in &mut self.runtime.devices {
-            assert!(honk_xsk::xdp_absent(device.info.ifindex)?);
-            for queue in device.queues.drain(..) {
-                let mut port = queue.io.into_inner();
-                assert_eq!(port.counters().submitted, port.counters().completed);
-                port.close_socket();
-            }
-            device.vlan_offload.restore()?;
-        }
-        self.backend.write().await.cleanup().await?;
-        self.runtime.finished = true;
-        Ok(())
+        .await
     }
 }
 

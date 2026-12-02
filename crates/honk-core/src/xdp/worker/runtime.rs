@@ -6,6 +6,7 @@ use std::task::Waker;
 impl WorkerRuntime {
     pub(super) fn run(
         &mut self,
+        startup: oneshot::Receiver<Vec<Realm>>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
         let watches = self.devices.iter().map(|device| device.queues.len()).sum();
@@ -29,8 +30,7 @@ impl WorkerRuntime {
                 }
             }
         }
-        self.bind_realms(&epoll, &mut cx)?;
-        self.drive(&epoll, &mut cx, relay_runtime)?;
+        self.drive(&epoll, &mut cx, startup, relay_runtime)?;
         futures::executor::block_on(self.shared.join_relay(self.owner_id));
         if self.shared.lifecycle.lock().rollback {
             Ok(())
@@ -59,20 +59,12 @@ impl WorkerRuntime {
         &mut self,
         epoll: &WorkerEpoll,
         cx: &mut Context<'_>,
+        startup: oneshot::Receiver<Vec<Realm>>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
-        let mut setup = {
-            let mut lifecycle = self.shared.lifecycle.lock();
-            let state = &mut lifecycle.owners[self.owner_id];
-            state.queues_registered = true;
-            state.startup.take()
-        };
-        if setup.is_some() {
-            // Queue registration and final driver/relay readiness have distinct startup fences.
-            self.shared.wake_worker(0);
-        } else {
-            self.shared.ready(self.owner_id);
-        }
+        let mut setup = Some(startup);
+        self.shared.lifecycle.lock().owners[self.owner_id].queues_registered = true;
+        self.shared.wake_worker(0);
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
         let mut ready = 0;
         let mut turns = TurnBudget::native();
@@ -104,16 +96,11 @@ impl WorkerRuntime {
                 && let Poll::Ready(permission) = Pin::new(permission).poll(cx)
             {
                 setup = None;
-                if let Ok(realms) = permission {
-                    if !realms.is_empty() {
-                        debug_assert!(self.realms.is_empty());
-                        self.realms = realms;
-                        self.bind_realms(epoll, cx)?;
-                    }
-                    if !self.shared.is_closing() {
-                        *relay_runtime = self.shared.start_relay(self.owner_id)?;
-                        self.shared.ready(self.owner_id);
-                    }
+                self.realms = permission.context("XDP worker startup grant cancelled")?;
+                self.bind_realms(epoll, cx)?;
+                if !self.shared.is_closing() {
+                    *relay_runtime = self.shared.start_relay(self.owner_id)?;
+                    self.shared.ready(self.owner_id);
                 }
             }
 

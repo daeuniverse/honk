@@ -423,12 +423,12 @@ async fn start_runtime(
         context_revision: 0,
         _memory: Some(memory),
     };
-    runtime.prepare_local_workers(remote_realms)?;
-    poll_fn(|cx| Poll::Ready(runtime.arm_local_workers(cx))).await?;
-    let aux_startup =
-        runtime.start_auxiliary(auxiliary, &mut drivers, &tokio::runtime::Handle::current());
-    assert!(drivers.is_empty());
     let startup = async {
+        runtime.prepare_local_workers(remote_realms)?;
+        poll_fn(|cx| Poll::Ready(runtime.arm_local_workers(cx))).await?;
+        let aux_startup =
+            runtime.start_auxiliary(auxiliary, &mut drivers, &tokio::runtime::Handle::current());
+        assert!(drivers.is_empty());
         let grants = runtime.start_workers(inboxes, &shutdown)?;
         runtime.workers.ready(0);
         let readiness = Arc::clone(&runtime.workers);
@@ -472,9 +472,8 @@ async fn start_runtime(
         for device in &runtime.devices {
             device.info.validate_current()?;
             for queue in &device.queues {
-                assert_eq!(
-                    queue.io.get_ref().zerocopy(),
-                    zero_copy,
+                ensure!(
+                    queue.io.get_ref().zerocopy() == zero_copy,
                     "actual AF_XDP mode differs from configuration on {} queue {}",
                     device.info.name,
                     queue.id
@@ -490,54 +489,137 @@ async fn start_runtime(
         runtime.capture_plan_memory.take();
         runtime.rebuild_polling_context();
         *runtime.pname_support.write() = source_support;
-        runtime.grant_workers(grants, remote_realms).await
+        runtime.grant_workers(grants, remote_realms).await?;
+        if defer_gateway {
+            return Ok(());
+        }
+        let direct = config
+            .datapath
+            .as_ref()
+            .and_then(|datapath| datapath.direct);
+        {
+            let publisher = &runtime.gateway;
+            let mut backend = backend.write().await;
+            runtime.activate_capture(&shutdown, direct)?;
+            backend.activate_gateway_start(
+                publisher,
+                active_plan.read().plan.fingerprint,
+                diagnostics_generation.read().generation,
+            )?;
+            publisher.validate_programs(|programs| {
+                for &(ifindex, id) in programs {
+                    if let Some(device) = runtime
+                        .devices
+                        .iter()
+                        .find(|device| device.info.ifindex == ifindex)
+                    {
+                        std::fs::write(
+                            artifacts.join(format!("driven-runtime.{}.data-id", device.info.name)),
+                            id.to_string(),
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        runtime.activate_auxiliary(aux_startup, &shutdown).await?;
+        runtime.diagnostics.lifecycle(Lifecycle::Active);
+        Ok(())
     }
     .await;
     if let Err(error) = startup {
-        worker::Worker::stop_and_join(
-            &runtime.workers,
-            &mut runtime.secondaries,
-            &mut runtime.devices,
-            true,
-        )
-        .await?;
-        return Err(error);
+        // A failed grant may leave drivers with the coordinator. The parked owners
+        // need those rights back before their supervisor can finish.
+        drop(realm_sets);
+        drop(drivers);
+        let mut failure = Some(error);
+        if !runtime.workers.was_activated() {
+            fold_capture_result(
+                &mut failure,
+                worker::Worker::stop_and_join(
+                    &runtime.workers,
+                    &mut runtime.secondaries,
+                    &mut runtime.devices,
+                    true,
+                )
+                .await,
+            );
+        }
+        fold_capture_result(&mut failure, runtime.close_capture(&backend).await);
+        fold_capture_result(
+            &mut failure,
+            finish_after_capture_close(&mut runtime, &mut owner, &shutdown, &backend).await,
+        );
+        if !runtime.finished {
+            // A terminal I/O failure is not proof that the supervisor or device returned its owners.
+            std::mem::forget((runtime, owner));
+        }
+        return Err(failure.unwrap());
     }
-    if defer_gateway {
-        return Ok((runtime, owner));
-    }
-    let direct = config
-        .datapath
-        .as_ref()
-        .and_then(|datapath| datapath.direct);
-    {
-        let publisher = &runtime.gateway;
-        let mut backend = backend.write().await;
-        runtime.activate_capture(&shutdown, direct)?;
-        backend.activate_gateway_start(
-            publisher,
-            active_plan.read().plan.fingerprint,
-            diagnostics_generation.read().generation,
-        )?;
-        publisher.validate_programs(|programs| {
-            for &(ifindex, id) in programs {
-                if let Some(device) = runtime
-                    .devices
-                    .iter()
-                    .find(|device| device.info.ifindex == ifindex)
-                {
-                    std::fs::write(
-                        artifacts.join(format!("driven-runtime.{}.data-id", device.info.name)),
-                        id.to_string(),
-                    )?;
-                }
-            }
-            Ok(())
-        })?;
-    }
-    runtime.activate_auxiliary(aux_startup, &shutdown).await?;
-    runtime.diagnostics.lifecycle(Lifecycle::Active);
     Ok((runtime, owner))
+}
+
+async fn finish_after_capture_close(
+    runtime: &mut Runtime,
+    owner: &mut PacketEndpointOwner,
+    shutdown: &crate::control::ShutdownIntent,
+    backend: &tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>,
+) -> anyhow::Result<()> {
+    let mut failure = None;
+    let started = Instant::now();
+    let mut warned = false;
+    let _plane = if owner.is_joined() {
+        None
+    } else {
+        let timer = None;
+        let notification = runtime.polling.notification();
+        tokio::pin!(timer, notification);
+        let joined = join_endpoints(
+            owner,
+            |cx| runtime.poll_service(cx, shutdown, timer.as_mut(), notification.as_mut()),
+            started,
+            &mut warned,
+        )
+        .await;
+        joined_plane(joined.flatten(), &mut failure)
+    };
+    if let Some(tasks) = runtime.workers.auxiliary.get() {
+        fold_capture_result(&mut failure, tasks.join().await);
+    }
+    fold_capture_result(
+        &mut failure,
+        drain_transmit(|| runtime.complete_physical_tx(None), started, &mut warned)
+            .await
+            .map_err(Into::into),
+    );
+    let joined = worker::Worker::stop_and_join(
+        &runtime.workers,
+        &mut runtime.secondaries,
+        &mut runtime.devices,
+        false,
+    )
+    .await;
+    fold_capture_result(&mut failure, joined);
+    if !owner.is_joined()
+        || !runtime.secondaries.is_empty()
+        || !runtime.ports_ready_for_backend_teardown()
+    {
+        return Err(failure
+            .unwrap_or_else(|| anyhow::anyhow!("XDP fixture did not regain terminal ownership")));
+    }
+    while runtime.inbox.recv().await.is_some() {}
+    for device in &mut runtime.devices {
+        assert!(honk_xsk::xdp_absent(device.info.ifindex)?);
+        for queue in device.queues.drain(..) {
+            let mut port = queue.io.into_inner();
+            assert_eq!(port.counters().submitted, port.counters().completed);
+            port.close_socket();
+        }
+        device.vlan_offload.restore()?;
+    }
+    backend.write().await.cleanup().await?;
+    runtime.finished = true;
+    failure.map_or(Ok(()), Err)
 }
 
 async fn drive_until<T>(

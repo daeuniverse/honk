@@ -10,7 +10,7 @@ mod tests;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub(crate) const CELLS: usize = 64;
 pub(super) const THREAD_STACK: usize = 2 << 20;
@@ -642,9 +642,7 @@ impl Placements {
 }
 
 pub(super) enum Payload {
-    Ingress {
-        source_owner: usize,
-    },
+    Fragment,
     Endpoint {
         owner: PacketScope,
         check_output: bool,
@@ -686,7 +684,6 @@ impl Drain {
 struct State {
     ready: bool,
     queues_registered: bool,
-    startup: Option<tokio::sync::oneshot::Receiver<Vec<Realm>>>,
     drain: Drain,
     stop: bool,
     exited: bool,
@@ -943,10 +940,9 @@ impl Shared {
         self.closing.load(Ordering::Acquire)
     }
 
-    pub(super) fn defer_ready(&self, id: usize) -> tokio::sync::oneshot::Sender<Vec<Realm>> {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        self.lifecycle.lock().owners[id].startup = Some(receive);
-        send
+    #[cfg(test)]
+    pub(super) fn was_activated(&self) -> bool {
+        self.lifecycle.lock().activated
     }
 
     pub(super) fn activate<'a>(
@@ -1370,9 +1366,7 @@ impl Shared {
         };
         if owner.worker() != local {
             let payload = if matches!(view.parse_ip(), Err(wire::ParseError::Fragment)) {
-                Payload::Ingress {
-                    source_owner: local,
-                }
+                Payload::Fragment
             } else {
                 Payload::Endpoint {
                     owner: owner.clone(),
@@ -1430,11 +1424,7 @@ impl Shared {
                 segments.iter().map(|s| s.len()).sum()
             })?;
         cell.copy(segments, &[])?;
-        let peer = if matches!(payload, Payload::Ingress { .. })
-            && matches!(
-                wire::parse_ip(cell.packet()),
-                Err(wire::ParseError::Fragment)
-            ) {
+        let peer = if matches!(payload, Payload::Fragment) {
             self.fragment_peer(scope, cell.packet(), path)?
         } else {
             None
@@ -1686,6 +1676,7 @@ impl Worker {
         devices: &mut Vec<WorkerDevice>,
         endpoints: PacketEndpoints,
         receiver: mpsc::Receiver<Envelope>,
+        startup: oneshot::Receiver<Vec<Realm>>,
         polling: AdaptivePoll,
         polling_budget: Arc<MemoryBudget>,
         shutdown: Arc<crate::control::ShutdownIntent>,
@@ -1738,7 +1729,7 @@ impl Worker {
                 };
                 let mut relay_runtime = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker.run(&mut relay_runtime)
+                    worker.run(startup, &mut relay_runtime)
                 }));
                 let ready = thread_shared.lifecycle.lock().owners[owner_id].ready;
                 let failure = match result {
@@ -1747,11 +1738,6 @@ impl Worker {
                         // Setup never published this owner. Return the actual queues for normal
                         // detach and CQ accounting. Dropping its drivers restores their join rights.
                         thread_shared.reject_startup(error);
-                        drop(
-                            thread_shared.lifecycle.lock().owners[owner_id]
-                                .startup
-                                .take(),
-                        );
                         worker.drain_startup_mailbox();
                         futures::executor::block_on(thread_shared.join_relay(owner_id));
                         None
@@ -1859,7 +1845,7 @@ impl Runtime {
         &mut self,
         receivers: impl ExactSizeIterator<Item = mpsc::Receiver<Envelope>>,
         shutdown: &Arc<crate::control::ShutdownIntent>,
-    ) -> io::Result<Vec<tokio::sync::oneshot::Sender<Vec<Realm>>>> {
+    ) -> io::Result<Vec<oneshot::Sender<Vec<Realm>>>> {
         if self.workers.is_closing() {
             return Err(io::Error::other("XDP worker startup closed"));
         }
@@ -1871,13 +1857,15 @@ impl Runtime {
             let started = if self.workers.is_closing() {
                 Err(io::Error::other("XDP worker startup closed"))
             } else {
-                grants.push(self.workers.defer_ready(id));
+                let (grant, startup) = oneshot::channel();
+                grants.push(grant);
                 Worker::start(
                     id,
                     Arc::clone(&self.workers),
                     &mut groups[slot],
                     self.endpoints.clone(),
                     receiver,
+                    startup,
                     self.polling.participant(),
                     Arc::clone(&self.polling_budget),
                     Arc::clone(shutdown),
@@ -1905,47 +1893,47 @@ impl Shared {
         mut envelope: Envelope,
         mut driver: Option<&mut PacketDriver>,
     ) -> io::Result<PacketReceive> {
-        let Payload::Ingress { mut source_owner } = envelope.payload else {
-            return Err(io::Error::other("expected coordinator ingress"));
+        let Payload::Fragment = envelope.payload else {
+            return Err(io::Error::other("expected coordinator fragment"));
         };
-        if matches!(
+        if !matches!(
             wire::parse_ip(envelope.ip()),
             Err(wire::ParseError::Fragment)
         ) {
-            let placement = self.placement(envelope.scope)?;
-            let completed = match driver.as_deref_mut() {
-                Some(local) => local.reassemble_for_dispatch_with_peer(
-                    envelope.ip(),
-                    envelope.ingress_at,
-                    Instant::now(),
-                    envelope.peer.clone(),
-                ),
-                None => endpoints.reassemble_for_dispatch_on(
-                    placement.realm.owner(0).unwrap(),
-                    envelope.ip(),
-                    envelope.ingress_at,
-                    Instant::now(),
-                    envelope.peer.clone(),
-                ),
-            };
-            let (packet, peer) = match completed {
-                Ok(Some(packet)) => packet,
-                Ok(None) | Err(_) => return Ok(PacketReceive::default()),
-            };
-            envelope.path = peer
-                .as_ref()
-                .map(PeerHold::original_path)
-                .unwrap_or(envelope.path);
-            envelope.peer = peer;
-            envelope.ingress_at = packet.completion_ingress();
-            source_owner = 0;
-            envelope.body = Some(packet);
+            return Ok(PacketReceive::default());
         }
+        let placement = self.placement(envelope.scope)?;
+        let peer = envelope.peer.take();
+        let completed = match driver.as_deref_mut() {
+            Some(local) => local.reassemble_for_dispatch_with_peer(
+                envelope.ip(),
+                envelope.ingress_at,
+                Instant::now(),
+                peer,
+            ),
+            None => endpoints.reassemble_for_dispatch_on(
+                placement.realm.owner(0).unwrap(),
+                envelope.ip(),
+                envelope.ingress_at,
+                Instant::now(),
+                peer,
+            ),
+        };
+        let (packet, peer) = match completed {
+            Ok(Some(packet)) => packet,
+            Ok(None) | Err(_) => return Ok(PacketReceive::default()),
+        };
+        envelope.path = peer
+            .as_ref()
+            .map(PeerHold::original_path)
+            .unwrap_or(envelope.path);
+        envelope.peer = peer;
+        envelope.ingress_at = packet.completion_ingress();
+        envelope.body = Some(packet);
         let realm = endpoints
             .realm(envelope.scope)
             .ok_or_else(|| io::Error::other("unregistered physical realm"))?;
-        let (owner, claim) =
-            realm.dispatch_owner(source_owner, PacketView::from_slice(envelope.ip()))?;
+        let (owner, claim) = realm.dispatch_owner(0, PacketView::from_slice(envelope.ip()))?;
         if owner.worker() == 0 {
             return self.receive_with_output_check(
                 endpoints,
@@ -1961,7 +1949,6 @@ impl Shared {
         envelope._claim = claim;
         envelope.payload = Payload::Endpoint {
             owner: owner.clone(),
-
             check_output: false,
         };
         self.send(owner.worker(), envelope)
@@ -1997,7 +1984,7 @@ impl Runtime {
                 Payload::Endpoint { .. } => {
                     envelope.receive_endpoint(&self.workers, &self.endpoints, now, local)
                 }
-                Payload::Ingress { .. } => {
+                Payload::Fragment => {
                     self.workers
                         .dispatch_envelope(&self.endpoints, envelope, local)
                 }

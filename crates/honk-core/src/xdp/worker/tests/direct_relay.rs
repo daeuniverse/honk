@@ -86,13 +86,14 @@ impl Capture {
         )
         .await
         .unwrap();
-        let setup = shared.defer_ready(1);
+        let (setup, startup) = oneshot::channel();
         let worker = Worker::start(
             1,
             shared.clone(),
             &mut Vec::new(),
             endpoints.clone(),
             receiver,
+            startup,
             polling,
             budget.clone(),
             shutdown.clone(),
