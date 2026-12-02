@@ -89,6 +89,8 @@ pub(crate) struct SsStream<T: SsTransport> {
     /// Pending response salt (legacy) or salt, header, and first chunk (2022).
     recv_prologue: Option<PrologueFuture<T::Read>>,
     recv_pending_len: Option<u16>,
+    /// A carrier error observed after reading the batch that owns the pending plaintext.
+    recv_err: Option<io::Error>,
     /// Authenticated plaintext and an incomplete wire record may be nonadjacent.
     recv_buf: Vec<u8>,
     plain_start: usize,
@@ -120,6 +122,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_nonce,
             recv_prologue: None,
             recv_pending_len: None,
+            recv_err: None,
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
@@ -151,6 +154,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_nonce: vec![0u8; 12],
             recv_prologue: Some(recv_prologue),
             recv_pending_len: None,
+            recv_err: None,
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
@@ -182,6 +186,7 @@ impl<T: SsTransport> SsStream<T> {
             recv_nonce: vec![0u8; 12],
             recv_prologue: Some(recv_prologue),
             recv_pending_len: None,
+            recv_err: None,
             recv_buf: vec![0u8; RECV_BUF_CAP],
             plain_start: 0,
             plain_end: 0,
@@ -250,10 +255,21 @@ impl<T: SsTransport> SsStream<T> {
         Poll::Ready(Ok(()))
     }
 
+    fn discard_partial_record(&mut self) {
+        self.carry = 0;
+        self.carry_start = 0;
+        self.recv_pending_len = None;
+    }
+
     fn poll_staged(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.plain_start != self.plain_end {
             return Poll::Ready(Ok(()));
         }
+        if let Some(err) = self.recv_err.take() {
+            self.discard_partial_record();
+            return Poll::Ready(Err(err));
+        }
+        let mut read_err = None;
         let mut filled = 0usize;
         let mut eof = false;
         loop {
@@ -272,7 +288,11 @@ impl<T: SsTransport> SsStream<T> {
                     }
                     filled += n;
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) if filled == 0 => return Poll::Ready(Err(e)),
+                Poll::Ready(Err(e)) => {
+                    read_err = Some(e);
+                    break;
+                }
                 Poll::Pending => {
                     if filled == 0 {
                         return Poll::Pending;
@@ -302,6 +322,10 @@ impl<T: SsTransport> SsStream<T> {
         }
         if self.plain_start == self.plain_end {
             self.finish_batch();
+            if let Some(err) = read_err {
+                self.discard_partial_record();
+                return Poll::Ready(Err(err));
+            }
             if eof {
                 return Poll::Ready(if self.carry != 0 || self.recv_pending_len.is_some() {
                     Err(io::Error::new(
@@ -318,6 +342,7 @@ impl<T: SsTransport> SsStream<T> {
             }
             return Poll::Pending;
         }
+        self.recv_err = read_err;
         self.peer_authenticated = true;
         self.observe_pressure();
         Poll::Ready(Ok(()))
@@ -354,6 +379,12 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             return Poll::Ready(Ok(()));
         }
         ready!(self.poll_prologue(cx))?;
+        if self.plain_start == self.plain_end
+            && let Some(err) = self.recv_err.take()
+        {
+            self.discard_partial_record();
+            return Poll::Ready(Err(err));
+        }
         if self.plain_start == self.plain_end && self.carry == 0 {
             // Fast path (steady state): read the batch straight into the
             // caller's buffer and decrypt in place — no staging-buffer copy.

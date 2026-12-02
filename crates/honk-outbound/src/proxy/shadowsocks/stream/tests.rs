@@ -676,3 +676,92 @@ async fn tcp_carrier_samples_transport_pressure() {
         .expect("the authenticated write samples the socket");
     assert!((started..=flushed).contains(&sample.at));
 }
+
+fn reset_after(wire: Vec<u8>) -> SsStream<Box<dyn AsyncReadWrite>> {
+    #[derive(Debug)]
+    struct ResetOnce(bool);
+    impl AsyncRead for ResetOnce {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(if std::mem::take(&mut self.0) {
+                Err(io::Error::from_raw_os_error(libc::ECONNRESET))
+            } else {
+                Ok(())
+            })
+        }
+    }
+    let rd = std::io::Cursor::new(wire).chain(ResetOnce(true));
+    let transport: Box<dyn AsyncReadWrite> = Box::new(tokio::io::join(rd, tokio::io::sink()));
+    let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    SsStream::new(transport, cipher(), vec![0; 12], cipher(), vec![0; 12])
+}
+
+#[tokio::test]
+async fn authenticated_prefix_precedes_carrier_reset() {
+    use tokio::io::AsyncBufReadExt;
+
+    let plain = b"complete";
+    let cipher = AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let mut nonce = [0; 12];
+    let mut wire = Vec::new();
+    record(&cipher, &mut nonce, plain, &mut wire);
+    let end = wire.len();
+    record(&cipher, &mut nonce, b"unfinished", &mut wire);
+    for tail in [0, 20] {
+        for (peek, read_error) in [(false, true), (true, false), (true, true)] {
+            let mut stream = reset_after(wire[..end + tail].to_vec());
+            let mut got = [0; 8];
+            if peek {
+                let bytes = stream
+                    .fill_buf()
+                    .await
+                    .expect("authenticated prefix must precede carrier reset");
+                assert_eq!(bytes, plain);
+                let n = if read_error { 2 } else { bytes.len() };
+                got[..n].copy_from_slice(&bytes[..n]);
+                Pin::new(&mut stream).consume(n);
+                if n != got.len() {
+                    stream.read_exact(&mut got[n..]).await.unwrap();
+                }
+            } else {
+                stream
+                    .read_exact(&mut got)
+                    .await
+                    .expect("authenticated prefix must precede carrier reset");
+            }
+            assert_eq!(&got, plain);
+            let err = if read_error {
+                stream.read(&mut got).await.unwrap_err()
+            } else {
+                stream.fill_buf().await.unwrap_err()
+            };
+            assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+            assert!(stream.fill_buf().await.unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn carrier_reset_without_plaintext_does_not_hide_an_invalid_tag() {
+    use tokio::io::AsyncBufReadExt;
+
+    let cipher = AeadCipher::new(METHOD, &[7; 16]).unwrap();
+    let mut wire = Vec::new();
+    record(&cipher, &mut [0; 12], b"payload", &mut wire);
+    let mut empty = Vec::new();
+    record(&cipher, &mut [0; 12], b"", &mut empty);
+    for prefix in [&[][..], &wire[..3], &wire[..20], &empty] {
+        let mut stream = reset_after(prefix.to_vec());
+        let err = stream.fill_buf().await.unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET));
+        assert!(stream.fill_buf().await.unwrap().is_empty());
+    }
+    *wire.last_mut().unwrap() ^= 1;
+    let mut stream = reset_after(wire);
+    let err = stream.fill_buf().await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.get_ref().unwrap().is::<crate::proxy::NodeFailure>());
+}

@@ -303,6 +303,22 @@ mod runtime_owned_io_tests {
     }
 
     #[tokio::test]
+    async fn buffered_read_forwards_the_slice_and_keeps_its_owner() {
+        use tokio::io::AsyncBufReadExt;
+
+        let data = b"buffered reply".as_slice();
+        let capacity = Arc::new(Semaphore::new(1));
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        let mut io = RuntimeOwnedIo::new(data, permit);
+        assert_eq!(io.fill_buf().await.unwrap().as_ptr(), data.as_ptr());
+        io.consume(3);
+        assert_eq!(io.fill_buf().await.unwrap(), &data[3..]);
+        assert_eq!(capacity.available_permits(), 0);
+        drop(io);
+        assert_eq!(capacity.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn split_stream_retains_owner_until_socket_teardown() {
         let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
