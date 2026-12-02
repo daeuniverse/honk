@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 mod mmsg;
 #[cfg(target_os = "linux")]
 mod uring;
+
 enum Submission {
     Complete(usize, usize),
     #[cfg(target_os = "linux")]
@@ -391,6 +392,7 @@ impl DirectUdpFlow {
         }
         bytes
     }
+
     fn send_failed(&mut self, error: io::Error, turn: &Turn) -> io::Result<bool> {
         let error = match self.socket.retry(error, WRITE, turn.now) {
             Ok(at) => {
@@ -419,6 +421,7 @@ impl DirectUdpFlow {
         self.transmitted(turn.now);
         Ok(true)
     }
+
     #[cfg(test)]
     pub(in crate::control::udp_endpoint) fn stage_received(
         &mut self,

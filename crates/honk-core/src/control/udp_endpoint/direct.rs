@@ -1,6 +1,8 @@
 //! The device owner drives private Direct UDP; producers only register and enqueue.
+
 #[cfg(target_os = "linux")]
 mod ring;
+
 #[cfg(target_os = "linux")]
 pub(super) use ring::Native;
 
@@ -38,6 +40,7 @@ pub(super) struct Buffers {
     pub free: Vec<Buffer>,
     pub waiting: Vec<Waker>,
 }
+
 impl Buffers {
     fn reserve(budget: &Arc<MemoryBudget>, slots: usize) -> Option<BatchGrant> {
         let waiters = slots.checked_mul(size_of::<Waker>())?;
@@ -45,6 +48,7 @@ impl Buffers {
             .into_iter()
             .find_map(|count| BatchGrant::reserve(budget, count, budget::RECEIVE_BYTES, waiters))
     }
+
     pub fn recycle(&mut self, buffer: Buffer) {
         self.free.push(buffer);
         for waker in self.waiting.drain(..) {
@@ -52,6 +56,7 @@ impl Buffers {
         }
     }
 }
+
 #[derive(Default)]
 struct Slot {
     generation: u32,
@@ -62,6 +67,7 @@ struct Slot {
     deadline: Option<Instant>,
     queued: bool,
 }
+
 struct Table {
     slots: Box<[Slot]>,
     free: Vec<usize>,
@@ -97,6 +103,7 @@ pub(crate) struct DirectUdpReactor {
     buffers: Option<Buffers>,
     deadline: Option<Instant>,
 }
+
 struct Signal {
     queue: Weak<Queue>,
     index: usize,
@@ -105,6 +112,7 @@ struct Signal {
     stopped: AtomicBool,
     aborted: AtomicBool,
 }
+
 impl Signal {
     fn schedule(&self) {
         let Some(q) = self.queue.upgrade() else {
@@ -125,10 +133,12 @@ impl Signal {
         }
     }
 }
+
 impl Wake for Signal {
     fn wake(self: Arc<Self>) {
         self.schedule();
     }
+
     fn wake_by_ref(self: &Arc<Self>) {
         self.schedule();
     }
@@ -139,6 +149,7 @@ struct Watch {
     signal: Arc<Signal>,
     _memory: MemoryReservation,
 }
+
 impl Drop for Watch {
     fn drop(&mut self) {
         let mut table = self.queue.table.lock();
@@ -155,6 +166,7 @@ impl Drop for Watch {
         self.queue.occupied.fetch_sub(1, Ordering::Release);
     }
 }
+
 pub(super) struct Start {
     _fence: DirectRelayLease,
     _joined: oneshot::Sender<()>,
@@ -167,6 +179,7 @@ pub(in crate::control) struct Socket {
     start: Mutex<Option<Start>>,
     watch: Watch,
 }
+
 impl Queue {
     pub(in crate::control) fn register(
         self: &Arc<Self>,
@@ -283,28 +296,34 @@ impl Queue {
         }))
     }
 }
+
 impl Socket {
     pub(super) fn target(&self) -> SocketAddr {
         source::normalize_socket_addr(self.candidate.target())
     }
+
     pub(super) fn send_batch(&self, payloads: &[&[u8]], gso: &mut bool) -> io::Result<usize> {
         self.watch
             .queue
             .backend
             .send(self.candidate.socket(), &self.destination, payloads, gso)
     }
+
     pub(super) fn receive_batch(&self, buffers: &mut [Buffer]) -> io::Result<usize> {
         self.watch
             .queue
             .backend
             .receive(self.candidate.socket(), buffers)
     }
+
     pub(super) fn interested(&self, mask: u8) -> bool {
         self.watch.signal.interest.load(Ordering::Relaxed) & mask != 0
     }
+
     pub(super) fn stopped(&self) -> bool {
         self.watch.signal.stopped.load(Ordering::Acquire)
     }
+
     pub(super) fn aborted(&self) -> bool {
         self.watch.signal.aborted.load(Ordering::Acquire)
     }
@@ -312,6 +331,7 @@ impl Socket {
     pub(super) fn wake(&self) {
         self.watch.signal.schedule();
     }
+
     pub(super) fn retry(
         &self,
         error: io::Error,
@@ -369,6 +389,7 @@ impl Socket {
         Ok(())
     }
 }
+
 impl DirectUdpReactor {
     pub(crate) fn new(
         scope: &PacketScope,
@@ -438,9 +459,11 @@ impl DirectUdpReactor {
             deadline: None,
         })
     }
+
     pub(crate) fn occupied(&self) -> bool {
         self.queue.occupied.load(Ordering::Acquire) != 0
     }
+
     pub(crate) fn socket_ready(&self, token: u64, events: u32) {
         #[cfg(target_os = "linux")]
         if token == self.queue.tag | ring::TOKEN
@@ -477,9 +500,11 @@ impl DirectUdpReactor {
             signal.schedule();
         }
     }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
+
     pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(n) = &self.native {
@@ -497,6 +522,7 @@ impl DirectUdpReactor {
             None,
         )
     }
+
     fn service_ready(
         &mut self,
         cx: &mut Context<'_>,
@@ -588,6 +614,7 @@ impl DirectUdpReactor {
         !table.ready.is_empty()
     }
 }
+
 impl Drop for DirectUdpReactor {
     fn drop(&mut self) {
         let q = &self.queue;

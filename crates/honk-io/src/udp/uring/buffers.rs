@@ -17,11 +17,14 @@ use std::{
         atomic::{AtomicU16, Ordering::Release},
     },
 };
+
 const NAME: usize = size_of::<libc::sockaddr_storage>();
 const HEADER: usize = size_of::<u::io_uring_recvmsg_out>();
+
 fn ctl(full: bool) -> usize {
     if full { sys::FULL_CONTROL } else { 32 }
 }
+
 pub(super) fn template(full: bool) -> libc::msghdr {
     // SAFETY: an empty receive template has no buffer pointers; selection supplies their storage.
     let mut m: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -29,6 +32,7 @@ pub(super) fn template(full: bool) -> libc::msghdr {
     m.msg_controllen = ctl(full) as _;
     m
 }
+
 pub(super) struct Pool {
     desc: Map,
     cells: Box<[Option<Buffer>]>,
@@ -37,6 +41,7 @@ pub(super) struct Pool {
     pub available: usize,
     credit: Arc<MemoryReservation>,
 }
+
 impl Pool {
     pub fn new(
         k: &Kernel,
@@ -94,6 +99,7 @@ impl Pool {
         }
         Ok(p)
     }
+
     fn offer(&mut self, id: usize) {
         let index = self.tail as usize & (self.cells.len() - 1);
         let b = self.cells[id]
@@ -117,6 +123,7 @@ impl Pool {
         }
         self.available += 1;
     }
+
     pub fn recycle(&mut self, b: Buffer) {
         assert!(
             Arc::ptr_eq(&b._credit, &self.credit),
@@ -127,6 +134,7 @@ impl Pool {
         self.cells[i] = Some(b);
         self.offer(i);
     }
+
     pub fn take(&mut self, c: Cqe, full: bool) -> (Buffer, UdpRxMeta) {
         let id = (c.flags >> u::IORING_CQE_BUFFER_SHIFT) as usize;
         let mut b = self.cells[id].take().expect("duplicate kernel buffer ID");
@@ -151,6 +159,7 @@ impl Pool {
         .err();
         (b, m)
     }
+
     pub fn unregister(&self, k: &Kernel) -> io::Result<()> {
         // SAFETY: no target OP can reference the group now. The kernel copies only this registration.
         let mut reg: u::io_uring_buf_reg = unsafe { std::mem::zeroed() };
@@ -167,6 +176,7 @@ impl Pool {
         Ok(())
     }
 }
+
 fn peer(b: &[u8]) -> Option<SocketAddr> {
     let family = u16::from_ne_bytes(b.get(..2)?.try_into().ok()?);
     match i32::from(family) {
@@ -201,6 +211,7 @@ fn peer(b: &[u8]) -> Option<SocketAddr> {
         _ => None,
     }
 }
+
 fn decode(
     b: &[u8],
     used: usize,

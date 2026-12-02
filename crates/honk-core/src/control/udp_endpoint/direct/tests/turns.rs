@@ -177,10 +177,12 @@ pub(super) async fn exercise(
 async fn gro_receive_leaves_transmit_credit_every_turn() {
     exchange(1, true, Some(Check::Gro)).await;
 }
+
 #[tokio::test]
 async fn discarded_tail_retires_at_reply_idle_deadline() {
     exchange(1, false, Some(Check::Idle)).await;
 }
+
 #[tokio::test]
 async fn discarded_tail_delivers_queued_reply_without_new_edge() {
     exchange(1, false, Some(Check::Followup)).await;

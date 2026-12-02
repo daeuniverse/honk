@@ -5,7 +5,9 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
+
 const IO: BackendKind = BackendKind::Epoll;
+
 fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
     BatchGrant::reserve(&MemoryBudget::new(1 << 20), n, cap, 0)
         .unwrap()
@@ -49,6 +51,7 @@ fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
         );
     }
 }
+
 #[test]
 fn receive_distinguishes_mapped_peers_and_truncation_per_message() {
     let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
@@ -79,6 +82,7 @@ fn receive_distinguishes_mapped_peers_and_truncation_per_message() {
     assert_eq!(meta[0].local_ip, Some(Ipv4Addr::LOCALHOST.into()));
     assert_ne!(meta[0].ifindex, 0);
 }
+
 #[test]
 #[should_panic(expected = "invalid UDP offload batch size")]
 fn oversized_batch_is_refused_before_selecting_a_syscall() {
@@ -90,6 +94,7 @@ fn oversized_batch_is_refused_before_selecting_a_syscall() {
         &mut true,
     );
 }
+
 #[test]
 fn gso_keeps_empty_short_tail_and_next_size_separate() {
     use honk_netstack::udp_gso_prefix as prefix;
@@ -98,6 +103,7 @@ fn gso_keeps_empty_short_tail_and_next_size_separate() {
     assert_eq!(prefix(&[b"", b"abcd"], 65507), (1, 0));
     assert_eq!(prefix(&[b"abcd", b"efgh", b"jklm"], 8), (2, 8));
 }
+
 #[cfg(target_os = "linux")]
 #[test]
 fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
@@ -132,6 +138,7 @@ fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
         io::ErrorKind::WouldBlock
     );
 }
+
 #[test]
 fn real_gro_keeps_the_unaccepted_cursor_and_short_tail() {
     for ip in ["127.0.0.1:0", "[::1]:0"] {
@@ -164,6 +171,7 @@ fn real_gro_keeps_the_unaccepted_cursor_and_short_tail() {
         }
     }
 }
+
 #[test]
 fn truncated_ancillary_data_is_not_delivered_as_plain_udp() {
     let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -182,6 +190,7 @@ fn truncated_ancillary_data_is_not_delivered_as_plain_udp() {
     );
     assert!(b[0].segments().next().is_none());
 }
+
 #[test]
 fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
     // SAFETY: this NUL-terminated name is valid for the duration of the interface lookup.
@@ -262,6 +271,7 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
         );
     }
 }
+
 #[test]
 fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
     let budget = MemoryBudget::new(1 << 20);

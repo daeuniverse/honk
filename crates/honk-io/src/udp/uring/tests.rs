@@ -4,7 +4,9 @@ use std::{
     net::UdpSocket,
     time::{Duration, Instant},
 };
+
 type Ring = UdpRing<Arc<UdpSocket>, Box<[u8]>>;
+
 fn open(b: &Arc<MemoryBudget>, n: usize, p: usize) -> Option<Ring> {
     match Ring::new(b, n, p, 2048) {
         Ok(r) => Some(r),
@@ -28,6 +30,7 @@ fn open(b: &Arc<MemoryBudget>, n: usize, p: usize) -> Option<Ring> {
         Err(e) => panic!("unexpected ring setup failure: {e}"),
     }
 }
+
 fn next(r: &mut Ring) -> RingEvent {
     let end = Instant::now() + Duration::from_secs(3);
     loop {
@@ -39,12 +42,14 @@ fn next(r: &mut Ring) -> RingEvent {
         std::thread::yield_now();
     }
 }
+
 #[test]
 fn unfunded_ring_does_not_consume_any_credit() {
     let b = MemoryBudget::new(1024);
     assert!(matches!(Ring::new(&b,4,4,2048),Err(e) if e.kind()==io::ErrorKind::OutOfMemory));
     assert_eq!(b.used(), 0);
 }
+
 #[test]
 fn two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload() {
     let b = MemoryBudget::new(4 << 20);
@@ -329,6 +334,7 @@ fn selected_cells_gate_rearm_and_socket_generation_reuse() {
     drop(held);
     assert_eq!(b.used(), 0);
 }
+
 #[test]
 fn rejected_segmentation_retries_only_unsubmitted_datagrams() {
     let b = MemoryBudget::new(2 << 20);

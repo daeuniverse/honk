@@ -1,19 +1,24 @@
 use linux_raw_sys::io_uring as u;
+
 pub(super) const CANCEL: u64 = 2;
+
 #[derive(Clone, Copy)]
 pub(super) struct Cqe {
     pub id: u64,
     pub result: i32,
     pub flags: u32,
 }
+
 impl Cqe {
     pub fn receipt(self) -> bool {
         self.id & CANCEL != 0
     }
+
     pub fn more(self) -> bool {
         self.flags & u::IORING_CQE_F_MORE != 0
     }
 }
+
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
     #[default]
@@ -21,16 +26,19 @@ enum Phase {
     Active,
     Cancelling,
 }
+
 #[derive(Default)]
 pub(super) struct Operation {
     phase: Phase,
     cancel_receipt_due: bool,
 }
+
 impl Operation {
     pub fn start(&mut self) {
         assert!(self.drained());
         self.phase = Phase::Active;
     }
+
     pub fn cancel(&mut self) -> bool {
         if self.phase != Phase::Active {
             return false;
@@ -39,6 +47,7 @@ impl Operation {
         self.cancel_receipt_due = true;
         true
     }
+
     pub fn observe(&mut self, c: Cqe) {
         let more = c.more();
         if c.receipt() {
@@ -51,16 +60,20 @@ impl Operation {
             }
         }
     }
+
     pub fn terminal(&self) -> bool {
         self.phase == Phase::Terminal
     }
+
     pub fn drained(&self) -> bool {
         self.terminal() && !self.cancel_receipt_due
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn cancel_receipt_never_releases_original_operation() {
         for errno in [0, -libc::ENOENT, -libc::EALREADY] {

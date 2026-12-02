@@ -24,6 +24,7 @@ pub(crate) fn map_peak<K, V>(len: usize) -> Option<usize> {
         .checked_mul(3)
         .filter(|&bytes| bytes <= isize::MAX as usize)
 }
+
 /// A byte limit shared by every [`Stack`](crate::Stack) whose [`Config`](crate::Config) holds
 /// the same `Arc`. It counts the same commitments a stack's own `memory_limit` counts (per-flow
 /// floors, shared chunk commitments, descriptor storage), so a stack admits a flow or grows a

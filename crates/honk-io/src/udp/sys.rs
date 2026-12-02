@@ -1,4 +1,5 @@
 //! All message pointers are scoped to one nonblocking syscall. The caller retains its epoll FD.
+
 use super::{Buffer, MAX_RECEIVE, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use socket2::{SockAddr, SockAddrStorage, SockRef};
 use std::{
@@ -9,8 +10,11 @@ use std::{
     os::fd::AsRawFd,
     ptr,
 };
+
 pub(super) mod control;
+
 pub(super) use control::Control;
+
 pub(super) const FULL_CONTROL: usize = 128;
 const TX_SCRATCH: usize = MAX_SEND
     * (size_of::<libc::mmsghdr>() + size_of::<libc::iovec>() + size_of::<&[u8]>())
@@ -49,6 +53,7 @@ fn syscall(mut call: impl FnMut() -> isize) -> io::Result<usize> {
         }
     }
 }
+
 pub(super) fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Result<()> {
     // SAFETY: the borrowed socket is live and each option here reads exactly one native int.
     let rc = unsafe {
@@ -66,9 +71,11 @@ pub(super) fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Resu
         Err(io::Error::last_os_error())
     }
 }
+
 pub(super) fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
     set(socket, libc::SOL_UDP, libc::UDP_GRO, 1)
 }
+
 pub(super) fn enable_packet_info(socket: &UdpSocket) -> io::Result<()> {
     let v4 = if socket.local_addr()?.is_ipv6() {
         set(socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
@@ -91,6 +98,7 @@ fn vector(data: &[u8]) -> libc::iovec {
         iov_len: data.len(),
     }
 }
+
 fn destination(msg: &mut libc::msghdr, target: &SockAddr, control: &[u8]) {
     msg.msg_name = target.as_ptr().cast_mut().cast();
     msg.msg_namelen = target.len();
@@ -99,6 +107,7 @@ fn destination(msg: &mut libc::msghdr, target: &SockAddr, control: &[u8]) {
         msg.msg_controllen = control.len() as _;
     }
 }
+
 fn mmsg(
     socket: &UdpSocket,
     target: &SockAddr,
@@ -138,6 +147,7 @@ fn mmsg(
     }
     Ok(n)
 }
+
 fn segmented(
     socket: &UdpSocket,
     target: &SockAddr,
@@ -159,6 +169,7 @@ fn segmented(
     // SAFETY: sendmsg borrows these immutable datagrams; the producer never retains a pointer.
     syscall(|| unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
 }
+
 #[inline]
 fn submit<const N: usize>(
     socket: &UdpSocket,
@@ -200,6 +211,7 @@ fn submit<const N: usize>(
     // On fallback retain source/ECN control, never the rejected UDP_SEGMENT record.
     mmsg(socket, target, payloads, &control.bytes[..base])
 }
+
 pub(super) fn send_plain(
     socket: &UdpSocket,
     target: &SockAddr,
@@ -216,6 +228,7 @@ pub(super) fn send_plain(
         0,
     )
 }
+
 pub(super) fn send_meta(
     socket: &UdpSocket,
     meta: &UdpTxMeta,

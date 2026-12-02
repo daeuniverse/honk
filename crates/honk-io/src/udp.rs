@@ -32,9 +32,11 @@ impl BackendKind {
             Err(std::env::VarError::NotUnicode(_)) => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
+
     pub fn from_env(owner: OwnerKind) -> io::Result<Self> {
         Self::resolve(owner, &Self::preference()?)
     }
+
     fn resolve(owner: OwnerKind, value: &str) -> io::Result<Self> {
         match (owner, value) {
             #[cfg(target_os = "linux")]
@@ -49,6 +51,7 @@ impl BackendKind {
             )),
         }
     }
+
     /// None selects epoll without probing for an explicit epoll or migratable owner.
     /// An explicit unavailable ring reports the original OS error; auto just falls back.
     #[cfg(target_os = "linux")]
@@ -58,6 +61,7 @@ impl BackendKind {
     ) -> io::Result<Option<T>> {
         Self::activate(owner, &Self::preference()?, open)
     }
+
     #[cfg(target_os = "linux")]
     fn activate<T>(
         owner: OwnerKind,
@@ -77,6 +81,7 @@ impl BackendKind {
 
 #[cfg(target_os = "linux")]
 mod uring;
+
 #[cfg(target_os = "linux")]
 pub use uring::{RingEvent, SocketHandle, UdpRing};
 
@@ -130,6 +135,7 @@ impl UdpTxMeta {
 mod batch;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod sys;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use batch::{BatchGrant, Buffer, MAX_RECEIVE, MAX_SEND};
 
@@ -175,6 +181,7 @@ mod tests {
             io::ErrorKind::Unsupported
         );
     }
+
     #[test]
     fn backend_selection_distinguishes_unavailable_from_invalid() {
         for owner in [OwnerKind::NativeThread, OwnerKind::MigratableTask] {

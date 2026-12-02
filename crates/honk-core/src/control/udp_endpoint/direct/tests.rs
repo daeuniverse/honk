@@ -71,10 +71,12 @@ fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
 
 #[derive(Debug)]
 struct Reply(DatagramSender, SocketAddr);
+
 impl UdpReplySocketFactory for Reply {
     fn uses_fd(&self) -> bool {
         false
     }
+
     fn create(
         &self,
         scope: ScopeId,
@@ -89,6 +91,7 @@ impl UdpReplySocketFactory for Reply {
         }))
     }
 }
+
 struct Device {
     epoll: Option<WorkerEpoll>,
     index: usize,
@@ -96,6 +99,7 @@ struct Device {
     scopes: Vec<PacketScope>,
     owners: Vec<PacketOwner>,
 }
+
 impl Device {
     fn new(
         queues: usize,
@@ -163,6 +167,7 @@ impl Device {
             )
         }
     }
+
     fn tick(&mut self) {
         self.tick_at(Instant::now());
     }
@@ -181,6 +186,7 @@ impl Device {
             driver.service_tun_direct(&mut cx, now).unwrap();
         }
     }
+
     fn readable_ring_turn(&mut self, tag: u64) {
         let epoll = self.epoll.as_ref().unwrap();
         let driver = &mut self.drivers[self.index];
@@ -202,6 +208,7 @@ impl Device {
             .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), Instant::now())
             .unwrap();
     }
+
     async fn until(&mut self, mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -215,6 +222,7 @@ impl Device {
         .await
         .expect("bound device turn must make progress");
     }
+
     async fn stop(self) {
         for scope in &self.scopes {
             scope.shutdown(true);
@@ -227,6 +235,7 @@ impl Device {
         }
     }
 }
+
 mod turns;
 
 async fn direct_endpoint(
@@ -656,6 +665,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
     device.stop().await;
     assert_eq!(budget.used(), 0);
 }
+
 #[tokio::test]
 async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
     use crate::control::netstack::{RuntimeLimits, direct_reply::DirectReplySink};
@@ -936,6 +946,7 @@ async fn blocked_worker_exchange() {
 async fn xdp_direct_only_credits_registered_peer_after_publication() {
     exchange(0, false, None).await;
 }
+
 #[tokio::test]
 async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
     for queues in [1, 4] {

@@ -79,14 +79,17 @@ impl Buffer {
     pub fn peer(&self) -> SocketAddr {
         self.peer
     }
+
     pub fn gro_stride(&self) -> Option<NonZeroU16> {
         self.stride
     }
+
     fn end(&self, start: u32) -> u32 {
         self.stride.map_or(self.len, |s| {
             start.saturating_add(u32::from(s.get())).min(self.len)
         })
     }
+
     /// An empty UDP datagram produces exactly one empty slice. Rejected records produce none.
     pub fn segments(&self) -> impl Iterator<Item = &[u8]> {
         let mut next = self.invalid.is_none().then_some(self.offset);
@@ -97,9 +100,11 @@ impl Buffer {
             Some(&self.data[start as usize..end as usize])
         })
     }
+
     pub fn next_len(&self) -> usize {
         (self.end(self.offset) - self.offset) as usize
     }
+
     pub fn advance(&mut self) -> bool {
         self.offset = self.end(self.offset);
         self.offset == self.len
@@ -111,14 +116,17 @@ impl BackendKind {
     pub fn enable_gro(self, socket: &UdpSocket) -> io::Result<()> {
         sys::enable_gro(socket)
     }
+
     /// Enable ECN and local-destination/interface reporting, including IPv4 on a dual-stack socket.
     pub fn enable_packet_info(self, socket: &UdpSocket) -> io::Result<()> {
         sys::enable_packet_info(socket)
     }
+
     /// GRO-only path: no packet-info socket options or extended metadata output.
     pub fn receive(self, socket: &UdpSocket, buffers: &mut [Buffer]) -> io::Result<usize> {
         sys::receive::<0>(socket, buffers, &mut [])
     }
+
     /// Metadata is valid only for the returned prefix and records without `Buffer::invalid`.
     pub fn receive_with_meta(
         self,
@@ -131,6 +139,7 @@ impl BackendKind {
         }
         sys::receive::<{ sys::FULL_CONTROL }>(socket, buffers, meta)
     }
+
     /// Submit a FIFO prefix to one peer, without copying payloads. `gso` belongs to the flow;
     /// a kernel refusal disables it and retries only uncommitted datagrams.
     pub fn send(
@@ -142,6 +151,7 @@ impl BackendKind {
     ) -> io::Result<usize> {
         sys::send_plain(socket, peer, payloads, gso)
     }
+
     pub fn send_with_meta(
         self,
         socket: &UdpSocket,

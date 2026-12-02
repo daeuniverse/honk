@@ -1,4 +1,5 @@
 //! Each worker owns its sockets and dispatches their readiness by slot and generation.
+
 mod observation;
 mod pump;
 
@@ -149,6 +150,7 @@ pub(crate) enum DirectStep {
 }
 
 pub(crate) struct Completion(observation::Progress, anyhow::Result<RelayStats>);
+
 impl Completion {
     pub(crate) fn publish(self) {
         self.0.finish(DirectOutcome::Finished(self.1));

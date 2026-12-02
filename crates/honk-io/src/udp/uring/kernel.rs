@@ -1,4 +1,5 @@
 //! Single-issuer SQ/CQ mappings. Pointers never leave the owning thread.
+
 use super::ledger::Cqe;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use linux_raw_sys::io_uring as u;
@@ -13,17 +14,22 @@ use std::{
         Ordering::{Acquire, Relaxed, Release},
     },
 };
+
 pub(super) type Sqe = u::io_uring_sqe;
+
 pub(super) const GROUP: u16 = 1;
 const _: () = assert!(size_of::<Sqe>() == 64 && size_of::<u::io_uring_cqe>() == 16);
+
 pub(super) fn page(n: usize) -> usize {
     // SAFETY: this constant sysconf selector takes no pointer. Linux supplies a positive page size.
     n.next_multiple_of(unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize)
 }
+
 pub(super) struct Map {
     base: NonNull<u8>,
     len: usize,
 }
+
 impl Map {
     pub(super) fn new(fd: RawFd, len: usize, offset: u32) -> io::Result<Self> {
         let flags = if fd < 0 {
@@ -50,6 +56,7 @@ impl Map {
         let base = NonNull::new(p.cast()).expect("non-fixed Linux mapping at address zero");
         Ok(Self { base, len })
     }
+
     pub(super) fn at<T>(&self, off: usize) -> *mut T {
         assert!(
             off.checked_add(size_of::<T>())
@@ -61,12 +68,14 @@ impl Map {
         p
     }
 }
+
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: this object uniquely owns the original mmap extent.
         unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
     }
 }
+
 fn entry(op: u::io_uring_op, fd: RawFd, id: u64) -> Sqe {
     // SAFETY: zero is the empty Linux SQE; fill the fields selected by its opcode.
     let mut e: Sqe = unsafe { std::mem::zeroed() };
@@ -75,6 +84,7 @@ fn entry(op: u::io_uring_op, fd: RawFd, id: u64) -> Sqe {
     e.user_data = id;
     e
 }
+
 pub(super) fn rx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
     let mut e = entry(u::io_uring_op::IORING_OP_RECVMSG, fd, id);
     e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
@@ -84,6 +94,7 @@ pub(super) fn rx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
     e.__bindgen_anon_4.buf_group = GROUP;
     e
 }
+
 pub(super) fn tx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
     let mut e = entry(u::io_uring_op::IORING_OP_SENDMSG, fd, id);
     e.__bindgen_anon_2.addr = ptr::from_ref(msg) as u64;
@@ -91,11 +102,13 @@ pub(super) fn tx(fd: RawFd, msg: &libc::msghdr, id: u64) -> Sqe {
     e.__bindgen_anon_3.msg_flags = libc::MSG_NOSIGNAL as u32;
     e
 }
+
 pub(super) fn cancel(target: u64, id: u64) -> Sqe {
     let mut e = entry(u::io_uring_op::IORING_OP_ASYNC_CANCEL, -1, id);
     e.__bindgen_anon_2.addr = target;
     e
 }
+
 pub(super) struct Kernel {
     entries: Map,
     cq: Option<Map>,
@@ -109,6 +122,7 @@ pub(super) struct Kernel {
     pub fd: OwnedFd,
     _memory: MemoryReservation,
 }
+
 impl Kernel {
     pub fn new(n: u32, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
         let nbytes = n as usize;
@@ -162,6 +176,7 @@ impl Kernel {
         k.enter(0)?;
         Ok(k)
     }
+
     pub fn push(&mut self, e: Sqe) {
         let o = &self.p.sq_off;
         // SAFETY: setup fixed the layout. Only this issuer writes SQEs/array/tail. Acquire checks
@@ -178,14 +193,17 @@ impl Kernel {
         }
         self.pending += 1;
     }
+
     pub fn pending(&self) -> u32 {
         self.pending
     }
+
     pub fn overflow(&self) -> bool {
         // SAFETY: setup supplies the aligned shared SQ flags; the kernel publishes its overflow bit.
         let flags = unsafe { &*self.sq.at::<AtomicU32>(self.p.sq_off.flags as usize) };
         flags.load(Acquire) & u::IORING_SQ_CQ_OVERFLOW != 0
     }
+
     fn enter_once(&mut self, min: u32) -> rustix::io::Result<u32> {
         #[cfg(test)]
         if let Some(error) = self.next_enter_error.take() {
@@ -194,6 +212,7 @@ impl Kernel {
         // SAFETY: SQEs were release-published. All referenced storage is retained until its target CQE.
         unsafe { r::io_uring_enter(&self.fd, self.pending, min, r::IoringEnterFlags::GETEVENTS) }
     }
+
     pub fn enter(&mut self, min: u32) -> io::Result<()> {
         loop {
             match self.enter_once(min) {
@@ -210,9 +229,11 @@ impl Kernel {
             }
         }
     }
+
     fn cq(&self) -> &Map {
         self.cq.as_ref().unwrap_or(&self.sq)
     }
+
     pub fn ready(&self) -> bool {
         let m = self.cq();
         let o = &self.p.cq_off;
@@ -222,6 +243,7 @@ impl Kernel {
                 != (*m.at::<AtomicU32>(o.tail as usize)).load(Acquire)
         }
     }
+
     pub fn pop(&mut self) -> Option<Cqe> {
         let m = self.cq();
         let o = &self.p.cq_off;

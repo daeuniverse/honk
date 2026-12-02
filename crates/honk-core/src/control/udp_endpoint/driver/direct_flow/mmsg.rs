@@ -56,6 +56,7 @@ impl DirectUdpFlow {
         }
         Ok(())
     }
+
     /// Prefetch at most one funded vector. Logical delivery, including empty datagrams, is
     /// separately bounded by the turn; a large prefetched suffix remains in its original slab.
     pub(super) fn read_batch(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> io::Result<()> {

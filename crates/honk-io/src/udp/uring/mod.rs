@@ -1,9 +1,11 @@
 //! The ring is not Send. Generation-bound socket owners and moved TX payloads stay here
 //! until their target completions, never just an ASYNC_CANCEL receipt.
+
 mod buffers;
 mod kernel;
 mod ledger;
 mod send;
+
 use super::{Buffer, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use buffers::Pool;
 use honk_netstack::{MemoryBudget, MemoryReservation};
@@ -19,18 +21,23 @@ use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     sync::Arc,
 };
+
 thread_local! { static ISSUER: NonZeroI32 = rustix::thread::gettid().as_raw_nonzero(); }
+
 const RX: u64 = 0;
 const TX: u64 = 1;
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct SocketHandle {
     pub slot: u32,
     pub generation: u32,
 }
+
 impl SocketHandle {
     fn id(self, kind: u64) -> u64 {
         (u64::from(self.generation) << 32) | (u64::from(self.slot) << 2) | kind
     }
+
     fn from_id(id: u64) -> Self {
         Self {
             slot: (id as u32) >> 2,
@@ -38,11 +45,13 @@ impl SocketHandle {
         }
     }
 }
+
 pub enum RingEvent {
     Received(SocketHandle, Buffer, UdpRxMeta),
     ReceiveError(SocketHandle, io::Error),
     Ready(SocketHandle),
 }
+
 struct Slot<S, P> {
     handle: SocketHandle,
     socket: Option<S>,
@@ -53,6 +62,7 @@ struct Slot<S, P> {
     tx: Operation,
     send: Box<SendMsg<P>>,
 }
+
 struct State<S, P> {
     slots: Box<[Slot<S, P>]>,
     starved: Vec<SocketHandle>,
@@ -61,12 +71,14 @@ struct State<S, P> {
     k: Kernel,
     _credit: MemoryReservation,
 }
+
 /// A single OS thread owns the entire ring. `drive` submits staged operations across all
 /// sockets. `next_event` consumes completions; `recycle` returns a selected receive slab.
 pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
     issuer: NonZeroI32,
     state: Option<Box<State<S, P>>>,
 }
+
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     pub fn new(
         budget: &Arc<MemoryBudget>,
@@ -125,13 +137,16 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
             })),
         })
     }
+
     fn state(&mut self) -> &mut State<S, P> {
         assert_eq!(self.issuer, ISSUER.with(|id| *id));
         self.state.as_deref_mut().unwrap()
     }
+
     pub fn ring_fd(&self) -> RawFd {
         self.as_fd().as_raw_fd()
     }
+
     /// The caller supplies its bounded slot. The old generation must have drained on this issuer.
     pub fn register(
         &mut self,
@@ -157,6 +172,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         st.arm(h);
         Ok(h)
     }
+
     /// Moves only the prefix actually offered. A zero-byte datagram is one send, not EOF.
     pub fn send(
         &mut self,
@@ -184,6 +200,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         st.k.push(sqe);
         Ok((n, bytes))
     }
+
     /// On the target CQE, restore ownership in FIFO order and report the committed logical prefix.
     /// A positive short send is an error, never an instruction to replay the group.
     pub fn take_send(
@@ -200,18 +217,22 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         st.release(h);
         r
     }
+
     pub fn retire(&mut self, h: SocketHandle) {
         self.state().retire(h);
     }
+
     pub fn retained(&self, h: SocketHandle) -> bool {
         self.state
             .as_ref()
             .and_then(|st| st.slots.get(h.slot as usize))
             .is_some_and(|s| s.handle == h && s.socket.is_some())
     }
+
     pub fn recycle(&mut self, b: Buffer) {
         self.state().pool.recycle(b);
     }
+
     /// A visible CQE needs no syscall. Flush overflow or an empty-CQ ring notification.
     pub fn drive(&mut self, readable: bool) -> io::Result<bool> {
         let st = self.state();
@@ -233,6 +254,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         }
         Ok(st.k.ready() || st.k.pending() != 0 || st.k.overflow())
     }
+
     /// Wait for a real completion on the issuer, submitting queued cancellations if necessary.
     pub fn wait_event(&mut self) -> io::Result<RingEvent> {
         loop {
@@ -242,17 +264,20 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
             self.state().k.enter(1)?;
         }
     }
+
     pub fn next_event(&mut self) -> Option<RingEvent> {
         let st = self.state();
         let c = st.k.pop()?;
         Some(st.complete(c))
     }
 }
+
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> AsFd for UdpRing<S, P> {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.state.as_ref().unwrap().k.fd.as_fd()
     }
 }
+
 fn transient_rx_error(result: i32) -> bool {
     result == -libc::ENOBUFS || result == -libc::EAGAIN || result == -libc::EINTR
 }
@@ -264,6 +289,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
             .filter(|s| s.handle == h && s.socket.is_some())
             .ok_or(io::ErrorKind::NotConnected.into())
     }
+
     fn arm(&mut self, h: SocketHandle) {
         let s = &mut self.slots[h.slot as usize];
         if self.pool.available == 0 {
@@ -277,6 +303,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
             h.id(RX),
         ));
     }
+
     fn retire(&mut self, h: SocketHandle) {
         let Ok(s) = self.live(h) else { return };
         if s.closing {
@@ -293,12 +320,14 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
         self.starved.retain(|x| *x != h);
         self.release(h);
     }
+
     fn release(&mut self, h: SocketHandle) {
         let s = &mut self.slots[h.slot as usize];
         if s.closing && s.rx.drained() && s.tx.drained() && !s.send.busy() {
             s.socket.take();
         }
     }
+
     fn complete(&mut self, c: Cqe) -> RingEvent {
         let h = SocketHandle::from_id(c.id);
         let kind = c.id & 3;
@@ -352,6 +381,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
         self.release(h);
         event
     }
+
     fn shutdown(&mut self) -> io::Result<()> {
         for i in 0..self.slots.len() {
             let h = self.slots[i].handle;
@@ -380,6 +410,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
         self.pool.unregister(&self.k)
     }
 }
+
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> Drop for UdpRing<S, P> {
     fn drop(&mut self) {
         // An unexpected permanent enter/unregister error or panic is not evidence that the
@@ -392,5 +423,6 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> Drop for UdpRing<S, P> {
         drop(ManuallyDrop::into_inner(state));
     }
 }
+
 #[cfg(test)]
 mod tests;

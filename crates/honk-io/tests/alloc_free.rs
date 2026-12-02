@@ -1,4 +1,5 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
+
 use honk_io::udp::{BackendKind, BatchGrant};
 use honk_netstack::MemoryBudget;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -6,32 +7,40 @@ use std::cell::Cell;
 use std::net::UdpSocket;
 
 thread_local! {static COUNT: Cell<Option<usize>> = const {Cell::new(None)};}
+
 struct Counting;
+
 fn count() {
     if let Some(n) = COUNT.get() {
         COUNT.set(Some(n + 1));
     }
 }
+
 // SAFETY: all allocator operations forward the original arguments unchanged to System.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count();
         unsafe { System.alloc(layout) }
     }
+
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         count();
         unsafe { System.alloc_zeroed(layout) }
     }
+
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         count();
         unsafe { System.realloc(ptr, layout, new) }
     }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
 }
+
 #[global_allocator]
 static ALLOC: Counting = Counting;
+
 #[test]
 fn warmed_direct_batch_borrows_the_original_receive_slab_without_allocating() {
     let io = BackendKind::Epoll;

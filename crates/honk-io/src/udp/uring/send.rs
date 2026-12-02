@@ -1,5 +1,6 @@
 use crate::udp::{MAX_SEND, UdpTxMeta, sys};
 use std::{collections::VecDeque, io, ptr, time::Instant};
+
 /// The box holding these descriptors never moves. Payloads are moved into their final
 /// pre-funded allocation *before* taking pointers, including inline payload types.
 pub(super) struct SendMsg<P> {
@@ -13,6 +14,7 @@ pub(super) struct SendMsg<P> {
     pub bytes: usize,
     pub result: Option<io::Result<usize>>,
 }
+
 impl<P: AsRef<[u8]>> SendMsg<P> {
     pub fn new() -> Self {
         // SAFETY: empty msghdr and iovecs contain no live pointers before preparation.
@@ -29,6 +31,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
             result: None,
         }
     }
+
     pub fn stage(
         &mut self,
         meta: UdpTxMeta,
@@ -70,12 +73,15 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
         self.prepare(n);
         Ok(n)
     }
+
     pub fn busy(&self) -> bool {
         !self.packets.is_empty()
     }
+
     pub fn plain(&mut self) {
         self.prepare(1)
     }
+
     fn prepare(&mut self, n: usize) {
         let mut end = self.base;
         let mut bytes = 0;
@@ -102,6 +108,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
         self.count = n;
         self.bytes = bytes;
     }
+
     pub fn done(&mut self, res: i32) {
         self.result = Some(if res < 0 {
             Err(io::Error::from_raw_os_error(-res))
@@ -111,6 +118,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
             Ok(self.count)
         });
     }
+
     pub fn collect(&mut self, q: &mut VecDeque<P>) -> Option<io::Result<usize>> {
         let r = self.result.take()?;
         while let Some(p) = self.packets.pop() {
@@ -119,6 +127,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
         self.target = None;
         Some(r)
     }
+
     pub fn discard_completed(&mut self) {
         if self.result.take().is_some() {
             self.packets.clear();

@@ -116,6 +116,7 @@ pub(in crate::udp) fn encode(
 }
 
 const MALFORMED: &str = "malformed_udp_cmsg";
+
 fn local(meta: &mut UdpRxMeta, ip: IpAddr, index: u32) -> Result<(), &'static str> {
     let ip = ip.to_canonical();
     // A dual-stack socket may return both families' pktinfo for one IPv4 packet.
@@ -210,6 +211,7 @@ pub(in crate::udp) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn record(data: &[u8]) -> Vec<u8> {
         let mut c = Control::<32>::default();
         let mut n = 0;
@@ -232,6 +234,7 @@ mod tests {
         };
         c.bytes[..n].to_vec()
     }
+
     #[test]
     fn gro_stride_rejects_truncation_duplicates_and_invalid_native_ints() {
         let good = record(&1137i32.to_ne_bytes());
@@ -256,6 +259,7 @@ mod tests {
             Err("malformed_udp_gro")
         );
     }
+
     #[test]
     fn malformed_extended_control_is_rejected() {
         let mut c = Control::<128>::default();

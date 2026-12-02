@@ -1,5 +1,6 @@
 //! PacketDriver can travel before binding. Only its native issuer has access to the
 //! non-Send ring; the producer queue carries neither an SQ pointer nor a ring handle.
+
 use super::*;
 use honk_io::udp::{RingEvent, SocketHandle, UdpRing, UdpTxMeta};
 use std::{
@@ -7,22 +8,28 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
     thread::ThreadId,
 };
+
 pub(super) const TOKEN: u64 = UDP_INDEX_BIT | (1 << 30);
+
 // The worker token has seven realm bits. Separate registry entries also support two
 // independent dispatchers sharing a thread without confusing their realm zero.
 thread_local! {static RINGS:RefCell<[Option<Box<Native>>;128]>=const{RefCell::new([const{None};128])};}
+
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     thread: ThreadId,
     index: usize,
 }
+
 impl Place {
     pub fn with<T>(self, f: impl FnOnce(&mut Native) -> T) -> T {
         assert_eq!(self.thread, std::thread::current().id());
         RINGS.with_borrow_mut(|slots| f(slots[self.index].as_deref_mut().expect("live issuer")))
     }
 }
+
 pub(super) struct Owner(pub Place);
+
 impl Owner {
     pub fn open(
         budget: &Arc<MemoryBudget>,
@@ -77,10 +84,12 @@ impl Owner {
             }))
         })
     }
+
     pub(super) fn buffer_count(&self) -> usize {
         self.0.with(|r| r.buffers)
     }
 }
+
 impl Drop for Owner {
     fn drop(&mut self) {
         assert_eq!(self.0.thread, std::thread::current().id());
@@ -88,16 +97,19 @@ impl Drop for Owner {
         drop(native);
     }
 }
+
 impl AsFd for Socket {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.candidate.socket().as_fd()
     }
 }
+
 impl AsRef<[u8]> for QueuedDatagram {
     fn as_ref(&self) -> &[u8] {
         &self.data
     }
 }
+
 #[derive(Default)]
 pub(in crate::control::udp_endpoint) struct Entry {
     handle: Option<SocketHandle>,
@@ -107,11 +119,13 @@ pub(in crate::control::udp_endpoint) struct Entry {
     pub finished: bool,
     pub timed_out: bool,
 }
+
 enum DriveStatus {
     Idle,
     Progress,
     RetryAt(Instant),
 }
+
 impl DriveStatus {
     fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) {
         if matches!(self, Self::RetryAt(at) if now < *at) {
@@ -126,6 +140,7 @@ impl DriveStatus {
             Err(e) => panic!("active UDP issuer failed; no replay on another backend: {e}"),
         };
     }
+
     fn schedule(&self, deadline: &mut Option<Instant>) -> bool {
         if let Self::RetryAt(at) = *self {
             *deadline = Some(deadline.map_or(at, |d| d.min(at)));
@@ -133,6 +148,7 @@ impl DriveStatus {
         matches!(self, Self::Progress)
     }
 }
+
 pub(in crate::control::udp_endpoint) struct Native {
     io: UdpRing<Arc<Socket>, QueuedDatagram>,
     buffers: usize,
@@ -142,10 +158,12 @@ pub(in crate::control::udp_endpoint) struct Native {
     drive_status: DriveStatus,
     _credit: MemoryReservation,
 }
+
 impl Native {
     pub fn entry(&mut self, s: &Socket) -> &mut Entry {
         &mut self.entries[s.watch.signal.index]
     }
+
     pub fn attach(&mut self, s: &Arc<Socket>, rx_capacity: usize) -> io::Result<()> {
         let i = s.watch.signal.index;
         if self.entries[i].handle.is_none() {
@@ -154,6 +172,7 @@ impl Native {
         }
         Ok(())
     }
+
     pub fn submit(
         &mut self,
         s: &Socket,
@@ -170,6 +189,7 @@ impl Native {
         e.offered = n;
         Ok((n, bytes))
     }
+
     pub fn collect(
         &mut self,
         s: &Socket,
@@ -182,14 +202,17 @@ impl Native {
         let result = self.io.take_send(e.handle?, q)?;
         Some((std::mem::take(&mut e.offered), result))
     }
+
     pub fn retire(&mut self, s: &Socket) {
         if let Some(h) = self.entry(s).handle {
             self.io.retire(h)
         }
     }
+
     pub(super) fn cancelling_timeout(&self, i: usize) -> bool {
         self.entries[i].timed_out
     }
+
     pub(super) fn retain(&mut self, i: usize) -> bool {
         let e = &mut self.entries[i];
         e.finished = true;
@@ -202,17 +225,20 @@ impl Native {
         *e = Entry::default();
         false
     }
+
     fn drive(&mut self, now: Instant) {
         self.drive_status.run(now, || self.io.drive(self.readable));
         if !matches!(self.drive_status, DriveStatus::RetryAt(_)) {
             self.readable = false;
         }
     }
+
     pub(super) fn prepare(&mut self, now: Instant) {
         if self.readable {
             self.drive(now);
         }
     }
+
     pub(super) fn harvest(&mut self, q: &Queue) {
         while let Some(event) = self.io.next_event() {
             let h = match &event {
@@ -243,6 +269,7 @@ impl Native {
             }
         }
     }
+
     pub(super) fn flush(
         &mut self,
         buffers: Option<&mut Buffers>,
@@ -257,6 +284,7 @@ impl Native {
         self.drive(now);
         self.drive_status.schedule(deadline)
     }
+
     fn collect_closing(&mut self, q: &Queue, i: usize, turn: &Turn) {
         if self.entries[i].offered != 0 {
             let flow = q.table.lock().slots[i].flow.take();
@@ -266,6 +294,7 @@ impl Native {
             }
         }
     }
+
     pub(super) fn drain(&mut self, q: &Queue) {
         let turn = Turn {
             now: Instant::now(),
@@ -300,6 +329,7 @@ impl Native {
         }
     }
 }
+
 impl Drop for Native {
     fn drop(&mut self) {
         if let Err(error) = self.epoll.delete(&self.io) {
