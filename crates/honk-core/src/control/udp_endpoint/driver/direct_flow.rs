@@ -1,4 +1,4 @@
-use super::super::direct::{Buffers, READ, Socket, Start, Turn, WRITE};
+use super::super::direct::{Buffers, Drive, READ, Socket, Start, Turn, WRITE};
 use super::*;
 use crate::control::netstack::direct_reply::DirectReplySink;
 use honk_io::udp::{Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
@@ -7,6 +7,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 mod mmsg;
+#[cfg(target_os = "linux")]
+mod uring;
+enum Submission {
+    Complete(usize, usize),
+    #[cfg(target_os = "linux")]
+    Pending(usize, usize),
+}
 
 pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     context: UdpDriverContext,
@@ -156,14 +163,27 @@ impl DirectUdpFlow {
 
     pub(in crate::control::udp_endpoint) fn service(
         &mut self,
-        buffers: &mut Buffers,
+        drive: &mut Drive<'_>,
         turn: &mut Turn,
     ) -> bool {
-        if self.socket.stopped() || self.context.endpoint.retired() {
-            self.cancel();
-            return false;
-        }
-        let result = self.step(buffers, turn);
+        #[cfg(target_os = "linux")]
+        let receipt = drive
+            .native
+            .as_deref_mut()
+            .map_or(Ok(None), |n| self.ring_before(n, turn));
+        #[cfg(not(target_os = "linux"))]
+        let receipt: io::Result<Option<bool>> = Ok(None);
+        let result = match receipt {
+            Ok(Some(running)) => return running,
+            Err(error) => Err(error),
+            Ok(None) => {
+                if self.socket.stopped() || self.context.endpoint.retired() {
+                    self.cancel();
+                    return false;
+                }
+                self.step(drive, turn)
+            }
+        };
         if matches!(result, Ok(false)) {
             self.io.completed = true;
             return false;
@@ -191,7 +211,7 @@ impl DirectUdpFlow {
         true
     }
 
-    fn step(&mut self, buffers: &mut Buffers, turn: &mut Turn) -> io::Result<bool> {
+    fn step(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> io::Result<bool> {
         if let Some(ready) = self.ready.take() {
             let _ = ready.send(());
         }
@@ -213,7 +233,7 @@ impl DirectUdpFlow {
                 || self.followers.len() != 0
                 || !self.context.queue_rx.is_empty();
             if !has_tx {
-                self.receive(buffers, turn)?;
+                self.receive(drive, turn)?;
             } else if turn.packets >= 2 {
                 let packets = turn.packets / 2;
                 let bytes = (turn.bytes / 2).max(budget::RECEIVE_BYTES.min(turn.bytes));
@@ -222,21 +242,21 @@ impl DirectUdpFlow {
                     bytes,
                     ..*turn
                 };
-                self.receive(buffers, &mut rx)?;
+                self.receive(drive, &mut rx)?;
                 turn.packets -= packets - rx.packets;
                 turn.bytes -= bytes - rx.bytes;
             } else {
                 self.rx_first = !self.rx_first;
                 if self.rx_first {
-                    self.receive(buffers, turn)?;
+                    self.receive(drive, turn)?;
                 } else {
-                    self.transmit(turn)?;
-                    self.receive(buffers, turn)?;
+                    self.transmit(drive, turn)?;
+                    self.receive(drive, turn)?;
                     return Ok(true);
                 }
             }
         }
-        self.transmit(turn)?;
+        self.transmit(drive, turn)?;
         Ok(true)
     }
 
@@ -255,7 +275,15 @@ impl DirectUdpFlow {
         }
     }
 
-    fn transmit(&mut self, turn: &mut Turn) -> io::Result<()> {
+    fn transmit(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if drive
+            .native
+            .as_deref_mut()
+            .is_some_and(|r| r.entry(&self.socket).offered != 0)
+        {
+            return Ok(());
+        }
         loop {
             if self.tx.is_empty() {
                 if let Some(packet) = self.followers.next() {
@@ -316,63 +344,80 @@ impl DirectUdpFlow {
                 if c.endpoint.dead.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::ConnectionAborted.into());
                 }
-                self.send_batch(turn)
+                self.send_batch(drive, turn)
             };
             match result {
-                Ok((sent, offered)) => {
+                Ok(Submission::Complete(sent, offered)) => {
                     turn.packets -= sent;
-                    self.single_head = sent < offered;
-                    for _ in 0..sent {
-                        let length = self.tx.pop_front().expect("submitted prefix").data.len();
-                        turn.bytes -= length;
-                        let c = &self.context;
-                        accepted_send(&c.endpoint, length);
-                        settle_send(
-                            &c.endpoint,
-                            &c.stats,
-                            &c.outbound_tracker,
-                            length,
-                            self.first,
-                            self.send_started.filter(|_| self.first),
-                            Ok(None),
-                            turn.ns,
-                        )
-                        .expect("successful socket submission");
-                        self.transmitted(turn.now);
-                    }
+                    turn.bytes -= self.confirm(sent, offered, turn);
+                }
+                #[cfg(target_os = "linux")]
+                Ok(Submission::Pending(n, bytes)) => {
+                    turn.packets -= n;
+                    turn.bytes -= bytes;
+                    return Ok(());
                 }
                 Err(error) => {
                     turn.packets -= 1;
-                    let error = match self.socket.retry(error, WRITE, turn.now) {
-                        Ok(at) => {
-                            self.write_retry = at;
-                            return Ok(());
-                        }
-                        Err(error) => error,
-                    };
-                    let c = &self.context;
-                    let failure = settle_send(
-                        &c.endpoint,
-                        &c.stats,
-                        &c.outbound_tracker,
-                        self.tx[0].data.len(),
-                        self.first,
-                        self.send_started.filter(|_| self.first),
-                        Err(classify_send_error(&c.endpoint, error)),
-                        turn.ns,
-                    )
-                    .unwrap_err();
-                    if self.first || !matches!(failure, PacketSendFailure::Congestion(_)) {
-                        return Err(failure.into_io_error());
+                    if !self.send_failed(error, turn)? {
+                        return Ok(());
                     }
-                    self.tx.pop_front();
-                    self.single_head = false;
-                    self.transmitted(turn.now);
                 }
             }
         }
     }
 
+    fn confirm(&mut self, sent: usize, offered: usize, turn: &Turn) -> usize {
+        self.single_head = sent < offered;
+        let mut bytes = 0;
+        for _ in 0..sent {
+            let length = self.tx.pop_front().expect("submitted prefix").data.len();
+            bytes += length;
+            let c = &self.context;
+            accepted_send(&c.endpoint, length);
+            settle_send(
+                &c.endpoint,
+                &c.stats,
+                &c.outbound_tracker,
+                length,
+                self.first,
+                self.send_started.filter(|_| self.first),
+                Ok(None),
+                turn.ns,
+            )
+            .expect("successful socket submission");
+            self.transmitted(turn.now);
+        }
+        bytes
+    }
+    fn send_failed(&mut self, error: io::Error, turn: &Turn) -> io::Result<bool> {
+        let error = match self.socket.retry(error, WRITE, turn.now) {
+            Ok(at) => {
+                self.write_retry = at;
+                return Ok(false);
+            }
+            Err(e) => e,
+        };
+        let c = &self.context;
+        let failure = settle_send(
+            &c.endpoint,
+            &c.stats,
+            &c.outbound_tracker,
+            self.tx[0].data.len(),
+            self.first,
+            self.send_started.filter(|_| self.first),
+            Err(classify_send_error(&c.endpoint, error)),
+            turn.ns,
+        )
+        .unwrap_err();
+        if self.first || !matches!(failure, PacketSendFailure::Congestion(_)) {
+            return Err(failure.into_io_error());
+        }
+        self.tx.pop_front();
+        self.single_head = false;
+        self.transmitted(turn.now);
+        Ok(true)
+    }
     #[cfg(test)]
     pub(in crate::control::udp_endpoint) fn stage_received(
         &mut self,
@@ -381,7 +426,7 @@ impl DirectUdpFlow {
         self.rx.extend(cells);
     }
 
-    fn receive(&mut self, buffers: &mut Buffers, turn: &mut Turn) -> io::Result<()> {
+    fn receive(&mut self, drive: &mut Drive<'_>, turn: &mut Turn) -> io::Result<()> {
         let pending = self.sink.pending();
         self.collect(turn.ns)?;
         if self.sink.pending() {
@@ -393,7 +438,8 @@ impl DirectUdpFlow {
         if pending {
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
-        self.read_batch(buffers, turn)?;
+        self.read_batch(drive, turn)?;
+        let buffers = &mut *drive.buffers;
         if !self.rx.is_empty() {
             while self.rx.front().is_some_and(|b| b.invalid.is_some()) {
                 let size = self.rx[0].next_len().min(budget::RECEIVE_BYTES);

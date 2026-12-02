@@ -284,6 +284,21 @@ async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
     // The real initial writable edge may already have been consumed when the driver announced Ready.
     flags.fetch_or(WRITE, Ordering::Relaxed);
     socket.watch.signal.schedule();
+    if queues == 0 {
+        println!("XDP_DIRECT_UDP_EXECUTED {:?}", socket.watch.queue.backend);
+        if socket.watch.queue.backend == BackendKind::IoUring {
+            device.tick();
+            assert!(
+                futures::poll!(&mut ack).is_pending(),
+                "staging SQEs is not a send receipt"
+            );
+            assert_eq!(
+                endpoint.byte_counters().0.load(Ordering::Relaxed),
+                0,
+                "submission is not completion"
+            );
+        }
+    }
     device
         .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 13)
         .await;

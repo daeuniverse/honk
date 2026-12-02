@@ -1,4 +1,9 @@
-//! Private Direct sockets are serviced synchronously by the device queue that owns their epoll.
+//! The device owner drives private Direct UDP; producers only register and enqueue.
+#[cfg(target_os = "linux")]
+mod ring;
+#[cfg(target_os = "linux")]
+pub(super) use ring::Native;
+
 use super::*;
 use crate::control::direct_io::epoll::{BudgetedEpollFd, WATCH_BYTES};
 use crate::control::netstack::{DirectRelayFence, DirectRelayLease, PacketScope};
@@ -78,7 +83,15 @@ pub(crate) struct Queue {
     _memory: MemoryReservation,
 }
 
+pub(super) struct Drive<'a> {
+    pub buffers: &'a mut Buffers,
+    #[cfg(target_os = "linux")]
+    pub native: Option<&'a mut Native>,
+}
+
 pub(crate) struct DirectUdpReactor {
+    #[cfg(target_os = "linux")]
+    native: Option<ring::Owner>,
     queue: Arc<Queue>,
     buffers: Option<Buffers>,
     deadline: Option<Instant>,
@@ -167,7 +180,11 @@ impl Queue {
             DirectUdpFlow::memory_bytes()
                 + size_of::<Socket>()
                 + size_of::<Signal>()
-                + WATCH_BYTES
+                + if self.backend == BackendKind::Epoll {
+                    WATCH_BYTES
+                } else {
+                    0
+                }
                 + size_of::<[usize; 8]>(),
         ) else {
             return Err(candidate);
@@ -183,7 +200,7 @@ impl Queue {
         let Some(&index) = table.free.last().filter(|_| !table.closed) else {
             return Err(candidate);
         };
-        let buffer_credit = if table.buffer_credit.is_none() {
+        let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
             let Some(grant) = Buffers::reserve(&self.budget, table.slots.len()) else {
                 return Err(candidate);
             };
@@ -207,8 +224,9 @@ impl Queue {
         if drivers
             .try_spawn_scoped_with(
                 |registration| {
-                    self.epoll
-                        .add(candidate.socket().as_raw_fd(), events, token)?;
+                    if self.backend == BackendKind::Epoll {
+                        self.epoll.add(candidate.socket().as_raw_fd(), events, token)?;
+                    }
                     #[cfg(feature = "native-api")]
                     let terminal = _terminal.cloned();
                     Ok(async move {
@@ -299,6 +317,11 @@ impl Socket {
         now: Instant,
     ) -> io::Result<Option<Instant>> {
         match error.kind() {
+            #[cfg(target_os = "linux")]
+            io::ErrorKind::WouldBlock if self.watch.queue.backend == BackendKind::IoUring => {
+                // No per-socket writable edge exists for this owner.
+                Ok(Some(now + Duration::from_millis(1)))
+            }
             io::ErrorKind::WouldBlock => {
                 self.watch
                     .signal
@@ -361,6 +384,19 @@ impl DirectUdpReactor {
             .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
             .checked_add(size_of::<Queue>() + 2 * size_of::<usize>() + saved_handle_bytes)?;
         let memory = budget.reserve(bytes)?;
+        #[cfg(target_os = "linux")]
+        let native = BackendKind::open_native(owner, || ring::Owner::open(&budget, &epoll, tag, n))
+            .unwrap_or_else(|error| {
+                tracing::warn!(?owner,%error,"UDP I/O backend request unavailable; using epoll");
+                None
+            });
+        #[cfg(target_os = "linux")]
+        let backend = if native.is_some() {
+            BackendKind::IoUring
+        } else {
+            BackendKind::Epoll
+        };
+        #[cfg(not(target_os = "linux"))]
         let backend = BackendKind::from_env(owner).unwrap_or_else(|error| {
             tracing::warn!(?owner, %error, "UDP I/O backend preference unavailable; using epoll");
             BackendKind::Epoll
@@ -384,8 +420,13 @@ impl DirectUdpReactor {
             _memory: memory,
         });
         scope.install_udp_queue(&queue).then(|| Self {
+            buffers: (backend != BackendKind::Epoll).then(|| Buffers {
+                free: Vec::with_capacity(BUFFERS),
+                waiting: Vec::new(),
+            }),
             queue,
-            buffers: None,
+            #[cfg(target_os = "linux")]
+            native,
             deadline: None,
         })
     }
@@ -393,6 +434,13 @@ impl DirectUdpReactor {
         self.queue.occupied.load(Ordering::Acquire) != 0
     }
     pub(crate) fn socket_ready(&self, token: u64, events: u32) {
+        #[cfg(target_os = "linux")]
+        if token == self.queue.tag | ring::TOKEN
+            && let Some(n) = &self.native
+        {
+            n.0.with(|r| r.readable = true);
+            return;
+        }
         let index = (token as u32 & !(UDP_INDEX_BIT as u32)) as usize;
         let signal = {
             let table = self.queue.table.lock();
@@ -425,6 +473,27 @@ impl DirectUdpReactor {
         self.deadline
     }
     pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(n) = &self.native {
+            return n.0.with(|r| {
+                r.harvest(&self.queue);
+                let more = self.service_ready(cx, now, Some(r));
+                r.flush(self.buffers.as_mut()) || more
+            });
+        }
+        self.service_ready(
+            cx,
+            now,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+    }
+    fn service_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        #[cfg(target_os = "linux")] mut native: Option<&mut Native>,
+    ) -> bool {
         let q = &self.queue;
         q.wake.register(cx.waker());
         if !self.occupied() {
@@ -478,8 +547,23 @@ impl DirectUdpReactor {
             };
             drop(table);
             let state = flow.as_mut().borrow_mut();
-            if state.service(buffers, &mut turn) {
-                let at = state.deadline();
+            let mut drive = Drive {
+                buffers,
+                #[cfg(target_os = "linux")]
+                native: native.as_deref_mut(),
+            };
+            let running = state.service(&mut drive, &mut turn);
+            #[cfg(target_os = "linux")]
+            let retained = !running && native.as_deref_mut().is_some_and(|r| r.retain(i));
+            #[cfg(not(target_os = "linux"))]
+            let retained = false;
+            if running || retained {
+                #[cfg(target_os = "linux")]
+                let waiting =
+                    retained || native.as_deref().is_some_and(|r| r.cancelling_timeout(i));
+                #[cfg(not(target_os = "linux"))]
+                let waiting = retained;
+                let at = if waiting { None } else { state.deadline() };
                 if let Some(at) = at {
                     self.deadline = Some(self.deadline.map_or(at, |d| d.min(at)));
                 }
@@ -499,6 +583,10 @@ impl Drop for DirectUdpReactor {
     fn drop(&mut self) {
         let q = &self.queue;
         q.table.lock().closed = true;
+        #[cfg(target_os = "linux")]
+        if let Some(n) = &self.native {
+            n.0.with(|r| r.drain(q));
+        }
         let slots = q.table.lock().slots.len();
         for i in 0..slots {
             let flow = q.table.lock().slots[i].flow.take();

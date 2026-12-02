@@ -55,7 +55,7 @@ Added
 - Relay eligible plain TUN Direct TCP connections on their owning queues and retain the connected socket on registration refusal.
 - Build release versions of `honk-core` with `opt-level = 2` and stripped symbols.
 - Reuse bounded UDP reply slots on physical XDP and encode eligible single-frame replies directly in UMEM. Confirm these sends only after publishing their TX descriptors; return frame credit on completion.
-- Eligible plain TUN and physical XDP queues drive private Direct UDP on their existing epoll FD. Selection follows the final unsniffed route; registration refusal returns the original socket. TUN credits funded output, XDP credits published descriptors, and shared or proxied flows keep their own drivers.
+- Eligible plain TUN queues drive private Direct UDP on epoll. Native physical XDP workers batch these sockets on one `io_uring` watch per realm, with epoll fallback and no change in packet accounting. Selection follows the final unsniffed route; registration refusal returns the original socket. TUN credits funded output, XDP credits published descriptors, and shared or proxied flows keep their own drivers.
 - Direct sockets batch ready datagrams with Linux GRO and per-message GSO. If segmentation is refused, only the unsent suffix is retried on the same socket. Separately, plain TUN can offload single UDP checksums or coalesce compatible replies when the device negotiated USO.
 
 - Let embedders protect physical outbound sockets before use, supply bootstrap resolvers, and invalidate connections across network changes.

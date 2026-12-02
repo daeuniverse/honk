@@ -23,6 +23,7 @@ pub(super) async fn exercise(
         .allocate();
     if check == Check::Allocations {
         let mut reactor = DirectUdpReactor {
+            native: None,
             queue: q.clone(),
             buffers: Some(Buffers {
                 free: cells,
@@ -91,6 +92,7 @@ pub(super) async fn exercise(
         cells[1].invalid = Some("test_discard");
     }
     let mut reactor = DirectUdpReactor {
+        native: None,
         queue: q.clone(),
         buffers: Some(Buffers {
             free: Vec::with_capacity(count),

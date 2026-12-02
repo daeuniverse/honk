@@ -27,7 +27,7 @@
 | `honk-config` | 成員 | 共享設定模型、dae 語法解析器、include 處理、分享連結解析和訂閱解碼。 |
 | `honk-ebpf-common` | 成員 | 核心程式與使用者態 map 寫入端共享的 `no_std`、`#[repr(C)]` 常數和 ABI 型別。 |
 | `honk-nfqueue` | 成員 | raw `NETLINK_NETFILTER` 佇列 `320`、verdict 所有權和自有 nftables 交易。 |
-| `honk-io` | 成員 | 受記憶體預算限制的 UDP 批次收發與封包中繼資料；呼叫端負責通訊端就緒通知與路由。 |
+| `honk-io` | 成員 | 受預算限制的 UDP 批次收發與封包中繼資料。Linux 原生 XDP 工作執行緒為每個域嘗試一個 `io_uring`，無法使用時改用 epoll；TUN 一律使用 epoll。設定 `HONK_UDP_IO_BACKEND=epoll` 可完全略過 ring 系統呼叫。 |
 | `honk-outbound` | 成員 | 協定 handler、逐節點 runtime、出站群組、健康狀態、URLTest 探測和始終編譯的 Score 評分器。 |
 | `honk-core` | 成員 | 引擎庫與二進位檔：eBPF/NFQUEUE runtime、控制面、DNS、路由、中繼和 Clash API。 |
 | `honk-tool` | 成員 | 用於訂閱/節點探測、資料路徑診斷、已固定 map 檢查和 geo 資源查詢的 CLI 工具箱。 |

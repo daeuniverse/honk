@@ -121,6 +121,7 @@ rustls-platform-verifier.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 honk-io.workspace = true
+nix = { workspace = true, features = ["event"] }
 crossbeam-utils = "0.8.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -164,7 +165,7 @@ aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.
 md-5.workspace = true
 sha1.workspace = true
-nix = { workspace = true, features = ["event", "signal"] }
+nix = { workspace = true, features = ["signal"] }
 # Test utilities
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

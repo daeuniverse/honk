@@ -1,5 +1,5 @@
 use honk_netstack::MemoryReservation;
-use nix::errno::Errno;
+use nix::{errno::Errno, sys::epoll::Epoll};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
@@ -8,20 +8,20 @@ pub(crate) const TOKEN_DIRECT_BIT: u64 = 1 << 63;
 pub(crate) const WATCH_BYTES: usize = 256;
 
 pub(crate) struct BudgetedEpollFd {
-    fd: OwnedFd,
+    fd: Epoll,
     credit: parking_lot::Mutex<MemoryReservation>,
 }
 
 impl BudgetedEpollFd {
     pub(crate) fn new(fd: OwnedFd, credit: MemoryReservation) -> Self {
         Self {
-            fd,
+            fd: Epoll(fd),
             credit: parking_lot::Mutex::new(credit),
         }
     }
 
     pub(super) fn notification_fd(&self) -> io::Result<OwnedFd> {
-        self.fd.try_clone()
+        self.fd.0.try_clone()
     }
 
     pub(crate) fn add(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
@@ -33,6 +33,12 @@ impl BudgetedEpollFd {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn delete(&self, fd: impl std::os::fd::AsFd) -> io::Result<()> {
+        self.fd.delete(fd)?;
+        Ok(())
+    }
+
     pub(crate) fn retain_watch_credit(&self, credit: MemoryReservation) {
         self.credit.lock().absorb(credit);
     }
@@ -40,6 +46,6 @@ impl BudgetedEpollFd {
 
 impl AsRawFd for BudgetedEpollFd {
     fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
+        self.fd.0.as_raw_fd()
     }
 }

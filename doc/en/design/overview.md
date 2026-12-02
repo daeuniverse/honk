@@ -28,7 +28,7 @@ The root workspace contains ten crates. `honk-ebpf` is a separate Cargo project 
 | `honk-ebpf-common` | member | `no_std`, `#[repr(C)]` constants and ABI types shared by kernel programs and userspace map writers. |
 | `honk-nfqueue` | member | Raw `NETLINK_NETFILTER` queue `320`, verdict ownership, and the owned nftables transaction. |
 | `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3` and `thiserror`. See [Userspace network stack](./netstack.md). |
-| `honk-io` | member | Budgeted UDP batch I/O and packet metadata; callers own socket readiness and routing. |
+| `honk-io` | member | Budgeted UDP batches and packet metadata. Native Linux XDP workers try one `io_uring` per realm and fall back to epoll; TUN stays on epoll. `HONK_UDP_IO_BACKEND=epoll` skips the ring syscall entirely. |
 | `honk-datapath` | member | Scoped identities, bounded frame/descriptor ownership and L2 output headers. |
 | `honk-xsk` | member | Linux XDP/AF_XDP primitives used by the configured daemon and explicit experimental consumers; no deferred-DMA release fence or hardware acceptance claim. |
 | `honk-outbound` | member | Protocol handlers, per-node runtimes, outbound groups, health state, URLTest probing, and the always-compiled Score scorer. |

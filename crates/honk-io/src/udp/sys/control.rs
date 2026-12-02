@@ -38,11 +38,18 @@ fn append<const N: usize, T: Copy>(
     }
 }
 
-pub(in crate::udp) fn segment<const N: usize>(bytes: &mut Control<N>, used: &mut usize, stride: u16) {
+pub(in crate::udp) fn segment<const N: usize>(
+    bytes: &mut Control<N>,
+    used: &mut usize,
+    stride: u16,
+) {
     append(bytes, used, libc::SOL_UDP, libc::UDP_SEGMENT, stride);
 }
 
-pub(in crate::udp) fn encode(meta: &UdpTxMeta, bytes: &mut Control<FULL_CONTROL>) -> io::Result<usize> {
+pub(in crate::udp) fn encode(
+    meta: &UdpTxMeta,
+    bytes: &mut Control<FULL_CONTROL>,
+) -> io::Result<usize> {
     let target = meta
         .peer
         .as_socket()
