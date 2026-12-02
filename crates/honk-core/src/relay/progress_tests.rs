@@ -203,11 +203,6 @@ async fn buffered_ss_downlink_uses_staging_slice() {
             (1, 143, 143, 143)
         );
         let allocs = DOWNLINK_COPY_ALLOCS.get();
-        eprintln!(
-            "A2_RELAY buffered={buffered} downlink_allocs={allocs} staging_address={} accepted={}",
-            sink.same_slice,
-            sink.received.len()
-        );
         assert_eq!(
             (allocs == 0, sink.same_slice),
             (buffered, buffered),

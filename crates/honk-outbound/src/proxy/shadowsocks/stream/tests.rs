@@ -60,7 +60,6 @@ fn record(cipher: &AeadCipher, nonce: &mut [u8; 12], payload: &[u8], wire: &mut 
 #[tokio::test]
 async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
     use crate::proxy::shadowsocks::aead2022::Ss2022Method;
-    use sha2::{Digest, Sha256};
 
     let method = Ss2022Method::new("2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA==").unwrap();
     for (legacy, caller) in [
@@ -123,14 +122,6 @@ async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
         expected_nonce[0] = nonce_at_tail;
         assert_eq!(stream.recv_nonce, expected_nonce);
         assert_eq!(stream.recv_pending_len, (!legacy).then_some(9000));
-        let mut digest = String::with_capacity(64);
-        for byte in Sha256::digest(&received) {
-            use std::fmt::Write;
-            write!(digest, "{byte:02x}").unwrap();
-        }
-        eprintln!(
-            "staging legacy={legacy} caller={caller} moves={moves:?} nonce={nonce_at_tail} sha256={digest}"
-        );
         assert_eq!(
             moves,
             (if legacy { size - CHUNK_MAX_LEN } else { 0 }, 0, tail),
@@ -147,7 +138,6 @@ async fn staging_moves_only_later_plaintext_and_shifts_the_tail_once() {
 
 #[tokio::test]
 async fn fill_buf_drains_without_copy() {
-    use sha2::{Digest, Sha256};
     use tokio::io::AsyncBufReadExt;
 
     let method = crate::proxy::shadowsocks::aead2022::Ss2022Method::new(
@@ -189,8 +179,6 @@ async fn fill_buf_drains_without_copy() {
             Pin::new(&mut stream).consume(n);
         }
         assert_eq!(plain, first);
-        let digest = Sha256::digest(&plain);
-        assert_eq!(digest, Sha256::digest(&first));
         let copies = STAGING_TO_CALLER.get();
         assert_eq!(
             (
@@ -200,12 +188,6 @@ async fn fill_buf_drains_without_copy() {
                 stream.recv_nonce[0]
             ),
             (0, 8159, Some(9000), 3)
-        );
-        eprintln!(
-            "A2_CODEC mode={mode} copied={copies} tail={} nonce={} digest={:02x?}",
-            stream.carry,
-            stream.recv_nonce[0],
-            digest.as_slice()
         );
         assert_eq!(copies, expected_copies, "staging-to-caller copy bytes");
         peer.write_all(&wire[RECV_BUF_CAP..]).await.unwrap();

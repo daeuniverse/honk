@@ -28,7 +28,8 @@ pub(crate) fn map_peak<K, V>(len: usize) -> Option<usize> {
 /// the same `Arc`. It counts the same commitments a stack's own `memory_limit` counts (per-flow
 /// floors, shared chunk commitments, descriptor storage), so a stack admits a flow or grows a
 /// window only when both limits have room, and refunds its commitments at retirement or drop.
-/// A send-ring batch charges new chunks and index growth in one atomic update.
+/// A send-ring batch that fits charges chunks and index growth in one atomic update. If the full
+/// batch is refused, the ring charges the prefix it can fund one chunk at a time.
 #[derive(Debug)]
 pub struct MemoryBudget {
     limit: usize,

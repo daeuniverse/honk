@@ -15,7 +15,7 @@ thread_local! {
 }
 
 // The mock peers consume adjacent plaintext and carry, unlike the production reader.
-pub(crate) fn decode_peer_batch(
+pub(crate) fn decrypt_chunks_in_place(
     cipher: &AeadCipher,
     nonce: &mut [u8],
     pending_len: &mut Option<u16>,

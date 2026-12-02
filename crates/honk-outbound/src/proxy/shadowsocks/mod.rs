@@ -1027,6 +1027,6 @@ impl SsUdpCrypto {
 }
 
 #[cfg(test)]
-pub(crate) use tests::decode_peer_batch as decrypt_chunks_in_place;
+pub(crate) use tests::decrypt_chunks_in_place;
 #[cfg(test)]
 mod tests;
