@@ -48,6 +48,9 @@ impl SocketHandle {
 
 pub enum RingEvent {
     Received(SocketHandle, Buffer, UdpRxMeta),
+    /// A non-transient negative completion without `MORE` ends automatic receive rearming;
+    /// the caller retires the handle. A missing selected buffer also reports this event,
+    /// but does not override `MORE` or release any outstanding cancellation or target receipt.
     ReceiveError(SocketHandle, io::Error),
     Ready(SocketHandle),
 }
@@ -255,7 +258,9 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         Ok(st.k.ready() || st.k.pending() != 0 || st.k.overflow())
     }
 
-    /// Wait for a real completion on the issuer, submitting queued cancellations if necessary.
+    /// Block on the issuer for a real completion during teardown, submitting staged cancellations.
+    /// This does not rearm starved sockets after recycling a buffer. Normal event loops use
+    /// [`Self::drive`] to rearm them and [`Self::next_event`] to drain visible completions.
     pub fn wait_event(&mut self) -> io::Result<RingEvent> {
         loop {
             if let Some(event) = self.next_event() {

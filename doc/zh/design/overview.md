@@ -28,7 +28,7 @@
 | `honk-ebpf-common` | 成员 | 内核程序与用户态 map 写入端共享的 `no_std`、`#[repr(C)]` 常量和 ABI 类型。 |
 | `honk-nfqueue` | 成员 | raw `NETLINK_NETFILTER` 队列 `320`、verdict 所有权和自有 nftables 事务。 |
 | `honk-netstack` | 成员 | sans-I/O IPv4/IPv6 TCP/UDP 栈，用于 WireGuard 及 scoped packet Endpoint，包括配置 XDP/TUN；只依赖 `blake3` 与 `thiserror`。见[用户态网络栈](./netstack.md)。 |
-| `honk-io` | 成员 | 受预算约束的 UDP 批量收发与报文元数据。Linux 原生 XDP 工作线程为每个域尝试一个 `io_uring`，不可用时回退到 epoll；TUN 始终使用 epoll。设置 `HONK_UDP_IO_BACKEND=epoll` 可完全跳过 ring 系统调用。 |
+| `honk-io` | 成员 | 受预算约束的 UDP 批量收发与报文元数据。Linux 原生 XDP 工作线程为每个域尝试一个 `io_uring`；TUN 始终使用 epoll。显式设置 `HONK_UDP_IO_BACKEND=io_uring` 后，若启动时无法启用，守护进程会记录警告并改用 epoll。已开始的请求不会迁移到另一后端。设置 `HONK_UDP_IO_BACKEND=epoll` 则完全跳过 ring 创建。 |
 | `honk-datapath` | 成员 | 作用域身份、有限帧和描述符所有权、L2 回包头。 |
 | `honk-xsk` | 成员 | 已配置 daemon 与显式实验消费端共用的 Linux XDP/AF_XDP 原语；不代表延迟 DMA 释放栅栏或硬件验收通过。 |
 | `honk-outbound` | 成员 | 协议 handler、逐节点 runtime、出站组、健康状态、URLTest 探测和始终编译的 Score 评分器。 |
