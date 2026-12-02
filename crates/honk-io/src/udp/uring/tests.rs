@@ -136,6 +136,133 @@ fn two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload() {
         "HOST_URING_LOOPBACK_EXECUTED dual-stack metadata, GSO/GRO, empty datagram, terminal refund"
     );
 }
+
+#[test]
+fn epoll_blocked_issuer_wakes_on_async_reply_after_empty_cq() {
+    use rustix::event::epoll;
+    use std::{fs, thread};
+
+    thread::spawn(|| {
+        let budget = MemoryBudget::new(2 << 20);
+        let Some(mut ring) = open(&budget, 2, 4) else {
+            return;
+        };
+        let ep = epoll::create(epoll::CreateFlags::CLOEXEC).unwrap();
+        epoll::add(
+            &ep,
+            &ring,
+            epoll::EventData::new_u64(1),
+            epoll::EventFlags::IN,
+        )
+        .unwrap();
+        let fd = ep.as_raw_fd();
+        let wait = |millis| {
+            let deadline = Instant::now() + Duration::from_millis(millis);
+            loop {
+                let mut ev = libc::epoll_event { events: 0, u64: 0 };
+                let left = deadline.saturating_duration_since(Instant::now());
+                let timeout = left.as_nanos().div_ceil(1_000_000) as i32;
+                // SAFETY: ep owns fd; one writable event and no signal mask are supplied.
+                let n = unsafe { libc::epoll_pwait(fd, &mut ev, 1, timeout, std::ptr::null()) };
+                if n < 0 {
+                    let error = io::Error::last_os_error();
+                    assert_eq!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted,
+                        "epoll_pwait: {error}"
+                    );
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                    return false;
+                }
+                if n != 0 {
+                    let (flags, token) = (ev.events, ev.u64);
+                    assert_eq!((flags, token), (libc::EPOLLIN as u32, 1));
+                }
+                return n != 0;
+            }
+        };
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let target = peer.local_addr().unwrap();
+        let tid = rustix::thread::gettid().as_raw_nonzero();
+        for slot in 0..2 {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let addr = sock.local_addr().unwrap();
+            let h = ring.register(slot, sock, false).unwrap();
+            let mut q = VecDeque::from([Box::from([slot as u8]) as Box<[u8]>]);
+            assert_eq!(
+                ring.send(h, UdpTxMeta::new(target.into()), &mut q, 1)
+                    .unwrap(),
+                (1, 1)
+            );
+            ring.drive(false).unwrap();
+            assert!(matches!(next(&mut ring), RingEvent::Ready(done) if done == h));
+            assert_eq!(ring.take_send(h, &mut q).unwrap().unwrap(), 1);
+            let mut req = [0; 1];
+            assert_eq!(peer.recv_from(&mut req).unwrap(), (1, addr));
+            assert_eq!(req, [slot as u8]);
+            let nonce = format!("reply:{tid}:{addr}");
+            let event = if slot == 0 {
+                peer.send_to(nonce.as_bytes(), addr).unwrap();
+                next(&mut ring)
+            } else {
+                assert!(
+                    !ring.state().k.ready() && !wait(0),
+                    "stale CQ or epoll readiness"
+                );
+                let enters = ring.state().k.successful_enters;
+                thread::scope(|scope| {
+                    let sender = scope.spawn(|| {
+                        let task = format!("/proc/self/task/{tid}");
+                        let prefix = format!("{} {fd:#x} ", libc::SYS_epoll_pwait);
+                        let until = Instant::now() + Duration::from_secs(1);
+                        loop {
+                            if fs::read_to_string(format!("{task}/syscall"))
+                                .unwrap()
+                                .starts_with(&prefix)
+                                && fs::read_to_string(format!("{task}/wchan")).unwrap().trim()
+                                    == "ep_poll"
+                            {
+                                break;
+                            }
+                            assert!(
+                                Instant::now() < until,
+                                "issuer never blocked on the watched epoll FD"
+                            );
+                            thread::yield_now();
+                        }
+                        assert_eq!(peer.send_to(nonce.as_bytes(), addr).unwrap(), nonce.len());
+                        println!("HOST_URING_BLOCKED_PEER_SENT {tid} {addr} {nonce}");
+                    });
+                    let woke = wait(2000);
+                    sender.join().unwrap();
+                    assert!(woke, "ring_fd EPOLLIN timed out after peer sent nonce");
+                });
+                assert!(ring.drive(true).unwrap());
+                assert_eq!(
+                    ring.state().k.successful_enters,
+                    enters,
+                    "visible RX CQE re-entered the kernel"
+                );
+                ring.next_event().expect("the waking turn must deliver RX")
+            };
+            let RingEvent::Received(owner, b, m) = event else {
+                panic!("missing RX completion")
+            };
+            assert_eq!((owner, m.peer, b.invalid), (h, target, None));
+            assert_eq!(b.segments().collect::<Vec<_>>(), [nonce.as_bytes()]);
+            ring.recycle(b);
+        }
+        drop(ring);
+        assert_eq!(budget.used(), 0);
+        println!("HOST_URING_EPOLL_BLOCKED_WAKE_EXECUTED");
+    })
+    .join()
+    .unwrap();
+}
+
 #[test]
 fn only_transient_receive_errors_rearm_multishot() {
     for errno in [libc::ENOBUFS, libc::EAGAIN, libc::EINTR] {

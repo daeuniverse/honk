@@ -181,7 +181,7 @@ impl Native {
         false
     }
     pub(super) fn prepare(&mut self) {
-        // DEFER_TASKRUN can make the fd readable before any CQE is visible.
+        // Flush overflow or an empty-CQ wake before harvesting visible completions.
         if std::mem::take(&mut self.readable) {
             self.io
                 .drive(true)

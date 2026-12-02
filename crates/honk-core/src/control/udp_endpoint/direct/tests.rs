@@ -79,11 +79,14 @@ impl UdpReplySocketFactory for Reply {
         &self,
         scope: ScopeId,
         source: SocketAddr,
-        _: Option<&SourceWork>,
+        work: Option<&SourceWork>,
     ) -> io::Result<ReplySocketFd> {
         assert_eq!(source, self.1, "unregistered peer reached the reply sink");
         assert_eq!(scope, self.0.scope());
-        Ok(ReplySocketFd::Packet(self.0.clone()))
+        Ok(ReplySocketFd::Packet(match work {
+            Some(work) => work.owner().datagram_sender_for(source, work.clone())?,
+            None => self.0.clone(),
+        }))
     }
 }
 struct Device {
@@ -226,6 +229,43 @@ impl Device {
 }
 mod turns;
 
+async fn direct_endpoint(
+    scope: &PacketScope,
+    pool: &Arc<UdpEndpointPool>,
+    dst: SocketAddr,
+) -> (Arc<Socket>, Arc<UdpEndpoint>) {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let direct = honk_outbound::group::OwnedTarget::node(
+        config
+            .nodes
+            .into_iter()
+            .find(|n| n.protocol() == honk_config::types::NodeProtocol::Direct)
+            .unwrap(),
+    );
+    let candidate = honk_outbound::ProxyRegistry::default_resolver()
+        .unwrap()
+        .prepare_direct_udp(generation, &direct, dst, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = scope
+        .direct_udp_queue()
+        .unwrap()
+        .register(candidate, pool, None)
+        .ok()
+        .expect("funded Direct watch");
+    let endpoint = Arc::new(UdpEndpoint::new_direct(
+        socket.clone(),
+        direct.node.id,
+        honk_outbound::alive::IpVersion::V4,
+        None,
+    ));
+    (socket, endpoint)
+}
+
 async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
     run_exchange(queues, uso, check, false).await;
 }
@@ -249,35 +289,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
         UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
             .unwrap(),
     );
-    let mut config = honk_config::Config::default();
-    config.ensure_builtin_nodes();
-    let generation =
-        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
-    let direct = honk_outbound::group::OwnedTarget::node(
-        config
-            .nodes
-            .into_iter()
-            .find(|n| n.protocol() == honk_config::types::NodeProtocol::Direct)
-            .unwrap(),
-    );
-    let candidate = honk_outbound::ProxyRegistry::default_resolver()
-        .unwrap()
-        .prepare_direct_udp(generation, &direct, dst, None)
-        .await
-        .unwrap()
-        .unwrap();
-    let socket = scope
-        .direct_udp_queue()
-        .unwrap()
-        .register(candidate, &pool, None)
-        .ok()
-        .expect("funded Direct watch");
-    let endpoint = Arc::new(UdpEndpoint::new_direct(
-        socket.clone(),
-        direct.node.id,
-        honk_outbound::alive::IpVersion::V4,
-        None,
-    ));
+    let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
     let stats = Arc::new(StatsManager::new());
     let enqueue = |data: &[u8]| {
         pool.reserve_or_enqueue_at(
@@ -723,6 +735,201 @@ async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
 #[tokio::test]
 async fn io_uring_readable_turn_delivers_reply_without_extra_spin() {
     run_exchange(0, false, None, true).await;
+}
+
+#[test]
+fn io_uring_worker_epoll_wakes_on_delayed_reply_while_blocked() {
+    std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(blocked_worker_exchange());
+    })
+    .join()
+    .unwrap();
+}
+
+async fn blocked_worker_exchange() {
+    use std::{fs, thread};
+
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let dst = peer.local_addr().unwrap();
+    let clients = [41832, 41833].map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+    let (mut device, sender) = Device::new(0, clients[0], dst, false);
+    let scope = device.scopes[0].clone();
+    let budget = scope.budget();
+    if scope.direct_udp_queue().unwrap().backend != BackendKind::IoUring {
+        eprintln!("SKIPPED_HOST_UNAVAILABLE: blocked-worker native UDP ring not active");
+        drop((sender, scope));
+        device.stop().await;
+        assert_eq!(budget.used(), 0);
+        return;
+    }
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
+            .unwrap(),
+    );
+    let stats = Arc::new(StatsManager::new());
+    let (tx, mut removed) = mpsc::channel(2);
+    pool.set_remove_sink(tx);
+    let mut saved_peer = None;
+    let mut first_port = None;
+    let mut live = Vec::with_capacity(2);
+    for (i, client) in clients.into_iter().enumerate() {
+        let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
+        let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
+            scope.scope(),
+            client,
+            dst,
+            &[i as u8],
+            None,
+            UdpFlowOwner::packet(),
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+        ) else {
+            panic!("distinct flow was not admitted")
+        };
+        live.push((
+            client,
+            lease.decision_token(),
+            lease.generation(),
+            endpoint.clone(),
+        ));
+        let work = saved_peer
+            .take()
+            .map(|hold| scope.hold_udp_source(client).unwrap().with_peer(hold));
+        let reply = Arc::new(
+            pool.create_reply_socket(scope.scope(), dst, work.as_ref())
+                .unwrap(),
+        );
+        let mut handle = pool.spawn_driver(
+            scope.scope(),
+            client,
+            dst,
+            lease.generation(),
+            lease.decision_token(),
+            endpoint.clone(),
+            lease.take_queue_receiver().unwrap(),
+            reply,
+            Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+            stats.clone(),
+            stats.outbound_tracker("direct", crate::stats::OutboundKind::Node),
+        );
+        device.tick();
+        handle.wait_ready().await.unwrap();
+        assert!(lease.commit_ready(endpoint.clone()));
+        handle
+            .start_with_followers(lease.take_first().unwrap(), vec![])
+            .unwrap();
+        drop(lease);
+        device
+            .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 1)
+            .await;
+        handle.wait_first_ack().await.unwrap();
+        let mut request = [0; 1];
+        let (len, addr) = peer.recv_from(&mut request).unwrap();
+        assert_eq!((len, request), (1, [i as u8]));
+        assert_ne!(first_port.replace(addr), Some(addr));
+        let nonce = format!("blocked:{client}:{addr}");
+        if i == 0 {
+            peer.send_to(nonce.as_bytes(), addr).unwrap();
+            device
+                .until(|| scope.with_udp_replies(|b| b.queued()) == 1)
+                .await;
+        } else {
+            let poll = device.epoll.as_ref().unwrap();
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+            assert_eq!(
+                poll.poll_nonblocking(&mut events).unwrap(),
+                0,
+                "stale worker event"
+            );
+            let fd = poll.fd.as_raw_fd();
+            let task = fs::read_link("/proc/thread-self").unwrap();
+            let task = std::path::Path::new("/proc").join(task);
+            thread::scope(|threads| {
+                let sent = threads.spawn(|| {
+                    let until = std::time::Instant::now() + Duration::from_secs(1);
+                    let fd_arg = format!("{fd:#x}");
+                    loop {
+                        let call = fs::read_to_string(task.join("syscall")).unwrap();
+                        let mut words = call.split_whitespace();
+                        let nr = words.next().and_then(|n| n.parse::<libc::c_long>().ok());
+                        let is_wait = nr == Some(libc::SYS_epoll_pwait);
+                        #[cfg(any(
+                            target_arch = "x86_64",
+                            target_arch = "x86",
+                            target_arch = "arm",
+                            target_arch = "powerpc64",
+                            target_arch = "s390x"
+                        ))]
+                        let is_wait = is_wait || nr == Some(libc::SYS_epoll_wait);
+                        if is_wait
+                            && words.next() == Some(fd_arg.as_str())
+                            && fs::read_to_string(task.join("wchan")).unwrap().trim() == "ep_poll"
+                        {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < until,
+                            "worker never blocked on its epoll FD"
+                        );
+                        thread::yield_now();
+                    }
+                    assert_eq!(peer.send_to(nonce.as_bytes(), addr).unwrap(), nonce.len());
+                });
+                device.readable_ring_turn(socket.watch.queue.tag);
+                sent.join().unwrap();
+            });
+        }
+        let mut packet = [0; 1500];
+        let mut published = None;
+        scope.with_udp_replies(|batch| {
+            assert_eq!(batch.queued(), 1, "missing reply in the waking turn");
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |tx, owner| {
+                        published = Some((tx.len, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = published.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        let udp = &packet[ip.payload];
+        assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), client.port());
+        assert_eq!(&udp[8..], nonce.as_bytes());
+        if i == 0 {
+            saved_peer = Some(device.drivers[0].local_peer_hold(client.ip()).unwrap());
+        }
+        assert!(device.drivers[0].complete_local(&mut owner));
+        device
+            .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == nonce.len() as u64)
+            .await;
+    }
+    for (client, token, generation, _) in &live {
+        assert!(pool.close_exact(scope.scope(), *client, dst, *token, *generation, None));
+    }
+    device
+        .until(|| live.iter().all(|(_, _, _, ep)| ep.ref_count() == 0))
+        .await;
+    drop(live);
+    for _ in clients {
+        device.until(|| !removed.is_empty()).await;
+        let item = removed.recv().await.unwrap();
+        assert!(pool.wait_removal_io(&item).await);
+        pool.finish_removal(&item, true);
+    }
+    assert!(pool.shutdown().await.joined);
+    drop((pool, scope));
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+    println!("HOST_URING_WORKER_EPOLL_BLOCKED_WAKE_EXECUTED");
 }
 
 #[tokio::test]

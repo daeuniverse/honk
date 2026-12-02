@@ -212,7 +212,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     pub fn recycle(&mut self, b: Buffer) {
         self.state().pool.recycle(b);
     }
-    /// `readable` includes deferred task work signalled by the ring FD, not just visible CQEs.
+    /// A visible CQE needs no syscall. Flush overflow or an empty-CQ ring notification.
     pub fn drive(&mut self, readable: bool) -> io::Result<bool> {
         let st = self.state();
         if st.pool.available != 0 {
@@ -220,10 +220,10 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
                 st.arm(h)
             }
         }
-        if readable || st.k.pending() {
+        if st.k.pending() || st.k.overflow() || (readable && !st.k.ready()) {
             st.k.enter(0)?;
         }
-        Ok(st.k.ready() || st.k.pending())
+        Ok(st.k.ready() || st.k.pending() || st.k.overflow())
     }
     /// Wait for a real completion on the issuer, submitting queued cancellations if necessary.
     pub fn wait_event(&mut self) -> io::Result<RingEvent> {

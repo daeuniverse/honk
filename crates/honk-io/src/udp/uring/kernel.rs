@@ -112,7 +112,8 @@ impl Kernel {
         let upper = entries + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1);
         let mut credit = budget.reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
         let mut p = r::io_uring_params::default();
-        p.flags = r::IoringSetupFlags::SINGLE_ISSUER | r::IoringSetupFlags::DEFER_TASKRUN;
+        // External epoll needs normal task work to publish RX completions and wake the ring FD.
+        p.flags = r::IoringSetupFlags::SINGLE_ISSUER;
         // SAFETY: params is initialized and writable; owned fd and actual offsets are used only on success.
         let fd = unsafe { r::io_uring_setup(n, &mut p) }?;
         if p.sq_entries != n
@@ -173,6 +174,11 @@ impl Kernel {
     }
     pub fn pending(&self) -> bool {
         self.pending != 0
+    }
+    pub fn overflow(&self) -> bool {
+        // SAFETY: setup supplies the aligned shared SQ flags; the kernel publishes its overflow bit.
+        let flags = unsafe { &*self.sq.at::<AtomicU32>(self.p.sq_off.flags as usize) };
+        flags.load(Acquire) & u::IORING_SQ_CQ_OVERFLOW != 0
     }
     pub fn enter(&mut self, min: u32) -> io::Result<()> {
         loop {
