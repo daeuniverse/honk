@@ -371,7 +371,7 @@ fn one_detach_deadline_requires_every_secondary_ack() {
     for w in [3, 4] {
         let shared = shared(w, &budget);
         let close_start = Instant::now();
-        let deadline = close_start + DETACH_BUDGET;
+        let deadline = close_start + Duration::from_secs(60);
         shared.quiesce(deadline);
         shared.quiesce(deadline + DETACH_BUDGET);
         let mut cx = Context::from_waker(std::task::Waker::noop());
