@@ -245,6 +245,10 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> AsFd for UdpRing<S, P> {
         self.state.as_ref().unwrap().k.fd.as_fd()
     }
 }
+fn transient_rx_error(result: i32) -> bool {
+    result == -libc::ENOBUFS || result == -libc::EAGAIN || result == -libc::EINTR
+}
+
 impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
     fn live(&mut self, h: SocketHandle) -> io::Result<&mut Slot<S, P>> {
         self.slots
@@ -330,7 +334,7 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
                     io::Error::other("multishot receive without selected buffer"),
                 );
             }
-            if !s.closing && c.result < 0 && c.result != -libc::ENOBUFS {
+            if !s.closing && c.result < 0 && !transient_rx_error(c.result) {
                 event = RingEvent::ReceiveError(h, io::Error::from_raw_os_error(-c.result));
             }
             if !s.closing && !c.more() && !matches!(&event, RingEvent::ReceiveError(..)) {

@@ -1,9 +1,17 @@
 use super::*;
 use crate::control::udp_endpoint::direct::Native;
 impl DirectUdpFlow {
-    pub(in crate::control::udp_endpoint) fn queue_selected(&mut self, cell: Buffer) {
-        debug_assert!(self.rx.len() < BUFFERS);
+    pub(in crate::control::udp_endpoint) fn queue_selected(
+        &mut self,
+        cell: Buffer,
+        max_buffers: usize,
+    ) {
+        debug_assert!(self.rx.len() < max_buffers);
         self.rx.push_back(cell);
+    }
+    #[cfg(test)]
+    pub(in crate::control::udp_endpoint) fn collect_published_reply(&mut self) -> io::Result<()> {
+        self.collect(monotonic_nanos())
     }
     pub(in crate::control::udp_endpoint) fn settle_closing(&mut self, n: &mut Native, t: &Turn) {
         if let Some((offered, Ok(sent))) = n.collect(&self.socket, &mut self.tx) {
@@ -15,7 +23,7 @@ impl DirectUdpFlow {
             self.settle_closing(n, t);
             return Ok(Some(false));
         }
-        n.attach(&self.socket)?;
+        n.attach(&self.socket, &mut self.rx)?;
         let stopped = self.socket.stopped() || self.context.endpoint.retired();
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
             match result {

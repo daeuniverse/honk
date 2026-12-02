@@ -35,20 +35,36 @@ impl Owner {
                 .iter()
                 .position(Option::is_none)
                 .ok_or(io::ErrorKind::OutOfMemory)?;
-            let credit = budget
-                .reserve(
-                    size_of::<Native>()
-                        + size_of::<Option<Box<Native>>>()
-                        + slots * size_of::<Entry>()
-                        + BUFFERS * size_of::<Buffer>()
-                        + WATCH_BYTES,
-                )
-                .ok_or(io::ErrorKind::OutOfMemory)?;
-            let io = UdpRing::new(budget, slots, BUFFERS, budget::RECEIVE_BYTES)?;
+            let mut buffers = slots.next_power_of_two().clamp(BUFFERS, 64);
+            let fixed = size_of::<Native>()
+                + size_of::<Option<Box<Native>>>()
+                + slots * size_of::<Entry>()
+                + WATCH_BYTES;
+            let (credit, io) = loop {
+                let attempt = budget
+                    .reserve(fixed + buffers * size_of::<Buffer>())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+                    .and_then(|credit| {
+                        Ok((
+                            credit,
+                            UdpRing::new(budget, slots, buffers, budget::RECEIVE_BYTES)?,
+                        ))
+                    });
+                match attempt {
+                    Ok(owner) => break owner,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::OutOfMemory && buffers > BUFFERS =>
+                    {
+                        buffers /= 2
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let entries = (0..slots).map(|_| Entry::default()).collect();
             epoll.add(io.ring_fd(), libc::EPOLLIN as u32, tag | TOKEN)?;
             rings[index] = Some(Box::new(Native {
                 io,
+                buffers,
                 entries,
                 epoll: epoll.clone(),
                 readable: false,
@@ -59,6 +75,9 @@ impl Owner {
                 index,
             }))
         })
+    }
+    pub(super) fn buffer_count(&self) -> usize {
+        self.0.with(|r| r.buffers)
     }
 }
 impl Drop for Owner {
@@ -89,6 +108,7 @@ pub(in crate::control::udp_endpoint) struct Entry {
 }
 pub(in crate::control::udp_endpoint) struct Native {
     io: UdpRing<Arc<Socket>, QueuedDatagram>,
+    buffers: usize,
     entries: Box<[Entry]>,
     epoll: Arc<BudgetedEpollFd>,
     pub(super) readable: bool,
@@ -98,9 +118,16 @@ impl Native {
     pub fn entry(&mut self, s: &Socket) -> &mut Entry {
         &mut self.entries[s.watch.signal.index]
     }
-    pub fn attach(&mut self, s: &Arc<Socket>) -> io::Result<()> {
+    pub fn attach(&mut self, s: &Arc<Socket>, rx: &mut VecDeque<Buffer>) -> io::Result<()> {
         let i = s.watch.signal.index;
         if self.entries[i].handle.is_none() {
+            if self.buffers > rx.capacity() {
+                // Registration funded these handles. Release the empty epoll allocation before
+                // allocating its replacement so the peak never exceeds the flow's reservation.
+                debug_assert!(rx.is_empty());
+                *rx = VecDeque::new();
+                rx.reserve_exact(self.buffers);
+            }
             self.entries[i].handle = Some(self.io.register(i, s.clone(), false)?);
         }
         Ok(())
@@ -153,6 +180,14 @@ impl Native {
         *e = Entry::default();
         false
     }
+    pub(super) fn prepare(&mut self) {
+        // DEFER_TASKRUN can make the fd readable before any CQE is visible.
+        if std::mem::take(&mut self.readable) {
+            self.io
+                .drive(true)
+                .expect("active UDP issuer failed; no replay on another backend");
+        }
+    }
     pub(super) fn harvest(&mut self, q: &Queue) {
         while let Some(event) = self.io.next_event() {
             let h = match &event {
@@ -168,7 +203,7 @@ impl Native {
             if let Some(flow) = slot.flow.as_deref_mut() {
                 match event {
                     RingEvent::Received(_, b, _) => {
-                        flow.borrow_mut().queue_selected(b);
+                        flow.borrow_mut().queue_selected(b, self.buffers);
                         e.received += 1;
                     }
                     RingEvent::ReceiveError(_, err) => e.rx_error = Some(err),
@@ -189,9 +224,8 @@ impl Native {
                 self.io.recycle(cell);
             }
         }
-        let ready = std::mem::take(&mut self.readable);
         self.io
-            .drive(ready)
+            .drive(false)
             .expect("active UDP issuer failed; no replay on another backend")
     }
     fn collect_closing(&mut self, q: &Queue, i: usize, turn: &Turn) {

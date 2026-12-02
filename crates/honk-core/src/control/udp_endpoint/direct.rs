@@ -74,6 +74,7 @@ struct Table {
 pub(crate) struct Queue {
     epoll: Arc<BudgetedEpollFd>,
     backend: BackendKind,
+    rx_buffers: u8,
     tag: u64,
     fence: Arc<DirectRelayFence>,
     budget: Arc<MemoryBudget>,
@@ -178,6 +179,7 @@ impl Queue {
         };
         let Some(memory) = self.budget.reserve(
             DirectUdpFlow::memory_bytes()
+                + (usize::from(self.rx_buffers) - BUFFERS) * size_of::<Buffer>()
                 + size_of::<Socket>()
                 + size_of::<Signal>()
                 + if self.backend == BackendKind::Epoll {
@@ -401,9 +403,14 @@ impl DirectUdpReactor {
             tracing::warn!(?owner, %error, "UDP I/O backend preference unavailable; using epoll");
             BackendKind::Epoll
         });
+        #[cfg(target_os = "linux")]
+        let rx_buffers = native.as_ref().map_or(BUFFERS, ring::Owner::buffer_count);
+        #[cfg(not(target_os = "linux"))]
+        let rx_buffers = BUFFERS;
         let queue = Arc::new(Queue {
             epoll,
             backend,
+            rx_buffers: rx_buffers as u8,
             tag,
             budget,
             fence,
@@ -421,7 +428,7 @@ impl DirectUdpReactor {
         });
         scope.install_udp_queue(&queue).then(|| Self {
             buffers: (backend != BackendKind::Epoll).then(|| Buffers {
-                free: Vec::with_capacity(BUFFERS),
+                free: Vec::with_capacity(rx_buffers),
                 waiting: Vec::new(),
             }),
             queue,
@@ -476,6 +483,7 @@ impl DirectUdpReactor {
         #[cfg(target_os = "linux")]
         if let Some(n) = &self.native {
             return n.0.with(|r| {
+                r.prepare();
                 r.harvest(&self.queue);
                 let more = self.service_ready(cx, now, Some(r));
                 r.flush(self.buffers.as_mut()) || more

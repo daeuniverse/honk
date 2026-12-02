@@ -24,6 +24,51 @@ fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     }
 }
 
+#[test]
+fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
+    let watch_budget = MemoryBudget::new(8192);
+    let epoll = WorkerEpoll::new(&watch_budget, 0).unwrap();
+    let mut limit = CAPTURE_MEMORY;
+    for expected in [64, 32, 16, 8] {
+        let budget = MemoryBudget::new(limit);
+        let owner = match ring::Owner::open(&budget, &epoll.fd, 0, 64) {
+            Ok(owner) => owner,
+            Err(e)
+                if expected == 64
+                    && matches!(
+                        e.raw_os_error(),
+                        Some(
+                            libc::EPERM
+                                | libc::EACCES
+                                | libc::ENOSYS
+                                | libc::EINVAL
+                                | libc::ENOMEM
+                                | libc::EOPNOTSUPP
+                        )
+                    ) =>
+            {
+                assert_eq!(budget.used(), 0);
+                eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
+                return;
+            }
+            Err(e) => panic!("{expected}-buffer ring: {e}"),
+        };
+        assert_eq!(owner.buffer_count(), expected);
+        // One byte below the actual successful grant excludes just this rung.
+        limit = budget.used() - 1;
+        drop(owner);
+        assert_eq!(budget.used(), 0);
+    }
+    let budget = MemoryBudget::new(limit);
+    assert!(
+        matches!(ring::Owner::open(&budget,&epoll.fd,0,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+    );
+    assert_eq!(budget.used(), 0);
+    drop(epoll);
+    assert_eq!(watch_budget.used(), 0);
+    println!("HOST_URING_PBUF_LADDER_EXECUTED 64/32/16/8, all grants refunded");
+}
+
 #[derive(Debug)]
 struct Reply(DatagramSender, SocketAddr);
 impl UdpReplySocketFactory for Reply {
@@ -133,6 +178,27 @@ impl Device {
             driver.service_tun_direct(&mut cx, now).unwrap();
         }
     }
+    fn readable_ring_turn(&mut self, tag: u64) {
+        let epoll = self.epoll.as_ref().unwrap();
+        let driver = &mut self.drivers[self.index];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        loop {
+            let now = Instant::now();
+            assert!(now < deadline, "missing ring EPOLLIN");
+            let count = epoll.wait(Some(deadline), now, &mut events).unwrap();
+            if let Some(event) = events[..count]
+                .iter()
+                .find(|e| e.u64 == tag | ring::TOKEN && e.events & libc::EPOLLIN as u32 != 0)
+            {
+                driver.direct_socket_ready(event.u64, event.events);
+                break;
+            }
+        }
+        driver
+            .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), Instant::now())
+            .unwrap();
+    }
     async fn until(&mut self, mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
@@ -161,6 +227,10 @@ impl Device {
 mod turns;
 
 async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
+    run_exchange(queues, uso, check, false).await;
+}
+
+async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, same_turn: bool) {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = peer.local_addr().unwrap();
@@ -168,6 +238,13 @@ async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
     let (mut device, sender) = Device::new(queues, client, dst, uso);
     let scope = device.scopes[device.index].clone();
     let budget = scope.budget();
+    if same_turn && scope.direct_udp_queue().unwrap().backend != BackendKind::IoUring {
+        eprintln!("SKIPPED_HOST_UNAVAILABLE: native UDP ring not active");
+        drop((scope, sender));
+        device.stop().await;
+        assert_eq!(budget.used(), 0);
+        return;
+    }
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
             .unwrap(),
@@ -330,25 +407,30 @@ async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
         assert_eq!(budget.used(), 0);
         return;
     }
-    foreign.send_to(b"wrong", addr).await.unwrap();
+    if same_turn {
+        device.tick();
+    } else {
+        foreign.send_to(b"wrong", addr).await.unwrap();
+    }
     peer.send_to(b"real", addr).await.unwrap();
     if uso {
         peer.send_to(b"more", addr).await.unwrap();
         peer.send_to(b"!", addr).await.unwrap();
     }
     if queues == 0 {
-        peer.send_to(b"next!", addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                device.tick();
-                if scope.with_udp_replies(|batch| batch.queued()) == 2 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        if same_turn {
+            device.readable_ring_turn(socket.watch.queue.tag);
+            assert_eq!(
+                scope.with_udp_replies(|batch| batch.queued()),
+                1,
+                "ring EPOLLIN did not hand the reply to output in the same turn"
+            );
+        } else {
+            peer.send_to(b"next!", addr).await.unwrap();
+            device
+                .until(|| scope.with_udp_replies(|batch| batch.queued()) == 2)
+                .await;
+        }
         assert!(
             !endpoint.has_reply(),
             "unpublished XDP reply must not supply first_reply"
@@ -369,7 +451,31 @@ async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
         let (n, mut owner) = retained.unwrap();
         let ip = wire::parse_ip(&packet[..n]).unwrap();
         assert_eq!(&packet[ip.payload.start + 8..n], b"real");
-        device.until(|| endpoint.has_reply()).await;
+        if same_turn {
+            // Harvesting the network CQE does not acknowledge an unpublished XDP packet.
+            // Collect only the real output receipt, without another epoll poll or I/O turn.
+            let q = &socket.watch.queue;
+            let index = socket.watch.signal.index;
+            let mut flow = q.table.lock().slots[index].flow.take().unwrap();
+            flow.as_mut()
+                .borrow_mut()
+                .collect_published_reply()
+                .unwrap();
+            q.table.lock().slots[index].flow = Some(flow);
+            assert_eq!(
+                endpoint.byte_counters().1.load(Ordering::Relaxed),
+                b"real".len() as u64
+            );
+            println!(
+                "HOST_URING_SAME_TURN_EXECUTED ring EPOLLIN, one I/O poll, four published reply bytes"
+            );
+            peer.send_to(b"next!", addr).await.unwrap();
+            device
+                .until(|| scope.with_udp_replies(|batch| batch.queued()) == 1)
+                .await;
+        } else {
+            device.until(|| endpoint.has_reply()).await;
+        }
         assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
         #[cfg(feature = "native-api")]
         if let Some(meter) = &mut meter {
@@ -612,6 +718,11 @@ async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
     for queues in [1, 4] {
         exchange(queues, true, None).await;
     }
+}
+
+#[tokio::test]
+async fn io_uring_readable_turn_delivers_reply_without_extra_spin() {
+    run_exchange(0, false, None, true).await;
 }
 
 #[tokio::test]

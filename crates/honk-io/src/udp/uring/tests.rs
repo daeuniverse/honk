@@ -137,6 +137,27 @@ fn two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload() {
     );
 }
 #[test]
+fn only_transient_receive_errors_rearm_multishot() {
+    for errno in [libc::ENOBUFS, libc::EAGAIN, libc::EINTR] {
+        assert!(transient_rx_error(-errno), "transient RX errno {errno}");
+    }
+    for result in [
+        -libc::EBADF,
+        -libc::ECONNRESET,
+        -libc::EINVAL,
+        0,
+        1,
+        libc::EAGAIN,
+        i32::MIN,
+    ] {
+        assert!(
+            !transient_rx_error(result),
+            "unexpected RX retry for {result}"
+        );
+    }
+}
+
+#[test]
 fn selected_cells_gate_rearm_and_socket_generation_reuse() {
     let b = MemoryBudget::new(2 << 20);
     let Some(mut r) = open(&b, 1, 2) else { return };
