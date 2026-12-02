@@ -39,8 +39,8 @@ use crate::control::netstack::{capture_realm, capture_scope};
 use crate::control::{
     ControlPlane,
     netstack::{
-        CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MAX_XDP_WORKERS,
-        MaterializedOutput, OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
+        CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput,
+        OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
         capture_realm_for_workers,
     },
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},
@@ -51,7 +51,7 @@ use anyhow::{Context as _, ensure};
 use gateway::{GatewayPolicy, GatewayPublisher, GatewayReload, HoldCollector, ZoneAdmission};
 use honk_config::{
     Config,
-    datapath::{Backend, DirectProfile, XskMode},
+    datapath::{Backend, DirectProfile, MAX_XDP_WORKERS, XskMode},
 };
 use honk_datapath::{ScopeId, buffer::TxClass, l2::LinkPath};
 use honk_ebpf_common::xdp::{CaptureAuthority, METADATA_LEN};

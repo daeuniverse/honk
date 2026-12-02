@@ -415,7 +415,7 @@ pub(super) fn capture_partition(
     anyhow::ensure!(members == 0 && !local, "physical capture requires Linux");
     let physical = members != 0;
     let max_workers = if physical {
-        usize::from(MAX_XDP_WORKERS)
+        usize::from(honk_config::datapath::MAX_XDP_WORKERS)
     } else {
         honk_netstack::MAX_ACCOUNTED_SHARDS
     };

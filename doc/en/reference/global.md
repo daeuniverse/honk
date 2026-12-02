@@ -484,13 +484,9 @@ declarations with a nested body, even an empty one, are rejected.
 
 `datapath.xsk_mode` accepts `copy`, `zerocopy`, or `auto` for physical capture. Omission remains forced ZeroCopy; Auto selects per member from its capabilities and required segments. Every bind is read back; a failed selected bind does not retry another mode. Omitted and explicit `zerocopy` are equivalent for reload; changing mode requires restart. TC and TUN reject an explicit mode. Host uses no AF_XDP queue.
 
-`datapath.workers` is an XDP-only integer, either `1` (default) or `2`; changing it
-requires restart. Two workers require at least two actual physical queue owners
-and two CPUs in the effective cpuset. Each owns its queues and Stack shards on an
-OS thread; Host coordination remains on worker 0. The logical realm,
-DNS/UDP source ownership and aggregate memory/flow limits do not multiply.
-Both workers share the existing single optional Busy grant. Calibration includes
-both queue/CPU contexts, so old single-owner evidence does not qualify the new setup.
+`datapath.workers` accepts `1` (default), `2`, `3` or `4` on XDP only. Changing the effective count requires a restart.
+For `W > 1`, at least one physical member must have `W` bidirectional queues and the inherited CPU affinity must contain at least `W` CPUs. Queues on different members do not add up. Host and `l3_lan` do not supply physical queues.
+Each OS thread owns its queues and Stack shards; worker 0 coordinates Host capture. All workers share the existing memory and flow limits and one optional Busy grant. Calibration covers every worker’s queue and CPU context.
 
 **Migration from the previous Copy default:** existing XDP configurations that
 omit `xsk_mode` now require working ZeroCopy on every selected queue. To preserve
@@ -564,7 +560,7 @@ datapath {
 }
 ```
 
-Configure 1–4 distinct names. `lo`, `auto`, overlap with physical capture (including bond members and VLANs) or with an auxiliary LAN, and the former `host.xsk_mode` are rejected. See the [migration note](../../migration/en/gateway-host.md). A Host-only configuration needs no physical queue; `workers: 2` still requires two physical queue owners. Changing the interface list requires a restart.
+Configure 1–4 distinct names. `lo`, `auto`, overlap with physical capture (including bond members and VLANs) or with an auxiliary LAN, and the former `host.xsk_mode` are rejected. See the [migration note](../../migration/en/gateway-host.md). A Host-only configuration needs no physical queue; a Host-only configuration therefore requires the default of one worker. Changing the interface list requires a restart.
 
 A supported Ethernet, VLAN, bridge or raw-IP egress (for example WireGuard) needs MTU 1280 or larger. PPP and GRE are not supported. A missing device waits for a link; an incompatible device cannot acquire a hook. Each active egress owns one unnumbered, nonpersistent `honk-host-<n>` TUN. Do not add addresses, routes or packet-rewriting programs to these private devices. honk does not change main routes or require the host firewall to be empty.
 

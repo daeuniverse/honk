@@ -221,22 +221,24 @@ fn host_exact_identity_is_restart_only_and_independent_of_physical_copy() {
 }
 
 #[test]
-fn host_only_cannot_claim_two_physical_workers() {
+fn host_only_cannot_claim_multiple_physical_workers() {
     let body = source("interface { eth0 }");
     assert!(
         honk_config::parser::parse_dae_config(&format!("{body}\n datapath {{ workers: 1 }}"))
             .is_ok()
     );
-    assert!(
-        honk_config::parser::parse_dae_config(&format!("{body}\n datapath {{ workers: 2 }}"))
-            .is_err()
-    );
-    assert!(
-        honk_config::parser::parse_dae_config(&format!(
-            "{body}\n datapath {{ workers: 2\n interface {{ lan0: lan }} }}"
-        ))
-        .is_ok()
-    );
+    for w in 2..=4 {
+        assert!(
+            honk_config::parser::parse_dae_config(&format!("{body}\n datapath {{ workers: {w} }}"))
+                .is_err()
+        );
+        assert!(
+            honk_config::parser::parse_dae_config(&format!(
+                "{body}\n datapath {{ workers: {w}\n interface {{ lan0: lan }} }}"
+            ))
+            .is_ok()
+        );
+    }
 }
 
 fn assert_migration_pointer(error: &str) {

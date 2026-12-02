@@ -204,7 +204,7 @@ L2 group 地址不能让单播 IP 获得原生 socket 豁免。原生 ARP/ND 和
 
 Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整的快照，在同一网络命名空间新开 dump socket，从头读取。XDP 和 TUN 的拓扑读取在同一个两秒截止时间内最多尝试八次。若各次转储都被中断，准入失败。非法拓扑和监听通知丢失沿用各自的失败处理。
 
-停止时，honk 先禁止物理 worker 开始新的收发，再撤销 XSK 映射。从进入抓包关闭流程起，撤销策略发布、等待物理 TX 完成和第二个 worker 确认共用 100 ms 等待预算。只有尚有未完成描述符的 TX 才可请求唤醒。超时或设备报错仍会尝试拆除 link，并将关停记为失败，不当作完成。拆除后，物理队列只回收真实 CQ 条目。该预算不限制已经进入内核的调用，也不保证从 SIGTERM 到内核恢复转发的实际耗时。
+停止时，honk 先禁止物理 worker 开始新的收发，再撤销 XSK 映射。从进入抓包关闭流程起，撤销策略发布、等待物理 TX 完成和所有副 worker 的确认共用 100 ms 等待预算。只有尚有未完成描述符的 TX 才可请求唤醒。超时或设备报错仍会尝试拆除 link，并将关停记为失败，不当作完成。拆除后，物理队列只回收真实 CQ 条目。该预算不限制已经进入内核的调用，也不保证从 SIGTERM 到内核恢复转发的实际耗时。
 
 没有 VLAN upper 时，honk 关闭它所修改的两个 RX VLAN stripping feature，并在正常停止或启动失败时恢复。SIGKILL 后这两位保持关闭，内核软件处理 VLAN。设备身份失权时不再恢复，以免写入已替换的设备。veth 仍需 VLAN metadata。
 
@@ -214,7 +214,7 @@ IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` �
 
 仅支持 zone 0。启动拒绝非零或无法证明安全的 nft 和 legacy zone。运行期不安全的 nft zone 或 CT 查询合同错误仍是致命错误。legacy raw 表的周期采样可以关闭 DNS 原生转发，但不是完整的运行期 legacy zone 准入；修改 legacy zone 前应停止 honk，修改后重启。
 
-准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm worker 数受成员中最小队列数限制。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。地址 dump 中断在三轮同步内重试。
+准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm 的 Stack owner 数为 `min(W, 成员最小队列数)`。例如配置 4 个 worker，bond 成员分别有 4 和 1 个队列，4 个 RX worker 都能收包，但只有 owner 0 驱动该 realm 的 Stack。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。地址 dump 中断在三轮同步内重试。
 
 内核 map/program 内存与 UMEM 一同计入共享 384 MiB 捕获预算；重载期间新旧 generation 同时计费。见[重载限制](./control-plane.md#reload-与运行时-generation)。
 

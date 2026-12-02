@@ -3,6 +3,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 
+/// Maximum physical XDP workers; standalone TUN has a separate queue limit.
+pub const MAX_XDP_WORKERS: u8 = 4;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
@@ -554,9 +557,11 @@ impl DatapathConfig {
         let invalid = |message: &str| crate::ConfigError::Parse(format!("datapath: {message}"));
         self.validate_dns_projection().map_err(invalid)?;
         if self.workers.is_some()
-            && (self.backend != Backend::Xdp || !matches!(self.workers, Some(1 | 2)))
+            && (self.backend != Backend::Xdp || !matches!(self.workers, Some(1..=MAX_XDP_WORKERS)))
         {
-            return Err(invalid("workers requires XDP and must be 1 or 2"));
+            return Err(crate::ConfigError::Parse(format!(
+                "datapath: workers requires XDP and a value in 1..={MAX_XDP_WORKERS}"
+            )));
         }
         let auxiliary = self
             .interfaces
@@ -564,8 +569,8 @@ impl DatapathConfig {
             .filter(|interface| interface.role == InterfaceRole::L3Lan)
             .count();
         let physical = self.interfaces.len() - auxiliary;
-        if self.effective_workers() == 2 && physical == 0 {
-            return Err(invalid("workers: 2 requires physical XDP interfaces"));
+        if self.effective_workers() > 1 && physical == 0 {
+            return Err(invalid("multiple workers require a physical XDP interface"));
         }
         if auxiliary != 0 {
             if self.backend != Backend::Xdp

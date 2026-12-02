@@ -479,12 +479,9 @@ XDP 不可同时配置
 
 物理捕获的 `datapath.xsk_mode` 接受 `copy`、`zerocopy` 或 `auto`。省略仍强制 ZeroCopy；Auto 按每个成员的能力与所需 segment 选择。每次 bind 均回读验证，选定模式失败不会重试其他模式。省略与显式 `zerocopy` 在重载时等价，模式变更需重启。TC 和 TUN 拒绝显式模式；Host 不使用 AF_XDP 队列。
 
-`datapath.workers` 是仅限 XDP 的整数，只接受 `1`（默认）或 `2`，修改需要重启。
-双 worker 要求至少两个真实物理队列 owner，且有效 cpuset 至少有两个 CPU。
-每个 worker 在 OS 线程上独占其队列和 Stack 分片；Host 协调仍在
-worker 0。逻辑 realm、DNS/UDP source 所有权及内存/流总上限不会翻倍。
-两个 worker 共享原有单个可选 Busy grant；校准包含双方队列/CPU context，
-旧单 owner 的校准证据不能使新配置获得资格。
+`datapath.workers` 仅用于 XDP，接受 `1`（默认）、`2`、`3` 或 `4`，修改有效值需要重启。
+配置 `W > 1` 时，至少一个物理成员要有 `W` 个双向队列，进程继承的 CPU 亲和集合也至少要有 `W` 个 CPU。不同成员的队列不能相加；Host 和 `l3_lan` 不提供物理队列。
+每个 worker 在独立线程上持有自己的队列和 Stack 分片，worker 0 协调 Host 捕获。所有 worker 共用原有内存和流数上限以及一份可选的 Busy 配额；校准覆盖每个 worker 的队列和 CPU。
 
 **从原 Copy 默认值迁移：**已有 XDP 配置若省略 `xsk_mode`，现在要求全部选中
 队列实际支持 ZeroCopy。若要保留 Copy 行为，请在升级前向原有 `datapath` 块加入
@@ -550,7 +547,7 @@ datapath {
 }
 ```
 
-配置 1–4 个不同接口名。不接受 `lo`、`auto`、与物理捕获口（包括 bond 成员与 VLAN）或辅助 LAN 重叠的接口，也不再接受 `host.xsk_mode`。见[迁移说明](../../migration/zh/gateway-host.md)。纯 Host 配置不需要物理队列；`workers: 2` 仍需两个实际物理队列 owner。更改出口列表需重启。
+配置 1–4 个不同接口名。不接受 `lo`、`auto`、与物理捕获口（包括 bond 成员与 VLAN）或辅助 LAN 重叠的接口，也不再接受 `host.xsk_mode`。见[迁移说明](../../migration/zh/gateway-host.md)。纯 Host 配置不需要物理队列，因此只支持默认的单 worker。更改出口列表需重启。
 
 支持的以太网、VLAN、网桥或裸 IP 出口（例如 WireGuard）要求 MTU 至少为 1280，不支持 PPP 和 GRE。尚未出现的接口可等待上线；不合规的设备不能挂载。每个活动出口独占一个无地址、非持久的 `honk-host-<n>` TUN。不要给这些私有设备添加地址、路由或改写报文的程序。honk 不修改主路由，也不要求清空防火墙。
 

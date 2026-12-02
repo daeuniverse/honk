@@ -171,7 +171,10 @@ fn workers_are_strict_xdp_presence_and_restart_identity() {
     decoded.validate().unwrap();
     for setting in [
         "workers: 0",
-        "workers: 3",
+        "workers: 5",
+        "workers: 8",
+        "workers: +1",
+        "workers: 01",
         "workers: null",
         "workers: 1\n workers: 2",
     ] {
@@ -204,6 +207,49 @@ fn workers_are_strict_xdp_presence_and_restart_identity() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn three_and_four_workers_round_trip_and_require_restart() {
+    use honk_config::datapath::DatapathConfig;
+    let dae = |w: u8| {
+        let src = format!(
+            "datapath {{ backend: xdp\n direct: endpoint\n workers: {w}\n interface {{ lan0: lan }} }}"
+        );
+        honk_config::parser::parse_dae_config(&src)
+            .unwrap_or_else(|e| panic!("physical workers: {w} must parse: {e}"))
+            .datapath
+            .unwrap()
+    };
+    let active = dae(2);
+    for w in [3, 4] {
+        let candidate = dae(w);
+        let json = serde_json::to_string(&candidate).unwrap();
+        let yaml = serde_yaml::to_string(&candidate).unwrap();
+        let toml = toml::to_string(&candidate).unwrap();
+        for parsed in [
+            serde_json::from_str::<DatapathConfig>(&json).unwrap(),
+            serde_yaml::from_str(&yaml).unwrap(),
+            toml::from_str(&toml).unwrap(),
+        ] {
+            parsed.validate().unwrap();
+            assert_eq!(parsed.effective_workers(), w);
+            assert!(candidate.same_device_setup(&parsed));
+            assert!(!active.same_device_setup(&parsed));
+        }
+    }
+    let mut value = serde_json::to_value(&active).unwrap();
+    for w in [0, 5, 8] {
+        value["workers"] = w.into();
+        assert!(
+            serde_json::from_value::<DatapathConfig>(value.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+    value["workers"] = 256.into();
+    assert!(serde_json::from_value::<DatapathConfig>(value).is_err());
 }
 
 #[test]

@@ -157,8 +157,8 @@ CPU 与直接生成输出共用 `Retained`（`OutputOwner` 的别名），在同
 
 物理 XDP 关停时，driver 可丢弃仍在 CPU 队列、尚未发布的输出，不再向设备补包。已发布的描述符保留原 owner，只有真实 CQ 才能归还；停止 worker 不能代替完成。
 
-物理 XDP 的每个逻辑入口在同一 `PacketRealm` 下使用一个或两个独立 Stack owner。
-队列固定归 `queue_id % workers`。单物理成员、两个 owner 时，新 TCP 流优先归收包队列。队列变化不会迁移活跃流、`TIME_WAIT` 或已导出的输出：逐包回退在把报文交给任一 Stack 前先查实际持有者。同时分派的同一四元组共用一个临时、有界的归属记录。多成员 realm 仍按 TCP 四元组哈希；UDP 按规范化的客户端 IP 和源端口哈希。同一客户端套接字访问不同目的地时使用同一 worker。peer、DNS 和 UDP source 身份仍属于逻辑 realm，应用、退休与
+物理 XDP 的每个逻辑入口在同一 `PacketRealm` 下使用1–4 个独立 Stack owner。
+队列固定归 `queue_id % workers`。单物理成员、多个 owner 时，新 TCP 流优先归收包队列。队列变化不会迁移活跃流、`TIME_WAIT` 或已导出的输出：逐包回退在把报文交给任一 Stack 前先查实际持有者。同时分派的同一四元组共用一个临时、有界的归属记录。本地 TCP 目录保存实际执行 owner：单 owner 使用一条锁带，多 owner 使用两条锁带，溢出时按 0、1 顺序加锁。无目录时，分派先固定归属记录，释放半开连接锁，再检查各 Stack 是否仍持有该流。多成员 realm 仍按 TCP 四元组哈希；UDP 按规范化的客户端 IP 和源端口哈希。同一客户端套接字访问不同目的地时使用同一 worker。peer、DNS 和 UDP source 身份仍属于逻辑 realm，应用、退休与
 CQ 则保留精确 owner 和 FlowId。跨 worker 交接共用 64 个已计费 cell，每个目的
 队列最多等待 32 项，借用 RX 不会逃出 callback。Host 协调留在 worker 0；
 drain 确认绑定该轮开始前观察到的 epoch，不能借用后来发布的 barrier。
@@ -167,7 +167,7 @@ drain 确认绑定该轮开始前观察到的 epoch，不能借用后来发布�
 
 单 owner 和分片物理 realm 都可在输出已导出时沿当前已学习的回程路径批量接收已建立连接的 TCP 报文。输出在实际归还前仍持有原流和路径。CPU 队列非空时走逐包接收。若另一 shard 已更新权威路径，加锁复查会把报文和路径原样保留。释放批次并重新定位 owner 后，逐包接收即使发现来包路径和本地快照相同，也会检查待处理输出。
 
-两个 worker 都保留报文的原始 ingress 时间。对于普通本地包，worker 0 在等待 scope 锁之前读取一次服务时钟，TCP 处理、定时期限检查和逐包回退共用这个时间。worker 1 沿用本轮服务时间。定时器到期则结束前一批次，在处理下一包之前推进定时器。每个候选报文在 scope 锁内检查准入是否正在关闭，以及已完成的 UDP 任务是否仍占用共享预算。命中任一条件就解锁并走逐包接收。已完成的 UDP 任务在报文准入前以及 TCP supervisor 为新流任务预留预算前回收。即使没有后续流量，定期维护及关停也会回收已完成的工作。
+所有 worker 都保留报文的原始 ingress 时间。对于普通本地包，worker 0 在等待 scope 锁之前读取一次服务时钟，TCP 处理、定时期限检查和逐包回退共用这个时间。其余 worker 各自沿用本轮服务时间。定时器到期则结束前一批次，在处理下一包之前推进定时器。每个候选报文在 scope 锁内检查准入是否正在关闭，以及已完成的 UDP 任务是否仍占用共享预算。命中任一条件就解锁并走逐包接收。已完成的 UDP 任务在报文准入前以及 TCP supervisor 为新流任务预留预算前回收。即使没有后续流量，定期维护及关停也会回收已完成的工作。
 
 重组通过本地不回绕 incarnation 将身份保留到完成包及 timeout 输出。最早输入
 时间控制原 fragment deadline 和返回快照；最晚实际分片输入时间才是完整报文
@@ -182,7 +182,7 @@ AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEE
 
 `control::packet_endpoint::PacketEndpoints` 消费未启动的控制面及共享同一预算的显式 scopes。supervisor 会 join scope、TCP、UDP 和退休工作；取消 shutdown 等待者不会取消已接纳清理。TCP 复用既有路由/dial/Score 路径，采用 copy relay，不伪造内核接纳或 splice。UDP 复用同一个 endpoint/source pool 和捕获的 packet reply sender，不占 reply FD。endpoint/source/foreign-reply/sniffer 键均包含 scope；packet 退休不能修改碰巧相同的内核状态。DNS 仍先执行流量策略，must/Block 保持终端性。
 
-物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（一或两个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。队列可接管没有代理路由的内建 Direct 连接，也可在没有路由证据的内建单跳 SOCKS5 完成 CONNECT 后接管原 socket。代理链、折叠的 SOCKS5 出口及自定义代理处理器不满足条件。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。
+物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（1–4 个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。队列可接管没有代理路由的内建 Direct 连接，也可在没有路由证据的内建单跳 SOCKS5 完成 CONNECT 后接管原 socket。代理链、折叠的 SOCKS5 出口及自定义代理处理器不满足条件。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。
 
 Remote TCP 每个方向各有一个单生产者、单消费者环，最多容纳 32 个块。每个分片的所有流共享一个缓存，只接纳已足额扣账的 16 KiB 或 64 KiB 块。每个分片最多保留 64 个块，所有分片共同分配捕获根预算的十六分之一用于缓存载荷。普通 4 KiB 小块消费完即归还额度，但用于接替借出预读块的那一块仍按实际容量计费。预留失败时，owner 先归还缓存，再重试一次。分片关闭时清空缓存，晚到的归还也释放额度。
 
@@ -190,7 +190,7 @@ Worker Remote TCP 借用上传块直到出站接受。下行直接读入已计�
 
 worker 的 epoll 同时等待队列、socket 和唤醒描述符。Direct 软件句柄同时核验槽位和代际。旧代仍有输出在途时，同一 TCP 槽位可以接纳新流。旧流的退役回调须等应用关闭、协议退出（包括 TIME_WAIT）及原代际最后一份输出归还后才执行。
 
-协调线程在开放捕获准入前持有两个 worker 的 relay fence。故障时两端都停止接纳 relay，并保持 runtime 运行到实际任务 join 完成。这不释放网卡尚未归还的描述符，也不把被保留的 worker 线程视为已经退出。
+协调线程在开放捕获准入前持有全部 relay owner 的 fence。故障时所有 owner 都停止接纳 relay，并保持 runtime 运行到实际任务 join 完成。这不释放网卡尚未归还的描述符，也不把被保留的 worker 线程视为已经退出。
 
 在共享 runtime 接纳可选的 relay 父任务前，supervisor 先为原 packet flow 的退役回调预留额度。如果预算不能同时容纳回调和可选任务，占用更小的普通任务仍可接手同一条流。回调安装后持有这份额度，直到该流实际退役。
 
@@ -213,6 +213,8 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 | 超过 MTU 界限，即使逻辑 realm 较小 | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
 单物理成员、两个 owner 且基础 bulk 帧数为 256 时，启动先为每个 owner 预留 128 个 bulk 和 16 个 control 帧。在开放准入之前，仅当共享预算能同时承担两侧新增帧、两个新 ledger 和数组替换峰值时，才将两侧分别升至 256 个 bulk 和 32 个 control 帧。否则两侧都保持原窗口。两种情况下 Stack 内存和流数上限均不增加。
+
+有 3 或 4 个 owner 的物理 realm 不扩窗。单帧档位每个 owner 保留 8 个 control 帧和 64 个 bulk 帧；较小的 bulk 预算仍然分摊。这不是四队列网卡验证或扩展性能结论。
 
 较大 RX 档仅用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、强制 ZeroCopy（不能是 Auto），且有 1–8 个队列。Host 的预留先从预算扣除。从 384 MiB 捕获预算中为协议栈留出一半后，每队列还须有至少 8 MiB 余量。这是启动筛选条件，不是实际分配 8 MiB UMEM：每个 Port 的 UMEM、元数据和 ring 各按实际额度预留。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出。网卡硬件 ring 和每轮每 realm 每类别 32 个输出的限制不变。单帧 scope 的 256 个 bulk owner 会留下 224 个 Port bulk 帧，其他 realm 的输出也可使用，不承诺吞吐或公平性。
 

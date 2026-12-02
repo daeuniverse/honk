@@ -1416,6 +1416,8 @@ Global 繫結的是穩定身分：目標消失後，新流量依 fail-closed 處
 
 `kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
+XDP 的 `x-honk.xdp.cross_worker_handoffs` 統計成功排入其他工作執行緒的封包，不代表送達。`handoffs[destination][kind]` 依目的執行緒（`0 <= destination < W`，不記錄來源）與種類（0：待分類；1：Endpoint）分列成功與拒絕的封包數及 L3 位元組數。為相容舊格式，單執行緒仍會回傳目的 1 的全零列。
+
 | 欄位 | 取值 |
 | --- | --- |
 | `kind` | `ebpf`、`userspace`、`mock`、`unknown` |

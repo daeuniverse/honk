@@ -52,8 +52,9 @@ fn auxiliary_interface_admission_matches_across_adapters() {
     ] {
         assert!(admit(backend, direct, &physical_and_aux, host, workers).is_none());
     }
-    assert!(admit("xdp", "endpoint", &physical_and_aux, true, 1).is_some());
-    assert!(admit("xdp", "endpoint", &physical_and_aux, true, 2).is_some());
+    for workers in 1..=4 {
+        assert!(admit("xdp", "endpoint", &physical_and_aux, true, workers).is_some());
+    }
     for role in ["lan", "wan", "l3_lan"] {
         assert!(
             admit(
@@ -66,12 +67,12 @@ fn auxiliary_interface_admission_matches_across_adapters() {
             .is_none()
         );
     }
-    for workers in [1, 2] {
-        assert!(admit("xdp", "endpoint", &[("wg0", "l3_lan")], true, workers).is_none());
+    for workers in 1..=4 {
+        for host in [true, false] {
+            assert!(admit("xdp", "endpoint", &[("wg0", "l3_lan")], host, workers).is_none());
+        }
     }
     for (names, workers) in [
-        (&[("wg0", "l3_lan")][..], 1),
-        (&[("wg0", "l3_lan")][..], 2),
         (&[("wg0", "lan"), ("wg0", "l3_lan")][..], 1),
         (
             &[("wan0", "wan"), ("wg0", "l3_lan"), ("wg0", "l3_lan")][..],

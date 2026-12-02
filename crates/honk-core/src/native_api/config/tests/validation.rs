@@ -406,9 +406,9 @@ const XDP: &str =
     "\ndatapath {\n backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n}\n";
 
 #[cfg(target_os = "linux")]
-async fn xdp_fixture(database: bool) -> Fixture {
+async fn xdp_fixture(database: bool, datapath: &str) -> Fixture {
     let setup = |_: &Path, sources: &mut HashMap<&'static str, String>| {
-        sources.get_mut("main.dae").unwrap().push_str(XDP);
+        sources.get_mut("main.dae").unwrap().push_str(datapath);
     };
     if database {
         Fixture::new_db_custom(Access::Admin, setup).await
@@ -421,7 +421,7 @@ async fn xdp_fixture(database: bool) -> Fixture {
 #[tokio::test]
 async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
     for database in [false, true] {
-        let fixture = xdp_fixture(database).await;
+        let fixture = xdp_fixture(database, XDP).await;
         let original = &fixture.originals["main.dae"];
         let before = fixture.get(CONFIG).await;
         let main = source(&before, original);
@@ -536,8 +536,9 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_policy_commit() {
+    let pair = XDP.replace("direct: endpoint", "direct: endpoint\n workers: 2");
     for database in [false, true] {
-        let fixture = xdp_fixture(database).await;
+        let fixture = xdp_fixture(database, &pair).await;
         let original = &fixture.originals["main.dae"];
         let before = fixture.get(CONFIG).await;
         let main = source(&before, original);
@@ -545,7 +546,9 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
         let before_disk = disk(&tree);
         let before_rules = fixture.get("/api/v1/rules").await;
         for candidate in [
-            original.replace(XDP, ""),
+            original.replace(&pair, ""),
+            original.replace("workers: 2", "workers: 3"),
+            original.replace("workers: 2", "workers: 4"),
             original.replace("eth0: lan", "eth1: lan"),
             original.replace("eth0: lan", "eth0: wan"),
             original.replace("direct: endpoint", "direct: endpoint\n xsk_mode: copy"),
@@ -652,7 +655,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
 #[tokio::test]
 async fn xdp_endpoint_domain_rules_pass_public_configuration_activation() {
     for database in [false, true] {
-        let fixture = xdp_fixture(database).await;
+        let fixture = xdp_fixture(database, XDP).await;
         let original = &fixture.originals["main.dae"];
         let before = fixture.get(CONFIG).await;
         let main = source(&before, original);

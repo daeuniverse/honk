@@ -141,10 +141,13 @@ pub(super) fn parse_section(sections: &[Segment<'_, '_>]) -> Result<DatapathConf
                         });
                     }
                     10 => {
-                        config.workers = Some(match value.unquote().raw() {
-                            "1" => 1,
-                            "2" => 2,
-                            _ => return Err(invalid("workers must be 1 or 2")),
+                        config.workers = Some(match value.unquote().raw().as_bytes() {
+                            [digit @ b'1'..=b'9'] => digit - b'0',
+                            _ => {
+                                return Err(invalid(
+                                    "workers requires a canonical positive decimal digit",
+                                ));
+                            }
                         });
                     }
                     11 => {
