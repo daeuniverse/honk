@@ -120,6 +120,7 @@ webpki-root-certs.workspace = true
 rustls-platform-verifier.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+honk-io.workspace = true
 crossbeam-utils = "0.8.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]

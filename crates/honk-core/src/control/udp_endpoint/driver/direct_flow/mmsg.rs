@@ -1,5 +1,4 @@
 use super::*;
-use crate::control::udp_endpoint::direct::batch;
 
 impl DirectUdpFlow {
     /// The head is already admitted. A later expired packet ends the syscall prefix and is
@@ -31,12 +30,7 @@ impl DirectUdpFlow {
             bytes += packet.data.len();
         }
         debug_assert!(count > 0);
-        let sent = batch::offload::send(
-            self.socket.fd(),
-            self.socket.destination(),
-            &slices[..count],
-            &mut self.gso,
-        )?;
+        let sent = self.socket.send_batch(&slices[..count], &mut self.gso)?;
         Ok((sent, count))
     }
 
@@ -62,7 +56,7 @@ impl DirectUdpFlow {
             return Ok(());
         }
         let at = buffers.free.len() - count;
-        let n = match batch::receive(self.socket.fd(), &mut buffers.free[at..]) {
+        let n = match self.socket.receive_batch(&mut buffers.free[at..]) {
             Ok(n) => n,
             Err(e) => {
                 turn.packets -= 1;
@@ -77,7 +71,7 @@ impl DirectUdpFlow {
                 .context
                 .endpoint
                 .accept_reply(
-                    buffer.peer,
+                    buffer.peer(),
                     self.context.client_addr,
                     self.context.client_dst,
                 )?

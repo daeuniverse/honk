@@ -5,6 +5,7 @@ pub(super) enum Check {
     Gro,
     Idle,
     Followup,
+    Allocations,
 }
 
 pub(super) async fn exercise(
@@ -16,15 +17,67 @@ pub(super) async fn exercise(
     enqueue: impl Fn(&[u8]),
 ) {
     let q = &socket.watch.queue;
-    let _credit = q
-        .budget
-        .reserve(2 * (budget::RECEIVE_BYTES + size_of::<Buffer>()))
-        .unwrap();
-    let mut cells = vec![Buffer::new(), Buffer::new()];
+    let count = if check == Check::Gro { 3 } else { 2 };
+    let (mut cells, _credit) = BatchGrant::reserve(&q.budget, count, budget::RECEIVE_BYTES, 0)
+        .unwrap()
+        .allocate();
+    if check == Check::Allocations {
+        let mut reactor = DirectUdpReactor {
+            queue: q.clone(),
+            buffers: Some(Buffers {
+                free: cells,
+                waiting: Vec::new(),
+            }),
+            deadline: None,
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let (up, down) = endpoint.byte_counters();
+        let first = up.load(Ordering::Relaxed);
+        for seq in 0..5u8 {
+            enqueue(&[seq]);
+            peer.send_to(&[seq], addr).await.unwrap();
+            socket
+                .watch
+                .signal
+                .interest
+                .fetch_or(READ | WRITE, Ordering::Relaxed);
+            socket.wake();
+            let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+            reactor.service(&mut cx, Instant::now());
+            let delta = region.change();
+            if seq != 0 {
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "warmed Direct UDP send and receive allocated"
+                );
+            }
+            let mut b = [0; 1];
+            assert_eq!(peer.try_recv_from(&mut b).unwrap(), (1, addr));
+            assert_eq!(b, [seq]);
+            assert_eq!(
+                (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed)),
+                (first + u64::from(seq) + 1, u64::from(seq) + 1)
+            );
+        }
+        return;
+    }
     if check == Check::Gro {
-        cells.truncate(1);
-        cells[0].len = 96;
-        cells[0].stride = std::num::NonZeroU16::new(1);
+        use std::os::fd::AsFd;
+        let sender = std::net::UdpSocket::from(peer.as_fd().try_clone_to_owned().unwrap());
+        let target = addr.into();
+        let mut gso = true;
+        for cell in &mut cells {
+            assert_eq!(
+                q.backend
+                    .send(&sender, &target, &[b"x".as_slice(); 32], &mut gso)
+                    .unwrap(),
+                32
+            );
+            assert!(gso);
+            assert_eq!(socket.receive_batch(std::slice::from_mut(cell)).unwrap(), 1);
+            assert_eq!(cell.gro_stride().unwrap().get(), 1);
+        }
     } else {
         for data in [&b"one"[..], &b"two"[..]] {
             peer.send_to(data, addr).await.unwrap();
@@ -32,15 +85,15 @@ pub(super) async fn exercise(
         if check == Check::Followup {
             peer.send_to(b"three", addr).await.unwrap();
         }
-        assert_eq!(batch::receive(socket.fd(), &mut cells).unwrap(), 2);
-        assert_eq!(&cells[0].data[..cells[0].len], b"one");
+        assert_eq!(socket.receive_batch(&mut cells).unwrap(), 2);
+        assert_eq!(cells[0].segments().next(), Some(b"one".as_slice()));
         // Exercise the post-classification queue without depending on a malformed wire input.
         cells[1].invalid = Some("test_discard");
     }
     let mut reactor = DirectUdpReactor {
         queue: q.clone(),
         buffers: Some(Buffers {
-            free: Vec::with_capacity(2),
+            free: Vec::with_capacity(count),
             waiting: vec![],
         }),
         deadline: None,
@@ -129,4 +182,12 @@ async fn discarded_tail_retires_at_reply_idle_deadline() {
 #[tokio::test]
 async fn discarded_tail_delivers_queued_reply_without_new_edge() {
     exchange(1, false, Some(Check::Followup)).await;
+}
+
+#[tokio::test]
+async fn warmed_direct_udp_socket_turns_allocate_nothing() {
+    let name = "control::udp_endpoint::direct::tests::turns::warmed_direct_udp_socket_turns_allocate_nothing";
+    if !crate::test_support::run_exact_in_child("HONK_DIRECT_UDP_ALLOC_CHILD", name) {
+        exchange(1, false, Some(Check::Allocations)).await;
+    }
 }

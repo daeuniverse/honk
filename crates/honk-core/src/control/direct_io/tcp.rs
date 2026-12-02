@@ -226,12 +226,15 @@ impl DirectReactor {
         scope: &crate::control::netstack::PacketScope,
         fence: Arc<crate::control::netstack::DirectRelayFence>,
     ) {
-        let (epoll, tag) = match &self.epoll {
-            ReactorEpoll::Owned { epoll, .. } => (epoll, 0),
-            ReactorEpoll::Shared { epoll, realm_tag } => (epoll, *realm_tag),
+        use honk_io::udp::OwnerKind;
+        let (epoll, tag, owner) = match &self.epoll {
+            ReactorEpoll::Owned { epoll, .. } => (epoll, 0, OwnerKind::MigratableTask),
+            ReactorEpoll::Shared { epoll, realm_tag } => {
+                (epoll, *realm_tag, OwnerKind::NativeThread)
+            }
         };
         if let Some(reactor) =
-            DirectUdpReactor::new(scope, epoll.clone(), tag, self.slots.len(), fence)
+            DirectUdpReactor::new(scope, epoll.clone(), tag, owner, self.slots.len(), fence)
         {
             self.udp = Some(reactor);
         }

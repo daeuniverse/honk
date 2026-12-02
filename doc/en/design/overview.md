@@ -45,6 +45,7 @@ flowchart LR
   COMMON --> EBPF[honk-ebpf]
   CORE --> OUT
   OUT --> NS[honk-netstack]
+  CORE --> IO[honk-io] --> NS
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
   CORE -->|build.rs embeds object| EBPF
   TOOL[honk-tool] --> CFG

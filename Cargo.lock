@@ -1776,6 +1776,7 @@ dependencies = [
  "honk-config",
  "honk-datapath",
  "honk-ebpf-common",
+ "honk-io",
  "honk-netstack",
  "honk-nfqueue",
  "honk-outbound",

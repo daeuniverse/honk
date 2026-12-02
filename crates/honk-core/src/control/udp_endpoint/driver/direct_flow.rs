@@ -1,6 +1,7 @@
-use super::super::direct::{BUFFERS, Buffer, Buffers, READ, Socket, Start, TURN, Turn, WRITE};
+use super::super::direct::{Buffers, READ, Socket, Start, Turn, WRITE};
 use super::*;
 use crate::control::netstack::direct_reply::DirectReplySink;
+use honk_io::udp::{Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};

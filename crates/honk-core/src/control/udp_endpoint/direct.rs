@@ -5,6 +5,9 @@ use crate::control::netstack::{DirectRelayFence, DirectRelayLease, PacketScope};
 use driver::{DirectUdpFlow, DriverLaunch};
 use futures::future::Abortable;
 use futures::task::AtomicWaker;
+use honk_io::udp::{
+    BackendKind, BatchGrant, Buffer, MAX_RECEIVE as BUFFERS, MAX_SEND as TURN, OwnerKind,
+};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::direct::DirectUdpCandidate;
 use std::borrow::BorrowMut;
@@ -14,12 +17,8 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 use std::task::{Context, Wake, Waker};
 
-pub(super) mod batch;
-
 pub(crate) const UDP_INDEX_BIT: u64 = 1 << 31;
-pub(super) const TURN: usize = honk_netstack::MAX_TX_BURST;
 const TURN_BYTES: usize = 256 << 10;
-pub(super) const BUFFERS: usize = 8;
 pub(super) const READ: u8 = 1;
 pub(super) const WRITE: u8 = 2;
 
@@ -30,67 +29,16 @@ pub(super) struct Turn {
     pub bytes: usize,
 }
 
-pub(super) struct Buffer {
-    pub data: Box<[u8]>,
-    pub len: usize,
-    pub peer: SocketAddr,
-    pub invalid: Option<&'static str>,
-    control: batch::offload::Control,
-    stride: Option<std::num::NonZeroU16>,
-    offset: usize,
-}
-impl Buffer {
-    fn new() -> Self {
-        Self {
-            data: vec![0; budget::RECEIVE_BYTES].into_boxed_slice(),
-            len: 0,
-            peer: SocketAddr::from(([0; 4], 0)),
-            invalid: None,
-            control: Default::default(),
-            stride: None,
-            offset: 0,
-        }
-    }
-
-    fn end(&self, start: usize) -> usize {
-        self.stride
-            .map_or(self.len, |s| (start + usize::from(s.get())).min(self.len))
-    }
-
-    pub(super) fn segments(&self) -> impl Iterator<Item = &[u8]> {
-        let mut next = Some(self.offset);
-        std::iter::from_fn(move || {
-            let start = next?;
-            let end = self.end(start);
-            next = (end < self.len).then_some(end);
-            Some(&self.data[start..end])
-        })
-    }
-
-    pub(super) fn next_len(&self) -> usize {
-        self.end(self.offset) - self.offset
-    }
-
-    pub(super) fn advance(&mut self) -> bool {
-        self.offset = self.end(self.offset);
-        self.offset == self.len
-    }
-}
 pub(super) struct Buffers {
     pub free: Vec<Buffer>,
     pub waiting: Vec<Waker>,
 }
 impl Buffers {
-    fn reserve(budget: &Arc<MemoryBudget>, slots: usize) -> Option<(MemoryReservation, usize)> {
-        [BUFFERS, 4, 1].into_iter().find_map(|n| {
-            budget
-                .reserve(
-                    n * (budget::RECEIVE_BYTES + size_of::<Buffer>())
-                        + slots * size_of::<Waker>()
-                        + batch::SCRATCH_BYTES,
-                )
-                .map(|credit| (credit, n))
-        })
+    fn reserve(budget: &Arc<MemoryBudget>, slots: usize) -> Option<BatchGrant> {
+        let waiters = slots.checked_mul(size_of::<Waker>())?;
+        [BUFFERS, 4, 1]
+            .into_iter()
+            .find_map(|count| BatchGrant::reserve(budget, count, budget::RECEIVE_BYTES, waiters))
     }
     pub fn recycle(&mut self, buffer: Buffer) {
         self.free.push(buffer);
@@ -114,12 +62,13 @@ struct Table {
     free: Vec<usize>,
     ready: VecDeque<usize>,
     closed: bool,
-    buffer_credit: Option<MemoryReservation>,
+    buffer_credit: Option<Arc<MemoryReservation>>,
     buffers: Option<Buffers>,
 }
 
 pub(crate) struct Queue {
     epoll: Arc<BudgetedEpollFd>,
+    backend: BackendKind,
     tag: u64,
     fence: Arc<DirectRelayFence>,
     budget: Arc<MemoryBudget>,
@@ -286,10 +235,11 @@ impl Queue {
             return Err(candidate);
         }
         drop(drivers);
-        if let Some((credit, count)) = buffer_credit {
+        if let Some(grant) = buffer_credit {
+            let (free, credit) = grant.allocate();
             table.buffer_credit = Some(credit);
             table.buffers = Some(Buffers {
-                free: (0..count).map(|_| Buffer::new()).collect(),
+                free,
                 waiting: Vec::with_capacity(table.slots.len()),
             });
         }
@@ -317,11 +267,17 @@ impl Socket {
     pub(super) fn target(&self) -> SocketAddr {
         source::normalize_socket_addr(self.candidate.target())
     }
-    pub(super) fn fd(&self) -> &std::net::UdpSocket {
-        self.candidate.socket()
+    pub(super) fn send_batch(&self, payloads: &[&[u8]], gso: &mut bool) -> io::Result<usize> {
+        self.watch
+            .queue
+            .backend
+            .send(self.candidate.socket(), &self.destination, payloads, gso)
     }
-    pub(super) fn destination(&self) -> &socket2::SockAddr {
-        &self.destination
+    pub(super) fn receive_batch(&self, buffers: &mut [Buffer]) -> io::Result<usize> {
+        self.watch
+            .queue
+            .backend
+            .receive(self.candidate.socket(), buffers)
     }
     pub(super) fn interested(&self, mask: u8) -> bool {
         self.watch.signal.interest.load(Ordering::Relaxed) & mask != 0
@@ -368,7 +324,7 @@ impl Socket {
             .take()
             .ok_or(io::ErrorKind::AlreadyExists)?;
         // A rejected registration may still hand its FD to a recv_from-only driver.
-        batch::offload::enable_gro(self.fd());
+        let _ = self.watch.queue.backend.enable_gro(self.candidate.socket());
         let signal = &self.watch.signal;
         let flow = Box::new(DirectUdpFlow::new(
             launch,
@@ -392,17 +348,26 @@ impl DirectUdpReactor {
         scope: &PacketScope,
         epoll: Arc<BudgetedEpollFd>,
         tag: u64,
+        owner: OwnerKind,
         slots: usize,
         fence: Arc<DirectRelayFence>,
     ) -> Option<Self> {
         let budget = scope.budget();
         let n = slots.min(256);
+        // Sharing the pool credit must not relax the original queue admission boundary.
+        let saved_handle_bytes =
+            size_of::<Option<MemoryReservation>>() - size_of::<Option<Arc<MemoryReservation>>>();
         let bytes = n
             .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
-            .checked_add(size_of::<Queue>() + 2 * size_of::<usize>())?;
+            .checked_add(size_of::<Queue>() + 2 * size_of::<usize>() + saved_handle_bytes)?;
         let memory = budget.reserve(bytes)?;
+        let backend = BackendKind::from_env(owner).unwrap_or_else(|error| {
+            tracing::warn!(?owner, %error, "UDP I/O backend preference unavailable; using epoll");
+            BackendKind::Epoll
+        });
         let queue = Arc::new(Queue {
             epoll,
+            backend,
             tag,
             budget,
             fence,

@@ -14,10 +14,10 @@ mod meter;
 fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     for (kib, expected) in [(600, Some(8)), (400, Some(4)), (100, Some(1)), (64, None)] {
         let budget = MemoryBudget::new(kib << 10);
-        let grant = Buffers::reserve(&budget, 32);
-        assert_eq!(grant.as_ref().map(|(_, count)| *count), expected);
-        if let Some((_, count)) = &grant {
-            assert!(budget.used() > count * budget::RECEIVE_BYTES);
+        let grant = Buffers::reserve(&budget, 32).map(BatchGrant::allocate);
+        assert_eq!(grant.as_ref().map(|(buffers, _)| buffers.len()), expected);
+        if let Some((buffers, _)) = &grant {
+            assert!(budget.used() > buffers.len() * budget::RECEIVE_BYTES);
         }
         drop(grant);
         assert_eq!(budget.used(), 0);
