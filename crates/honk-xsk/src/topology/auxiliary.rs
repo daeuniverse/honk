@@ -92,13 +92,15 @@ impl AuxLinkInfo {
             .map_err(|_| malformed("invalid Host link kind"))?
             .to_bytes();
         if link.loopback
-            || matches!(link.arphrd, libc::ARPHRD_IPGRE | ARPHRD_IP6GRE)
+            || link.arphrd == ARPHRD_IP6GRE
             || matches!(
                 kind,
-                b"gre" | b"ip6gre" | b"gretap" | b"ip6gretap" | b"erspan" | b"ip6erspan"
+                b"ip6gre" | b"gretap" | b"ip6gretap" | b"erspan" | b"ip6erspan"
             )
         {
-            return Err(unsupported("Host egress cannot use loopback or GRE"));
+            return Err(unsupported(
+                "Host egress cannot use loopback or this GRE device",
+            ));
         }
         let ethernet = matches!(
             kind,
@@ -141,6 +143,12 @@ impl AuxLinkInfo {
                     && link.parent != 0 =>
             {
                 false
+            }
+            _ if link.tunnel.is_some() => false,
+            _ if kind == b"gre" || tunnel_kind(link.arphrd).is_some() => {
+                return Err(unsupported(
+                    "Host egress requires a fixed point-to-point tunnel with a local carrier",
+                ));
             }
             libc::ARPHRD_ETHER if ethernet && link.mac != [0; 6] && link.mac[0] & 1 == 0 => true,
             _ => {
@@ -237,12 +245,12 @@ impl WatchState {
             return (
                 ObservedAuxLink {
                     selector,
-                    ..self.observed
+                    ..self.observed.clone()
                 },
                 None,
             );
         }
-        (self.observed, self.broadcasts.as_ref())
+        (self.observed.clone(), self.broadcasts.as_ref())
     }
 }
 
@@ -254,7 +262,7 @@ struct LinkNotificationSelector {
     broadcasts_refused: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ObservedAuxLink {
     selector: LinkNotificationSelector,
     host: bool,
@@ -262,7 +270,7 @@ struct ObservedAuxLink {
     host_lower: Option<HostLower>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct HostLower {
     arphrd: u16,
     parent: u32,
@@ -270,6 +278,7 @@ struct HostLower {
     master: u32,
     kind: Option<InterfaceName>,
     vlan: Option<(u16, u16)>,
+    tunnel: Option<Arc<[u8]>>,
 }
 
 impl From<&Link> for HostLower {
@@ -281,6 +290,7 @@ impl From<&Link> for HostLower {
             master: link.master,
             kind: link.kind,
             vlan: link.vlan,
+            tunnel: link.tunnel.as_ref().map(|t| Arc::clone(&t.identity)),
         }
     }
 }
@@ -390,14 +400,16 @@ impl AuxLinkWatch {
             .lock()
             .map_err(watch_poisoned)?
             .observed
-            .host_lower;
+            .host_lower
+            .clone();
         let actual = self.read_outer(name, false)?;
         let current = self
             .state
             .lock()
             .map_err(watch_poisoned)?
             .observed
-            .host_lower;
+            .host_lower
+            .clone();
         Ok(actual == Some(expected) && previous.is_some() && current == previous)
     }
     pub(crate) fn read_outer(
@@ -441,6 +453,10 @@ impl AuxLinkWatch {
                 }
                 Err(error) => return Err(error),
             };
+            let tunnel_v4 = link.tunnel.as_ref().and_then(|t| match t.remote {
+                IpAddr::V4(ip) => Some(ip),
+                _ => None,
+            });
             dump.append(2, libc::RTM_GETROUTE, 12, &mut snapshot)?;
             if self.host_capture.is_none() {
                 if snapshot
@@ -465,10 +481,18 @@ impl AuxLinkWatch {
                 }
             }
             match snapshot.ipv4_broadcasts() {
+                Ok((addresses, count))
+                    if tunnel_v4.is_some_and(|ip| addresses[..count].contains(&ip)) =>
+                {
+                    read.selector.broadcasts_refused = true;
+                    return Ok(
+                        read.refuse(unsupported("Host tunnel remote is a directed broadcast"))
+                    );
+                }
                 Ok(inventory) => read.broadcasts = Some(inventory),
                 Err(error) => {
                     read.selector.broadcasts_refused = true;
-                    if require_broadcasts {
+                    if require_broadcasts || tunnel_v4.is_some() {
                         return Ok(read.refuse(error));
                     }
                 }
@@ -639,7 +663,7 @@ impl AuxLinkWatch {
             let host = self.host_capture.is_some();
             let before = self.state.get_mut().map_err(watch_poisoned)?;
             let broadcasts = before.broadcasts;
-            let lower = before.observed.host_lower;
+            let lower = before.observed.host_lower.clone();
             let new = match self.read_outer(name, !host) {
                 Ok(Some(info)) => info,
                 Ok(None) => return Ok(HostLinkChange::Rebind),
@@ -714,6 +738,9 @@ fn watch_poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
 
 impl Link {
     fn host_carrier(&self) -> Option<u32> {
+        if let Some(tunnel) = &self.tunnel {
+            return Some(tunnel.carrier);
+        }
         (self.arphrd == ARPHRD_RAWIP
             && !self.foreign_parent
             && self.parent != 0
@@ -1121,7 +1148,8 @@ impl Changes {
                                         .is_ok_and(|new| info.same_geometry(new))
                                         || observed
                                             .host_lower
-                                            .is_some_and(|old| old != HostLower::from(link))
+                                            .as_ref()
+                                            .is_some_and(|old| *old != HostLower::from(link))
                                 } else {
                                     AuxLinkInfo::from_link(link).ok() != Some(info)
                                 }

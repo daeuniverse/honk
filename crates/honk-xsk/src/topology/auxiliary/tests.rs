@@ -251,7 +251,7 @@ fn legacy_ingress_notifications_distinguish_shared_blocks_and_egress() {
                     name,
                     previous,
                     None,
-                    observed,
+                    observed.clone(),
                     None,
                 )
                 .unwrap();
@@ -284,7 +284,7 @@ fn rejected_default_guard_wakes_on_route_replacement_and_nexthop_change() {
             .unwrap();
         assert!(!changes.invalidated);
         changes
-            .inspect(&event, name, None, None, observed, None)
+            .inspect(&event, name, None, None, observed.clone(), None)
             .unwrap();
         assert!(changes.invalidated);
     }
@@ -661,10 +661,200 @@ fn ppp_host_requires_point_to_point_framing_and_a_local_self_parent() {
         ppp_body(libc::ARPHRD_IPGRE, b"gre\0", PPP_FLAGS, 1492),
         ppp_body(ARPHRD_IP6GRE, b"ip6gre\0", PPP_FLAGS, 1492),
     ] {
-        assert_eq!(
-            refused(&body).to_string(),
-            "Host egress cannot use loopback or GRE"
+        assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
+    }
+}
+
+const FIXED_TUNNELS: [(u16, &[u8]); 4] = [
+    (libc::ARPHRD_TUNNEL, b"ipip\0"),
+    (libc::ARPHRD_TUNNEL6, b"ip6tnl\0"),
+    (libc::ARPHRD_SIT, b"sit\0"),
+    (libc::ARPHRD_IPGRE, b"gre\0"),
+];
+
+fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
+    let mut body = link_body(7, 1420, true, arphrd, b"outer\0");
+    let flags = match case {
+        "multipoint" => libc::IFF_UP,
+        "broadcast" => PPP_FLAGS | libc::IFF_BROADCAST,
+        _ => PPP_FLAGS,
+    };
+    body[8..12].copy_from_slice(&flags.to_ne_bytes());
+    let six = arphrd == libc::ARPHRD_TUNNEL6;
+    let mut local = if six {
+        vec![0xfd; 16]
+    } else {
+        vec![10, 1, 2, 1]
+    };
+    if case == "new-local" {
+        local[1] += 1;
+    }
+    let mut remote = local.clone();
+    *remote.last_mut().unwrap() = if case == "new-remote" { 3 } else { 2 };
+    match case {
+        "multicast" => remote[0] = if six { 255 } else { 224 },
+        "wildcard" => remote.fill(0),
+        _ => (),
+    };
+    attribute(
+        &mut body,
+        1,
+        if case == "address-length" {
+            &local[..2]
+        } else {
+            &local
+        },
+    );
+    let carrier = match case {
+        "zero" => 0u32,
+        "self" => 7,
+        "new-lower" => 12,
+        _ => 11,
+    };
+    if !matches!(case, "missing-lower" | "nested-only") {
+        attribute(&mut body, 5, &carrier.to_ne_bytes());
+    }
+    if case == "foreign" {
+        attribute(&mut body, libc::IFLA_LINK_NETNSID, &0u32.to_ne_bytes());
+    }
+    let mut data = Vec::new();
+    if !matches!(case, "missing-lower" | "top-only") {
+        attribute(
+            &mut data,
+            1,
+            &(if case == "conflict" { 19 } else { carrier }).to_ne_bytes(),
         );
+    }
+    let (l, r, md) = if arphrd == libc::ARPHRD_IPGRE {
+        (6, 7, 18)
+    } else {
+        (2, 3, 19)
+    };
+    attribute(&mut data, l, &local);
+    if case != "missing-remote" {
+        attribute(&mut data, r, &remote);
+    }
+    if case == "metadata" {
+        attribute(&mut data, md, &[]);
+    }
+    if case == "new-mode" {
+        attribute(&mut data, if l == 6 { 8 } else { 4 }, &[42]);
+    }
+    if case == "isatap" {
+        attribute(&mut data, 8, &1u16.to_be_bytes());
+    }
+    if case == "6rd" {
+        attribute(&mut data, 13, &24u16.to_ne_bytes());
+    }
+    let mut info = Vec::new();
+    attribute(&mut info, 1, kind);
+    attribute(&mut info, 2, &data);
+    attribute(&mut body, 18, &info);
+    body
+}
+
+#[test]
+fn fixed_tunnel_host_requires_unicast_endpoints_and_local_carrier() {
+    for shape in FIXED_TUNNELS {
+        for case in [
+            "ordinary",
+            "top-only",
+            "nested-only",
+            "address-length",
+            "multipoint",
+            "broadcast",
+            "metadata",
+            "missing-remote",
+            "multicast",
+            "wildcard",
+            "zero",
+            "self",
+            "missing-lower",
+            "conflict",
+            "foreign",
+        ] {
+            let link = decoded_link(&tunnel_body(shape, case));
+            let result = AuxLinkInfo::from_host_link(&link);
+            if matches!(case, "ordinary" | "top-only" | "nested-only") {
+                assert_eq!(result.unwrap(), ACTIVE);
+                assert_eq!(HostLower::from(&link).framing(), HostFraming::BareIp);
+                assert_eq!(link.host_carrier(), Some(11));
+                assert_eq!(
+                    link.parent,
+                    if case == "nested-only" {
+                        link.index
+                    } else {
+                        11
+                    },
+                    "physical IFLA_LINK"
+                );
+            } else {
+                assert!(result.is_err(), "{shape:?} {case}");
+            }
+            assert!(AuxLinkInfo::from_link(&link).is_err());
+        }
+        for attr in [
+            libc::IFLA_GSO_MAX_SIZE,
+            libc::IFLA_GRO_MAX_SIZE,
+            IFLA_GSO_IPV4_MAX_SIZE,
+            IFLA_GRO_IPV4_MAX_SIZE,
+        ] {
+            let mut body = tunnel_body(shape, "ordinary");
+            attribute(&mut body, attr, &65_537u32.to_ne_bytes());
+            assert!(
+                AuxLinkInfo::from_host_link(&decoded_link(&body)).is_err(),
+                "{shape:?} BIG TCP {attr}"
+            );
+        }
+    }
+    for case in ["isatap", "6rd"] {
+        assert!(
+            AuxLinkInfo::from_host_link(&decoded_link(&tunnel_body(FIXED_TUNNELS[2], case)))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn fixed_tunnel_host_overlap_and_in_place_identity_changes_retire() {
+    let name = interface_name(b"outer").unwrap();
+    for shape in FIXED_TUNNELS {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .push(libc::RTM_NEWLINK, &tunnel_body(shape, "ordinary"))
+            .unwrap();
+        let observed = ObservedAuxLink {
+            host: true,
+            host_lower: Some(HostLower::from(&snapshot.links[0])),
+            ..Default::default()
+        };
+        assert!(snapshot.check_host_overlap(7, &[]).is_err());
+        snapshot
+            .push(
+                libc::RTM_NEWLINK,
+                &link_body(11, 1500, true, libc::ARPHRD_ETHER, b"carrier\0"),
+            )
+            .unwrap();
+        snapshot.check_host_overlap(7, &[]).unwrap();
+        assert!(
+            snapshot
+                .check_host_overlap(7, &[interface_name(b"carrier").unwrap()])
+                .is_err()
+        );
+        for case in [
+            "ordinary",
+            "new-local",
+            "new-remote",
+            "new-lower",
+            "new-mode",
+        ] {
+            let event = capture_notification(libc::RTM_NEWLINK, &tunnel_body(shape, case));
+            let mut changes = Changes::default();
+            changes
+                .inspect(&event, name, Some(ACTIVE), None, observed.clone(), None)
+                .unwrap();
+            assert_eq!(changes.invalidated, case != "ordinary", "{shape:?} {case}");
+        }
     }
 }
 
@@ -760,7 +950,7 @@ fn host_mac_notice_rechecks_without_retiring_but_unregister_and_down_are_sticky(
                 name,
                 Some(previous),
                 None,
-                observed,
+                observed.clone(),
                 None,
             )
             .unwrap();
@@ -819,7 +1009,7 @@ fn host_private_tc_allows_delay_and_refuses_tag_writers() {
                 name,
                 Some(ACTIVE),
                 inner,
-                observed,
+                observed.clone(),
                 None,
             )
             .unwrap();

@@ -351,6 +351,8 @@ An external link is FD-owned. A return enters the original live interface at ing
 
 On an admitted [point-to-point PPP interface](../reference/global.md#xdp-host-endpoint), TCX sees IP before the PPP driver adds its protocol field. The private TUN keeps the outer MTU and returns bare IP to the original PPP interface at ingress. Its channel's carrier is not part of the visible link graph; it must not overlap physical or auxiliary capture. Redial that replaces the interface or changes its ifindex, administrative state or MTU retires the binding, without migrating TCP. Address-only changes do not retire it.
 
+RAWIP transmit framing is measured per skb, not inferred from the link address. Only an untagged Ethernet header with matching IP EtherType is accepted at offset 14. The private TUN receives the IP packet and reinjects bare IP on RAWIP and fixed point-to-point tunnels. Changing a tunnel's carrier, endpoints or mode retires its binding even if its ifindex stays the same. Reinjection is local IP ingress, not evidence that a return traversed the tunnel.
+
 Closed Host bindings retire in FIFO order. The head removes its gate and device map entries without holding either the capture registry or binding lock. An error keeps the original device pair and its budget; that realm cannot rebind until its rows have been swept.
 
 ### Physical capture and smoke

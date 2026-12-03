@@ -296,6 +296,8 @@ Host TCX egress 位于原路由选择与 POSTROUTING 之后。转发包和恰好
 
 在符合[准入条件的点对点 PPP 接口](../reference/global.md#xdp-host-endpoint)上，TCX 看到的是 PPP 驱动添加协议字段之前的 IP 包。私有 TUN 沿用外口 MTU，将裸 IP 回注原 PPP 接口的 ingress。链路图不包含 PPP 通道的承载设备，因此承载口不得与物理或辅助捕获重叠。重拨若重建接口或改变 ifindex、管理状态、MTU，旧绑定即退役，TCP 连接不迁移；仅更换地址不退役。
 
+RAWIP 的发送头按 skb 实测，不从链路地址推断。偏移为 14 时仅接受无 VLAN 标签且 EtherType 与 IP 协议相符的以太网头。私有 TUN 收到 IP 包，并将裸 IP 回注 RAWIP 或固定点对点隧道。即使 ifindex 不变，更换隧道承载口、端点或模式也会退役旧绑定。本机 IP 回注不证明回复经过隧道。
+
 已关闭的 Host 绑定依次退役。队首删除自己的 gate 和设备映射时，不占捕获注册表或绑定锁。删除失败会保留原设备对及其预算；该出口的旧归属清理完毕前不得重绑。
 
 ### 物理捕获与 smoke

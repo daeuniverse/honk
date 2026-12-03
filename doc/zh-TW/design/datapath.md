@@ -30,6 +30,8 @@ IPv4 與 IPv6 的原方向初始 TCP SYN 在相符連線已進入 `TIME_WAIT` �
 
 對[符合准入條件的點對點 PPP 介面](../reference/global.md#xdp-host-的-ppp-出口)，TCX 看到的是 PPP 驅動程式加入協定欄位之前的 IP 封包。私有 TUN 沿用外部介面的 MTU，將裸 IP 注入原 PPP 介面的 ingress。鏈路拓樸不包含 PPP 通道的承載裝置，故承載介面不得與實體或輔助擷取重疊。重新撥號若重建介面或變更 ifindex、管理狀態、MTU，舊繫結即退役，TCP 連線不移轉；只更換位址不會使繫結退役。
 
+RAWIP 的傳送標頭依每個 skb 實測，不從鏈路位址推斷。偏移為 14 時僅接受沒有 VLAN 標籤且 EtherType 與 IP 協定相符的乙太網路標頭。私有 TUN 收到 IP 封包，並將裸 IP 回注 RAWIP 或固定點對點隧道。即使 ifindex 未變，更換隧道承載介面、端點或模式也會撤銷舊繫結。本機 IP 回注不代表回覆曾穿越隧道。
+
 ## 網路名稱空間與 hook 架構
 
 需要代理的封包由 honk 重新導向到隔離的網路名稱空間，主機端不需要 TPROXY 規則：

@@ -506,3 +506,7 @@ XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 
 ### XDP Host 的 PPP 出口
 
 `pppoe0` 等 PPP 出口必須為 `ARPHRD_PPP`、kind `ppp`，設有 `POINTOPOINT` 而未設 `BROADCAST`，沒有硬體位址或獨立的父介面，MTU 為 1280–65535，且未啟用 BIG TCP。RTNL 不會揭露 PPP 通道的承載裝置：不得將底層實體介面、其 VLAN 或主介面同時納入實體或輔助擷取。刪除並重建介面，或變更 ifindex、管理狀態、MTU，會觸發重新繫結；只更換 IP 位址則不會。既有 TCP 連線不會移轉至新繫結。
+
+### XDP Host 的 RAWIP 與固定隧道出口
+
+`ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。MTU 必須為 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大 `l3_lan` 的准入範圍。

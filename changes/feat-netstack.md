@@ -75,3 +75,4 @@ Added
 - Compute the cumulative ACK RTT once per ACK instead of once per eligible TCP segment.
 - Relay authenticated Shadowsocks downlink slices directly to plain standalone TUN and legacy TC clients without a second relay download buffer.
 - Support point-to-point PPP interfaces such as `pppoe0` for XDP Host egress, including rebinding after redial.
+- Support RAWIP and fixed point-to-point IPIP, IPv6 tunnel, SIT and IPv4 GRE interfaces for XDP Host egress; tunnel endpoint or carrier changes retire the old binding.

@@ -1503,6 +1503,90 @@ struct Link {
     big_tcp: bool,
     has_hardware_address: bool,
     address_len: u16,
+    tunnel: Option<FixedTunnel>,
+}
+
+#[derive(Clone)]
+struct FixedTunnel {
+    carrier: u32,
+    remote: IpAddr,
+    // Keep the original mode, keys and endpoints; even an in-place changelink can retire a binding.
+    identity: Arc<[u8]>,
+}
+
+fn tunnel_kind(arphrd: u16) -> Option<&'static [u8]> {
+    Some(match arphrd {
+        libc::ARPHRD_TUNNEL => b"ipip",
+        libc::ARPHRD_TUNNEL6 => b"ip6tnl",
+        libc::ARPHRD_SIT => b"sit",
+        libc::ARPHRD_IPGRE => b"gre",
+        _ => return None,
+    })
+}
+
+fn fixed_tunnel(
+    link: &Link,
+    parent: Option<u32>,
+    address: Option<&[u8]>,
+    data: &[u8],
+) -> Option<FixedTunnel> {
+    let kind = tunnel_kind(link.arphrd)?;
+    if link.kind != Some(interface_name(kind).ok()?)
+        || link.foreign_parent
+        || link.loopback
+        || link.flags & (libc::IFF_POINTOPOINT | libc::IFF_BROADCAST) as u32
+            != libc::IFF_POINTOPOINT as u32
+    {
+        return None;
+    }
+    let family = if kind == b"ip6tnl" { 10 } else { 2 };
+    let (local_attr, remote_attr, metadata) = if kind == b"gre" {
+        (6, 7, 18)
+    } else {
+        (2, 3, 19)
+    };
+    let (mut lower, mut local, mut remote) = (None, None, None);
+    let mut seen = 0;
+    let mut fixed = true;
+    attributes(data, |n, v| {
+        unique_attribute(&mut seen, n)?;
+        match n {
+            1 => lower = Some(exact_u32(v)?),
+            n if n == local_attr => local = Some(v),
+            n if n == remote_attr => remote = Some(v),
+            n if n == metadata => fixed = false,
+            // Fixed SIT dumps include the default 2002::/16, relay 0/0 even without a 6rd configuration.
+            8 if kind == b"sit" => fixed &= v == [0, 0],
+            11 if kind == b"sit" => {
+                fixed &= v == Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0).octets()
+            }
+            12 if kind == b"sit" => fixed &= v == [0; 4],
+            13 if kind == b"sit" => fixed &= v == 16u16.to_ne_bytes(),
+            14 if kind == b"sit" => fixed &= v == [0; 2],
+            _ => (),
+        }
+        Ok(())
+    })
+    .ok()?;
+    let carrier = lower.or(parent)?;
+    let local = local?;
+    let remote = remote?;
+    if !fixed
+        || carrier == 0
+        || carrier == link.index
+        || parent.is_some_and(|p| p != carrier)
+        || Some(local) != address
+        || local == remote
+        || !unicast_source(family, local).ok()?
+        || !unicast_source(family, remote).ok()?
+    {
+        return None;
+    }
+    Some(FixedTunnel {
+        carrier,
+        remote: ip_address(family, remote).ok()?,
+        identity: Arc::from(data),
+    })
 }
 
 impl Link {
@@ -1764,8 +1848,10 @@ impl Snapshot {
                     big_tcp: false,
                     has_hardware_address: false,
                     address_len: 0,
+                    tunnel: None,
                 };
-                let mut parent = index;
+                let mut parent = None;
+                let mut tunnel_address = None;
                 let mut seen = 0;
                 let mut seen_offload = 0;
                 let mut info_data = None;
@@ -1789,11 +1875,12 @@ impl Snapshot {
                             link.has_hardware_address = !value.is_empty();
                         }
                         1 if arphrd == ARPHRD_RAWIP => link.address_len = value.len() as u16,
+                        1 if tunnel_kind(arphrd).is_some() => tunnel_address = Some(value),
                         31 => link.tx_queues = exact_u32(value)?,
                         32 => link.rx_queues = exact_u32(value)?,
                         3 => link.name = Some(netlink_name(value)?),
                         4 => link.mtu = Some(exact_u32(value)?),
-                        5 => parent = exact_u32(value)?,
+                        5 => parent = Some(exact_u32(value)?),
                         libc::IFLA_TXQLEN => link.tx_queue_len = Some(exact_u32(value)?),
                         libc::IFLA_LINK_NETNSID => {
                             exact_u32(value)?;
@@ -1809,7 +1896,7 @@ impl Snapshot {
                                     | libc::ARPHRD_ETHER
                                     | libc::ARPHRD_PPP
                                     | ARPHRD_RAWIP
-                            ) =>
+                            ) || tunnel_kind(arphrd).is_some() =>
                         {
                             unique_attribute(&mut seen_offload, kind - libc::IFLA_GSO_MAX_SIZE)?;
                             link.big_tcp |= exact_u32(value)? > LEGACY_OFFLOAD_MAX_SIZE;
@@ -1841,11 +1928,14 @@ impl Snapshot {
                     }
                     Ok(())
                 })?;
-                link.parent = parent;
+                link.parent = parent.unwrap_or(index);
                 if invalid_tun_info && link.kind == Some(interface_name(b"tun")?) {
                     return Err(malformed("invalid TUN link info attributes"));
                 }
                 if let Some(data) = info_data {
+                    if !invalid_tun_info {
+                        link.tunnel = fixed_tunnel(&link, parent, tunnel_address, data);
+                    }
                     if link.kind == Some(interface_name(b"vlan")?) {
                         let mut id = None;
                         let mut protocol = 0x8100;
