@@ -5,6 +5,8 @@ use thiserror::Error;
 
 #[derive(Error, Clone, Debug)]
 pub(crate) enum ConnectionError {
+    #[error(transparent)]
+    Quic(#[from] quiche::Error),
     #[error("TLS alert {0}")]
     TlsAlert(u8),
     #[error("QUIC application close {error_code:#x}: {reason:?}")]

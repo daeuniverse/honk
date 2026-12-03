@@ -1,0 +1,379 @@
+use super::{
+    super::{
+        config::{QuicCongestion, TransportOptions},
+        driver::{Admission, Driver},
+        handle::QuicConnection,
+        io::{DirectUdp, DriverIo, UdpFilter},
+        testutil::Peer,
+    },
+    peer::*,
+};
+use bytes::Bytes;
+use std::{
+    future::poll_fn,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+use tokio::io::AsyncReadExt;
+
+#[tokio::test]
+async fn loopback_streams_receipts_datagrams_and_drop_fin() {
+    bounded(async {
+        let mut echo = echo();
+        let mut offer = true;
+        let server = Server::new(move |c| {
+            if offer {
+                c.stream_send(1, b"from server", false).unwrap();
+                offer = false;
+            }
+            echo(c);
+        })
+        .await;
+        let conn = connect(server.addr, settings("udp", Default::default())).await;
+        assert!(conn.handshake_data().is_some());
+        assert_eq!(conn.remote_address(), server.addr);
+        assert!(conn.rtt() > Duration::ZERO);
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut chunks = [
+            Bytes::from_static(b"header:"),
+            Bytes::from_static(b"payload"),
+        ];
+        let write = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 7))
+            .await
+            .unwrap();
+        assert_eq!(write.bytes, 14);
+        assert!(chunks.iter().all(Bytes::is_empty));
+        assert_eq!(write.receipt.unwrap().await, Ok(true));
+        drop(send);
+        assert_eq!(recv.read_to_end(14).await.unwrap(), b"header:payload");
+        let mut uni = conn.open_uni().await.unwrap();
+        uni.write_all(b"unidirectional").await.unwrap();
+        uni.finish().unwrap();
+        assert_eq!(
+            conn.accept_uni()
+                .await
+                .unwrap()
+                .read_to_end(14)
+                .await
+                .unwrap(),
+            b"unidirectional"
+        );
+        let (mut response, mut request) = conn.accept_bi().await.unwrap();
+        let mut bytes = [0; 11];
+        request.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"from server");
+        response.write_all(b"response").await.unwrap();
+        response.finish().unwrap();
+        assert_eq!(request.read_to_end(8).await.unwrap(), b"response");
+        conn.send_datagram(Bytes::from_static(b"unordered"))
+            .await
+            .unwrap();
+        assert_eq!(conn.read_datagram().await.unwrap(), b"unordered"[..]);
+        assert!(conn.stats().udp.tx.datagrams > 3 && conn.stats().udp.rx.bytes > 1200);
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+        server.expect_close(0, b"shutdown").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gso_refusal_delivers_original_ciphertext_and_confirms_receipt() {
+    bounded(async {
+        for errno in [libc::EMSGSIZE, libc::EINVAL, libc::EIO, libc::EOPNOTSUPP] {
+            let server = Server::new(echo()).await;
+            let mut cfg = settings(
+                "gso",
+                TransportOptions {
+                    congestion: QuicCongestion::Bbr,
+                    max_udp_payload_size: 1400,
+                    disable_pmtud: true,
+                    ..Default::default()
+                },
+            );
+            let c = Arc::get_mut(&mut cfg).unwrap();
+            c.gso_enabled = true;
+            c.wire.set_initial_rtt(Duration::from_millis(2));
+            let io = direct(None);
+            let inject = io.gso_error.clone();
+            let conn = QuicConnection::connect_direct(io, server.addr, cfg, None, None)
+                .await
+                .unwrap();
+            inject.store(errno, SeqCst);
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let data = Bytes::from((0..32000).map(|n| (n % 251) as u8).collect::<Vec<_>>());
+            let mut chunks = [data.clone()];
+            while !chunks[0].is_empty() {
+                let w = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
+                    .await
+                    .unwrap();
+                assert_eq!(w.receipt.unwrap().await, Ok(true), "GSO errno {errno}");
+            }
+            drop(send);
+            assert_eq!(recv.read_to_end(data.len()).await.unwrap(), data);
+            assert_eq!(inject.load(SeqCst), 0, "test did not reach UDP_SEGMENT");
+            assert!(!conn.shared().core.lock().gso_enabled);
+            assert!(conn.shutdown(Duration::from_secs(1)).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn brutal_full_duplex_drains_downstream_while_upload_is_saturated() {
+    bounded(async {
+        const UP: usize = 384 * 1024;
+        const DOWN: usize = 96 * 1024;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let received = seen.clone();
+        let mut sent = 0;
+        let server = Server::new(move |c| {
+            let mut buf = [0; 8192];
+            while let Ok((n, fin)) = c.stream_recv(0, &mut buf) {
+                assert!(buf[..n].iter().all(|b| *b == 19));
+                received.fetch_add(n, SeqCst);
+                if fin {
+                    break;
+                }
+            }
+            if sent < DOWN && received.load(SeqCst) > 0 {
+                while sent < DOWN {
+                    let n = (DOWN - sent).min(8192);
+                    match c.stream_send(3, &[27; 8192][..n], sent + n == DOWN) {
+                        Ok(k) => sent += k,
+                        Err(quiche::Error::Done) => break,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+            if received.load(SeqCst) == UP && c.stream_capacity(0).is_ok() {
+                let _ = c.stream_send(0, b"done", true);
+            }
+        })
+        .await;
+        let conn = connect(
+            server.addr,
+            settings(
+                "brutal-driver",
+                TransportOptions {
+                    congestion: QuicCongestion::Brutal(5_000_000),
+                    stream_window: 4096,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await;
+        let (mut send, mut ack) = conn.open_bi().await.unwrap();
+        tokio::join!(
+            async {
+                send.write_all(&vec![19; UP]).await.unwrap();
+                send.finish().unwrap();
+                assert_eq!(ack.read_to_end(4).await.unwrap(), b"done");
+            },
+            async {
+                let down = conn
+                    .accept_uni()
+                    .await
+                    .unwrap()
+                    .read_to_end(DOWN)
+                    .await
+                    .unwrap();
+                assert_eq!(down, vec![27; DOWN]);
+                assert!(
+                    (1..UP).contains(&seen.load(SeqCst)),
+                    "downstream starved until all upstream bytes reached peer"
+                );
+            }
+        );
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
+// Fixed-salt Salamander wire vector: BLAKE2b-256(b"loopback-psk12345678").
+const MASK: [u8; 32] = [
+    70, 225, 223, 111, 46, 118, 94, 139, 34, 219, 116, 204, 2, 198, 81, 13, 232, 71, 179, 152, 124,
+    219, 69, 42, 148, 0, 247, 110, 24, 196, 110, 183,
+];
+struct Filter {
+    hop: Option<(u16, u16)>,
+    opened: Arc<AtomicUsize>,
+}
+impl UdpFilter for Filter {
+    fn encode(
+        &mut self,
+        mut to: SocketAddr,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> io::Result<SocketAddr> {
+        if let Some((base, hop)) = self.hop {
+            assert_eq!(to.port(), base);
+            to.set_port(hop);
+        }
+        out.extend_from_slice(b"12345678");
+        out.extend(data.iter().enumerate().map(|(i, b)| b ^ MASK[i % 32]));
+        Ok(to)
+    }
+    fn decode(&mut self, mut from: SocketAddr, wire: &mut [u8]) -> Option<(SocketAddr, usize)> {
+        if let Some((base, hop)) = self.hop {
+            assert_eq!(from.port(), hop);
+            from.set_port(base);
+        }
+        assert!(wire.starts_with(b"12345678"));
+        let n = wire.len() - 8;
+        for i in 0..n {
+            wire[i] = wire[8 + i] ^ MASK[i % 32];
+        }
+        if self.opened.fetch_add(1, SeqCst) == 0 {
+            assert_ne!(
+                wire[0] & 0x80,
+                0,
+                "decoded first packet is not a QUIC long header"
+            );
+        }
+        Some((from, n))
+    }
+}
+#[tokio::test]
+async fn salamander_wire_uses_hop_port_and_restores_base_peer() {
+    bounded(async {
+        let inbound = Arc::<AtomicUsize>::default();
+        let outbound = Arc::<AtomicUsize>::default();
+        let server = Server::with(
+            Peer::new(),
+            Some(Box::new(Filter {
+                hop: None,
+                opened: outbound.clone(),
+            })),
+            echo(),
+        )
+        .await;
+        let unused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let base = unused.local_addr().unwrap();
+        let sock = direct(Some(Box::new(Filter {
+            hop: Some((base.port(), server.addr.port())),
+            opened: inbound.clone(),
+        })));
+        let mut cfg = settings("filter", Default::default());
+        Arc::get_mut(&mut cfg).unwrap().gso_enabled = true;
+        let conn = QuicConnection::connect_direct(sock, base, cfg, None, None)
+            .await
+            .unwrap();
+        assert!(!conn.shared().core.lock().gso_enabled);
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"filtered echo").await.unwrap();
+        drop(send);
+        assert_eq!(recv.read_to_end(32).await.unwrap(), b"filtered echo");
+        assert!(inbound.load(SeqCst) > 1 && outbound.load(SeqCst) > 1);
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn socket_closed_before_admission_on_normal_exit_and_abort() {
+    bounded(async {
+        for abort in [false, true] {
+            let server = Server::new(echo()).await;
+            let (socket, token) = crate::util::marked_udp_socket_with_mark(
+                "127.0.0.1:0".parse().unwrap(),
+                Some(server.addr.ip()),
+                0,
+            )
+            .await
+            .unwrap();
+            let addr = socket.local_addr().unwrap();
+            assert_eq!(
+                std::net::UdpSocket::bind(addr).unwrap_err().kind(),
+                io::ErrorKind::AddrInUse
+            );
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let lease = Admission {
+                token: Some(token),
+                on_release: Some(Box::new(move || {
+                    let _ = tx.send(std::net::UdpSocket::bind(addr).map(drop));
+                })),
+            };
+            let driver = Driver::new(
+                DriverIo::Direct(DirectUdp::new(socket, None).unwrap()),
+                server.addr,
+                settings("drop-order", Default::default()),
+                lease,
+            )
+            .unwrap();
+            let shared = driver.shared();
+            let task = driver.start(None).unwrap();
+            shared.handshake().await.unwrap();
+            if abort {
+                task.abort();
+            } else {
+                shared.close(0, b"finished");
+            }
+            assert!(task.join().await);
+            rx.await
+                .unwrap()
+                .expect("socket still bound at admission release");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_an_unpublished_handshake_releases_the_socket() {
+    bounded(async {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = direct(None);
+        let local = socket.local;
+        let (released, done) = tokio::sync::oneshot::channel();
+        let driver = Driver::new(
+            DriverIo::Direct(socket),
+            silent.local_addr().unwrap(),
+            settings("cancel-handshake", Default::default()),
+            Admission {
+                token: None,
+                on_release: Some(Box::new(move || {
+                    let _ = released.send(std::net::UdpSocket::bind(local).map(drop));
+                })),
+            },
+        )
+        .unwrap();
+        {
+            let mut wire = [0; 1500];
+            let connect = QuicConnection::connect(driver, None);
+            tokio::select! {
+                _ = connect => panic!("silent peer completed handshake"),
+                r = silent.recv_from(&mut wire) => assert!(r.unwrap().0 >= 1200),
+            }
+        }
+        done.await.unwrap().unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dropping_unfinished_reader_stops_only_its_peer_stream() {
+    bounded(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut started = false;
+        let server = Server::new(move |c| {
+            if !started {
+                c.stream_send(3, b"partial", false).unwrap();
+                started = true;
+            }
+            if let Err(quiche::Error::StreamStopped(code)) = c.stream_capacity(3) {
+                let _ = tx.send(code);
+            }
+        })
+        .await;
+        let conn = connect(server.addr, settings("reader-drop", Default::default())).await;
+        drop(conn.accept_uni().await.unwrap());
+        assert_eq!(rx.recv().await, Some(0));
+        assert!(conn.close_reason().is_none());
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}

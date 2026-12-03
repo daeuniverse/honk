@@ -23,7 +23,11 @@ use super::{
 };
 
 mod chacha;
+mod direct;
+mod http3;
 mod pacing;
+mod packet;
+mod peer;
 mod tls;
 
 struct Count(AtomicUsize);

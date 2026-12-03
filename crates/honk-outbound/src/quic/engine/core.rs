@@ -21,8 +21,9 @@ pub(crate) struct QuicConnCore {
     pub(super) conn: quiche::Connection<BytesBufFactory>,
     pub(super) config: Arc<QuicClientConfig>,
     pub h3: Option<quiche::h3::Connection>,
+    pub(super) requests: super::h3::Requests,
     pub(super) gso_enabled: bool,
-    next_local: [u64; 2],
+    pub(super) next_local: [u64; 2],
     next_peer: [u64; 2],
     peer_limit: [u64; 2],
     pub receipts: SendReceipts,
@@ -58,6 +59,10 @@ impl Waiters {
 
     pub(crate) fn forget_stream(&mut self, id: u64) {
         self.read.remove(&id);
+        self.forget_writer(id);
+    }
+
+    pub(super) fn forget_writer(&mut self, id: u64) {
         self.write.remove(&id);
         self.stopped.remove(&id);
     }
@@ -69,6 +74,7 @@ pub(crate) struct CoreEvents {
     ticket: Option<TicketUpdate>,
     wakes: Vec<Waker>,
     receipts: ReceiptNotifications,
+    h3: super::h3::Deliveries,
 }
 
 impl CoreEvents {
@@ -77,6 +83,7 @@ impl CoreEvents {
             update.apply();
         }
         self.receipts.notify();
+        self.h3.notify();
         for waker in self.wakes {
             waker.wake();
         }
@@ -137,6 +144,7 @@ impl QuicConnCore {
             config,
             offered_ticket,
             h3: None,
+            requests: Default::default(),
             receipts: Default::default(),
             waiters: Default::default(),
             terminal: None,
@@ -260,6 +268,19 @@ impl QuicConnCore {
 
     pub(crate) fn timeout(&self) -> Option<Instant> {
         self.conn.timeout_instant()
+    }
+
+    pub(super) fn write_stream(&mut self, id: u64, buf: &[u8]) -> Poll<Result<usize, StreamError>> {
+        if let Some(e) = &self.terminal {
+            return Poll::Ready(Err(e.clone().into()));
+        }
+        if let Some(e) = self.waiters.stopped.remove(&id) {
+            return Poll::Ready(Err(e));
+        }
+        match self.conn.stream_send(id, buf, false) {
+            Err(quiche::Error::Done) => Poll::Pending,
+            r => Poll::Ready(r.map_err(StreamError::from_quiche)),
+        }
     }
 
     pub(crate) fn write_stream_chunks(
@@ -536,7 +557,8 @@ impl QuicConnCore {
                 events.wakes.append(list);
             }
         }
-        if done {
+        if let Some(reason) = &self.terminal {
+            events.h3 = self.requests.closed(reason);
             events.receipts = self.receipts.fail_all_receipts();
         }
         events
