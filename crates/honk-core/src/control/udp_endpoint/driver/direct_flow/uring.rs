@@ -26,9 +26,23 @@ impl DirectUdpFlow {
         self.collect(monotonic_nanos())
     }
 
+    fn record_late_send(&mut self, sent: usize) {
+        let mut bytes = 0;
+        for packet in self.tx.drain(..sent) {
+            accepted_send(&self.context.endpoint, packet.data.len());
+            bytes += packet.data.len() as u64;
+        }
+        self.context.endpoint.tracker_upload(bytes);
+        self.context.outbound_tracker.add_bytes(bytes, 0);
+    }
+
     pub(in crate::control::udp_endpoint) fn settle_closing(&mut self, n: &mut Native, t: &Turn) {
         if let Some((offered, Ok(sent))) = n.collect(&self.socket, &mut self.tx) {
-            self.confirm(sent, offered, t);
+            if n.entry(&self.socket).finished {
+                self.record_late_send(sent);
+            } else {
+                self.confirm(sent, offered, t);
+            }
         }
     }
 

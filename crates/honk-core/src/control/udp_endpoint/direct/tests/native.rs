@@ -380,3 +380,71 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
         f.close(vec![a]).await;
     }
 }
+
+#[tokio::test]
+async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() {
+    let mut f = Fixture::new().await;
+    let permits = f.pool.global_payload_bytes.available_permits();
+    let mut a = f.start(41000).await;
+    let due = f.submit_before_timeout(&a.socket, false);
+    let mut b = [0; 16];
+    let (n, _) = f.peer.recv_from(&mut b).unwrap();
+    assert_eq!(&b[..n], FIRST);
+    let q = a.socket.watch.queue.clone();
+    let i = a.socket.watch.signal.index;
+    let place = f.place();
+    assert!(place.with(|n| n.retain(i)));
+    let end = Instant::now() + Duration::from_secs(2);
+    place.with(|n| {
+        while !n.send_drained(&a.socket) {
+            assert!(Instant::now() < end);
+            n.flush(None, Instant::now(), &mut None);
+            n.harvest(&q);
+        }
+    });
+    let mut flow = {
+        let mut table = q.table.lock();
+        table.ready.retain(|slot| *slot != i);
+        table.slots[i].queued = false;
+        table.slots[i].flow.take().unwrap()
+    };
+    a.endpoint.expire_for_test();
+    let nat = a.endpoint.expires_at.load(Ordering::Relaxed);
+    let tracker = f
+        .stats
+        .outbound_tracker("direct", crate::stats::OutboundKind::Node);
+    let turn = Turn {
+        now: due,
+        ns: monotonic_nanos(),
+        packets: 0,
+        bytes: 0,
+    };
+    {
+        let mut ack = std::pin::pin!(a.handle.wait_first_ack());
+        let state = flow.as_mut().borrow_mut();
+        let deadline = state.deadline();
+        assert!(futures::poll!(&mut ack).is_pending());
+        assert!(f.pool.global_payload_bytes.available_permits() < permits);
+        for _ in 0..2 {
+            place.with(|n| state.settle_closing(n, &turn));
+            assert_eq!(
+                a.endpoint.byte_counters().0.load(Ordering::Relaxed),
+                FIRST.len() as u64
+            );
+            assert_eq!(tracker.tx_bytes.load(Ordering::Relaxed), FIRST.len() as u64);
+            assert_eq!(
+                a.endpoint.expires_at.load(Ordering::Relaxed),
+                nat,
+                "late receipt refreshed NAT"
+            );
+            assert_eq!(state.deadline(), deadline);
+            assert!(!q.table.lock().slots[i].queued);
+            assert!(futures::poll!(&mut ack).is_pending());
+            assert_eq!(f.pool.global_payload_bytes.available_permits(), permits);
+        }
+    }
+    q.table.lock().slots[i].flow = Some(flow);
+    a.socket.wake();
+    drop(q);
+    f.close(vec![a]).await;
+}
