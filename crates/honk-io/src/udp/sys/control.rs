@@ -29,6 +29,7 @@ fn append<const N: usize, T: Copy>(
     unsafe {
         let space = libc::CMSG_SPACE(size_of::<T>() as _) as usize;
         let record = &mut control.bytes[*used..*used + space];
+        record.fill(0);
         let h = record.as_mut_ptr().cast::<libc::cmsghdr>();
         (*h).cmsg_level = level;
         (*h).cmsg_type = kind;
@@ -211,6 +212,25 @@ pub(in crate::udp) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_ecn_and_segment_records_match_fresh_control_bytes() {
+        let peer = std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, 9));
+        let mut meta = UdpTxMeta::new(peer.into());
+        meta.ecn = Some(3);
+        let encode_both = |control: &mut Control<FULL_CONTROL>| {
+            let mut used = encode(&meta, control).unwrap();
+            segment(control, &mut used, 1200);
+            used
+        };
+        let mut fresh = Control::default();
+        let mut reused = Control::default();
+        reused.bytes.fill(0xaa);
+        let n = encode_both(&mut fresh);
+        assert_eq!(encode_both(&mut reused), n);
+        assert_eq!(reused.bytes[..n], fresh.bytes[..n]);
+        assert!(reused.bytes[n..].iter().all(|&b| b == 0xaa));
+    }
 
     fn record(data: &[u8]) -> Vec<u8> {
         let mut c = Control::<32>::default();
