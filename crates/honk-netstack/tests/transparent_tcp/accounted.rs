@@ -67,6 +67,24 @@ fn metadata_capacity_of_independent_stacks_uses_one_ceiling_and_refunds_on_drop(
 }
 
 #[test]
+fn two_large_tcp_limits_share_a_small_idle_budget() {
+    let now = Instant::now();
+    let budget = MemoryBudget::new(16 << 20);
+    let mut cfg = config(&budget);
+    cfg.memory_limit = 48 << 20;
+    let a = Stack::new_accounted(cfg.clone(), now, 8).unwrap();
+    let b = Stack::new_accounted(cfg.clone(), now, 8).unwrap();
+    assert_eq!(budget.used(), a.overhead_reserved() + b.overhead_reserved());
+    cfg.memory_limit = usize::MAX;
+    assert!(matches!(
+        Stack::new_accounted(cfg, now, 8),
+        Err(ConstructionError::Overflow)
+    ));
+    drop((a, b));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
 fn slab_capacity_is_shared_by_udp_and_tcp_and_free_slots_are_reused() {
     let now = Instant::now();
     let budget = MemoryBudget::new(8 * 1024 * 1024);

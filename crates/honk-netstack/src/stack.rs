@@ -606,7 +606,7 @@ impl Stack {
                 )?
             })?
             .checked_add(crate::udp_t::UdpTx::overhead_bound(usize::from(mtu))?)?
-            .checked_add(Pool::overhead_bound(cfg.memory_limit)?)?
+            .checked_add(Pool::overhead_bound(cfg.memory_limit, cfg.chunk())?)?
             .checked_add(prefixes)
             .filter(|&bytes| bytes <= isize::MAX as usize)
     }

@@ -153,8 +153,13 @@ impl Pool {
         }
     }
 
-    pub fn overhead_bound(memory_limit: usize) -> Option<usize> {
-        crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(memory_limit)
+    pub fn overhead_bound(memory_limit: usize, chunk: usize) -> Option<usize> {
+        if memory_limit > isize::MAX as usize || chunk == 0 {
+            return None;
+        }
+        let cache_chunks = FREE_CACHE.min(memory_limit / chunk);
+        let cache_bytes = cache_chunks.checked_mul(chunk)?;
+        crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(cache_bytes)
     }
 
     /// Chunk size for every chunk this pool hands out; call before the first allocation.
@@ -951,12 +956,15 @@ mod tests {
 
     #[test]
     fn accounted_pool_funds_free_cache_storage() {
-        let memory_limit = 8 * 1024 * 1024;
-        let cache_peak = 3 * 256 * std::mem::size_of::<Chunk>();
-        assert_eq!(
-            Pool::overhead_bound(memory_limit),
-            Some(memory_limit + cache_peak)
-        );
+        let cache_peak = 3 * FREE_CACHE * size_of::<Chunk>();
+        let bound = |limit| Pool::overhead_bound(limit, TRANSPARENT_CHUNK);
+        for limit in [8 << 20, 48 << 20] {
+            assert_eq!(bound(limit), Some((1 << 20) + cache_peak));
+        }
+        assert_eq!(bound(512 << 10), Some((512 << 10) + cache_peak));
+        assert_eq!(bound(10 << 10), Some((8 << 10) + cache_peak));
+        assert_eq!(bound(usize::MAX), None);
+        assert_eq!(Pool::overhead_bound(0, 0), None);
     }
 
     #[test]
