@@ -66,25 +66,6 @@ impl QuicConnCore {
         batch.commit_prefix(&mut self.receipts, count, confirmed)
     }
 
-    pub(crate) fn pack_control_only_at(
-        &mut self,
-        out: &mut [u8],
-        now: Instant,
-    ) -> quiche::Result<Option<(usize, SendInfo)>> {
-        match self.conn.send_on_path_with_meta_at(
-            out,
-            None,
-            None,
-            now,
-            SendMode::ControlOnly,
-            |_, _| {},
-        ) {
-            Ok(packet) => Ok(Some(packet)),
-            Err(quiche::Error::Done) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
     /// `batch` retains the original ciphertext, path, timestamp and ranges through a short submit.
     pub(crate) fn pack_tx_batch_at(
         &mut self,
@@ -112,7 +93,10 @@ impl QuicConnCore {
         for _ in 0..limit {
             let release = self.conn.get_next_release_time();
             let urgent = self.conn.has_urgent_send();
-            let blocked_until = release.and_then(|r| r.time(now)).filter(|_| !urgent);
+            let blocked_until = release
+                .filter(|r| !r.can_burst())
+                .and_then(|r| r.time(now))
+                .filter(|_| !urgent);
             if let Some(t) = blocked_until {
                 deadline = Some(t);
             }
@@ -123,7 +107,9 @@ impl QuicConnCore {
             };
             let first = batch.segs.first();
             if first.is_some()
-                && (mode == SendMode::ControlOnly || !release.is_some_and(|r| r.can_burst()))
+                && (mode == SendMode::ControlOnly
+                    || !release.is_some_and(|r| r.can_burst())
+                        && self.conn.gcongestion_enabled() != Some(false))
             {
                 break;
             }
@@ -159,19 +145,15 @@ impl QuicConnCore {
                     return Err(err);
                 }
             };
-            let at = info.at;
             batch.slab.truncate(offset + len);
             batch.segs.push(FlatSegMeta {
                 bytes: offset..offset + len,
-                info,
+                // quiche's post-charge timestamp describes the next release, not this packet.
+                info: SendInfo { at: now, ..info },
                 stream_ranges: start..batch.ranges.len(),
             });
             if self.gso_enabled && batch.segs.len() > 1 {
                 batch.gso_stride = Some(stride as u16);
-            }
-            if at > now {
-                deadline = Some(at);
-                break;
             }
             if mode == SendMode::ControlOnly
                 || self.gso_enabled && (len < path_mtu || batch.segs.len() > 1 && len < stride)
@@ -181,7 +163,12 @@ impl QuicConnCore {
         }
         Ok(deadline.or_else(|| {
             (!self.conn.has_urgent_send())
-                .then(|| self.conn.get_next_release_time()?.time(now))
+                .then(|| {
+                    self.conn
+                        .get_next_release_time()
+                        .filter(|r| !r.can_burst())?
+                        .time(now)
+                })
                 .flatten()
         }))
     }

@@ -82,6 +82,66 @@ async fn loopback_streams_receipts_datagrams_and_drop_fin() {
     .await;
 }
 
+#[test]
+fn legacy_cc_batches_plain_udp_and_stops_gso_at_the_short_tail() {
+    for congestion in [QuicCongestion::Cubic, QuicCongestion::NewReno] {
+        for gso in [false, true] {
+            let mut cfg = settings(
+                "legacy-batch",
+                TransportOptions {
+                    congestion,
+                    disable_pmtud: true,
+                    ..Default::default()
+                },
+            );
+            Arc::get_mut(&mut cfg).unwrap().gso_enabled = gso;
+            let mut p = Pipe::new(&cfg, &mut Peer::new());
+            p.handshake().unwrap();
+            p.turn();
+            let mtu = p.client.conn.max_send_udp_payload_size();
+            let data = vec![7; 2 * mtu + 100];
+            assert_eq!(p.client.conn.stream_send(0, &data, true), Ok(data.len()));
+            assert_eq!(p.client.conn.stream_send(4, b"next", true), Ok(4));
+            p.client.conn.stream_priority(0, 0, false).unwrap();
+            p.client.conn.stream_priority(4, 1, false).unwrap();
+
+            let mut batch = TxBatch::default();
+            p.client.pack_tx_batch_at(&mut batch, p.now, 64).unwrap();
+            let count = batch.segs.len();
+            assert_eq!(count, if gso { 3 } else { 4 });
+            assert!(batch.slab.len() <= p.client.conn.send_quantum());
+            assert_eq!(batch.gso_stride, gso.then_some(mtu as u16));
+            assert!(batch.segs[..2].iter().all(|seg| seg.bytes.len() == mtu));
+            assert!(batch.segs[2].bytes.len() < mtu);
+            p.batch = batch;
+            p.deliver_to_server();
+            let mut buf = vec![0; data.len()];
+            assert_eq!(p.server.stream_recv(0, &mut buf), Ok((data.len(), true)));
+            assert_eq!(buf, data);
+            assert_eq!(p.server.stream_recv(4, &mut buf), Ok((4, true)));
+            assert_eq!(&buf[..4], b"next");
+
+            let quantum = p.client.conn.send_quantum();
+            let bulk = vec![3; quantum + 2 * mtu];
+            let mut accepted = 0;
+            for _ in 0..8 {
+                p.turn();
+                match p.client.conn.stream_send(8, &bulk, false) {
+                    Ok(n) => accepted = n,
+                    Err(quiche::Error::Done) => continue,
+                    Err(e) => panic!("bulk stream: {e}"),
+                }
+                if accepted == bulk.len() {
+                    break;
+                }
+            }
+            assert_eq!(accepted, bulk.len(), "cwnd must exceed one quantum");
+            p.client.pack_tx_batch_at(&mut p.batch, p.now, 64).unwrap();
+            assert_eq!(p.batch.slab.len(), quantum / mtu * mtu);
+        }
+    }
+}
+
 #[tokio::test]
 async fn gso_refusal_delivers_original_ciphertext_and_confirms_receipt() {
     bounded(async {

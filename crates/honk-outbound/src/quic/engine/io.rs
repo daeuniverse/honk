@@ -515,7 +515,6 @@ impl DriverIo {
     pub(super) async fn transmit(&self, shared: &Shared) -> io::Result<()> {
         let mut state = TxState::new(shared.core.lock().gso_enabled);
         let mut batch = TxBatch::default();
-        let mut control = TxBatch::default();
         // A framed carrier admits one packet asynchronously: never queue another encrypted send behind it.
         let limit = if matches!(self, Self::Packet(_)) {
             1
@@ -524,62 +523,38 @@ impl DriverIo {
         };
         loop {
             let now = Instant::now();
-            let (deadline, events, bypass, terminal, closing) = {
+            let (deadline, events, terminal, closing) = {
                 let mut core = shared.core.lock();
                 let (deadline, closing) =
                     prepare_batch(&mut core, &mut batch, now, limit).map_err(io::Error::other)?;
-                let mut bypass = false;
-                if batch
-                    .segs
-                    .get(batch.next_seg_idx)
-                    .is_some_and(|s| s.info.at > now)
-                {
-                    let mtu = usize::from(core.config.max_udp_payload_size)
-                        .max(core.conn.max_send_udp_payload_size());
-                    control.slab.resize(mtu, 0);
-                    if let Some((n, info)) = core
-                        .pack_control_only_at(&mut control.slab, now)
-                        .map_err(io::Error::other)?
-                    {
-                        control.segs.clear();
-                        control.next_seg_idx = 0;
-                        control.segs.push(super::tx::FlatSegMeta {
-                            bytes: 0..n,
-                            info,
-                            stream_ranges: 0..0,
-                        });
-                        bypass = true;
-                    }
-                }
                 let events = core.collect_events();
-                (deadline, events, bypass, stopping(&core), closing)
+                (deadline, events, stopping(&core), closing)
             };
             if events.more_writable {
                 shared.tx_wake.notify_one();
             }
             events.notify();
-            let current = if bypass { &mut control } else { &mut batch };
-            let n = current.ready_prefix(now).len();
+            let n = batch.ready_prefix(now).len();
             if n != 0 {
                 match self {
-                    Self::Direct(io) => io.send(shared, current, &mut state, n, closing).await?,
+                    Self::Direct(io) => io.send(shared, &mut batch, &mut state, n, closing).await?,
                     Self::Packet(io) => {
                         for _ in 0..n {
                             // Once the carrier owns a frame, let its write finish.
                             if !can_submit(&shared.core.lock(), closing) {
                                 break;
                             }
-                            let seg = &current.segs[current.next_seg_idx];
+                            let seg = &batch.segs[batch.next_seg_idx];
                             if seg.info.to != shared.remote {
                                 return Err(io::ErrorKind::InvalidInput.into());
                             }
                             let len = seg.bytes.len();
                             let accepted = io
-                                .send(&current.slab[seg.bytes.clone()], &mut state.first)
+                                .send(&batch.slab[seg.bytes.clone()], &mut state.first)
                                 .await?;
                             // Carrier acceptance is not local UDP submission proof.
                             let notifications = shared.core.lock().submitted(
-                                current,
+                                &mut batch,
                                 1,
                                 false,
                                 if accepted { len } else { 0 },
