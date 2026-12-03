@@ -16,6 +16,47 @@ fn path() -> ReturnPath {
     }
 }
 
+#[tokio::test]
+async fn failed_application_waker_preserves_actual_output_and_budget() {
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Wake, Waker};
+    let name = "xdp::tests::retention::failed_application_waker_preserves_actual_output_and_budget";
+    if crate::test_support::run_exact_in_child("HONK_XDP_FAILED_CUSTODY_CHILD", name) {
+        return;
+    }
+    struct App(AtomicUsize);
+    impl Wake for App {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            panic!("app wake");
+        }
+    }
+    let (endpoints, _supervisor, out_scope, budget, _slots) = fixture().await;
+    let client = "192.0.2.10:41000".parse().unwrap();
+    let remote = "198.51.100.1:53".parse().unwrap();
+    out_scope
+        .datagram_sender(remote)
+        .send_to(b"outstanding", client)
+        .await
+        .unwrap();
+    let output = out_scope.next_output().await.unwrap();
+    let (_scope, _owner, mut driver, _sender) =
+        PacketScope::udp_reply_fixture(client, remote, path(), honk_netstack::TxCaps::NONE);
+    let app = Arc::new(App(AtomicUsize::new(0)));
+    driver.begin_local_turn(
+        &Context::from_waker(&Waker::from(app.clone())),
+        Instant::now(),
+    );
+    let charge = budget.reserve(1024).unwrap();
+    let held = budget.used();
+    retain_on_failure((driver, output, charge), |(driver, _, _)| {
+        driver.fail_local_applications()
+    });
+    assert_eq!(app.0.load(Ordering::SeqCst), 1);
+    assert_eq!(budget.used(), held);
+    assert!(endpoints.retains_source(out_scope.scope(), client.ip()));
+}
+
 fn fixture_parts() -> (
     PacketScope,
     PacketOwner,

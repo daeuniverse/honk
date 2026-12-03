@@ -242,6 +242,11 @@ impl DirectReactor {
         }
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::control) fn udp_for_test(&mut self) -> &mut DirectUdpReactor {
+        self.udp.as_mut().expect("bound Direct UDP reactor")
+    }
+
     pub(crate) fn service_udp(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         self.udp.as_mut().is_some_and(|udp| udp.service(cx, now))
     }

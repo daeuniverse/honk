@@ -916,6 +916,18 @@ impl PacketDriver {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(in crate::control) fn direct_udp_for_test(
+        &mut self,
+    ) -> &mut crate::control::udp_endpoint::direct::DirectUdpReactor {
+        self.local
+            .as_mut()
+            .expect("local packet driver")
+            .direct
+            .udp_for_test()
+    }
+
     pub(crate) fn direct_socket_ready(&mut self, token: u64, events: u32) {
         if let Some(owner) = &mut self.local {
             owner.direct.socket_ready(token, events);

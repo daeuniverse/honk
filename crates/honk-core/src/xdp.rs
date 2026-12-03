@@ -785,18 +785,25 @@ impl Drop for Runtime {
             device.vlan_offload.abandon();
             device.attachment.take();
         }
-        fail_local_applications(&mut self.realms);
-        self.endpoints.close();
-        if std::thread::panicking() {
-            std::mem::forget((
+        if !std::thread::panicking() {
+            fail_local_applications(&mut self.realms);
+            self.endpoints.close();
+            return;
+        }
+        retain_on_failure(
+            (
                 std::mem::take(&mut self.devices),
                 std::mem::take(&mut self.realms),
                 std::mem::take(&mut self.secondaries),
                 self._memory.take(),
                 self.endpoints.clone(),
                 Arc::clone(&self.workers),
-            ));
-        }
+            ),
+            |(_, realms, _, _, endpoints, _)| {
+                fail_local_applications(realms);
+                endpoints.close();
+            },
+        );
     }
 }
 

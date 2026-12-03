@@ -10,6 +10,13 @@ pub(super) fn fail_local_applications(realms: &mut [Realm]) {
     }
 }
 
+pub(super) fn retain_on_failure<T>(owner: T, notify: impl FnOnce(&mut T)) {
+    let mut owner = std::mem::ManuallyDrop::new(owner);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(&mut owner))).is_err() {
+        tracing::error!("XDP failure notification panicked; retaining original owners");
+    }
+}
+
 pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option<&mut Retained>]) {
     let mut outputs: [Option<&mut OutputOwner>; 64] = std::array::from_fn(|_| None);
     let mut count = 0;

@@ -92,16 +92,16 @@ impl UdpReplySocketFactory for Reply {
     }
 }
 
-struct Device {
+pub(super) struct Device {
     epoll: Option<WorkerEpoll>,
     index: usize,
-    drivers: Vec<PacketDriver>,
-    scopes: Vec<PacketScope>,
+    pub(super) drivers: Vec<PacketDriver>,
+    pub(super) scopes: Vec<PacketScope>,
     owners: Vec<PacketOwner>,
 }
 
 impl Device {
-    fn new(
+    pub(super) fn new(
         queues: usize,
         client: SocketAddr,
         dst: SocketAddr,
@@ -223,7 +223,7 @@ impl Device {
         .expect("bound device turn must make progress");
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         for scope in &self.scopes {
             scope.shutdown(true);
         }

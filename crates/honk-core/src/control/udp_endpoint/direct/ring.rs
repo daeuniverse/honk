@@ -75,6 +75,7 @@ impl Owner {
                 entries,
                 epoll: epoll.clone(),
                 readable: false,
+                failed: false,
                 drive_status: DriveStatus::Idle,
                 _credit: credit,
             }));
@@ -127,9 +128,9 @@ enum DriveStatus {
 }
 
 impl DriveStatus {
-    fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) {
+    fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) -> io::Result<()> {
         if matches!(self, Self::RetryAt(at) if now < *at) {
-            return;
+            return Ok(());
         }
         *self = match drive() {
             Ok(true) => Self::Progress,
@@ -137,8 +138,9 @@ impl DriveStatus {
             Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
                 Self::RetryAt(now + Duration::from_millis(1))
             }
-            Err(e) => panic!("active UDP issuer failed; no replay on another backend: {e}"),
+            Err(e) => return Err(e),
         };
+        Ok(())
     }
 
     fn schedule(&self, deadline: &mut Option<Instant>) -> bool {
@@ -155,6 +157,7 @@ pub(in crate::control::udp_endpoint) struct Native {
     entries: Box<[Entry]>,
     epoll: Arc<BudgetedEpollFd>,
     pub(super) readable: bool,
+    failed: bool,
     drive_status: DriveStatus,
     _credit: MemoryReservation,
 }
@@ -226,8 +229,27 @@ impl Native {
         false
     }
 
+    fn fail(&mut self, error: io::Error) -> ! {
+        self.failed = true;
+        self.io.abandon();
+        panic!("active UDP issuer failed; no replay on another backend: {error}");
+    }
+
     fn drive(&mut self, now: Instant) {
-        self.drive_status.run(now, || self.io.drive(self.readable));
+        self.drive_with(now, UdpRing::drive);
+    }
+
+    fn drive_with(
+        &mut self,
+        now: Instant,
+        drive: impl FnOnce(&mut UdpRing<Arc<Socket>, QueuedDatagram>, bool) -> io::Result<bool>,
+    ) {
+        if let Err(error) = self
+            .drive_status
+            .run(now, || drive(&mut self.io, self.readable))
+        {
+            self.fail(error);
+        }
         if !matches!(self.drive_status, DriveStatus::RetryAt(_)) {
             self.readable = false;
         }
@@ -296,6 +318,10 @@ impl Native {
     }
 
     pub(super) fn drain(&mut self, q: &Queue) {
+        if self.failed || std::thread::panicking() {
+            self.io.abandon();
+            return;
+        }
         let turn = Turn {
             now: Instant::now(),
             ns: monotonic_nanos(),
@@ -308,16 +334,28 @@ impl Native {
                 self.collect_closing(q, i, &turn);
             }
         }
+        let mut retries = 0;
         while self
             .entries
             .iter()
             .filter_map(|s| s.handle)
             .any(|h| self.io.retained(h))
         {
-            let event = self
-                .io
-                .wait_event()
-                .expect("cannot substitute a cancel receipt for an unfinished UDP request");
+            let event = match self.io.wait_event() {
+                Ok(event) => {
+                    retries = 0;
+                    event
+                }
+                Err(e)
+                    if retries < 8
+                        && matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) =>
+                {
+                    retries += 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => self.fail(e),
+            };
             let h = match event {
                 RingEvent::Received(h, b, _) => {
                     self.io.recycle(b);
@@ -348,19 +386,64 @@ mod tests {
         let retry = now + Duration::from_millis(1);
         for errno in [libc::EAGAIN, libc::EBUSY] {
             let mut status = DriveStatus::Idle;
-            status.run(now, || Err(io::Error::from_raw_os_error(errno)));
+            status
+                .run(now, || Err(io::Error::from_raw_os_error(errno)))
+                .unwrap();
             let mut deadline = None;
             assert!(!status.schedule(&mut deadline));
             assert_eq!(deadline, Some(retry));
             let earlier = retry - Duration::from_micros(1);
-            status.run(earlier, || panic!("retried before deadline"));
+            status
+                .run(earlier, || panic!("retried before deadline"))
+                .unwrap();
             let mut flow_deadline = Some(earlier);
             assert!(!status.schedule(&mut flow_deadline));
             assert_eq!(flow_deadline, Some(earlier));
-            status.run(retry, || Ok(true));
+            status.run(retry, || Ok(true)).unwrap();
             let mut deadline = None;
             assert!(status.schedule(&mut deadline));
             assert_eq!(deadline, None);
         }
+    }
+
+    #[tokio::test]
+    async fn failed_issuer_survives_reactor_drop_after_unwind() {
+        let name = "control::udp_endpoint::direct::ring::tests::failed_issuer_survives_reactor_drop_after_unwind";
+        if crate::test_support::run_exact_in_child("HONK_UDP_FAILED_RING_CHILD", name) {
+            return;
+        }
+        let (mut device, sender) = super::super::tests::Device::new(
+            0,
+            "192.0.2.1:41000".parse().unwrap(),
+            "127.0.0.1:9".parse().unwrap(),
+            false,
+        );
+        let budget = device.scopes[0].budget();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            device.drivers[0]
+                .direct_udp_for_test()
+                .native
+                .as_ref()
+                .unwrap()
+                .0
+                .with(|n| {
+                    n.drive_with(Instant::now(), |_, _| {
+                        Err(io::Error::from_raw_os_error(libc::EBADF))
+                    })
+                });
+        }))
+        .unwrap_err();
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("active UDP issuer failed")
+        );
+        drop(sender);
+        device.stop().await;
+        assert!(
+            budget.used() > 0,
+            "failed issuer storage was released after catch_unwind"
+        );
     }
 }

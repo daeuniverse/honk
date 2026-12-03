@@ -1748,9 +1748,10 @@ impl Worker {
                     )),
                 };
                 if let Some(error) = failure {
-                    thread_shared.failed(owner_id, error);
-                    fail_local_applications(&mut worker.realms);
-                    std::mem::forget(worker);
+                    retain_on_failure(worker, |worker| {
+                        thread_shared.failed(owner_id, error);
+                        fail_local_applications(&mut worker.realms);
+                    });
                     futures::executor::block_on(thread_shared.join_relay(owner_id));
                     loop {
                         std::thread::park();
