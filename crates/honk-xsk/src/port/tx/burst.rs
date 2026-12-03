@@ -35,11 +35,7 @@ impl<L> GeneratedTx<'_, L> {
                 .write_tx_prefix(r.lease.address(), checksum)?;
         }
         let wire = length.max(60);
-        let addr = self
-            .port
-            .ledger
-            .submit_tx(r.lease, wire, r.slot)
-            .map_err(io::Error::other)?;
+        let addr = self.port.submit_tx_lease(r.lease, wire, r.slot)?;
         self.port.sidecar.slots[r.slot as usize] = TxOwnerSlot::Occupied {
             remaining: 1,
             retained,
@@ -87,9 +83,8 @@ impl<L> Drop for GeneratedTx<'_, L> {
             .flatten()
         {
             self.port
-                .ledger
-                .cancel_tx(r.lease)
-                .expect("unpublished burst lease");
+                .cancel_tx_lease(r.lease)
+                .unwrap_or_else(|error| panic!("unpublished burst lease: {error}"));
             self.port.sidecar.release(r.slot);
         }
         if std::thread::panicking() {
@@ -151,7 +146,13 @@ impl<L> Port<L> {
             let lease = match batch.port.ledger.reserve_tx(class) {
                 Ok(lease) => lease,
                 Err(LedgerError::NoFrame | LedgerError::NoDescriptor) => break,
-                Err(error) => return Err(batch.port.invalid(io::Error::other(error))),
+                Err(error) => {
+                    return Err(batch.port.invalid(batch.port.ledger_error(
+                        "reserve_tx",
+                        None,
+                        error,
+                    )));
+                }
             };
             let slot = batch
                 .port

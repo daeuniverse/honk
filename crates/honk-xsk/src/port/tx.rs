@@ -179,10 +179,11 @@ impl<L> TxReservation<'_, L> {
 impl<L> Drop for TxReservation<'_, L> {
     fn drop(&mut self) {
         if let Some(prepared) = self.prepared.take()
-            && self.port.ledger.cancel_tx(prepared.lease).is_err()
+            && let Err(error) = self.port.cancel_tx_lease(prepared.lease)
         {
             self.port.counters.invalid += 1;
             self.port.close();
+            tracing::error!(%error, "failed to cancel unpublished XDP TX");
         }
     }
 }
@@ -202,6 +203,20 @@ impl<L> Drop for TxBatchGuard<'_, L> {
 }
 
 impl<L> Port<L> {
+    #[inline]
+    fn cancel_tx_lease(&mut self, lease: FrameLease) -> io::Result<()> {
+        self.ledger
+            .cancel_tx(lease)
+            .map_err(|e| self.ledger_error("cancel_tx", Some(lease.address()), e))
+    }
+
+    #[inline]
+    fn submit_tx_lease(&mut self, lease: FrameLease, length: usize, owner: u32) -> io::Result<u64> {
+        self.ledger
+            .submit_tx(lease, length, owner)
+            .map_err(|e| self.ledger_error("submit_tx", Some(lease.address()), e))
+    }
+
     /// Publish complete TX chains at the batch boundary or an intervening observation.
     /// Work and final wakeup results are independent, including after work fails.
     /// Panicking work closes admission without I/O or releasing published owners.
@@ -311,12 +326,11 @@ impl<L> Port<L> {
             match self.ledger.reserve_tx(class) {
                 Ok(lease) => leases[index] = Some(lease),
                 Err(error) => {
+                    let error = self.ledger_error("reserve_tx", None, error);
                     for lease in leases[..index].iter_mut() {
-                        self.ledger
-                            .cancel_tx(lease.take().expect("reserved chain"))
-                            .map_err(io::Error::other)?;
+                        self.cancel_tx_lease(lease.take().expect("reserved chain"))?;
                     }
-                    return Err(io::Error::other(error));
+                    return Err(error);
                 }
             }
         }
@@ -341,7 +355,7 @@ impl<L> Port<L> {
         })();
         if let Err(error) = materialized {
             for lease in leases[..count].iter_mut().filter_map(Option::take) {
-                self.ledger.cancel_tx(lease).map_err(io::Error::other)?;
+                self.cancel_tx_lease(lease)?;
             }
             return Err(error);
         }
@@ -349,9 +363,7 @@ impl<L> Port<L> {
         for (index, lease) in leases[..count].iter_mut().enumerate() {
             let bytes = (wire_length - index * capacity).min(capacity);
             let address = self
-                .ledger
-                .submit_tx(lease.take().expect("reserved chain"), bytes, owner)
-                .map_err(io::Error::other)
+                .submit_tx_lease(lease.take().expect("reserved chain"), bytes, owner)
                 .map_err(|error| self.invalid(error))?;
             self.rings.tx.write(
                 self.tx_producer.wrapping_add(index as u32),
@@ -519,8 +531,13 @@ impl<L> Port<L> {
         }
         let lease = match self.ledger.reserve_tx(class) {
             Ok(lease) => lease,
-            Err(LedgerError::NoFrame | LedgerError::NoDescriptor) => return Err(blocked()),
-            Err(error) => return Err(self.invalid(io::Error::other(error))),
+            Err(error @ (LedgerError::NoFrame | LedgerError::NoDescriptor)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    self.ledger_error("reserve_tx", None, error),
+                ));
+            }
+            Err(error) => return Err(self.invalid(self.ledger_error("reserve_tx", None, error))),
         };
         Ok(PreparedTx {
             lease,
@@ -561,9 +578,7 @@ impl<L> Port<L> {
     fn publish_tx(&mut self, prepared: PreparedTx, retained: L) -> io::Result<()> {
         let owner = self.sidecar.occupy(retained, 1);
         let address = self
-            .ledger
-            .submit_tx(prepared.lease, prepared.length as usize, owner)
-            .map_err(io::Error::other)
+            .submit_tx_lease(prepared.lease, prepared.length as usize, owner)
             .map_err(|error| self.invalid(error))?;
         self.rings.tx.write(
             self.tx_producer,
@@ -630,7 +645,8 @@ impl<L> Port<L> {
             let owner = match self.ledger.complete_tx(address) {
                 Ok(owner) => owner,
                 Err(error) => {
-                    failure = Some(self.invalid(io::Error::other(error)));
+                    failure =
+                        Some(self.invalid(self.ledger_error("complete_tx", Some(address), error)));
                     break;
                 }
             };

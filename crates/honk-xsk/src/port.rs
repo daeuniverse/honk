@@ -5,6 +5,7 @@
 
 use std::alloc::Layout;
 use std::cell::Cell;
+use std::fmt;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -224,6 +225,47 @@ pub struct RingSnapshot {
     pub cq_consumer: u32,
 }
 
+#[derive(Debug)]
+struct LedgerFault {
+    cause: LedgerError,
+    op: &'static str,
+    slot: Option<(u64, &'static str)>,
+    rx_c: u32,
+    fill_p: u32,
+    fill_c: u32,
+    tx_p: u32,
+    cq_c: u32,
+    submitted: u64,
+    completed: u64,
+}
+
+impl fmt::Display for LedgerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} op={} ", self.cause, self.op)?;
+        match self.slot {
+            Some((addr, phase)) => write!(f, "addr={addr:#x} phase={phase}")?,
+            None => f.write_str("addr=none phase=unassigned")?,
+        }
+        write!(
+            f,
+            " rx_c={} fill_p={} fill_c={} tx_p={} cq_c={} submitted={} completed={}",
+            self.rx_c,
+            self.fill_p,
+            self.fill_c,
+            self.tx_p,
+            self.cq_c,
+            self.submitted,
+            self.completed
+        )
+    }
+}
+
+impl std::error::Error for LedgerFault {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 fn invalid_config(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -391,6 +433,28 @@ impl<L> Port<L> {
         self.umem.bytes()
     }
 
+    #[cold]
+    fn ledger_error(
+        &self,
+        op: &'static str,
+        address: Option<u64>,
+        cause: LedgerError,
+    ) -> io::Error {
+        // These are the issuing owner's cursors; rings() and counters() would publish TX.
+        io::Error::other(LedgerFault {
+            cause,
+            op,
+            slot: address.map(|a| (a, self.ledger.slot_phase_name(a))),
+            rx_c: self.rx_consumer,
+            fill_p: self.fill_producer,
+            fill_c: self.fill_consumer,
+            tx_p: self.tx_producer,
+            cq_c: self.cq_consumer,
+            submitted: self.counters.submitted,
+            completed: self.counters.completed,
+        })
+    }
+
     fn invalid(&mut self, error: io::Error) -> io::Error {
         self.counters.invalid += 1;
         self.close();
@@ -474,6 +538,11 @@ impl<L> Port<L> {
         self.closed.set(true);
         self.ledger.close();
         self.drain_state()
+    }
+
+    /// Owner-local descriptor counts for failure diagnostics, without publishing a TX batch.
+    pub fn tx_descriptor_counts(&self) -> (u64, u64) {
+        (self.counters.submitted, self.counters.completed)
     }
 
     pub fn counters(&self) -> PortCounters {

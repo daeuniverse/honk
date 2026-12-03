@@ -145,7 +145,7 @@ async fn xsk_withdrawal_leaves_a_full_worker_and_cq_drain_window() {
     use tokio::time::{Instant as Clock, advance, sleep};
 
     let start = Clock::now();
-    let deadline = physical_drain_window(async |unregister_deadline| {
+    let window = physical_drain_window(async |unregister_deadline| {
         assert_eq!(unregister_deadline, (start + DETACH_BUDGET).into_std());
         advance(Duration::from_millis(24)).await;
         for _ in 0..32 {
@@ -155,6 +155,7 @@ async fn xsk_withdrawal_leaves_a_full_worker_and_cq_drain_window() {
     })
     .await
     .unwrap();
+    let deadline = window.deadline();
     let withdrawn = Clock::now();
     assert_eq!(withdrawn - start, DETACH_BUDGET + Duration::from_millis(20));
     drain_before_detach(
@@ -166,6 +167,7 @@ async fn xsk_withdrawal_leaves_a_full_worker_and_cq_drain_window() {
         },
     )
     .await
+    .unwrap()
     .unwrap();
     assert_eq!(deadline, (withdrawn + DETACH_BUDGET).into_std());
 }
@@ -184,26 +186,71 @@ async fn failed_withdrawal_does_not_issue_a_drain_window() {
 
 #[tokio::test(start_paused = true)]
 async fn stalled_worker_cannot_extend_the_physical_detach_budget() {
-    let deadline = Instant::now() + Duration::from_millis(5);
-    let result = drain_before_detach(deadline, || Ok(false), std::future::pending()).await;
+    let window = physical_drain_window(async |_| {
+        tokio::time::advance(Duration::from_millis(17)).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let (workers, _inboxes) = worker::Shared::new(
+        2,
+        128,
+        2,
+        &MemoryBudget::new(CAPTURE_MEMORY),
+        Arc::new(false.into()),
+    )
+    .unwrap();
+    let deadline = window.deadline();
+    workers.quiesce(deadline);
+    let mut waiting = std::pin::pin!(drain_before_detach(
+        deadline,
+        || Ok(false),
+        poll_fn(|cx| workers.poll_quiesced(cx))
+    ));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    tokio::time::advance(DETACH_BUDGET + Duration::from_millis(9)).await;
+    let error = window.timeout(
+        waiting.await.unwrap_err(),
+        &workers,
+        [("lan", 0, (7, 7)), ("wan", 2, (0, 0))],
+    );
     assert!(
-        result
-            .unwrap_err()
+        error
             .downcast_ref::<tokio::time::error::Elapsed>()
             .is_some()
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "physical XDP transmit/worker quiescence timed out before detach: withdraw_ms=17 drain_ms={} unquiesced_workers=[1] primary_queues=[lan/q0(submitted=7,completed=7,debt=0), wan/q2(submitted=0,completed=0,debt=0)]",
+            DETACH_BUDGET.as_millis() + 9
+        )
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn pending_tx_cannot_extend_the_worker_deadline() {
-    let deadline = Instant::now() + Duration::from_millis(5);
-    let result = drain_before_detach(deadline, || Ok(true), std::future::ready(Ok(()))).await;
+    let window = physical_drain_window(async |_| Ok(())).await.unwrap();
+    let (workers, _inboxes) = worker::Shared::new(
+        1,
+        128,
+        1,
+        &MemoryBudget::new(CAPTURE_MEMORY),
+        Arc::new(false.into()),
+    )
+    .unwrap();
+    let elapsed = drain_before_detach(window.deadline(), || Ok(true), std::future::ready(Ok(())))
+        .await
+        .unwrap_err();
+    let error = window.timeout(elapsed, &workers, [("lan", 3, (9, 6))]);
     assert!(
-        result
-            .unwrap_err()
+        error
             .downcast_ref::<tokio::time::error::Elapsed>()
             .is_some()
     );
+    assert!(error.to_string().ends_with(
+        "unquiesced_workers=[] primary_queues=[lan/q3(submitted=9,completed=6,debt=3)]"
+    ));
 }
 
 #[test]

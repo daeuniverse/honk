@@ -313,6 +313,24 @@ impl<O: Copy> FrameLedger<O> {
         self.metadata.bytes()
     }
 
+    /// Diagnostic phase of the slot containing a descriptor address, including RX headroom.
+    #[cold]
+    pub fn slot_phase_name(&self, address: u64) -> &'static str {
+        let Ok((index, _)) = self.address_parts(address) else {
+            return "outside";
+        };
+        match &self.slots[index].phase {
+            Phase::Free => "Free",
+            Phase::FillReserved => "FillReserved",
+            Phase::FillPosted => "FillPosted",
+            Phase::FillConsumed => "FillConsumed",
+            Phase::RxLeased => "RxLeased",
+            Phase::TxReserved => "TxReserved",
+            Phase::TxOutstanding(_) => "TxOutstanding",
+            Phase::Exhausted => "Exhausted",
+        }
+    }
+
     /// Reserve a receive frame and FILL credit before writing a backend FILL descriptor.
     pub fn reserve_fill(&mut self) -> Result<FrameLease, LedgerError> {
         self.check_open()?;
@@ -1001,6 +1019,8 @@ mod tests {
         let address = fill.address() + 128;
         let capacity = fill.capacity() - 128;
         let before = ledger.drain_state();
+        assert_eq!(ledger.slot_phase_name(address), "FillPosted");
+        assert_eq!(ledger.slot_phase_name(u64::MAX), "outside");
         assert_eq!(ledger.rx_ready(address, capacity), Ok(false));
         for length in [0, capacity + 1, usize::MAX] {
             assert_eq!(
@@ -1019,6 +1039,7 @@ mod tests {
         assert_eq!(ledger.rx_ready(address, capacity), Ok(true));
         assert_eq!(ledger.drain_state(), before);
         let rx = ledger.receive_rx(address, capacity).unwrap();
+        assert_eq!(ledger.slot_phase_name(address), "RxLeased");
         assert_eq!(ledger.rx_ready(address, 1), Err(LedgerError::WrongState));
         ledger.relinquish_rx(rx).unwrap();
         assert_eq!(ledger.rx_ready(address, 1), Err(LedgerError::WrongState));

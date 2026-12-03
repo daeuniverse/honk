@@ -411,6 +411,7 @@ fn one_detach_deadline_requires_every_secondary_ack() {
             );
             assert!(shared.poll_quiesced(&mut cx).is_pending());
             shared.acknowledge_quiescence(id);
+            assert_eq!(shared.unquiesced_workers(), (1..id).collect::<Vec<_>>());
             assert!(!shared.can_kick_outstanding(id));
         }
         assert!(matches!(shared.poll_quiesced(&mut cx), Poll::Ready(Ok(()))));

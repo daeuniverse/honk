@@ -1056,6 +1056,18 @@ impl Shared {
         }
     }
 
+    #[cold]
+    pub(super) fn unquiesced_workers(&self) -> Vec<usize> {
+        self.lifecycle
+            .lock()
+            .owners
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(id, owner)| (!matches!(owner.drain, Drain::Quiesced)).then_some(id))
+            .collect()
+    }
+
     pub(super) fn poll_quiesced(&self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
         if self.workers == 1 {
             return Poll::Ready(Ok(()));

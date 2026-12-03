@@ -647,11 +647,12 @@ impl Runtime {
             physical_drain_window(async |deadline| self.withdraw_xsks(backend, deadline).await)
                 .await;
         let mut failure = match window {
-            Ok(drain_deadline) => {
+            Ok(window) => {
+                let drain_deadline = window.deadline();
                 self.workers.quiesce(drain_deadline);
                 let workers = Arc::clone(&self.workers);
                 let has_worker = !self.secondaries.is_empty();
-                drain_before_detach(
+                let drained = drain_before_detach(
                     drain_deadline,
                     || self.complete_physical_tx(Some(drain_deadline)),
                     poll_fn(|cx| {
@@ -662,8 +663,21 @@ impl Runtime {
                         }
                     }),
                 )
-                .await
-                .err()
+                .await;
+                drained
+                    .unwrap_or_else(|elapsed| {
+                        let primary = self.devices.iter().flat_map(|device| {
+                            device.queues.iter().map(move |q| {
+                                (
+                                    device.info.name.as_str(),
+                                    q.id,
+                                    q.io.get_ref().tx_descriptor_counts(),
+                                )
+                            })
+                        });
+                        Err(window.timeout(elapsed, &workers, primary))
+                    })
+                    .err()
             }
             Err(error) => Some(error),
         };
@@ -917,20 +931,64 @@ async fn wait_capture_startup(
     }
 }
 
+#[derive(Debug)]
+struct PhysicalDrainWindow {
+    withdraw_started: Instant,
+    drain_started: Instant,
+}
+
+impl PhysicalDrainWindow {
+    fn deadline(&self) -> Instant {
+        self.drain_started + DETACH_BUDGET
+    }
+
+    #[cold]
+    fn timeout<'a>(
+        &self,
+        elapsed: tokio::time::error::Elapsed,
+        workers: &worker::Shared,
+        primary: impl IntoIterator<Item = (&'a str, u32, (u64, u64))>,
+    ) -> anyhow::Error {
+        use std::fmt::Write as _;
+        let now = tokio::time::Instant::now().into_std();
+        let mut message = format!(
+            "physical XDP transmit/worker quiescence timed out before detach: withdraw_ms={} drain_ms={} unquiesced_workers={:?} primary_queues=[",
+            (self.drain_started - self.withdraw_started).as_millis(),
+            (now - self.drain_started).as_millis(),
+            workers.unquiesced_workers()
+        );
+        for (i, (device, queue, (submitted, completed))) in primary.into_iter().enumerate() {
+            if i != 0 {
+                message.push_str(", ");
+            }
+            write!(
+                message,
+                "{device}/q{queue}(submitted={submitted},completed={completed},debt={})",
+                i128::from(submitted) - i128::from(completed)
+            )
+            .expect("write to String");
+        }
+        message.push(']');
+        anyhow::Error::new(elapsed).context(message)
+    }
+}
+
 async fn physical_drain_window(
     withdraw: impl AsyncFnOnce(Instant) -> anyhow::Result<()>,
-) -> anyhow::Result<Instant> {
-    let unregister_deadline = tokio::time::Instant::now().into_std() + DETACH_BUDGET;
-    withdraw(unregister_deadline).await?;
-    let drain_deadline = tokio::time::Instant::now().into_std() + DETACH_BUDGET;
-    Ok(drain_deadline)
+) -> anyhow::Result<PhysicalDrainWindow> {
+    let withdraw_started = tokio::time::Instant::now().into_std();
+    withdraw(withdraw_started + DETACH_BUDGET).await?;
+    Ok(PhysicalDrainWindow {
+        withdraw_started,
+        drain_started: tokio::time::Instant::now().into_std(),
+    })
 }
 
 async fn drain_before_detach(
     deadline: Instant,
     mut outstanding: impl FnMut() -> io::Result<bool>,
     worker: impl Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
+) -> Result<anyhow::Result<()>, tokio::time::error::Elapsed> {
     let local = async {
         while outstanding()? {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -938,10 +996,11 @@ async fn drain_before_detach(
         Ok(())
     };
     // The deadline bounds retries, not an in-flight syscall. A timeout is never a CQ or an ACK.
-    tokio::time::timeout_at(deadline.into(), async { tokio::try_join!(local, worker) })
-        .await
-        .context("physical XDP transmit/worker quiescence timed out before detach")??;
-    Ok(())
+    tokio::time::timeout_at(deadline.into(), async {
+        tokio::try_join!(local, worker)?;
+        Ok(())
+    })
+    .await
 }
 
 async fn drain_transmit(

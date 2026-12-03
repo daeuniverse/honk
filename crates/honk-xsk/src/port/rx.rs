@@ -307,12 +307,7 @@ impl<L> Port<L> {
         let count = packet.descriptors.len();
         let mut leases = [None; N];
         for (lease, descriptor) in leases.iter_mut().zip(packet.descriptors) {
-            *lease = Some(
-                self.ledger
-                    .receive_rx(descriptor.addr, descriptor.len as usize)
-                    .map_err(io::Error::other)
-                    .map_err(|error| self.rx_invalid(error))?,
-            );
+            *lease = Some(self.lease_rx(descriptor)?);
         }
         self.rx_consumer = self.rx_consumer.wrapping_add(count as u32);
         self.counters.rx += 1;
@@ -324,10 +319,7 @@ impl<L> Port<L> {
             });
         }
         for lease in &leases[..count] {
-            self.ledger
-                .relinquish_rx(lease.expect("leased RX packet"))
-                .map_err(io::Error::other)
-                .map_err(|error| self.rx_invalid(error))?;
+            self.release_rx_lease(lease.expect("leased RX packet"))?;
         }
         Ok(count as u32)
     }
@@ -382,11 +374,7 @@ impl<L> Port<L> {
                 generation,
             };
             for (part, descriptor) in packet.descriptors.iter().enumerate() {
-                let lease = self
-                    .ledger
-                    .receive_rx(descriptor.addr, descriptor.len as usize)
-                    .map_err(io::Error::other)
-                    .map_err(|error| self.rx_invalid(error))?;
+                let lease = self.lease_rx(descriptor)?;
                 self.retained_rx.slots[index].leases[part] = Some(lease);
                 self.retained_rx.slots[index].lengths[part] = descriptor.len;
             }
@@ -472,7 +460,7 @@ impl<L> Port<L> {
             ready &= self
                 .ledger
                 .rx_ready(descriptor.addr, descriptor.len as usize)
-                .map_err(io::Error::other)
+                .map_err(|e| self.ledger_error("rx_ready", Some(descriptor.addr), e))
                 .map_err(|error| self.rx_invalid(error))?;
             if count == 0 && descriptor.addr % (FRAME_SIZE as u64) < metadata_len as u64 {
                 return Err(self.rx_invalid(io::Error::other("RX metadata headroom missing")));
@@ -590,10 +578,7 @@ impl<L> Port<L> {
             let lease = self.retained_rx.slots[index].leases[part].ok_or_else(|| {
                 self.rx_invalid(io::Error::other("incomplete retained RX custody"))
             })?;
-            self.ledger
-                .relinquish_rx(lease)
-                .map_err(io::Error::other)
-                .map_err(|error| self.rx_invalid(error))?;
+            self.release_rx_lease(lease)?;
             self.retained_rx.slots[index].leases[part] = None;
         }
         self.retained_rx.slots[index].phase = RxPhase::CompletionPending;
@@ -624,6 +609,20 @@ impl<L> Port<L> {
         self.retained_rx.completions
     }
 
+    #[inline]
+    fn lease_rx(&mut self, descriptor: &Descriptor) -> io::Result<FrameLease> {
+        self.ledger
+            .receive_rx(descriptor.addr, descriptor.len as usize)
+            .map_err(|e| self.rx_invalid(self.ledger_error("receive_rx", Some(descriptor.addr), e)))
+    }
+
+    #[inline]
+    fn release_rx_lease(&mut self, lease: FrameLease) -> io::Result<()> {
+        self.ledger.relinquish_rx(lease).map_err(|e| {
+            self.rx_invalid(self.ledger_error("relinquish_rx", Some(lease.address()), e))
+        })
+    }
+
     fn retained_rx_invalid(&self, error: io::Error) -> io::Error {
         self.closed.set(true);
         io::Error::new(io::ErrorKind::InvalidData, error)
@@ -641,7 +640,7 @@ impl<L> Port<L> {
             .map_err(|error| self.invalid(error))?;
         self.ledger
             .consume_fill(count as usize)
-            .map_err(io::Error::other)
+            .map_err(|e| self.ledger_error("consume_fill", None, e))
             .map_err(|error| self.invalid(error))?;
         self.fill_consumer = consumer;
         Ok(count as usize)
@@ -665,14 +664,18 @@ impl<L> Port<L> {
                 Err(LedgerError::NoFrame | LedgerError::NoFillCredit) => break,
                 Err(error) => {
                     self.rings.fill.publish_producer(self.fill_producer);
-                    return Err(self.invalid(io::Error::other(error)));
+                    return Err(self.invalid(self.ledger_error("reserve_fill", None, error)));
                 }
             };
             let address = match self.ledger.submit_fill(lease) {
                 Ok(address) => address,
                 Err(error) => {
                     self.rings.fill.publish_producer(self.fill_producer);
-                    return Err(self.invalid(io::Error::other(error)));
+                    return Err(self.invalid(self.ledger_error(
+                        "submit_fill",
+                        Some(lease.address()),
+                        error,
+                    )));
                 }
             };
             self.rings.fill.write(self.fill_producer, address);

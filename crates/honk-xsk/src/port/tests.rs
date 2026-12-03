@@ -1320,14 +1320,23 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
         port.rings.cq.write(5, pending.addr);
         port.rings.cq.publish_producer(6);
         let mut released = Vec::new();
-        assert!(
-            port.complete(|owners| {
+        let error = port
+            .complete(|owners| {
                 for owner in owners.iter().flatten() {
                     released.push(owner.bytes[0]);
                 }
             })
-            .is_err()
-        );
+            .unwrap_err();
+        if invalid == "duplicate" {
+            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "WrongState op=complete_tx addr={:#x} phase=Free rx_c=0 fill_p=0 fill_c=0 tx_p=5 cq_c=3 submitted=5 completed=3",
+                    direct.addr
+                )
+            );
+        }
         assert_eq!(released, [1, 2]);
         assert_eq!(port.rings().cq_consumer, 3);
         assert_eq!(port.counters().completed, 3);
@@ -1504,6 +1513,13 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
             })
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{shortage}");
+        if shortage == "descriptor" {
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("NoDescriptor op=reserve_tx addr=none phase=unassigned ")
+            );
+        }
         assert_eq!(unsent, Some([0x5a; 60]));
         assert_eq!(port.counters(), before);
         assert!(!port.drain_state().closed);
@@ -2295,10 +2311,19 @@ fn refuses_invalid_rx_geometry_without_publishing_consumer() {
         port.refill().unwrap();
         port.rings.rx.write(0, descriptor);
         port.rings.rx.publish_producer(1);
-        assert!(
-            port.receive(64, |_| panic!("invalid RX was borrowed"))
-                .is_err()
-        );
+        let error = port
+            .receive(64, |_| panic!("invalid RX was borrowed"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        if descriptor.addr == (2 * FRAME_SIZE) as u64 {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "WrongState op=rx_ready addr={:#x} phase=Free rx_c=0 fill_p=2 fill_c=0 tx_p=0 cq_c=0 submitted=0 completed=0",
+                    descriptor.addr
+                )
+            );
+        }
         assert_eq!(port.counters().invalid, 1);
         assert_eq!(port.counters().rx, 0);
         assert_eq!(port.rings().rx_consumer, 0);
@@ -2995,6 +3020,7 @@ fn batch_sg_chain_wraps_and_completion_observes_only_whole_packets() {
     let ((), kick) = port.transmit_batch(|port| {
         port.transmit_segments(TxClass::Bulk, &[&[1; 9000]], 11)
             .unwrap();
+        assert_eq!(port.tx_descriptor_counts(), (3, 0));
         assert_eq!(port.rings.tx.producer(), initial);
         assert!(
             port.transmit_with(TxClass::Control, TxFrame::full(60), 12, |_, _| Err(
