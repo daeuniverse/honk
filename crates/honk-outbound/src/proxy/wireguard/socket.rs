@@ -117,14 +117,15 @@ fn grow_rcvbuf(socket: &std::net::UdpSocket, request: usize) -> usize {
 }
 
 impl OuterUdp {
-    /// A dual-stack IPv6 socket when any candidate is IPv6 (IPv4 candidates are sent mapped),
-    /// otherwise IPv4; an IPv6 socket that cannot be had falls back to IPv4 candidates.
+    /// Prefer IPv6 when available, requesting dual-stack for mixed candidates.
+    /// An IPv6 setup failure other than protector refusal can fall back to IPv4.
     /// The receive queue is requested at `rcvbuf` bytes, at most [`RCVBUF_CAP`].
     pub(super) async fn bind(candidates: &[SocketAddr], rcvbuf: usize) -> io::Result<Self> {
         let v6_any = SocketAddr::from(([0u16; 8], 0));
         let v4_any = SocketAddr::from(([0, 0, 0, 0], 0));
         let v6_socket = if candidates.iter().any(SocketAddr::is_ipv6) {
-            match crate::util::marked_udp_socket(v6_any).await {
+            let dual_stack = candidates.iter().any(SocketAddr::is_ipv4);
+            match crate::util::marked_udp_socket_with_dual_stack(v6_any, dual_stack).await {
                 Ok(socket) => Some(socket),
                 Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
                 Err(_) => None,
@@ -327,22 +328,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dual_stack_outer_sends_short_tail_to_an_ipv4_peer() {
+    async fn dual_stack_outer_sends_short_tail_and_receives_ipv4_echo() {
         let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dest = peer.local_addr().unwrap();
         let outer = OuterUdp::bind(&["[::1]:1".parse().unwrap(), dest], 0)
             .await
             .unwrap();
         assert!(outer.is_v6());
+        assert!(!socket2::SockRef::from(&outer.socket).only_v6().unwrap());
+        let source = SocketAddr::from(([127, 0, 0, 1], outer.socket.local_addr().unwrap().port()));
         outer.send_all(dest, b"abcdef!", &[3, 3, 1]).await;
+        let mut buf = [0; 8];
         for expected in [&b"abc"[..], b"def", b"!"] {
-            let mut buf = [0; 8];
-            let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+            let (n, from) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(from, source);
             assert_eq!(&buf[..n], expected);
         }
+        assert_eq!(peer.send_to(&buf[..1], source).await.unwrap(), 1);
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(1), outer.socket.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&buf[..n], b"!");
+        assert_eq!(from.ip().to_canonical(), dest.ip());
+        assert_eq!(from.port(), dest.port());
     }
 
     #[tokio::test]

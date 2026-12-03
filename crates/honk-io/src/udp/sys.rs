@@ -179,7 +179,13 @@ fn gso_sent(sent: io::Result<usize>, bytes: usize, gso: &mut bool) -> io::Result
         Err(e)
             if matches!(
                 e.raw_os_error(),
-                Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
+                Some(
+                    libc::EINVAL
+                        | libc::EIO
+                        | libc::ENOPROTOOPT
+                        | libc::EMSGSIZE
+                        | libc::EOPNOTSUPP
+                )
             ) =>
         {
             *gso = false;
@@ -249,6 +255,19 @@ pub(super) fn send_segmented(
     segment_size: u16,
     gso: &mut bool,
 ) -> io::Result<usize> {
+    send_segmented_with(socket, peer, slab, segment_size, gso, |control| {
+        segmented(socket, peer, &[slab], control)
+    })
+}
+
+pub(super) fn send_segmented_with(
+    socket: &(impl AsFd + ?Sized),
+    peer: &SockAddr,
+    slab: &[u8],
+    segment_size: u16,
+    gso: &mut bool,
+    send_gso: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> io::Result<usize> {
     let seg = usize::from(segment_size);
     let cap = if peer.is_ipv4() { 65_507 } else { 65_527 };
     if slab.is_empty() || seg == 0 || slab.len() > cap {
@@ -262,11 +281,7 @@ pub(super) fn send_segmented(
         let mut control = Control::<32>::default();
         let mut end = 0;
         control::segment(&mut control, &mut end, segment_size);
-        if gso_sent(
-            segmented(socket, peer, &[slab], &control.bytes[..end]),
-            slab.len(),
-            gso,
-        )? {
+        if gso_sent(send_gso(&control.bytes[..end]), slab.len(), gso)? {
             return Ok(count);
         }
     }

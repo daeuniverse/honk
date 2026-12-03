@@ -194,6 +194,22 @@ impl BackendKind {
         sys::send_segmented(socket, peer, slab, segment_size, gso)
     }
 
+    /// Substitute the UDP_SEGMENT syscall error while keeping the actual fallback send.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn send_segmented_with_error(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        peer: &SockAddr,
+        slab: &[u8],
+        segment_size: u16,
+        gso: &mut bool,
+        errno: i32,
+    ) -> io::Result<usize> {
+        sys::send_segmented_with(socket, peer, slab, segment_size, gso, |_| {
+            Err(io::Error::from_raw_os_error(errno))
+        })
+    }
+
     pub fn send_with_meta(
         self,
         socket: &(impl AsFd + ?Sized),

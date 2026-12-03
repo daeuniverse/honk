@@ -137,6 +137,40 @@ fn refused_contiguous_gso_returns_one_exact_mmsg_prefix() {
     );
 }
 
+#[test]
+fn eopnotsupp_segmented_fallback_submits_only_the_reported_prefix() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_nonblocking(true).unwrap();
+    let dest = peer.local_addr().unwrap().into();
+    let slab: [u8; 2 * MAX_SEND + 1] = std::array::from_fn(|i| i as u8);
+    let mut gso = true;
+    let sent = IO
+        .send_segmented_with_error(&sender, &dest, &slab, 2, &mut gso, libc::EOPNOTSUPP)
+        .unwrap();
+    assert!(!gso);
+    assert_eq!(sent, MAX_SEND);
+
+    let (prefix, tail) = slab.split_at(sent * 2);
+    let mut buf = [0; 8];
+    for expected in prefix.as_chunks::<2>().0 {
+        let n = peer.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], expected);
+    }
+    assert_eq!(
+        peer.recv(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    assert_eq!(
+        IO.send_segmented(&sender, &dest, tail, 2, &mut gso)
+            .unwrap(),
+        1
+    );
+    let n = peer.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], tail);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn blocked_first_slab_datagram_returns_would_block() {
