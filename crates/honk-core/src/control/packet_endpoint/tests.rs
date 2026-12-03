@@ -427,6 +427,79 @@ async fn dropped_join_waiter_keeps_supervisor_until_exported_output_returns() {
     .expect("cancelled join waiter must not cancel owned cleanup");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
+    let (mut plane, _health) = local_plane().await;
+    plane.resource_budget.udp_endpoints = 512;
+    let budget = MemoryBudget::new(384 << 20);
+    let (scope, owner) = scope(&budget);
+    let baseline = budget.used();
+    let target = "198.51.100.1:443".parse().unwrap();
+    for (capacity, expected) in [
+        (plane.packet_udp_capacity(), 64),
+        (plane.xdp_udp_capacity(), 256),
+    ] {
+        let pool = Arc::new(
+            UdpEndpointPool::with_packet_reply_factory(
+                capacity,
+                Arc::new(Replies(Arc::from([
+                    PacketRealm::singleton(scope.clone()).unwrap()
+                ]))),
+                Arc::clone(&budget),
+            )
+            .unwrap(),
+        );
+        let fixed = budget.used() - baseline;
+        eprintln!("pool_capacity={capacity} pool_reserved_bytes={fixed}");
+        let (removed, mut removals) = mpsc::channel(expected);
+        pool.set_remove_sink(removed);
+        let slow = Arc::new(tokio::sync::Semaphore::new(expected + 1));
+        let stats = crate::stats::StatsManager::new();
+        let client_ip = "192.0.2.1".parse().unwrap();
+        let reserve = |index: usize| {
+            pool.reserve_or_enqueue_at(
+                scope.scope(),
+                SocketAddr::new(client_ip, 41000 + index as u16),
+                target,
+                b"x",
+                None,
+                crate::ebpf::UdpFlowOwner::packet(),
+                pool.initialization_epoch(),
+                Arc::clone(&slow).try_acquire_owned().unwrap(),
+                super::super::udp_endpoint::queue_now(),
+                &stats,
+            )
+        };
+        let mut leases = Vec::with_capacity(expected);
+        for i in 0..expected {
+            let EndpointReservation::Initializing(lease) = reserve(i) else {
+                panic!("endpoint {} of {expected} must be admitted", i + 1);
+            };
+            leases.push(lease);
+        }
+        assert!(matches!(
+            reserve(expected),
+            EndpointReservation::CapacityRejected
+        ));
+        drop(leases);
+        for _ in 0..expected {
+            pool.finish_removal(&removals.try_recv().unwrap(), true);
+        }
+        assert_eq!(budget.used(), baseline + fixed);
+        assert!(pool.shutdown().await.joined);
+        drop(pool);
+        assert_eq!(budget.used(), baseline);
+    }
+    plane.resource_budget.udp_endpoints = 23;
+    assert_eq!(
+        (plane.xdp_udp_capacity(), plane.packet_udp_capacity()),
+        (23, 23)
+    );
+    drop((owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn retained_udp_bytes_keep_their_charge_after_lease_and_pool_drop() {
     let budget = MemoryBudget::new(32 << 20);

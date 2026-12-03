@@ -1102,11 +1102,12 @@ async fn run_capture(
     } = prepared;
     let mut devices = StartupDevices(devices);
     plane.stats_handle().install_xdp(Arc::clone(&diagnostics));
+    let udp_capacity = plane.xdp_udp_capacity();
     let (endpoints, mut owner, mut drivers) = match shared_runtime
         .spawn(PacketEndpoints::start_driven(
             plane,
             scope_pairs,
-            64,
+            udp_capacity,
             dns_bind,
             standalone_dns_scope,
         ))

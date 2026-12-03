@@ -503,6 +503,12 @@ impl ControlPlane {
     pub(crate) fn packet_udp_capacity(&self) -> usize {
         self.resource_budget.udp_endpoints.min(64)
     }
+
+    #[cfg(packet_datapath)]
+    pub(crate) fn xdp_udp_capacity(&self) -> usize {
+        self.resource_budget.udp_endpoints.min(256)
+    }
+
     #[cfg(feature = "native-api")]
     pub(crate) fn log_files(&self) -> LogFiles {
         self.log_files.clone()
