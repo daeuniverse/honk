@@ -6,6 +6,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::UdpSocket;
 
+#[cfg(target_os = "linux")]
+mod support;
+
 thread_local! {static COUNT: Cell<Option<usize>> = const {Cell::new(None)};}
 
 struct Counting;
@@ -89,19 +92,7 @@ fn warmed_io_uring_batch_round_trips_without_allocating() {
     let budget = MemoryBudget::new(2 << 20);
     let mut ring = match UdpRing::<UdpSocket, Box<[u8]>>::new(&budget, 2, 4, 1024) {
         Ok(r) => r,
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(
-                    libc::EPERM
-                        | libc::EACCES
-                        | libc::ENOSYS
-                        | libc::EINVAL
-                        | libc::ENOMEM
-                        | libc::EOPNOTSUPP
-                )
-            ) =>
-        {
+        Err(e) if support::host_unavailable(&e) => {
             assert_eq!(budget.used(), 0);
             eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
             return;

@@ -247,10 +247,15 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
             .filter(|s| s.handle == h && s.socket.is_some())
     }
 
+    /// Stop receiving and cancel outstanding operations. If a send was staged, call
+    /// [`Self::take_send`] before waiting and after completions until it restores the payloads
+    /// to the queue and returns the result. Retirement never discards an uncollected send.
     pub fn retire(&mut self, h: SocketHandle) {
         self.state().retire(h);
     }
 
+    /// A retiring slot stays live until all target and cancel CQEs arrive and the caller
+    /// collects any completed send. In the latter case there may be no further CQE to wait for.
     pub fn retained(&self, h: SocketHandle) -> bool {
         self.slot(h).is_some()
     }

@@ -5,24 +5,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "../../../tests/support/mod.rs"]
+mod support;
+
 type Ring = UdpRing<Arc<UdpSocket>, Box<[u8]>>;
 
 fn open(b: &Arc<MemoryBudget>, n: usize, p: usize) -> Option<Ring> {
     match Ring::new(b, n, p, 2048) {
         Ok(r) => Some(r),
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(
-                    libc::EPERM
-                        | libc::EACCES
-                        | libc::ENOSYS
-                        | libc::EINVAL
-                        | libc::ENOMEM
-                        | libc::EOPNOTSUPP
-                )
-            ) =>
-        {
+        Err(e) if support::host_unavailable(&e) => {
             eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
             assert_eq!(b.used(), 0);
             None
@@ -41,6 +32,60 @@ fn next(r: &mut Ring) -> RingEvent {
         assert!(Instant::now() < end, "missing target completion");
         std::thread::yield_now();
     }
+}
+
+#[test]
+fn invalid_or_unfunded_ring_setup_is_not_host_unavailable() {
+    for errno in [libc::EINVAL, libc::ENOMEM] {
+        assert!(
+            !support::host_unavailable(&io::Error::from_raw_os_error(errno)),
+            "unexpected skip for errno {errno}"
+        );
+    }
+    for errno in [libc::EPERM, libc::EACCES, libc::ENOSYS, libc::EOPNOTSUPP] {
+        assert!(support::host_unavailable(&io::Error::from_raw_os_error(
+            errno
+        )));
+    }
+}
+
+#[test]
+fn retiring_before_or_after_tx_completion_requires_collecting_the_send() {
+    let budget = MemoryBudget::new(2 << 20);
+    let Some(mut r) = open(&budget, 1, 2) else {
+        return;
+    };
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for retire_first in [true, false] {
+        let h = r.register(0, socket.clone(), false).unwrap();
+        let mut q = VecDeque::from([Box::from(*b"tx") as Box<[u8]>]);
+        r.send(
+            h,
+            UdpTxMeta::new(peer.local_addr().unwrap().into()),
+            &mut q,
+            1,
+        )
+        .unwrap();
+        if !retire_first {
+            assert!(matches!(next(&mut r), RingEvent::Ready(done) if done == h));
+            assert!(r.send_drained(h));
+        }
+        r.retire(h);
+        while !r.slot(h).unwrap().rx.drained() || !r.send_drained(h) {
+            assert!(matches!(next(&mut r), RingEvent::Ready(done) if done == h));
+        }
+        assert!(r.retained(h));
+        match r.take_send(h, &mut q).unwrap() {
+            Err(e) if retire_first => assert_eq!(e.raw_os_error(), Some(libc::ECANCELED)),
+            result => assert_eq!(result.unwrap(), 1),
+        }
+        assert_eq!(q.pop_front().unwrap().as_ref(), b"tx");
+        assert!(!r.retained(h));
+        assert!(r.send_drained(h));
+    }
+    drop(r);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
