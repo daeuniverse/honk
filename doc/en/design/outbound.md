@@ -30,14 +30,14 @@ its proxy server.
 
 ## Implementation ownership
 
-Public `proxy::*`, `quic::*`, and `quic_boring::*` imports remain supported.
+Public transport types live in `proxy` and `quic`; the `quic_boring` facade has been removed.
 Implementations are split into ordinary Rust modules:
 
 | Area | Implementation owners |
 | --- | --- |
 | Proxy contracts | `proxy/{error,packet,outbound,registry}.rs` |
 | Protocol families | `proxy/shadowsocks/{mod,aead2022,stream}.rs`; `proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
-| QUIC | `quic/{path_health,flow_control,metrics,endpoint,client,stream,boring}.rs` |
+| QUIC | `quic/{path_health,flow_control,metrics,client,stream}.rs`; `quic/engine/` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
 | Score and health | `group/score/{evidence,ranking,feedback}.rs`; `alive/{health,urltest}.rs` |
 | Session pool | `session/{maintenance,speculative}.rs` |
@@ -49,9 +49,8 @@ make its fields public. REALITY, TLS, stream transport, and UoT stay shared
 rather than VLESS-owned. Existing test topic names stay intact within their
 owning family. Physical file/line and defining-module metadata change with
 ownership: public re-exports do not preserve `type_name` or default tracing
-targets. A log filter for the former `quic_boring`, `vless_mux`, or
-`shadowsocks_2022` target must use `quic::boring`, `proxy::vless::mux`, or
-`proxy::shadowsocks::aead2022` under the `honk_outbound::` prefix.
+targets. Filters for `vless_mux` and `shadowsocks_2022` now use
+`honk_outbound::proxy::vless::mux` and `honk_outbound::proxy::shadowsocks::aead2022`.
 
 ## Registry and capability model
 
@@ -482,7 +481,7 @@ reported deterministically in original address order.
 ## TLS, fingerprinting, ECH, and pins
 
 All production TLS in the outbound and DNS transport stacks uses BoringSSL. TCP uses `boring` and
-`tokio-boring`; QUIC uses the custom `quinn-proto` crypto backend. The trust
+`tokio-boring`; QUIC uses quiche with the same BoringSSL. The trust
 store is built from `webpki-root-certs`. Explicit no-verify connectors exist for
 configured insecure operation and for REALITY, whose own post-handshake check
 replaces PKI.
@@ -934,37 +933,20 @@ only the five-byte header buffer.
 
 ## QUIC stack
 
-TUIC, Juicity, and Hysteria2 use quinn 0.11. `src/quic.rs` owns transport tuning,
-marked endpoints, connection single-flight, rotation, stream wrappers, and
-shared fragmentation support. Protocol handlers translate node settings into
-`QuicClientOptions`; the shared layer does not inspect protocol-specific fields.
+TUIC, Juicity, Hysteria2, DoQ and DoH3 use `Glassyiris/quiche` with BoringSSL.
+`DirectUdp` runs marked sockets through `honk-io`; a proxy-backed DNS connection uses its selected `PacketTransport`.
+DoH3 uses `quiche::h3`. Hysteria2 keeps its own `hysteria2/h3.rs` auth exchange: it omits `SETTINGS_H3_DATAGRAM` for interoperability with official quic-go peers.
 
-The async `client_config(node, alpn, QuicClientOptions)` may discover ECH. It
-builds a quinn ClientConfig over the BoringSSL crypto backend. Options include
-`congestion_factory` for cubic/new_reno/bbr or hy2 fixed-rate `BrutalConfig`,
-keep-alive, stream/conn receive windows, and MTU discovery. Client `Endpoint`
-uses `SO_MARK`'ed UDP sockets. The module also owns `QuicBiStream` and
-`#[cfg(test)] testutil` rustls in-process interop servers.
+`client_config(node, alpn, QuicClientOptions)` prepares ECH, keepalive, congestion, receive windows and path MTU.
+`bbr` maps to `Bbr2Gcongestion` with BBRv3 parameters. A v1 request warns once and uses that same controller.
+A positive Hysteria2 upload rate selects Brutal. See [QUIC socket tuning](../reference/cli.md#honk_quic_gso).
 
 ### BoringSSL crypto backend
 
-`src/quic/boring.rs` implements the client side of `quinn_proto::crypto::Session`
-over BoringSSL's QUIC APIs (`SSL_set_quic_method`, `SSL_provide_quic_data`,
-`SSL_export_keying_material`). It provides:
+quiche handles packet protection and TLS 1.3. `QuicConnection::handshake_data()` returns
+`QuicHandshakeData { cipher_suite, session_reused, early_data_accepted }` after the handshake.
 
-- TLS 1.3 handshake bytes and traffic-secret delivery;
-- RFC 9001 initial, handshake, and 1-RTT packet keys via HKDF;
-- AES-GCM and ChaCha20-Poly1305 packet protection via `boring::aead`;
-- AES or ChaCha20 header protection via `aes` and `chacha20`;
-- key update and Retry integrity; and
-- QUIC transport-parameter exchange.
-
-Header protection is packet-number-length aware. The first byte is unmasked
-before deriving a received packet's one-to-four-byte packet-number length; only
-that many bytes are masked or unmasked. Treating every number as four bytes
-corrupts the following payload for short packet numbers and self-cancels against same-bug peers.
-
-A process-wide, bounded `SESSION_TICKETS` cache stores BoringSSL TLS 1.3
+A process-wide, bounded `TICKETS` cache stores BoringSSL TLS 1.3
 sessions by ticket key. Proxy keys include host, port, SNI, and ordered ALPN.
 Every key is partitioned by `skip_cert_verify`, so verified and unverified
 connections never share a ticket. BoringSSL has no implicit client cache and
@@ -973,12 +955,7 @@ resume nor store tickets, because a PSK handshake would bypass the certificate
 pin. Rejected cached sessions are evicted without deleting a newer concurrent
 ticket.
 
-The backend can carry real ECH for hy2/juicity/tuic/DoQ/DoH3 and the Chrome QUIC
-ClientHello. Proxy outbounds do not expose early packet keys to quinn, so they
-send no 0-RTT early payload. No supported official TUIC, Juicity, or Hysteria2
-server has accepted such early data in interoperability checks.
-
-Server probing (`rtt_probe`) found that quic-go supports session resumption and that the official tuic-server issues no tickets. rustls lacks client ECH; quiche lacks per-connection ECH hooks.
+The fork supports per-connection ECH and the Chrome QUIC ClientHello. Production clients restore TLS tickets for 1-RTT only, without importing prior QUIC transport limits or sending early application data. Real 0-RTT peers are confined to test support.
 
 ### Shared client ownership
 
@@ -996,10 +973,10 @@ including adaptive receive and send floors and cooldowns, belong to the runtime,
 not the optional client slot. Warm release, rebuild, and speculative clients
 therefore reuse the same learned path profile.
 
-Each pooled QUIC connection samples Quinn path and UDP I/O counters once per
+Each pooled QUIC connection samples quiche path and UDP I/O counters once per
 second for the aggregate `quic` section of `/stats`. Temporary URL and health
 probe connections are intentionally excluded. The same sample drives
-per-address-family flow-control profiles from honk Quinn's application-delivered
+per-address-family flow-control profiles from the fork's application-delivered
 and peer-acknowledged stream counters, connection-credit gauges, and
 stream-blocked frames.
 
@@ -1021,12 +998,12 @@ pressured.
 
 Native TUIC and Hysteria2 UDP endpoints use a per-send deadline of
 `clamp(4 × SRTT, 1 s, 5 s)`. A deadline alone never closes the connection,
-because Quinn parks a send while congestion control holds capacity. The path
+because a send can wait while congestion control holds capacity. The path
 watchdog closes the connection, so the next flow redials, only when no newly
 acknowledged QUIC packet is observed for `max(8 × SRTT, 10 s)` while at least
 three ack-eliciting packets sent since the last acknowledgement are still
 unacknowledged. Observed delivery progress resets that clock. Attempted UDP
-packets are never replayed. TUIC also enables Quinn PING keepalive, including
+packets are never replayed. TUIC also enables QUIC PING keepalive, including
 its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 
 ### Protocol contracts
@@ -1035,7 +1012,7 @@ its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 | --- | --- | --- | --- |
 | TUIC v5 (`src/proxy/tuic.rs`) | TLS-exporter authentication on a uni stream; one TCP bi stream per flow | QUIC datagrams, fragmentation, and uni-stream fallback when datagrams are unavailable | 10 s heartbeat; default 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB, with node overrides |
 | Juicity (`src/proxy/juicity.rs`, verified juicity-rs server interop) | ALPN `h3`; TLS-exporter auth; bi-stream header `[network][trojanc metadata]` | One bi stream per client source; opened once with `[network=3][metadata]`, then `[metadata][u16 length][payload]` records in both directions, each naming its own destination or source | Upstream juicity/juicity-rs default BBR; 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB |
-| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects `quic::BrutalConfig` (window = max(rate×RTT, 10×MTU), ignores loss), otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
+| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects the fork’s fixed-rate Brutal controller, otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
 
 The Go `juicity-server` v0.4.3 has an implementation-specific UDP relay limit.
 Its 1,500-byte requested buffer is rounded to 2,048 bytes, and the server
@@ -1073,14 +1050,7 @@ the first send onward.
 The server must DNAT the range to its listener. Receive metadata rewrites the
 reply source port to the nominal remote port so QUIC sees one stable peer.
 
-A 1.25 MiB quinn window limits streams to ~12.5MB/s per 100ms RTT. The
-connection window also budgets memory; slow consumers buffer ~3× it. It starts
-at 8 MiB, and honk's quinn fork grows it like quic-go
-(`TransportConfig::receive_window_autotune`). When more than half the window was
-read in an epoch and reading that fraction took under `4 × fraction × RTT`, it
-doubles, up to the larger of 32 MiB and the configured window. Growth is driven
-by bytes the application read, so a slow consumer does not inflate it, and the
-window never shrinks. Overrides:
+The initial connection receive window is 8 MiB. quiche caps its receive-window growth at the larger of the configured window and 32 MiB. Overrides:
 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window`, hy2 `hy2_init_*`.
 
 ## AnyTLS session engine
@@ -1366,7 +1336,7 @@ pool deposit and replenishment.
 
 WireGuard (`proxy/wireguard/`) is a layer-3 userspace tunnel: boringtun 0.7.1 provides the Noise transport and
 `honk-netstack` the inner TCP/UDP stack. Both live behind one `Mutex<Inner { stack, tunn, .. }>` per tunnel,
-following quinn's connection-state model: application flows (`FlowIo` for TCP, `WgUdpTransport` for UDP) lock it
+where application flows (`FlowIo` for TCP, `WgUdpTransport` for UDP) lock it
 directly for `tcp_read`/`tcp_write`/`udp_send`, register their waker under that same lock, and wake the owner task
 through a `Notify` when `take_tx_wakeup()` says they produced something to send.
 
@@ -1374,7 +1344,7 @@ through a `Notify` when `take_tx_wakeup()` says they produced something to send.
 
 One owner task per tunnel runs the outer socket, decryption, transmit pulls and timers:
 
-- The outer socket is a marked UDP socket (`util::marked_udp_socket`, the bypass mark) driven through quinn-udp:
+- The outer socket is a marked UDP socket (`util::marked_udp_socket`, the bypass mark) driven through `honk-io`:
   `recvmmsg` batches, GRO receive and GSO send. Runs of equal-size ciphertexts become one GSO send.
 - The receive queue is requested at the process memory share (the most a tunnel's windows can hold), capped at 64 MiB (`SO_RCVBUFFORCE`, so the
   kernel enforces twice that, 128 MiB; without `CAP_NET_ADMIN` the plain option, clamped by `rmem_max`). All flows

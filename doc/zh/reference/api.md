@@ -1077,11 +1077,9 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 
 每条流最多 16 个客户端，每个客户端最多排队 64 个事件，每 15 秒发一次心跳注释。16 个名额用满后，新连接返回 `503 temporarily_unavailable`，带 `Retry-After`。游标过期、属于别的流或实例、或过滤器不同时，在 HTTP 200 之前返回 `409 event_cursor_expired`；队列已满或重放记录丢失时直接断流。
 
-与 Clash `/logs` 相同，捕获始终排除 `quinn::endpoint` 与 `boringtun` 目标：前者的端点驱动任务 ERROR 与 honk 自行报告、带有上下文的 carrier 故障重复；boringtun 的握手重试和会话过期日志不带节点名（同样的事件由 WireGuard driver 只报告一次）。
+与 Clash `/logs` 相同，捕获排除 `boringtun`：其握手重试和会话过期日志不带节点名，WireGuard 驱动会报告带节点名的事件。
 
 缩容会让被淘汰记录的游标失效。
-
-和 Clash `/logs` 一样，捕获始终排除 `quinn::endpoint` 目标：它由 endpoint 驱动任务报出的 ERROR，会和 honk 自己报告、带上下文的 carrier 故障重复。
 
 `PATCH /runtime/settings` 使用 JSON 合并语义，只接受 capability 声明列出的字段：
 
@@ -1621,7 +1619,7 @@ HTTP/2 驱动任务在完成或取消后释放，因此组扫描不会为每个�
 
 两个延迟接口都会一直持有已接纳的任务，直到测量清理结束，即使 HTTP 客户端已经断开。owner 接纳失败时返回 `503`，这个响应会区分容量耗尽、检查已停止和 worker 失败。
 
-QUIC 探测超时，或等待正常关闭，都属于测量结果，不代表健康检查 owner 失败。有限的对端通知宽限期结束之后，先停止并等 Quinn 驱动任务结束，再停止并等 packet-adapter worker 结束。
+QUIC 探测超时或等待正常关闭都属于测量结果，不代表健康检查任务失败。探测在调用方任务内驱动握手和限时关闭，关闭宽限期不计入延迟。
 
 真正的受管 worker 失败，仍然会关闭健康检查的接纳。
 
@@ -1797,9 +1795,9 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 | `lostPackets` | 排除 PLPMTUD 探测的丢包数 |
 | `sentPlpmtudProbes`、`lostPlpmtudProbes` | 独立的 PLPMTUD 探测计数 |
 | `txIos`、`rxIos` | 反映批处理效率的 I/O 次数 |
-| `transportTxWouldBlock` | 64 包适配器队列已满的次数；Quinn 会重试 |
+| `transportTxWouldBlock` | 保留的兼容字段；发送路径不再经过中间队列 |
 | `transportTxDrops` | 代理传输报告拥塞或超时后主动丢弃的报文数 |
-| `transportRxDrops` | 适配器接收队列已满的次数 |
+| `transportRxDrops` | 保留的兼容字段；驱动直接从传输层接收 |
 | `sessionRxDrops` | TUIC/Hysteria2 的 256 包 session 队列已满的次数 |
 | `sendTimeouts` | 启用指标的连接上，仍计入当前 no-ACK 等待、但发送期限已到的 UDP 发送次数 |
 | `pathStalls` | 路径监视器在完整 no-ACK 宽限期后退役的共享 QUIC 连接数 |

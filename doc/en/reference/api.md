@@ -1453,7 +1453,7 @@ The logs capability advertises these limits as `max_buffered_records` and `reten
 
 When effective recording stops, retained logs are released and resume cursors expire.
 
-Like Clash `/logs`, capture always omits the `quinn::endpoint` and `boringtun` targets: the endpoint-driver ERROR duplicates carrier failures that honk reports with their own context, and boringtun's handshake-retry and session-expiry lines carry no node name (the same events are reported once by the WireGuard driver).
+Like Clash `/logs`, capture omits `boringtun`: its handshake-retry and session-expiry lines carry no node name. The WireGuard driver reports those events with the node name.
 
 Use `Last-Event-ID` for resume. Logs have independent stream- and filter-bound cursors and, like `/events`, send ready → replay → live, retaining the supplied cursor on ready until replay advances it. Both reject expired, foreign or filter-changed cursors with `409 event_cursor_expired` before 200, allow 16 clients with 64 queued events each, disconnect full queues and send 15-second heartbeat comments.
 
@@ -1726,7 +1726,7 @@ A measurement admitted before reload can still return its result. Registered nod
 
 On-demand delay exchanges do not report business outcomes or populate configured Score comparison cohorts. Actual preliminary server or session preparation may report aggregate warm-up setup only. It does not fabricate the caller's URL as its own target or provide promotion proof.
 
-Both delay routes retain admitted jobs through measurement cleanup even if the HTTP client disconnects. Owner-admission `503` responses distinguish exhausted capacity, stopped checks and failed workers. A QUIC probe timeout or normal close linger is a measurement result, not a failed health owner. After the bounded peer-notification grace, Quinn drivers and then packet-adapter workers are stopped and joined.
+Both delay routes retain admitted jobs through measurement cleanup even if the HTTP client disconnects. Owner-admission `503` responses distinguish exhausted capacity, stopped checks and failed workers. A QUIC probe timeout or normal close linger is a measurement result, not a failed health owner. The probe drives the handshake and bounded close on the caller's task; the grace period does not enter the measured latency.
 
 Actual owned-worker failure still closes health admission.
 
@@ -1914,9 +1914,9 @@ honk never shrinks a learned window because application demand is low. It never 
 | `lostPackets` | Packet losses excluding PLPMTUD probes |
 | `sentPlpmtudProbes`, `lostPlpmtudProbes` | Separate PLPMTUD probe counters |
 | `txIos`, `rxIos` | I/O counts exposing batching efficiency |
-| `transportTxWouldBlock` | Full 64-packet adapter queues; Quinn retries |
+| `transportTxWouldBlock` | Retained compatibility field; there is no intermediate transmit queue |
 | `transportTxDrops` | Datagrams intentionally discarded after the proxied transport reports congestion or timeout |
-| `transportRxDrops` | Full adapter receive queues |
+| `transportRxDrops` | Retained compatibility field; the driver receives directly from the transport |
 | `sessionRxDrops` | Full 256-packet TUIC or Hysteria2 session queues |
 | `sendTimeouts` | UDP sends on a metrics-enabled connection whose deadline expired while still admitted into that connection's current no-ACK wait |
 | `pathStalls` | Shared QUIC connections retired by the path watchdog after a full no-ACK grace |

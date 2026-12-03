@@ -207,7 +207,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `HONK_UI_DOWNLOAD_URL` | 省略，未设置 | 最高优先级的 dashboard ZIP URL，覆盖 `assets.ui.url`。见 [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url)。 |
 | `HONK_POOL_DISABLE` | 省略，未设置 | 绕过 Ready 流和裸 TCP 两类池。见 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
 | `HONK_QUIC_GSO` | 省略，未设置 | 强制开启或关闭 QUIC 出站的 UDP GSO。见 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
-| `HONK_QUIC_BBR` | 省略，`v3` | 选择 `congestion_control: bbr` 背后的 BBR 实现。见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
+| `HONK_QUIC_BBR` | 省略 | 兼容旧的 BBR v1 请求，见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核数 | `honk-core` 的 Tokio worker 数量。见 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |
 | `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆盖进程名路由和原生 UDP 接收追踪共用的原始内核 BTF。见 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
 | `DAE_LOCATION_ASSET` | 省略，未设置 | `honk-core` 和 `honk-tool` 最先检查其中 `geoip.dat` 和 `geosite.dat` 的目录。 |
@@ -236,9 +236,9 @@ HONK_POOL_DISABLE=1 honk-core
 HONK_QUIC_GSO=1 honk-core
 ```
 
-`1` 或不区分大小写的 `true` 强制开启 UDP GSO；其他任何值都强制关闭，空值也一样。该值第一次使用后缓存。
+`1` 或不区分大小写的 `true` 请求在常规 socket 上开启 GSO，其他值均关闭。覆盖值在首次使用后缓存。Hysteria2 混淆与端口跳跃始终禁用 GSO。
 
-没覆盖时，GSO 在保守的 1252 字节 MTU 下保持关闭。显式设了更大的 `mtu`，honk 就自动开启 GSO，并把批量限制在最多 16 个 segment。
+未覆盖时，`max_udp_payload_size` 默认 1252 字节，GSO 关闭；较大的 `mtu` 启用最多 16 段的批量发送。GSO 发送返回 `EMSGSIZE` 时，驱动为该连接关闭 GSO，把尚未发送的数据报改为不分段发送。
 
 ### HONK_QUIC_BBR
 
@@ -246,11 +246,7 @@ HONK_QUIC_GSO=1 honk-core
 HONK_QUIC_BBR=v1 honk-core
 ```
 
-选择 `bbr` 拥塞控制背后的实现，适用于 TUIC 的 `congestion_control: bbr`、Juicity，以及没有设置上传速率的 Hysteria2。
-
-`v3` 是 BBRv3。`v1` 是 quinn 原有的 BBR，不响应丢包；在高带宽时延积路径上，quinn-proto 0.11.16 及以上的接收端可能以 `too many gaps in stream buffer` 中止它的上传。
-
-默认 `v3`；其他值会触发 warning，并保持默认。
+TUIC 的 `congestion_control: bbr`、Juicity 和未配置上传速率的 Hysteria2 均使用 quiche 的 `Bbr2Gcongestion`，采用 BBRv3 参数。`v1` 会记录一次警告并回退到同一控制器，不会启用 BBR v1。
 
 ### TOKIO_WORKER_THREADS
 

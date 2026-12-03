@@ -149,11 +149,9 @@ conn 窗口同时是每连接内存预算，因此慢消费者最多缓冲约 3 
 
 ### `quic_mtu`
 
-用 `mtu` 设置 QUIC UDP 载荷大小。取 1200 到 65527 之间的整数。通告的接收大小默认为 `1252`，范围相同。
+`mtu` 设置 QUIC 收发共用的 `max_udp_payload_size`，默认为 1252 字节，范围为 1200–65527。路径 MTU 发现可能限制实际报文大小。
 
-发送 MTU 从 1200 开始，通过路径 MTU 发现增长。显式 `mtu` 同时设置初始发送 MTU 和发现上限。
-
-大于 1252 时在常规 socket 上启用 GSO，但不包括 Hysteria2 混淆和跳端口 socket。`HONK_QUIC_GSO=0` 强制关闭 GSO。
+大于 1252 时在常规 socket 上启用 GSO，但不包括 Hysteria2 混淆和跳端口 socket。`HONK_QUIC_GSO=0` 强制关闭 GSO。GSO 返回 `EMSGSIZE` 后，该连接改用不分段发送。
 
 分享链接里格式错误或超出范围的 `mtu` 会被忽略，不会使链接被拒绝。
 
@@ -614,7 +612,7 @@ node {
 | 协议 | 链接输入 | 节点字段 / 行为 |
 | --- | --- | --- |
 | TUIC | `uuid:password` userinfo | 通用 `username` / `password`；供 `tuic_uuid` / `tuic_password` 的 handler 回退使用 |
-| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 即 quinn 原有的 BBR 或 BBRv3，由 `HONK_QUIC_BBR` 选择。省略时为 `cubic`；未知值产生 warning 并回退到 cubic |
+| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 使用带 BBRv3 参数的 quiche `Bbr2Gcongestion`。省略时为 `cubic`；未知值产生 warning 并回退到 cubic |
 | TUIC | `alpn` | 逗号分隔的 ALPN 覆盖值；分享链接默认 `tuic`；原始 Clash/Mihomo 导入使用下述来源默认值 |
 | TUIC | `initStreamReceiveWindow` / `initConnReceiveWindow` | 接收窗口覆盖值 |
 | Juicity | `uuid:password` userinfo | 通用 `username` / `password`；供 `juicity_uuid` / `juicity_password` 的 handler 回退使用 |
@@ -629,7 +627,7 @@ node {
 }
 ```
 
-`HONK_QUIC_BBR` 选择 `congestion_control=bbr` 使用的 BBR 版本，见[环境变量](cli.md#环境变量)。
+`HONK_QUIC_BBR=v1` 记录警告，仍使用 `Bbr2Gcongestion`；见[环境变量](cli.md#环境变量)。
 
 原始 Clash/Mihomo `proxies` 条目中的 TUIC `alpn` 缺失或为 null 时，会补为 `h3`。显式非空列表保留顺序；显式空列表或空白字符串继续使用 honk 既有的 `tuic` 回退，并不表示不发送 ALPN。该来源默认值不适用于原生分享链接、扁平节点、sing-box `outbounds` 或文本记录格式。
 

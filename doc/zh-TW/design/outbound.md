@@ -27,14 +27,13 @@
 
 ## 實作模組歸屬
 
-公開的 `proxy::*`、`quic::*` 與 `quic_boring::*` import 路徑仍受支援。實作按職責
-拆成普通 Rust 模組：
+公開的傳輸型別位於 `proxy` 和 `quic`；舊的 `quic_boring` 介面已移除。各模組職責如下：
 
 | 範圍 | 實作模組 |
 | --- | --- |
 | Proxy 契約 | `proxy/{error,packet,outbound,registry}.rs` |
 | 協定族 | `proxy/shadowsocks/{mod,aead2022,stream}.rs`；`proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
-| QUIC | `quic/{path_health,flow_control,metrics,endpoint,client,stream,boring}.rs` |
+| QUIC | `quic/{path_health,flow_control,metrics,client,stream}.rs`；`quic/engine/` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
 | Score 與健康 | `group/score/{evidence,ranking,feedback}.rs`；`alive/{health,urltest}.rs` |
 | Session pool | `session/{maintenance,speculative}.rs` |
@@ -44,9 +43,8 @@
 共享狀態仍留在共同的父模組裡，子模組不公開這些欄位。REALITY、TLS、stream
 transport 和 UoT 仍由多個協定共用，不歸 VLESS 獨佔。既有的測試名稱保留在對應協定
 族內。實體檔案、行號和定義模組的 metadata 會隨歸屬變化；公開 reexport 不會保留
-`type_name` 或預設 tracing target。舊的 `quic_boring`、`vless_mux`、
-`shadowsocks_2022` 日誌過濾目標，應改成 `honk_outbound::` 字首下的
-`quic::boring`、`proxy::vless::mux`、`proxy::shadowsocks::aead2022`。
+`type_name` 或預設 tracing target。`vless_mux` 和 `shadowsocks_2022` 的日誌篩選目標現為
+`honk_outbound::proxy::vless::mux` 和 `honk_outbound::proxy::shadowsocks::aead2022`。
 
 ## Registry 與 capability 模型
 
@@ -421,7 +419,7 @@ socket mark 和安全設定保持一致。TCP TLS 建立與 QUIC 協定初始化
 ## TLS、指紋、ECH 與 pin
 
 出站和 DNS transport 棧裡，正式環境的 TLS 全部使用 BoringSSL。TCP 用 `boring` 和
-`tokio-boring`；QUIC 用自訂的 `quinn-proto` crypto backend。信任庫由
+`tokio-boring`；QUIC 用以同一 BoringSSL 為基礎的 quiche。信任庫由
 `webpki-root-certs` 建置。顯式 no-verify connector 只用於設定的不安全模式和
 REALITY；REALITY 用自己的握手後檢查替代 PKI。
 
@@ -769,43 +767,22 @@ raw socket。random-mode Direct 每次 write 最多確認並複製 8 KiB。Heade
 
 ## QUIC 棧
 
-TUIC、Juicity 和 Hysteria2 使用 quinn 0.11。`src/quic.rs` 負責 transport 調優、
-帶 mark endpoint、連線 single-flight、rotation、stream wrapper 和共享分片支援。
-協定 handler 把節點設定轉換成 `QuicClientOptions`，共享層不讀取協定特有欄位。
+TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 與 BoringSSL。`DirectUdp` 透過 `honk-io` 驅動帶有 mark 的 socket；代理 DNS 使用選定的 `PacketTransport`。DoH3 使用內建的 `quiche::h3`。Hysteria2 保留專用的 `hysteria2/h3.rs` 認證交換，省略 `SETTINGS_H3_DATAGRAM`，以相容於官方 quic-go 伺服器。WireGuard 的外層 UDP 收送也使用 `honk-io`。
 
-非同步的 `client_config(node, alpn, QuicClientOptions)` 可以發現 ECH，並用 BoringSSL crypto backend 建置 quinn ClientConfig。選項包括 `congestion_factory`、keep-alive、stream 和 conn 接收視窗，以及 MTU discovery；`congestion_factory` 可取 cubic/new_reno/bbr，hy2 定速時用 `BrutalConfig`。client `Endpoint` 使用帶 `SO_MARK` 的 UDP socket。本模組還提供 `QuicBiStream`，以及 `#[cfg(test)] testutil` 中基於 rustls 的行程內互通伺服器。
+`client_config(node, alpn, QuicClientOptions)` 準備 ECH、保活、壅塞控制、接收視窗和路徑 MTU。`bbr` 使用帶有 BBRv3 參數的 `Bbr2Gcongestion`；要求 v1 時記錄一次警告，仍使用同一控制器。Hysteria2 設定正值上傳速率時改用 Brutal。見 [QUIC socket 調校](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
-`src/quic/boring.rs` 透過 BoringSSL QUIC API 實作 client 側的
-`quinn_proto::crypto::Session`，用到 `SSL_set_quic_method`、
-`SSL_provide_quic_data` 和 `SSL_export_keying_material`。它提供：
+quiche 處理封包保護和 TLS 1.3 交握。交握完成後，`QuicConnection::handshake_data()` 傳回 `QuicHandshakeData { cipher_suite, session_reused, early_data_accepted }`。
 
-- TLS 1.3 握手位元組與 traffic-secret 交付；
-- RFC 9001 initial、handshake 與 1-RTT packet key；
-- 透過 `boring::aead` 實作 AES-GCM 與 ChaCha20-Poly1305 packet protection；
-- 透過 `aes` 與 `chacha20` 實作 AES 或 ChaCha20 header protection；
-- key update 與 Retry integrity；
-- QUIC transport-parameter 交換。
-
-Header protection 會感知 packet-number 長度。接收時先 unmask 第一位元組，再推導一
-到四位元組的 packet-number 長度，只 mask 或 unmask 相應數量的位元組。如果把所有
-packet number 都當成四位元組，就會破壞短 packet number 後面的 payload；和存在同樣
-錯誤的對端互測時，錯誤會相互抵消。
-
-行程級的有界 `SESSION_TICKETS` cache 按 ticket key 儲存 BoringSSL TLS 1.3
+行程級的有界 `TICKETS` cache 按 ticket key 儲存 BoringSSL TLS 1.3
 session。代理 key 包含 host、port、SNI 和有序 ALPN，且所有 key 都按
 `skip_cert_verify` 分割區，開啟與跳過證書驗證的連線絕不共享 ticket。BoringSSL 沒有
 隱式用戶端快取，session 恢復要求顯式呼叫 `SSL_set_session`。`pinSHA256` 節點既不
 resume，也不儲存 ticket，因為 PSK 握手會繞過證書 pin。被拒絕的快取 session 會被
 淘汰，但不會刪除並行連線寫入的更新 ticket。
 
-這個 backend 可以為 hy2、juicity、tuic、DoQ 和 DoH3 承載真實 ECH 和 Chrome QUIC
-ClientHello。代理出站不向 quinn 暴露 early packet key，因此不會傳送 0-RTT early
-payload。互通檢查中，受支援的官方 TUIC、Juicity 或 Hysteria2 伺服器也都沒有接受
-這類 early data。
-
-`rtt_probe` 做伺服器探測時發現，quic-go 支援 session 恢復，官方 tuic-server 不發 ticket。rustls 缺少 client ECH；quiche 缺少逐連線 ECH hook。
+此分支支援為每條連線設定 ECH 和 Chrome QUIC ClientHello。正式環境的用戶端僅用 TLS 票據恢復 1-RTT，不沿用上次連線的 QUIC 傳輸限制，也不傳送早期應用資料。真正的 0-RTT 僅用於測試。
 
 ### 共享 client 所有權
 
@@ -820,11 +797,11 @@ replacement，現有流可以在舊 clone 上完成。移除最後一份 warm �
 於可選的 client 槽；profile 包含自適應接收/傳送下限和冷卻期。因此 warm 釋放、重
 建和 speculative client 會複用同一份已經學到的路徑畫像。
 
-每條池化的 QUIC connection 每秒取樣一次 Quinn 路徑和 UDP I/O 計數器，彙總到 `/stats` 的 `quic` 欄位。臨時的 URL 和健康探測連線明確排除。取樣使用 honk 的 Quinn fork 中應用已交付/對端已確認的 stream 計數器、connection-credit gauge 和 stream-blocked frame，驅動按位址族儲存的流控 profile。
+每條池化的 QUIC connection 每秒取樣一次 quiche 路徑和 UDP I/O 計數器，彙總到 `/stats` 的 `quic` 欄位。臨時的 URL 和健康探測連線明確排除。取樣使用 honk 的 quiche fork 中應用已交付/對端已確認的 stream 計數器、connection-credit gauge 和 stream-blocked frame，驅動按位址族儲存的流控 profile。
 
 收發方向使用 10 秒 goodput EWMA。SRTT 大於等於 80 ms，且連續三個樣本確認高 BDP 時，會把 connection 的接收或傳送下限朝 `2 x BDP` 提高。對端發來 `DATA_BLOCKED` 時，connection 接收樣本不必再滿足 RTT 條件即可合格，接收下限的目標改為 `max(adaptive_window(BDP), 2 × current_window)`，因為按受限速率算出的 `2 x BDP` 不會讓視窗增長。這仍需連續三個樣本，並遵守每個下限五分鐘的升檔冷卻。stream 接收下限由 `STREAM_DATA_BLOCKED` 單獨觸發加倍，不要求連續三個樣本，因為 connection 的聚合 goodput 判斷不了單條 stream 的需求。每個下限最大 32 MiB，各自執行五分鐘升檔冷卻，不會自動縮小。不需要重連，就能更新目前 connection 以及目前和後續 stream。只有對應的 connection credit 仍受壓時，零進度樣本才會保留未完成的升檔 streak。
 
-原生 TUIC 和 Hysteria2 UDP endpoint 的單次傳送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。僅傳送逾時不會關閉 connection，因為 Quinn 會在擁塞控制佔用容量時掛起傳送。只有當最近一次確認之後發出的 ack-eliciting 封包至少還有三個未確認，且超過 `max(8 × SRTT, 10 s)` 沒有新的 QUIC 封包被確認時，路徑 watchdog 才會關閉該 connection，退役 endpoint，讓下一條流重新撥號。確認有進展就會重設這個時鐘；已嘗試的 UDP 封包絕不重放。TUIC 還啟用 Quinn PING keepalive，包括無法傳送協定心跳封包的 UDP-over-stream 回退路徑。
+原生 TUIC 和 Hysteria2 UDP endpoint 的單次傳送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。僅傳送逾時不會關閉 connection，因為 壅塞控制限制容量時傳送可能等待。只有當最近一次確認之後發出的 ack-eliciting 封包至少還有三個未確認，且超過 `max(8 × SRTT, 10 s)` 沒有新的 QUIC 封包被確認時，路徑 watchdog 才會關閉該 connection，退役 endpoint，讓下一條流重新撥號。確認有進展就會重設這個時鐘；已嘗試的 UDP 封包絕不重放。TUIC 還啟用 QUIC PING keepalive，包括無法傳送協定心跳封包的 UDP-over-stream 回退路徑。
 
 ### 協定契約
 
@@ -832,7 +809,7 @@ replacement，現有流可以在舊 clone 上完成。移除最後一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 認證；每個流一條 TCP bi stream | QUIC datagram、分片，以及沒有 datagram 時的 uni-stream fallback | 10 秒 heartbeat；預設 8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB，可由節點覆蓋 |
 | Juicity（`src/proxy/juicity.rs`，已驗證與 juicity-rs 伺服器互通） | ALPN `h3`；TLS-exporter 認證；bi-stream header `[network][trojanc metadata]` | 每個用戶端來源一條 bi stream；開啟時寫一次 `[network=3][metadata]`，之後雙向均為 `[metadata][u16 length][payload]` record，每條各自標明目的地或來源 | 上游 juicity/juicity-rs 預設 BBR；8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 正值 `hy2_up_mbps` 選擇 `quic::BrutalConfig`（視窗 = max(速率×RTT, 10×MTU)，忽略丟包），否則 BBR；`hy2_down_mbps` 按 bytes/s 寫入 `Hysteria-CC-RX`；同樣預設 8/8 MiB 接收視窗，connection 視窗同樣自動調整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 正值 `hy2_up_mbps` 選擇 此分支的定速 Brutal 控制器，否則 BBR；`hy2_down_mbps` 按 bytes/s 寫入 `Hysteria-CC-RX`；同樣預設 8/8 MiB 接收視窗，connection 視窗同樣自動調整 |
 
 Go 版 `juicity-server` v0.4.3 有一個實作層面的 UDP relay 限制。它申請 1,500 位元組
 buffer，池會把它擴成 2,048 位元組，於是伺服器會截斷更大的分幀封包。互通實測中，
@@ -861,7 +838,7 @@ Hysteria2 沿用 sing-quic 的 lazy TCP 建立方式：開啟雙向流後，撥�
 置的目標埠。伺服器必須把這個埠範圍 DNAT 到 listener。接收 metadata 會把回包
 源埠重寫成 nominal remote 埠，讓 QUIC 只看到一個穩定的 peer。
 
-quinn 的 1.25 MiB 視窗會讓 stream 在 100 ms RTT 下大約受限於 12.5 MB/s。connection window 也限制記憶體；處理緩慢的接收方會緩衝約三倍 connection window 的資料。視窗從 8 MiB 起步，honk 的 quinn fork 透過 `TransportConfig::receive_window_autotune` 按 quic-go 的方式增長：一個 epoch 內，應用讀走超過半個視窗，且讀走這部分耗時少於 `4 × 比例 × RTT` 時，視窗翻倍。上限取 32 MiB 和設定視窗中較大的那個。增長只由應用實際讀走的位元組驅動，處理緩慢的接收方不會放大視窗，視窗也不會縮小。可以用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 以及 hy2 的 `hy2_init_*` 覆蓋預設值。
+連線接收視窗預設從 8 MiB 起步，quiche 的成長上限取 32 MiB 和設定視窗中的較大值。可用 `tuic_init_stream_recv_window`、`tuic_init_conn_recv_window` 和 Hysteria2 的 `hy2_init_*` 覆寫初始視窗。
 
 ## AnyTLS session 引擎
 

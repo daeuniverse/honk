@@ -257,9 +257,9 @@ wire 身份保留 flags、精确的 question 编码、QCLASS 和 EDNS 内容。U
 | DoQ | 一个长生命周期 QUIC connection；每个查询一条双向 stream。 | 支持经所选叶节点的 `PacketTransport`。 |
 | DoH3 | 一个长生命周期 QUIC 与 HTTP/3 session。 | QUIC session 可使用所选叶节点的 `PacketTransport`。 |
 
-代理 DoQ 和 DoH3 把固定 generation 的叶节点 `PacketTransport` 适配成 quinn 的 `AsyncUdpSocket`。每个池化的 QUIC connection 或 HTTP/3 session 持有一个有界 adapter 和 client endpoint，直到 retry 或 shutdown 关闭它们。datagram 边界和 peer 元数据保持不变，内层 QUIC payload 上限为 1252 bytes。adapter 的接收 worker 每读 32 次 transport 就让出一次调度，让 endpoint driver 能在从不挂起的 transport 两批读取之间得到调度。队列还是满的时候，丢弃该 datagram 并计入 `transportRxDrops`，不会对 transport 施加背压。缺少代理 registry 或 packet capability 时 fail-closed，不会绕成直连。直连 QUIC 每次拨号都重新绑定带 bypass mark 的原生 endpoint，重拨不会继承失效路径的本地端口。
+DoQ 和 DoH3 共用基于 BoringSSL 的 quiche 驱动；DoH3 使用内置的 `quiche::h3`。直连拨号新建带 bypass mark 的 `DirectUdp` socket，通过 `honk-io` 收发。代理拨号使用固定 generation 的叶节点 `PacketTransport`，保留数据报边界，载荷上限为 1252 字节。接收循环每读 32 次让出调度，不经过中间适配器队列。缺少 registry 或传包能力时返回失败，不回退到直连。
 
-DNS client task owner 和捕获的 runtime owner 保留同一份 packet-adapter worker join，覆盖 session 发布前握手失败或被取消的路径。关闭和暂停都会等这些 join；worker panic 在回收后仍保留，并让暂停失败。零 timeout 的 endpoint close 只请求关闭，不确认 joined cleanup；健康探测共用同一套 endpoint 关闭协议。
+DNS 任务所有者持有连接驱动，包括尚未发布的握手。会话关闭时等待驱动退出；建连被取消后必须释放 socket 或传输，才能重新拨号。
 
 `-> node-or-group` 强制选一个由 generation 固定的拨号叶节点。没有显式目标时，上游 endpoint 走固定的流量 Router 和组快照。UDP 加代理是有意使用 TCP-DNS；这个策略和普通代理 UDP 流量用的 SOCKS5 RFC 1928 UDP transport 互不相干。
 
