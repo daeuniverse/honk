@@ -4,6 +4,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 
 const XT_CT_NOTRACK_FLAGS: usize = 0x03;
+const RECEIVE_BUF_BYTES: usize = 1 << 20;
+const ZONE_SCAN_RESERVED: usize = 4 << 20;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -279,7 +281,7 @@ fn nft_set_elements(bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-fn legacy_table(ipv6: bool, budget: &Arc<MemoryBudget>) -> io::Result<bool> {
+fn legacy_table(ipv6: bool, budget: ScanBudget<'_>) -> io::Result<bool> {
     let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
     let level = if ipv6 {
         libc::IPPROTO_IPV6
@@ -328,7 +330,7 @@ fn legacy_table(ipv6: bool, budget: &Arc<MemoryBudget>) -> io::Result<bool> {
     if size > 32 * 1024 * 1024 {
         return Err(invalid("legacy table too large"));
     }
-    let _memory = reserve_scan(budget, 40 + size)?;
+    let _memory = budget.reserve(40 + size)?;
     let mut entries = vec![0u8; 40 + size];
     entries[..4].copy_from_slice(b"raw\0");
     entries[32..36].copy_from_slice(&(size as u32).to_ne_bytes());
@@ -397,8 +399,7 @@ fn netfilter_socket(groups: u32, nonblocking: bool) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn receive(fd: &OwnedFd, nonblocking: bool) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = vec![0u8; 1024 * 1024];
+fn receive(fd: &OwnedFd, nonblocking: bool, bytes: &mut [u8]) -> io::Result<Option<usize>> {
     // SAFETY: zero is valid for sockaddr_nl, including its reserved bytes.
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     let mut iov = libc::iovec {
@@ -429,8 +430,7 @@ fn receive(fd: &OwnedFd, nonblocking: bool) -> io::Result<Option<Vec<u8>>> {
     if msg.msg_flags & libc::MSG_TRUNC != 0 || addr.nl_pid != 0 || n == 0 {
         return Err(invalid("lost or invalid netfilter datagram"));
     }
-    bytes.truncate(n as usize);
-    Ok(Some(bytes))
+    Ok(Some(n as usize))
 }
 
 fn messages(
@@ -466,10 +466,19 @@ fn put_attr(bytes: &mut Vec<u8>, kind: u16, value: &[u8]) {
     bytes.resize((bytes.len() + 3) & !3, 0);
 }
 
-fn reserve_scan(budget: &Arc<MemoryBudget>, bytes: usize) -> io::Result<MemoryReservation> {
-    budget
-        .reserve(bytes)
-        .ok_or_else(|| io::Error::other("zone scan memory capacity"))
+#[derive(Clone, Copy)]
+struct ScanBudget<'a> {
+    reserved: &'a Arc<MemoryBudget>,
+    overflow: &'a Arc<MemoryBudget>,
+}
+
+impl ScanBudget<'_> {
+    fn reserve(self, bytes: usize) -> io::Result<MemoryReservation> {
+        self.reserved
+            .reserve(bytes)
+            .or_else(|| self.overflow.reserve(bytes))
+            .ok_or_else(|| io::Error::other("zone scan memory capacity"))
+    }
 }
 
 struct NetfilterReplies {
@@ -478,14 +487,12 @@ struct NetfilterReplies {
 }
 
 impl NetfilterReplies {
-    fn push(&mut self, budget: &Arc<MemoryBudget>, family: u8, bytes: &[u8]) -> io::Result<()> {
-        let memory = reserve_scan(budget, bytes.len())?;
+    fn push(&mut self, budget: ScanBudget<'_>, family: u8, bytes: &[u8]) -> io::Result<()> {
+        let memory = budget.reserve(bytes.len())?;
         if self.entries.len() == self.entries.capacity() {
             let capacity = self.entries.capacity().max(4) * 2;
-            let storage = reserve_scan(
-                budget,
-                capacity * std::mem::size_of::<(u8, Vec<u8>, MemoryReservation)>(),
-            )?;
+            let storage =
+                budget.reserve(capacity * size_of::<(u8, Vec<u8>, MemoryReservation)>())?;
             self.entries
                 .try_reserve_exact(capacity - self.entries.len())
                 .map_err(io::Error::other)?;
@@ -496,18 +503,20 @@ impl NetfilterReplies {
     }
 }
 
-struct Netfilter {
+struct Netfilter<'a> {
     fd: OwnedFd,
     sequence: u32,
-    budget: Arc<MemoryBudget>,
+    budget: ScanBudget<'a>,
+    receive_buf: &'a mut [u8],
 }
 
-impl Netfilter {
-    fn open(budget: &Arc<MemoryBudget>) -> io::Result<Self> {
+impl<'a> Netfilter<'a> {
+    fn open(budget: ScanBudget<'a>, receive_buf: &'a mut [u8]) -> io::Result<Self> {
         Ok(Self {
             fd: netfilter_socket(0, false)?,
             sequence: 0,
-            budget: Arc::clone(budget),
+            budget,
+            receive_buf,
         })
     }
 
@@ -527,7 +536,7 @@ impl Netfilter {
                 .iter()
                 .map(|(_, value)| (value.len() + 7) & !3)
                 .sum::<usize>();
-        let _request_memory = reserve_scan(&self.budget, request_len)?;
+        let _request_memory = self.budget.reserve(request_len)?;
         let mut request = Vec::with_capacity(request_len);
         request.resize(20, 0);
         request[4..6].copy_from_slice(&kind.to_ne_bytes());
@@ -559,6 +568,10 @@ impl Netfilter {
         if sent as usize != request.len() {
             return Err(invalid("short netfilter request"));
         }
+        self.replies(kind, dump)
+    }
+
+    fn replies(&mut self, kind: u16, dump: bool) -> io::Result<NetfilterReplies> {
         let mut out = NetfilterReplies {
             entries: Vec::new(),
             _memory: None,
@@ -573,15 +586,15 @@ impl Netfilter {
                     "netfilter dump deadline",
                 ));
             }
-            let bytes =
-                receive(&self.fd, false)?.ok_or_else(|| invalid("missing netfilter reply"))?;
+            let n = receive(&self.fd, false, self.receive_buf)?
+                .ok_or_else(|| invalid("missing netfilter reply"))?;
             total = total
-                .checked_add(bytes.len())
+                .checked_add(n)
                 .ok_or_else(|| invalid("netfilter dump too large"))?;
             if total > 32 * 1024 * 1024 {
                 return Err(invalid("netfilter dump too large"));
             }
-            messages(&bytes, |msg_type, flags, seq, payload| {
+            messages(&self.receive_buf[..n], |msg_type, flags, seq, payload| {
                 if seq != self.sequence || done {
                     return Err(invalid("unexpected netfilter reply"));
                 }
@@ -615,7 +628,7 @@ impl Netfilter {
                         if payload.len() < 4 || msg_type >> 8 != kind >> 8 {
                             return Err(invalid("invalid netfilter reply"));
                         }
-                        out.push(&self.budget, payload[0], &payload[4..])?;
+                        out.push(self.budget, payload[0], &payload[4..])?;
                         if !dump && flags & 2 == 0 {
                             done = true;
                         }
@@ -628,7 +641,7 @@ impl Netfilter {
     }
 }
 
-fn generation(net: &mut Netfilter) -> io::Result<u32> {
+fn generation(net: &mut Netfilter<'_>) -> io::Result<u32> {
     let replies = net.request((10 << 8) | 16, 0, false, &[])?;
     if replies.entries.len() != 1 {
         return Err(invalid("invalid nft generation reply"));
@@ -636,7 +649,7 @@ fn generation(net: &mut Netfilter) -> io::Result<u32> {
     be32(required(&replies.entries[0].1, 1)?)
 }
 
-fn nft_inventory(net: &mut Netfilter) -> io::Result<bool> {
+fn nft_inventory(net: &mut Netfilter<'_>) -> io::Result<bool> {
     let mut notrack_seen = false;
     for _ in 0..3 {
         let before = generation(net)?;
@@ -651,7 +664,7 @@ fn nft_inventory(net: &mut Netfilter) -> io::Result<bool> {
             let table = required(rule, 1)?;
             nft_string(table)?;
             notrack_seen |= nft_rule(rule, |set| {
-                let _name_memory = reserve_scan(&net.budget, set.len() + 1)?;
+                let _name_memory = net.budget.reserve(set.len() + 1)?;
                 let mut name = Vec::with_capacity(set.len() + 1);
                 name.extend_from_slice(set);
                 name.push(0);
@@ -686,13 +699,50 @@ pub(crate) struct ZoneAdmission {
     notifications: OwnedFd,
     observe_notrack: bool,
     notrack_seen: bool,
+    receive_buf: Vec<u8>,
+    _receive_memory: MemoryReservation,
+    budget: Arc<MemoryBudget>,
 }
 
 impl ZoneAdmission {
+    fn subscribe(
+        root: &Arc<MemoryBudget>,
+        observe_notrack: bool,
+        socket: impl FnOnce() -> io::Result<OwnedFd>,
+    ) -> io::Result<Self> {
+        let capacity = || io::Error::other("zone scan memory capacity");
+        let budget = root.child(ZONE_SCAN_RESERVED).ok_or_else(capacity)?;
+        let receive_memory = budget.reserve(RECEIVE_BUF_BYTES).ok_or_else(capacity)?;
+        Ok(Self {
+            notifications: socket()?,
+            observe_notrack,
+            notrack_seen: false,
+            receive_buf: vec![0; RECEIVE_BUF_BYTES],
+            _receive_memory: receive_memory,
+            budget,
+        })
+    }
+
+    pub(crate) fn reserve_maintenance(
+        &self,
+        bytes: usize,
+        overflow: &Arc<MemoryBudget>,
+    ) -> io::Result<MemoryReservation> {
+        ScanBudget {
+            reserved: &self.budget,
+            overflow,
+        }
+        .reserve(bytes)
+    }
+
     pub(crate) fn read(budget: &Arc<MemoryBudget>, observe_notrack: bool) -> io::Result<Self> {
-        let _receive_memory = reserve_scan(budget, 1024 * 1024)?;
-        let notifications = netfilter_socket(1 << 6, true)?;
-        let mut net = Netfilter::open(budget)?;
+        let mut admission =
+            Self::subscribe(budget, observe_notrack, || netfilter_socket(1 << 6, true))?;
+        let scan = ScanBudget {
+            reserved: &admission.budget,
+            overflow: budget,
+        };
+        let mut net = Netfilter::open(scan, &mut admission.receive_buf)?;
         for (subsystem, expectation) in [(1u16, false), (2u16, true)] {
             let entries = net.request((subsystem << 8) | 1, 0, true, &[])?;
             for (_, entry, _) in &entries.entries {
@@ -700,23 +750,19 @@ impl ZoneAdmission {
             }
         }
         let notrack_seen =
-            legacy_table(false, budget)? | legacy_table(true, budget)? | nft_inventory(&mut net)?;
-        Ok(Self {
-            notifications,
-            observe_notrack,
-            notrack_seen: observe_notrack && notrack_seen,
-        })
+            legacy_table(false, scan)? | legacy_table(true, scan)? | nft_inventory(&mut net)?;
+        admission.notrack_seen = observe_notrack && notrack_seen;
+        Ok(admission)
     }
 
-    pub(crate) fn revalidate(&mut self, budget: &Arc<MemoryBudget>) -> io::Result<()> {
-        let _receive_memory = reserve_scan(budget, 1024 * 1024)?;
+    fn drain_notifications(&mut self) -> io::Result<()> {
         let mut total = 0usize;
-        while let Some(bytes) = receive(&self.notifications, true)? {
-            total += bytes.len();
+        while let Some(n) = receive(&self.notifications, true, &mut self.receive_buf)? {
+            total += n;
             if total > 32 * 1024 * 1024 {
                 return Err(invalid("nft notification backlog too large"));
             }
-            messages(&bytes, |kind, _, _, payload| {
+            messages(&self.receive_buf[..n], |kind, _, _, payload| {
                 if kind >> 8 != 10 || payload.len() < 4 {
                     return Err(invalid("invalid nft notification"));
                 }
@@ -730,13 +776,22 @@ impl ZoneAdmission {
                 Ok(())
             })?;
         }
-        let nft_notrack = nft_inventory(&mut Netfilter::open(budget)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn revalidate(&mut self, budget: &Arc<MemoryBudget>) -> io::Result<()> {
+        self.drain_notifications()?;
+        let scan = ScanBudget {
+            reserved: &self.budget,
+            overflow: budget,
+        };
+        let nft_notrack = nft_inventory(&mut Netfilter::open(scan, &mut self.receive_buf)?)?;
         if self.observe_notrack && !self.notrack_seen {
             // Legacy tables have no nft notifications. Runtime failures here leave DNS
             // without an absence proof. Legacy zone validation is mandatory at startup.
             self.notrack_seen = nft_notrack
-                || legacy_table(false, budget).unwrap_or(true)
-                || legacy_table(true, budget).unwrap_or(true);
+                || legacy_table(false, scan).unwrap_or(true)
+                || legacy_table(true, scan).unwrap_or(true);
         }
         Ok(())
     }
@@ -760,13 +815,18 @@ mod tests {
     fn zone_dump_memory_is_charged_until_replies_drop() {
         let storage = 8 * std::mem::size_of::<(u8, Vec<u8>, MemoryReservation)>();
         let budget = MemoryBudget::new(storage + 3);
+        let overflow = MemoryBudget::new(0);
+        let scan = ScanBudget {
+            reserved: &budget,
+            overflow: &overflow,
+        };
         let mut replies = NetfilterReplies {
             entries: Vec::new(),
             _memory: None,
         };
-        replies.push(&budget, 2, b"abc").unwrap();
+        replies.push(scan, 2, b"abc").unwrap();
         assert_eq!(budget.used(), storage + 3);
-        assert!(replies.push(&budget, 2, b"x").is_err());
+        assert!(replies.push(scan, 2, b"x").is_err());
         drop(replies);
         assert_eq!(budget.used(), 0);
     }
@@ -781,16 +841,118 @@ mod tests {
                 .to_string(),
             "zone scan memory capacity"
         );
-        let mut admission = ZoneAdmission {
-            notifications: std::fs::File::open("/dev/null").unwrap().into(),
-            observe_notrack: true,
-            notrack_seen: false,
-        };
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED);
+        let error =
+            ZoneAdmission::subscribe(&root, true, || Err(io::ErrorKind::PermissionDenied.into()))
+                .err()
+                .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(root.used(), 0);
+    }
+
+    #[test]
+    fn scan_borrows_overflow_only_when_its_reserved_share_is_full() {
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 4096);
+        let (socket, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let zones = ZoneAdmission::subscribe(&root, false, || Ok(socket.into())).unwrap();
+        let full = zones
+            .reserve_maintenance(zones.budget.limit() - RECEIVE_BUF_BYTES, &root)
+            .unwrap();
+        assert_eq!(root.used(), ZONE_SCAN_RESERVED);
+        let extra = zones.reserve_maintenance(4096, &root).unwrap();
+        assert_eq!(root.used(), root.limit());
         assert_eq!(
-            admission.revalidate(&budget).unwrap_err().to_string(),
+            zones.reserve_maintenance(1, &root).unwrap_err().to_string(),
             "zone scan memory capacity"
         );
-        assert_eq!(budget.used(), 0);
+        drop((extra, full));
+        assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
+        drop(zones);
+        assert_eq!(root.used(), 0);
+    }
+
+    #[test]
+    fn full_root_still_scans_and_replaces_local_maps() {
+        use std::os::unix::net::UnixDatagram;
+
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 65536);
+        let mut local = root.reserve(65536).unwrap();
+        let (notify, rx) = UnixDatagram::pair().unwrap();
+        let mut zones = ZoneAdmission::subscribe(&root, false, || Ok(rx.into())).unwrap();
+        let pressure = root.reserve(root.limit() - root.used()).unwrap();
+        let buffer = zones.receive_buf.as_ptr();
+        let (reply, fd) = UnixDatagram::pair().unwrap();
+        let fd: OwnedFd = fd.into();
+        let kind = (10u16 << 8) | 1;
+        let mut message = [0u8; 28];
+        message[..4].copy_from_slice(&28u32.to_ne_bytes());
+        message[4..6].copy_from_slice(&kind.to_ne_bytes());
+        message[20..22].copy_from_slice(&8u16.to_ne_bytes());
+        for seq in [1u32, 2] {
+            message[8..12].copy_from_slice(&seq.to_ne_bytes());
+            notify.send(&message).unwrap();
+            zones.drain_notifications().unwrap();
+            assert_eq!(&zones.receive_buf[..message.len()], &message);
+            message[24..].copy_from_slice(&seq.to_ne_bytes());
+            reply.send(&message).unwrap();
+            let mut net = Netfilter {
+                fd: fd.try_clone().unwrap(),
+                sequence: seq,
+                receive_buf: &mut zones.receive_buf,
+                budget: ScanBudget {
+                    reserved: &zones.budget,
+                    overflow: &root,
+                },
+            };
+            let replies = net.replies(kind, false).unwrap();
+            assert_eq!(replies.entries[0].1, message[20..]);
+            assert_eq!(&zones.receive_buf[..message.len()], &message);
+            assert_eq!(zones.receive_buf.as_ptr(), buffer);
+            drop(replies);
+            let candidate = zones.reserve_maintenance(local.bytes(), &root).unwrap();
+            crate::xdp::replace_local_map(&mut local, candidate, || Ok(()), || Ok(65536)).unwrap();
+            assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
+            assert_eq!(root.used(), root.limit());
+        }
+        let candidate = zones.reserve_maintenance(local.bytes(), &root).unwrap();
+        let result = crate::xdp::replace_local_map(
+            &mut local,
+            candidate,
+            || Err(io::ErrorKind::PermissionDenied.into()),
+            || panic!("failed swap must not read a new map"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(local.bytes(), 65536);
+        assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
+        drop((zones, local, pressure));
+        assert_eq!(root.used(), 0);
+    }
+
+    #[test]
+    fn published_map_keeps_a_funded_candidate_on_growth_or_readback_error() {
+        use crate::xdp::replace_local_map;
+
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 4096);
+        let (socket, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let zones = ZoneAdmission::subscribe(&root, false, || Ok(socket.into())).unwrap();
+        let mut local = root.reserve(4096).unwrap();
+        let candidate = zones.reserve_maintenance(8192, &root).unwrap();
+        replace_local_map(&mut local, candidate, || Ok(()), || Ok(6144)).unwrap();
+        assert_eq!(local.bytes(), 6144);
+        assert_eq!(root.used(), ZONE_SCAN_RESERVED);
+        assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES + 6144);
+        let candidate = zones.reserve_maintenance(8192, &root).unwrap();
+        let error = replace_local_map(
+            &mut local,
+            candidate,
+            || Ok(()),
+            || Err(io::ErrorKind::InvalidData.into()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(local.bytes(), 8192);
+        drop((local, zones));
+        assert_eq!(root.used(), 0);
     }
 
     fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
