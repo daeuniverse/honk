@@ -61,11 +61,7 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
             for (s, p) in parts[..cap].iter_mut().zip(queue.iter()) {
                 *s = p.as_ref();
             }
-            n = honk_netstack::udp_gso_prefix(
-                &parts[..cap],
-                if meta.peer.is_ipv4() { 65507 } else { 65527 },
-            )
-            .0;
+            n = honk_netstack::udp_gso_prefix(&parts[..cap], sys::gso_payload_cap(&meta.peer)).0;
         }
         self.target = Some(meta);
         self.base = base;
@@ -132,6 +128,36 @@ impl<P: AsRef<[u8]>> SendMsg<P> {
         if self.result.take().is_some() {
             self.packets.clear();
             self.target = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_ipv4_gso_prefix_respects_ipv4_payload_limit() {
+        let part = &[0; 32_760][..];
+        for (address, expected) in [
+            ("127.0.0.1:9", 1),
+            ("[::ffff:127.0.0.1]:9", 1),
+            ("[::1]:9", 2),
+        ] {
+            let peer = address.parse::<std::net::SocketAddr>().unwrap().into();
+            let parts = [part; 2];
+            assert_eq!(
+                honk_netstack::udp_gso_prefix(&parts, sys::gso_payload_cap(&peer)).0,
+                expected
+            );
+            let mut q = VecDeque::from(parts);
+            assert_eq!(
+                SendMsg::new()
+                    .stage(UdpTxMeta::new(peer), &mut q, 2, true)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(q.len(), 2 - expected);
         }
     }
 }

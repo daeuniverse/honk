@@ -170,6 +170,17 @@ fn segmented(
     syscall(|| unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
 }
 
+pub(in crate::udp) fn gso_payload_cap(target: &SockAddr) -> usize {
+    if target
+        .as_socket()
+        .is_some_and(|a| a.ip().to_canonical().is_ipv4())
+    {
+        65_507
+    } else {
+        65_527
+    }
+}
+
 #[inline]
 fn submit<const N: usize>(
     socket: &UdpSocket,
@@ -188,8 +199,7 @@ fn submit<const N: usize>(
         && payloads.len() > 1
         && required.is_none_or(|s| usize::from(s.get()) == payloads[0].len())
     {
-        let cap = if target.is_ipv4() { 65_507 } else { 65_527 };
-        let (n, bytes) = honk_netstack::udp_gso_prefix(payloads, cap);
+        let (n, bytes) = honk_netstack::udp_gso_prefix(payloads, gso_payload_cap(target));
         if n > 1 {
             let mut end = base;
             control::segment(control, &mut end, payloads[0].len() as u16);
