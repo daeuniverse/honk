@@ -29,6 +29,8 @@ SELECTIONS = {
     'all': None,
     'host-ct-reply': ('ct-reply', 'ct-original-snat-rpf'),
     'host-pname': ('process-identity',),
+    'rawip-host-egress': ('rawip-host-egress',),
+    'tunnel-host-egress': ('tunnel-host-egress',),
 }
 STATE, CGROUP, PINS = map(Path, ('/run/honk-host-state', '/run/honk-host-cgroup', '/run/honk-host-bpf'))
 TCX_EGRESS = 47
@@ -1815,16 +1817,13 @@ def private_delay(fixture):
                 direct=direct, restored=restored, gateway=fixture.delta(before))
 
 
-def unsupported_devices(fixture):
-    assert not fixture.mixed and fixture.process.returncode == 0
-    wg.command('modprobe', 'ip_gre')
-    wg.ip('dut', 'link', 'add', 'hgre', 'type', 'gre', 'local', UPLINK[0], 'remote', SERVER)
+def refused_host(fixture, name, reason, auxiliary=None):
     with contextlib.ExitStack() as owned:
-        name = 'hgre'
-        wg.ip('dut', 'link', 'set', name, 'up')
-        assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 778
-        fixture.config.write_text(fixture.text(hosts=(name,)))
-        log = fixture.work / 'hgre-refused.log'
+        config = fixture.text(hosts=(name,))
+        if auxiliary:
+            config = config.replace('backend: xdp', f'backend: xdp\n xsk_mode: copy\n interface {{\n dut0: lan\n {auxiliary}: l3_lan\n }}')
+        fixture.config.write_text(config)
+        log = fixture.work / f'{name}-refused.log'
         process = wg.start_daemon(owned, fixture.binary, fixture.config, fixture.pins, log)
 
         def resolved():
@@ -1832,8 +1831,8 @@ def unsupported_devices(fixture):
             if process.poll() is not None or ('waiting_link' in text and name in text):
                 return text
 
-        text = wg.until(resolved, 'specific Host framing refusal for GRE')
-        assert 'Host egress cannot use loopback or GRE' in text and name in text, text
+        text = wg.until(resolved, f'specific Host admission refusal for {name}')
+        assert reason in text and name in text, text
         assert not wg.tcx('dut', name, attach_type=TCX_EGRESS) and 'Host egress active' not in text
         if process.poll() is None:
             process.terminate()
@@ -1841,7 +1840,24 @@ def unsupported_devices(fixture):
         else:
             assert process.returncode > 0
     assert cgroup_programs() == fixture.foreign
-    return dict(devices=[dict(name=name, arphrd=778, exit_code=process.returncode)])
+    return dict(name=name, reason=reason, exit_code=process.returncode)
+
+
+def unsupported_devices(fixture):
+    assert not fixture.mixed and fixture.process.returncode == 0
+    rows = []
+    for name, kind, arphrd, args, reason in [
+        ('hgre', 'gre', 778, ('local', UPLINK[0], 'dev', 'up'), 'requires a fixed point-to-point tunnel'),
+        ('hgre6', 'ip6gre', 823, ('local', UPLINK[1], 'remote', 'fd00:77::2', 'dev', 'up'), 'cannot use loopback or this GRE device'),
+    ]:
+        wg.ip('dut', 'link', 'add', name, 'type', kind, *args)
+        try:
+            wg.ip('dut', 'link', 'set', name, 'up')
+            assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == arphrd
+            rows.append(dict(arphrd=arphrd, **refused_host(fixture, name, reason)))
+        finally:
+            wg.ip('dut', 'link', 'del', name)
+    return dict(devices=rows)
 
 
 @contextlib.contextmanager
@@ -1870,40 +1886,58 @@ def ppp_unit(node, addresses):
         os.close(fd)
 
 
-def ppp_datagram(tap, origin, target, nonce, packet_type):
+def ip_datagram(tap, origin, target, nonce, packet_type, l2=0):
+    v6 = ':' in origin[0]
+    family = socket.AF_INET6 if v6 else socket.AF_INET
+    header = 40 if v6 else 20
+    addresses = socket.inet_pton(family, origin[0]) + socket.inet_pton(family, target[0])
     end = time.monotonic() + 5
     while time.monotonic() < end:
         tap.settimeout(max(0.001, end - time.monotonic()))
         packet, link = tap.recvfrom(2048)
-        if (link[2] == packet_type and len(packet) >= 28 and packet[0] == 0x45 and packet[9] == socket.IPPROTO_UDP
-                and packet[12:20] == socket.inet_aton(origin[0]) + socket.inet_aton(target[0])
-                and packet[20:24] == struct.pack('!HH', origin[1], target[1]) and packet[28:] == nonce):
-            return packet
-    raise TimeoutError(('missing PPP datagram', origin, target, packet_type))
+        if link[2] != packet_type or len(packet) != l2 + header + 8 + len(nonce) or not packet.endswith(nonce):
+            continue
+        if l2:
+            assert packet[12:14] == struct.pack('!H', 0x86dd if v6 else 0x0800)
+        packet = packet[l2:]
+        assert (packet[0] >> 4, packet[6 if v6 else 9]) == (6 if v6 else 4, socket.IPPROTO_UDP)
+        assert packet[8:40] == addresses if v6 else packet[12:20] == addresses
+        assert packet[header:header + 4] == struct.pack('!HH', origin[1], target[1])
+        return packet
+    raise TimeoutError(('missing interface datagram', tap.getsockname()[0], origin, target, packet_type, l2))
 
 
-def ppp_return_gate(fixture, binding, source):
+def bare_return_gate(fixture, binding, source, *, tx_header=0, native_echo=False):
     # Freeze only the fixture daemon during replay: its custody timer would correctly retire a closed live gate.
     # Replay one genuine proxy reply through its original TUN file description, never through a second reader.
-    target = (TARGET[0], PROXY)
+    target = (TARGET[int(':' in source)], PROXY)
     with contextlib.ExitStack() as owned:
         with wg.dns.namespace('dut'):
-            tap = owned.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)))
+            tap = owned.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
+            internal = owned.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)))
+            internal.bind((binding['tun'], 0))
             tap.bind((binding['device'], 0))
         client = wg.socket_at(owned, 'dut', (source, 0), socket.SOCK_DGRAM)
         origin = local(client)
         nonce = os.urandom(53)
         udp_peer_exchange(client, target, nonce)
         fixture.echo(nonce, target, 'proxy', origin)
-        reply = ppp_datagram(tap, target, origin, nonce, socket.PACKET_HOST)
+        request = ip_datagram(internal, origin, target, nonce, socket.PACKET_OUTGOING)
+        reply = ip_datagram(tap, target, origin, nonce, socket.PACKET_HOST)
         bypass = os.urandom(53)
         client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x100)
         assert client.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == 0x100
         before = fixture.packets(binding)
         send(client, bypass, target)
-        ppp_datagram(tap, origin, target, bypass, socket.PACKET_OUTGOING)
-        assert fixture.packets(binding) == before and not select.select([client], [], [], 0.2)[0]
-        assert not any(row.get('payload') == bypass.hex() for row in fixture.events())
+        ip_datagram(tap, origin, target, bypass, socket.PACKET_OUTGOING, tx_header)
+        if native_echo:
+            data, address = client.recvfrom(2048)
+            assert data == bypass and address[:2] == target
+            fixture.echo(bypass, target, 'native', origin)
+        else:
+            assert not select.select([client], [], [], 0.2)[0]
+            assert not any(row.get('payload') == bypass.hex() for row in fixture.events())
+        assert fixture.packets(binding) == before
         client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0)
         peer = wg.dns.probe
         gate = wg.named_map(binding['return_link'][1], 'honk_aux_gate')
@@ -1940,13 +1974,14 @@ def ppp_return_gate(fixture, binding, source):
             assert wg.tcx('dut', binding['device'], attach_type=TCX_EGRESS) == [binding['outer_link']]
             assert os.write(copy, record_bytes) == len(record_bytes)
             ready = bool(select.select([client], [], [], 2 if value else 0.3)[0])
-            assert ready == bool(value), ('PPP return gate', value, ready)
+            assert ready == bool(value), (binding['device'], 'return gate', value, ready)
             if ready:
                 data, remote = client.recvfrom(2048)
                 assert data == nonce and remote[:2] == target
             deliveries.append(int(ready))
         assert not select.select([client], [], [], 0.2)[0]
     return dict(gate_id=gate[0], gate_values=[1, 0, 1], socket_deliveries=deliveries,
+                request_ip_version=request[0] >> 4, return_ip_version=reply[0] >> 4,
                 nonce_sha256=hashlib.sha256(nonce).hexdigest(), marked_native_nonce_sha256=hashlib.sha256(bypass).hexdigest())
 
 
@@ -1986,7 +2021,7 @@ def ppp_host_egress(fixture):
                         assert count > 0 and wire['origin'][0] == source
                         row['wire'][f'{proto}{version}'] = dict(ppp_ingress=count, **wire)
                 if not generation:
-                    row['negative'] = ppp_return_gate(fixture, binding, sources[0])
+                    row['negative'] = bare_return_gate(fixture, binding, sources[0])
                 else:
                     assert row['ifindex'] != rows[0]['ifindex'] and row['binding_id'] != rows[0]['binding_id']
                 rows.append(row)
@@ -1997,6 +2032,208 @@ def ppp_host_egress(fixture):
             wg.until(lambda: 'ppp0' not in wg.links(), 'PPPIOCNEWUNIT owner close did not remove ppp0')
         tun.tcp_close(persistent)
     return dict(generations=rows)
+
+
+def host_wire(fixture, sources, families):
+    return {f'{proto}{family}': trial(fixture, sources[int(family == 6)], (TARGET[int(family == 6)], PROXY), 'proxy',
+                                      **({'size': 16 * 1024} if proto == 'tcp' else {}))
+            for family in families for proto, trial in [('udp', udp_trial), ('tcp', tcp_trial)]}
+
+
+def host_route(device, source, target):
+    width = 128 if ':' in target else 32
+    wg.ip('dut', 'route', 'replace', f'{target}/{width}', 'dev', device, 'src', source)
+    [route] = json.loads(wg.ip('dut', '-j', 'route', 'get', target, 'from', source))
+    assert route['dev'] == device
+    assert json.loads(wg.ip('dut', '-j', 'route', 'get', SERVER))[0]['dev'] == 'up'
+
+
+def rawip_invalid_records(binding):
+    # TEST_RUN only: every input is overwritten by a fixed, invalid IPv4 header with no payload.
+    # The ordinary DROP control distinguishes a framing NEXT from an unrelated early exit.
+    c, probe = wg.dns.C, wg.dns.probe
+    inert = bytes(12) + b'\x08\x00\x45' + bytes(19)
+    ctx = bytearray(44)
+    struct.pack_into('=I', ctx, 40, binding['ifindex'])
+    observed = {}
+    with wg.dns.namespace('dut'), contextlib.ExitStack() as owned:
+        host = probe.bpf(13, probe.Id(id=binding['outer_link'][1]))
+        owned.callback(os.close, host)
+        programs = wg.raw_bpf(0, '=5I', 3, 4, 4, 1, 0)
+        owned.callback(os.close, programs)
+        key, value = c.c_uint32(0), c.c_uint32(host)
+        probe.bpf(2, probe.Element(programs, 0, c.addressof(key), c.addressof(value), 0))
+        for label, protocol, vid, expected in [('plain', 0x0800, None, 2), ('vid0', 0x0800, 0, -1),
+                                               ('vid7', 0x0800, 7, -1), ('wrong-type', 0x86dd, None, -1)]:
+            frame = inert[:12] + struct.pack('!H', protocol) + inert[14:]
+            ops = [(0xbf, 6, 1, 0, 0), (0x61, 0, 6, 0, 0), (0x55, 0, 0, None, len(inert))]
+            for off in range(0, len(frame), 4):
+                ops.append((0x62, 10, 0, -40 + off, int.from_bytes(frame[off:off + 4], 'little', signed=True)))
+            ops += [(0xb7, 2, 0, 0, 0), (0xbf, 3, 10, 0, 0), (0x07, 3, 0, 0, -40),
+                    (0xb7, 4, 0, 0, len(frame)), (0xb7, 5, 0, 0, 0), (0x85, 0, 0, 0, 9), (0x55, 0, 0, None, 0)]
+            if vid is not None:
+                ops += [(0xbf, 1, 6, 0, 0), (0xb7, 2, 0, 0, socket.htons(0x8100)), (0xb7, 3, 0, 0, vid),
+                        (0x85, 0, 0, 0, 18), (0x55, 0, 0, None, 0), (0x61, 0, 6, 20, 0), (0x15, 0, 0, None, 0)]
+            ops += [(0xbf, 1, 6, 0, 0), (0x18, 2, 1, 0, programs), (0, 0, 0, 0, 0), (0xb7, 3, 0, 0, 0), (0x85, 0, 0, 0, 12)]
+            error = len(ops)
+            ops += [(0xb7, 0, 0, 0, 99), (0x95, 0, 0, 0, 0)]
+            image = c.create_string_buffer(b''.join(struct.pack('<BBhi', op, dst | src << 4, error - i - 1 if j is None else j, imm)
+                                                    for i, (op, dst, src, j, imm) in enumerate(ops)))
+            license_text, log = c.create_string_buffer(b'GPL'), c.create_string_buffer(65536)
+            try:
+                test = wg.raw_bpf(5, '=IIQQIIQII16sII', 3, len(ops), c.addressof(image), c.addressof(license_text), 1,
+                                  len(log), c.addressof(log), 0, 0, b'host_inert_test', 0, TCX_EGRESS)
+            except OSError as error:
+                raise AssertionError(log.value.decode(errors='replace')) from error
+            try:
+                packet, meta = c.create_string_buffer(inert), c.create_string_buffer(bytes(ctx))
+                request = c.create_string_buffer(struct.pack('=4I2Q4I2Q', test, 0, len(inert), 0, c.addressof(packet), 0,
+                                                              1, 0, len(ctx), 0, c.addressof(meta), 0))
+                probe.bpf(10, request)
+                result, = struct.unpack_from('=i', request.raw, 4)
+                assert result == expected, ('invalid RAWIP header verdict', label, result, expected)
+                observed[label] = result
+            finally:
+                os.close(test)
+    return observed
+
+
+def rawip_host_egress(fixture):
+    if fixture.process.poll() is None:
+        fixture.stopped()
+    name, sources = 'hraw0', ('10.92.0.1', 'fd00:92::1')
+    fixture.hosts = (name, 'up')
+    fixture.log = fixture.work / 'rawip-daemon.log'
+    fixture.config.write_text(fixture.text('dport(18955) -> proxy'))
+    rows = []
+    with contextlib.ExitStack() as owned:
+        server = wg.socket_at(owned, 'server', (TARGET[0], 18955), socket.SOCK_DGRAM)
+        for mode, header in [(2, 14), (1, 0)]:  # TAP and TUN, both retyped before IFF_UP.
+            offset = wg.log_cursor(fixture.log) if rows else 0
+            with contextlib.ExitStack() as device:
+                with wg.dns.namespace('dut'):
+                    fd = os.open('/dev/net/tun', os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+                    device.callback(os.close, fd)
+                    fcntl.ioctl(fd, 0x400454ca, struct.pack('16sH22x', name.encode(), mode | 0x1000))
+                    fcntl.ioctl(fd, 0x400454cd, 519)
+                wg.ip('dut', 'link', 'set', name, 'up')
+                link = wg.links()[name]
+                assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 519 and link['linkinfo']['info_kind'] == 'tun'
+                frames = {}
+                for lane, (src, dst) in enumerate(zip(sources, TARGET, strict=True)):
+                    wg.add_address('dut', name, f'{src}/{128 if lane else 32}')
+                    host_route(name, src, dst)
+                    wg.ip('dut', 'neigh', 'replace', dst, 'dev', name, 'nud', 'permanent')
+                    sock = wg.socket_at(device, 'dut', (src, 0), socket.SOCK_DGRAM)
+                    nonce = os.urandom(37)
+                    send(sock, nonce, (dst, DIRECT))
+                    def transmitted():
+                        if select.select([fd], [], [], 0)[0]:
+                            frame = os.read(fd, 65536)
+                            if frame.endswith(nonce):
+                                return frame
+                    frame = wg.until(transmitted, 'normal RAWIP socket did not reach the TUN/TAP driver')
+                    assert len(frame) == header + (40 if lane else 20) + 8 + len(nonce) and frame[header] >> 4 == (6 if lane else 4)
+                    if header:
+                        assert frame[12:14] == struct.pack('!H', 0x86dd if lane else 0x0800)
+                    frames[str(6 if lane else 4)] = dict(bytes=len(frame), header=header, nonce_sha256=hashlib.sha256(nonce).hexdigest())
+                if not rows:
+                    fixture.start()
+                binding = fixture.primary = fixture.binding(0, after=offset)
+                row = dict(mode=mode, arphrd=519, kind=link['linkinfo']['info_kind'], flags=link['flags'], address=link.get('address'),
+                           measured_frames=frames, ifindex=binding['ifindex'], binding_id=binding['incarnation'])
+                record('rawip-driver-geometry', mode=mode, ifindex=binding['ifindex'], frames=frames)
+                if rows:
+                    assert all(row[k] != rows[0][k] for k in ('ifindex', 'binding_id'))
+                    send(server, withheld[::-1], peer)
+                    assert not select.select([pending], [], [], 0.6)[0], 'old binding delivered its delayed reply'
+                    assert wire_udp(pending, server, os.urandom(47))[0] == PROXY_SOURCE[0]
+                    row['old_reply_deliveries'] = 0
+                row['wire'] = host_wire(fixture, sources, (4, 6))
+                row['gate'] = bare_return_gate(fixture, binding, sources[0], tx_header=header)
+                if not rows:
+                    row['inert_test_run'] = rawip_invalid_records(binding)
+                    pending = wg.socket_at(owned, 'dut', (sources[0], 0), socket.SOCK_DGRAM)
+                    withheld = os.urandom(45)
+                    peer = wire_udp(pending, server, withheld, reply=False)
+                    assert peer[0] == PROXY_SOURCE[0]
+                rows.append(row)
+                wg.ip('dut', 'link', 'set', name, 'down')
+                offline(binding)
+            wg.until(lambda: name not in wg.links(), 'RAWIP owner did not remove device')
+    fixture.stopped()
+    return dict(generations=rows)
+
+
+def tunnel_host_egress(fixture):
+    if fixture.process.poll() is None:
+        fixture.stopped()
+    name, peer = 'htun0', 'htpeer'
+    sources = ('10.93.0.1', 'fd00:93::1')
+    for ns, carrier, ips in [('dut', 'dut1', ('10.94.0.1/24', 'fd00:94::1/64')),
+                             ('server', 's0', ('10.94.0.2/24', 'fd00:94::2/64', '10.94.0.3/24'))]:
+        for ip in ips:
+            wg.add_address(ns, carrier, ip)
+    fixture.hosts = (name, 'up')
+    fixture.log = fixture.work / 'tunnel-daemon.log'
+    fixture.config.write_text(fixture.text())
+    rows = {}
+    for kind, arphrd, families in [('gre', 778, (4, 6)), ('ipip', 768, (4,)), ('sit', 776, (6,)), ('ip6tnl', 769, (4, 6))]:
+        a, b = ('fd00:94::1', 'fd00:94::2') if kind == 'ip6tnl' else ('10.94.0.1', '10.94.0.2')
+        offset = wg.log_cursor(fixture.log) if rows else 0
+        with contextlib.ExitStack() as devices:
+            for ns, device, carrier, src, dst in [('dut', name, 'dut1', a, b), ('server', peer, 's0', b, a)]:
+                wg.ip(ns, 'link', 'add', device, 'type', kind, 'local', src, 'remote', dst, 'dev', carrier)
+                devices.callback(wg.ip, ns, 'link', 'del', device)
+                wg.ip(ns, 'link', 'set', device, 'mtu', 1420, 'up')
+            native = {}
+            for family in families:
+                lane = int(family == 6)
+                width = 128 if lane else 32
+                peer_ip = ('10.93.0.2', 'fd00:93::2')[lane]
+                wg.add_address('dut', name, f'{sources[lane]}/{width}')
+                wg.add_address('server', peer, f'{peer_ip}/{width}')
+                wg.ip('server', 'route', 'replace', f'{sources[lane]}/{width}', 'dev', peer)
+                host_route(name, sources[lane], TARGET[lane])
+                host_route(name, sources[lane], peer_ip)
+                with contextlib.ExitStack() as sockets:
+                    client = wg.socket_at(sockets, 'dut', (sources[lane], 0), socket.SOCK_DGRAM)
+                    server = wg.socket_at(sockets, 'server', (peer_ip, DIRECT), socket.SOCK_DGRAM)
+                    nonce = os.urandom(39)
+                    assert wire_udp(client, server, nonce) == local(client)
+                    native[str(family)] = dict(origin=local(client), peer=local(server), nonce_sha256=hashlib.sha256(nonce).hexdigest())
+            if not rows:
+                fixture.start()
+            binding = fixture.primary = fixture.binding(0, after=offset)
+            actual = wg.links()[name]
+            assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == arphrd and actual['linkinfo']['info_kind'] == kind
+            assert 'POINTOPOINT' in actual['flags'] and 'BROADCAST' not in actual['flags'] and binding['mtu'] == 1420
+            row = dict(arphrd=arphrd, ifindex=binding['ifindex'], binding_id=binding['incarnation'], native=native,
+                       wire=host_wire(fixture, sources, families), gate=bare_return_gate(fixture, binding, sources[int(families[0] == 6)], native_echo=True))
+            if kind == 'gre':
+                pos = wg.log_cursor(fixture.log)
+                wg.ip('server', 'link', 'set', peer, 'type', 'gre', 'local', '10.94.0.3', 'remote', a, 'dev', 's0')
+                wg.ip('dut', 'link', 'set', name, 'type', 'gre', 'local', a, 'remote', '10.94.0.3', 'dev', 'dut1')
+                new = fixture.primary = fixture.binding(0, after=pos)
+                assert new['ifindex'] == binding['ifindex'] and new['incarnation'] != binding['incarnation']
+                row['changelink'] = dict(binding_id=new['incarnation'], wire=udp_trial(fixture, sources[0], (TARGET[0], PROXY), 'proxy'))
+                binding = new
+            assert all(row['ifindex'] != old['ifindex'] and row['binding_id'] != old['binding_id'] for old in rows.values())
+            rows[kind] = row
+            wg.ip('dut', 'link', 'set', name, 'down')
+            offline(binding)
+    fixture.stopped()
+    # Physical layout rejects a tunnel above its own root before the Host guard runs.
+    with contextlib.ExitStack() as devices:
+        wg.ip('dut', 'link', 'add', 'haux', 'type', 'wireguard')
+        devices.callback(wg.ip, 'dut', 'link', 'del', 'haux')
+        wg.ip('dut', 'link', 'set', 'haux', 'up')
+        wg.add_address('dut', 'haux', '10.95.0.1/24')
+        wg.ip('dut', 'link', 'add', name, 'type', 'ipip', 'local', '10.95.0.1', 'remote', '10.95.0.2', 'dev', 'haux')
+        devices.callback(wg.ip, 'dut', 'link', 'del', name)
+        wg.ip('dut', 'link', 'set', name, 'up')
+        overlap = refused_host(fixture, name, 'overlaps physical or auxiliary capture', auxiliary='haux')
+    return dict(tunnels=rows, overlap=overlap)
 
 
 def last_link(fixture):
@@ -2059,6 +2296,8 @@ STANDALONE = {
     'graceful-fd-cleanup': graceful,
     'unsupported-devices': unsupported_devices,
     'ppp-host-egress': ppp_host_egress,
+    'rawip-host-egress': rawip_host_egress,
+    'tunnel-host-egress': tunnel_host_egress,
 }
 PRESSURE = {'tcp-direct-capacity': dedicated_tcp_capacity}
 MIXED = {
