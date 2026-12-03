@@ -1,0 +1,437 @@
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::{Poll, Waker},
+    time::Instant,
+};
+
+use bytes::{Bytes, BytesMut};
+
+use super::{
+    buf::BytesBufFactory,
+    config::QuicClientConfig,
+    error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
+    receipts::{ReceiptNotifications, SendReceipt, SendReceipts},
+    tls::TicketUpdate,
+};
+
+pub(crate) struct QuicConnCore {
+    pub(super) conn: quiche::Connection<BytesBufFactory>,
+    pub(super) config: Arc<QuicClientConfig>,
+    pub h3: Option<quiche::h3::Connection>,
+    pub receipts: SendReceipts,
+    pub waiters: Waiters,
+    pub(super) offered_ticket: Option<Bytes>,
+    terminal: Option<ConnectionError>,
+    pub udp: UdpIoStats,
+    pmtu_drops: u64,
+    last_pmtu: Option<(SocketAddr, SocketAddr, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Waiters {
+    pub read: HashMap<u64, Waker>,
+    pub write: HashMap<u64, Waker>,
+    stopped: HashMap<u64, StreamError>,
+    pub open_bidi: Vec<Waker>,
+    pub open_uni: Vec<Waker>,
+    pub dgram_read: Vec<Waker>,
+    pub dgram_write: Vec<Waker>,
+    pub handshake: Vec<Waker>,
+    pub close: Vec<Waker>,
+}
+
+impl Waiters {
+    pub(crate) fn register(list: &mut Vec<Waker>, w: &Waker) {
+        if !list.iter().any(|other| other.will_wake(w)) {
+            list.push(w.clone());
+        }
+    }
+
+    pub(crate) fn forget_stream(&mut self, id: u64) {
+        self.read.remove(&id);
+        self.write.remove(&id);
+        self.stopped.remove(&id);
+    }
+}
+
+#[must_use = "apply ticket changes, deliver receipts and wake waiters after unlocking"]
+#[derive(Default)]
+pub(crate) struct CoreEvents {
+    ticket: Option<TicketUpdate>,
+    wakes: Vec<Waker>,
+    receipts: ReceiptNotifications,
+}
+
+impl CoreEvents {
+    pub(crate) fn notify(self) {
+        if let Some(update) = self.ticket {
+            update.apply();
+        }
+        self.receipts.notify();
+        for waker in self.wakes {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IoCount {
+    pub bytes: u64,
+    pub datagrams: u64,
+    pub ios: u64,
+}
+
+impl IoCount {
+    pub(crate) fn record(&mut self, bytes: usize, datagrams: usize) {
+        self.bytes += bytes as u64;
+        self.datagrams += datagrams as u64;
+        self.ios += 1;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct UdpIoStats {
+    pub rx: IoCount,
+    pub tx: IoCount,
+}
+
+pub(crate) struct QuicConnStats {
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    pub acknowledged: u64,
+    pub lost: usize,
+    pub pmtu_drops: u64,
+    pub handshake_confirmed: bool,
+    pub path: Option<quiche::PathStats>,
+    pub flow: quiche::FlowControlStats,
+    pub transport: quiche::Stats,
+    pub udp: UdpIoStats,
+}
+
+pub(crate) struct Written {
+    pub bytes: usize,
+    pub receipt: Option<SendReceipt>,
+}
+
+impl QuicConnCore {
+    pub(super) fn new(
+        conn: quiche::Connection<BytesBufFactory>,
+        config: Arc<QuicClientConfig>,
+        offered_ticket: Option<Bytes>,
+    ) -> Self {
+        Self {
+            conn,
+            config,
+            offered_ticket,
+            h3: None,
+            receipts: Default::default(),
+            waiters: Default::default(),
+            terminal: None,
+            udp: Default::default(),
+            pmtu_drops: 0,
+            last_pmtu: None,
+        }
+    }
+
+    pub(crate) fn handshake_data(&self) -> Option<QuicHandshakeData> {
+        if !self.conn.is_established() {
+            return None;
+        }
+        Some(QuicHandshakeData {
+            cipher_suite: self.conn.tls_cipher_suite()?,
+            session_reused: self.conn.is_resumed(),
+            early_data_accepted: self.conn.early_data_reason()
+                == boring_sys::ssl_early_data_reason_t::ssl_early_data_accepted.0,
+        })
+    }
+
+    pub(crate) fn stats(&mut self) -> QuicConnStats {
+        let flow = self.conn.flow_control_stats();
+        let path = self.conn.path_stats().find(|p| p.active);
+        if let Some(p) = &path {
+            if self.last_pmtu.is_some_and(|(local, peer, mtu)| {
+                local == p.local_addr && peer == p.peer_addr && mtu > p.pmtu
+            }) {
+                self.pmtu_drops += 1;
+            }
+            self.last_pmtu = Some((p.local_addr, p.peer_addr, p.pmtu));
+        }
+        QuicConnStats {
+            tx_bytes: flow.tx_data,
+            rx_bytes: flow.rx_consumed,
+            acknowledged: path.as_ref().map_or(0, |p| p.acked_ack_eliciting),
+            lost: path.as_ref().map_or(0, |p| p.lost),
+            handshake_confirmed: self.conn.is_handshake_confirmed(),
+            pmtu_drops: self.pmtu_drops,
+            path,
+            flow,
+            transport: self.conn.stats(),
+            udp: self.udp,
+        }
+    }
+
+    pub(crate) fn close_reason(&self) -> Option<&ConnectionError> {
+        self.terminal.as_ref()
+    }
+
+    pub(crate) fn write_stream_chunks(
+        &mut self,
+        id: u64,
+        chunks: &mut [Bytes],
+        unobserved_prefix: usize,
+        register_receipt: bool,
+    ) -> Poll<Result<Written, StreamError>> {
+        if let Some(e) = &self.terminal {
+            return Poll::Ready(Err(e.clone().into()));
+        }
+        if let Some(e) = self.waiters.stopped.remove(&id) {
+            return Poll::Ready(Err(e));
+        }
+        // Creates the stream and reports a stopped/finished send side before moving any Bytes.
+        match self.conn.stream_send(id, &[], false) {
+            Ok(_) => (),
+            Err(quiche::Error::StreamLimit) => return Poll::Pending,
+            Err(err) => return Poll::Ready(Err(StreamError::from_quiche(err))),
+        }
+        let mut cap = self
+            .conn
+            .stream_capacity(id)
+            .map_err(StreamError::from_quiche)?;
+        if cap == 0 {
+            return Poll::Pending;
+        }
+        let start = if register_receipt {
+            self.conn
+                .stream_send_offset(id)
+                .map_err(StreamError::from_quiche)?
+        } else {
+            0
+        };
+        let mut bytes = 0;
+        for slot in chunks.iter_mut().filter(|s| !s.is_empty()) {
+            let send = if slot.len() <= cap {
+                std::mem::take(slot)
+            } else {
+                slot.split_to(cap)
+            };
+            match self.conn.stream_send_zc(id, send, false) {
+                Ok((n, rem)) => {
+                    bytes += n;
+                    cap -= n;
+                    if let Some(rem) = rem {
+                        // A second split by quiche is not expected under exclusive capacity ownership.
+                        *slot = if slot.is_empty() {
+                            rem
+                        } else {
+                            let mut joined = BytesMut::with_capacity(rem.len() + slot.len());
+                            joined.extend_from_slice(&rem);
+                            joined.extend_from_slice(slot);
+                            joined.freeze()
+                        };
+                        if bytes == 0 {
+                            return Poll::Pending;
+                        }
+                        break;
+                    }
+                    if cap == 0 {
+                        break;
+                    }
+                }
+                Err(quiche::Error::Done) => {
+                    if bytes == 0 {
+                        return Poll::Pending;
+                    }
+                    break;
+                }
+                Err(e) if bytes == 0 => return Poll::Ready(Err(StreamError::from_quiche(e))),
+                Err(_) => break,
+            }
+        }
+        let receipt = (register_receipt && bytes > unobserved_prefix).then(|| {
+            self.receipts
+                .register(id, start + unobserved_prefix as u64..start + bytes as u64)
+        });
+        Poll::Ready(Ok(Written { bytes, receipt }))
+    }
+
+    pub(crate) fn read_stream(
+        &mut self,
+        id: u64,
+        buf: &mut [u8],
+    ) -> Poll<Result<(usize, bool), StreamError>> {
+        match self.conn.stream_recv(id, buf) {
+            Ok(read) => Poll::Ready(Ok(read)),
+            Err(_) if self.terminal.is_some() => {
+                Poll::Ready(Err(self.terminal.clone().unwrap().into()))
+            }
+            Err(quiche::Error::Done) => Poll::Pending,
+            Err(err) => Poll::Ready(Err(StreamError::from_quiche(err))),
+        }
+    }
+
+    pub(crate) fn send_datagram(
+        &mut self,
+        frame: &mut Bytes,
+    ) -> Poll<Result<(), SendDatagramError>> {
+        if let Some(e) = &self.terminal {
+            return Poll::Ready(Err(e.clone().into()));
+        }
+        if !self.config.datagrams {
+            return Poll::Ready(Err(SendDatagramError::Disabled));
+        }
+        let Some(max) = self.conn.dgram_max_writable_len() else {
+            return if self.conn.is_established() {
+                Poll::Ready(Err(SendDatagramError::UnsupportedByPeer))
+            } else {
+                Poll::Pending
+            };
+        };
+        if frame.len() > max {
+            return Poll::Ready(Err(SendDatagramError::TooLarge));
+        }
+        if self.conn.is_dgram_send_queue_full() {
+            return Poll::Pending;
+        }
+        // Under exclusive ownership, the negotiated size and queue credit cannot change here.
+        Poll::Ready(
+            self.conn
+                .dgram_send_buf(std::mem::take(frame))
+                .map_err(|e| match e {
+                    quiche::Error::BufferTooShort => SendDatagramError::TooLarge,
+                    quiche::Error::InvalidState => SendDatagramError::UnsupportedByPeer,
+                    _ => unreachable!(
+                        "DATAGRAM preflight admitted a full queue or missing active path: {e}"
+                    ),
+                }),
+        )
+    }
+
+    pub(crate) fn recv_datagram(&mut self) -> Poll<Result<Bytes, ConnectionError>> {
+        match self.conn.dgram_recv_buf() {
+            Ok(buf) => Poll::Ready(Ok(buf)),
+            Err(_) => self
+                .terminal
+                .clone()
+                .map_or(Poll::Pending, |e| Poll::Ready(Err(e))),
+        }
+    }
+
+    pub(crate) fn on_recv_batch<'a>(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (&'a mut [u8], quiche::RecvInfo)>,
+    ) -> (quiche::Result<()>, CoreEvents) {
+        let mut result = Ok(());
+        for (packet, info) in packets {
+            match self.conn.recv_at(packet, info, now) {
+                Ok(_) | Err(quiche::Error::Done) => (),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        (result, self.collect_events())
+    }
+
+    pub(crate) fn on_timeout_at(&mut self, now: Instant) -> CoreEvents {
+        self.conn.on_timeout_at(now);
+        self.collect_events()
+    }
+
+    pub(crate) fn carrier_lost(&mut self, error: io::Error) -> CoreEvents {
+        self.terminal
+            .get_or_insert_with(|| ConnectionError::CarrierLost(Arc::new(error)));
+        self.collect_events()
+    }
+
+    pub(crate) fn close(&mut self, code: u64, reason: &[u8]) -> CoreEvents {
+        if self.terminal.is_none() && self.conn.close(true, code, reason).is_ok() {
+            self.terminal = Some(ConnectionError::LocallyClosed);
+        }
+        self.collect_events()
+    }
+
+    // Also called after packet construction: dequeuing DATAGRAMs can free a writer without RX.
+    pub(crate) fn collect_events(&mut self) -> CoreEvents {
+        if self.terminal.is_none() {
+            self.terminal = self
+                .conn
+                .peer_error()
+                .or_else(|| self.conn.local_error())
+                .map(ConnectionError::from)
+                .or_else(|| {
+                    if self.conn.is_timed_out() {
+                        Some(ConnectionError::TimedOut)
+                    } else if self.conn.is_closed() {
+                        Some(ConnectionError::LocallyClosed)
+                    } else {
+                        None
+                    }
+                });
+        }
+        let done = self.terminal.is_some();
+        let established = self.conn.is_established();
+        let mut events = CoreEvents::default();
+        if let Some(key) = &self.config.session.ticket_key {
+            if established {
+                self.offered_ticket = None;
+                if let Some(der) = self.conn.take_tls_session_der() {
+                    events.ticket = Some(TicketUpdate::Insert(key.clone(), der.into()));
+                }
+            } else if done && let Some(old) = self.offered_ticket.take() {
+                events.ticket = Some(TicketUpdate::Evict(key.clone(), old));
+            }
+        }
+        let w = &mut self.waiters;
+        events.wakes.extend(
+            w.read
+                .extract_if(|id, _| done || self.conn.stream_readable(*id))
+                .map(|(_, w)| w),
+        );
+        events.wakes.extend(
+            w.write
+                .extract_if(|id, _| {
+                    done || match self.conn.stream_capacity(*id) {
+                        Ok(cap) => cap > 0,
+                        Err(err) => {
+                            w.stopped.insert(*id, StreamError::from_quiche(err));
+                            true
+                        }
+                    }
+                })
+                .map(|(_, w)| w),
+        );
+        for (ready, list) in [
+            (established || done, &mut w.handshake),
+            (done, &mut w.close),
+            (
+                done || self.conn.peer_streams_left_bidi() > 0,
+                &mut w.open_bidi,
+            ),
+            (
+                done || self.conn.peer_streams_left_uni() > 0,
+                &mut w.open_uni,
+            ),
+            (
+                done || self.conn.dgram_recv_front_len().is_some(),
+                &mut w.dgram_read,
+            ),
+            (
+                done || established && !self.conn.is_dgram_send_queue_full(),
+                &mut w.dgram_write,
+            ),
+        ] {
+            if ready {
+                events.wakes.append(list);
+            }
+        }
+        if done {
+            events.receipts = self.receipts.fail_all_receipts();
+        }
+        events
+    }
+}

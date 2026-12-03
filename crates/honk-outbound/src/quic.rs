@@ -20,6 +20,7 @@ use crate::transport_quality::TransportQuality;
 pub mod boring;
 mod client;
 mod endpoint;
+pub(crate) mod engine;
 mod flow_control;
 mod metrics;
 mod path_health;
