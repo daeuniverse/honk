@@ -1225,7 +1225,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_fin, "MSG_PEEK never observed the peer FIN");
+        assert!(saw_fin, "liveness probe never observed the peer FIN");
 
         // A dead ready entry must not be handed out.
         let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
@@ -1308,7 +1308,7 @@ mod tests {
         }
         assert!(
             !is_bare_tcp_stream_usable(&tcp),
-            "MSG_PEEK never observed the peer FIN"
+            "liveness probe never observed the peer FIN"
         );
         pool.deposit_tcp("proxy.example:1080", tcp).await;
         assert!(pool.acquire_tcp("proxy.example:1080").await.is_none());
@@ -2039,6 +2039,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ready_pool_evicts_peer_rst_behind_unread_bytes() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pool = ConnectionPool::new();
+            let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+
+            let (client, mut server) = tcp_pair().await;
+            let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
+            let client_fd = client.as_raw_fd();
+            let stream = make_ready_stream(client, target);
+
+            server.write_all(&[0x17; 169]).await.unwrap();
+            wait_for_queued_byte(client_fd).await;
+            assert!(
+                ConnectionPool::is_ready_stream_alive(&stream),
+                "open stream with unread bytes must stay alive"
+            );
+
+            socket2::SockRef::from(&server)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(server);
+
+            let mut detected_rst = false;
+            for _ in 0..100 {
+                if !ConnectionPool::is_ready_stream_alive(&stream) {
+                    detected_rst = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                detected_rst,
+                "poll must detect peer RST even when unread bytes precede it"
+            );
+            pool.deposit_ready(1, &key, stream).await;
+            assert!(
+                pool.acquire_ready(&key).await.is_none(),
+                "acquire_ready must evict an RST socket with queued bytes"
+            );
+
+            let (client, mut server) = tcp_pair().await;
+            let key2 = ConnectionPool::ready_key(1, Uuid::from_u128(2), target, None);
+            let client_fd = client.as_raw_fd();
+            server.write_all(&[0x17; 169]).await.unwrap();
+            wait_for_queued_byte(client_fd).await;
+            pool.deposit_ready(1, &key2, make_ready_stream(client, target))
+                .await;
+
+            socket2::SockRef::from(&server)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(server);
+
+            let mut pruned = false;
+            for _ in 0..100 {
+                if pool.prune_expired().await > 0 {
+                    pruned = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                pruned,
+                "prune_expired must evict an RST socket with queued bytes"
+            );
+            assert!(pool.acquire_ready(&key2).await.is_none());
+            pool.check_invariants();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn tls_trojan_ready_pool_evicts_idle_closed_tunnel_with_session_tickets() {
         use tokio_rustls::rustls;
         use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -2065,8 +2138,8 @@ mod tests {
                 let mut tls = acceptor.accept(tcp).await.unwrap();
                 // Drain the Trojan request header so TLS 1.3 post-handshake
                 // NewSessionTicket records are flushed to the client socket.
-                let mut header = [0u8; 64];
-                let _ = tls.read(&mut header).await.unwrap();
+                let mut header = [0u8; 68];
+                tls.read_exact(&mut header).await.unwrap();
                 let _ = close_rx.await;
                 // Orderly TLS shutdown sends close_notify + TCP FIN while the
                 // client has never read from the pooled stream.
@@ -2084,13 +2157,14 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(
-                stream.borrowed_fd().is_some(),
-                "TLS Trojan ProxyStream must expose its underlying TCP fd"
-            );
+            let fd = stream
+                .borrowed_fd()
+                .expect("TLS Trojan ProxyStream must expose its underlying TCP fd")
+                .as_raw_fd();
+            wait_for_queued_byte(fd).await;
             assert!(
                 ConnectionPool::is_ready_stream_alive(&stream),
-                "fresh TLS Trojan tunnel must probe alive"
+                "fresh TLS Trojan tunnel with queued session tickets must probe alive"
             );
 
             let pool = ConnectionPool::new();
@@ -2100,6 +2174,18 @@ mod tests {
             // Server closes the idle tunnel after handshake.
             let _ = close_tx.send(());
             server.await.unwrap();
+
+            wait_for_queued_byte(fd).await;
+            let mut peek = [0u8; 1];
+            assert_eq!(
+                nix::sys::socket::recv(
+                    fd,
+                    &mut peek,
+                    nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
+                ),
+                Ok(1),
+                "unread TLS ciphertext must still sit ahead of FIN before eviction"
+            );
 
             // Wait for the FIN to land and confirm the pool evicts it.
             let mut evicted = false;
