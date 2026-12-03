@@ -602,28 +602,11 @@ impl Runtime {
         Ok(outstanding)
     }
 
-    async fn close_capture(
+    async fn withdraw_xsks(
         &mut self,
         backend: &tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>,
+        unregister_deadline: Instant,
     ) -> anyhow::Result<()> {
-        if let Some(tasks) = self.workers.auxiliary.get() {
-            tasks.stop();
-        }
-        let deadline = Instant::now() + DETACH_BUDGET;
-        self.inbox.close();
-        self.workers.begin_close();
-        self.gateway.stop_dns();
-        if self.topology_lost {
-            for device in &mut self.devices {
-                device.vlan_offload.abandon();
-            }
-        }
-        *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
-        self.closing = true;
-        self.diagnostics.lifecycle(Lifecycle::Closing);
-        self.policy_recheck = false;
-        self.context_recheck = false;
-        self.polling.leave("closing");
         let mut failure: Option<anyhow::Error> = None;
         if !self.topology_lost {
             let unregister = async {
@@ -637,7 +620,7 @@ impl Runtime {
                     }
                 }
             };
-            let result = tokio::time::timeout_at(deadline.into(), unregister)
+            let result = tokio::time::timeout_at(unregister_deadline.into(), unregister)
                 .await
                 .context("gateway publisher busy at physical detach deadline")
                 .and_then(|result| result);
@@ -664,24 +647,54 @@ impl Runtime {
                 queue.io.get_mut().close();
             }
         }
-        if failure.is_none() {
-            self.workers.quiesce(deadline);
-            let workers = Arc::clone(&self.workers);
-            let has_worker = !self.secondaries.is_empty();
-            let result = drain_before_detach(
-                deadline,
-                || self.complete_physical_tx(Some(deadline)),
-                poll_fn(|cx| {
-                    if has_worker {
-                        workers.poll_quiesced(cx)
-                    } else {
-                        Poll::Ready(Ok(()))
-                    }
-                }),
-            )
-            .await;
-            fold_capture_result(&mut failure, result);
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn close_capture(
+        &mut self,
+        backend: &tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>,
+    ) -> anyhow::Result<()> {
+        if let Some(tasks) = self.workers.auxiliary.get() {
+            tasks.stop();
         }
+        self.inbox.close();
+        self.workers.begin_close();
+        self.gateway.stop_dns();
+        if self.topology_lost {
+            for device in &mut self.devices {
+                device.vlan_offload.abandon();
+            }
+        }
+        *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
+        self.closing = true;
+        self.diagnostics.lifecycle(Lifecycle::Closing);
+        self.policy_recheck = false;
+        self.context_recheck = false;
+        self.polling.leave("closing");
+        let window =
+            physical_drain_window(async |deadline| self.withdraw_xsks(backend, deadline).await)
+                .await;
+        let mut failure = match window {
+            Ok(drain_deadline) => {
+                self.workers.quiesce(drain_deadline);
+                let workers = Arc::clone(&self.workers);
+                let has_worker = !self.secondaries.is_empty();
+                drain_before_detach(
+                    drain_deadline,
+                    || self.complete_physical_tx(Some(drain_deadline)),
+                    poll_fn(|cx| {
+                        if has_worker {
+                            workers.poll_quiesced(cx)
+                        } else {
+                            Poll::Ready(Ok(()))
+                        }
+                    }),
+                )
+                .await
+                .err()
+            }
+            Err(error) => Some(error),
+        };
         if failure.is_some() {
             self.workers.close();
         }
@@ -914,6 +927,15 @@ async fn wait_capture_startup(
             () = poll_fn(&mut service) => tokio::task::yield_now().await,
         }
     }
+}
+
+async fn physical_drain_window(
+    withdraw: impl AsyncFnOnce(Instant) -> anyhow::Result<()>,
+) -> anyhow::Result<Instant> {
+    let unregister_deadline = tokio::time::Instant::now().into_std() + DETACH_BUDGET;
+    withdraw(unregister_deadline).await?;
+    let drain_deadline = tokio::time::Instant::now().into_std() + DETACH_BUDGET;
+    Ok(drain_deadline)
 }
 
 async fn drain_before_detach(

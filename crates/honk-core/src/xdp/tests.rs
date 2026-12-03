@@ -141,6 +141,54 @@ fn readonly_layout_failure_marks_dependent_checks_not_checked() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn xsk_withdrawal_leaves_a_full_worker_and_cq_drain_window() {
+    use tokio::time::{Instant as Clock, advance, sleep};
+
+    let start = Clock::now();
+    let deadline = physical_drain_window(async |unregister_deadline| {
+        assert_eq!(unregister_deadline, (start + DETACH_BUDGET).into_std());
+        advance(Duration::from_millis(24)).await;
+        for _ in 0..32 {
+            advance(Duration::from_millis(3)).await;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let withdrawn = Clock::now();
+    assert_eq!(withdrawn - start, DETACH_BUDGET + Duration::from_millis(20));
+    drain_before_detach(
+        deadline,
+        || Ok(withdrawn.elapsed() < Duration::from_millis(95)),
+        async {
+            sleep(Duration::from_millis(97)).await;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(deadline, (withdrawn + DETACH_BUDGET).into_std());
+    assert!(
+        drain_before_detach(deadline, || Ok(true), std::future::ready(Ok(())))
+            .await
+            .unwrap_err()
+            .is::<tokio::time::error::Elapsed>()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_withdrawal_does_not_issue_a_drain_window() {
+    let failure =
+        physical_drain_window(async |_| Err(io::Error::from_raw_os_error(libc::EBUSY).into()))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EBUSY)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn stalled_worker_cannot_extend_the_physical_detach_budget() {
     let deadline = Instant::now() + Duration::from_millis(5);
     let result = drain_before_detach(deadline, || Ok(false), std::future::pending()).await;
