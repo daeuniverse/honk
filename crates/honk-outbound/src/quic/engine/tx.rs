@@ -48,6 +48,25 @@ impl TxBatch {
 }
 
 impl QuicConnCore {
+    pub(crate) fn pack_control_only_at(
+        &mut self,
+        out: &mut [u8],
+        now: Instant,
+    ) -> quiche::Result<Option<(usize, SendInfo)>> {
+        match self.conn.send_on_path_with_meta_at(
+            out,
+            None,
+            None,
+            now,
+            SendMode::ControlOnly,
+            |_, _| {},
+        ) {
+            Ok(packet) => Ok(Some(packet)),
+            Err(quiche::Error::Done) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `batch` retains the original ciphertext, path, timestamp and ranges through a short submit.
     pub(crate) fn pack_tx_batch_at(
         &mut self,
@@ -64,8 +83,13 @@ impl QuicConnCore {
         batch.next_seg_idx = 0;
         batch.gso_stride = None;
         let mut deadline = None;
-        let limit = gso_transmit_segments(self.config.gso_enabled, max_segs).min(max_segs);
-        let mtu = usize::from(self.config.max_udp_payload_size);
+        let limit = if self.gso_enabled {
+            gso_transmit_segments(true, max_segs)
+        } else {
+            max_segs
+        };
+        let path_mtu = self.conn.max_send_udp_payload_size();
+        let mtu = usize::from(self.config.max_udp_payload_size).max(path_mtu);
         let budget = self.conn.send_quantum().max(mtu).min(u16::MAX.into());
         for _ in 0..limit {
             let release = self.conn.get_next_release_time();
@@ -86,7 +110,9 @@ impl QuicConnCore {
                 break;
             }
             let offset = batch.slab.len();
-            let stride = first.map_or(mtu, |s| s.bytes.len());
+            let stride = first
+                .filter(|_| self.gso_enabled)
+                .map_or(mtu, |s| s.bytes.len());
             if budget - offset < stride {
                 break;
             }
@@ -104,7 +130,12 @@ impl QuicConnCore {
                 Ok(sent) => sent,
                 Err(err) => {
                     batch.slab.truncate(offset);
-                    if err == quiche::Error::Done {
+                    batch.ranges.truncate(start);
+                    if err == quiche::Error::Done
+                        || self.gso_enabled
+                            && first.is_some()
+                            && err == quiche::Error::BufferTooShort
+                    {
                         break;
                     }
                     return Err(err);
@@ -117,15 +148,16 @@ impl QuicConnCore {
                 info,
                 stream_ranges: start..batch.ranges.len(),
             });
-            if batch.segs.len() > 1 {
+            if self.gso_enabled && batch.segs.len() > 1 {
                 batch.gso_stride = Some(stride as u16);
             }
             if at > now {
                 deadline = Some(at);
                 break;
             }
-            // The first wire length (not the configured MTU) establishes the GSO stride.
-            if mode == SendMode::ControlOnly || batch.segs.len() > 1 && len < stride {
+            if mode == SendMode::ControlOnly
+                || self.gso_enabled && (len < path_mtu || batch.segs.len() > 1 && len < stride)
+            {
                 break;
             }
         }

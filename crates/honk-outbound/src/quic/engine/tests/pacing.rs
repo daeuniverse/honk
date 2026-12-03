@@ -220,3 +220,136 @@ fn obfuscation_or_hopping_excludes_segmentation_even_with_large_mtu() {
         assert!(!cfg.gso_enabled);
     }
 }
+
+fn burst_pipe(gso: bool) -> Pipe {
+    let mut cfg = config(
+        tls("burst", "localhost", skip()),
+        TransportOptions {
+            congestion: QuicCongestion::Bbr,
+            max_udp_payload_size: 1400,
+            disable_pmtud: true,
+            ..Default::default()
+        },
+    );
+    let cfg_mut = Arc::get_mut(&mut cfg).unwrap();
+    cfg_mut.gso_enabled = gso;
+    cfg_mut.wire.set_initial_rtt(Duration::from_millis(2));
+    let mut pipe = Pipe::new(&cfg, &mut Peer::new());
+    pipe.handshake().unwrap();
+    for _ in 0..32 {
+        pipe.turn();
+    }
+    pipe
+}
+
+#[test]
+fn short_first_datagram_does_not_size_the_next_gso_packet() {
+    let mut p = burst_pipe(true);
+    for size in [600, 1100] {
+        p.client.conn.dgram_send(&vec![1; size]).unwrap();
+    }
+    let mut batch = TxBatch::default();
+    p.client.pack_tx_batch_at(&mut batch, p.now, 16).unwrap();
+    assert_eq!(batch.segs.len(), 1);
+    assert!(batch.segs[0].bytes.len() < p.client.conn.max_send_udp_payload_size());
+    assert_eq!(p.client.conn.dgram_send_queue_len(), 1);
+    batch
+        .commit_prefix(&mut p.client.receipts, 1, true)
+        .notify();
+    p.advance(Duration::from_millis(2));
+    p.client.pack_tx_batch_at(&mut batch, p.now, 16).unwrap();
+    assert!(batch.segs[0].bytes.len() > 1100);
+}
+
+#[test]
+fn non_gso_burst_packs_separate_datagrams_at_different_lengths() {
+    let mut p = burst_pipe(false);
+    for size in [700, 1100, 1050] {
+        p.client.conn.dgram_send(&vec![1; size]).unwrap();
+    }
+    let mut batch = TxBatch::default();
+    p.client.pack_tx_batch_at(&mut batch, p.now, 16).unwrap();
+    assert!(batch.segs.len() >= 2);
+    assert!(batch.segs[0].bytes.len() < batch.segs[1].bytes.len());
+    assert_eq!(batch.gso_stride, None);
+}
+
+#[test]
+fn control_ack_preempts_retained_future_ciphertext() {
+    let cfg = config(
+        tls("preempt", "localhost", skip()),
+        TransportOptions {
+            congestion: QuicCongestion::Brutal(5_000_000),
+            ..Default::default()
+        },
+    );
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    p.handshake().unwrap();
+    write(
+        &mut p.client,
+        0,
+        &mut [Bytes::from(vec![9; 16384])],
+        0,
+        false,
+    );
+    let mut batch = TxBatch::default();
+    for _ in 0..64 {
+        p.client.pack_tx_batch_at(&mut batch, p.now, 1).unwrap();
+        if batch.segs.first().is_some_and(|s| s.info.at > p.now) {
+            break;
+        }
+        let n = batch.segs.len();
+        batch
+            .commit_prefix(&mut p.client.receipts, n, true)
+            .notify();
+        if n == 0 {
+            p.advance(Duration::from_micros(100));
+        }
+    }
+    let pending = batch.segs[0].info.at;
+    assert!(pending > p.now && !batch.ranges.is_empty());
+    let ciphertext = batch.slab.clone();
+    p.server.stream_send(1, &[0x42; 4000], false).unwrap();
+    assert!(p.deliver_to_client(1500) >= 2);
+    assert_eq!(
+        p.client.pack_tx_batch_at(&mut batch, p.now, 16).unwrap(),
+        Some(pending)
+    );
+    let mut control = [0; 1500];
+    let before = p.server.path_stats().next().unwrap().ack_frames_rx;
+    let (n, info) = p
+        .client
+        .pack_control_only_at(&mut control, p.now)
+        .unwrap()
+        .unwrap();
+    assert!(info.at <= p.now);
+    p.server
+        .recv_at(
+            &mut control[..n],
+            quiche::RecvInfo {
+                from: CLIENT,
+                to: SERVER,
+            },
+            p.now,
+        )
+        .unwrap();
+    assert!(p.server.path_stats().next().unwrap().ack_frames_rx > before);
+    assert_eq!(batch.slab, ciphertext);
+    assert_eq!(batch.next_seg_idx, 0);
+}
+
+#[test]
+fn unmaterialized_writer_is_not_poisoned_before_open() {
+    let mut p = Pipe::ready("unopened");
+    p.client
+        .waiters
+        .write
+        .insert(0, std::task::Waker::noop().clone());
+    p.client.collect_events().notify();
+    assert_eq!(p.client.open_stream(true), Ok(Some(0)));
+    assert_eq!(
+        write(&mut p.client, 0, &mut [Bytes::from_static(b"a")], 0, false).bytes,
+        1
+    );
+    assert_eq!(p.client.open_stream(false), Ok(Some(2)));
+}

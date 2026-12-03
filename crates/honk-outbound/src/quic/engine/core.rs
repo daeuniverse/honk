@@ -21,6 +21,10 @@ pub(crate) struct QuicConnCore {
     pub(super) conn: quiche::Connection<BytesBufFactory>,
     pub(super) config: Arc<QuicClientConfig>,
     pub h3: Option<quiche::h3::Connection>,
+    pub(super) gso_enabled: bool,
+    next_local: [u64; 2],
+    next_peer: [u64; 2],
+    peer_limit: [u64; 2],
     pub receipts: SendReceipts,
     pub waiters: Waiters,
     pub(super) offered_ticket: Option<Bytes>,
@@ -37,6 +41,8 @@ pub(crate) struct Waiters {
     stopped: HashMap<u64, StreamError>,
     pub open_bidi: Vec<Waker>,
     pub open_uni: Vec<Waker>,
+    pub accept_bidi: Vec<Waker>,
+    pub accept_uni: Vec<Waker>,
     pub dgram_read: Vec<Waker>,
     pub dgram_write: Vec<Waker>,
     pub handshake: Vec<Waker>,
@@ -124,6 +130,10 @@ impl QuicConnCore {
     ) -> Self {
         Self {
             conn,
+            gso_enabled: config.gso_enabled,
+            next_local: [0, 2],
+            next_peer: [1, 3],
+            peer_limit: [1, 3],
             config,
             offered_ticket,
             h3: None,
@@ -175,6 +185,81 @@ impl QuicConnCore {
 
     pub(crate) fn close_reason(&self) -> Option<&ConnectionError> {
         self.terminal.as_ref()
+    }
+
+    pub(crate) fn allocate_stream_id(&mut self, bidi: bool) -> u64 {
+        let next = &mut self.next_local[usize::from(!bidi)];
+        let id = *next;
+        *next += 4;
+        id
+    }
+
+    pub(crate) fn open_stream(&mut self, bidi: bool) -> quiche::Result<Option<u64>> {
+        let left = if bidi {
+            self.conn.peer_streams_left_bidi()
+        } else {
+            self.conn.peer_streams_left_uni()
+        };
+        if left == 0 {
+            return Ok(None);
+        }
+        let id = self.next_local[usize::from(!bidi)];
+        self.conn.stream_send(id, &[], false)?;
+        Ok(Some(self.allocate_stream_id(bidi)))
+    }
+
+    fn discover_peer_streams(&mut self) {
+        for id in self.conn.readable().filter(|id| id & 1 == 1) {
+            let limit = &mut self.peer_limit[((id >> 1) & 1) as usize];
+            *limit = (*limit).max(id + 4);
+        }
+    }
+
+    pub(crate) fn accept_peer_stream(&mut self, bidi: bool) -> Option<u64> {
+        let dir = usize::from(!bidi);
+        if self.next_peer[dir] == self.peer_limit[dir] {
+            self.discover_peer_streams();
+        }
+        let id = self.next_peer[dir];
+        if id >= self.peer_limit[dir] {
+            return None;
+        }
+        self.next_peer[dir] += 4;
+        Some(id)
+    }
+
+    pub(crate) fn finish_stream(&mut self, id: u64) -> quiche::Result<()> {
+        self.conn.stream_send(id, &[], true).map(|_| ())
+    }
+
+    pub(crate) fn reset_stream(&mut self, id: u64, code: u64) -> quiche::Result<()> {
+        self.conn.stream_shutdown(id, quiche::Shutdown::Write, code)
+    }
+
+    pub(crate) fn stop_sending(&mut self, id: u64, code: u64) -> quiche::Result<()> {
+        self.conn.stream_shutdown(id, quiche::Shutdown::Read, code)
+    }
+
+    pub(crate) fn ensure_recv_window_lower_bound(&mut self, conn_floor: u64, stream_floor: u64) {
+        self.conn
+            .ensure_recv_window_lower_bound(conn_floor, stream_floor);
+    }
+
+    pub(crate) fn export_keying_material(
+        &self,
+        out: &mut [u8],
+        label: &[u8],
+        context: &[u8],
+    ) -> quiche::Result<()> {
+        self.conn.export_keying_material(out, label, context)
+    }
+
+    pub(crate) fn send_ack_eliciting(&mut self) -> quiche::Result<()> {
+        self.conn.send_ack_eliciting()
+    }
+
+    pub(crate) fn timeout(&self) -> Option<Instant> {
+        self.conn.timeout_instant()
     }
 
     pub(crate) fn write_stream_chunks(
@@ -268,6 +353,12 @@ impl QuicConnCore {
                 Poll::Ready(Err(self.terminal.clone().unwrap().into()))
             }
             Err(quiche::Error::Done) => Poll::Pending,
+            // A higher-numbered peer stream implicitly opens the intervening IDs.
+            Err(quiche::Error::InvalidStreamState(_))
+                if id & 1 == 1 && !self.conn.stream_closed(id) =>
+            {
+                Poll::Pending
+            }
             Err(err) => Poll::Ready(Err(StreamError::from_quiche(err))),
         }
     }
@@ -386,6 +477,9 @@ impl QuicConnCore {
                 events.ticket = Some(TicketUpdate::Evict(key.clone(), old));
             }
         }
+        if !self.waiters.accept_bidi.is_empty() || !self.waiters.accept_uni.is_empty() {
+            self.discover_peer_streams();
+        }
         let w = &mut self.waiters;
         events.wakes.extend(
             w.read
@@ -397,10 +491,15 @@ impl QuicConnCore {
                 .extract_if(|id, _| {
                     done || match self.conn.stream_capacity(*id) {
                         Ok(cap) => cap > 0,
-                        Err(err) => {
+                        Err(
+                            err @ (quiche::Error::StreamStopped(_)
+                            | quiche::Error::StreamReset(_)
+                            | quiche::Error::FinalSize),
+                        ) => {
                             w.stopped.insert(*id, StreamError::from_quiche(err));
                             true
                         }
+                        Err(_) => self.conn.stream_closed(*id),
                     }
                 })
                 .map(|(_, w)| w),
@@ -408,6 +507,14 @@ impl QuicConnCore {
         for (ready, list) in [
             (established || done, &mut w.handshake),
             (done, &mut w.close),
+            (
+                done || self.next_peer[0] < self.peer_limit[0],
+                &mut w.accept_bidi,
+            ),
+            (
+                done || self.next_peer[1] < self.peer_limit[1],
+                &mut w.accept_uni,
+            ),
             (
                 done || self.conn.peer_streams_left_bidi() > 0,
                 &mut w.open_bidi,
