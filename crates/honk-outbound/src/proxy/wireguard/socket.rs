@@ -1,18 +1,20 @@
-//! The outer UDP socket: marked, with quinn-udp's GRO receive, `recvmmsg` batching and GSO send.
+//! Marked outer UDP socket with batched receive and segmented ciphertext runs.
 
-use std::io::{self, IoSliceMut};
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use honk_io::udp::{BackendKind, Buffer, MAX_RECEIVE};
 use parking_lot::Mutex;
 
-use quinn::udp::{RecvMeta, Transmit, UdpSocketState};
+use socket2::SockAddr;
 use tokio::io::Interest;
 
 /// Messages per `recvmmsg`; with GRO each may carry up to 64 datagrams.
-pub(super) const RX_MSGS: usize = 8;
+pub(super) const RX_MSGS: usize = MAX_RECEIVE;
 /// Kernel UDP GSO limits a send to 64 segments and 65535 payload bytes.
-const MAX_GSO_SEGMENTS: usize = 64;
+const MAX_GSO_SEGMENTS: usize = honk_netstack::MAX_USO_TX;
 const MAX_GSO_BYTES: usize = 65_000;
 /// A stuck socket drops the batch instead of freezing the driver: this is UDP.
 const WRITABLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -20,7 +22,9 @@ const DROP_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(super) struct OuterUdp {
     socket: tokio::net::UdpSocket,
-    state: UdpSocketState,
+    backend: BackendKind,
+    gro: bool,
+    gso: AtomicBool,
     v6: bool,
     drop_log: DropLog,
 }
@@ -51,20 +55,18 @@ impl DropLog {
 
 /// Receive scratch reused for the tunnel's lifetime.
 pub(super) struct RxBatch {
-    pub(super) bufs: [Vec<u8>; RX_MSGS],
-    pub(super) meta: [RecvMeta; RX_MSGS],
+    pub(super) bufs: [Buffer; RX_MSGS],
 }
 
 impl RxBatch {
     pub(super) fn new(socket: &OuterUdp, mtu: u16) -> Self {
-        let len = if socket.state.gro_segments() > 1 {
+        let len = if socket.gro {
             usize::from(u16::MAX)
         } else {
             (usize::from(mtu) + 64).clamp(2048, usize::from(u16::MAX))
         };
         Self {
-            bufs: std::array::from_fn(|_| vec![0; len]),
-            meta: [RecvMeta::default(); RX_MSGS],
+            bufs: std::array::from_fn(|_| Buffer::new(len)),
         }
     }
 }
@@ -136,10 +138,13 @@ impl OuterUdp {
         };
         grow_rcvbuf(&std_socket, rcvbuf.min(RCVBUF_CAP));
         let socket = tokio::net::UdpSocket::from_std(std_socket)?;
-        let state = UdpSocketState::new((&socket).into())?;
+        let backend = BackendKind::Epoll;
+        let gro = backend.enable_gro(&socket).is_ok();
         Ok(Self {
             socket,
-            state,
+            backend,
+            gro,
+            gso: AtomicBool::new(true),
             v6,
             drop_log: DropLog::default(),
         })
@@ -155,10 +160,8 @@ impl OuterUdp {
 
     /// Returns the number of filled messages in `batch`.
     pub(super) fn try_recv(&self, batch: &mut RxBatch) -> io::Result<usize> {
-        let RxBatch { bufs, meta } = batch;
-        let mut slices = bufs.each_mut().map(|buf| IoSliceMut::new(buf));
         self.socket.try_io(Interest::READABLE, || {
-            self.state.recv((&self.socket).into(), &mut slices, meta)
+            self.backend.receive(&self.socket, &mut batch.bufs)
         })
     }
 
@@ -172,12 +175,40 @@ impl OuterUdp {
             }
             dst => dst,
         };
-        let gso = self.state.max_gso_segments().min(MAX_GSO_SEGMENTS);
+        let peer = SockAddr::from(dst);
+        let mut gso = self.gso.load(Ordering::Relaxed);
+        self.send_runs(
+            buf,
+            lens,
+            |slab, stride| {
+                self.socket.try_io(Interest::WRITABLE, || {
+                    let enabled = gso;
+                    let sent =
+                        self.backend
+                            .send_segmented(&self.socket, &peer, slab, stride, &mut gso);
+                    if enabled && !gso {
+                        self.gso.store(false, Ordering::Relaxed);
+                    }
+                    sent
+                })
+            },
+            || self.socket.writable(),
+        )
+        .await;
+    }
+
+    async fn send_runs<F: Future<Output = io::Result<()>>>(
+        &self,
+        buf: &[u8],
+        lens: &[u32],
+        mut submit: impl FnMut(&[u8], u16) -> io::Result<usize>,
+        writable: impl Fn() -> F,
+    ) {
         let (mut off, mut i) = (0, 0);
         while i < lens.len() {
             let seg = lens[i] as usize;
             let (mut bytes, mut j) = (seg, i + 1);
-            while gso > 1 && j < lens.len() && j - i < gso {
+            while j < lens.len() && j - i < MAX_GSO_SEGMENTS {
                 let len = lens[j] as usize;
                 if len > seg || bytes + len > MAX_GSO_BYTES {
                     break;
@@ -188,35 +219,31 @@ impl OuterUdp {
                     break;
                 }
             }
-            let transmit = Transmit {
-                destination: dst,
-                ecn: None,
-                contents: &buf[off..off + bytes],
-                segment_size: (j - i > 1).then_some(seg),
-                src_ip: None,
-            };
-            if let Err(error) = self.send_one(&transmit).await
-                && let Some(suppressed) = self.drop_log.admit(Instant::now())
-            {
-                tracing::debug!(%error, suppressed, "WireGuard outer send dropped");
-            }
-            off += bytes;
-            i = j;
-        }
-    }
-
-    async fn send_one(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        loop {
-            match self.socket.try_io(Interest::WRITABLE, || {
-                self.state.send((&self.socket).into(), transmit)
-            }) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    tokio::time::timeout(WRITABLE_TIMEOUT, self.socket.writable())
-                        .await
-                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            let end = off + bytes;
+            loop {
+                let error = match submit(&buf[off..end], seg as u16) {
+                    Ok(k) if k == j - i => break,
+                    Ok(k) => {
+                        off += lens[i..i + k].iter().map(|&n| n as usize).sum::<usize>();
+                        i += k;
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match tokio::time::timeout(WRITABLE_TIMEOUT, writable()).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(e)) => e,
+                            Err(_) => io::ErrorKind::TimedOut.into(),
+                        }
+                    }
+                    Err(e) => e,
+                };
+                if let Some(suppressed) = self.drop_log.admit(Instant::now()) {
+                    tracing::debug!(%error, suppressed, "WireGuard outer send dropped");
                 }
-                result => return result,
+                break;
             }
+            off = end;
+            i = j;
         }
     }
 }
@@ -240,6 +267,82 @@ mod tests {
             "the next line reports what it hid"
         );
         assert_eq!(log.admit(later + Duration::from_secs(1)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_run_resumes_only_its_unsent_suffix() {
+        use std::cell::Cell;
+        for stop in [
+            None,
+            Some(io::ErrorKind::BrokenPipe),
+            Some(io::ErrorKind::TimedOut),
+        ] {
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let dest = peer.local_addr().unwrap();
+            let outer = OuterUdp::bind(&[dest], 0).await.unwrap();
+            let dest = SockAddr::from(dest);
+            let slab: Vec<u8> = (0..135).collect();
+            let mut lens = vec![2; 63];
+            lens.extend([1, 4, 4]);
+            let mut calls = 0;
+            let waits = Cell::new(0);
+            outer
+                .send_runs(
+                    &slab,
+                    &lens,
+                    |part, stride| {
+                        calls += 1;
+                        if calls == 2 {
+                            return Err(io::ErrorKind::WouldBlock.into());
+                        }
+                        if calls == 3 && stop == Some(io::ErrorKind::BrokenPipe) {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                        outer
+                            .backend
+                            .send_segmented(&outer.socket, &dest, part, stride, &mut false)
+                    },
+                    || async {
+                        waits.set(waits.get() + 1);
+                        if stop == Some(io::ErrorKind::TimedOut) {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(waits.get(), 1);
+            let accepted = if stop.is_some() { 64 } else { 127 };
+            let mut buf = [0; 8];
+            for expected in slab[..accepted].chunks(2).chain(slab[127..].chunks(4)) {
+                let n = peer.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..n], expected, "run suffix after {stop:?}");
+            }
+            assert_eq!(
+                peer.recv(&mut buf).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_outer_sends_short_tail_to_an_ipv4_peer() {
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = peer.local_addr().unwrap();
+        let outer = OuterUdp::bind(&["[::1]:1".parse().unwrap(), dest], 0)
+            .await
+            .unwrap();
+        assert!(outer.is_v6());
+        outer.send_all(dest, b"abcdef!", &[3, 3, 1]).await;
+        for expected in [&b"abc"[..], b"def", b"!"] {
+            let mut buf = [0; 8];
+            let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     }
 
     #[tokio::test]
@@ -273,9 +376,9 @@ mod tests {
         loop {
             match outer.try_recv(&mut batch) {
                 Ok(n) => {
-                    received += batch.meta[..n]
+                    received += batch.bufs[..n]
                         .iter()
-                        .map(|meta| meta.len.div_ceil(meta.stride.max(1)))
+                        .map(|b| b.segments().count())
                         .sum::<usize>();
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,

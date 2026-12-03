@@ -22,7 +22,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use super::registry::{AllowedIps, Registry, TunnelConfig};
-use super::socket::{OuterUdp, RX_MSGS, RxBatch};
+use super::socket::{OuterUdp, RxBatch};
 use crate::SharedError;
 use crate::proxy::{NodeFailure, PacketRejection};
 
@@ -491,44 +491,28 @@ impl Shared {
         guard.candidates = candidates;
     }
 
-    fn rx_batch(&self, rx: &mut RxBatch, n: usize, segs: &mut Vec<Seg>) -> bool {
-        for (index, meta) in rx.meta[..n].iter().enumerate() {
-            let stride = meta.stride.max(1);
-            let mut off = 0;
-            while off < meta.len {
-                let len = stride.min(meta.len - off);
-                segs.push(Seg {
-                    buf: index,
-                    off,
-                    len,
-                    addr: meta.addr,
-                });
-                off += len;
-            }
-        }
-        let mut alive = true;
-        for chunk in segs.chunks(BATCH) {
+    fn rx_batch(&self, rx: &mut RxBatch, n: usize) -> bool {
+        let mut packets = rx.bufs[..n]
+            .iter_mut()
+            .flat_map(|buf| {
+                let peer = buf.peer();
+                buf.segments_mut()
+                    .filter(|s| !s.is_empty())
+                    .map(move |s| (peer, s))
+            })
+            .peekable();
+        while packets.peek().is_some() {
             let now = Instant::now();
             let mut guard = self.inner.lock();
             if guard.dead {
-                alive = false;
-                break;
+                return false;
             }
-            for seg in chunk {
-                let data = &mut rx.bufs[seg.buf][seg.off..seg.off + seg.len];
-                guard.rx_packet(now, data, seg.addr);
+            for (peer, data) in packets.by_ref().take(BATCH) {
+                guard.rx_packet(now, data, peer);
             }
         }
-        segs.clear();
-        alive
+        true
     }
-}
-
-struct Seg {
-    buf: usize,
-    off: usize,
-    len: usize,
-    addr: SocketAddr,
 }
 
 impl Inner {
@@ -874,7 +858,6 @@ async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Regis
     let _finalize = Finalize(Arc::clone(&shared), registry);
     let mut rx = RxBatch::new(&io, mtu);
     let mut spare = OutBuf::new(mtu);
-    let mut segs: Vec<Seg> = Vec::with_capacity(RX_MSGS * BATCH);
     let mut next_tick = Instant::now() + TICK;
     let mut idle_since: Option<Instant> = None;
     loop {
@@ -882,7 +865,7 @@ async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Regis
         for round in 0..RX_ROUNDS {
             match io.try_recv(&mut rx) {
                 Ok(n) => {
-                    if !shared.rx_batch(&mut rx, n, &mut segs) {
+                    if !shared.rx_batch(&mut rx, n) {
                         return;
                     }
                     rx_busy = round + 1 == RX_ROUNDS;

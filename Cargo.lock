@@ -1904,6 +1904,7 @@ dependencies = [
  "hmac 0.13.0",
  "honk-config",
  "honk-ebpf-common",
+ "honk-io",
  "honk-netstack",
  "http",
  "ipnet",
