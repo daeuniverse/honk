@@ -423,7 +423,7 @@ async fn test_raw_fd_plain_tcp() {
         target_addr: addr,
         target_domain: None,
     };
-    assert_eq!(ps.raw_fd(), Some(expected));
+    assert_eq!(ps.borrowed_fd().map(|fd| fd.as_raw_fd()), Some(expected));
 }
 
 #[tokio::test]
@@ -437,12 +437,11 @@ async fn test_raw_fd_none_for_non_tcp() {
         target_addr: addr,
         target_domain: None,
     };
-    assert_eq!(ps.raw_fd(), None);
+    assert!(ps.borrowed_fd().is_none());
 }
 
 #[tokio::test]
 async fn test_raw_fd_batched_tls_trojan() {
-    use std::os::unix::io::AsRawFd;
     use tokio::io::AsyncWriteExt;
     use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
@@ -477,10 +476,9 @@ async fn test_raw_fd_batched_tls_trojan() {
         .await
         .unwrap();
 
-    let fd = ps
+    let _fd = ps
         .borrowed_fd()
         .expect("TLS Trojan stream wrapped in BatchRead<TlsStream<ObservedTcp>> must expose fd");
-    assert_eq!(ps.raw_fd(), Some(fd.as_raw_fd()));
     server.await.unwrap();
 }
 

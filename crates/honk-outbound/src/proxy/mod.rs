@@ -205,17 +205,6 @@ impl ProxyStream {
         }
     }
 
-    /// Raw file descriptor of the underlying TCP socket, if reachable.
-    ///
-    /// Used by the connection pool's liveness probe for pooled ready streams.
-    /// Returns `None` when no socket is directly reachable (e.g. a WebSocket
-    /// duplex bridge); callers must treat `None` as "cannot probe" and decide
-    /// conservatively.
-    pub fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::io::AsRawFd;
-        self.borrowed_fd().map(|fd| fd.as_raw_fd())
-    }
-
     /// Borrowed file descriptor of the underlying TCP socket, if reachable.
     ///
     /// Unwraps the physical transport wrappers produced by `maybe_tls_wrap`
@@ -231,23 +220,10 @@ impl ProxyStream {
         if let Some(tcp) = any.downcast_ref::<crate::transport_quality::tcp::ObservedTcp>() {
             return Some(tcp.as_fd());
         }
-        if let Some(tls) = any.downcast_ref::<tokio_boring::SslStream<tokio::net::TcpStream>>() {
-            return Some(tls.get_ref().as_fd());
-        }
-        if let Some(tls) =
-            any.downcast_ref::<crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>>()
-        {
-            return Some(tls.get_ref().as_fd());
-        }
         if let Some(batched) =
             any.downcast_ref::<crate::tls::BatchRead<
                 crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
             >>()
-        {
-            return Some(batched.get_ref().get_ref().as_fd());
-        }
-        if let Some(batched) = any
-            .downcast_ref::<crate::tls::BatchRead<tokio_boring::SslStream<tokio::net::TcpStream>>>()
         {
             return Some(batched.get_ref().get_ref().as_fd());
         }
