@@ -68,7 +68,7 @@ impl Pool {
                     invalid: None,
                     control: Default::default(),
                     provided: NonZeroU16::new(id as u16 + 1),
-                    _credit: Arc::clone(&credit),
+                    _credit: Some(Arc::clone(&credit)),
                 })
             })
             .collect();
@@ -126,7 +126,10 @@ impl Pool {
 
     pub fn recycle(&mut self, b: Buffer) {
         assert!(
-            Arc::ptr_eq(&b._credit, &self.credit),
+            b.provided.is_some()
+                && b._credit
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &self.credit)),
             "foreign provided buffer"
         );
         let i = usize::from(b.provided.unwrap().get() - 1);
@@ -254,6 +257,20 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "foreign provided buffer")]
+    fn recycle_refuses_a_standalone_buffer_before_indexing() {
+        let mut pool = Pool {
+            desc: Map::new(-1, page(1), 0).unwrap(),
+            cells: Box::new([]),
+            capacity: 1,
+            tail: 0,
+            available: 0,
+            credit: Arc::new(MemoryBudget::new(1).reserve(1).unwrap()),
+        };
+        pool.recycle(Buffer::new(1));
+    }
 
     #[test]
     fn ipv6_flowinfo_scope_and_mapped_peer_match_socket2() {

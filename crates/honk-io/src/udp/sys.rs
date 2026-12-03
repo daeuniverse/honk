@@ -5,9 +5,9 @@ use socket2::{SockAddr, SockAddrStorage, SockRef};
 use std::{
     io,
     mem::size_of_val,
-    net::{IpAddr, UdpSocket},
+    net::IpAddr,
     num::NonZeroU16,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd},
     ptr,
 };
 
@@ -54,11 +54,11 @@ fn syscall(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     }
 }
 
-pub(super) fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Result<()> {
+pub(super) fn set(socket: &(impl AsFd + ?Sized), level: i32, opt: i32, on: i32) -> io::Result<()> {
     // SAFETY: the borrowed socket is live and each option here reads exactly one native int.
     let rc = unsafe {
         libc::setsockopt(
-            socket.as_raw_fd(),
+            socket.as_fd().as_raw_fd(),
             level,
             opt,
             (&raw const on).cast(),
@@ -72,15 +72,17 @@ pub(super) fn set(socket: &UdpSocket, level: i32, opt: i32, on: i32) -> io::Resu
     }
 }
 
-pub(super) fn enable_gro(socket: &UdpSocket) -> io::Result<()> {
+pub(super) fn enable_gro(socket: &(impl AsFd + ?Sized)) -> io::Result<()> {
     set(socket, libc::SOL_UDP, libc::UDP_GRO, 1)
 }
 
-pub(super) fn enable_packet_info(socket: &UdpSocket) -> io::Result<()> {
-    let v4 = if socket.local_addr()?.is_ipv6() {
+pub(super) fn enable_packet_info(socket: &(impl AsFd + ?Sized)) -> io::Result<()> {
+    let fd = socket.as_fd();
+    let sock = SockRef::from(&fd);
+    let v4 = if sock.local_addr()?.is_ipv6() {
         set(socket, libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, 1)?;
         set(socket, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
-        !SockRef::from(socket).only_v6()?
+        !sock.only_v6()?
     } else {
         true
     };
@@ -109,7 +111,7 @@ fn destination(msg: &mut libc::msghdr, target: &SockAddr, control: &[u8]) {
 }
 
 fn mmsg(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     target: &SockAddr,
     payloads: &[&[u8]],
     control: &[u8],
@@ -129,7 +131,7 @@ fn mmsg(
     // SAFETY: the peer, ancillary data, payloads and descriptors outlive this synchronous send.
     let n = syscall(|| unsafe {
         libc::sendmmsg(
-            socket.as_raw_fd(),
+            socket.as_fd().as_raw_fd(),
             msgs.as_mut_ptr(),
             payloads.len() as _,
             libc::MSG_DONTWAIT as _,
@@ -149,7 +151,7 @@ fn mmsg(
 }
 
 fn segmented(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     target: &SockAddr,
     payloads: &[&[u8]],
     control: &[u8],
@@ -167,12 +169,29 @@ fn segmented(
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = payloads.len() as _;
     // SAFETY: sendmsg borrows these immutable datagrams; the producer never retains a pointer.
-    syscall(|| unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
+    syscall(|| unsafe { libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT) })
+}
+
+fn gso_sent(sent: io::Result<usize>, bytes: usize, gso: &mut bool) -> io::Result<bool> {
+    match sent {
+        Ok(sent) if sent == bytes => Ok(true),
+        Ok(_) => Err(io::Error::other("short UDP_SEGMENT submission")),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
+            ) =>
+        {
+            *gso = false;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[inline]
 fn submit<const N: usize>(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     target: &SockAddr,
     payloads: &[&[u8]],
     gso: &mut bool,
@@ -193,18 +212,12 @@ fn submit<const N: usize>(
         if n > 1 {
             let mut end = base;
             control::segment(control, &mut end, payloads[0].len() as u16);
-            match segmented(socket, target, &payloads[..n], &control.bytes[..end]) {
-                Ok(sent) if sent == bytes => return Ok(n),
-                Ok(_) => return Err(io::Error::other("short UDP_SEGMENT submission")),
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
-                    ) =>
-                {
-                    *gso = false
-                }
-                Err(e) => return Err(e),
+            if gso_sent(
+                segmented(socket, target, &payloads[..n], &control.bytes[..end]),
+                bytes,
+                gso,
+            )? {
+                return Ok(n);
             }
         }
     }
@@ -213,7 +226,7 @@ fn submit<const N: usize>(
 }
 
 pub(super) fn send_plain(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     target: &SockAddr,
     payloads: &[&[u8]],
     gso: &mut bool,
@@ -229,8 +242,44 @@ pub(super) fn send_plain(
     )
 }
 
+pub(super) fn send_segmented(
+    socket: &(impl AsFd + ?Sized),
+    peer: &SockAddr,
+    slab: &[u8],
+    segment_size: u16,
+    gso: &mut bool,
+) -> io::Result<usize> {
+    let seg = usize::from(segment_size);
+    let cap = if peer.is_ipv4() { 65_507 } else { 65_527 };
+    if slab.is_empty() || seg == 0 || slab.len() > cap {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let count = slab.len().div_ceil(seg);
+    if count > honk_netstack::MAX_USO_TX {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if *gso && count > 1 {
+        let mut control = Control::<32>::default();
+        let mut end = 0;
+        control::segment(&mut control, &mut end, segment_size);
+        if gso_sent(
+            segmented(socket, peer, &[slab], &control.bytes[..end]),
+            slab.len(),
+            gso,
+        )? {
+            return Ok(count);
+        }
+    }
+    let mut slices = [&[][..]; MAX_SEND];
+    let prefix = &mut slices[..count.min(MAX_SEND)];
+    for (slot, part) in prefix.iter_mut().zip(slab.chunks(seg)) {
+        *slot = part;
+    }
+    mmsg(socket, peer, prefix, &[])
+}
+
 pub(super) fn send_meta(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     meta: &UdpTxMeta,
     payloads: &[&[u8]],
     gso: &mut bool,
@@ -249,7 +298,7 @@ pub(super) fn send_meta(
 }
 
 pub(super) fn receive<const N: usize>(
-    socket: &UdpSocket,
+    socket: &(impl AsFd + ?Sized),
     buffers: &mut [Buffer],
     meta: &mut [UdpRxMeta],
 ) -> io::Result<usize> {
@@ -284,7 +333,7 @@ pub(super) fn receive<const N: usize>(
     // SAFETY: every destination points into a distinct writable slab, name, or aligned control array.
     let n = syscall(|| unsafe {
         libc::recvmmsg(
-            socket.as_raw_fd(),
+            socket.as_fd().as_raw_fd(),
             msgs.as_mut_ptr(),
             buffers.len() as _,
             libc::MSG_DONTWAIT as _,

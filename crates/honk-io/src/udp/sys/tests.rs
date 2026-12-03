@@ -2,9 +2,27 @@ use super::*;
 use crate::udp::{BackendKind, BatchGrant};
 use honk_netstack::MemoryBudget;
 use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64"
+))]
+#[test]
+fn standalone_credit_keeps_the_direct_queue_cell_layout() {
+    assert_eq!(
+        (
+            size_of::<Buffer>(),
+            align_of::<Buffer>(),
+            size_of::<Option<Buffer>>()
+        ),
+        (120, 8, 120)
+    );
+}
 
 const IO: BackendKind = BackendKind::Epoll;
 
@@ -16,6 +34,140 @@ fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
 }
 
 #[test]
+fn mutable_segments_preserve_the_receive_cursor_and_reject_invalid_records() {
+    let mut b = Buffer::new(11);
+    b.data.copy_from_slice(b"hdrABCDEFGH");
+    b.offset = 3;
+    b.len = 3;
+    assert!(b.segments_mut().map(|p| p.len()).eq([0]));
+    b.len = 11;
+    b.stride = NonZeroU16::new(3);
+    assert!(
+        b.segments_mut()
+            .map(|p| &*p)
+            .eq([&b"ABC"[..], b"DEF", b"GH"])
+    );
+    assert!(!b.advance());
+    {
+        let mut suffix = b.segments_mut();
+        suffix.next().unwrap().copy_from_slice(b"def");
+        suffix.next().unwrap().copy_from_slice(b"gh");
+        assert!(suffix.next().is_none());
+    }
+    assert_eq!(&*b.data, b"hdrABCdefgh");
+    b.invalid = Some("truncated_udp_datagram");
+    assert!(b.segments_mut().next().is_none());
+}
+
+#[test]
+fn contiguous_slab_checks_segment_count_and_family_payload_limit_before_io() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for (peer, cap) in [("127.0.0.1:1", 65_507), ("[::1]:1", 65_527)] {
+        let target = peer.parse::<SocketAddr>().unwrap().into();
+        for (len, stride) in [(0, 1), (1, 0), (65, 1), (cap + 1, u16::MAX)] {
+            let mut gso = true;
+            assert_eq!(
+                IO.send_segmented(&socket, &target, &vec![1; len], stride, &mut gso)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(gso);
+        }
+    }
+}
+
+#[test]
+fn single_slab_gso_keeps_the_short_last_datagram() {
+    for ip in ["127.0.0.1:0", "[::1]:0"] {
+        let sender = UdpSocket::bind(ip).unwrap();
+        let peer = UdpSocket::bind(ip).unwrap();
+        let fd = peer.as_fd();
+        IO.enable_packet_info(&fd).unwrap();
+        IO.enable_gro(&fd).unwrap();
+        let dest = peer.local_addr().unwrap().into();
+        let mut gso = true;
+        assert_eq!(
+            IO.send_segmented(&sender.as_fd(), &dest, b"abcdef!", 3, &mut gso)
+                .unwrap(),
+            3
+        );
+        assert!(gso);
+        let mut buf = [Buffer::new(32)];
+        assert_eq!(
+            IO.receive_with_meta(&fd, &mut buf, &mut [UdpRxMeta::default()])
+                .unwrap(),
+            1
+        );
+        assert!(buf[0].segments().eq([&b"abc"[..], b"def", b"!"]));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refused_contiguous_gso_returns_one_exact_mmsg_prefix() {
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dest = peer.local_addr().unwrap().into();
+    set(&sender, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+    let slab: Vec<u8> = (0..127).collect();
+    let mut gso = true;
+    let k = IO
+        .send_segmented(&sender, &dest, &slab, 2, &mut gso)
+        .unwrap();
+    assert_eq!(k, MAX_SEND);
+    assert!(
+        !gso,
+        "kernel refusal must disable GSO for the remaining suffix"
+    );
+    assert_eq!(
+        IO.send_segmented(&sender, &dest, &slab[k * 2..], 2, &mut gso)
+            .unwrap(),
+        32
+    );
+    peer.set_nonblocking(true).unwrap();
+    let mut data = [0; 8];
+    for segment in slab.chunks(2) {
+        let n = peer.recv(&mut data).unwrap();
+        assert_eq!(&data[..n], segment);
+    }
+    assert_eq!(
+        peer.recv(&mut data).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn blocked_first_slab_datagram_returns_would_block() {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr as UnixAddr, UnixDatagram},
+    };
+    // A full Unix datagram queue gives sendmmsg a deterministic EAGAIN without traffic shaping.
+    let name = format!("honk-io-slab-{}", std::process::id());
+    let address = UnixAddr::from_abstract_name(name.as_bytes()).unwrap();
+    let peer = UnixDatagram::bind_addr(&address).unwrap();
+    let sender = UnixDatagram::unbound().unwrap();
+    sender.connect_addr(&address).unwrap();
+    sender.set_nonblocking(true).unwrap();
+    SockRef::from(&sender).set_send_buffer_size(4096).unwrap();
+    loop {
+        if let Err(e) = sender.send(b"x") {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+            break;
+        }
+    }
+    let dest = SockRef::from(&peer).local_addr().unwrap();
+    assert_eq!(
+        IO.send_segmented(&sender, &dest, b"ab", 1, &mut false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
     for ip in ["127.0.0.1:0", "[::1]:0"] {
         let peer = UdpSocket::bind(ip).unwrap();
@@ -24,7 +176,11 @@ fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
         let target = peer.local_addr().unwrap().into();
         let oversized = vec![0; 65_536];
         let data: &[&[u8]] = &[b"first", b"", &oversized, b"last"];
-        assert_eq!(IO.send(&sender, &target, data, &mut false).unwrap(), 2);
+        assert_eq!(
+            IO.send(&sender.as_fd() as &dyn AsFd, &target, data, &mut false)
+                .unwrap(),
+            2
+        );
         assert_eq!(
             IO.send(&sender, &target, &data[2..3], &mut false)
                 .unwrap_err()
@@ -33,7 +189,7 @@ fn mmsg_returns_only_the_committed_prefix_and_preserves_empty_datagrams() {
         );
         other.send_to(b"last", peer.local_addr().unwrap()).unwrap();
         let mut buf = buffers(MAX_RECEIVE, 128);
-        assert_eq!(IO.receive(&peer, &mut buf).unwrap(), 3);
+        assert_eq!(IO.receive(&peer.as_fd(), &mut buf).unwrap(), 3);
         for ((b, bytes), source) in buf
             .iter()
             .zip([b"first".as_slice(), b"", b"last"])

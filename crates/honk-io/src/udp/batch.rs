@@ -2,8 +2,9 @@ use super::{BackendKind, UdpRxMeta, UdpTxMeta, sys};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use socket2::SockAddr;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::num::NonZeroU16;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,16 +46,8 @@ impl BatchGrant {
         let credit = Arc::new(self.credit);
         let cells = (0..self.count)
             .map(|_| Buffer {
-                data: vec![0; self.capacity].into_boxed_slice(),
-                len: 0,
-                offset: 0,
-                peer: ([0; 4], 0).into(),
-                stride: None,
-                invalid: None,
-                control: sys::Control::default(),
-                #[cfg(target_os = "linux")]
-                provided: None,
-                _credit: Arc::clone(&credit),
+                _credit: Some(Arc::clone(&credit)),
+                ..Buffer::new(self.capacity)
             })
             .collect();
         (cells, credit)
@@ -72,10 +65,27 @@ pub struct Buffer {
     pub(super) control: sys::Control<32>,
     #[cfg(target_os = "linux")]
     pub(super) provided: Option<NonZeroU16>,
-    pub(super) _credit: Arc<MemoryReservation>,
+    pub(super) _credit: Option<Arc<MemoryReservation>>,
 }
 
 impl Buffer {
+    /// Allocate a receive slab outside the Direct UDP budget. It cannot be recycled into a ring.
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0 && capacity <= u32::MAX as usize);
+        Self {
+            data: vec![0; capacity].into_boxed_slice(),
+            len: 0,
+            offset: 0,
+            peer: ([0; 4], 0).into(),
+            stride: None,
+            invalid: None,
+            control: sys::Control::default(),
+            #[cfg(target_os = "linux")]
+            provided: None,
+            _credit: None,
+        }
+    }
+
     pub fn peer(&self) -> SocketAddr {
         self.peer
     }
@@ -101,6 +111,21 @@ impl Buffer {
         })
     }
 
+    /// The same remaining datagrams as `segments`, borrowed for in-place processing.
+    pub fn segments_mut(&mut self) -> impl Iterator<Item = &mut [u8]> {
+        let stride = self.stride.map_or(usize::MAX, |s| usize::from(s.get()));
+        let mut rest = self
+            .invalid
+            .is_none()
+            .then(|| &mut self.data[self.offset as usize..self.len as usize]);
+        std::iter::from_fn(move || {
+            let data = rest.take()?;
+            let (head, tail) = data.split_at_mut(stride.min(data.len()));
+            rest = (!tail.is_empty()).then_some(tail);
+            Some(head)
+        })
+    }
+
     pub fn next_len(&self) -> usize {
         (self.end(self.offset) - self.offset) as usize
     }
@@ -113,24 +138,28 @@ impl Buffer {
 
 impl BackendKind {
     /// Best-effort GRO is optional; refusal leaves ordinary receives intact.
-    pub fn enable_gro(self, socket: &UdpSocket) -> io::Result<()> {
+    pub fn enable_gro(self, socket: &(impl AsFd + ?Sized)) -> io::Result<()> {
         sys::enable_gro(socket)
     }
 
     /// Enable ECN and local-destination/interface reporting, including IPv4 on a dual-stack socket.
-    pub fn enable_packet_info(self, socket: &UdpSocket) -> io::Result<()> {
+    pub fn enable_packet_info(self, socket: &(impl AsFd + ?Sized)) -> io::Result<()> {
         sys::enable_packet_info(socket)
     }
 
     /// GRO-only path: no packet-info socket options or extended metadata output.
-    pub fn receive(self, socket: &UdpSocket, buffers: &mut [Buffer]) -> io::Result<usize> {
+    pub fn receive(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        buffers: &mut [Buffer],
+    ) -> io::Result<usize> {
         sys::receive::<0>(socket, buffers, &mut [])
     }
 
     /// Metadata is valid only for the returned prefix and records without `Buffer::invalid`.
     pub fn receive_with_meta(
         self,
-        socket: &UdpSocket,
+        socket: &(impl AsFd + ?Sized),
         buffers: &mut [Buffer],
         meta: &mut [UdpRxMeta],
     ) -> io::Result<usize> {
@@ -144,7 +173,7 @@ impl BackendKind {
     /// a kernel refusal disables it and retries only uncommitted datagrams.
     pub fn send(
         self,
-        socket: &UdpSocket,
+        socket: &(impl AsFd + ?Sized),
         peer: &SockAddr,
         payloads: &[&[u8]],
         gso: &mut bool,
@@ -152,9 +181,22 @@ impl BackendKind {
         sys::send_plain(socket, peer, payloads, gso)
     }
 
+    /// Submit a prefix of a contiguous slab of equal-size datagrams with an optional short tail.
+    /// A refused GSO send disables `gso`; advance by the returned datagram count before retrying.
+    pub fn send_segmented(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        peer: &SockAddr,
+        slab: &[u8],
+        segment_size: u16,
+        gso: &mut bool,
+    ) -> io::Result<usize> {
+        sys::send_segmented(socket, peer, slab, segment_size, gso)
+    }
+
     pub fn send_with_meta(
         self,
-        socket: &UdpSocket,
+        socket: &(impl AsFd + ?Sized),
         meta: &UdpTxMeta,
         payloads: &[&[u8]],
         gso: &mut bool,
