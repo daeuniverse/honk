@@ -504,7 +504,7 @@ impl ControlPlane {
         self.resource_budget.udp_endpoints.min(64)
     }
 
-    #[cfg(packet_datapath)]
+    #[cfg(all(target_os = "linux", packet_datapath))]
     pub(crate) fn xdp_udp_capacity(&self) -> usize {
         self.resource_budget.udp_endpoints.min(256)
     }

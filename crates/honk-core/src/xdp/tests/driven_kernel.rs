@@ -389,7 +389,7 @@ async fn start_runtime(
         zones,
         links,
         local_addresses,
-        local_memory: Some(local_memory),
+        local_memory,
         _kernel_memory: kernel_memory,
         realm_scopes,
         hold_collector: HoldCollector,

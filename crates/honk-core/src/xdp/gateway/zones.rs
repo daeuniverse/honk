@@ -876,13 +876,13 @@ mod tests {
         use std::os::unix::net::UnixDatagram;
 
         let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 65536);
-        let mut local = root.reserve(65536).unwrap();
+        let local = root.reserve(65536).unwrap();
         let (notify, rx) = UnixDatagram::pair().unwrap();
         let mut zones = ZoneAdmission::subscribe(&root, false, || Ok(rx.into())).unwrap();
         let pressure = root.reserve(root.limit() - root.used()).unwrap();
         let buffer = zones.receive_buf.as_ptr();
         let (reply, fd) = UnixDatagram::pair().unwrap();
-        let fd: OwnedFd = fd.into();
+        let mut fd: OwnedFd = fd.into();
         let kind = (10u16 << 8) | 1;
         let mut message = [0u8; 28];
         message[..4].copy_from_slice(&28u32.to_ne_bytes());
@@ -896,7 +896,7 @@ mod tests {
             message[24..].copy_from_slice(&seq.to_ne_bytes());
             reply.send(&message).unwrap();
             let mut net = Netfilter {
-                fd: fd.try_clone().unwrap(),
+                fd,
                 sequence: seq,
                 receive_buf: &mut zones.receive_buf,
                 budget: ScanBudget {
@@ -905,53 +905,18 @@ mod tests {
                 },
             };
             let replies = net.replies(kind, false).unwrap();
+            fd = net.fd;
             assert_eq!(replies.entries[0].1, message[20..]);
             assert_eq!(&zones.receive_buf[..message.len()], &message);
             assert_eq!(zones.receive_buf.as_ptr(), buffer);
             drop(replies);
-            let candidate = zones.reserve_maintenance(local.bytes(), &root).unwrap();
-            crate::xdp::replace_local_map(&mut local, candidate, || Ok(()), || Ok(65536)).unwrap();
+            let overlap = zones.reserve_maintenance(local.bytes(), &root).unwrap();
+            assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES + local.bytes());
+            drop(overlap);
             assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
             assert_eq!(root.used(), root.limit());
         }
-        let candidate = zones.reserve_maintenance(local.bytes(), &root).unwrap();
-        let result = crate::xdp::replace_local_map(
-            &mut local,
-            candidate,
-            || Err(io::ErrorKind::PermissionDenied.into()),
-            || panic!("failed swap must not read a new map"),
-        );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(local.bytes(), 65536);
-        assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
         drop((zones, local, pressure));
-        assert_eq!(root.used(), 0);
-    }
-
-    #[test]
-    fn published_map_keeps_a_funded_candidate_on_growth_or_readback_error() {
-        use crate::xdp::replace_local_map;
-
-        let root = MemoryBudget::new(ZONE_SCAN_RESERVED + 4096);
-        let (socket, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        let zones = ZoneAdmission::subscribe(&root, false, || Ok(socket.into())).unwrap();
-        let mut local = root.reserve(4096).unwrap();
-        let candidate = zones.reserve_maintenance(8192, &root).unwrap();
-        replace_local_map(&mut local, candidate, || Ok(()), || Ok(6144)).unwrap();
-        assert_eq!(local.bytes(), 6144);
-        assert_eq!(root.used(), ZONE_SCAN_RESERVED);
-        assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES + 6144);
-        let candidate = zones.reserve_maintenance(8192, &root).unwrap();
-        let error = replace_local_map(
-            &mut local,
-            candidate,
-            || Ok(()),
-            || Err(io::ErrorKind::InvalidData.into()),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(local.bytes(), 8192);
-        drop((local, zones));
         assert_eq!(root.used(), 0);
     }
 

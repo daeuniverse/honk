@@ -278,30 +278,6 @@ fn joined_plane(joined: EndpointJoin, failure: &mut Option<anyhow::Error>) -> Op
     }
 }
 
-fn replace_local_map(
-    current: &mut MemoryReservation,
-    candidate: MemoryReservation,
-    replace: impl FnOnce() -> io::Result<()>,
-    live_bytes: impl FnOnce() -> io::Result<usize>,
-) -> io::Result<()> {
-    replace()?;
-    // Both generations use the same fixed, preallocated map shape. Keep its full
-    // charge even if readback fails after publication.
-    let mut previous = std::mem::replace(current, candidate);
-    let bytes = live_bytes()?;
-    if previous.try_grow(bytes.saturating_sub(previous.bytes())) {
-        previous.shrink_to(bytes);
-        *current = previous;
-    } else if current.try_grow(bytes.saturating_sub(current.bytes())) {
-        current.shrink_to(bytes);
-    } else {
-        return Err(io::Error::other(
-            "gateway local map exceeds reserved capacity",
-        ));
-    }
-    Ok(())
-}
-
 struct Runtime {
     devices: Vec<Device>,
     topology: CaptureIo<CaptureTopology>,
@@ -315,7 +291,7 @@ struct Runtime {
     zones: ZoneAdmission,
     links: AddressObserver,
     local_addresses: Vec<LocalAddressKey>,
-    local_memory: Option<MemoryReservation>,
+    local_memory: MemoryReservation,
     _kernel_memory: Vec<MemoryReservation>,
     hold_collector: HoldCollector,
     realm_scopes: std::collections::HashMap<u32, ScopeId>,
@@ -483,17 +459,13 @@ impl Runtime {
         addresses.sort_unstable_by_key(|key| (key.family, key.address));
         addresses.dedup();
         if addresses != self.local_addresses {
-            let bytes = honk_xsk::kernel_memory_bytes(maps.local_map_fd()?.as_fd())?;
-            let candidate = self
+            // Both generations have the same 2048-entry honk_gw_local shape. The
+            // original charge funds the new map once the publication overlap ends.
+            let _overlap = self
                 .zones
-                .reserve_maintenance(bytes, &self.polling_budget)
+                .reserve_maintenance(self.local_memory.bytes(), &self.polling_budget)
                 .context("gateway local map replacement capacity")?;
-            replace_local_map(
-                self.local_memory.as_mut().expect("prepared local map"),
-                candidate,
-                || maps.replace_local_addresses(&addresses),
-                || honk_xsk::kernel_memory_bytes(maps.local_map_fd()?.as_fd()),
-            )?;
+            maps.replace_local_addresses(&addresses)?;
             self.local_addresses = addresses;
         }
         Ok(())
@@ -1187,7 +1159,7 @@ async fn run_capture(
         zones,
         links,
         local_addresses,
-        local_memory: Some(local_memory),
+        local_memory,
         _kernel_memory: kernel_memory,
         realm_scopes,
         hold_collector: HoldCollector,
