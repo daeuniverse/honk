@@ -512,3 +512,50 @@ pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
         PacketErrorClass::Other
     }
 }
+
+#[cfg(test)]
+mod quic_attribution {
+    use super::*;
+    use crate::quic::{ConnectionError as C, H3Error, StreamError};
+    #[test]
+    fn proxy_tls_alert_keeps_typed_scope_while_local_refusals_stay_neutral() {
+        for cause in [
+            C::TlsAlert(48),
+            C::TimedOut,
+            C::ApplicationClosed {
+                error_code: 19,
+                reason: bytes::Bytes::from_static(b"closed"),
+            },
+        ] {
+            let target = anyhow::Error::new(H3Error::Connection(cause.clone()));
+            assert!(!node_failure(&target));
+            let proxy = quic_carrier_error(target);
+            assert!(node_failure(&proxy), "{cause:?}");
+            let recovered = find_cause::<C>(proxy.as_ref()).unwrap();
+            assert!(match (&cause, recovered) {
+                (C::TlsAlert(48), C::TlsAlert(48)) | (C::TimedOut, C::TimedOut) => true,
+                (
+                    C::ApplicationClosed {
+                        error_code: a,
+                        reason: x,
+                    },
+                    C::ApplicationClosed {
+                        error_code: b,
+                        reason: y,
+                    },
+                ) => a == b && x == y,
+                _ => false,
+            });
+        }
+        let rejection =
+            quic_carrier_error(C::CarrierLost(Arc::new(PacketRejection::Capacity.into())).into());
+        assert_eq!(
+            packet_rejection(&rejection),
+            Some(PacketRejection::Capacity)
+        );
+        assert!(!node_failure(&rejection));
+        let reset = quic_carrier_io_error(StreamError::Reset(7).into());
+        assert!(!io_node_failure(&reset));
+        assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
+    }
+}

@@ -963,3 +963,107 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
     assert!(literal.resolve().await.unwrap().is_some());
     assert_eq!(reason(), None);
 }
+
+#[tokio::test]
+async fn score_quic_handshake_and_close_run_on_the_callers_task() {
+    use honk_outbound::proxy::{PacketOutbound, PacketTransport};
+    use honk_outbound::quic::{ConnectionError, testutil::server_endpoint};
+    #[derive(Debug)]
+    struct Carrier {
+        socket: tokio::net::UdpSocket,
+        peer: SocketAddr,
+        task: tokio::task::Id,
+    }
+    #[async_trait::async_trait]
+    impl PacketTransport for Carrier {
+        fn relay_addr(&self) -> SocketAddr {
+            self.peer
+        }
+        async fn send_packet(&self, buf: &[u8]) -> std::io::Result<()> {
+            assert_eq!(tokio::task::id(), self.task);
+            self.socket.send_to(buf, self.peer).await?;
+            Ok(())
+        }
+        async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            assert_eq!(tokio::task::id(), self.task);
+            self.socket.recv_from(buf).await
+        }
+    }
+    struct Handler(Arc<Carrier>);
+    #[async_trait::async_trait]
+    impl PacketOutbound for Handler {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            target: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            assert_eq!(target, self.0.peer);
+            Ok(self.0.clone())
+        }
+    }
+    let probe = tokio::spawn(async {
+        let (endpoint, addr) = server_endpoint(&[b"h3"], false).unwrap();
+        let peer = tokio::spawn(async move {
+            // The final handshake flight and CONNECTION_CLOSE can arrive in the same batch.
+            match endpoint.accept().await.unwrap().await {
+                Ok(connection) => connection.closed().await,
+                Err(error) => error.downcast::<ConnectionError>().unwrap(),
+            }
+        });
+        let node = udp_test_node();
+        let group = Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        };
+        let groups = GroupManager::new(&[group], std::slice::from_ref(&node));
+        let manager = Arc::new(parking_lot::RwLock::new(Arc::new(groups)));
+        let generation = Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+                .unwrap(),
+        );
+        let target = resolve_quic_score_target(&format!("https://{addr}/"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let handler = Handler(Arc::new(Carrier {
+            socket: tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            peer: addr,
+            task: tokio::task::id(),
+        }));
+        let mut observation = None;
+        let timeout = Duration::from_secs(2);
+        let sample = score_quic_probe(
+            &handler,
+            &generation,
+            generation.get(&node.id).unwrap(),
+            &node,
+            &target,
+            &manager,
+            timeout,
+            timeout,
+            timeout,
+            &mut observation,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!sample.is_zero());
+        assert_eq!(
+            observation.unwrap().measurement,
+            HealthMeasurement::QuicHandshake
+        );
+        let reason = peer.await.unwrap();
+        assert!(
+            matches!(reason, ConnectionError::ApplicationClosed { error_code: 0, reason } if reason.as_ref() == b"probe")
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap()
+        .unwrap();
+}

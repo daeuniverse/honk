@@ -1540,3 +1540,80 @@ async fn network_policy_protects_salamander_before_first_datagram() {
     tokio::select! {res=&mut attempt=>panic!("unexpected handshake result: {:?}",res.err()),packet=tokio::time::timeout(Duration::from_secs(1),server.recv_from(&mut buf))=>{let (n,_)=packet.unwrap().unwrap();assert!(n>=1200);}}
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_datagram() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (ep, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+        let peer = tokio::spawn(async move {
+            let c = ep.accept().await.unwrap().await.unwrap();
+            assert!(c.max_datagram_size().is_some());
+            let mut control = c.accept_uni().await.unwrap();
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 0);
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 4);
+            let size = usize::try_from(read_varint_stream(&mut control).await.unwrap()).unwrap();
+            let mut bytes = vec![0; size];
+            read_exact(&mut control, &mut bytes).await.unwrap();
+            fn take(s: &mut &[u8]) -> u64 {
+                let width = 1usize << (s[0] >> 6);
+                let (b, r) = s.split_at(width);
+                *s = r;
+                b[1..]
+                    .iter()
+                    .fold(u64::from(b[0] & 63), |v, b| v << 8 | u64::from(*b))
+            }
+            let mut settings = std::collections::BTreeMap::new();
+            let mut b = bytes.as_slice();
+            while !b.is_empty() {
+                let k = take(&mut b);
+                assert!(settings.insert(k, take(&mut b)).is_none());
+            }
+            assert_eq!(settings.get(&8), Some(&1));
+            assert!(
+                !settings.contains_key(&0x33) && !settings.contains_key(&0x276),
+                "advertised H3 DATAGRAM: {settings:?}"
+            );
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(read_varint_stream(&mut rx).await.unwrap(), 1);
+            let authenticated = Arc::new(AtomicBool::new(false));
+            handle_auth_request(&mut tx, &mut rx, authenticated.clone(), TEST_PASSWORD, true).await;
+            assert!(authenticated.load(Ordering::Relaxed));
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(
+                read_varint_stream(&mut rx).await.unwrap(),
+                FRAME_TYPE_TCP_REQUEST
+            );
+            handle_tcp_request(&mut tx, &mut rx, Duration::ZERO, 0).await;
+            let data = c.read_datagram().await.unwrap();
+            c.send_datagram(data).await.unwrap();
+            c.closed().await;
+        });
+        let handler = Hysteria2Handler::new();
+        let client = handler
+            .build_client(&test_node(addr.port(), TEST_PASSWORD), None)
+            .await
+            .unwrap();
+        let target = "192.0.2.6:443".parse().unwrap();
+        let t = Duration::from_secs(2);
+        let mut tcp = handler
+            .dial_via_client(client.clone(), target, None, t)
+            .await
+            .unwrap();
+        tcp.stream.write_all(b"stream").await.unwrap();
+        tcp.stream.shutdown().await.unwrap();
+        let mut bytes = [0; 6];
+        tcp.stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"stream");
+        let udp = handler
+            .udp_transport_via_client(client.clone(), target, None, t)
+            .await
+            .unwrap();
+        udp.send_packet(b"first").await.unwrap();
+        let (n, from) = udp.recv_packet(&mut bytes).await.unwrap();
+        assert_eq!((&bytes[..n], from), (&b"first"[..], target));
+        client.quic.force_close().await;
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

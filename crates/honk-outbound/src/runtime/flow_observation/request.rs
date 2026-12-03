@@ -381,3 +381,46 @@ impl DriverRequest {
         self.0 = None;
     }
 }
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::runtime::flow_observation::{FlowContext, FlowEvent};
+    #[test]
+    fn quic_submission_publishes_synchronously_only_for_live_confirmed_requests() {
+        use std::sync::atomic::AtomicUsize;
+        for (confirmed, cancelled, expected) in
+            [(true, false, 1), (true, true, 0), (false, false, 0)]
+        {
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let mut flow = FlowObserver::new(
+                FlowContext {
+                    flow_id: uuid::Uuid::new_v4(),
+                    generation: 1,
+                    attempt_id: None,
+                    lookup_id: None,
+                    dns_purpose: "dial_target",
+                },
+                Arc::new(move |_, event| {
+                    if matches!(
+                        event,
+                        FlowEvent::Milestone {
+                            milestone: Milestone::TargetRequestSent
+                        }
+                    ) {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            );
+            let owner = Arc::new(QuicSubmissions::default());
+            flow.request_lifetime = Some(Arc::downgrade(&owner));
+            let receipt = RequestWrite::new(Target::Flow(flow)).receipt();
+            if cancelled {
+                owner.cancel();
+            }
+            receipt.notify(confirmed);
+            assert_eq!(count.load(Ordering::SeqCst), expected);
+        }
+    }
+}

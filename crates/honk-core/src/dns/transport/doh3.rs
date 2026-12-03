@@ -503,3 +503,105 @@ pub(super) mod tests {
         assert_eq!(recovered_query, wire_query);
     }
 }
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use crate::dns::{
+        endpoint::DnsEndpoint,
+        forwarder::build_dns_query,
+        transport::tests_proto::{insecure_quic_config, quic_server_endpoint},
+    };
+    #[tokio::test]
+    async fn dns_timeout_stops_only_the_request_with_h3_request_cancelled() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (ep, address) = quic_server_endpoint(b"h3");
+            let (seen, received) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let c = ep.accept().await.unwrap().await.unwrap();
+                assert!(c.max_datagram_size().is_none());
+                let mut h = honk_outbound::quic::testutil::H3Server::new(c.clone()).unwrap();
+                let id = h.request_stream().await.unwrap();
+                seen.send(()).unwrap();
+                let code = h.stopped(id).await.unwrap();
+                assert!(c.close_reason().is_none());
+                code
+            });
+            let client = Doh3Client::with_quic_config(
+                DialContext {
+                    endpoint: DnsEndpoint::parse(
+                        &address.to_string(),
+                        honk_config::types::DnsProtocol::H3,
+                        Some("localhost"),
+                    )
+                    .unwrap(),
+                    query_timeout: Duration::from_millis(100),
+                    dial_timeout: Duration::from_secs(2),
+                    socket_budget: Default::default(),
+                    proxy: None,
+                },
+                insecure_quic_config(b"h3").await,
+            );
+            let query = build_dns_query("timeout.example", 1);
+            let ((), result) = tokio::join!(
+                async { received.await.unwrap() },
+                client.exchange_once(&query, None)
+            );
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+            assert_eq!(peer.await.unwrap(), 0x10c);
+            client.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn received_goaway_replaces_the_cached_sender_before_next_query() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ep, address) = quic_server_endpoint(b"h3");
+            let (go, signal) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let first = ep.accept().await.unwrap().await.unwrap();
+                let mut h = honk_outbound::quic::testutil::H3Server::new(first.clone()).unwrap();
+                h.goaway(0).unwrap();
+                go.send(()).unwrap();
+                let next = ep.accept().await.unwrap().await.unwrap();
+                let mut h = honk_outbound::quic::testutil::H3Server::new(next.clone()).unwrap();
+                let (id, mut wire) = h.request().await.unwrap();
+                assert_eq!(&wire[..2], &[0, 0]);
+                wire[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                h.respond(id, 200, &wire).unwrap();
+                next.closed().await;
+            });
+            let client = Doh3Client::with_quic_config(
+                DialContext {
+                    endpoint: DnsEndpoint::parse(
+                        &address.to_string(),
+                        honk_config::types::DnsProtocol::H3,
+                        Some("localhost"),
+                    )
+                    .unwrap(),
+                    query_timeout: Duration::from_secs(1),
+                    dial_timeout: Duration::from_secs(2),
+                    socket_budget: super::super::DnsSocketBudget::new(1),
+                    proxy: None,
+                },
+                insecure_quic_config(b"h3").await,
+            );
+            let (first, _) = client.session.acquire(|| client.handshake()).await.unwrap();
+            signal.await.unwrap();
+            while !first.sender.is_draining() {
+                tokio::task::yield_now().await;
+            }
+            assert!(first.connection.close_reason().is_none());
+            let query = build_dns_query("goaway.example", 1);
+            let answer = client.exchange_once(&query, None).await.unwrap();
+            assert!(super::super::is_valid_response(&query, &answer));
+            assert_eq!(client.session.init_count(), 2);
+            client.close().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
