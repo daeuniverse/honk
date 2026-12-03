@@ -237,6 +237,7 @@ struct LedgerFault {
     cq_c: u32,
     submitted: u64,
     completed: u64,
+    rx_batch: Option<String>,
 }
 
 impl fmt::Display for LedgerFault {
@@ -256,7 +257,11 @@ impl fmt::Display for LedgerFault {
             self.cq_c,
             self.submitted,
             self.completed
-        )
+        )?;
+        if let Some(batch) = &self.rx_batch {
+            write!(f, " {batch}")?;
+        }
+        Ok(())
     }
 }
 
@@ -440,6 +445,17 @@ impl<L> Port<L> {
         address: Option<u64>,
         cause: LedgerError,
     ) -> io::Error {
+        self.ledger_error_with_batch(op, address, cause, None)
+    }
+
+    #[cold]
+    fn ledger_error_with_batch(
+        &self,
+        op: &'static str,
+        address: Option<u64>,
+        cause: LedgerError,
+        rx_batch: Option<String>,
+    ) -> io::Error {
         // These are the issuing owner's cursors; rings() and counters() would publish TX.
         io::Error::other(LedgerFault {
             cause,
@@ -452,6 +468,7 @@ impl<L> Port<L> {
             cq_c: self.cq_consumer,
             submitted: self.counters.submitted,
             completed: self.counters.completed,
+            rx_batch,
         })
     }
 

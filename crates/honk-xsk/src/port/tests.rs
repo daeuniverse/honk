@@ -45,12 +45,12 @@ fn fake<L>(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<L> {
     }
 }
 
-fn queue_rx(port: &mut Port<()>, lengths: &[usize], metadata_len: usize) {
+fn queue_rx<L>(port: &mut Port<L>, lengths: &[usize], metadata_len: usize) {
     let producer = stage_rx(port, lengths, metadata_len);
     port.rings.rx.publish_producer(producer);
 }
 
-fn stage_rx(port: &mut Port<()>, lengths: &[usize], metadata_len: usize) -> u32 {
+fn stage_rx<L>(port: &mut Port<L>, lengths: &[usize], metadata_len: usize) -> u32 {
     let fill = port.rings.fill.consumer();
     let rx = port.rings.rx.producer();
     for (part, &length) in lengths.iter().enumerate() {
@@ -2319,10 +2319,12 @@ fn refuses_invalid_rx_geometry_without_publishing_consumer() {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "WrongState op=rx_ready addr={:#x} phase=Free rx_c=0 fill_p=2 fill_c=0 tx_p=0 cq_c=0 submitted=0 completed=0",
+                    "WrongState op=rx_ready addr={0:#x} phase=Free rx_c=0 fill_p=2 fill_c=0 tx_p=0 cq_c=0 submitted=0 completed=0 batch_start=0 batch_pos=0 seg_pos=0 rx_c_shared=0 rx_p_live=1 omitted=0 descs=[(0,{0:#x},1,0)]",
                     descriptor.addr
                 )
             );
+        } else {
+            assert!(!error.to_string().contains("batch_start="));
         }
         assert_eq!(port.counters().invalid, 1);
         assert_eq!(port.counters().rx, 0);
@@ -3343,25 +3345,201 @@ fn borrowed_tx_sink_prefix_is_finalized_after_a_later_rx_error() {
 #[test]
 fn borrowed_rx_rejects_a_second_packet_in_the_released_prefix_frame() {
     let budget = MemoryBudget::new(1 << 20);
-    let mut port = fake::<()>(config(), &budget);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut port = fake(
+        PortConfig {
+            rx_frames: 32,
+            ring_size: 32,
+            ..config()
+        },
+        &budget,
+    );
+    port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
+        .unwrap();
     port.refill().unwrap();
-    queue_rx(&mut port, &[60], 0);
-    queue_rx(&mut port, &[61], 0);
-    let mut duplicate = port.rings.rx.read(1);
-    duplicate.addr = port.rings.rx.read(0).addr + 1;
+    for len in 60..92 {
+        queue_rx(&mut port, &[len], 0);
+    }
+    let first = port.rings.rx.read(0).addr;
+    let duplicate = Descriptor {
+        addr: first + 1,
+        ..port.rings.rx.read(1)
+    };
     port.rings.rx.write(1, duplicate);
+    let mut calls = 0;
     let error = port
-        .receive_segments(2, 0, |parts, _| assert_eq!(parts[0], &[1; 60]))
+        .receive_segments_with(32, 0, |parts, _, _| {
+            calls += 1;
+            assert_eq!(parts[0], &[1; 60]);
+        })
         .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "WrongState op=rx_ready addr={bad:#x} phase=Free rx_c=1 fill_p=32 fill_c=32 tx_p=1 cq_c=0 submitted=1 completed=0 batch_start=0 batch_pos=1 seg_pos=0 rx_c_shared=0 rx_p_live=32 omitted=0 descs=[(0,{first:#x},60,0),(1,{bad:#x},61,0)]",
+            bad = duplicate.addr
+        )
+    );
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(port.rings().rx_consumer, 1);
-    assert_eq!(port.rings().fill_producer, 2);
+    assert_eq!(port.rings().fill_producer, 32);
     assert_eq!(port.counters().rx, 1);
     let state = port.drain_state();
     assert!(state.closed);
     assert_eq!(state.rx_free, 1);
     assert_eq!(state.rx_leased, 0);
-    assert_eq!(state.fill_posted, 1);
+    assert_eq!(state.fill_posted, 31);
+    assert_eq!(port.outstanding().count(), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    port.rings.tx.publish_consumer(1);
+    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.cq.publish_producer(1);
+    assert_eq!(port.complete(|_| {}).unwrap(), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rx_fault_keeps_the_failing_sg_segment_across_u32_wrap() {
+    let mut port = fake::<()>(config(), &MemoryBudget::new(1 << 20));
+    port.scatter_gather = true;
+    let start = u32::MAX;
+    port.rx_consumer = start;
+    port.rings.rx.publish_consumer(start);
+    port.rings.rx.publish_producer(start);
+    port.refill().unwrap();
+    queue_rx(&mut port, &[40, 41], 0);
+    let first = port.rings.rx.read(start).addr;
+    port.rings.rx.write(
+        0,
+        Descriptor {
+            addr: 2 * FRAME_SIZE as u64,
+            ..port.rings.rx.read(0)
+        },
+    );
+    let e = port
+        .receive_segments(32, 0, |_, _| panic!("partial chain leased"))
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert!(e.to_string().ends_with(&format!("batch_start={start} batch_pos=0 seg_pos=1 rx_c_shared={start} rx_p_live=1 omitted=0 descs=[({start},{first:#x},40,1),(0,0x2000,41,0)]")));
+    assert_eq!(port.rings.rx.consumer(), start);
+}
+
+#[test]
+fn rx_fault_keeps_only_the_last_32_descriptors_including_the_bad_segment() {
+    let mut port = fake::<()>(
+        PortConfig {
+            rx_frames: 33,
+            ring_size: 64,
+            ..config()
+        },
+        &MemoryBudget::new(1 << 20),
+    );
+    port.scatter_gather = true;
+    port.refill().unwrap();
+    for len in 1..=31 {
+        queue_rx(&mut port, &[len], 0);
+    }
+    queue_rx(&mut port, &[32, 33], 0);
+    port.rings.rx.write(
+        32,
+        Descriptor {
+            addr: port.rings.rx.read(0).addr,
+            ..port.rings.rx.read(32)
+        },
+    );
+    let last_32 = (1..=32)
+        .map(|seq| {
+            let d = port.rings.rx.read(seq);
+            format!("({seq},{:#x},{},{})", d.addr, d.len, d.options)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut delivered = 0;
+    let e = port
+        .receive_segments(32, 0, |_, _| delivered += 1)
+        .unwrap_err();
+    assert_eq!(delivered, 31);
+    assert!(e.to_string().ends_with(&format!("batch_start=0 batch_pos=31 seg_pos=1 rx_c_shared=0 rx_p_live=33 omitted=1 descs=[{last_32}]")));
+    assert_eq!(port.rings.rx.consumer(), 31);
+}
+
+#[test]
+fn owned_rx_fault_excludes_the_already_published_packet() {
+    let mut port = fake::<()>(config(), &MemoryBudget::new(1 << 20));
+    port.refill().unwrap();
+    queue_rx(&mut port, &[60], 0);
+    queue_rx(&mut port, &[61], 0);
+    port.rings.rx.write(
+        1,
+        Descriptor {
+            addr: 2 * FRAME_SIZE as u64,
+            ..port.rings.rx.read(1)
+        },
+    );
+    let mut calls = 0;
+    let e = port
+        .receive_segments_owned(32, 0, |_, parts, _, tx| {
+            calls += 1;
+            assert_eq!(parts[0], &[1; 60]);
+            assert_eq!(tx.port.rings.rx.consumer(), 1);
+            RxDisposition::Release
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(e.to_string().ends_with("batch_start=1 batch_pos=0 seg_pos=0 rx_c_shared=1 rx_p_live=2 omitted=0 descs=[(1,0x2000,61,0)]"));
+    assert!(port.drain_state().closed);
+}
+
+#[test]
+fn rx_fault_preserves_wrong_state_when_the_live_window_is_untrusted() {
+    for p in [1, 5] {
+        let mut port = fake::<()>(config(), &MemoryBudget::new(1 << 20));
+        port.refill().unwrap();
+        queue_rx(&mut port, &[60], 0);
+        queue_rx(&mut port, &[61], 0);
+        port.rings.rx.write(
+            1,
+            Descriptor {
+                addr: port.rings.rx.read(0).addr,
+                ..port.rings.rx.read(1)
+            },
+        );
+        let e = port
+            .receive_segments_with(32, 0, |_, _, tx| tx.port.rings.rx.publish_producer(p))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let message = e.to_string();
+        assert!(message.starts_with("WrongState op=rx_ready"));
+        assert!(message.ends_with(&format!(
+            "batch_start=0 batch_pos=1 seg_pos=0 rx_c_shared=0 rx_p_live={p} window=untrusted"
+        )));
+        assert!(!message.contains("descs="));
+        assert!(port.drain_state().closed);
+    }
+}
+
+#[test]
+fn reordered_and_reposted_fill_frames_remain_valid() {
+    let mut port = fake::<()>(config(), &MemoryBudget::new(1 << 20));
+    port.refill().unwrap();
+    for start in [0, 2] {
+        queue_rx(&mut port, &[60], 0);
+        queue_rx(&mut port, &[61], 0);
+        let a = port.rings.rx.read(start);
+        let b = port.rings.rx.read(start + 1);
+        port.rings.rx.write(start, b);
+        port.rings.rx.write(start + 1, a);
+        let mut sizes = Vec::new();
+        assert_eq!(
+            port.receive_segments(32, 0, |parts, _| sizes.push(parts[0].len()))
+                .unwrap(),
+            2
+        );
+        assert_eq!(sizes, [61, 60]);
+    }
+    assert_eq!(port.counters().invalid, 0);
+    assert!(!port.drain_state().closed);
 }
 
 #[test]

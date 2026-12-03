@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
@@ -429,6 +430,40 @@ impl<L> Port<L> {
         Ok(available)
     }
 
+    #[cold]
+    fn rx_ready_ledger_error(&self, addr: u64, seg_pos: usize, cause: LedgerError) -> io::Error {
+        if cause != LedgerError::WrongState {
+            return self.ledger_error("rx_ready", Some(addr), cause);
+        }
+        // Only unpublished slots still belong to this reader. Owned RX publishes after each packet.
+        let rx = &self.rings.rx;
+        let c = rx.consumer();
+        let p = rx.producer();
+        let batch_pos = self.rx_consumer.wrapping_sub(c);
+        let bad = self.rx_consumer.wrapping_add(seg_pos as u32);
+        let last = bad.wrapping_sub(c);
+        let mut batch = format!(
+            "batch_start={c} batch_pos={batch_pos} seg_pos={seg_pos} rx_c_shared={c} rx_p_live={p}"
+        );
+        if ring::distance(p, c, self.config.ring_size).is_ok_and(|available| last < available) {
+            let omitted = (last + 1).saturating_sub(32);
+            write!(batch, " omitted={omitted} descs=[").expect("writing to String");
+            for offset in omitted..=last {
+                if offset != omitted {
+                    batch.push(',');
+                }
+                let seq = c.wrapping_add(offset);
+                let d = rx.read(seq);
+                write!(batch, "({seq},{:#x},{},{})", d.addr, d.len, d.options)
+                    .expect("writing to String");
+            }
+            batch.push(']');
+        } else {
+            batch.push_str(" window=untrusted");
+        }
+        self.ledger_error_with_batch("rx_ready", Some(addr), cause, Some(batch))
+    }
+
     fn read_rx_packet<'a, const N: usize>(
         &mut self,
         available: u32,
@@ -460,7 +495,7 @@ impl<L> Port<L> {
             ready &= self
                 .ledger
                 .rx_ready(descriptor.addr, descriptor.len as usize)
-                .map_err(|e| self.ledger_error("rx_ready", Some(descriptor.addr), e))
+                .map_err(|e| self.rx_ready_ledger_error(descriptor.addr, count, e))
                 .map_err(|error| self.rx_invalid(error))?;
             if count == 0 && descriptor.addr % (FRAME_SIZE as u64) < metadata_len as u64 {
                 return Err(self.rx_invalid(io::Error::other("RX metadata headroom missing")));
