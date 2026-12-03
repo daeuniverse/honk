@@ -210,6 +210,29 @@ impl Native {
         Some((std::mem::take(&mut e.offered), result))
     }
 
+    pub fn cancel_send(&mut self, s: &Socket) {
+        if let Some(h) = self.entry(s).handle {
+            self.io.cancel_send(h);
+        }
+    }
+
+    pub fn send_drained(&self, s: &Socket) -> bool {
+        self.entries[s.watch.signal.index]
+            .handle
+            .is_none_or(|h| self.io.send_drained(h))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_link_cancelled_send(&mut self) {
+        self.io.test_link_cancelled_send();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_tx_receipt(&mut self, s: &Socket, receipt_first: bool) -> i32 {
+        let h = self.entry(s).handle.unwrap();
+        self.io.test_tx_receipt(h, receipt_first)
+    }
+
     pub fn retire(&mut self, s: &Socket) {
         if let Some(h) = self.entry(s).handle {
             self.io.retire(h)

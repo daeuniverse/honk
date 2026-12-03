@@ -5,6 +5,8 @@ mod buffers;
 mod kernel;
 mod ledger;
 mod send;
+#[cfg(feature = "uring-test-support")]
+mod test_support;
 
 use super::{Buffer, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use buffers::Pool;
@@ -80,6 +82,8 @@ struct State<S, P> {
 pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
     issuer: NonZeroI32,
     abandoned: bool,
+    #[cfg(feature = "uring-test-support")]
+    test_tail: Option<Cqe>,
     state: Option<Box<State<S, P>>>,
 }
 
@@ -132,6 +136,8 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         Ok(Self {
             issuer: rustix::thread::gettid().as_raw_nonzero(),
             abandoned: false,
+            #[cfg(feature = "uring-test-support")]
+            test_tail: None,
             state: Some(Box::new(State {
                 slots,
                 starved,

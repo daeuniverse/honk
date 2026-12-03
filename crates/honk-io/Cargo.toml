@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+uring-test-support = []
+
 [dependencies]
 socket2.workspace = true
 

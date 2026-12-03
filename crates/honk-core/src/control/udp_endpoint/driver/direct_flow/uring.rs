@@ -39,33 +39,48 @@ impl DirectUdpFlow {
         }
         n.attach(&self.socket, self.rx.capacity())?;
         let stopped = self.socket.stopped() || self.context.endpoint.retired();
+        let timed_out = n.entry(&self.socket).timed_out;
+        if timed_out {
+            if !stopped && !n.send_drained(&self.socket) {
+                return Ok(Some(true));
+            }
+            n.entry(&self.socket).timed_out = false;
+        }
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
             match result {
                 Ok(sent) => {
                     self.confirm(sent, offered, t);
                 }
                 Err(_) if stopped => (),
-                Err(_) if n.entry(&self.socket).timed_out => {
-                    return Err(io::ErrorKind::TimedOut.into());
+                Err(e) if timed_out && e.raw_os_error() == Some(libc::ECANCELED) => {
+                    self.send_failed(
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "UDP PacketTransport send timed out",
+                        ),
+                        t,
+                    )?;
                 }
                 Err(e) => {
                     self.send_failed(e, t)?;
                 }
             }
         }
-        let e = n.entry(&self.socket);
-        if e.offered != 0
-            && (stopped
-                || self
-                    .send_started
-                    .is_some_and(|at| t.now >= at + TRANSPORT_SEND_TIMEOUT))
-        {
-            e.timed_out = !stopped;
+        if stopped && (timed_out || n.entry(&self.socket).offered != 0) {
             n.retire(&self.socket);
+            if n.entry(&self.socket).offered == 0 {
+                self.socket.wake();
+            }
             return Ok(Some(true));
         }
-        if !stopped && e.timed_out {
-            return Err(io::ErrorKind::TimedOut.into());
+        if n.entry(&self.socket).offered != 0
+            && self
+                .send_started
+                .is_some_and(|at| t.now >= at + TRANSPORT_SEND_TIMEOUT)
+        {
+            n.entry(&self.socket).timed_out = true;
+            n.cancel_send(&self.socket);
+            return Ok(Some(true));
         }
         Ok(None)
     }

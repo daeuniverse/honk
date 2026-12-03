@@ -69,10 +69,14 @@ impl Fixture {
     }
 
     async fn start(&mut self, port: u16) -> Flow {
+        self.start_with(port, FIRST).await
+    }
+
+    async fn start_with(&mut self, port: u16, first: &[u8]) -> Flow {
         let client = client(port);
         let dst = self.peer.local_addr().unwrap();
         let (socket, endpoint) = direct_endpoint(&self.scope, &self.pool, dst).await;
-        let EndpointReservation::Initializing(mut lease) = self.enqueue(client, FIRST) else {
+        let EndpointReservation::Initializing(mut lease) = self.enqueue(client, first) else {
             panic!("new flow refused")
         };
         let reply = if port == 41000 {
@@ -128,6 +132,35 @@ impl Fixture {
         let (n, addr) = self.peer.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], FIRST);
         (f, addr)
+    }
+
+    fn place(&mut self) -> ring::Place {
+        self.reactor().native.as_ref().unwrap().0
+    }
+
+    // Split the issuer's normal turn at the harvest boundary so a real CQE can arrive
+    // before the deadline but be consumed after it. No timer or syscall sleeps 5 seconds.
+    fn service_ready(&mut self, socket: &Socket, now: Instant) {
+        socket.wake();
+        let place = self.place();
+        place.with(|n| {
+            self.reactor()
+                .service_ready(&mut Context::from_waker(Waker::noop()), now, Some(n))
+        });
+    }
+
+    fn submit_before_timeout(&mut self, s: &Socket, linked: bool) -> Instant {
+        let now = Instant::now();
+        let place = self.place();
+        if linked {
+            place.with(|n| n.test_link_cancelled_send());
+        }
+        self.service_ready(s, now);
+        place.with(|n| {
+            assert_eq!(n.entry(s).offered, 1);
+            n.flush(None, now, &mut None);
+        });
+        now + TRANSPORT_SEND_TIMEOUT
     }
 
     fn publish(&mut self) -> (u16, Vec<u8>) {
@@ -240,4 +273,110 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
     assert_eq!(resident(), 0);
     drop((scope, q));
     f.close(vec![a, b]).await;
+}
+
+#[tokio::test]
+async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
+    for receipt_first in [true, false] {
+        let mut f = Fixture::new().await;
+        let (a, addr) = f.active(41000).await;
+        assert!(matches!(
+            f.enqueue(a.client, b"cancel"),
+            EndpointReservation::Enqueued
+        ));
+        let due = f.submit_before_timeout(&a.socket, true);
+        f.service_ready(&a.socket, due);
+        let place = f.place();
+        assert!(place.with(|n| n.entry(&a.socket).timed_out));
+        let first = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
+        f.service_ready(&a.socket, due);
+        assert_eq!(
+            place.with(|n| n.entry(&a.socket).offered),
+            1,
+            "one CQE cannot settle the timeout"
+        );
+        let second = place.with(|n| n.test_tx_receipt(&a.socket, receipt_first));
+        assert_eq!(if receipt_first { second } else { first }, -libc::ECANCELED);
+        f.service_ready(&a.socket, due);
+        assert_eq!(a.endpoint.byte_counters().0.load(Ordering::Relaxed), 5);
+        assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+        assert!(matches!(
+            f.enqueue(a.client, b"next"),
+            EndpointReservation::Enqueued
+        ));
+        f.device
+            .until(|| a.endpoint.byte_counters().0.load(Ordering::Relaxed) == 9)
+            .await;
+        let mut data = [0; 32];
+        let (n, src) = f.peer.recv_from(&mut data).unwrap();
+        assert_eq!((&data[..n], src), (&b"next"[..], addr));
+        f.peer.send_to(b"reply", addr).unwrap();
+        let scope = f.scope.clone();
+        f.device
+            .until(|| scope.with_udp_replies(|q| q.queued()) == 1)
+            .await;
+        assert_eq!(f.publish(), (41000, b"reply".to_vec()));
+        drop(scope);
+        f.close(vec![a]).await;
+    }
+}
+
+#[tokio::test]
+async fn first_timeout_obeys_the_actual_target_and_stop() {
+    for (data, cancel, stop) in [
+        (FIRST, false, false),
+        (FIRST, true, false),
+        (&[0; 65508][..], false, false),
+        (FIRST, true, true),
+    ] {
+        let mut f = Fixture::new().await;
+        let mut a = f.start_with(41000, data).await;
+        let due = f.submit_before_timeout(&a.socket, cancel);
+        let mut wire = [0; 32];
+        if !cancel && data == FIRST {
+            let (n, _) = f.peer.recv_from(&mut wire).unwrap();
+            assert_eq!(&wire[..n], FIRST);
+        }
+        f.service_ready(&a.socket, due);
+        if stop {
+            a.socket.watch.signal.stopped.store(true, Ordering::Release);
+            // Consume the linked TX's genuine CQEs before requesting whole-socket teardown.
+        }
+        let place = f.place();
+        let target = place.with(|n| n.test_tx_receipt(&a.socket, false));
+        place.with(|n| n.test_tx_receipt(&a.socket, false));
+        f.service_ready(&a.socket, due);
+        if stop {
+            f.device.until(|| a.endpoint.ref_count() == 0).await;
+        }
+        let ack = a.handle.wait_first_ack().await;
+        if stop {
+            assert!(ack.is_err());
+            assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+        } else if cancel {
+            assert_eq!(target, -libc::ECANCELED);
+            assert_eq!(ack.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+        } else if data == FIRST {
+            ack.unwrap();
+            assert_eq!(target, FIRST.len() as i32);
+            assert_eq!(a.endpoint.byte_counters().0.load(Ordering::Relaxed), 5);
+            assert!(matches!(
+                f.enqueue(a.client, b"next"),
+                EndpointReservation::Enqueued
+            ));
+            f.device
+                .until(|| a.endpoint.byte_counters().0.load(Ordering::Relaxed) == 9)
+                .await;
+            let (n, _) = f.peer.recv_from(&mut wire).unwrap();
+            assert_eq!(&wire[..n], b"next");
+        } else {
+            assert_eq!(target, -libc::EMSGSIZE);
+            assert_eq!(
+                ack.unwrap_err().kind(),
+                io::Error::from_raw_os_error(libc::EMSGSIZE).kind()
+            );
+        }
+        f.close(vec![a]).await;
+    }
 }

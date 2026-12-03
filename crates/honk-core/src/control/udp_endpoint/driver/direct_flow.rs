@@ -282,7 +282,7 @@ impl DirectUdpFlow {
         if drive
             .native
             .as_deref_mut()
-            .is_some_and(|r| r.entry(&self.socket).offered != 0)
+            .is_some_and(|r| r.entry(&self.socket).offered != 0 || !r.send_drained(&self.socket))
         {
             return Ok(());
         }
