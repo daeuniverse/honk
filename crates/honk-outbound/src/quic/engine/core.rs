@@ -7,7 +7,8 @@ use std::{
     time::Instant,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes};
+use tokio::sync::Notify;
 
 use super::{
     buf::BytesBufFactory,
@@ -35,31 +36,50 @@ pub(crate) struct QuicConnCore {
     last_pmtu: Option<(SocketAddr, SocketAddr, usize)>,
 }
 
+pub(super) type WaitSignal = Option<Arc<Notify>>;
+
 #[derive(Default)]
 pub(crate) struct Waiters {
     pub read: HashMap<u64, Waker>,
     pub write: HashMap<u64, Waker>,
-    pub(super) stopped: HashMap<u64, StreamError>,
-    pub open_bidi: Vec<Waker>,
-    pub open_uni: Vec<Waker>,
-    pub accept_bidi: Vec<Waker>,
-    pub accept_uni: Vec<Waker>,
-    pub dgram_read: Vec<Waker>,
-    pub dgram_write: Vec<Waker>,
-    pub handshake: Vec<Waker>,
-    pub close: Vec<Waker>,
+    // Reporting STOP can collect the stream before its owner next writes.
+    pub(super) send_errors: HashMap<u64, Option<StreamError>>,
+    #[cfg(any(test, feature = "quic-test-support"))]
+    pub(super) stop_observers: HashMap<u64, usize>,
+    pub(super) open_bidi: WaitSignal,
+    pub(super) open_uni: WaitSignal,
+    pub(super) accept_bidi: WaitSignal,
+    pub(super) accept_uni: WaitSignal,
+    pub(super) dgram_read: WaitSignal,
+    pub(super) dgram_write: WaitSignal,
+    pub(super) handshake: WaitSignal,
+    pub(super) close: WaitSignal,
 }
 
 impl Waiters {
-    pub(crate) fn register(list: &mut Vec<Waker>, w: &Waker) {
-        if !list.iter().any(|other| other.will_wake(w)) {
-            list.push(w.clone());
+    pub(super) fn writer_error(&self, id: u64) -> Option<&StreamError> {
+        self.send_errors.get(&id).and_then(Option::as_ref)
+    }
+    pub(super) fn record_write_error(&mut self, id: u64, error: quiche::Error) -> StreamError {
+        let error = StreamError::from_quiche(error);
+        if matches!(error, StreamError::Stopped(_) | StreamError::Reset(_))
+            && let Some(slot) = self.send_errors.get_mut(&id)
+        {
+            *slot = Some(error.clone());
         }
+        error
     }
 
-    pub(super) fn forget_writer(&mut self, id: u64) {
-        self.write.remove(&id);
-        self.stopped.remove(&id);
+    pub(super) fn release_error_slot(&mut self, id: u64) {
+        #[cfg(any(test, feature = "quic-test-support"))]
+        if let Some(owners) = self.stop_observers.get_mut(&id) {
+            *owners -= 1;
+            if *owners != 0 {
+                return;
+            }
+            self.stop_observers.remove(&id);
+        }
+        self.send_errors.remove(&id);
     }
 }
 
@@ -68,6 +88,8 @@ impl Waiters {
 pub(crate) struct CoreEvents {
     ticket: Option<TicketUpdate>,
     wakes: Vec<Waker>,
+    signals: Vec<Arc<Notify>>,
+    pub(super) more_writable: bool,
     receipts: ReceiptNotifications,
     h3: super::h3::Deliveries,
 }
@@ -79,6 +101,9 @@ impl CoreEvents {
         }
         self.receipts.notify();
         self.h3.notify();
+        for signal in self.signals {
+            signal.notify_waiters();
+        }
         for waker in self.wakes {
             waker.wake();
         }
@@ -303,12 +328,12 @@ impl QuicConnCore {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
-        if let Some(e) = self.waiters.stopped.remove(&id) {
-            return Poll::Ready(Err(e));
+        if let Some(e) = self.waiters.writer_error(id) {
+            return Poll::Ready(Err(e.clone()));
         }
         match self.conn.stream_send(id, buf, false) {
             Err(quiche::Error::Done) => Poll::Pending,
-            r => Poll::Ready(r.map_err(StreamError::from_quiche)),
+            r => Poll::Ready(r.map_err(|e| self.waiters.record_write_error(id, e))),
         }
     }
 
@@ -336,19 +361,21 @@ impl QuicConnCore {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
-        if let Some(e) = self.waiters.stopped.remove(&id) {
-            return Poll::Ready(Err(e));
+        if let Some(e) = self.waiters.writer_error(id) {
+            return Poll::Ready(Err(e.clone()));
         }
-        // Creates the stream and reports a stopped/finished send side before moving any Bytes.
+        if chunks.iter().all(Bytes::is_empty) {
+            return Poll::Ready(Ok((0, None)));
+        }
         match self.conn.stream_send(id, &[], false) {
             Ok(_) => (),
             Err(quiche::Error::StreamLimit) => return Poll::Pending,
-            Err(err) => return Poll::Ready(Err(StreamError::from_quiche(err))),
+            Err(err) => return Poll::Ready(Err(self.waiters.record_write_error(id, err))),
         }
         let mut cap = self
             .conn
             .stream_capacity(id)
-            .map_err(StreamError::from_quiche)?;
+            .map_err(|e| self.waiters.record_write_error(id, e))?;
         if cap == 0 {
             return Poll::Pending;
         }
@@ -361,31 +388,16 @@ impl QuicConnCore {
         };
         let mut bytes = 0;
         for slot in chunks.iter_mut().filter(|s| !s.is_empty()) {
-            let send = if slot.len() <= cap {
-                std::mem::take(slot)
-            } else {
-                slot.split_to(cap)
-            };
-            match self.conn.stream_send_zc(id, send, false) {
-                Ok((n, rem)) => {
+            let take = slot.len().min(cap);
+            match self.conn.stream_send_zc(id, slot.slice(..take), false) {
+                Ok((n, _)) => {
+                    slot.advance(n);
                     bytes += n;
                     cap -= n;
-                    if let Some(rem) = rem {
-                        // A second split by quiche is not expected under exclusive capacity ownership.
-                        *slot = if slot.is_empty() {
-                            rem
-                        } else {
-                            let mut joined = BytesMut::with_capacity(rem.len() + slot.len());
-                            joined.extend_from_slice(&rem);
-                            joined.extend_from_slice(slot);
-                            joined.freeze()
-                        };
+                    if n < take || cap == 0 {
                         if bytes == 0 {
                             return Poll::Pending;
                         }
-                        break;
-                    }
-                    if cap == 0 {
                         break;
                     }
                 }
@@ -395,8 +407,13 @@ impl QuicConnCore {
                     }
                     break;
                 }
-                Err(e) if bytes == 0 => return Poll::Ready(Err(StreamError::from_quiche(e))),
-                Err(_) => break,
+                Err(e) => {
+                    let error = self.waiters.record_write_error(id, e);
+                    if bytes == 0 {
+                        return Poll::Ready(Err(error));
+                    }
+                    break;
+                }
             }
         }
         let range = (register_receipt && bytes > unobserved_prefix)
@@ -411,6 +428,7 @@ impl QuicConnCore {
     ) -> Poll<Result<(usize, bool), StreamError>> {
         match self.conn.stream_recv(id, buf) {
             Ok(read) => Poll::Ready(Ok(read)),
+            Err(quiche::Error::StreamReset(code)) => Poll::Ready(Err(StreamError::Reset(code))),
             Err(_) if self.terminal.is_some() => {
                 Poll::Ready(Err(self.terminal.clone().unwrap().into()))
             }
@@ -476,18 +494,18 @@ impl QuicConnCore {
         &mut self,
         now: Instant,
         packets: impl IntoIterator<Item = (&'a mut [u8], quiche::RecvInfo)>,
-    ) -> (quiche::Result<()>, CoreEvents) {
-        let mut result = Ok(());
+    ) -> quiche::Result<()> {
         for (packet, info) in packets {
             match self.conn.recv_at(packet, info, now) {
                 Ok(_) | Err(quiche::Error::Done) => (),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
+                Err(quiche::Error::BufferTooShort | quiche::Error::InvalidPacket)
+                    if self.conn.local_error().is_none()
+                        && self.conn.peer_error().is_none()
+                        && !self.conn.is_closed() => {}
+                Err(e) => return Err(e),
             }
         }
-        (result, self.collect_events())
+        Ok(())
     }
 
     pub(crate) fn on_timeout_at(&mut self, now: Instant) -> CoreEvents {
@@ -539,8 +557,44 @@ impl QuicConnCore {
                 events.ticket = Some(TicketUpdate::Evict(key.clone(), old));
             }
         }
-        if !self.waiters.accept_bidi.is_empty() || !self.waiters.accept_uni.is_empty() {
+        if self.waiters.accept_bidi.is_some() || self.waiters.accept_uni.is_some() {
             self.discover_peer_streams();
+        }
+        if !done {
+            events.receipts = self.receipts.fail_matching_streams(|id| {
+                match self.conn.stream_capacity(id) {
+                    Err(e @ (quiche::Error::StreamStopped(_) | quiche::Error::StreamReset(_))) => {
+                        if let Some(slot) = self.waiters.send_errors.get_mut(&id) {
+                            *slot = Some(StreamError::from_quiche(e));
+                        }
+                        true
+                    }
+                    // A known final offset alone does not prove that pending bytes were lost.
+                    Err(quiche::Error::InvalidStreamState(_)) => self.conn.stream_closed(id),
+                    _ => false,
+                }
+            });
+            // STOP re-arms writability even after FIN. Consume the fork's queued edges,
+            // not a lifetime-long list of already released send handles.
+            for i in 0..8 {
+                let Some(id) = self.conn.stream_writable_next() else {
+                    break;
+                };
+                let dir = ((id >> 1) & 1) as usize;
+                let issued = if id & 1 == self.next_local[0] & 1 {
+                    self.next_local[dir]
+                } else {
+                    self.next_peer[dir]
+                };
+                if id < issued
+                    && (self.h3.is_none() || id.is_multiple_of(4) && !self.requests.is_active(id))
+                    && let Err(quiche::Error::StreamStopped(code)) = self.conn.stream_capacity(id)
+                    && let Some(slot) = self.waiters.send_errors.get_mut(&id)
+                {
+                    *slot = Some(StreamError::Stopped(code));
+                }
+                events.more_writable = i == 7;
+            }
         }
         let w = &mut self.waiters;
         events.wakes.extend(
@@ -551,18 +605,21 @@ impl QuicConnCore {
         events.wakes.extend(
             w.write
                 .extract_if(|id, _| {
-                    done || match self.conn.stream_capacity(*id) {
-                        Ok(cap) => cap > 0,
-                        Err(
-                            err @ (quiche::Error::StreamStopped(_)
-                            | quiche::Error::StreamReset(_)
-                            | quiche::Error::FinalSize),
-                        ) => {
-                            w.stopped.insert(*id, StreamError::from_quiche(err));
-                            true
+                    done || w.send_errors.get(id).is_some_and(Option::is_some)
+                        || match self.conn.stream_capacity(*id) {
+                            Ok(cap) => cap > 0,
+                            Err(
+                                err @ (quiche::Error::StreamStopped(_)
+                                | quiche::Error::StreamReset(_)
+                                | quiche::Error::FinalSize),
+                            ) => {
+                                if let Some(slot) = w.send_errors.get_mut(id) {
+                                    *slot = Some(StreamError::from_quiche(err));
+                                }
+                                true
+                            }
+                            Err(_) => self.conn.stream_closed(*id),
                         }
-                        Err(_) => self.conn.stream_closed(*id),
-                    }
                 })
                 .map(|(_, w)| w),
         );
@@ -594,8 +651,8 @@ impl QuicConnCore {
                 &mut w.dgram_write,
             ),
         ] {
-            if ready {
-                events.wakes.append(list);
+            if ready && let Some(signal) = list.take() {
+                events.signals.push(signal);
             }
         }
         if let Some(reason) = &self.terminal {

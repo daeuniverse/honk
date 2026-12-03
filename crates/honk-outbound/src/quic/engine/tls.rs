@@ -156,10 +156,12 @@ impl SessionPolicy {
         };
         let offered = TICKETS.lock().get(key);
         if let Some(der) = &offered
-            && let Err(e) = conn.set_tls_session_1rtt(der)
+            && conn.set_tls_session_1rtt(der).is_err()
         {
-            TICKETS.lock().remove_if_current(key, der);
-            return Err(e.into());
+            if TICKETS.lock().remove_if_current(key, der) {
+                tracing::warn!("cached QUIC TLS session rejected; using a full handshake");
+            }
+            return Ok(None);
         }
         Ok(offered)
     }
@@ -188,14 +190,16 @@ impl TicketCache {
         self.0.push_back((key, der));
     }
 
-    pub(super) fn remove_if_current(&mut self, key: &str, offered: &Bytes) {
-        if let Some(i) = self
+    pub(super) fn remove_if_current(&mut self, key: &str, offered: &Bytes) -> bool {
+        let Some(i) = self
             .0
             .iter()
             .position(|(k, der)| &**k == key && der == offered)
-        {
-            self.0.remove(i);
-        }
+        else {
+            return false;
+        };
+        self.0.remove(i);
+        true
     }
 }
 
@@ -208,7 +212,9 @@ impl TicketUpdate {
     pub(super) fn apply(self) {
         match self {
             Self::Insert(key, der) => TICKETS.lock().insert(key, der),
-            Self::Evict(key, offered) => TICKETS.lock().remove_if_current(&key, &offered),
+            Self::Evict(key, offered) => {
+                TICKETS.lock().remove_if_current(&key, &offered);
+            }
         }
     }
 }

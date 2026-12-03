@@ -3,6 +3,7 @@ use super::{
     config::{QuicClientConfig, TransportOptions, Usage},
     core::QuicConnCore,
     driver::{Driver, Shared},
+    error::ConnectionError,
     handle::QuicConnection,
     io::{DriverIo, PacketTransportIo, UdpFilter},
     tls::{PreparedTls, TlsOptions},
@@ -340,6 +341,41 @@ impl H3Server {
         }
         drop(core);
         self.conn.shared().tx_wake.notify_one();
+        Ok(())
+    }
+    /// Sends a response across congestion windows, until completion or peer cancellation.
+    pub async fn respond_streamed(&mut self, id: u64, status: u16, mut body: &[u8]) -> Result<()> {
+        let shared = self.conn.shared();
+        self.h3.send_response(
+            &mut shared.core.lock().conn,
+            id,
+            &[Header::new(b":status", status.to_string().as_bytes())],
+            body.is_empty(),
+        )?;
+        shared.tx_wake.notify_one();
+        while !body.is_empty() {
+            let mut progress = std::pin::pin!(shared.h3_progress.notified());
+            progress.as_mut().enable();
+            {
+                let mut core = shared.core.lock();
+                if let Some(e) = core.close_reason() {
+                    match e {
+                        ConnectionError::ApplicationClosed { error_code: 0, .. } => break,
+                        _ => return Err(e.clone().into()),
+                    }
+                }
+                match self.h3.send_body(&mut core.conn, id, body, true) {
+                    Ok(n) => body = &body[n..],
+                    Err(h3::Error::Done) => (),
+                    Err(h3::Error::TransportError(quiche::Error::StreamStopped(0x10c))) => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            shared.tx_wake.notify_one();
+            if !body.is_empty() {
+                progress.await;
+            }
+        }
         Ok(())
     }
     pub fn goaway(&mut self, id: u64) -> Result<()> {

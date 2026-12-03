@@ -171,7 +171,7 @@ impl Pipe {
                 Err(quiche::Error::Done) => break,
                 Err(e) => panic!("server send: {e}"),
             };
-            let (result, events) = self.client.on_recv_batch(
+            let result = self.client.on_recv_batch(
                 self.now,
                 [(
                     &mut buf[..n],
@@ -181,7 +181,7 @@ impl Pipe {
                     },
                 )],
             );
-            events.notify();
+            self.client.collect_events().notify();
             assert!(
                 result.is_ok() || self.client.close_reason().is_some(),
                 "client recv: {result:?}"

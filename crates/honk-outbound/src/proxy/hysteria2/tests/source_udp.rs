@@ -1,5 +1,21 @@
 use super::*;
 
+async fn accept_udp_wire_peer(server: &Endpoint) -> crate::quic::QuicConnection {
+    let conn = server.accept().await.unwrap().await.unwrap();
+    let (send, recv) = conn.accept_bi().await.unwrap();
+    handle_server_stream(
+        send,
+        recv,
+        Arc::new(AtomicBool::new(false)),
+        TEST_PASSWORD,
+        Duration::ZERO,
+        0,
+        true,
+    )
+    .await;
+    conn
+}
+
 async fn udp_wire_peer(
     target: SocketAddr,
     domain: Option<&str>,
@@ -12,18 +28,7 @@ async fn udp_wire_peer(
     let (endpoint, address) = testutil::server_endpoint(&[b"h3"], true).unwrap();
     let server = endpoint.clone();
     let peer = tokio::spawn(async move {
-        let conn = server.accept().await.unwrap().await.unwrap();
-        let (send, recv) = conn.accept_bi().await.unwrap();
-        handle_server_stream(
-            send,
-            recv,
-            Arc::new(AtomicBool::new(false)),
-            TEST_PASSWORD,
-            Duration::ZERO,
-            0,
-            true,
-        )
-        .await;
+        let conn = accept_udp_wire_peer(&server).await;
         let first = conn.read_datagram().await.unwrap();
         assert!(first.len() >= 9);
         let session = u32::from_be_bytes(first[..4].try_into().unwrap());
@@ -44,6 +49,93 @@ async fn udp_wire_peer(
         .unwrap()
         .unwrap();
     (endpoint, transport, conn, session)
+}
+
+struct PathCeiling(Arc<AtomicUsize>);
+
+impl crate::quic::UdpFilter for PathCeiling {
+    fn encode(
+        &mut self,
+        dest: SocketAddr,
+        packet: &[u8],
+        out: &mut Vec<u8>,
+    ) -> io::Result<SocketAddr> {
+        out.extend_from_slice(packet);
+        Ok(dest)
+    }
+
+    fn decode(&mut self, source: SocketAddr, packet: &mut [u8]) -> Option<(SocketAddr, usize)> {
+        (packet.len() <= self.0.load(Ordering::Relaxed)).then_some((source, packet.len()))
+    }
+}
+
+#[tokio::test]
+async fn udp_send_fragments_against_the_live_quic_limit() {
+    let timeout = Duration::from_secs(5);
+    tokio::time::timeout(timeout, async {
+        const ORIGINAL_MTU: usize = 1252;
+        let ceiling = Arc::new(AtomicUsize::new(ORIGINAL_MTU));
+        let mut config = testutil::server_config(&[b"h3"], true).unwrap();
+        config.options.disable_pmtud = true;
+        let endpoint = Endpoint::filtered(
+            config,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(Box::new(PathCeiling(Arc::clone(&ceiling)))),
+        )
+        .unwrap();
+        let mut node = test_node(endpoint.local_addr().unwrap().port(), TEST_PASSWORD);
+        node.hysteria2_mut().unwrap().disable_mtu_discovery = Some(false);
+        let handler = Hysteria2Handler::new();
+        let client = handler.build_client(&node, None).await.unwrap();
+        let (connected, peer) =
+            tokio::join!(client.connection(timeout), accept_udp_wire_peer(&endpoint));
+        let (conn, _) = connected.unwrap();
+        while conn.stats().mtu != ORIGINAL_MTU as u64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let target = "192.0.2.1:53".parse().unwrap();
+        let transport = handler
+            .udp_transport_via_client(client, target, None, timeout)
+            .await
+            .unwrap();
+        let before = conn.max_datagram_size().unwrap();
+        let header = encode_udp_message(0, 0, 0, 1, &transport.addr, b"").len();
+        let payload = vec![b'x'; before - header];
+
+        transport.send_packet(&payload).await.unwrap();
+        let first = decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap();
+        assert_eq!((first.frag_id, first.frag_total), (0, 1));
+        assert_eq!(first.data, payload);
+
+        ceiling.store(ORIGINAL_MTU - 1, Ordering::Relaxed);
+        assert!(conn.revalidate_pmtu_for_test());
+        while conn.stats().mtu != (ORIGINAL_MTU - 1) as u64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(conn.max_datagram_size(), Some(before - 1));
+
+        transport.send_packet(&payload).await.unwrap();
+        let mut fragments = [
+            decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap(),
+            decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap(),
+        ];
+        fragments.sort_unstable_by_key(|m| m.frag_id);
+        let [head, tail] = fragments;
+        assert_eq!((head.frag_id, tail.frag_id), (0, 1));
+        for fragment in [&head, &tail] {
+            assert_eq!(fragment.session_id, first.session_id);
+            assert_eq!(fragment.packet_id, first.packet_id.wrapping_add(1));
+            assert_eq!(fragment.frag_total, 2);
+            assert_eq!(fragment.addr, first.addr);
+        }
+        assert!(!head.data.is_empty() && !tail.data.is_empty());
+        assert_eq!(
+            (head.data.as_slice(), tail.data.as_slice()),
+            payload.split_at(head.data.len())
+        );
+    })
+    .await
+    .expect("loopback peer did not receive the two logical sends");
 }
 
 fn reply_frame(

@@ -28,6 +28,7 @@ mod http3;
 mod pacing;
 mod packet;
 mod peer;
+mod retirement;
 mod tls;
 
 struct Count(AtomicUsize);
@@ -61,6 +62,9 @@ fn partial_chunks_and_zero_credit_keep_exact_suffix_and_wake_writer() {
     assert_eq!(chunks[2], b"fgh"[..]);
     assert_eq!(chunks[2].as_ptr(), tail_ptr.wrapping_add(2));
     assert_eq!(p.client.conn.stream_capacity(0), Ok(0));
+    let empty = write(&mut p.client, 0, &mut [Bytes::new(), Bytes::new()], 0, true);
+    assert_eq!(empty.bytes, 0);
+    assert!(empty.receipt.is_none());
     assert!(
         p.client
             .write_stream_chunks(0, &mut chunks, 0, true)
@@ -122,10 +126,20 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
     assert_eq!(waiting.as_ptr(), ptr);
     assert_eq!(&waiting[..], b"last");
     let wakes = Arc::new(Count(0.into()));
-    p.client
-        .waiters
-        .dgram_write
-        .push(Waker::from(wakes.clone()));
+    let mut available = Box::pin(
+        p.client
+            .waiters
+            .dgram_write
+            .get_or_insert_with(Default::default)
+            .clone()
+            .notified_owned(),
+    );
+    assert!(
+        available
+            .as_mut()
+            .poll(&mut Context::from_waker(&Waker::from(wakes.clone())))
+            .is_pending()
+    );
     p.deliver_to_server();
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     // Free peer RX slots before submitting frame 513; its DATAGRAM queue evicts on overflow.
@@ -174,7 +188,13 @@ fn datagram_protocol_negotiation_and_proxy_stream_limits() {
         peer.config.enable_dgram(false, 0, 0);
         let mut p = Pipe::new(&cfg, &mut peer);
         p.handshake().unwrap();
-        assert_eq!(p.server.peer_streams_left_bidi(), 256);
+        assert_eq!(
+            p.server.peer_streams_left_bidi(),
+            match usage {
+                Usage::Proxy { .. } => 256,
+                Usage::Doh3 | Usage::Doq => 0,
+            }
+        );
         assert_eq!(p.server.peer_streams_left_uni(), limit);
         let params = p.server.peer_transport_params().unwrap();
         assert_eq!(params.max_datagram_frame_size.is_some(), enabled);

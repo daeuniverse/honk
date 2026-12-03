@@ -33,7 +33,7 @@ fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
         quiche::SendMode::Normal,
         |_, _| {},
     ) {
-        let (res, events) = first.client.on_recv_batch(
+        let res = first.client.on_recv_batch(
             first.now,
             [(
                 &mut buf[..n],
@@ -44,7 +44,7 @@ fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
             )],
         );
         res.unwrap();
-        events.notify();
+        first.client.collect_events().notify();
         assert!(first.client.conn.take_tls_session_der().is_none());
         if let Some(der) = TICKETS.lock().get(key)
             && tickets.last() != Some(&der)
@@ -147,6 +147,33 @@ fn verification_policy_and_pin_never_share_resumption() {
             assert!(matches!(p.handshake(), Err(ConnectionError::TlsAlert(42))));
         }
         assert_eq!(TICKETS.lock().get(key), Some(ticket.clone()));
+    }
+}
+
+#[test]
+fn rejected_cached_ticket_falls_back_to_verified_1rtt() {
+    let mut peer = Peer::new();
+    for (name, valid) in [("localhost", true), ("wrong.test", false)] {
+        let mut policy = tls("rejected-ticket", name, Default::default());
+        let mut roots = X509StoreBuilder::new().unwrap();
+        roots.add_cert(peer.cert.clone()).unwrap();
+        policy.builder.set_verify_cert_store(roots.build()).unwrap();
+        let key = Arc::clone(policy.session.ticket_key.as_ref().unwrap());
+        TICKETS.lock().insert(Arc::clone(&key), Bytes::new());
+
+        let mut pipe = Pipe::new(&config(policy, Default::default()), &mut peer);
+        assert!(pipe.client.offered_ticket.is_none());
+        assert!(TICKETS.lock().get(&key).is_none());
+        if valid {
+            pipe.handshake().unwrap();
+            let hs = pipe.client.handshake_data().unwrap();
+            assert!(!hs.session_reused && !hs.early_data_accepted);
+        } else {
+            assert!(matches!(
+                pipe.handshake(),
+                Err(ConnectionError::TlsAlert(_))
+            ));
+        }
     }
 }
 
@@ -254,6 +281,8 @@ fn chrome_grease_connects_but_real_ech_fails_closed_against_plain_peer() {
         ),
         Default::default(),
     );
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    TICKETS.lock().insert(Arc::clone(key), Bytes::new());
     let mut ech = Pipe::new(&cfg, &mut peer);
     assert!(matches!(ech.handshake(), Err(ConnectionError::TlsAlert(_))));
     assert_ne!(ech.server.server_name(), Some("localhost"));

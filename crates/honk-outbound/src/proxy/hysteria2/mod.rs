@@ -724,8 +724,7 @@ impl Hysteria2Handler {
         if state.udp_disabled {
             anyhow::bail!("Hysteria2: UDP disabled by server");
         }
-        let max_datagram = conn
-            .max_datagram_size()
+        conn.max_datagram_size()
             .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
         state.touch();
         let session_id = state.alloc_session();
@@ -743,7 +742,6 @@ impl Hysteria2Handler {
             rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
             addr,
             target_domain_len: target_domain.map(str::len),
-            max_datagram,
             target,
             request_observer: parking_lot::Mutex::new(crate::runtime::flow_observation::current()),
         }))

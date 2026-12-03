@@ -522,10 +522,7 @@ async fn outer_request_survives_target_mask_but_not_full_suppression() {
 async fn stopped_final_stream_preserves_ordinary_write_error() {
     timeout(TIMEOUT, async {
         let (client, server, gate) = connected().await;
-        for (scatter, expected) in [
-            (false, io::ErrorKind::ConnectionReset),
-            (true, io::ErrorKind::Other),
-        ] {
+        for scatter in [false, true] {
             for observed_attempt in [false, true] {
                 let (mut tx, rx) = client.open_bi().await.unwrap();
                 tx.write_all(b"open").await.unwrap();
@@ -554,7 +551,14 @@ async fn stopped_final_stream_preserves_ordinary_write_error() {
                     dial.await
                 }
                 .unwrap_err();
-                assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), expected);
+                let io_error = error.downcast_ref::<io::Error>().unwrap();
+                assert_eq!(io_error.kind(), io::ErrorKind::ConnectionReset);
+                assert!(matches!(
+                    io_error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<quic::StreamError>()),
+                    Some(quic::StreamError::Stopped(actual)) if *actual == code
+                ));
                 assert!(!crate::proxy::node_failure(&error));
                 assert_eq!(gate.strict.load(Relaxed), 0);
                 assert_eq!(sent(&events), 0);

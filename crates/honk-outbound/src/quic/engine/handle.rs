@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{
     config::QuicClientConfig,
-    core::{QuicConnStats, Waiters},
+    core::QuicConnStats,
     driver::{Admission, Driver, Shared, shutdown_driver},
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
     io::{DirectUdp, DriverIo, PacketTransportIo},
@@ -67,6 +67,7 @@ impl QuicConnection {
         credit: Option<tokio::sync::OwnedSemaphorePermit>,
         owner: Option<&Arc<TaskOwner>>,
     ) -> anyhow::Result<Self> {
+        let remote = crate::quic::canonical_direct_peer(remote);
         let (mut socket, admission) = DirectUdp::bind(remote, None).await?;
         socket.credit = credit;
         Self::connect_direct(socket, remote, config, Some(admission), owner).await
@@ -159,42 +160,43 @@ impl QuicConnection {
     }
 
     async fn stream(&self, bidi: bool, open: bool) -> Result<u64, ConnectionError> {
-        poll_fn(|cx| {
-            let mut c = self.shared().core.lock();
-            if let Some(e) = c.close_reason() {
-                return Poll::Ready(Err(e.clone()));
-            }
-            if c.h3.is_some() {
-                return Poll::Ready(Err(quiche::Error::InvalidState.into()));
-            }
-            let id = if open {
-                c.open_stream(bidi)?
-            } else {
-                c.accept_peer_stream(bidi)
-            };
-            if let Some(id) = id {
-                return Poll::Ready(Ok(id));
-            }
-            let w = &mut c.waiters;
-            Waiters::register(
-                match (open, bidi) {
+        self.shared()
+            .wait_for(
+                |w| match (open, bidi) {
                     (true, true) => &mut w.open_bidi,
                     (true, false) => &mut w.open_uni,
                     (false, true) => &mut w.accept_bidi,
                     (false, false) => &mut w.accept_uni,
                 },
-                cx.waker(),
-            );
-            Poll::Pending
-        })
-        .await
+                |c| {
+                    if let Some(e) = c.close_reason() {
+                        return Poll::Ready(Err(e.clone()));
+                    }
+                    if c.h3.is_some() {
+                        return Poll::Ready(Err(quiche::Error::InvalidState.into()));
+                    }
+                    let id = if open {
+                        c.open_stream(bidi)?
+                    } else {
+                        c.accept_peer_stream(bidi)
+                    };
+                    if let Some(id) = id {
+                        if open || bidi {
+                            c.waiters.send_errors.insert(id, None);
+                        }
+                        return Poll::Ready(Ok(id));
+                    }
+                    Poll::Pending
+                },
+            )
+            .await
     }
 
     fn send_half(&self, id: u64) -> QuicSendStream {
         QuicSendStream {
             conn: self.clone(),
             id,
-            done: false,
+            state: SendState::Open,
         }
     }
     fn recv_half(&self, id: u64) -> QuicRecvStream {
@@ -229,30 +231,17 @@ impl QuicConnection {
     }
 
     pub async fn send_datagram(&self, mut frame: Bytes) -> Result<(), SendDatagramError> {
-        poll_fn(|cx| {
-            let mut c = self.shared().core.lock();
-            let result = c.send_datagram(&mut frame);
-            if result.is_pending() {
-                Waiters::register(&mut c.waiters.dgram_write, cx.waker());
-            }
-            drop(c);
-            if matches!(result, Poll::Ready(Ok(()))) {
-                self.shared().tx_wake.notify_one();
-            }
-            result
-        })
-        .await
+        let shared = self.shared();
+        shared
+            .wait_for(|w| &mut w.dgram_write, |c| c.send_datagram(&mut frame))
+            .await?;
+        shared.tx_wake.notify_one();
+        Ok(())
     }
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
-        poll_fn(|cx| {
-            let mut c = self.shared().core.lock();
-            let result = c.recv_datagram();
-            if result.is_pending() {
-                Waiters::register(&mut c.waiters.dgram_read, cx.waker());
-            }
-            result
-        })
-        .await
+        self.shared()
+            .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagram())
+            .await
     }
     pub fn max_datagram_size(&self) -> Option<usize> {
         let c = self.shared().core.lock();
@@ -261,6 +250,18 @@ impl QuicConnection {
         } else {
             None
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn revalidate_pmtu_for_test(&self) -> bool {
+        let shared = self.shared();
+        let mut core = shared.core.lock();
+        if core.conn.pmtu().is_none() {
+            return false;
+        }
+        core.conn.revalidate_pmtu();
+        drop(core);
+        shared.tx_wake.notify_one();
+        true
     }
     pub fn handshake_data(&self) -> Option<QuicHandshakeData> {
         self.shared().core.lock().handshake_data()
@@ -305,15 +306,12 @@ impl QuicConnection {
         self.shared().core.lock().close_reason().cloned()
     }
     pub async fn closed(&self) -> ConnectionError {
-        poll_fn(|cx| {
-            let mut c = self.shared().core.lock();
-            if let Some(e) = c.close_reason() {
-                return Poll::Ready(e.clone());
-            }
-            Waiters::register(&mut c.waiters.close, cx.waker());
-            Poll::Pending
-        })
-        .await
+        self.shared()
+            .wait_for(
+                |w| &mut w.close,
+                |c| c.close_reason().cloned().map_or(Poll::Pending, Poll::Ready),
+            )
+            .await
     }
     pub async fn shutdown(&self, timeout: Duration) -> bool {
         self.close(0, b"shutdown");
@@ -321,10 +319,32 @@ impl QuicConnection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendState {
+    Open,
+    Finished,
+    Reset,
+}
+
 pub struct QuicSendStream {
     conn: QuicConnection,
     id: u64,
-    done: bool,
+    state: SendState,
+}
+
+#[cfg(any(test, feature = "quic-test-support"))]
+struct StopObserver(QuicConnection, u64);
+
+#[cfg(any(test, feature = "quic-test-support"))]
+impl Drop for StopObserver {
+    fn drop(&mut self) {
+        self.0
+            .shared()
+            .core
+            .lock()
+            .waiters
+            .release_error_slot(self.1);
+    }
 }
 
 impl QuicSendStream {
@@ -336,20 +356,32 @@ impl QuicSendStream {
     pub fn stopped(
         &self,
     ) -> impl Future<Output = Result<Option<u64>, ConnectionError>> + Send + 'static {
-        let conn = self.conn.clone();
-        let id = self.id;
+        let observer = StopObserver(self.conn.clone(), self.id);
+        *self
+            .conn
+            .shared()
+            .core
+            .lock()
+            .waiters
+            .stop_observers
+            .entry(self.id)
+            .or_insert(1) += 1;
         async move {
+            let StopObserver(conn, id) = &observer;
+            let id = *id;
             loop {
                 let shared = conn.shared();
                 let mut n = std::pin::pin!(shared.h3_progress.notified());
                 n.as_mut().enable();
                 {
                     let mut c = shared.core.lock();
-                    if let Some(StreamError::Stopped(code)) = c.waiters.stopped.get(&id) {
+                    if let Some(StreamError::Stopped(code)) = c.waiters.writer_error(id) {
                         return Ok(Some(*code));
                     }
                     if let Err(quiche::Error::StreamStopped(code)) = c.conn.stream_capacity(id) {
-                        c.waiters.stopped.insert(id, StreamError::Stopped(code));
+                        if let Some(slot) = c.waiters.send_errors.get_mut(&id) {
+                            *slot = Some(StreamError::Stopped(code));
+                        }
                         return Ok(Some(code));
                     }
                     if c.conn.stream_closed(id) {
@@ -370,7 +402,7 @@ impl QuicSendStream {
         chunks: &mut [Bytes],
         unobserved_prefix: usize,
     ) -> Poll<Result<super::core::Written, StreamError>> {
-        if self.done {
+        if self.state != SendState::Open {
             return Poll::Ready(Err(StreamError::Closed));
         }
         let shared = self.conn.shared();
@@ -392,7 +424,7 @@ impl QuicSendStream {
         prefix: usize,
         callback: Option<impl FnOnce() -> super::receipts::ReceiptSink>,
     ) -> Poll<Result<usize, StreamError>> {
-        if self.done {
+        if self.state != SendState::Open {
             return Poll::Ready(Err(StreamError::Closed));
         }
         let shared = self.conn.shared();
@@ -421,7 +453,7 @@ impl QuicSendStream {
         buf: &[u8],
         callback: impl FnOnce() -> super::receipts::ReceiptSink,
     ) -> Poll<io::Result<usize>> {
-        if self.done {
+        if self.state != SendState::Open {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let shared = self.conn.shared();
@@ -467,27 +499,35 @@ impl QuicSendStream {
         AsyncWriteExt::write_all(self, buf).await
     }
     fn end(&mut self, reset: Option<u64>) -> Result<(), StreamError> {
-        if self.done {
+        if self.state == SendState::Reset || self.state == SendState::Finished && reset.is_none() {
             return Ok(());
         }
-        self.done = true;
         let shared = self.conn.shared();
         let mut core = shared.core.lock();
-        core.waiters.forget_writer(self.id);
+        if let Some(e) = core.waiters.writer_error(self.id) {
+            return Err(e.clone());
+        }
         if let Some(e) = core.close_reason() {
             return Err(e.clone().into());
         }
-        let result = match reset {
+        match reset {
             Some(code) => core.reset_stream(self.id, code),
             None => core.finish_stream(self.id),
+        }
+        .map_err(|error| core.waiters.record_write_error(self.id, error))?;
+        self.state = if reset.is_some() {
+            SendState::Reset
+        } else {
+            SendState::Finished
         };
+        core.waiters.write.remove(&self.id);
         let notifications = reset.map(|_| core.receipts.fail_stream(self.id));
         drop(core);
         if let Some(n) = notifications {
             n.notify();
         }
         shared.tx_wake.notify_one();
-        result.map_err(StreamError::from_quiche)
+        Ok(())
     }
     pub fn finish(&mut self) -> Result<(), StreamError> {
         self.end(None)
@@ -499,6 +539,9 @@ impl QuicSendStream {
 impl Drop for QuicSendStream {
     fn drop(&mut self) {
         let _ = self.finish();
+        let mut core = self.conn.shared().core.lock();
+        core.waiters.write.remove(&self.id);
+        core.waiters.release_error_slot(self.id);
     }
 }
 impl AsyncWrite for QuicSendStream {
@@ -507,7 +550,7 @@ impl AsyncWrite for QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.done {
+        if self.state != SendState::Open {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let shared = self.conn.shared();
@@ -526,7 +569,7 @@ impl AsyncWrite for QuicSendStream {
         Poll::Ready(Ok(()))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(self.finish().map_err(io::Error::other))
+        Poll::Ready(self.finish().map_err(io::Error::from))
     }
 }
 

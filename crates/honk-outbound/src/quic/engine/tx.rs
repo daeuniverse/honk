@@ -48,6 +48,24 @@ impl TxBatch {
 }
 
 impl QuicConnCore {
+    pub(super) fn submitted(
+        &mut self,
+        batch: &mut TxBatch,
+        count: usize,
+        confirmed: bool,
+        bytes: usize,
+        calls: u64,
+        gso: bool,
+    ) -> ReceiptNotifications {
+        self.gso_enabled = gso;
+        self.udp.tx.ios += calls;
+        if bytes != 0 {
+            self.udp.tx.bytes += bytes as u64;
+            self.udp.tx.datagrams += count as u64;
+        }
+        batch.commit_prefix(&mut self.receipts, count, confirmed)
+    }
+
     pub(crate) fn pack_control_only_at(
         &mut self,
         out: &mut [u8],

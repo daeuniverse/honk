@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use socket2::SockAddr;
 use tokio::io::{Interest, unix::AsyncFd};
 
-use super::{driver::Shared, tx::TxBatch};
+use super::{core::QuicConnCore, driver::Shared, tx::TxBatch};
 use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
 };
@@ -37,6 +37,8 @@ pub(crate) struct DirectUdp {
     pub(super) local: SocketAddr,
     #[cfg(test)]
     pub(super) gso_error: Arc<std::sync::atomic::AtomicI32>,
+    #[cfg(test)]
+    pub(super) plain_send: Mutex<std::collections::VecDeque<Result<usize, i32>>>,
     #[cfg(all(test, feature = "flow-observation"))]
     pub(crate) gate: Option<Arc<crate::quic::testutil::SubmissionGate>>,
 }
@@ -76,6 +78,8 @@ impl DirectUdp {
             local,
             #[cfg(test)]
             gso_error: Default::default(),
+            #[cfg(test)]
+            plain_send: Default::default(),
             #[cfg(all(test, feature = "flow-observation"))]
             gate: None,
         })
@@ -169,12 +173,13 @@ impl DirectUdp {
         }
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         shared: &Shared,
         batch: &mut TxBatch,
         state: &mut TxState,
         n: usize,
+        closing: bool,
     ) -> io::Result<()> {
         let start = batch.next_seg_idx;
         let end = start + n;
@@ -227,48 +232,83 @@ impl DirectUdp {
             #[cfg(not(all(test, feature = "flow-observation")))]
             let confirmed = true;
             let mut calls = 0;
-            let sent = self
+            let outcome = self
                 .socket
                 .async_io(Interest::WRITABLE, |socket| {
+                    // A retained write can outlive a TX turn and a concurrent close.
+                    let core = shared.core.lock();
+                    if !can_submit(&core, closing) {
+                        return Ok(None);
+                    }
                     calls += 1;
-                    if state.gso
+                    let (result, plain) = if state.gso
                         && count > 1
                         && slab.len() <= if peer.is_ipv4() { 65_507 } else { 65_527 }
                         && let Some(stride) = batch.gso_stride
                     {
                         let result = self.segmented(socket, &dest, slab, stride, &mut state.gso);
-                        if !state.gso {
-                            calls += 1;
-                        } // honk-io already retried with sendmmsg.
-                        match result {
-                            Err(e)
-                                if state.gso
-                                    && matches!(
-                                        e.raw_os_error(),
-                                        Some(
-                                            libc::EMSGSIZE
-                                                | libc::EIO
-                                                | libc::EINVAL
-                                                | libc::EOPNOTSUPP
-                                        )
-                                    ) =>
-                            {
-                                state.gso = false;
-                                calls += 1;
-                            }
-                            other => return other,
+                        calls += u64::from(!state.gso); // honk-io retried with sendmmsg.
+                        (result, !state.gso)
+                    } else {
+                        (self.send_plain(socket, &dest, parts), true)
+                    };
+                    match result {
+                        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
+                        Ok(sent) => Ok(Some((
+                            core,
+                            sent,
+                            confirmed,
+                            parts[..sent].iter().map(|p| p.len()).sum(),
+                        ))),
+                        // sendmmsg returns its committed prefix before reporting an error at its head.
+                        Err(e)
+                            if plain
+                                && matches!(
+                                    e.raw_os_error(),
+                                    Some(libc::EMSGSIZE | libc::ENOBUFS)
+                                ) =>
+                        {
+                            Ok(Some((core, 1, false, 0)))
                         }
+                        Err(e) => Err(e),
                     }
-                    BackendKind::Epoll.send(socket, &dest, parts, &mut false)
                 })
-                .await?;
-            if sent == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+                .await;
+            match outcome {
+                Ok(Some((mut core, count, confirmed, bytes))) => {
+                    let notifications =
+                        core.submitted(batch, count, confirmed, bytes, calls, state.gso);
+                    drop(core);
+                    notifications.notify();
+                }
+                other => {
+                    if calls != 0 {
+                        let notifications = shared
+                            .core
+                            .lock()
+                            .submitted(batch, 0, false, 0, calls, state.gso);
+                        notifications.notify();
+                    }
+                    return other.map(|_| ());
+                }
             }
-            let bytes = parts[..sent].iter().map(|p| p.len()).sum();
-            shared.submitted(batch, sent, confirmed, bytes, calls, state.gso);
         }
         Ok(())
+    }
+
+    fn send_plain(
+        &self,
+        socket: &UdpSocket,
+        dest: &SockAddr,
+        parts: &[&[u8]],
+    ) -> io::Result<usize> {
+        #[cfg(test)]
+        let parts = match self.plain_send.lock().pop_front() {
+            Some(Ok(count)) => &parts[..count],
+            Some(Err(errno)) => return Err(io::Error::from_raw_os_error(errno)),
+            None => parts,
+        };
+        BackendKind::Epoll.send(socket, dest, parts, &mut false)
     }
 
     fn segmented(
@@ -283,7 +323,8 @@ impl DirectUdp {
         {
             let errno = self.gso_error.swap(0, std::sync::atomic::Ordering::Relaxed);
             if errno != 0 {
-                return Err(io::Error::from_raw_os_error(errno));
+                return BackendKind::Epoll
+                    .send_segmented_with_error(socket, dest, slab, stride, gso, errno);
             }
         }
         BackendKind::Epoll.send_segmented(socket, dest, slab, stride, gso)
@@ -335,14 +376,14 @@ impl PacketTransportIo {
                     .recv_packet(&mut buf)
                     .await
                     .map_err(Self::fatal)?;
-                if n == 0 || (from != shared.remote && !full_cone) {
-                    continue;
-                }
-                if n > max {
+                if n > buf.len() {
                     return Err(Self::fatal(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "PacketTransport datagram exceeds QUIC receive buffer",
                     )));
+                }
+                if n == 0 || n > max || (from != shared.remote && !full_cone) {
+                    continue;
                 }
                 shared.receive(
                     [(
@@ -415,6 +456,45 @@ pub(super) struct TxState {
     filtered: Vec<(SocketAddr, Vec<u8>)>,
 }
 
+impl TxState {
+    pub(super) fn new(gso: bool) -> Self {
+        Self {
+            gso,
+            first: true,
+            filtered: Vec::new(),
+        }
+    }
+}
+
+fn stopping(core: &QuicConnCore) -> bool {
+    core.close_reason().is_some()
+        || core.conn.local_error().is_some()
+        || core.conn.is_closed()
+        || core.conn.is_draining()
+}
+
+fn can_submit(core: &QuicConnCore, closing: bool) -> bool {
+    closing || !stopping(core)
+}
+
+pub(super) fn prepare_batch(
+    core: &mut QuicConnCore,
+    batch: &mut TxBatch,
+    now: Instant,
+    limit: usize,
+) -> quiche::Result<(Option<Instant>, bool)> {
+    let closing = stopping(core);
+    if closing {
+        // Only a fresh local close, not earlier ciphertext, may enter the carrier now.
+        batch.next_seg_idx = batch.segs.len();
+        if core.conn.local_error().is_none() || core.conn.is_closed() || core.conn.is_draining() {
+            return Ok((None, false));
+        }
+    }
+    let deadline = core.pack_tx_batch_at(batch, now, limit)?;
+    Ok((deadline, closing && core.conn.is_draining()))
+}
+
 impl DriverIo {
     pub(super) fn supports_gso(&self) -> bool {
         matches!(self, Self::Direct(io) if io.filter.is_none())
@@ -433,11 +513,7 @@ impl DriverIo {
         }
     }
     pub(super) async fn transmit(&self, shared: &Shared) -> io::Result<()> {
-        let mut state = TxState {
-            gso: shared.core.lock().gso_enabled,
-            first: true,
-            filtered: Vec::new(),
-        };
+        let mut state = TxState::new(shared.core.lock().gso_enabled);
         let mut batch = TxBatch::default();
         let mut control = TxBatch::default();
         // A framed carrier admits one packet asynchronously: never queue another encrypted send behind it.
@@ -448,11 +524,10 @@ impl DriverIo {
         };
         loop {
             let now = Instant::now();
-            let (deadline, events, bypass, terminal) = {
+            let (deadline, events, bypass, terminal, closing) = {
                 let mut core = shared.core.lock();
-                let deadline = core
-                    .pack_tx_batch_at(&mut batch, now, limit)
-                    .map_err(io::Error::other)?;
+                let (deadline, closing) =
+                    prepare_batch(&mut core, &mut batch, now, limit).map_err(io::Error::other)?;
                 let mut bypass = false;
                 if batch
                     .segs
@@ -477,32 +552,41 @@ impl DriverIo {
                     }
                 }
                 let events = core.collect_events();
-                (deadline, events, bypass, core.close_reason().is_some())
+                (deadline, events, bypass, stopping(&core), closing)
             };
+            if events.more_writable {
+                shared.tx_wake.notify_one();
+            }
             events.notify();
             let current = if bypass { &mut control } else { &mut batch };
             let n = current.ready_prefix(now).len();
             if n != 0 {
                 match self {
-                    Self::Direct(io) => io.send(shared, current, &mut state, n).await?,
+                    Self::Direct(io) => io.send(shared, current, &mut state, n, closing).await?,
                     Self::Packet(io) => {
                         for _ in 0..n {
+                            // Once the carrier owns a frame, let its write finish.
+                            if !can_submit(&shared.core.lock(), closing) {
+                                break;
+                            }
                             let seg = &current.segs[current.next_seg_idx];
                             if seg.info.to != shared.remote {
                                 return Err(io::ErrorKind::InvalidInput.into());
                             }
                             let len = seg.bytes.len();
-                            let confirmed = io
+                            let accepted = io
                                 .send(&current.slab[seg.bytes.clone()], &mut state.first)
                                 .await?;
-                            shared.submitted(
+                            // Carrier acceptance is not local UDP submission proof.
+                            let notifications = shared.core.lock().submitted(
                                 current,
                                 1,
                                 false,
-                                if confirmed { len } else { 0 },
+                                if accepted { len } else { 0 },
                                 1,
                                 false,
                             );
+                            notifications.notify();
                         }
                     }
                 }

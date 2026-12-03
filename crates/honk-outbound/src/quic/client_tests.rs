@@ -113,6 +113,37 @@ async fn test_client(port: u16) -> QuicClient<()> {
 }
 
 #[tokio::test]
+async fn mapped_proxy_peer_dials_ipv4_with_the_configured_tls_identity() {
+    let server_config = testutil::server_config(&[b"h3"], true).unwrap();
+    let config = server_config.trusted_client("localhost", 0).unwrap();
+    let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let remote = endpoint.local_addr().unwrap();
+    let accepted = async { endpoint.accept().await.unwrap().await.unwrap() };
+    let client = QuicClient::new("::ffff:127.0.0.1", remote.port(), config);
+    let timeout = Duration::from_secs(2);
+    let (dialed, server) = tokio::time::timeout(timeout, async {
+        tokio::join!(
+            client.connection_with(timeout, |_| async { Ok(()) }),
+            accepted
+        )
+    })
+    .await
+    .unwrap();
+    let (conn, _state) = dialed.unwrap();
+    assert_eq!(conn.remote_address(), remote);
+    assert_eq!(
+        server.remote_address().ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+}
+
+#[test]
+fn canonical_direct_peer_preserves_native_ipv6_scope_and_flowinfo() {
+    let addr = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 7, 3).into();
+    assert_eq!(super::canonical_direct_peer(addr), addr);
+}
+
+#[tokio::test]
 async fn closed_proxy_stream_is_node_failure_but_end_to_end_quic_is_not() {
     use crate::group::ScoreOutcome;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -894,6 +925,77 @@ async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once()
     assert_eq!(physical[0].0, physical[1].0);
     assert_eq!((physical[0].1, physical[1].1), ("started", "cancelled"));
     client.force_close().await;
+}
+
+#[cfg(all(feature = "flow-observation", feature = "owned-tasks"))]
+#[tokio::test]
+async fn synchronous_quic_start_failure_settles_one_failed_attempt() {
+    use crate::runtime::flow_observation::{
+        FlowContext, FlowEvent, FlowObserver, TransportError, TransportStatus,
+    };
+
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = peer.local_addr().unwrap();
+    let owner = Arc::new(crate::runtime::TaskOwner::production());
+    let client = owner.task_scope().scope(test_client(remote.port())).await;
+    owner.close().await;
+
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "proxy_server",
+        },
+        Arc::new({
+            let events = Arc::clone(&events);
+            move |_, event| {
+                if let FlowEvent::Transport {
+                    attempt_id,
+                    server_addr,
+                    status,
+                    error,
+                    ..
+                } = event
+                {
+                    events.lock().push((attempt_id, server_addr, status, error));
+                }
+            }
+        }),
+    );
+    let failure = observer
+        .scope(client.connection_with(Duration::from_secs(1), |_| async {
+            panic!("retired task owner must fail before protocol setup")
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    let events = events.lock();
+    let [
+        (started, started_peer, started_status, started_error),
+        (finished, finished_peer, finished_status, finished_error),
+    ] = events.as_slice()
+    else {
+        panic!("expected one failed physical attempt, got {events:?}");
+    };
+    assert_eq!(started, finished);
+    assert_eq!(
+        (*started_peer, *started_status, *started_error),
+        (Some(remote), TransportStatus::Started, None)
+    );
+    assert_eq!(
+        (*finished_peer, *finished_status, *finished_error),
+        (
+            Some(remote),
+            TransportStatus::Failed,
+            Some(TransportError::QuicConnectFailed),
+        )
+    );
 }
 
 #[cfg(feature = "socket-protect")]

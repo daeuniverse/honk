@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,6 +71,11 @@ impl DatagramFrames {
         }
         Ok(())
     }
+}
+
+pub(super) fn canonical_direct_peer(mut addr: SocketAddr) -> SocketAddr {
+    addr.set_ip(addr.ip().to_canonical());
+    addr
 }
 
 fn clamp_quic_payload_size(mtu: u16) -> u16 {

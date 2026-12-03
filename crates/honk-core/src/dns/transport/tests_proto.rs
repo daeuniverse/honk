@@ -189,7 +189,8 @@ struct PacketWorkerTeardown {
 impl Drop for PacketWorkerTeardown {
     fn drop(&mut self) {
         self.fault.dropping.notify_one();
-        let _ = self.release.recv_timeout(Duration::from_secs(5));
+        // Keep the worker's resources until explicit release, without starving Tokio's timers.
+        let _ = tokio::task::block_in_place(|| self.release.recv());
         self.fault.completed.store(true, Ordering::Release);
     }
 }

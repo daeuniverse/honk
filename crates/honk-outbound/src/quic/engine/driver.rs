@@ -1,5 +1,5 @@
 use std::{
-    future::{pending, poll_fn},
+    future::pending,
     io,
     net::SocketAddr,
     pin::pin,
@@ -13,10 +13,9 @@ use tokio::sync::Notify;
 
 use super::{
     config::QuicClientConfig,
-    core::{QuicConnCore, Waiters},
+    core::{QuicConnCore, WaitSignal, Waiters},
     error::ConnectionError,
     io::DriverIo,
-    tx::TxBatch,
 };
 use crate::{
     runtime::{SharedTask, TaskOwner, spawn_joinable},
@@ -45,8 +44,9 @@ impl Shared {
             core.udp.rx.bytes += bytes as u64;
             core.udp.rx.datagrams += datagrams as u64;
             core.udp.rx.ios += calls;
-            let (result, events) = core.on_recv_batch(Instant::now(), packets);
+            let result = core.on_recv_batch(Instant::now(), packets);
             let h3 = core.pump_h3();
+            let events = core.collect_events();
             // quiche has queued its own close frame on a protocol error; let TX flush it.
             let result = result.or_else(|e| {
                 if core.close_reason().is_some() {
@@ -65,28 +65,6 @@ impl Shared {
         result.map_err(io::Error::other)
     }
 
-    pub(super) fn submitted(
-        &self,
-        batch: &mut TxBatch,
-        count: usize,
-        confirmed: bool,
-        bytes: usize,
-        calls: u64,
-        gso: bool,
-    ) {
-        let notifications = {
-            let mut core = self.core.lock();
-            core.gso_enabled = gso;
-            core.udp.tx.ios += calls;
-            if bytes != 0 {
-                core.udp.tx.bytes += bytes as u64;
-                core.udp.tx.datagrams += count as u64;
-            }
-            batch.commit_prefix(&mut core.receipts, count, confirmed)
-        };
-        notifications.notify();
-    }
-
     pub(super) fn close(&self, code: u64, reason: &[u8]) {
         let events = self.core.lock().close(code, reason);
         events.notify();
@@ -95,18 +73,40 @@ impl Shared {
         self.timer_changed.notify_one();
     }
 
+    pub(super) async fn wait_for<T>(
+        &self,
+        select: impl Fn(&mut Waiters) -> &mut WaitSignal,
+        mut check: impl FnMut(&mut QuicConnCore) -> Poll<T>,
+    ) -> T {
+        loop {
+            let changed = {
+                let mut core = self.core.lock();
+                if let Poll::Ready(result) = check(&mut core) {
+                    return result;
+                }
+                // A broadcast covers futures created before unlock, even before first poll.
+                select(&mut core.waiters)
+                    .get_or_insert_with(Default::default)
+                    .clone()
+                    .notified_owned()
+            };
+            changed.await;
+        }
+    }
+
     pub(super) async fn handshake(&self) -> Result<(), ConnectionError> {
-        poll_fn(|cx| {
-            let mut c = self.core.lock();
-            if let Some(e) = c.close_reason() {
-                return Poll::Ready(Err(e.clone()));
-            }
-            if c.conn.is_established() {
-                return Poll::Ready(Ok(()));
-            }
-            Waiters::register(&mut c.waiters.handshake, cx.waker());
-            Poll::Pending
-        })
+        self.wait_for(
+            |w| &mut w.handshake,
+            |c| {
+                if let Some(e) = c.close_reason() {
+                    return Poll::Ready(Err(e.clone()));
+                }
+                if c.conn.is_established() {
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending
+            },
+        )
         .await
     }
 }

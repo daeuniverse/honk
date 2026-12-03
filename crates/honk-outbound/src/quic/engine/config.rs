@@ -11,7 +11,7 @@ use quiche::CongestionControlAlgorithm as Cc;
 use super::{
     buf::BytesBufFactory,
     core::QuicConnCore,
-    tls::{PreparedTls, SessionPolicy},
+    tls::{PreparedTls, SessionPolicy, TlsOptions},
 };
 use crate::quic::{
     clamp_quic_payload_size, default_gso_enabled, flow_control::FLOW_CONTROL_MAX_WINDOW,
@@ -155,7 +155,10 @@ impl QuicClientConfig {
         wire.set_initial_max_stream_data_bidi_remote(stream);
         wire.set_initial_max_stream_data_uni(stream);
         wire.set_max_stream_window(stream.max(FLOW_CONTROL_MAX_WINDOW));
-        wire.set_initial_max_streams_bidi(256);
+        wire.set_initial_max_streams_bidi(match options.usage {
+            Usage::Proxy { .. } => 256,
+            Usage::Doh3 | Usage::Doq => 0,
+        });
         wire.set_initial_max_streams_uni(match options.usage {
             Usage::Proxy { .. } => 4096,
             Usage::Doh3 => 16,
@@ -186,7 +189,16 @@ impl QuicClientConfig {
 
     pub fn for_dns(host: &str, port: u16, sni: &str, doh3: bool) -> Result<Arc<Self>> {
         let alpn: &[u8] = if doh3 { b"h3" } else { b"doq" };
-        let tls = PreparedTls::new(host, port, sni, &[alpn], Default::default())?;
+        let tls = PreparedTls::new(
+            host,
+            port,
+            sni,
+            &[alpn],
+            TlsOptions {
+                chrome: crate::tls::chrome_mode(),
+                ..Default::default()
+            },
+        )?;
         Ok(Arc::new(Self::new(
             tls,
             TransportOptions {

@@ -21,7 +21,14 @@ use std::{
     },
     time::Duration,
 };
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::Notify};
+
+#[derive(Debug, Default)]
+struct WritePause {
+    entered: Notify,
+    resume: Notify,
+    finished: Notify,
+}
 
 #[derive(Debug)]
 struct Carrier {
@@ -36,6 +43,7 @@ struct Carrier {
     failures: AtomicUsize,
     error: Mutex<Option<io::Error>>,
     recv_error: Mutex<Option<io::Error>>,
+    pause_write: Mutex<Option<Arc<WritePause>>>,
     oversized: AtomicBool,
     hang: AtomicBool,
     full_cone: bool,
@@ -68,6 +76,7 @@ impl Carrier {
             failures: 0.into(),
             error: Default::default(),
             recv_error: Default::default(),
+            pause_write: Default::default(),
             oversized: false.into(),
             hang: false.into(),
             full_cone: false,
@@ -87,6 +96,11 @@ impl Carrier {
         if self.hang.swap(false, SeqCst) {
             return std::future::pending().await;
         }
+        let pause = self.pause_write.lock().take();
+        if let Some(pause) = &pause {
+            pause.entered.notify_one();
+            pause.resume.notified().await;
+        }
         let fault = self.error.lock().take();
         let result = if let Some(e) = fault {
             Err(e)
@@ -94,6 +108,11 @@ impl Carrier {
             self.socket.send_to(data, self.remote).await.map(|_| ())
         };
         g.1 = true;
+        if let Some(pause) = pause
+            && result.is_ok()
+        {
+            pause.finished.notify_one();
+        }
         result
     }
     async fn connect(self: &Arc<Self>) -> QuicConnection {
@@ -196,10 +215,19 @@ async fn pending_packet_operations_survive_timer_and_wake_turns() {
             let (_, r) = tokio::join!(churn, recv.read_to_end(4096));
             assert_eq!(r.unwrap(), data);
         }
+        let pause = Arc::new(WritePause::default());
+        *io.pause_write.lock() = Some(pause.clone());
+        conn.send_datagram(Bytes::from_static(b"last frame"))
+            .await
+            .unwrap();
+        pause.entered.notified().await;
         io.strict.store(false, SeqCst);
         assert_eq!(io.cancelled.load(SeqCst), 0);
         assert_eq!(io.confirmed.load(SeqCst), 1);
         assert!(io.ordinary.load(SeqCst) > 6);
+        conn.close(0, b"shutdown");
+        pause.resume.notify_one();
+        pause.finished.notified().await;
         assert!(conn.shutdown(Duration::from_secs(1)).await);
         server.expect_close(0, b"shutdown").await;
     })
@@ -367,6 +395,34 @@ async fn probe_rejects_wrong_relay_oversize_and_typed_transport_refusal() {
         }
     }
 }).await;
+}
+
+#[tokio::test]
+async fn oversized_complete_datagram_does_not_retire_full_cone_carrier() {
+    bounded(async {
+        let server = Server::new(echo()).await;
+        let mut io = Carrier::new(server.addr).await;
+        let carrier = Arc::get_mut(&mut io).unwrap();
+        carrier.full_cone = true;
+        carrier.foreign_source = true;
+        let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        source
+            .send_to(&[0x5a; 1500], carrier.socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        let conn = io.connect().await;
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let mut chunks = [Bytes::from_static(b"framed")];
+        let written = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
+            .await
+            .unwrap();
+        assert_eq!(written.receipt.unwrap().await, Ok(false));
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(6).await.unwrap(), b"framed");
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+        server.expect_close(0, b"shutdown").await;
+    })
+    .await;
 }
 
 #[tokio::test]

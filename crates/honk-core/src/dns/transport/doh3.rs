@@ -11,9 +11,7 @@ use super::{
     finish_doh_response, quic_connect_endpoint,
 };
 use bytes::Bytes;
-use honk_outbound::quic::{
-    H3Client, H3Error, H3Header, H3NameValue, QuicClientConfig, QuicConnection,
-};
+use honk_outbound::quic::{H3Client, H3Error, H3Header, QuicClientConfig, QuicConnection};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -133,13 +131,6 @@ impl Doh3Client {
                     other => with_packet_cause(other.into()),
                 })?;
             check_doh_status("DoH3", http::StatusCode::from_u16(result.status)?)?;
-            if let Some(value) = result
-                .headers
-                .iter()
-                .find(|h| h.name() == b"content-length")
-            {
-                super::body::parse_content_length("DoH3", std::str::from_utf8(value.value())?)?;
-            }
             let response = finish_doh_response("DoH3", result.body, orig_id)?;
             if let Some(reporter) = reporter
                 && super::is_valid_response(raw_query, &response)
@@ -249,9 +240,10 @@ impl Doh3Client {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::{
-        DnsMessageBody, DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE, is_valid_response,
+        DnsMessageBody, DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE,
+        doh_message::DeterministicResponse, is_valid_response,
     };
-    use super::{Doh3Client, LifecycleSlot, dns_drivers};
+    use super::{Doh3Client, H3Error, LifecycleSlot, dns_drivers};
     use honk_config::types::DnsProtocol;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -360,8 +352,15 @@ pub(super) mod tests {
         let server = tokio::spawn(async move {
             let connection = endpoint.accept().await.unwrap().await.unwrap();
             let mut h3 = honk_outbound::quic::testutil::H3Server::new(connection.clone()).unwrap();
-            for (status, body) in [(400, Vec::new()), (200, vec![0; 3]), (200, answer)] {
-                respond_h3(&mut h3, status, body).await;
+            let oversized = vec![b'x'; MAX_DNS_MESSAGE_SIZE + 1];
+            for (status, body) in [
+                (400, oversized.as_slice()),
+                (200, &[0; 3]),
+                (200, oversized.as_slice()),
+                (200, answer.as_slice()),
+            ] {
+                let (id, _) = h3.request().await.unwrap();
+                h3.respond_streamed(id, status, body).await.unwrap();
             }
             connection.closed().await;
         });
@@ -384,14 +383,25 @@ pub(super) mod tests {
         });
         let query = build_dns_query("example.com", 1);
 
-        for _ in 0..2 {
-            let error = client.exchange(&query, None).await.unwrap_err();
-            assert!(
-                error
-                    .chain()
-                    .any(|cause| cause.is::<super::super::doh_message::DeterministicResponse>())
-            );
-        }
+        let error = client.exchange(&query, None).await.unwrap_err();
+        let status = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DeterministicResponse>())
+            .expect("400 must remain a typed HTTP status despite its large body");
+        assert_eq!(
+            status.reason,
+            format!("HTTP status {}", http::StatusCode::BAD_REQUEST)
+        );
+
+        let error = client.exchange(&query, None).await.unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<DeterministicResponse>())
+        );
+
+        let error = client.exchange(&query, None).await.unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<DnsMessageTooLarge>()));
         let response = client.exchange(&query, None).await.unwrap();
         assert!(is_valid_response(&query, &response));
         assert_eq!(&response[..2], &query[..2]);
@@ -419,23 +429,24 @@ pub(super) mod tests {
     #[tokio::test]
     async fn final_attempt_goaway_does_not_block_later_query() {
         let (endpoint, address) = quic_server_endpoint(b"h3");
-        let (goaway_sent, goaway_received) = tokio::sync::oneshot::channel();
         let mut answer = build_dns_query("example.com", 1);
         answer[..2].fill(0);
         answer[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
         let server = tokio::spawn(async move {
-            let first = endpoint.accept().await.unwrap().await.unwrap();
-            let first_peer = tokio::spawn(async move {
+            let first_query = {
+                let first = endpoint.accept().await.unwrap().await.unwrap();
                 let mut h3 = honk_outbound::quic::testutil::H3Server::new(first.clone()).unwrap();
-                let query = respond_h3(&mut h3, 503, Vec::new()).await;
+                let (id, query) = h3.request().await.unwrap();
+                let body = vec![b'x'; MAX_DNS_MESSAGE_SIZE + 1];
+                h3.respond_streamed(id, 503, &body).await.unwrap();
                 first.closed().await;
                 query
-            });
+            };
 
             let draining = endpoint.accept().await.unwrap().await.unwrap();
             let mut h3 = honk_outbound::quic::testutil::H3Server::new(draining.clone()).unwrap();
+            assert_eq!(h3.request_stream().await.unwrap(), 0);
             h3.goaway(0).unwrap();
-            goaway_sent.send(()).unwrap();
 
             let recovered = endpoint.accept().await.unwrap().await.unwrap();
             let mut recovered_h3 =
@@ -443,7 +454,7 @@ pub(super) mod tests {
             let recovered_query = respond_h3(&mut recovered_h3, 200, answer).await;
             recovered.closed().await;
             draining.closed().await;
-            (first_peer.await.unwrap(), recovered_query)
+            (first_query, recovered_query)
         });
 
         let endpoint = crate::dns::endpoint::DnsEndpoint::parse(
@@ -463,26 +474,23 @@ pub(super) mod tests {
             quic_ep: dns_drivers(),
             session: LifecycleSlot::new(),
         });
-        client.session.acquire(|| client.handshake()).await.unwrap();
-        let final_session = client.handshake().await.unwrap();
-        goaway_received.await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !final_session.sender.is_draining() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         let query = build_dns_query("example.com", 1);
-        let err = client.exchange_once(&query, None).await.unwrap_err();
-        let first = super::SessionFailure::<super::H3Session>::session(&err).unwrap();
-        client.retire_session(&first).await;
-        client
-            .session
-            .acquire(|| async { Ok(final_session) })
+        let error = tokio::time::timeout(Duration::from_secs(5), client.exchange(&query, None))
             .await
-            .unwrap();
+            .expect("the query's two attempts must finish")
+            .unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| matches!(cause.downcast_ref::<H3Error>(), Some(H3Error::GoAway))),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains("(first: DoH3 HTTP status 503"),
+            "{error:#}"
+        );
+        assert_eq!(runtime_dials.load(Ordering::SeqCst), 2);
+        assert!(client.is_empty());
         let response = tokio::time::timeout(Duration::from_secs(2), client.exchange(&query, None))
             .await
             .expect("a later query must not wait on an abandoned close")

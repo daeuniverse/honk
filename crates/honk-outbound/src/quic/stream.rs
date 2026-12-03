@@ -80,7 +80,7 @@ impl QuicBiStream {
         let callback = None::<fn() -> super::engine::receipts::ReceiptSink>;
         self.send
             .poll_chunks(cx, chunks, unobserved_prefix, callback)
-            .map_err(|e| quic_carrier_io_error(io::Error::other(e)))
+            .map_err(|e| quic_carrier_io_error(io::Error::from(e)))
     }
 
     /// Split into the raw stream halves plus the drop guard (open-stream

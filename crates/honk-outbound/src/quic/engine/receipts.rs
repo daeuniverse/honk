@@ -112,6 +112,20 @@ impl SendReceipts {
             .next()
             .is_some_and(|(_, p)| p.next < range.end && p.result.pending())
     }
+    pub(super) fn fail_matching_streams(
+        &mut self,
+        mut failed: impl FnMut(u64) -> bool,
+    ) -> ReceiptNotifications {
+        let mut last = None;
+        let removed = self.pending.extract_if(.., |&(id, _), _| {
+            if last.is_none_or(|(previous, _)| previous != id) {
+                last = Some((id, failed(id)));
+            }
+            last.is_some_and(|(_, failed)| failed)
+        });
+        ReceiptNotifications(removed.map(|(_, p)| (p.result, false)).collect())
+    }
+
     pub(super) fn fail_stream(&mut self, id: u64) -> ReceiptNotifications {
         let mut out = ReceiptNotifications::default();
         while let Some((&key, _)) = self.pending.range((id, 0)..=(id, u64::MAX)).next() {

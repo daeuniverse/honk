@@ -3,10 +3,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter};
+use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter, canonical_direct_peer};
 use anyhow::{Context as _, anyhow};
 use tokio::sync::Mutex;
 
+use crate::runtime::flow_observation::{TransportError, TransportStatus};
 use crate::transport_quality::TransportQuality;
 
 use super::metrics::{QuicClientConnectionMonitor, spawn_quic_client_connection_monitor};
@@ -236,56 +237,95 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         let resolution = crate::bootstrap::resolve(&self.server_host);
         let (resolved, selection) =
             crate::runtime::flow_observation::observe_resolution(resolution).await;
+        let resolved = resolved.with_context(|| format!("resolve {host}"))?;
         let addrs: Vec<SocketAddr> = resolved
-            .with_context(|| format!("resolve {host}"))?
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, self.server_port))
+            .iter()
+            .map(|&ip| canonical_direct_peer(SocketAddr::new(ip, self.server_port)))
             .collect();
         if addrs.is_empty() {
             anyhow::bail!("resolve {host}: no addresses");
         }
 
-        let raced = crate::address_race::race_resolved_addrs(&addrs, crate::util::has_socket_protection_error, |server_addr| {
-            let ipv6 = server_addr.is_ipv6();
-            let dial_config = self.config.clone();
-            let selection = selection.as_ref();
-            async move {
-                // Every dial binds a fresh socket, so a redial does not inherit the
-                // local port of a black-holed flow: middleboxes keep dropping its NAT
-                // mapping for later connections.
-                let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
-                let (socket, admission) = DirectUdp::bind(server_addr, filter).await?;
-                let socket = Arc::new(socket);
-                if let Some(selection) = selection {
-                    selection.selected_ip(server_addr.ip());
-                }
-                let mut last_error = None;
-                // Keep retries inside one address job: the shared scheduler
-                // races addresses for this node, never protocol attempts or nodes.
-                for attempt in 1..=3u8 {
-                    let mut observation = crate::runtime::flow_observation::TransportAttempt::start(
-                        Some(server_addr), crate::runtime::flow_observation::ResolutionLocation::Unknown);
-                    let connection = QuicConnection::start_direct(socket.clone(), server_addr, dial_config.clone(), admission)?;
-                    match connection.handshake(connect_timeout).await {
-                        Err(error) => {
-                            let timed_out = matches!(error.downcast_ref(), Some(super::ConnectionError::TimedOut));
+        let raced = crate::address_race::race_resolved_addrs(
+            &addrs,
+            crate::util::has_socket_protection_error,
+            |server_addr| {
+                let ipv6 = server_addr.is_ipv6();
+                let dial_config = self.config.clone();
+                let selection = selection.as_ref();
+                let resolved = &resolved;
+                async move {
+                    // Every dial binds a fresh socket, so a redial does not inherit the
+                    // local port of a black-holed flow: middleboxes keep dropping its NAT
+                    // mapping for later connections.
+                    let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
+                    let (socket, admission) = DirectUdp::bind(server_addr, filter).await?;
+                    let socket = Arc::new(socket);
+                    // DNS evidence uses the resolver's address, not the socket tuple.
+                    if let Some(selection) = selection
+                        && let Some(ip) = resolved
+                            .iter()
+                            .copied()
+                            .find(|ip| ip.to_canonical() == server_addr.ip())
+                    {
+                        selection.selected_ip(ip);
+                    }
+                    let mut last_error = None;
+                    // Keep retries inside one address job: the shared scheduler
+                    // races addresses for this node, never protocol attempts or nodes.
+                    for attempt in 1..=3u8 {
+                        let mut observation =
+                            crate::runtime::flow_observation::TransportAttempt::start(
+                                Some(server_addr),
+                                crate::runtime::flow_observation::ResolutionLocation::Unknown,
+                            );
+                        let connection = QuicConnection::start_direct(
+                            socket.clone(),
+                            server_addr,
+                            dial_config.clone(),
+                            admission,
+                        )
+                        .inspect_err(|_| {
                             if let Some(observation) = observation.as_mut() {
-                                use crate::runtime::flow_observation::{TransportError, TransportStatus};
-                                observation.finish(TransportStatus::Failed, Some(if timed_out { TransportError::QuicConnectTimeout } else { TransportError::QuicConnectFailed }));
+                                observation.finish(
+                                    TransportStatus::Failed,
+                                    Some(TransportError::QuicConnectFailed),
+                                );
                             }
-                            last_error = Some(crate::proxy::quic_carrier_error(error).context(format!("QUIC connect to {server_addr} (attempt {attempt})")));
-                        }
-                        Ok(connection) => {
-                            if let Some(observation) = observation.as_mut() {
-                                observation.finish(crate::runtime::flow_observation::TransportStatus::Succeeded, None);
+                        })?;
+                        match connection.handshake(connect_timeout).await {
+                            Err(error) => {
+                                let timed_out = matches!(
+                                    error.downcast_ref(),
+                                    Some(super::ConnectionError::TimedOut)
+                                );
+                                if let Some(observation) = observation.as_mut() {
+                                    observation.finish(
+                                        TransportStatus::Failed,
+                                        Some(if timed_out {
+                                            TransportError::QuicConnectTimeout
+                                        } else {
+                                            TransportError::QuicConnectFailed
+                                        }),
+                                    );
+                                }
+                                last_error = Some(crate::proxy::quic_carrier_error(error).context(
+                                    format!("QUIC connect to {server_addr} (attempt {attempt})"),
+                                ));
                             }
-                            return Ok((connection, socket, ipv6));
+                            Ok(connection) => {
+                                if let Some(observation) = observation.as_mut() {
+                                    observation.finish(TransportStatus::Succeeded, None);
+                                }
+                                return Ok((connection, socket, ipv6));
+                            }
                         }
                     }
+                    Err(last_error
+                        .unwrap_or_else(|| anyhow!("QUIC connect to {server_addr} failed")))
                 }
-                Err(last_error.unwrap_or_else(|| anyhow!("QUIC connect to {server_addr} failed")))
-            }
-        })
+            },
+        )
         .await;
         let (conn, socket, ipv6) = match raced {
             Some(result) => result?,

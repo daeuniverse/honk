@@ -617,7 +617,15 @@ async fn stream_failure_ends_the_transport() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
     let (server, mut streams) = start_wire_server().await;
-    let (_runtime, transport) = shared_source(server, false, a, None).await;
+    let handler = JuicityHandler::new();
+    let client = handler
+        .build_client(&test_node(server.port(), TEST_PASSWORD), None)
+        .await
+        .unwrap();
+    let transport = handler
+        .udp_transport_via_client(client, a, None, T, false)
+        .await
+        .unwrap();
     transport
         .send_to(a, None, b"hello", false, None)
         .await
@@ -630,16 +638,23 @@ async fn stream_failure_ends_the_transport() {
             .unwrap()
             .is_err()
     );
-    // The server stopped reading: a later write fails instead of pretending.
-    let mut failed = false;
-    for _ in 0..50 {
-        if transport.send_to(a, None, b"x", false, None).await.is_err() {
-            failed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(failed, "writes to a stopped stream must fail");
+    let stopped = transport.send.lock().await.stopped();
+    assert_eq!(
+        tokio::time::timeout(T, stopped).await.unwrap().unwrap(),
+        Some(7)
+    );
+    let error = transport
+        .send_to(a, None, b"x", false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::quic::StreamError>()),
+        Some(crate::quic::StreamError::Stopped(7))
+    ));
+    assert!(transport.frame_stream_torn());
 }
 
 /// `write_chunk` is not cancellation safe: a frame cancelled while QUIC flow

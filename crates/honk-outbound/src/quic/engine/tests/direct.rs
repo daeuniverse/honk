@@ -3,8 +3,9 @@ use super::{
         config::{QuicCongestion, TransportOptions},
         driver::{Admission, Driver},
         handle::QuicConnection,
-        io::{DirectUdp, DriverIo, UdpFilter},
-        testutil::Peer,
+        io::{DirectUdp, DriverIo, TxState, UdpFilter, prepare_batch},
+        testutil::{Peer, Pipe, write},
+        tx::{FlatSegMeta, TxBatch},
     },
     peer::*,
 };
@@ -17,7 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::AsyncReadExt;
 
@@ -121,6 +122,124 @@ async fn gso_refusal_delivers_original_ciphertext_and_confirms_receipt() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn plain_udp_loss_preserves_submitted_prefix_and_retries_suffix() {
+    bounded(async {
+        let parts = [b"first".as_slice(), b"second", b"third"];
+        for errno in [libc::EMSGSIZE, libc::ENOBUFS, libc::EACCES] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote = receiver.local_addr().unwrap();
+            let io = Arc::new(direct(None));
+            let driver = Driver::new(
+                DriverIo::Direct(io.clone()),
+                remote,
+                settings("plain-send", Default::default()),
+                Admission::default(),
+            )
+            .unwrap();
+            let shared = driver.shared();
+            let [first, second, third] = {
+                let mut core = shared.core.lock();
+                [0, 1, 2].map(|i| core.receipts.register(0, i..i + 1))
+            };
+            let mut batch = TxBatch::default();
+            let now = Instant::now();
+            for (i, part) in parts.into_iter().enumerate() {
+                let start = batch.slab.len();
+                batch.slab.extend_from_slice(part);
+                batch.ranges.push((0, i as u64..i as u64 + 1));
+                batch.segs.push(FlatSegMeta {
+                    bytes: start..batch.slab.len(),
+                    info: quiche::SendInfo {
+                        from: io.local,
+                        to: remote,
+                        at: now,
+                    },
+                    stream_ranges: i..i + 1,
+                });
+            }
+            io.plain_send.lock().extend([Ok(1), Err(errno)]);
+            let result = io
+                .send(&shared, &mut batch, &mut TxState::new(true), 3, false)
+                .await;
+            assert_eq!(first.await, Ok(true));
+            let mut wire = [0; 16];
+            let (n, from) = receiver.recv_from(&mut wire).await.unwrap();
+            assert_eq!(from, io.local);
+            assert_eq!(&wire[..n], parts[0]);
+            let tx = shared.core.lock().udp.tx;
+            if errno == libc::EACCES {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                assert_eq!((tx.datagrams, tx.bytes, tx.ios), (1, 5, 2));
+            } else {
+                result.unwrap();
+                assert_eq!(second.await, Ok(false));
+                assert_eq!(third.await, Ok(true));
+                let (n, from) = receiver.recv_from(&mut wire).await.unwrap();
+                assert_eq!(from, io.local);
+                assert_eq!(&wire[..n], parts[2]);
+                assert_eq!((tx.datagrams, tx.bytes, tx.ios), (2, 10, 3));
+            }
+            assert_eq!(
+                receiver.try_recv_from(&mut wire).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    })
+    .await;
+}
+
+#[test]
+fn closing_discards_retained_application_ciphertext_and_flushes_local_close() {
+    for peer_closes in [false, true] {
+        let cfg = settings(
+            "retained-send",
+            TransportOptions {
+                disable_pmtud: true,
+                ..Default::default()
+            },
+        );
+        let mut p = Pipe::new(&cfg, &mut Peer::new());
+        p.handshake().unwrap();
+        p.turn();
+        let mut receipt = write(
+            &mut p.client,
+            0,
+            &mut [Bytes::from_static(b"pending")],
+            0,
+            true,
+        )
+        .receipt
+        .unwrap();
+        let mut batch = TxBatch::default();
+        prepare_batch(&mut p.client, &mut batch, p.now, 1).unwrap();
+        assert_eq!(batch.ranges, [(0, 0..7)]);
+
+        if peer_closes {
+            p.server.close(true, 0, b"finished").unwrap();
+            p.deliver_to_client(1500);
+            assert!(p.client.conn.is_draining());
+        } else {
+            p.client.close(0, b"finished").notify();
+        }
+        let (_, closing) = prepare_batch(&mut p.client, &mut batch, p.now, 1).unwrap();
+        assert_eq!(receipt.try_recv(), Ok(false));
+        if peer_closes {
+            assert!(!closing);
+            assert!(batch.segs.get(batch.next_seg_idx).is_none());
+        } else {
+            assert!(closing);
+            p.batch = batch;
+            p.deliver_to_server();
+            let error = p.server.peer_error().unwrap();
+            assert!(error.is_app);
+            assert_eq!(error.error_code, 0);
+            assert_eq!(error.reason, b"finished");
+            assert!(!p.server.stream_readable(0));
+        }
+    }
 }
 
 #[tokio::test]

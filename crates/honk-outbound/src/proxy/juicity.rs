@@ -635,7 +635,7 @@ impl JuicityUdpTransport {
         let write = self.poison.begin(admitted)?;
         send.write_chunk(frame)
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::from)
             .map_err(super::quic_carrier_io_error)?;
         write.complete();
         Ok(())

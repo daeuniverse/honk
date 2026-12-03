@@ -965,14 +965,32 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
 }
 
 #[tokio::test]
-async fn score_quic_handshake_and_close_run_on_the_callers_task() {
+async fn score_quic_handshake_excludes_cleanup_latency() {
     use honk_outbound::proxy::{PacketOutbound, PacketTransport};
     use honk_outbound::quic::{ConnectionError, testutil::server_endpoint};
+    use std::{sync::OnceLock, time::Instant};
+
+    #[derive(Debug)]
+    struct ProbeTiming {
+        started: Instant,
+        dial: OnceLock<Duration>,
+        before_cleanup: OnceLock<Duration>,
+    }
+
     #[derive(Debug)]
     struct Carrier {
         socket: tokio::net::UdpSocket,
         peer: SocketAddr,
         task: tokio::task::Id,
+        timing: Arc<ProbeTiming>,
+    }
+    impl Drop for Carrier {
+        fn drop(&mut self) {
+            let before_cleanup = self.timing.started.elapsed();
+            self.timing.before_cleanup.set(before_cleanup).unwrap();
+            // Force teardown alone to exceed the whole pre-teardown interval.
+            std::thread::sleep(before_cleanup + Duration::from_millis(1));
+        }
     }
     #[async_trait::async_trait]
     impl PacketTransport for Carrier {
@@ -989,7 +1007,11 @@ async fn score_quic_handshake_and_close_run_on_the_callers_task() {
             self.socket.recv_from(buf).await
         }
     }
-    struct Handler(Arc<Carrier>);
+    struct Handler {
+        peer: SocketAddr,
+        task: tokio::task::Id,
+        timing: Arc<ProbeTiming>,
+    }
     #[async_trait::async_trait]
     impl PacketOutbound for Handler {
         async fn dial_udp_transport(
@@ -999,8 +1021,16 @@ async fn score_quic_handshake_and_close_run_on_the_callers_task() {
             _: Option<&str>,
             _: Duration,
         ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-            assert_eq!(target, self.0.peer);
-            Ok(self.0.clone())
+            assert_eq!(target, self.peer);
+            let dial_started = Instant::now();
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            self.timing.dial.set(dial_started.elapsed()).unwrap();
+            Ok(Arc::new(Carrier {
+                socket,
+                peer: target,
+                task: self.task,
+                timing: Arc::clone(&self.timing),
+            }))
         }
     }
     let probe = tokio::spawn(async {
@@ -1029,11 +1059,16 @@ async fn score_quic_handshake_and_close_run_on_the_callers_task() {
             .await
             .unwrap()
             .unwrap();
-        let handler = Handler(Arc::new(Carrier {
-            socket: tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        let timing = Arc::new(ProbeTiming {
+            started: Instant::now(),
+            dial: OnceLock::new(),
+            before_cleanup: OnceLock::new(),
+        });
+        let handler = Handler {
             peer: addr,
             task: tokio::task::id(),
-        }));
+            timing: Arc::clone(&timing),
+        };
         let mut observation = None;
         let timeout = Duration::from_secs(2);
         let sample = score_quic_probe(
@@ -1053,9 +1088,18 @@ async fn score_quic_handshake_and_close_run_on_the_callers_task() {
         .unwrap()
         .unwrap();
         assert!(!sample.is_zero());
-        assert_eq!(
-            observation.unwrap().measurement,
-            HealthMeasurement::QuicHandshake
+        let observation = observation.unwrap();
+        assert_eq!(observation.measurement, HealthMeasurement::QuicHandshake);
+        let handshake = observation.latency.unwrap();
+        let before_cleanup = *timing.before_cleanup.get().unwrap();
+        assert!(
+            handshake <= before_cleanup,
+            "health included carrier cleanup"
+        );
+        assert!(sample >= handshake + *timing.dial.get().unwrap());
+        assert!(
+            sample <= before_cleanup,
+            "Score latency {sample:?} included carrier cleanup after {before_cleanup:?}"
         );
         let reason = peer.await.unwrap();
         assert!(

@@ -201,16 +201,34 @@ async fn oversized_response_fails_only_that_request() {
     bounded(async {
         let server = Server::new(server_h3(|h, c| {
             while let Ok((id, event)) = h.poll(c) {
-                if matches!(event, Event::Headers { .. }) {
-                    h.send_response(c, id, &[Header::new(b":status", b"200")], false)
+                if let Event::Headers { list, .. } = event {
+                    let status = Header::new(b":status", b"200");
+                    if field(&list, b":path") == b"/declared" {
+                        h.send_response(
+                            c,
+                            id,
+                            &[status, Header::new(b"content-length", b"4")],
+                            false,
+                        )
                         .unwrap();
-                    h.send_body(c, id, b"four", true).unwrap();
+                    } else {
+                        h.send_response(c, id, &[status], false).unwrap();
+                        h.send_body(c, id, b"four", true).unwrap();
+                    }
                 }
             }
         }))
         .await;
         let conn = connect(server.addr, settings("h3-limit", Default::default())).await;
         let h = H3Client::new(conn.clone()).unwrap();
+        let declared = headers(b"/declared");
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            h.send_request(&declared, Bytes::new(), 3),
+        )
+        .await
+        .expect("oversized Content-Length must be rejected without waiting for body bytes");
+        assert!(matches!(result, Err(H3Error::BodyLimit(4))));
         let hdr = headers(b"/dns-query");
         assert!(matches!(
             h.send_request(&hdr, Bytes::new(), 3).await,
@@ -220,6 +238,125 @@ async fn oversized_response_fails_only_that_request() {
             h.send_request(&hdr, Bytes::new(), 4).await.unwrap().body,
             b"four"
         );
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn early_success_retires_unfinished_upload() {
+    bounded(async {
+        let (reset, observed) = tokio::sync::oneshot::channel();
+        let mut reset = Some(reset);
+        let mut peer = Peer::new();
+        peer.config.set_initial_max_streams_bidi(1);
+        peer.config.set_initial_max_stream_data_bidi_remote(256);
+        let server = Server::with(
+            peer,
+            None,
+            server_h3(move |h, c| {
+                while let Ok((id, event)) = h.poll(c) {
+                    match event {
+                        Event::Headers { .. } => {
+                            h.send_response(c, id, &[Header::new(b":status", b"200")], false)
+                                .unwrap();
+                            h.send_body(c, id, b"ok", true).unwrap();
+                        }
+                        Event::Reset(code) => reset.take().unwrap().send(code).unwrap(),
+                        _ => (),
+                    }
+                }
+            }),
+        )
+        .await;
+        let conn = connect(
+            server.addr,
+            settings("h3-early-success", Default::default()),
+        )
+        .await;
+        let h = H3Client::new(conn.clone()).unwrap();
+        let hdr = headers(b"/dns-query");
+        let response = h
+            .send_request_observed(&hdr, Bytes::from_static(&[b'x'; 512]), 2, || {
+                panic!("incomplete upload was reported as sent")
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        let code = tokio::time::timeout(Duration::from_secs(1), observed)
+            .await
+            .expect("early response left the request upload open")
+            .unwrap();
+        assert_eq!(code, 0x10c);
+        assert_eq!(
+            h.send_request(&hdr, Bytes::new(), 2).await.unwrap().body,
+            b"ok"
+        );
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopped_upload_still_receives_early_response() {
+    bounded(async {
+        let (reset, observed) = tokio::sync::oneshot::channel();
+        let mut reset = Some(reset);
+        let mut request_id = None;
+        let mut peer = Peer::new();
+        peer.config.set_initial_max_stream_data_bidi_remote(256);
+        let server = Server::with(
+            peer,
+            None,
+            server_h3(move |h, c| {
+                while let Ok((id, event)) = h.poll(c) {
+                    if let Event::Headers { list, .. } = event {
+                        if field(&list, b":path") == b"/dns-query" {
+                            request_id = Some(id);
+                            c.stream_shutdown(id, quiche::Shutdown::Read, 0x100)
+                                .unwrap();
+                        } else {
+                            h.send_response(
+                                c,
+                                request_id.take().unwrap(),
+                                &[Header::new(b":status", b"413")],
+                                true,
+                            )
+                            .unwrap();
+                            h.send_response(c, id, &[Header::new(b":status", b"200")], true)
+                                .unwrap();
+                        }
+                    }
+                }
+                if let Some(id) = request_id
+                    && c.stream_finished(id)
+                    && let Some(reset) = reset.take()
+                {
+                    let _ = reset.send(());
+                }
+            }),
+        )
+        .await;
+        let conn = connect(server.addr, settings("h3-early-stop", Default::default())).await;
+        let h = H3Client::new(conn.clone()).unwrap();
+        let hdr = headers(b"/dns-query");
+        let mut request = pin!(h.send_request_observed(
+            &hdr,
+            Bytes::from_static(&[b'x'; 512]),
+            0,
+            || panic!("stopped upload was reported as sent")
+        ));
+        // Do not ask the peer to send final headers until the upload has seen STOP_SENDING.
+        tokio::select! {
+            biased;
+            result = &mut request => panic!("request completed without final headers: {result:?}"),
+            reset = observed => reset.unwrap(),
+        }
+        let hdr = headers(b"/next");
+        let (response, next) = tokio::join!(request, h.send_request(&hdr, Bytes::new(), 0));
+        assert_eq!(response.unwrap().status, 413);
+        assert_eq!(next.unwrap().status, 200);
         assert!(conn.shutdown(Duration::from_secs(1)).await);
     })
     .await;
