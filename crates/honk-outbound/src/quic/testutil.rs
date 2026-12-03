@@ -1,7 +1,21 @@
 //! Loopback peers for outbound and DNS protocol tests.
+mod early;
 pub use super::engine::server::{
     H3Server, ServerConfig, ServerEndpoint, server_config, server_endpoint,
 };
+pub use early::{EarlyDataServer, EarlyFlight};
+pub use quiche::h3::qpack::Decoder as QpackDecoder;
+
+pub fn exporter_token(
+    connection: &super::QuicConnection,
+    label: &[u8],
+    context: &[u8],
+) -> anyhow::Result<[u8; 32]> {
+    let mut token = [0; 32];
+    connection.export_keying_material(&mut token, label, context)?;
+    Ok(token)
+}
+
 #[cfg(test)]
 pub(crate) use observation_helpers::*;
 #[cfg(test)]

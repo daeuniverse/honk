@@ -38,11 +38,25 @@ pub struct ServerConfig {
 }
 
 pub fn server_config(alpn: &[&[u8]], datagrams: bool) -> Result<ServerConfig> {
+    let (cert, key) = test_identity("localhost")?;
+    Ok(ServerConfig {
+        cert,
+        key,
+        alpn: alpn.iter().map(|s| s.to_vec()).collect(),
+        options: TransportOptions {
+            usage: Usage::Proxy { datagrams },
+            ..Default::default()
+        },
+        max_bidi: 256,
+    })
+}
+
+pub(in crate::quic) fn test_identity(host: &str) -> Result<(X509, PKey<Private>)> {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
     let key = PKey::from_ec_key(EcKey::generate(&group)?)?;
     let mut cert = X509::builder()?;
     let mut name = X509NameBuilder::new()?;
-    name.append_entry_by_text("CN", "localhost")?;
+    name.append_entry_by_text("CN", host)?;
     let name = name.build();
     cert.set_version(2)?;
     let serial = BigNum::from_u32(1)?.to_asn1_integer()?;
@@ -54,21 +68,12 @@ pub fn server_config(alpn: &[&[u8]], datagrams: bool) -> Result<ServerConfig> {
     cert.set_not_after(&end)?;
     cert.set_pubkey(&key)?;
     let san = SubjectAlternativeName::new()
-        .dns("localhost")
+        .dns(host)
         .ip("127.0.0.1")
         .build(&cert.x509v3_context(None, None))?;
     cert.append_extension(&san)?;
     cert.sign(&key, MessageDigest::sha256())?;
-    Ok(ServerConfig {
-        cert: cert.build(),
-        key,
-        alpn: alpn.iter().map(|s| s.to_vec()).collect(),
-        options: TransportOptions {
-            usage: Usage::Proxy { datagrams },
-            ..Default::default()
-        },
-        max_bidi: 256,
-    })
+    Ok((cert.build(), key))
 }
 
 impl ServerConfig {

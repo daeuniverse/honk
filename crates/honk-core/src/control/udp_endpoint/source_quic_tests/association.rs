@@ -425,9 +425,7 @@ async fn quic_source_preparation_publishes_only_winner() {
         );
         drop((endpoint, sibling));
         outer.close().await;
-        first
-            .carrier
-            .close(0u32.into(), b"force authoritative reconnect");
+        first.carrier.close(0, b"force authoritative reconnect");
         tokio::time::timeout(TEST_TIMEOUT, async {
             while !f.pool.sources.is_empty() {
                 tokio::task::yield_now().await;

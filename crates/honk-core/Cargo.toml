@@ -157,7 +157,6 @@ brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-quinn.workspace = true
 honk-outbound = { workspace = true, features = ["quic-test-support"] }
 aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.

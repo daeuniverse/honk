@@ -1,7 +1,12 @@
 use super::*;
 use anyhow::Context as _;
+use honk_outbound::quic::{
+    H3NameValue as _, QuicConnection, StreamError,
+    testutil::{QpackDecoder, ServerEndpoint, exporter_token, server_config},
+};
+use tokio::io::AsyncReadExt as _;
 
-const QUIC_PEER_STREAM_WINDOW: u32 = 64;
+const QUIC_PEER_STREAM_WINDOW: u64 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::control) enum QuicUdpMode {
@@ -17,7 +22,7 @@ pub(in crate::control) struct QuicUdpPacket {
     pub(in crate::control) target: SocketAddr,
     pub(in crate::control) mapping: SocketAddr,
     pub(in crate::control) payload: Vec<u8>,
-    pub(in crate::control) carrier: quinn::Connection,
+    pub(in crate::control) carrier: QuicConnection,
     next_reply: Arc<std::sync::atomic::AtomicU16>,
 }
 
@@ -33,7 +38,7 @@ pub(in crate::control) struct QuicUdpPeer {
     pub(in crate::control) packets: tokio::sync::mpsc::UnboundedReceiver<QuicUdpPacket>,
     pub(in crate::control) closed: tokio::sync::mpsc::UnboundedReceiver<u64>,
     mode: QuicUdpMode,
-    endpoint: quinn::Endpoint,
+    stop: tokio::sync::oneshot::Sender<()>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
 }
 
@@ -50,35 +55,16 @@ impl QuicUdpPeer {
         bind: SocketAddr,
         hold: Option<Arc<QuicStreamHold>>,
     ) -> anyhow::Result<Self> {
-        use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(
-            rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.cert.into()],
-            PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-        )?;
-        tls.alpn_protocols = vec![if mode == QuicUdpMode::Hysteria2 {
-            b"h3".to_vec()
+        let alpn: &[u8] = if mode == QuicUdpMode::Hysteria2 {
+            b"h3"
         } else {
-            b"tuic".to_vec()
-        }];
-        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        if mode == QuicUdpMode::TuicStream {
-            Arc::get_mut(&mut config.transport)
-                .unwrap()
-                .datagram_receive_buffer_size(None);
-        }
+            b"tuic"
+        };
+        let mut config = server_config(&[alpn], mode != QuicUdpMode::TuicStream)?;
         if hold.is_some() {
-            Arc::get_mut(&mut config.transport)
-                .unwrap()
-                .stream_receive_window(QUIC_PEER_STREAM_WINDOW.into());
+            config.options.stream_window = QUIC_PEER_STREAM_WINDOW;
         }
-        let endpoint = quinn::Endpoint::server(config, bind)?;
+        let endpoint = ServerEndpoint::server(config, bind)?;
         let address = endpoint.local_addr()?;
         let quic = honk_config::node::QuicOptions {
             tls: honk_config::node::TlsOptions {
@@ -112,13 +98,14 @@ impl QuicUdpPeer {
         node.id = node.derive_id();
         let (events, packets) = tokio::sync::mpsc::unbounded_channel();
         let (closed_tx, closed) = tokio::sync::mpsc::unbounded_channel();
-        let listener = endpoint.clone();
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             let mut serial = 0;
             loop {
                 tokio::select! {
-                    incoming = listener.accept() => {
+                    _ = &mut stopped => break,
+                    incoming = endpoint.accept() => {
                         let Some(incoming) = incoming else { break; };
                         serial += 1;
                         let events = events.clone();
@@ -126,7 +113,10 @@ impl QuicUdpPeer {
                         let closed_tx = closed_tx.clone();
                         connections.spawn(async move {
                             let connection = incoming.await?;
-                            run_quic_udp_peer(mode, serial, connection, address.ip(), events, hold).await?;
+                            let result = run_quic_udp_peer(mode, serial, connection.clone(), address.ip(), events, hold).await;
+                            let joined = connection.shutdown(Duration::from_secs(1)).await;
+                            result?;
+                            anyhow::ensure!(joined, "QUIC peer driver failed");
                             let _ = closed_tx.send(serial);
                             Ok::<_, anyhow::Error>(())
                         });
@@ -136,6 +126,7 @@ impl QuicUdpPeer {
                     }
                 }
             }
+            endpoint.close(0, b"test finished");
             while let Some(result) = connections.join_next().await {
                 result??;
             }
@@ -146,7 +137,7 @@ impl QuicUdpPeer {
             packets,
             closed,
             mode,
-            endpoint,
+            stop,
             task,
         })
     }
@@ -172,9 +163,8 @@ impl QuicUdpPeer {
     }
 
     pub(in crate::control) async fn close(self) -> anyhow::Result<()> {
-        self.endpoint.close(0u32.into(), b"test finished");
+        let _ = self.stop.send(());
         self.task.await??;
-        self.endpoint.wait_idle().await;
         Ok(())
     }
 }
@@ -253,7 +243,7 @@ fn decode_quic_udp_request(
 
 async fn send_quic_udp_reply(
     mode: QuicUdpMode,
-    conn: &quinn::Connection,
+    conn: &QuicConnection,
     session: u32,
     packet: u16,
     source: SocketAddr,
@@ -292,7 +282,7 @@ async fn send_quic_udp_reply(
         stream.write_all(&wire).await?;
         stream.finish()?;
     } else {
-        conn.send_datagram(wire.into())?;
+        conn.send_datagram(wire.into()).await?;
     }
     Ok(())
 }
@@ -300,7 +290,7 @@ async fn send_quic_udp_reply(
 async fn run_quic_udp_peer(
     mode: QuicUdpMode,
     serial: u64,
-    conn: quinn::Connection,
+    conn: QuicConnection,
     bind: std::net::IpAddr,
     events: tokio::sync::mpsc::UnboundedSender<QuicUdpPacket>,
     hold: Option<Arc<QuicStreamHold>>,
@@ -317,16 +307,18 @@ async fn run_quic_udp_peer(
             result = tasks.join_next(), if !tasks.is_empty() => { result.unwrap()??; continue; }
             request = conn.accept_bi(), if mode == QuicUdpMode::Hysteria2 => {
                 let (mut send, mut recv) = request?;
-                tasks.spawn(async move {
-                    let request = recv.read_to_end(8192).await?;
-                    anyhow::ensure!(request.windows(20).any(|v| v == b"source-test-password"), "Hy2 auth credential");
-                    // QPACK literal :status=233, hysteria-udp=true, hysteria-cc-rx=0.
-                    let headers = b"\x00\x00\x5f\x09\x03233\x27\x05hysteria-udp\x04true\x27\x07hysteria-cc-rx\x010";
-                    send.write_all(&[1, headers.len() as u8]).await?;
-                    send.write_all(headers).await?;
-                    send.finish()?;
-                    Ok(())
-                });
+                let request = recv.read_to_end(8192).await?;
+                let mut section = request.as_slice();
+                anyhow::ensure!(quic_peer_varint(&mut section)? == 1, "expected Hy2 HEADERS");
+                anyhow::ensure!(quic_peer_varint(&mut section)? == section.len(), "invalid Hy2 HEADERS length");
+                let fields = QpackDecoder::new().decode(section, 8192)?;
+                let mut auth = fields.iter().filter(|h| h.name() == b"hysteria-auth");
+                anyhow::ensure!(auth.next().is_some_and(|h| h.value() == b"source-test-password") && auth.next().is_none(), "Hy2 auth credential");
+                // QPACK literal :status=233, hysteria-udp=true, hysteria-cc-rx=0.
+                let headers = b"\x00\x00\x5f\x09\x03233\x27\x05hysteria-udp\x04true\x27\x07hysteria-cc-rx\x010";
+                send.write_all(&[1, headers.len() as u8]).await?;
+                send.write_all(headers).await?;
+                send.finish()?;
                 continue;
             }
             request = conn.accept_uni() => {
@@ -337,7 +329,7 @@ async fn run_quic_udp_peer(
                 tasks.spawn(async move {
                     if mode == QuicUdpMode::Hysteria2 {
                         let mut buffer = [0; 1024];
-                        while recv.read(&mut buffer).await?.is_some() {}
+                        while recv.read(&mut buffer).await? != 0 {}
                     } else {
                         let mut head = [0; 2];
                         recv.read_exact(&mut head).await?;
@@ -345,9 +337,7 @@ async fn run_quic_udp_peer(
                             [5, 0] => {
                                 let mut auth = [0; 48];
                                 recv.read_exact(&mut auth).await?;
-                                let mut expected = [0; 32];
-                                carrier.export_keying_material(&mut expected, &auth[..16], b"source-test-password")
-                                    .map_err(|e| anyhow::anyhow!("TLS exporter: {e:?}"))?;
+                                let expected = exporter_token(&carrier, &auth[..16], b"source-test-password")?;
                                 anyhow::ensure!(auth[16..] == expected, "TUIC auth token");
                             }
                             [5, 2] => {
@@ -357,7 +347,7 @@ async fn run_quic_udp_peer(
                                 }
                                 let body = match recv.read_to_end(65536).await {
                                     Ok(body) => body,
-                                    Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_))) => return Ok(()),
+                                    Err(e) if matches!(e.get_ref().and_then(|e| e.downcast_ref::<StreamError>()), Some(StreamError::Reset(_))) => return Ok(()),
                                     Err(error) => return Err(error.into()),
                                 };
                                 let mut wire = head.to_vec();

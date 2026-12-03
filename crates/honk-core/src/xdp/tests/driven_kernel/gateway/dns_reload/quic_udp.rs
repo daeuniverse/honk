@@ -2,27 +2,16 @@ use super::{
     Attached, Fixture, LIMIT, NAME, NEW_IP, OLD_IP, assert_fact, config, realm, reload, write_hosts,
 };
 use anyhow::{Context as _, Result, ensure};
-use bytes::Bytes;
 use honk_ebpf_common::xdp_gateway::{GatewayKey, GatewayReason};
+use honk_outbound::quic::testutil::{EarlyDataServer, EarlyFlight};
 use honk_xsk::GatewayMaps;
-use quinn::{
-    AsyncUdpSocket, ClientConfig, Connection, Endpoint, Runtime as _, ServerConfig, TokioRuntime,
-    UdpPoller, ZeroRttAccepted,
-    rustls::{RootCertStore, pki_types::PrivatePkcs8KeyDer},
-    udp::{RecvMeta, Transmit},
-};
 use std::{
-    future::poll_fn,
-    io::{self, IoSliceMut},
     net::{Ipv4Addr, SocketAddr, UdpSocket},
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::{
     process::Command,
-    sync::mpsc,
     time::{sleep, timeout},
 };
 
@@ -50,214 +39,18 @@ fn bind_on(ip: Ipv4Addr, device: &[u8]) -> Result<UdpSocket> {
     Ok(socket)
 }
 
-fn tls_configs() -> Result<(ClientConfig, ServerConfig)> {
-    let cert = rcgen::generate_simple_self_signed(vec![NAME.into()])?;
-    let cert_der = cert.cert.der().clone();
-    let mut roots = RootCertStore::empty();
-    roots.add(cert_der.clone())?;
-    // Quinn's rustls constructors enable client early data and stateful server tickets.
-    let mut client = ClientConfig::with_root_certificates(Arc::new(roots))?;
-    let mut server = ServerConfig::with_single_cert(
-        vec![cert_der],
-        PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
-    )?;
-    let mut transport = quinn::TransportConfig::default();
-    transport.enable_segmentation_offload(false);
-    let transport = Arc::new(transport);
-    client.transport_config(transport.clone());
-    server.transport_config(transport);
-    Ok((client, server))
-}
-
-async fn warm(server: &Endpoint, socket: UdpSocket, config: ClientConfig) -> Result<()> {
-    let client = Endpoint::new(Default::default(), None, socket, Arc::new(TokioRuntime))?;
-    let connecting = client.connect_with(config, server.local_addr()?, NAME)?;
-    let connecting = connecting
-        .into_0rtt()
-        .err()
-        .context("cold client had early keys")?;
-    let (connection, peer) =
-        tokio::try_join!(async { Ok::<_, anyhow::Error>(connecting.await?) }, async {
-            Ok::<_, anyhow::Error>(server.accept().await.context("warm Initial")?.await?)
-        },)?;
-    // A post-handshake server stream puts the ticket on the wire before we retire the warm flow.
-    let ticket_barrier = b"ticket";
-    let mut marker = peer.open_uni().await?;
-    marker.write_all(ticket_barrier).await?;
-    marker.finish()?;
-    ensure!(
-        connection
-            .accept_uni()
-            .await?
-            .read_to_end(ticket_barrier.len())
-            .await?
-            == ticket_barrier
+fn report(flight: &EarlyFlight, case: &str, key: GatewayKey) {
+    println!(
+        "{case} client={} server={} ingress=dut0 realm={} dcid={} initial_bytes={} initial_sha256={} zero_rtt_bytes={} zero_rtt_sha256={}",
+        flight.local,
+        flight.target,
+        key.realm_id,
+        crate::configuration::encode_digest(&flight.dcid),
+        flight.initial.len(),
+        crate::configuration::digest(&flight.initial),
+        flight.early.len(),
+        crate::configuration::digest(&flight.early),
     );
-    peer.close(0u32.into(), b"");
-    client.close(0u32.into(), b"");
-    tokio::join!(client.wait_idle(), server.wait_idle());
-    Ok(())
-}
-
-#[derive(Debug)]
-struct HeldDatagram {
-    bytes: Vec<u8>,
-    dest: SocketAddr,
-    ecn: Option<quinn::udp::EcnCodepoint>,
-    src: Option<std::net::IpAddr>,
-}
-
-impl HeldDatagram {
-    async fn send(&self, socket: &Arc<dyn AsyncUdpSocket>) -> io::Result<()> {
-        let mut writable = socket.clone().create_io_poller();
-        let transmit = Transmit {
-            destination: self.dest,
-            ecn: self.ecn,
-            contents: &self.bytes,
-            segment_size: None,
-            src_ip: self.src,
-        };
-        poll_fn(|cx| {
-            loop {
-                ready!(writable.as_mut().poll_writable(cx))?;
-                match socket.try_send(&transmit) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => return Poll::Ready(result),
-                }
-            }
-        })
-        .await
-    }
-
-    fn v1_dcid(&self, kind: u8) -> Result<&[u8]> {
-        let data = &self.bytes;
-        // Long-header type, version and DCID are visible through header protection.
-        ensure!(
-            data.len() >= 6 && data[0] & 0xb0 == kind && data[1..5] == [0, 0, 0, 1],
-            "unexpected Quinn datagram type, wanted v1 long header {kind:#x}"
-        );
-        data.get(6..6 + usize::from(data[5]))
-            .context("QUIC destination CID")
-    }
-}
-
-#[derive(Debug)]
-struct HeldSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
-    queue: parking_lot::Mutex<Option<mpsc::Sender<HeldDatagram>>>,
-}
-
-impl AsyncUdpSocket for HeldSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let queue = self.queue.lock();
-        let Some(queue) = queue.as_ref() else {
-            return self.inner.try_send(transmit);
-        };
-        if transmit.segment_size.is_some() {
-            return Err(io::Error::other(
-                "fixture requires one UDP datagram per transmit",
-            ));
-        }
-        queue
-            .try_send(HeldDatagram {
-                bytes: transmit.contents.to_vec(),
-                dest: transmit.destination,
-                ecn: transmit.ecn,
-                src: transmit.src_ip,
-            })
-            .map_err(io::Error::other)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        self.inner.poll_recv(cx, bufs, meta)
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.inner.max_receive_segments()
-    }
-
-    fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
-    }
-}
-
-struct EarlyFlight {
-    endpoint: Endpoint,
-    socket: Arc<HeldSocket>,
-    _held: mpsc::Receiver<HeldDatagram>,
-    connection: Connection,
-    accepted: ZeroRttAccepted,
-    initial: HeldDatagram,
-    early: HeldDatagram,
-    token: Bytes,
-}
-
-impl EarlyFlight {
-    async fn capture(socket: UdpSocket, config: ClientConfig, target: SocketAddr) -> Result<Self> {
-        let (send, mut held) = mpsc::channel(8);
-        let runtime = Arc::new(TokioRuntime);
-        let socket = Arc::new(HeldSocket {
-            inner: runtime.wrap_udp_socket(socket)?,
-            queue: parking_lot::Mutex::new(Some(send)),
-        });
-        let endpoint =
-            Endpoint::new_with_abstract_socket(Default::default(), None, socket.clone(), runtime)?;
-        let (connection, mut accepted) =
-            endpoint
-                .connect_with(config, target, NAME)?
-                .into_0rtt()
-                .map_err(|_| anyhow::anyhow!("resumption ticket did not supply early keys"))?;
-        // Stage distinct UDP datagrams before releasing either one to the bound socket.
-        let initial = held.recv().await.context("held Quinn Initial")?;
-        let dcid = initial.v1_dcid(0x80)?;
-        let token = Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
-        connection.send_datagram(token.clone())?;
-        let early = held.recv().await.context("held Quinn 0-RTT packet")?;
-        ensure!(!dcid.is_empty() && early.v1_dcid(0x90)? == dcid);
-        ensure!(initial.dest == target && early.dest == target && initial.bytes != early.bytes);
-        ensure!(
-            futures::poll!(&mut accepted).is_pending(),
-            "handshake completed before wire release"
-        );
-        Ok(Self {
-            endpoint,
-            socket,
-            _held: held,
-            connection,
-            accepted,
-            initial,
-            early,
-            token,
-        })
-    }
-
-    fn report(&self, case: &str, key: GatewayKey) -> Result<()> {
-        println!(
-            "{case} client={} server={} ingress=dut0 realm={} dcid={} initial_bytes={} initial_sha256={} zero_rtt_bytes={} zero_rtt_sha256={}",
-            self.endpoint.local_addr()?,
-            self.initial.dest,
-            key.realm_id,
-            crate::configuration::encode_digest(self.initial.v1_dcid(0x80)?),
-            self.initial.bytes.len(),
-            crate::configuration::digest(&self.initial.bytes),
-            self.early.bytes.len(),
-            crate::configuration::digest(&self.early.bytes),
-        );
-        Ok(())
-    }
 }
 
 struct WireCounters(String);
@@ -369,41 +162,38 @@ impl Decisions {
     }
 }
 
-fn key(flight: &EarlyFlight, lan: u32) -> Result<GatewayKey> {
-    Ok(GatewayKey {
+fn key(flight: &EarlyFlight, lan: u32) -> GatewayKey {
+    GatewayKey {
         realm_id: lan,
         family: 4,
         src: CLIENT.to_ipv6_mapped().octets(),
         dst: OLD_IP.to_ipv6_mapped().octets(),
-        sport: flight.endpoint.local_addr()?.port().to_be(),
-        dport: flight.initial.dest.port().to_be(),
+        sport: flight.local.port().to_be(),
+        dport: flight.target.port().to_be(),
         proto: libc::IPPROTO_UDP as u8,
         reserved: [0; 3],
-    })
+    }
 }
 
 async fn native(
-    server: &Endpoint,
+    server: &mut EarlyDataServer,
     mut flight: EarlyFlight,
     wire: &WireCounters,
     maps: &GatewayMaps,
     lan: u32,
     epoch: u64,
 ) -> Result<()> {
-    let key = key(&flight, lan)?;
+    let key = key(&flight, lan);
     ensure!(
         maps.lookup_hold(&key)?.is_none(),
         "resumed tuple already owned"
     );
     let before = Decisions::read(maps)?;
-    flight.initial.send(&flight.socket.inner).await?;
-    let incoming = server
-        .accept()
+    flight.send_initial().await?;
+    let mut peer = server
+        .receive_initial(&flight)
         .await
         .context("native Initial on server/s0")?;
-    ensure!(incoming.remote_address() == flight.endpoint.local_addr()?);
-    ensure!(incoming.local_ip() == Some(flight.initial.dest.ip()));
-    ensure!(&*incoming.orig_dst_cid() == flight.initial.v1_dcid(0x80)?);
     ensure!(wire.packets("native").await? == 1);
     let first = Decisions::read(maps)?;
     ensure!(
@@ -419,8 +209,8 @@ async fn native(
             .is_some_and(|row| row.is_native_pending())
     );
 
-    // Incoming owns the original peer metadata while the server handshake is still gated.
-    flight.early.send(&flight.socket.inner).await?;
+    // The server has received the Initial but has not sent a handshake packet.
+    flight.send_early().await?;
     wire.wait_packets("native", 2).await?;
     let early = Decisions::read(maps)?;
     ensure!(
@@ -436,35 +226,15 @@ async fn native(
         "confirmed CT did not take the tuple"
     );
     // Only the two captured datagrams may carry the token before this read completes.
-    let (peer, _) = incoming
-        .accept()?
-        .into_0rtt()
-        .map_err(|_| anyhow::anyhow!("server early receive unavailable"))?;
-    let received = peer.read_datagram().await?;
-    ensure!(
-        received == flight.token,
-        "peer did not receive the token in the captured 0-RTT datagram"
-    );
+    let received = peer.receive_early(&flight).await?;
     ensure!(wire.packets("native").await? == 2);
-    *flight.socket.queue.lock() = None;
-    ensure!(
-        (&mut flight.accepted).await,
-        "client did not observe accepted 0-RTT"
-    );
-    peer.send_datagram(received)?;
-    ensure!(
-        flight.connection.read_datagram().await? == flight.token,
-        "client did not receive early token echo"
-    );
-    peer.close(0u32.into(), b"");
-    flight.endpoint.close(0u32.into(), b"");
-    tokio::join!(flight.endpoint.wait_idle(), server.wait_idle());
+    peer.echo(&mut flight, &received).await?;
     let after = Decisions::read(maps)?;
     ensure!(
         (before.endpoint_new, before.endpoint_hold) == (after.endpoint_new, after.endpoint_hold),
         "Endpoint capture during resumed flow: {before:?} -> {after:?}"
     );
-    flight.report("quic_0rtt_native", key)?;
+    report(&flight, "quic_0rtt_native", key);
     println!(
         "quic_0rtt_native result=PASS dns_epoch={epoch} pass_dns_d1_delta=1 pass_ct_original_early_delta=1 endpoint_redirect_delta=0 forwarded_preaccept=2 peer_ingress=s0 accepted=true echo_sha256={}",
         crate::configuration::digest(&flight.token),
@@ -483,13 +253,13 @@ async fn revoke(
     let attached = Attached::read(fixture)?;
     let bank = attached.bank.context("live DNS bank")?;
     let maps = Arc::clone(&fixture.runtime.gateway_maps);
-    let key = key(&flight, lan)?;
+    let key = key(&flight, lan);
     ensure!(
         maps.lookup_hold(&key)?.is_none(),
         "revocation tuple already owned"
     );
     let before = Decisions::read(&maps)?;
-    flight.initial.send(&flight.socket.inner).await?;
+    flight.send_initial().await?;
     wire.wait_packets("revoked_raw", 1).await?;
     ensure!(wire.packets("revoked_forward").await? == 0);
     let first = Decisions::read(&maps)?;
@@ -517,7 +287,7 @@ async fn revoke(
     ensure!(maps.lookup_hold(&key)? == Some(pending));
 
     let before = Decisions::read(&maps)?;
-    flight.early.send(&flight.socket.inner).await?;
+    flight.send_early().await?;
     let after = loop {
         let observed = Decisions::read(&maps)?;
         if observed != before {
@@ -542,12 +312,10 @@ async fn revoke(
     );
     ensure!(wire.packets("revoked_raw").await? == 1 && wire.packets("revoked_forward").await? == 0);
     ensure!(
-        futures::poll!(&mut flight.accepted).is_pending(),
+        flight.handshake_pending().await?,
         "fenced client reached a handshake outcome"
     );
-    flight.endpoint.close(0u32.into(), b"");
-    flight.endpoint.wait_idle().await;
-    flight.report("quic_0rtt_revoked", key)?;
+    report(&flight, "quic_0rtt_revoked", key);
     println!(
         "quic_0rtt_revoked result=PASS dns_epoch={epoch}->{published} pending_stamp={} pre_ct_packets=1->1 forwarded=0 drop_native_pending_conflict_delta=1 ct_delta=0 endpoint_redirect_delta=0",
         pending.stamp,
@@ -592,14 +360,8 @@ async fn exercise(
     server_socket: UdpSocket,
     [warm_socket, native_socket, revoke_socket]: [UdpSocket; 3],
 ) -> Result<()> {
-    let (client_config, server_config) = tls_configs()?;
-    let server = Endpoint::new(
-        Default::default(),
-        Some(server_config),
-        server_socket,
-        Arc::new(TokioRuntime),
-    )?;
-    let target = server.local_addr()?;
+    let target = server_socket.local_addr()?;
+    let mut server = EarlyDataServer::new(server_socket, NAME)?;
     let wire = timeout(
         CLEANUP_LIMIT,
         WireCounters::install(
@@ -615,19 +377,18 @@ async fn exercise(
         let bank = Attached::read(fixture)?.bank.context("live DNS bank")?;
         let epoch = assert_fact(fixture, bank, lan, OLD_IP).await?;
         let maps = Arc::clone(&fixture.runtime.gateway_maps);
-        fixture
-            .drive(warm(&server, warm_socket, client_config.clone()))
+        let ticket = fixture
+            .drive(server.warm(warm_socket))
             .await
             .context("warm TLS ticket")?;
         fixture
             .drive(async {
-                let flight =
-                    EarlyFlight::capture(native_socket, client_config.clone(), target).await?;
-                native(&server, flight, &wire, &maps, lan, epoch).await
+                let flight = EarlyFlight::capture(native_socket, &mut server, &ticket)?;
+                native(&mut server, flight, &wire, &maps, lan, epoch).await
             })
             .await
             .context("accepted QUIC 0-RTT native case")?;
-        let flight = EarlyFlight::capture(revoke_socket, client_config, target).await?;
+        let flight = EarlyFlight::capture(revoke_socket, &mut server, &ticket)?;
         revoke(fixture, hosts, flight, &wire, lan, epoch)
             .await
             .context("revoked QUIC 0-RTT case")
@@ -635,13 +396,10 @@ async fn exercise(
     .await
     .context("bounded QUIC wire cases")
     .and_then(|result| result);
-    server.close(0u32.into(), b"");
-    let quic_close = timeout(CLEANUP_LIMIT, server.wait_idle())
-        .await
-        .context("QUIC peer teardown");
+    drop(server);
     let wire_close = timeout(CLEANUP_LIMIT, wire.remove())
         .await
         .context("QUIC nft teardown")
         .and_then(|result| result);
-    result.and(quic_close).and(wire_close)
+    result.and(wire_close)
 }
