@@ -858,6 +858,43 @@ async fn blocked_worker_exchange() {
                 0,
                 "stale worker event"
             );
+            let place = device.drivers[0]
+                .direct_udp_for_test()
+                .native
+                .as_ref()
+                .unwrap()
+                .0;
+            let tag = socket.watch.queue.tag | ring::TOKEN;
+            // A foreign source gives the ring a real, discardable CQE without publishing a reply.
+            let foreign = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for errno in [libc::EAGAIN, libc::EBUSY] {
+                foreign.send_to(b"backoff", addr).unwrap();
+                let now = Instant::now();
+                let n = poll
+                    .wait(Some(now + Duration::from_secs(2)), now, &mut events)
+                    .unwrap();
+                assert!(events[..n].iter().any(|e| e.u64 == tag));
+                place.with(|r| {
+                    r.readable = false;
+                    r.inject_drive_error(now, errno);
+                    r.prepare(now + Duration::from_micros(999));
+                    assert_eq!(
+                        poll.poll_nonblocking(&mut events).unwrap(),
+                        0,
+                        "ring watch stayed readable during RetryAt"
+                    );
+                    r.prepare(now + Duration::from_millis(1));
+                });
+                let n = poll.poll_nonblocking(&mut events).unwrap();
+                assert!(
+                    events[..n].iter().any(|e| e.u64 == tag),
+                    "deadline did not rearm LT"
+                );
+                device.drivers[0].direct_socket_ready(tag, libc::EPOLLIN as u32);
+                device.drivers[0]
+                    .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), Instant::now())
+                    .unwrap();
+            }
             let fd = poll.fd.as_raw_fd();
             let task = fs::read_link("/proc/thread-self").unwrap();
             let task = std::path::Path::new("/proc").join(task);

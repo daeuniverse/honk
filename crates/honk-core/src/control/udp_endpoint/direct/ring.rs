@@ -74,6 +74,8 @@ impl Owner {
                 buffers,
                 entries,
                 epoll: epoll.clone(),
+                tag,
+                masked: false,
                 readable: false,
                 failed: false,
                 drive_status: DriveStatus::Idle,
@@ -156,6 +158,8 @@ pub(in crate::control::udp_endpoint) struct Native {
     buffers: usize,
     entries: Box<[Entry]>,
     epoll: Arc<BudgetedEpollFd>,
+    tag: u64,
+    masked: bool,
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
@@ -235,6 +239,11 @@ impl Native {
         panic!("active UDP issuer failed; no replay on another backend: {error}");
     }
 
+    #[cfg(test)]
+    pub(super) fn inject_drive_error(&mut self, now: Instant, errno: i32) {
+        self.drive_with(now, |_, _| Err(io::Error::from_raw_os_error(errno)));
+    }
+
     fn drive(&mut self, now: Instant) {
         self.drive_with(now, UdpRing::drive);
     }
@@ -250,13 +259,24 @@ impl Native {
         {
             self.fail(error);
         }
-        if !matches!(self.drive_status, DriveStatus::RetryAt(_)) {
+        let masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
+        if self.masked != masked {
+            let events = if masked { 0 } else { libc::EPOLLIN as u32 };
+            if let Err(error) = self
+                .epoll
+                .modify(self.io.ring_fd(), events, self.tag | TOKEN)
+            {
+                self.fail(error);
+            }
+            self.masked = masked;
+        }
+        if !masked {
             self.readable = false;
         }
     }
 
     pub(super) fn prepare(&mut self, now: Instant) {
-        if self.readable {
+        if self.readable || matches!(self.drive_status, DriveStatus::RetryAt(at) if now >= at) {
             self.drive(now);
         }
     }

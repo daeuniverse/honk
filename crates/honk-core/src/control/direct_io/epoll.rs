@@ -34,6 +34,16 @@ impl BudgetedEpollFd {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn modify(&self, fd: RawFd, events: u32, token: u64) -> io::Result<()> {
+        let mut event = libc::epoll_event { events, u64: token };
+        // SAFETY: epoll_ctl copies the initialized event before returning.
+        Errno::result(unsafe {
+            libc::epoll_ctl(self.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut event)
+        })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn delete(&self, fd: impl std::os::fd::AsFd) -> io::Result<()> {
         self.fd.delete(fd)?;
         Ok(())
