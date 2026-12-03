@@ -1746,21 +1746,22 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 | --- | --- |
 | `srttUs`、`cwndBytes`、`currentMtu` | 使用中連線的平均值；沒有使用中連線時為零 |
 | `receiveWindowBytes`、`receiveWindowAvailableBytes`、`streamReceiveWindowBytes` | 使用中連線的平均值；沒有使用中連線時為零 |
-| `sendWindowBytes`、`sendWindowAvailableBytes` | 使用中連線的平均值；沒有使用中連線時為零 |
-| `flowReceivedBytes` | 已交付給應用程式的 flow 位元組數 |
-| `flowSentBytes` | 已被對端確認的 flow 位元組數 |
+| `sendWindowBytes`、`sendWindowAvailableBytes` | 分別為對端通告的累計連線額度與剩餘額度。兩者均取使用中連線的平均值；沒有使用中連線時為零。 |
+| `flowReceivedBytes` | 解除接收流控占用的串流位元組數，包含丟棄的資料，不只計入應用程式讀取量。 |
+| `flowSentBytes` | 計入待傳送的串流位元組數，不是對端已確認的位元組數。取消尚未傳送的資料可能減少此計數。 |
 
 位元組計數包含已完成的池化連線。封包、UDP 位元組、I/O、遺失封包、黑洞與壅塞計數同樣包含這些連線。
 
-池中的 TUIC、Juicity 與 Hysteria2 連線每秒取樣一次流量控制狀態。
+池中的 TUIC、Juicity 與 Hysteria2 連線每秒取樣一次流量控制狀態。只有連線和串流的接收下限會自適應調整。接收速率 EWMA 使用連線的接收位元組計數變化估算 BDP，初始化後每個新樣本的權重為 10%。
 
 | 視窗增長依據 | 效果 |
 | --- | --- |
-| 收發方向的十秒有效吞吐量 EWMA，RTT 至少 80 ms，且連續三個樣本確認高 BDP | 將使用中連線的接收或傳送下限提高到約 `2 x BDP`。 |
-| 對端的 `DATA_BLOCKED` 或 `STREAM_DATA_BLOCKED` | 直接表明已通告視窗受限。繞過 RTT 門檻，將連線或 flow 的接收下限加倍。 |
-| 連線額度仍受限時的零進展樣本 | 保留但不增加連線級連續樣本計數。 |
+| 接收有進展、RTT 至少為 80 ms，且估算的 BDP 接近目前連線接收視窗 | 計入一個合格的連線樣本。升檔目標約為 `2 × BDP`，需要累計三個合格樣本。 |
+| 對端的 `DATA_BLOCKED` | 繞過 RTT 門檻計入一個合格的連線樣本。升檔目標取一般 BDP 目標和目前連線接收視窗兩倍中的較大值，因為受限視窗可能壓低估算的速率。 |
+| 對端的 `STREAM_DATA_BLOCKED` | 目標為目前串流接收視窗的兩倍，無須三個樣本。連線的彙總吞吐量無法反映單一串流的需求。 |
+| 接收無進展且沒有新的 `DATA_BLOCKED` | 只有 RTT 和 BDP 仍符合條件且接收額度仍受限，才保留而不增加既有的連線級連續樣本計數。 |
 
-視窗正在限制流量時，有效吞吐量的估計會偏低，不能拿來作為升檔依據。每個下限獨立執行五分鐘的調整冷卻。自動提高的上限是 32 MiB，但不會降低更大的明確設定。
+兩個接收下限各有五分鐘的升檔冷卻期。自動升檔上限為 32 MiB，但不會降低更大的明確設定。下限適用於目前連線及其現有與後續的串流，無須重新連線。
 
 honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使用中連線上切換壅塞控制。
 

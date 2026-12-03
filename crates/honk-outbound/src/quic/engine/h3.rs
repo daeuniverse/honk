@@ -202,7 +202,7 @@ impl QuicConnCore {
 struct Session(QuicConnection);
 impl Drop for Session {
     fn drop(&mut self) {
-        // Hy2 authenticates via HTTP/3, then uses raw QUIC streams. Never parse their bytes as H3.
+        // The last H3Client detaches H3 polling so a surviving QUIC handle can use raw streams.
         self.0.shared().core.lock().h3.take();
     }
 }
@@ -272,7 +272,7 @@ impl H3Client {
         let conn = &self.0.0;
         let shared = conn.shared();
         let (id, mut reply) = loop {
-            let mut progress = pin!(shared.h3_progress.notified());
+            let mut progress = pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
             {
                 let mut lock = shared.core.lock();
@@ -316,7 +316,7 @@ impl H3Client {
         let _guard = Doh3RequestGuard { conn, id };
         shared.tx_wake.notify_one();
         while !body.is_empty() {
-            let mut progress = pin!(shared.h3_progress.notified());
+            let mut progress = pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
             {
                 let mut lock = shared.core.lock();

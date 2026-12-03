@@ -337,6 +337,7 @@ impl QuicConnCore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn write_stream_chunks(
         &mut self,
         id: u64,

@@ -331,13 +331,13 @@ impl DirectUdp {
     }
 }
 
-pub(crate) struct PacketTransportIo {
+pub(super) struct PacketTransportIo {
     transport: Arc<dyn PacketTransport>,
     metrics_enabled: bool,
 }
 
 impl PacketTransportIo {
-    pub(crate) fn new(
+    pub(super) fn new(
         transport: Arc<dyn PacketTransport>,
         remote: SocketAddr,
         metrics_enabled: bool,

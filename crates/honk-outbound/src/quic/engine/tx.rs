@@ -90,6 +90,7 @@ impl QuicConnCore {
         let path_mtu = self.conn.max_send_udp_payload_size();
         let mtu = usize::from(self.config.max_udp_payload_size).max(path_mtu);
         let budget = self.conn.send_quantum().max(mtu).min(u16::MAX.into());
+        let track_receipts = !self.receipts.is_empty();
         for _ in 0..limit {
             let release = self.conn.get_next_release_time();
             let urgent = self.conn.has_urgent_send();
@@ -128,7 +129,11 @@ impl QuicConnCore {
                 first.map(|s| s.info.to),
                 now,
                 mode,
-                |id, range| batch.ranges.push((id, range)),
+                |id, range| {
+                    if track_receipts {
+                        batch.ranges.push((id, range));
+                    }
+                },
             );
             let (len, info) = match result {
                 Ok(sent) => sent,

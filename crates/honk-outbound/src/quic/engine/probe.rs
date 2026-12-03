@@ -55,7 +55,7 @@ pub async fn quic_handshake_probe(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let confirmed = async {
         loop {
-            let mut progress = pin!(shared.h3_progress.notified());
+            let mut progress = pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
             {
                 let core = shared.core.lock();

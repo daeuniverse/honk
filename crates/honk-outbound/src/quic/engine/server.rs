@@ -286,7 +286,7 @@ impl H3Server {
     pub async fn event(&mut self) -> Result<(u64, h3::Event)> {
         let shared = self.conn.shared();
         loop {
-            let mut progress = std::pin::pin!(shared.h3_progress.notified());
+            let mut progress = std::pin::pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
             {
                 let mut core = shared.core.lock();
@@ -354,7 +354,7 @@ impl H3Server {
         )?;
         shared.tx_wake.notify_one();
         while !body.is_empty() {
-            let mut progress = std::pin::pin!(shared.h3_progress.notified());
+            let mut progress = std::pin::pin!(shared.protocol_progress.notified());
             progress.as_mut().enable();
             {
                 let mut core = shared.core.lock();
@@ -395,7 +395,7 @@ impl H3Server {
     pub async fn stopped(&self, id: u64) -> Result<u64> {
         let shared = self.conn.shared();
         loop {
-            let mut n = std::pin::pin!(shared.h3_progress.notified());
+            let mut n = std::pin::pin!(shared.protocol_progress.notified());
             n.as_mut().enable();
             {
                 let mut core = shared.core.lock();

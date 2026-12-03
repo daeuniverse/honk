@@ -54,6 +54,11 @@ impl ReceiptNotifications {
 }
 
 impl SendReceipts {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    #[cfg(test)]
     pub(super) fn register(&mut self, id: u64, range: Range<u64>) -> SendReceipt {
         let (tx, rx) = oneshot::channel();
         self.insert(id, range, ReceiptSink::Oneshot(tx));

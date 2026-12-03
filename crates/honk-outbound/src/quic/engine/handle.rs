@@ -371,7 +371,7 @@ impl QuicSendStream {
             let id = *id;
             loop {
                 let shared = conn.shared();
-                let mut n = std::pin::pin!(shared.h3_progress.notified());
+                let mut n = std::pin::pin!(shared.protocol_progress.notified());
                 n.as_mut().enable();
                 {
                     let mut c = shared.core.lock();
@@ -402,20 +402,18 @@ impl QuicSendStream {
         chunks: &mut [Bytes],
         unobserved_prefix: usize,
     ) -> Poll<Result<super::core::Written, StreamError>> {
-        if self.state != SendState::Open {
-            return Poll::Ready(Err(StreamError::Closed));
-        }
-        let shared = self.conn.shared();
-        let mut core = shared.core.lock();
-        let result = core.write_stream_chunks(self.id, chunks, unobserved_prefix, true);
-        if result.is_pending() {
-            core.waiters.write.insert(self.id, cx.waker().clone());
-        }
-        drop(core);
-        if matches!(result, Poll::Ready(Ok(_))) {
-            shared.tx_wake.notify_one();
-        }
-        result
+        let mut receipt = None;
+        self.poll_chunks(
+            cx,
+            chunks,
+            unobserved_prefix,
+            Some(|| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                receipt = Some(rx);
+                super::receipts::ReceiptSink::Oneshot(tx)
+            }),
+        )
+        .map_ok(|bytes| super::core::Written { bytes, receipt })
     }
     pub(in crate::quic) fn poll_chunks(
         &mut self,

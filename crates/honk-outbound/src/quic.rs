@@ -160,8 +160,6 @@ struct QuicMetricTotals {
     rx_datagrams: AtomicU64,
     tx_ios: AtomicU64,
     rx_ios: AtomicU64,
-    transport_tx_would_block: AtomicU64,
-    transport_rx_drops: AtomicU64,
     transport_tx_drops: AtomicU64,
     session_rx_drops: AtomicU64,
     send_timeouts: AtomicU64,

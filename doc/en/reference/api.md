@@ -1889,21 +1889,22 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 | --- | --- |
 | `srttUs`, `cwndBytes`, `currentMtu` | Average across active connections; zero when none are active |
 | `receiveWindowBytes`, `receiveWindowAvailableBytes`, `streamReceiveWindowBytes` | Average across active connections; zero when none are active |
-| `sendWindowBytes`, `sendWindowAvailableBytes` | Average across active connections; zero when none are active |
-| `flowReceivedBytes` | Stream bytes delivered to applications |
-| `flowSentBytes` | Stream bytes acknowledged by peers |
+| `sendWindowBytes`, `sendWindowAvailableBytes` | Cumulative peer-advertised connection credit and its unused portion, respectively. Both are averages across active connections, or zero when none are active. |
+| `flowReceivedBytes` | Stream bytes released from receive flow-control accounting, including discarded data, not just application reads. |
+| `flowSentBytes` | Stream bytes accounted as accepted for sending, not acknowledged by the peer. Cancelling unsent data can reduce the count. |
 
 The byte counters include completed pooled connections, as do the packet, UDP-byte, I/O, loss, black-hole and congestion counters.
 
-Pooled TUIC, Juicity and Hysteria2 connections sample flow-control state once per second.
+Pooled TUIC, Juicity and Hysteria2 connections sample flow-control state once per second. Only the connection and stream receive floors are adaptive. The receive-rate EWMA estimates BDP from changes in the connection's receive byte accounting, giving a new sample 10% weight after initialization.
 
 | Window-growth input | Effect |
 | --- | --- |
-| Ten-second receive and send goodput EWMA, RTT of at least 80 ms and three consecutive high-BDP samples | Raise the live connection's receive or send floor toward `2 x BDP`. |
-| Peer `DATA_BLOCKED` or `STREAM_DATA_BLOCKED` | Direct evidence of a constrained advertised window. Bypass the RTT gate and double the connection or stream receive floor. |
-| Zero-progress sample while connection credit remains pressured | Preserve, but do not advance, the connection-level streak. |
+| Positive receive progress, RTT of at least 80 ms, and estimated BDP near the current connection receive window | Count a qualifying connection sample. Three are required for a promotion toward `2 × BDP`. |
+| Peer `DATA_BLOCKED` | Count a qualifying connection sample without the RTT gate. On promotion the target is the larger of the usual BDP-based target and twice the current connection receive window, since the blocked window may suppress the estimated rate. |
+| Peer `STREAM_DATA_BLOCKED` | Target twice the current stream receive window without a three-sample requirement. Aggregate connection throughput cannot identify a single stream's demand. |
+| Zero receive progress without new `DATA_BLOCKED` | Preserve, but do not advance, a connection streak only while RTT and BDP still qualify and receive credit remains pressured. |
 
-A throttling window understates the goodput-derived estimate. Each floor has its own five-minute promotion cooldown. Automatic promotions stop at 32 MiB without lowering larger explicit configurations.
+Each receive floor has its own five-minute promotion cooldown. Automatic promotions stop at 32 MiB without lowering larger explicit configurations. The floors apply to the live connection and to active and future streams without reconnecting.
 
 honk never shrinks a learned window because application demand is low. It never changes congestion control on a live connection.
 

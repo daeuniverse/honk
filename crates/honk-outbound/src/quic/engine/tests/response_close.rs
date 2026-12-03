@@ -66,10 +66,10 @@ fn complete_response_precedes_peer_close_in_the_same_receive_batch() {
     let count = datagrams.len();
     let bytes = datagrams.iter().map(|(b, _)| b.len()).sum();
     let shared = Shared {
-        core: Arc::new(parking_lot::Mutex::new(p.client)),
+        core: parking_lot::Mutex::new(p.client),
         tx_wake: Default::default(),
         timer_changed: Default::default(),
-        h3_progress: Default::default(),
+        protocol_progress: Default::default(),
         remote: SERVER,
         local: CLIENT,
     };

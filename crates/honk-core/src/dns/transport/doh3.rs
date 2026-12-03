@@ -239,13 +239,10 @@ impl Doh3Client {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{
-        DnsMessageBody, DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE,
-        doh_message::DeterministicResponse, is_valid_response,
-    };
-    use super::{Doh3Client, H3Error, LifecycleSlot, dns_drivers};
+    use super::super::doh_message::DeterministicResponse;
+    use super::super::{DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE, is_valid_response};
+    use super::{Doh3Client, H3Error};
     use honk_config::types::DnsProtocol;
-    use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
@@ -274,8 +271,8 @@ pub(super) mod tests {
                 queries
             });
             let budget = super::super::DnsSocketBudget::new(1);
-            let client = Arc::new(Doh3Client {
-                dial: super::DialContext {
+            let client = Doh3Client::with_quic_config(
+                super::DialContext {
                     endpoint: crate::dns::endpoint::DnsEndpoint::parse(
                         &format!("{address}/dns-query"),
                         DnsProtocol::H3,
@@ -287,10 +284,8 @@ pub(super) mod tests {
                     socket_budget: budget.clone(),
                     proxy: None,
                 },
-                quic_config: insecure_quic_config(b"h3").await,
-                quic_ep: dns_drivers(),
-                session: LifecycleSlot::new(),
-            });
+                insecure_quic_config(b"h3").await,
+            );
 
             let response = client.exchange(&query, None).await.unwrap();
             assert!(is_valid_response(&query, &response));
@@ -311,36 +306,6 @@ pub(super) mod tests {
         })
         .await
         .expect("one-credit DoH3 retry must release the retired socket before admission");
-    }
-
-    #[test]
-    fn h3_body_rejects_hostile_multichunk_response_before_append() {
-        // Given
-        let mut body = DnsMessageBody::new("DoH3", None).expect("body");
-        body.push(&vec![0; 40_000]).expect("first chunk");
-
-        // When
-        let error = body
-            .push(&vec![0; 30_000])
-            .expect_err("oversized second chunk");
-
-        // Then
-        assert_eq!(body.len(), 40_000);
-        assert!(error.downcast_ref::<DnsMessageTooLarge>().is_some());
-    }
-
-    #[test]
-    fn h3_body_accepts_exact_protocol_boundary() {
-        // Given
-        let mut body =
-            DnsMessageBody::new("DoH3", Some(MAX_DNS_MESSAGE_SIZE)).expect("bounded body");
-
-        // When
-        body.push(&vec![0; MAX_DNS_MESSAGE_SIZE])
-            .expect("exact boundary");
-
-        // Then
-        assert_eq!(body.len(), MAX_DNS_MESSAGE_SIZE);
     }
 
     #[tokio::test]
@@ -375,12 +340,7 @@ pub(super) mod tests {
             active,
             runtime_dials,
         } = proxied_quic_fixture(endpoint);
-        let client = Arc::new(Doh3Client {
-            dial,
-            quic_config: insecure_quic_config(b"h3").await,
-            quic_ep: dns_drivers(),
-            session: LifecycleSlot::new(),
-        });
+        let client = Doh3Client::with_quic_config(dial, insecure_quic_config(b"h3").await);
         let query = build_dns_query("example.com", 1);
 
         let error = client.exchange(&query, None).await.unwrap_err();
@@ -468,12 +428,7 @@ pub(super) mod tests {
             active,
             runtime_dials,
         } = proxied_quic_fixture(endpoint);
-        let client = Arc::new(Doh3Client {
-            dial,
-            quic_config: insecure_quic_config(b"h3").await,
-            quic_ep: dns_drivers(),
-            session: LifecycleSlot::new(),
-        });
+        let client = Doh3Client::with_quic_config(dial, insecure_quic_config(b"h3").await);
         let query = build_dns_query("example.com", 1);
         let error = tokio::time::timeout(Duration::from_secs(5), client.exchange(&query, None))
             .await

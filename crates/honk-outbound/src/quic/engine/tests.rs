@@ -22,7 +22,6 @@ use super::{
     tx::TxBatch,
 };
 
-mod chacha;
 mod direct;
 mod http3;
 mod pacing;

@@ -23,10 +23,10 @@ use crate::{
 };
 
 pub(super) struct Shared {
-    pub core: Arc<Mutex<QuicConnCore>>,
-    pub tx_wake: Arc<Notify>,
+    pub core: Mutex<QuicConnCore>,
+    pub tx_wake: Notify,
     pub timer_changed: Notify,
-    pub h3_progress: Notify,
+    pub protocol_progress: Notify,
     pub remote: SocketAddr,
     pub local: SocketAddr,
 }
@@ -59,7 +59,7 @@ impl Shared {
         };
         h3.notify();
         events.notify();
-        self.h3_progress.notify_waiters();
+        self.protocol_progress.notify_waiters();
         self.tx_wake.notify_one();
         self.timer_changed.notify_one();
         result.map_err(io::Error::other)
@@ -68,7 +68,7 @@ impl Shared {
     pub(super) fn close(&self, code: u64, reason: &[u8]) {
         let events = self.core.lock().close(code, reason);
         events.notify();
-        self.h3_progress.notify_waiters();
+        self.protocol_progress.notify_waiters();
         self.tx_wake.notify_one();
         self.timer_changed.notify_one();
     }
@@ -131,7 +131,7 @@ impl Drop for ExitGuard {
             .unwrap_or_else(|| io::ErrorKind::ConnectionAborted.into());
         let events = self.shared.core.lock().carrier_lost(error);
         events.notify();
-        self.shared.h3_progress.notify_waiters();
+        self.shared.protocol_progress.notify_waiters();
     }
 }
 
@@ -193,10 +193,10 @@ impl Driver {
             token.epoch.check()?;
         }
         let shared = Arc::new(Shared {
-            core: Arc::new(Mutex::new(core)),
-            tx_wake: Arc::new(Notify::new()),
+            core: Mutex::new(core),
+            tx_wake: Notify::new(),
             timer_changed: Notify::new(),
-            h3_progress: Notify::new(),
+            protocol_progress: Notify::new(),
             local,
             remote,
         });
@@ -263,7 +263,7 @@ impl Driver {
                     let events = shared.core.lock().on_timeout_at(Instant::now());
                     events.notify();
                     shared.tx_wake.notify_one();
-                    shared.h3_progress.notify_waiters();
+                    shared.protocol_progress.notify_waiters();
                 },
                 _ = until(heartbeat) => {
                     let mut core = shared.core.lock();

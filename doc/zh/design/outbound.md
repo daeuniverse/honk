@@ -803,12 +803,11 @@ rotation 天然重叠：每个流各自持有一个 `(Connection, protocol state
 是 `(Connection, Arc<C>)`。holder 替换已关闭或失效的连接时，新工作使用
 replacement，现有流可以在旧 clone 上完成。移除最后一份 warm 所有权只会去掉未来的
 复用，不会切断 active 流。IPv4 和 IPv6 各自的有界流控 profile 属于 runtime，不属
-于可选的 client 槽；profile 包含自适应接收/发送下限和冷却期。因此 warm 释放、重
-建和 speculative client 会复用同一份已经学到的路径画像。
+于可选的 client 槽；profile 保存已学习的连接与流接收下限及各自的冷却期。因此 warm
+释放、重建和 speculative client 会复用同一份已经学到的路径画像。
 
-每条池化的 QUIC connection 每秒采样一次 quiche 路径和 UDP I/O 计数器，汇总到 `/stats` 的 `quic` 字段。临时的 URL 和健康探测连接明确排除。采样使用 honk 的 quiche fork 中应用已交付/对端已确认的 stream 计数器、connection-credit gauge 和 stream-blocked frame，驱动按地址族保存的流控 profile。
-
-收发方向使用 10 秒 goodput EWMA。SRTT 大于等于 80 ms，且连续三个样本确认高 BDP 时，会把 connection 的接收或发送下限朝 `2 x BDP` 提高。对端发来 `DATA_BLOCKED` 时，connection 接收样本不必再满足 RTT 条件即可合格，接收下限的目标改为 `max(adaptive_window(BDP), 2 × current_window)`，因为按受限速率算出的 `2 x BDP` 不会让窗口增长。这仍需连续三个样本，并遵守每个下限五分钟的升档冷却。stream 接收下限由 `STREAM_DATA_BLOCKED` 单独触发加倍，不要求连续三个样本，因为 connection 的聚合 goodput 判断不了单条 stream 的需求。每个下限最大 32 MiB，各自执行五分钟升档冷却，不会自动缩小。不需要重连，就能更新当前 connection 以及当前和后续 stream。只有对应的 connection credit 仍受压时，零进度样本才会保留未完成的升档 streak。
+每条池化的 QUIC 连接每秒采样一次 quiche 路径和 UDP I/O 计数器，汇总到 `/stats`
+的 `quic` 字段，不包含临时的 URL 和健康探测连接。计数器和窗口策略见 [QUIC 字段](../reference/api.md#quic-字段)。
 
 原生 TUIC 和 Hysteria2 UDP endpoint 的单次发送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。仅发送超时不会关闭 connection，因为 拥塞控制限制容量时发送可能等待。只有当最近一次确认之后发出的 ack-eliciting 报文至少还有三个未确认，且超过 `max(8 × SRTT, 10 s)` 没有新的 QUIC 报文被确认时，路径 watchdog 才会关闭该 connection，退役 endpoint，让下一条流重新拨号。确认有进展就会重置这个时钟；已尝试的 UDP 报文绝不重放。TUIC 还启用 QUIC PING 保活，包括无法发送协议心跳数据报的 UDP-over-stream 回退路径。
 

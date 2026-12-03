@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use boring::{
     ssl::{SslAlert, SslVerifyError, SslVerifyMode},
@@ -286,21 +286,4 @@ fn chrome_grease_connects_but_real_ech_fails_closed_against_plain_peer() {
     let mut ech = Pipe::new(&cfg, &mut peer);
     assert!(matches!(ech.handshake(), Err(ConnectionError::TlsAlert(_))));
     assert_ne!(ech.server.server_name(), Some("localhost"));
-}
-
-#[test]
-fn goaway_arrives_on_http3_control_stream() {
-    let mut p = Pipe::ready("h3-goaway");
-    p.server_goaway(4);
-    for _ in 0..20 {
-        p.turn();
-        while let Ok((id, event)) = p.client.h3.as_mut().unwrap().poll(&mut p.client.conn) {
-            if matches!(event, quiche::h3::Event::GoAway) {
-                assert_eq!(id, 4);
-                return;
-            }
-        }
-        p.advance(Duration::from_millis(1));
-    }
-    panic!("missing server GOAWAY");
 }

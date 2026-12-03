@@ -209,14 +209,6 @@ impl Pipe {
         }
         panic!("handshake did not converge on the injected clock");
     }
-
-    pub fn server_goaway(&mut self, id: u64) {
-        let h3 = quiche::h3::Config::new().unwrap();
-        self.client.h3 =
-            Some(quiche::h3::Connection::with_transport(&mut self.client.conn, &h3).unwrap());
-        let mut server = quiche::h3::Connection::with_transport(&mut self.server, &h3).unwrap();
-        server.send_goaway(&mut self.server, id).unwrap();
-    }
 }
 
 pub(super) fn write(

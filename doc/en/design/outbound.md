@@ -969,32 +969,14 @@ that includes its protocol state. When the holder replaces a closed or
 invalidated connection, new work uses the replacement while existing flows
 finish on their old clones. Dropping final warm ownership removes future reuse
 without cutting active flows. The two bounded IPv4/IPv6 flow-control profiles,
-including adaptive receive and send floors and cooldowns, belong to the runtime,
-not the optional client slot. Warm release, rebuild, and speculative clients
-therefore reuse the same learned path profile.
+including learned connection and stream receive floors and their cooldowns,
+belong to the runtime, not the optional client slot. Warm release, rebuild, and
+speculative clients therefore reuse the same learned path profile.
 
 Each pooled QUIC connection samples quiche path and UDP I/O counters once per
 second for the aggregate `quic` section of `/stats`. Temporary URL and health
-probe connections are intentionally excluded. The same sample drives
-per-address-family flow-control profiles from the fork's application-delivered
-and peer-acknowledged stream counters, connection-credit gauges, and
-stream-blocked frames.
-
-Ten-second receive and send goodput EWMAs require three consecutive high-BDP
-samples at SRTT >= 80 ms. They then raise the connection receive or send floor
-toward `2 x BDP`. A peer `DATA_BLOCKED` frame makes the connection receive
-sample qualify without the RTT gate. It also sets that floor's target to
-`max(adaptive_window(BDP), 2 × current_window)`, because a `2 x BDP` target
-derived from the throttled rate would be a no-op. The three-sample requirement
-and the cooldown below still apply. The stream receive floor doubles on
-`STREAM_DATA_BLOCKED` alone, without a three-sample requirement, since aggregate
-connection goodput cannot identify one stream's demand.
-
-Each floor is capped at 32 MiB and has its own five-minute promotion cooldown.
-It never shrinks automatically, and it applies to the live connection and to
-active and future streams without reconnecting. Zero-progress samples preserve a
-pending promotion only while the corresponding connection credit remains
-pressured.
+probe connections are excluded. See [QUIC fields](../reference/api.md#quic-fields)
+for the counters and window policy.
 
 Native TUIC and Hysteria2 UDP endpoints use a per-send deadline of
 `clamp(4 × SRTT, 1 s, 5 s)`. A deadline alone never closes the connection,

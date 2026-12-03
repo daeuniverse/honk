@@ -145,24 +145,7 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
 
 #[test]
 fn gso_batch_retains_unsubmitted_suffix_and_clamps_segment_count() {
-    let mut cfg = config(
-        tls("batch", "localhost", skip()),
-        TransportOptions {
-            congestion: QuicCongestion::Bbr,
-            max_udp_payload_size: 1400,
-            disable_pmtud: true,
-            ..Default::default()
-        },
-    );
-    let settings = Arc::get_mut(&mut cfg).unwrap();
-    settings.gso_enabled = true;
-    // A 2 ms path gives BBR a multi-packet initial quantum without turning off its pacer.
-    settings.wire.set_initial_rtt(Duration::from_millis(2));
-    let mut p = Pipe::new(&cfg, &mut Peer::new());
-    p.handshake().unwrap();
-    for _ in 0..32 {
-        p.turn();
-    }
+    let mut p = burst_pipe(true);
     assert!(p.client.conn.send_quantum() >= 2 * p.client.conn.max_send_udp_payload_size());
     let mut receipt = write(
         &mut p.client,
@@ -237,6 +220,7 @@ fn burst_pipe(gso: bool) -> Pipe {
     );
     let cfg_mut = Arc::get_mut(&mut cfg).unwrap();
     cfg_mut.gso_enabled = gso;
+    // A 2 ms path gives BBR a multi-packet initial quantum without turning off its pacer.
     cfg_mut.wire.set_initial_rtt(Duration::from_millis(2));
     let mut pipe = Pipe::new(&cfg, &mut Peer::new());
     pipe.handshake().unwrap();
