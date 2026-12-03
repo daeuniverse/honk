@@ -282,7 +282,10 @@ impl Native {
     }
 
     pub(super) fn harvest(&mut self, q: &Queue) {
-        while let Some(event) = self.io.next_event() {
+        for _ in 0..self.buffers {
+            let Some(event) = self.io.next_event() else {
+                break;
+            };
             let h = match &event {
                 RingEvent::Received(h, ..)
                 | RingEvent::ReceiveError(h, _)
@@ -296,7 +299,11 @@ impl Native {
             if let Some(flow) = slot.flow.as_deref_mut() {
                 match event {
                     RingEvent::Received(_, b, _) => {
-                        flow.borrow_mut().queue_selected(b, self.buffers);
+                        if let Err(cell) = flow.borrow_mut().try_queue_selected(b) {
+                            drop(table);
+                            self.io.recycle(cell);
+                            continue;
+                        }
                         e.received += 1;
                     }
                     RingEvent::ReceiveError(_, err) => e.rx_error = Some(err),
