@@ -44,7 +44,9 @@
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
@@ -183,22 +185,30 @@ pub struct ReadyPoolMetrics {
     pub entries: u64,
 }
 
+fn is_tcp_fd_healthy(fd: BorrowedFd<'_>, allow_unread_bytes: bool) -> bool {
+    // nix 0.31 omits `POLLRDHUP` from `PollFlags`, so `PollFd::revents()`
+    // returns `None` when it is set; checking `poll(...) > 0` directly catches
+    // `POLLRDHUP`, unconditional `POLLHUP | POLLERR | POLLNVAL`, and `POLLIN`
+    // when bare.
+    let rdhup = nix::poll::PollFlags::from_bits_retain(libc::POLLRDHUP);
+    let events = if allow_unread_bytes {
+        rdhup
+    } else {
+        nix::poll::PollFlags::POLLIN | rdhup
+    };
+    let mut pfd = [nix::poll::PollFd::new(fd, events)];
+    loop {
+        match nix::poll::poll(&mut pfd, nix::poll::PollTimeout::ZERO) {
+            Ok(0) => return true,
+            Ok(_) => return false,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return allow_unread_bytes,
+        }
+    }
+}
+
 fn is_bare_tcp_stream_usable(stream: &TcpStream) -> bool {
-    if !matches!(
-        nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::SocketError),
-        Ok(0)
-    ) {
-        return false;
-    }
-    let mut buf = [0u8; 1];
-    match nix::sys::socket::recv(
-        stream.as_raw_fd(),
-        &mut buf,
-        nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-    ) {
-        Err(nix::errno::Errno::EWOULDBLOCK) => true,
-        Ok(_) | Err(_) => false,
-    }
+    is_tcp_fd_healthy(stream.as_fd(), false)
 }
 
 impl ConnectionPool {
@@ -635,26 +645,16 @@ impl ConnectionPool {
         }
     }
 
-    /// Liveness probe for Ready streams: `SO_ERROR`, non-blocking
-    /// `poll(POLLRDHUP)` (which also reports `POLLHUP | POLLERR | POLLNVAL`),
-    /// and `MSG_PEEK | MSG_DONTWAIT` on the underlying fd.
+    /// Liveness probe for Ready streams: single non-blocking `poll(POLLRDHUP)`
+    /// on the underlying TCP fd (which also reports `POLLHUP | POLLERR | POLLNVAL`).
     ///
-    /// Why `POLLRDHUP` in addition to `MSG_PEEK`: on TLS 1.3 streams, a server
+    /// Why `POLLRDHUP` instead of `MSG_PEEK`: on TLS 1.3 streams, a server
     /// commonly sends post-handshake `NewSessionTicket` records (and later a
     /// `close_notify` alert) before closing the socket with FIN. Those unread
     /// ciphertext bytes sit ahead of the FIN in the kernel receive buffer, so
     /// `MSG_PEEK` returns `Ok(1)` even after the socket enters `CLOSE_WAIT`.
-    /// `poll(POLLRDHUP)` reports peer half-close immediately regardless of
-    /// queued receive bytes, without consuming them.
-    ///
-    /// - `SO_ERROR != 0`: socket error pending — dead.
-    /// - `POLLRDHUP | POLLHUP | POLLERR | POLLNVAL`: peer closed write half
-    ///   (FIN) or socket hung up/errored — dead.
-    /// - `MSG_PEEK` returns `Ok(0)` or `ECONNRESET`/`ENOTCONN`: dead.
-    /// - `MSG_PEEK` returns `Ok(>0)` (with no `POLLRDHUP`) or
-    ///   `EAGAIN`/`EWOULDBLOCK`: alive.
-    /// - no extractable fd (non-TCP stream such as a duplex bridge):
-    ///   conservatively treated as alive.
+    /// `poll(POLLRDHUP)` reports peer half-close and socket errors immediately
+    /// regardless of queued receive bytes, without consuming them.
     ///
     /// Limitation: this probes the SOCKET, not any userspace TLS buffer.
     /// Pooled Ready streams are deposited straight out of `dial()` before any
@@ -662,45 +662,9 @@ impl ConnectionPool {
     /// fd-level probing is accurate. Never deposit a stream that has already
     /// been read from.
     fn is_ready_stream_alive(stream: &ProxyStream) -> bool {
-        let Some(fd) = stream.borrowed_fd() else {
-            // No probe possible (not a plain TCP/TLS stream) — conservatively alive.
-            return true;
-        };
-        if !matches!(
-            nix::sys::socket::getsockopt(&fd, nix::sys::socket::sockopt::SocketError),
-            Ok(0)
-        ) {
-            return false;
-        }
-        // `nix::poll::PollFlags` does not define a named `POLLRDHUP` constant,
-        // but `from_bits_retain(libc::POLLRDHUP)` passes `POLLRDHUP` through
-        // `poll(2)` without `unsafe`. When the kernel sets `POLLRDHUP`,
-        // `PollFd::revents()` returns `None` because `from_bits` rejects
-        // unknown bits, so `poll` returning `> 0` with `events = POLLRDHUP`
-        // (and no `POLLIN`/`POLLOUT` requested) directly indicates peer
-        // half-close (`POLLRDHUP`) or an unconditional hangup/error event
-        // (`POLLHUP`, `POLLERR`, `POLLNVAL`).
-        let rdhup = nix::poll::PollFlags::from_bits_retain(libc::POLLRDHUP);
-        let mut pfd = [nix::poll::PollFd::new(fd, rdhup)];
-        if matches!(
-            nix::poll::poll(&mut pfd, nix::poll::PollTimeout::ZERO),
-            Ok(n) if n > 0
-        ) {
-            return false;
-        }
-        let mut buf = [0u8; 1];
-        match nix::sys::socket::recv(
-            fd.as_raw_fd(),
-            &mut buf,
-            nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-        ) {
-            Ok(0) => false,
-            Ok(_) => true,
-            Err(nix::errno::Errno::ECONNRESET | nix::errno::Errno::ENOTCONN) => false,
-            // EAGAIN/EWOULDBLOCK (nothing to read) and anything unexpected:
-            // conservatively alive.
-            Err(_) => true,
-        }
+        stream
+            .borrowed_fd()
+            .is_none_or(|fd| is_tcp_fd_healthy(fd, true))
     }
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) {
