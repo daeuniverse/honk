@@ -1,6 +1,24 @@
 use super::*;
 use honk_xsk::TxBatchWake;
 
+#[cold]
+pub(super) fn primary_queue_error(
+    op: &str,
+    dev: &str,
+    ifindex: u32,
+    qid: u32,
+    error: io::Error,
+    packet_failure: Option<anyhow::Error>,
+) -> anyhow::Error {
+    let error = match packet_failure {
+        Some(packet) => packet.context(error).context("RX also failed"),
+        None => anyhow::Error::new(error),
+    };
+    error.context(format!(
+        "XDP {op} worker=0 dev={dev} ifindex={ifindex} qid={qid}"
+    ))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CapturePoll {
     Epoll,
@@ -373,13 +391,18 @@ impl Runtime {
                     return Poll::Ready(Err(error.into()));
                 }
                 let port = queue.io.get_mut();
-                progress += match port.complete(|done| release_completed_on(&mut self.realms, done))
-                {
-                    Ok(count) => count,
-                    Err(error) => {
-                        return Poll::Ready(Err(error.into()));
-                    }
-                };
+                progress += port
+                    .complete(|done| release_completed_on(&mut self.realms, done))
+                    .map_err(|e| {
+                        primary_queue_error(
+                            "CQ",
+                            &device.info.name,
+                            device.info.ifindex,
+                            queue.id,
+                            e,
+                            None,
+                        )
+                    })?;
                 if self.closing {
                     continue;
                 }
@@ -548,13 +571,17 @@ impl Runtime {
                             }
                         },
                     );
-                    if let Some(error) = failure {
-                        return Err(match received {
-                            Ok(_) => error,
-                            Err(rx) => error.context(rx).context("RX also failed"),
-                        });
+                    match received {
+                        Ok(n) => failure.map_or(Ok(n), Err),
+                        Err(e) => Err(primary_queue_error(
+                            "RX",
+                            &device.info.name,
+                            device.info.ifindex,
+                            queue.id,
+                            e,
+                            failure,
+                        )),
                     }
-                    received.map_err(Into::into)
                 });
                 if deferred {
                     *debt = Some((device_index, queue_index));

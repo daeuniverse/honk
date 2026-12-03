@@ -3,6 +3,53 @@ use super::*;
 mod driven_kernel;
 mod retention;
 
+pub(super) const RX_LEDGER_DIAGNOSTIC: &str = "WrongState op=rx_ready addr=0x121 phase=Free rx_c=1 fill_p=2 fill_c=2 tx_p=0 cq_c=0 submitted=0 completed=0 batch_start=0 batch_pos=1 seg_pos=0 rx_c_shared=0 rx_p_live=2 omitted=0 descs=[(0,0x120,60,0),(1,0x121,61,0)]";
+
+#[test]
+fn primary_queue_fault_preserves_rx_prefix_and_concurrent_packet_failure() {
+    for also_failed in [false, true] {
+        let error = primary_queue_error(
+            "RX",
+            "member-a",
+            17,
+            6,
+            io::Error::new(io::ErrorKind::InvalidData, RX_LEDGER_DIAGNOSTIC),
+            also_failed.then(|| anyhow::anyhow!("packet delivery failed")),
+        );
+        let error = finish_transmit::<usize>(Err(error), Ok(())).unwrap_err();
+        let mut terminal = None;
+        fold_capture_result(&mut terminal, Err(error));
+        let error = terminal.unwrap();
+        let identity = "XDP RX worker=0 dev=member-a ifindex=17 qid=6";
+        let expected = if also_failed {
+            format!("{identity}: RX also failed: {RX_LEDGER_DIAGNOSTIC}: packet delivery failed")
+        } else {
+            format!("{identity}: {RX_LEDGER_DIAGNOSTIC}")
+        };
+        assert_eq!(format!("{error:#}"), expected);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    let cq = primary_queue_error(
+        "CQ",
+        "member-a",
+        17,
+        6,
+        io::Error::from_raw_os_error(libc::EIO),
+        None,
+    );
+    assert_eq!(
+        cq.to_string(),
+        "XDP CQ worker=0 dev=member-a ifindex=17 qid=6"
+    );
+    assert_eq!(
+        cq.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EIO)
+    );
+}
+
 #[test]
 fn bond_realm_workers_fit_every_member() {
     assert_eq!(realm_worker_count(2, [1, 2].into_iter()), 1);

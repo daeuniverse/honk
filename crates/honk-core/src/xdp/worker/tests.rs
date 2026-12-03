@@ -5,6 +5,39 @@ use std::sync::{Barrier, mpsc as sync_channel};
 
 mod direct_relay;
 
+#[tokio::test]
+async fn secondary_queue_fault_survives_the_admission_fence_and_quiescence() {
+    use crate::xdp::tests::RX_LEDGER_DIAGNOSTIC;
+
+    for (op, diagnostic) in [
+        ("RX", RX_LEDGER_DIAGNOSTIC),
+        ("CQ", "WrongState op=complete_tx addr=0x2000 phase=Free"),
+    ] {
+        let admission = Arc::new(AtomicBool::new(true));
+        let (shared, _inboxes) =
+            Shared::new(4, 128, 2, &MemoryBudget::new(32 << 20), admission.clone()).unwrap();
+        let error = super::runtime::secondary_queue_error(
+            op,
+            3,
+            "member-b",
+            23,
+            7,
+            io::Error::new(io::ErrorKind::InvalidData, diagnostic),
+        );
+        shared.failed(3, error);
+        assert!(!admission.load(Ordering::Acquire));
+        let retained = poll_fn(|cx| shared.poll_quiesced(cx)).await.unwrap_err();
+        let mut terminal = Some(anyhow::anyhow!("XDP publication admission closed"));
+        fold_capture_result(&mut terminal, Err(retained));
+        assert_eq!(
+            format!("{:#}", terminal.unwrap()),
+            format!(
+                "capture close also failed: XDP {op} worker=3 dev=member-b ifindex=23 qid=7: {diagnostic}: XDP publication admission closed"
+            )
+        );
+    }
+}
+
 fn path() -> ReturnPath {
     ReturnPath {
         realm: 1,

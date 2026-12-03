@@ -3,6 +3,20 @@ use super::*;
 use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
 use std::task::Waker;
 
+#[cold]
+pub(super) fn secondary_queue_error(
+    op: &str,
+    worker: usize,
+    dev: &str,
+    ifindex: u32,
+    qid: u32,
+    error: io::Error,
+) -> anyhow::Error {
+    anyhow::Error::new(error).context(format!(
+        "XDP {op} worker={worker} dev={dev} ifindex={ifindex} qid={qid}"
+    ))
+}
+
 impl WorkerRuntime {
     pub(super) fn run(
         &mut self,
@@ -354,8 +368,19 @@ impl WorkerRuntime {
                 };
                 let queue = &mut device.queues[queue_index];
                 let port = queue.io.get_mut();
-                progress |=
-                    port.complete(|done| release_completed_on(&mut self.realms, done))? != 0;
+                progress |= port
+                    .complete(|done| release_completed_on(&mut self.realms, done))
+                    .map_err(|e| {
+                        secondary_queue_error(
+                            "CQ",
+                            self.owner_id,
+                            &device.info.name,
+                            device.info.ifindex,
+                            queue.id,
+                            e,
+                        )
+                    })?
+                    != 0;
                 if self.shared.admission.load(Ordering::Acquire) && !self.shared.is_closing() {
                     let shared = &self.shared;
                     let endpoints = &self.endpoints;
@@ -449,7 +474,16 @@ impl WorkerRuntime {
                             }
                         },
                     );
-                    progress |= received? != 0;
+                    progress |= received.map_err(|e| {
+                        secondary_queue_error(
+                            "RX",
+                            self.owner_id,
+                            &device.info.name,
+                            device.info.ifindex,
+                            queue.id,
+                            e,
+                        )
+                    })? != 0;
                     if let Some(error) = failure {
                         return Err(error.into());
                     }
