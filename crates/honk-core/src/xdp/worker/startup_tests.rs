@@ -57,6 +57,35 @@ fn four_relay_bindings_wait_for_the_last_runtime() {
     futures::executor::block_on(workers.close_and_join_relays());
 }
 
+#[test]
+fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
+    struct FailedWake;
+    impl std::task::Wake for FailedWake {
+        fn wake(self: Arc<Self>) {
+            panic!("failed worker wake");
+        }
+    }
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let workers = shared(2, &budget);
+    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    let peer = WorkerEpoll::new(&budget, 0).unwrap();
+    workers.slots[0]
+        .wake
+        .register(&std::task::Waker::from(Arc::new(FailedWake)));
+    workers.slots[1]
+        .wake
+        .register(&std::task::Waker::from(peer.wake.clone()));
+    workers.failed(0, anyhow::anyhow!("issuer failed"));
+    assert!(peer.wake.is_pending());
+    for relay in workers.relays.get().unwrap() {
+        assert!(futures::FutureExt::now_or_never(relay.fence.join_closed()).is_some());
+    }
+    assert_eq!(
+        workers.check_failure().unwrap_err().to_string(),
+        "issuer failed"
+    );
+}
+
 #[tokio::test]
 async fn secondary_startup_failure_interrupts_pending_endpoint_readiness() {
     let workers = shared(2, &MemoryBudget::new(CAPTURE_MEMORY));

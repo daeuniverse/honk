@@ -49,10 +49,18 @@ async fn failed_application_waker_preserves_actual_output_and_budget() {
     );
     let charge = budget.reserve(1024).unwrap();
     let held = budget.used();
-    retain_on_failure((driver, output, charge), |(driver, _, _)| {
-        driver.fail_local_applications()
-    });
-    assert_eq!(app.0.load(Ordering::SeqCst), 1);
+    let reporting = Arc::new(App(AtomicUsize::new(0)));
+    retain_on_failure(
+        (driver, output, charge),
+        || Waker::from(reporting.clone()).wake(),
+        |(driver, _, _)| driver.fail_local_applications(),
+    );
+    assert_eq!(reporting.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        app.0.load(Ordering::SeqCst),
+        1,
+        "first panic skipped application shutdown"
+    );
     assert_eq!(budget.used(), held);
     assert!(endpoints.retains_source(out_scope.scope(), client.ip()));
 }

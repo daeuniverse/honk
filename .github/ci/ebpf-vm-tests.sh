@@ -54,6 +54,9 @@ case ${HONK_CI_HOST_SELECTION:?} in
   *) exit 2 ;;
 esac
 
+test -x "$HONK_IO_LIB_TEST_BIN"
+test -x "$HONK_IO_ALLOC_TEST_BIN"
+
 uring_test() {
   local bin=$1 name=$2 marker=$3 log="$log_dir/$3.log"
   test "$("$bin" "$name" --exact --list --format terse)" = "$name: test"

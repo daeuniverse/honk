@@ -773,37 +773,46 @@ impl Drop for Runtime {
         if self.finished {
             return;
         }
-        if let Some(tasks) = self.workers.auxiliary.get() {
-            tasks.stop();
-        }
-        self.admission.store(false, Ordering::Release);
-        self.workers.close();
-        *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
-        self.diagnostics.lifecycle(Lifecycle::FailedRetained);
-        let _ = self.gateway.detach_all();
-        for device in &mut self.devices {
-            device.vlan_offload.abandon();
-            device.attachment.take();
-        }
-        if !std::thread::panicking() {
-            fail_local_applications(&mut self.realms);
-            self.endpoints.close();
-            return;
-        }
-        retain_on_failure(
-            (
+        let unwind = std::thread::panicking();
+        let mut custody;
+        let (devices, realms) = if unwind {
+            custody = std::mem::ManuallyDrop::new((
                 std::mem::take(&mut self.devices),
                 std::mem::take(&mut self.realms),
                 std::mem::take(&mut self.secondaries),
                 self._memory.take(),
                 self.endpoints.clone(),
                 Arc::clone(&self.workers),
-            ),
-            |(_, realms, _, _, endpoints, _)| {
-                fail_local_applications(realms);
-                endpoints.close();
-            },
-        );
+            ));
+            let (devices, realms, ..) = &mut *custody;
+            (devices, realms)
+        } else {
+            (&mut self.devices, &mut self.realms)
+        };
+        if let Some(tasks) = self.workers.auxiliary.get() {
+            failure_step(unwind, "stop auxiliary", || tasks.stop());
+        }
+        self.admission.store(false, Ordering::Release);
+        failure_step(unwind, "close workers", || self.workers.close());
+        failure_step(unwind, "withdraw process-name support", || {
+            *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
+        });
+        failure_step(unwind, "publish failed lifecycle", || {
+            self.diagnostics.lifecycle(Lifecycle::FailedRetained)
+        });
+        failure_step(unwind, "detach gateway", || {
+            let _ = self.gateway.detach_all();
+        });
+        for device in devices {
+            failure_step(unwind, "abandon VLAN offload", || {
+                device.vlan_offload.abandon()
+            });
+            failure_step(unwind, "drop device attachment", || {
+                device.attachment.take();
+            });
+        }
+        fail_local_applications(realms, unwind);
+        failure_step(unwind, "close endpoints", || self.endpoints.close());
     }
 }
 
@@ -1362,7 +1371,7 @@ async fn run_capture(
     let close_started = Instant::now();
     if let Err(error) = runtime.close_capture(&backend).await {
         tracing::error!(%error, "XDP capture close failed; retaining runtime and supervisor until process exit");
-        fail_local_applications(&mut runtime.realms);
+        fail_local_applications(&mut runtime.realms, false);
         fold_capture_result(&mut failure, Err(error));
         fold_capture_result(&mut failure, owner.fail_control().await);
         runtime.diagnostics.lifecycle(Lifecycle::FailedRetained);
@@ -1382,7 +1391,7 @@ async fn run_capture(
             Ok(joined) => joined_plane(joined, &mut failure),
             Err(error) => {
                 tracing::error!(%error, "XDP terminal I/O failed; retaining runtime and supervisor until process exit");
-                fail_local_applications(&mut runtime.realms);
+                fail_local_applications(&mut runtime.realms, false);
                 fold_capture_result(&mut failure, Err(error));
                 runtime.diagnostics.lifecycle(Lifecycle::FailedRetained);
                 std::mem::forget((runtime, owner));
@@ -1402,7 +1411,7 @@ async fn run_capture(
     .await
     {
         tracing::error!(%error, "XDP terminal drain failed; retaining owners and UMEM until process exit");
-        fail_local_applications(&mut runtime.realms);
+        fail_local_applications(&mut runtime.realms, false);
         fold_capture_result(&mut failure, Err(error.into()));
         runtime.diagnostics.lifecycle(Lifecycle::FailedRetained);
         fold_capture_result(&mut failure, owner.fail_control().await);
@@ -1417,7 +1426,7 @@ async fn run_capture(
     )
     .await
     {
-        fail_local_applications(&mut runtime.realms);
+        fail_local_applications(&mut runtime.realms, false);
         fold_capture_result(&mut failure, Err(error));
         runtime.diagnostics.lifecycle(Lifecycle::FailedRetained);
         std::mem::forget((runtime, plane));
@@ -1427,7 +1436,7 @@ async fn run_capture(
     runtime.sample_queues();
     let ports_ready = runtime.ports_ready_for_backend_teardown();
     if !ports_ready {
-        fail_local_applications(&mut runtime.realms);
+        fail_local_applications(&mut runtime.realms, false);
         fold_capture_result(
             &mut failure,
             Err(anyhow::anyhow!(

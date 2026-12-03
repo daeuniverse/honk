@@ -75,7 +75,6 @@ impl Owner {
                 entries,
                 epoll: epoll.clone(),
                 tag,
-                masked: false,
                 readable: false,
                 failed: false,
                 drive_status: DriveStatus::Idle,
@@ -159,7 +158,6 @@ pub(in crate::control::udp_endpoint) struct Native {
     entries: Box<[Entry]>,
     epoll: Arc<BudgetedEpollFd>,
     tag: u64,
-    masked: bool,
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
@@ -276,6 +274,7 @@ impl Native {
         now: Instant,
         drive: impl FnOnce(&mut UdpRing<Arc<Socket>, QueuedDatagram>, bool) -> io::Result<bool>,
     ) {
+        let was_masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
         if let Err(error) = self
             .drive_status
             .run(now, || drive(&mut self.io, self.readable))
@@ -283,7 +282,7 @@ impl Native {
             self.fail(error);
         }
         let masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
-        if self.masked != masked {
+        if was_masked != masked {
             let events = if masked { 0 } else { libc::EPOLLIN as u32 };
             if let Err(error) = self
                 .epoll
@@ -291,7 +290,6 @@ impl Native {
             {
                 self.fail(error);
             }
-            self.masked = masked;
         }
         if !masked {
             self.readable = false;

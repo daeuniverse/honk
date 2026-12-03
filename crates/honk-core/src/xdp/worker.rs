@@ -872,16 +872,16 @@ impl Shared {
         Ok(())
     }
 
-    fn close_relays(&self) {
+    fn close_relays(&self, isolate: bool) {
         if let Some(relays) = self.relays.get() {
             for relay in relays {
-                relay.fence.close();
+                failure_step(isolate, "close relay fence", || relay.fence.close());
             }
         }
     }
 
     async fn close_and_join_relays(&self) {
-        self.close_relays();
+        self.close_relays(false);
         if let Some(relays) = self.relays.get() {
             for relay in relays {
                 relay.fence.join_closed().await;
@@ -1000,17 +1000,17 @@ impl Shared {
     }
 
     pub(super) fn begin_close(&self) {
-        self.fence_admission(self.lifecycle.lock());
+        self.fence_admission(self.lifecycle.lock(), false);
     }
 
-    fn fence_admission(&self, state: parking_lot::MutexGuard<'_, LifecycleState>) {
+    fn fence_admission(&self, state: parking_lot::MutexGuard<'_, LifecycleState>, isolate: bool) {
         self.closing.store(true, Ordering::Release);
         self.admission.store(false, Ordering::Release);
         drop(state);
         for slot in &self.slots {
-            slot.wake.wake();
+            failure_step(isolate, "wake fenced worker", || slot.wake.wake());
         }
-        self.close_relays();
+        self.close_relays(isolate);
     }
 
     pub(super) fn close(&self) {
@@ -1018,7 +1018,7 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state);
+        self.fence_admission(state, std::thread::panicking());
     }
 
     pub(super) fn quiesce(&self, deadline: Instant) {
@@ -1028,7 +1028,7 @@ impl Shared {
                 owner.drain = Drain::Until(deadline);
             }
         }
-        self.fence_admission(state);
+        self.fence_admission(state, false);
     }
 
     fn can_kick_outstanding(&self, id: usize) -> bool {
@@ -1089,13 +1089,13 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state);
+        self.fence_admission(state, true);
     }
 
     pub(super) fn reject_startup(&self, error: anyhow::Error) {
         let mut state = self.lifecycle.lock();
         state.startup_error.get_or_insert(error);
-        self.fence_admission(state);
+        self.fence_admission(state, false);
     }
 }
 
@@ -1748,10 +1748,13 @@ impl Worker {
                     )),
                 };
                 if let Some(error) = failure {
-                    retain_on_failure(worker, |worker| {
-                        thread_shared.failed(owner_id, error);
-                        fail_local_applications(&mut worker.realms);
-                    });
+                    retain_on_failure(
+                        worker,
+                        || thread_shared.failed(owner_id, error),
+                        |worker| {
+                            fail_local_applications(&mut worker.realms, true);
+                        },
+                    );
                     futures::executor::block_on(thread_shared.join_relay(owner_id));
                     loop {
                         std::thread::park();
@@ -1786,7 +1789,7 @@ impl Worker {
             let mut lifecycle = self.shared.lifecycle.lock();
             if !lifecycle.owners[self.owner_id].stop {
                 lifecycle.owners[self.owner_id].stop = true;
-                self.shared.fence_admission(lifecycle);
+                self.shared.fence_admission(lifecycle, false);
             }
         }
         poll_fn(|cx| {
@@ -1828,7 +1831,7 @@ impl Worker {
             for owner in &mut state.owners[1..] {
                 owner.stop = true;
             }
-            shared.fence_admission(state);
+            shared.fence_admission(state, false);
         }
         let mut failure = None;
         for worker in threads.iter_mut() {

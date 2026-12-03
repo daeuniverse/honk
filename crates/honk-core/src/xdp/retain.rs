@@ -4,16 +4,31 @@ pub(super) type Retained = OutputOwner;
 
 const _: () = assert!(size_of::<Retained>() <= 128);
 
-pub(super) fn fail_local_applications(realms: &mut [Realm]) {
+pub(super) fn fail_local_applications(realms: &mut [Realm], isolate: bool) {
     for realm in realms {
-        realm.driver.fail_local_applications();
+        failure_step(isolate, "fail local applications", || {
+            realm.driver.fail_local_applications()
+        });
     }
 }
 
-pub(super) fn retain_on_failure<T>(owner: T, notify: impl FnOnce(&mut T)) {
+pub(super) fn retain_on_failure<T>(owner: T, report: impl FnOnce(), notify: impl FnOnce(&mut T)) {
     let mut owner = std::mem::ManuallyDrop::new(owner);
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(&mut owner))).is_err() {
-        tracing::error!("XDP failure notification panicked; retaining original owners");
+    failure_step(true, "report worker failure", report);
+    failure_step(true, "notify retained applications", || notify(&mut owner));
+}
+
+pub(super) fn failure_step(isolate: bool, step: &'static str, notify: impl FnOnce()) {
+    if !isolate {
+        return notify();
+    }
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(notify)) {
+        // Even the destructor of an application-supplied panic payload can unwind.
+        std::mem::forget(payload);
+        tracing::error!(
+            step,
+            "XDP failure notification panicked; retaining original owners"
+        );
     }
 }
 
