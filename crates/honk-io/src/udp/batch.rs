@@ -101,6 +101,8 @@ impl Buffer {
         })
     }
 
+    /// Unlike `segments`, this counts the current extent even for a rejected record;
+    /// `advance` consumes that extent so discards still pay the turn's byte budget.
     pub fn next_len(&self) -> usize {
         (self.end(self.offset) - self.offset) as usize
     }

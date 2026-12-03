@@ -335,6 +335,12 @@ pub(super) fn receive<const N: usize>(
         };
         if size == 0 || m.msg_hdr.msg_namelen as usize != size {
             b.invalid = Some("malformed_udp_peer");
+        }
+        if b.invalid.is_some() {
+            b.peer = ([0; 4], 0).into();
+            if N != 0 {
+                meta[i] = UdpRxMeta::default();
+            }
             continue;
         }
         // SAFETY: recvmmsg initialized an IP sockaddr of the validated family and length.

@@ -143,6 +143,46 @@ fn two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload() {
 }
 
 #[test]
+fn reused_provided_buffer_rejects_truncated_peer_metadata() {
+    let budget = MemoryBudget::new(2 << 20);
+    let Some(mut r) = open(&budget, 2, 1) else {
+        return;
+    };
+    let receiver = |r: &mut Ring, index| {
+        let s = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let addr = s.local_addr().unwrap();
+        (r.register(index, s, true).unwrap(), addr)
+    };
+    let a = receiver(&mut r, 0);
+    let b = receiver(&mut r, 1);
+    r.drive(false).unwrap();
+    for ((h, addr), data) in [(a, &b"ok"[..]), (b, &[0; 2049][..])] {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.send_to(data, addr).unwrap();
+        loop {
+            match next(&mut r) {
+                RingEvent::Received(owner, cell, meta) => {
+                    assert_eq!(owner, h);
+                    if h == a.0 {
+                        assert_eq!(cell.peer(), peer.local_addr().unwrap());
+                        assert_eq!(cell.segments().next(), Some(data));
+                    } else {
+                        assert_eq!(cell.invalid, Some("truncated_udp_datagram"));
+                        assert_eq!(cell.peer(), UdpRxMeta::default().peer);
+                        assert_eq!(meta, UdpRxMeta::default());
+                        assert!(cell.segments().next().is_none());
+                    }
+                    r.recycle(cell);
+                    break;
+                }
+                RingEvent::Ready(_) => (),
+                RingEvent::ReceiveError(_, e) => panic!("unexpected RX: {e}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn epoll_blocked_issuer_wakes_on_async_reply_after_empty_cq() {
     use rustix::event::epoll;
     use std::{fs, thread};

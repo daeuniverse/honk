@@ -144,6 +144,7 @@ impl Pool {
         b.offset = start as u32;
         b.len = b.offset;
         b.stride = None;
+        b.peer = ([0; 4], 0).into();
         b.invalid = decode(
             &b.data,
             c.result.max(0) as usize,
@@ -156,6 +157,7 @@ impl Pool {
             b.peer = m.peer;
             b.stride = m.gro_stride;
         })
+        .inspect_err(|_| m = UdpRxMeta::default())
         .err();
         (b, m)
     }
