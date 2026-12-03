@@ -110,6 +110,7 @@ subtle = "2.6.1"
 
 # Networking
 socket2 = { version = "0.6", features = ["all"] }
+quiche = { git = "https://github.com/Glassyiris/quiche", rev = "e74717c84f12537b2eb1113874bf34a8fc9bc193", default-features = false, features = ["boringssl-boring-crate"] }
 quinn = "0.11"
 quinn-proto = "0.11"
 h3 = "0.0.8"
@@ -202,6 +203,8 @@ opt-level = 3
 [profile.release.package.honk-xsk]
 opt-level = 3
 [profile.release.package.honk-datapath]
+opt-level = 3
+[profile.release.package.quiche]
 opt-level = 3
 [profile.release.package.honk-core]
 opt-level = 2

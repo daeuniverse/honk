@@ -45,6 +45,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 percent-encoding.workspace = true
 # QUIC transport (TUIC / Hysteria2 / Juicity outbounds)
+quiche.workspace = true
 quinn.workspace = true
 quinn-proto.workspace = true
 # HTTP/2 client for the urltest latency probe (urltest.rs)
