@@ -74,3 +74,4 @@ Added
 - Serve the first staged Shadowsocks record in place and move its incomplete tail only after the plaintext drains.
 - Compute the cumulative ACK RTT once per ACK instead of once per eligible TCP segment.
 - Relay authenticated Shadowsocks downlink slices directly to plain standalone TUN and legacy TC clients without a second relay download buffer.
+- Support point-to-point PPP interfaces such as `pppoe0` for XDP Host egress, including rebinding after redial.

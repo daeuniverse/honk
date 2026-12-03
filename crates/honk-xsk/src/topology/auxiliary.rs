@@ -84,16 +84,13 @@ impl AuxLinkInfo {
             .map_err(|_| malformed("invalid Host link kind"))?
             .to_bytes();
         if link.loopback
-            || matches!(
-                link.arphrd,
-                libc::ARPHRD_PPP | libc::ARPHRD_IPGRE | ARPHRD_IP6GRE
-            )
+            || matches!(link.arphrd, libc::ARPHRD_IPGRE | ARPHRD_IP6GRE)
             || matches!(
                 kind,
-                b"ppp" | b"gre" | b"ip6gre" | b"gretap" | b"ip6gretap" | b"erspan" | b"ip6erspan"
+                b"gre" | b"ip6gre" | b"gretap" | b"ip6gretap" | b"erspan" | b"ip6erspan"
             )
         {
-            return Err(unsupported("Host egress cannot use loopback, PPP or GRE"));
+            return Err(unsupported("Host egress cannot use loopback or GRE"));
         }
         let ethernet = matches!(
             kind,
@@ -120,10 +117,20 @@ impl AuxLinkInfo {
             {
                 false
             }
+            libc::ARPHRD_PPP
+                if kind == b"ppp"
+                    && !link.has_hardware_address
+                    && link.flags & libc::IFF_POINTOPOINT as u32 != 0
+                    && link.flags & libc::IFF_BROADCAST as u32 == 0
+                    && !link.foreign_parent
+                    && link.parent == link.index =>
+            {
+                false
+            }
             libc::ARPHRD_ETHER if ethernet && link.mac != [0; 6] && link.mac[0] & 1 == 0 => true,
             _ => {
                 return Err(unsupported(
-                    "Host egress requires Ethernet with a unicast MAC or bare IP ARPHRD_NONE",
+                    "Host egress requires Ethernet with a unicast MAC, bare IP ARPHRD_NONE, or point-to-point PPP",
                 ));
             }
         };

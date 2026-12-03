@@ -1782,7 +1782,7 @@ impl Snapshot {
                             }
                             link.mac.copy_from_slice(value);
                         }
-                        1 if arphrd == libc::ARPHRD_NONE => {
+                        1 if matches!(arphrd, libc::ARPHRD_NONE | libc::ARPHRD_PPP) => {
                             link.has_hardware_address = !value.is_empty();
                         }
                         31 => link.tx_queues = exact_u32(value)?,
@@ -1799,7 +1799,10 @@ impl Snapshot {
                         | libc::IFLA_GRO_MAX_SIZE
                         | IFLA_GSO_IPV4_MAX_SIZE
                         | IFLA_GRO_IPV4_MAX_SIZE
-                            if matches!(arphrd, libc::ARPHRD_NONE | libc::ARPHRD_ETHER) =>
+                            if matches!(
+                                arphrd,
+                                libc::ARPHRD_NONE | libc::ARPHRD_ETHER | libc::ARPHRD_PPP
+                            ) =>
                         {
                             unique_attribute(&mut seen_offload, kind - libc::IFLA_GSO_MAX_SIZE)?;
                             link.big_tcp |= exact_u32(value)? > LEGACY_OFFLOAD_MAX_SIZE;

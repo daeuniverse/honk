@@ -478,6 +478,121 @@ fn host_admission_uses_link_geometry_and_preserves_l3_lan_refusals() {
     }
 }
 
+fn ppp_body(arphrd: u16, kind: &[u8], flags: i32, mtu: u32) -> Vec<u8> {
+    let mut body = link_body(7, mtu, true, arphrd, b"ppp0\0");
+    body[8..12].copy_from_slice(&flags.to_ne_bytes());
+    if !kind.is_empty() {
+        let mut info = Vec::new();
+        attribute(&mut info, 1, kind);
+        attribute(&mut body, 18, &info);
+    }
+    body
+}
+
+const PPP_FLAGS: i32 = libc::IFF_UP | libc::IFF_POINTOPOINT;
+
+fn decoded_link(body: &[u8]) -> Link {
+    let mut snapshot = Snapshot::default();
+    snapshot.push(libc::RTM_NEWLINK, body).unwrap();
+    snapshot.links.pop().unwrap()
+}
+
+#[test]
+fn ppp_host_admits_bare_ip_and_rebinds_on_geometry_changes() {
+    let link = decoded_link(&ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492));
+    let info = AuxLinkInfo::from_host_link(&link).unwrap();
+    assert_eq!(
+        info,
+        AuxLinkInfo {
+            mtu: 1492,
+            ..ACTIVE
+        }
+    );
+    assert_eq!(
+        AuxLinkInfo::from_link(&link).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    for new in [
+        AuxLinkInfo { mtu: 1280, ..info },
+        AuxLinkInfo { up: false, ..info },
+        AuxLinkInfo { ifindex: 8, ..info },
+    ] {
+        assert_eq!(
+            HostLinkChange::compare(info, new, true, false),
+            HostLinkChange::Rebind
+        );
+    }
+}
+
+#[test]
+fn ppp_host_refuses_hardware_addresses() {
+    for address in [[0; 6], [2, 0, 0, 0, 0, 1]] {
+        let mut body = ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492);
+        attribute(&mut body, libc::IFLA_ADDRESS, &address);
+        assert_eq!(
+            AuxLinkInfo::from_host_link(&decoded_link(&body))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn ppp_host_refuses_big_tcp() {
+    for kind in [
+        libc::IFLA_GSO_MAX_SIZE,
+        libc::IFLA_GRO_MAX_SIZE,
+        IFLA_GSO_IPV4_MAX_SIZE,
+        IFLA_GRO_IPV4_MAX_SIZE,
+    ] {
+        let mut body = ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492);
+        attribute(
+            &mut body,
+            kind,
+            &(LEGACY_OFFLOAD_MAX_SIZE + 1).to_ne_bytes(),
+        );
+        assert_eq!(
+            AuxLinkInfo::from_host_link(&decoded_link(&body))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn ppp_host_requires_point_to_point_framing_and_a_local_self_parent() {
+    let ppp = |kind: &[u8], flags, mtu| ppp_body(libc::ARPHRD_PPP, kind, flags, mtu);
+    let refused = |body: &[u8]| AuxLinkInfo::from_host_link(&decoded_link(body)).unwrap_err();
+    for body in [
+        ppp(b"", PPP_FLAGS, 1492),
+        ppp(b"tun\0", PPP_FLAGS, 1492),
+        ppp_body(libc::ARPHRD_NONE, b"ppp\0", PPP_FLAGS, 1492),
+        ppp(b"ppp\0", libc::IFF_UP, 1492),
+        ppp(b"ppp\0", PPP_FLAGS | libc::IFF_BROADCAST, 1492),
+        ppp(b"ppp\0", PPP_FLAGS, 1279),
+        ppp(b"ppp\0", PPP_FLAGS, 65536),
+    ] {
+        assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
+    }
+    for (attr, value) in [(libc::IFLA_LINK, 8u32), (libc::IFLA_LINK_NETNSID, 0)] {
+        let mut body = ppp(b"ppp\0", PPP_FLAGS, 1492);
+        attribute(&mut body, attr, &value.to_ne_bytes());
+        assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
+    }
+    for body in [
+        ppp(b"ppp\0", PPP_FLAGS | libc::IFF_LOOPBACK, 1492),
+        ppp_body(libc::ARPHRD_IPGRE, b"gre\0", PPP_FLAGS, 1492),
+        ppp_body(ARPHRD_IP6GRE, b"ip6gre\0", PPP_FLAGS, 1492),
+    ] {
+        assert_eq!(
+            refused(&body).to_string(),
+            "Host egress cannot use loopback or GRE"
+        );
+    }
+}
+
 #[test]
 fn host_overlap_walks_master_and_vlan_edges_but_never_veth_peers() {
     let mut snapshot = Snapshot::default();

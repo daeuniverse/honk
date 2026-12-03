@@ -349,6 +349,8 @@ Host Endpoint records use a private single-queue TUN for each egress. A new pack
 
 An external link is FD-owned. A return enters the original live interface at ingress, with the checked local MAC on Ethernet. Closing a binding revokes both redirects and its outstanding work before replacement; an unplugged device or reused ifindex cannot acquire an old return. The terminal device guard lives only on the exclusive private TUN until that device disappears. There is no Host XSK, pinned external program, persistent Host receipt or fallback to TC/NFQUEUE. Native firewall, routing, NAT and strict reverse-path checks still decide what injected packets can reach; their presence alone proves neither success nor failure.
 
+On an admitted [point-to-point PPP interface](../reference/global.md#xdp-host-endpoint), TCX sees IP before the PPP driver adds its protocol field. The private TUN keeps the outer MTU and returns bare IP to the original PPP interface at ingress. Its channel's carrier is not part of the visible link graph; it must not overlap physical or auxiliary capture. Redial that replaces the interface or changes its ifindex, administrative state or MTU retires the binding, without migrating TCP. Address-only changes do not retire it.
+
 Closed Host bindings retire in FIFO order. The head removes its gate and device map entries without holding either the capture registry or binding lock. An error keeps the original device pair and its budget; that realm cannot rebind until its rows have been swept.
 
 ### Physical capture and smoke

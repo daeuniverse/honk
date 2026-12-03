@@ -502,3 +502,7 @@ IP6GRE 如果只有單播 remote、沒有明確的 local 位址，可能不帶 `
 XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 TC。舊的 `direct: core`、`firewall` 及 `nat` 會被拒絕，不會自動改用端點或忽略安全規則。重新匯入舊版產生的結構化設定前，請移除空的 `nat` 和 `firewall: null`。詳見[遷移說明](../../migration/zh/xdp-core.md)。
 
 `datapath.workers` 僅適用於 XDP，可設為 `1`（預設）、`2`、`3` 或 `4`，變更有效值須重新啟動。設定 `W > 1` 時，至少一個實體成員須有 `W` 個雙向佇列，繼承的 CPU 親和性集合也須包含至少 `W` 個 CPU。不同成員的佇列不可相加；Host 與 `l3_lan` 不提供實體佇列。每個工作執行緒持有自己的佇列和堆疊分片；執行緒 0 協調 Host 擷取。所有執行緒共用記憶體、連線上限與一份可選的 Busy 配額，校準涵蓋各執行緒的佇列與 CPU。
+
+### XDP Host 的 PPP 出口
+
+`pppoe0` 等 PPP 出口必須為 `ARPHRD_PPP`、kind `ppp`，設有 `POINTOPOINT` 而未設 `BROADCAST`，沒有硬體位址或獨立的父介面，MTU 為 1280–65535，且未啟用 BIG TCP。RTNL 不會揭露 PPP 通道的承載裝置：不得將底層實體介面、其 VLAN 或主介面同時納入實體或輔助擷取。刪除並重建介面，或變更 ifindex、管理狀態、MTU，會觸發重新繫結；只更換 IP 位址則不會。既有 TCP 連線不會移轉至新繫結。
