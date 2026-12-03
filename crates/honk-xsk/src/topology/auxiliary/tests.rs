@@ -498,6 +498,81 @@ fn decoded_link(body: &[u8]) -> Link {
 }
 
 #[test]
+fn rawip_host_address_does_not_choose_the_return_header() {
+    for address in [
+        None,
+        Some(&[][..]),
+        Some(&[2, 1, 2, 3, 4, 5]),
+        Some(&[0; 4]),
+        Some(&[0; 8]),
+    ] {
+        let mut body = ppp_body(
+            ARPHRD_RAWIP,
+            b"tun\0",
+            libc::IFF_UP | libc::IFF_BROADCAST,
+            1500,
+        );
+        if let Some(address) = address {
+            attribute(&mut body, libc::IFLA_ADDRESS, address);
+        }
+        let link = decoded_link(&body);
+        assert!(AuxLinkInfo::from_link(&link).is_err());
+        let result = AuxLinkInfo::from_host_link(&link);
+        if matches!(address.map(<[u8]>::len), None | Some(0 | 6)) {
+            let info = result.unwrap();
+            assert_eq!((info.is_l2, info.local_mac), (false, [0; 6]));
+            assert_eq!(HostLower::from(&link).framing(), HostFraming::RawIpProbe);
+        } else {
+            assert!(result.is_err(), "RAWIP address {address:?}");
+        }
+    }
+}
+
+#[test]
+fn rawip_host_rejects_big_tcp_and_invalid_geometry() {
+    for kind in [
+        libc::IFLA_GSO_MAX_SIZE,
+        libc::IFLA_GRO_MAX_SIZE,
+        IFLA_GSO_IPV4_MAX_SIZE,
+        IFLA_GRO_IPV4_MAX_SIZE,
+    ] {
+        let mut body = link_body(7, 1500, true, ARPHRD_RAWIP, b"raw0\0");
+        attribute(&mut body, kind, &65_537u32.to_ne_bytes());
+        assert!(
+            AuxLinkInfo::from_host_link(&decoded_link(&body)).is_err(),
+            "BIG TCP {kind}"
+        );
+    }
+    for (flags, mtu) in [
+        (PPP_FLAGS, 1279),
+        (PPP_FLAGS, 65536),
+        (libc::IFF_UP | libc::IFF_LOOPBACK, 1500),
+    ] {
+        let link = decoded_link(&ppp_body(ARPHRD_RAWIP, b"tun\0", flags, mtu));
+        assert!(AuxLinkInfo::from_host_link(&link).is_err());
+    }
+    let mut body = link_body(7, 1500, true, ARPHRD_RAWIP, b"raw0\0");
+    attribute(&mut body, libc::IFLA_LINK, &8u32.to_ne_bytes());
+    let mut snapshot = Snapshot::default();
+    snapshot.push(libc::RTM_NEWLINK, &body).unwrap();
+    assert!(snapshot.check_host_overlap(7, &[]).is_err());
+    snapshot
+        .push(
+            libc::RTM_NEWLINK,
+            &link_body(8, 1500, true, libc::ARPHRD_ETHER, b"lan0\0"),
+        )
+        .unwrap();
+    assert!(
+        snapshot
+            .check_host_overlap(7, &[interface_name(b"lan0").unwrap()])
+            .is_err()
+    );
+    snapshot.check_host_overlap(7, &[]).unwrap();
+    attribute(&mut body, libc::IFLA_LINK_NETNSID, &0u32.to_ne_bytes());
+    assert!(AuxLinkInfo::from_host_link(&decoded_link(&body)).is_err());
+}
+
+#[test]
 fn ppp_host_admits_bare_ip_and_rebinds_on_geometry_changes() {
     let link = decoded_link(&ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492));
     let info = AuxLinkInfo::from_host_link(&link).unwrap();

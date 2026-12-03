@@ -1,4 +1,5 @@
 use super::*;
+use crate::topology::HostFraming;
 use aya_obj::generated::bpf_func_id;
 use honk_ebpf_common::host::{HOST_SK_DIRECT, HOST_SK_ENDPOINT, HostSkDecision, HostSkIdentity};
 use honk_ebpf_common::xdp_gateway::{HOLD_MANAGED, HOLD_NATIVE, HostFlowMeta, HostFlowOwner};
@@ -186,6 +187,79 @@ fn transport(b: &mut GatewayBuilder, maps: &GatewayMaps, pass: Target, local: Ta
     b.bind(remote);
 }
 
+pub(super) fn frame_header(
+    b: &mut GatewayBuilder,
+    framing: HostFraming,
+    headers: (i16, i16),
+    hook: auxiliary::Ingress,
+    next: Target,
+    stale: Target,
+    bad: Target,
+) {
+    b.load(LDX_H, 1, 0, headers.0);
+    if framing == HostFraming::Ethernet {
+        b.add(1, 14);
+    }
+    b.load(LDX_H, 2, 0, headers.1);
+    if framing == HostFraming::RawIpProbe {
+        let measured = b.target();
+        b.imm(8, 0);
+        b.jump(JEQ_X, 1, 2, 0, measured);
+        b.add(1, 14);
+        b.jump(JNE_X, 1, 2, 0, next);
+        b.imm(8, 14);
+        b.bind(measured);
+    } else {
+        b.jump(JNE_X, 1, 2, 0, next);
+    }
+    hook.prologue(b, next, stale);
+    if framing == HostFraming::BareIp {
+        return;
+    }
+    b.load(LDX_W, 0, 9, 20); // __sk_buff.vlan_present includes VID 0.
+    b.jump(JNE_K, 0, 0, 0, next);
+    let parsed = b.target();
+    if framing == HostFraming::RawIpProbe {
+        b.jump(JEQ_K, 8, 0, 0, parsed);
+    }
+    b.imm(0, 0);
+    b.rebase_cursor(bad);
+    if framing == HostFraming::RawIpProbe {
+        b.mov(0, 6);
+        b.add(0, 14);
+        b.jump(JGT_X, 0, 7, 0, next);
+    } else {
+        b.bound(14, bad);
+    }
+    b.load(LDX_H, 5, 6, 12);
+    b.emit(BE16, 5, 0, 0, 16);
+    b.load(LDX_W, 0, 9, 16);
+    b.emit(BE16, 0, 0, 0, 16);
+    b.jump(JNE_X, 0, 5, 0, next);
+    b.word(L2_LEN, 14);
+    b.bind(parsed);
+}
+
+pub(super) fn check_record_length(b: &mut GatewayBuilder, framing: HostFraming, capacity: Target) {
+    b.load(LDX_W, 0, 9, 0);
+    if framing == HostFraming::RawIpProbe {
+        b.load(LDX_W, 1, 10, L2_LEN);
+        b.jump(JLT_X, 0, 1, 0, capacity);
+        b.emit(SUB_X, 0, 1, 0, 0);
+    }
+    b.jump(
+        JGT_K,
+        0,
+        0,
+        if framing == HostFraming::Ethernet {
+            65_550
+        } else {
+            65_536
+        },
+        capacity,
+    );
+}
+
 pub(in crate::bpf::general) fn build(
     pair: &crate::AuxDevicePair,
     realm: u32,
@@ -232,26 +306,15 @@ pub(in crate::bpf::general) fn build(
     b.emit(CALL, 0, 2, 0, host.ct.cast);
     b.load(LDX_B, 1, 0, host.ct.encapsulation.0);
     b.jump(JSET_K, 1, 0, host.ct.encapsulation.1, next);
-    b.load(LDX_H, 1, 0, host.ct.mac_header);
-    if host.is_l2 {
-        b.add(1, 14);
-    }
-    b.load(LDX_H, 2, 0, host.ct.network_header);
-    b.jump(JNE_X, 1, 2, 0, next);
-    hook.prologue(&mut b, next, stale);
-    if host.is_l2 {
-        b.load(LDX_W, 0, 9, 20);
-        b.jump(JNE_K, 0, 0, 0, next);
-        b.imm(0, 0);
-        b.rebase_cursor(bad);
-        b.bound(14, bad);
-        b.load(LDX_H, 5, 6, 12);
-        b.emit(BE16, 5, 0, 0, 16);
-        b.load(LDX_W, 0, 9, 16);
-        b.emit(BE16, 0, 0, 0, 16);
-        b.jump(JNE_X, 0, 5, 0, next);
-        b.word(L2_LEN, 14);
-    }
+    frame_header(
+        &mut b,
+        host.framing,
+        (host.ct.mac_header, host.ct.network_header),
+        hook,
+        next,
+        stale,
+        bad,
+    );
     b.jump(JEQ_K, 5, 0, 0x0800, ipv4);
     b.jump(JNE_K, 5, 0, 0x86dd, next);
     b.goto(ipv6);
@@ -326,14 +389,7 @@ pub(in crate::bpf::general) fn build(
     let within_capacity = b.target();
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_ENDPOINT, within_capacity);
-    b.load(LDX_W, 0, 9, 0); // __sk_buff.len includes the Ethernet header before redirect.
-    b.jump(
-        JGT_K,
-        0,
-        0,
-        65_536 + if host.is_l2 { 14 } else { 0 },
-        queue_capacity,
-    );
+    check_record_length(&mut b, host.framing, queue_capacity);
     b.mov(1, 9);
     b.emit(CALL, 0, 2, 0, host.ct.cast);
     b.load(LDX_W, 1, 0, host.ct.skb_truesize);

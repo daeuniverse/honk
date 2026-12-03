@@ -26,7 +26,7 @@ use honk_xsk::{
     GatewayMaps, GeneralCapture, OwnedXdpLink, Programs, SkbConntrackKfuncs,
 };
 #[cfg(feature = "packet-ebpf")]
-use honk_xsk::{HostConntrack, HostGatewayLoad, topology::AuxLinkInfo};
+use honk_xsk::{HostConntrack, HostGatewayLoad, topology::HostFraming};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use std::{
     io,
@@ -78,7 +78,7 @@ enum AuxDirection {
     HostEgress {
         stamp: u64,
         binding: u64,
-        is_l2: bool,
+        framing: HostFraming,
     },
 }
 
@@ -850,7 +850,9 @@ impl GatewayPublisher {
                 lan_ct.ok_or_else(lost_capture)?,
             )?,
             #[cfg(feature = "packet-ebpf")]
-            AuxDirection::HostEgress { binding, is_l2, .. } => {
+            AuxDirection::HostEgress {
+                binding, framing, ..
+            } => {
                 let host = self.host.as_ref().ok_or_else(lost_capture)?;
                 let bytecode = generation
                     .policy
@@ -868,7 +870,7 @@ impl GatewayPublisher {
                     },
                     HostGatewayLoad {
                         binding,
-                        is_l2,
+                        framing,
                         bypass_mark: host.bypass_mark,
                         honk_pid: host.identity.self_pid(),
                         identity: host.identity.identity_fd(),
@@ -912,16 +914,17 @@ impl GatewayPublisher {
         scope: ScopeId,
         stamp: u64,
         binding: u64,
-        outer: AuxLinkInfo,
+        outer: u32,
+        framing: HostFraming,
         pair: Arc<AuxDevicePair>,
         broadcasts: &[Ipv4Addr],
     ) -> io::Result<()> {
         let direction = AuxDirection::HostEgress {
             stamp,
             binding,
-            is_l2: outer.is_l2,
+            framing,
         };
-        self.bind_member(realm, scope, direction, outer.ifindex, pair, broadcasts)
+        self.bind_member(realm, scope, direction, outer, pair, broadcasts)
     }
 
     fn bind_member(
@@ -1468,7 +1471,7 @@ mod tests {
         let egress = AuxDirection::HostEgress {
             stamp: 2,
             binding: 1,
-            is_l2: true,
+            framing: HostFraming::Ethernet,
         };
 
         assert!(egress.matches_dns_scope(first, 2, &bindings));

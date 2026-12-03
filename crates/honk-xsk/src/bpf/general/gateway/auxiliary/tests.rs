@@ -324,6 +324,72 @@ fn host_ipv4_length_excludes_ethernet_and_link_local_precedes_fragments() {
 }
 
 #[test]
+fn rawip_header_is_checked_before_the_measured_offset_is_committed() {
+    let mut b = builder();
+    let hook = b.auxiliary.unwrap();
+    let next = b.target();
+    let stale = b.target();
+    let bad = b.target();
+    super::super::host::frame_header(
+        &mut b,
+        crate::topology::HostFraming::RawIpProbe,
+        (10, 12),
+        hook,
+        next,
+        stale,
+        bad,
+    );
+    let p = &b.program.insns;
+    let at = |code, regs, off, imm| {
+        p.iter()
+            .position(|i| (i.code, i.regs, i.off, i.imm) == (code, regs, off, imm))
+            .unwrap()
+    };
+    let zero = at(ST_W, 10, L2_LEN, 0);
+    let vlan = at(LDX_W, 0x90, 20, 0);
+    let ethertype = at(LDX_H, 0x65, 12, 0);
+    let measured = at(ST_W, 10, L2_LEN, 14);
+    assert!(zero < vlan && vlan < ethertype && ethertype < measured);
+    for at in [vlan + 1, at(JNE_X, 0x50, 0, 0)] {
+        assert!(
+            b.jumps
+                .iter()
+                .any(|(pc, target)| *pc == at && target.0 == next.0)
+        );
+    }
+}
+
+#[test]
+fn rawip_capacity_counts_exactly_the_measured_ip_bytes() {
+    for (l2, length, fits) in [
+        (0, 65_536, true),
+        (0, 65_537, false),
+        (14, 65_550, true),
+        (14, 65_551, false),
+        (14, 13, false),
+    ] {
+        let mut b = builder();
+        let capacity = b.target();
+        b.word(L2_LEN, l2);
+        super::super::host::check_record_length(
+            &mut b,
+            crate::topology::HostFraming::RawIpProbe,
+            capacity,
+        );
+        b.imm(0, 1);
+        b.emit(EXIT, 0, 0, 0, 0);
+        b.bind(capacity);
+        b.imm(0, 0);
+        b.emit(EXIT, 0, 0, 0, 0);
+        assert_eq!(
+            run(&b, &vec![0; length], 0, false, 0).0 != 0,
+            fits,
+            "{l2}/{length}"
+        );
+    }
+}
+
+#[test]
 fn host_broadcast_change_reaches_existing_program_before_fragment_lookup() {
     let program = emit_ipv4_frame(&[], VERDICT_ENDPOINT, true, 0);
     let destination = [192, 0, 2, 63];

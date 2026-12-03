@@ -15,8 +15,9 @@ use honk_netstack::{MemoryBudget, MemoryReservation};
 use crate::bpf::{attributes, raw_attributes, wait_netlink};
 
 mod auxiliary;
-pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostLinkChange};
+pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostFraming, HostLinkChange};
 
+const ARPHRD_RAWIP: u16 = 519;
 const IFLA_GSO_IPV4_MAX_SIZE: u16 = 63;
 const IFLA_GRO_IPV4_MAX_SIZE: u16 = 64;
 const LEGACY_OFFLOAD_MAX_SIZE: u32 = 65_536;
@@ -1501,6 +1502,7 @@ struct Link {
     tun_disabled_queues: Option<u32>,
     big_tcp: bool,
     has_hardware_address: bool,
+    address_len: u16,
 }
 
 impl Link {
@@ -1761,6 +1763,7 @@ impl Snapshot {
                     tun_disabled_queues: None,
                     big_tcp: false,
                     has_hardware_address: false,
+                    address_len: 0,
                 };
                 let mut parent = index;
                 let mut seen = 0;
@@ -1785,6 +1788,7 @@ impl Snapshot {
                         1 if matches!(arphrd, libc::ARPHRD_NONE | libc::ARPHRD_PPP) => {
                             link.has_hardware_address = !value.is_empty();
                         }
+                        1 if arphrd == ARPHRD_RAWIP => link.address_len = value.len() as u16,
                         31 => link.tx_queues = exact_u32(value)?,
                         32 => link.rx_queues = exact_u32(value)?,
                         3 => link.name = Some(netlink_name(value)?),
@@ -1801,7 +1805,10 @@ impl Snapshot {
                         | IFLA_GRO_IPV4_MAX_SIZE
                             if matches!(
                                 arphrd,
-                                libc::ARPHRD_NONE | libc::ARPHRD_ETHER | libc::ARPHRD_PPP
+                                libc::ARPHRD_NONE
+                                    | libc::ARPHRD_ETHER
+                                    | libc::ARPHRD_PPP
+                                    | ARPHRD_RAWIP
                             ) =>
                         {
                             unique_attribute(&mut seen_offload, kind - libc::IFLA_GSO_MAX_SIZE)?;

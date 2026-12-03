@@ -18,9 +18,17 @@ const ARPHRD_IP6GRE: u16 = 823;
 type InterfaceName = [u8; 16];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFraming {
+    Ethernet,
+    BareIp,
+    RawIpProbe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuxLinkInfo {
     pub ifindex: u32,
     pub mtu: u32,
+    /// Ethernet output geometry, not the header length of a Host egress skb.
     pub is_l2: bool,
     pub local_mac: [u8; 6],
     pub up: bool,
@@ -127,10 +135,17 @@ impl AuxLinkInfo {
             {
                 false
             }
+            ARPHRD_RAWIP
+                if matches!(link.address_len, 0 | 6)
+                    && !link.foreign_parent
+                    && link.parent != 0 =>
+            {
+                false
+            }
             libc::ARPHRD_ETHER if ethernet && link.mac != [0; 6] && link.mac[0] & 1 == 0 => true,
             _ => {
                 return Err(unsupported(
-                    "Host egress requires Ethernet with a unicast MAC, bare IP ARPHRD_NONE, or point-to-point PPP",
+                    "unsupported Host egress link type, address or lower device",
                 ));
             }
         };
@@ -249,6 +264,7 @@ struct ObservedAuxLink {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HostLower {
+    arphrd: u16,
     parent: u32,
     foreign_parent: bool,
     master: u32,
@@ -259,11 +275,22 @@ struct HostLower {
 impl From<&Link> for HostLower {
     fn from(link: &Link) -> Self {
         Self {
+            arphrd: link.arphrd,
             parent: link.parent,
             foreign_parent: link.foreign_parent,
             master: link.master,
             kind: link.kind,
             vlan: link.vlan,
+        }
+    }
+}
+
+impl HostLower {
+    fn framing(&self) -> HostFraming {
+        match self.arphrd {
+            libc::ARPHRD_ETHER => HostFraming::Ethernet,
+            ARPHRD_RAWIP => HostFraming::RawIpProbe,
+            _ => HostFraming::BareIp,
         }
     }
 }
@@ -340,6 +367,18 @@ impl AuxLinkWatch {
             ));
         }
         self.read_outer(name, true)
+    }
+
+    /// Framing of the last admitted Host incarnation; an absent or refused link has no authority.
+    pub fn host_framing(&self) -> io::Result<HostFraming> {
+        let state = self.state.lock().map_err(watch_poisoned)?;
+        state
+            .observed
+            .host_lower
+            .as_ref()
+            .filter(|_| state.refused_selector.is_none())
+            .map(HostLower::framing)
+            .ok_or_else(|| unsupported("no admitted Host framing"))
     }
 
     pub(crate) fn verify_host_outer(&self, name: &str, expected: AuxLinkInfo) -> io::Result<bool> {
@@ -673,6 +712,16 @@ fn watch_poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
     io::Error::other("auxiliary topology watch is poisoned")
 }
 
+impl Link {
+    fn host_carrier(&self) -> Option<u32> {
+        (self.arphrd == ARPHRD_RAWIP
+            && !self.foreign_parent
+            && self.parent != 0
+            && self.parent != self.index)
+            .then_some(self.parent)
+    }
+}
+
 impl Snapshot {
     fn aux_link(&self, name: InterfaceName) -> io::Result<Option<&Link>> {
         let mut named = self.links.iter().filter(|link| link.name == Some(name));
@@ -686,6 +735,16 @@ impl Snapshot {
     }
 
     fn check_host_overlap(&self, host: u32, captures: &[InterfaceName]) -> io::Result<()> {
+        let outer = self
+            .links
+            .iter()
+            .find(|link| link.index == host)
+            .ok_or_else(|| unsupported("missing Host link"))?;
+        if let Some(lower) = outer.host_carrier()
+            && !self.links.iter().any(|link| link.index == lower)
+        {
+            return Err(unsupported("Host egress lower device is absent"));
+        }
         if captures.is_empty() {
             return Ok(());
         }
@@ -703,6 +762,9 @@ impl Snapshot {
             }
             if link.master != 0 {
                 lowers.entry(link.master).or_default().push(link.index);
+            }
+            if let Some(lower) = link.host_carrier() {
+                lowers.entry(link.index).or_default().push(lower);
             }
             if link.kind.is_some_and(|k| lower_kinds.contains(&k))
                 && !link.foreign_parent

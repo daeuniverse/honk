@@ -4,7 +4,7 @@ use honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY;
 
 pub struct HostGatewayLoad<'a> {
     pub binding: u64,
-    pub is_l2: bool,
+    pub framing: crate::topology::HostFraming,
     pub bypass_mark: u32,
     pub honk_pid: Option<u32>,
     pub identity: BorrowedFd<'a>,
