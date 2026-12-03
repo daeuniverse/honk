@@ -186,10 +186,9 @@ pub struct ReadyPoolMetrics {
 }
 
 fn is_tcp_fd_healthy(fd: BorrowedFd<'_>, allow_unread_bytes: bool) -> bool {
-    // nix 0.31 omits `POLLRDHUP` from `PollFlags`, so `PollFd::revents()`
-    // returns `None` when it is set; checking `poll(...) > 0` directly catches
-    // `POLLRDHUP`, unconditional `POLLHUP | POLLERR | POLLNVAL`, and `POLLIN`
-    // when bare.
+    // nix 0.31 omits `POLLRDHUP` from `PollFlags`, so `PollFd::revents()` returns
+    // `None` when it is set; checking `poll(...) > 0` catches `POLLRDHUP`,
+    // unconditional `POLLHUP | POLLERR | POLLNVAL`, and `POLLIN` when bare.
     let rdhup = nix::poll::PollFlags::from_bits_retain(libc::POLLRDHUP);
     let events = if allow_unread_bytes {
         rdhup
@@ -645,22 +644,13 @@ impl ConnectionPool {
         }
     }
 
-    /// Liveness probe for Ready streams: single non-blocking `poll(POLLRDHUP)`
-    /// on the underlying TCP fd (which also reports `POLLHUP | POLLERR | POLLNVAL`).
+    /// Probes the underlying TCP fd with `poll(POLLRDHUP)` instead of
+    /// `MSG_PEEK`: TLS 1.3 servers often send post-handshake `NewSessionTicket`
+    /// and `close_notify` records ahead of TCP FIN, so unread ciphertext would
+    /// mask `CLOSE-WAIT` from `MSG_PEEK`.
     ///
-    /// Why `POLLRDHUP` instead of `MSG_PEEK`: on TLS 1.3 streams, a server
-    /// commonly sends post-handshake `NewSessionTicket` records (and later a
-    /// `close_notify` alert) before closing the socket with FIN. Those unread
-    /// ciphertext bytes sit ahead of the FIN in the kernel receive buffer, so
-    /// `MSG_PEEK` returns `Ok(1)` even after the socket enters `CLOSE_WAIT`.
-    /// `poll(POLLRDHUP)` reports peer half-close and socket errors immediately
-    /// regardless of queued receive bytes, without consuming them.
-    ///
-    /// Limitation: this probes the SOCKET, not any userspace TLS buffer.
-    /// Pooled Ready streams are deposited straight out of `dial()` before any
-    /// application read, so their TLS read buffer is empty by construction and
-    /// fd-level probing is accurate. Never deposit a stream that has already
-    /// been read from.
+    /// Invariant: probes the socket, not any userspace TLS buffer; Ready
+    /// streams must be deposited straight out of `dial()` before any read.
     fn is_ready_stream_alive(stream: &ProxyStream) -> bool {
         stream
             .borrowed_fd()
@@ -2141,8 +2131,7 @@ mod tests {
                 let mut header = [0u8; 68];
                 tls.read_exact(&mut header).await.unwrap();
                 let _ = close_rx.await;
-                // Orderly TLS shutdown sends close_notify + TCP FIN while the
-                // client has never read from the pooled stream.
+                // Queues close_notify ahead of FIN while the client never reads.
                 let _ = tls.shutdown().await;
             });
 
@@ -2171,7 +2160,6 @@ mod tests {
             let key = ConnectionPool::ready_key(1, node.id, target, None);
             pool.deposit_ready(1, &key, stream).await;
 
-            // Server closes the idle tunnel after handshake.
             let _ = close_tx.send(());
             server.await.unwrap();
 
@@ -2187,7 +2175,6 @@ mod tests {
                 "unread TLS ciphertext must still sit ahead of FIN before eviction"
             );
 
-            // Wait for the FIN to land and confirm the pool evicts it.
             let mut evicted = false;
             for _ in 0..100 {
                 if pool.prune_expired().await > 0 {

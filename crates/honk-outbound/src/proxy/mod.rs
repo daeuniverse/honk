@@ -205,11 +205,8 @@ impl ProxyStream {
         }
     }
 
-    /// Borrowed file descriptor of the underlying TCP socket, if reachable.
-    ///
-    /// Unwraps the physical transport wrappers produced by `maybe_tls_wrap`
-    /// (`ObservedTcp`, `tokio_boring::SslStream`, and `BatchRead`) so callers
-    /// can probe the underlying socket with safe `AsFd`/`BorrowedFd` APIs.
+    /// Borrowed file descriptor of the underlying TCP socket, if directly reachable.
+    /// Returns `None` for non-TCP carriers; callers must treat `None` conservatively.
     pub fn borrowed_fd(&self) -> Option<std::os::unix::io::BorrowedFd<'_>> {
         use std::os::unix::io::AsFd;
         // Vtable dispatch required — see into_tcp_stream.

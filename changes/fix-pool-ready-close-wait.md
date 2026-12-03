@@ -1,3 +1,3 @@
 Fixed
 
-- Ready TCP pool liveness probing now inspects TLS/batched `ObservedTcp` carriers and checks `SO_ERROR` plus `poll(POLLRDHUP)` before handing out pooled streams, preventing `CLOSE-WAIT` TLS 1.3 tunnels with queued post-handshake records from causing immediate client TLS EOF/ECONNRESET.
+- Ready-pool liveness checks now detect idle peer-closed TLS tunnels (such as TLS 1.3 Trojan connections left in `CLOSE-WAIT` behind unread post-handshake records) before reuse, preventing immediate connection resets on checkout.
