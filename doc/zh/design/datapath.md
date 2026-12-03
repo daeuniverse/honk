@@ -294,9 +294,9 @@ Host TCX egress 位于原路由选择与 POSTROUTING 之后。转发包和恰好
 
 外口 TCX link 由 FD 持有；回复从原活动出口 ingress 注入，以太网使用核验后的本机 MAC。重绑先撤回双向重定向并排空原工作；接口下线或 ifindex 复用不能接收旧回复。终态保护只随自建私有 TUN 存在，不创建 Host XSK、持久外口 pin 或 Host 收据，也不回退到 TC/NFQUEUE。内核防火墙、路由、NAT 与严格反向路径检查仍决定是否交付，不能仅凭它们存在就声称回包成功或失败。
 
-在符合[准入条件的点对点 PPP 接口](../reference/global.md#xdp-host-endpoint)上，TCX 看到的是 PPP 驱动添加协议字段之前的 IP 包。私有 TUN 沿用外口 MTU，将裸 IP 回注原 PPP 接口的 ingress。链路图不包含 PPP 通道的承载设备，因此承载口不得与物理或辅助捕获重叠。重拨若重建接口或改变 ifindex、管理状态、MTU，旧绑定即退役，TCP 连接不迁移；仅更换地址不退役。
+在[点对点 PPP 出口](../reference/global.md#xdp-host-endpoint)上，TCX 看到的是驱动添加 PPP 协议字段前的 IP 包。私有 TUN 沿用外口 MTU。RTNL 不暴露 PPP 通道的承载设备，须由操作员将其排除在捕获范围之外。重拨若替换绑定，旧流随之退役，不会迁移。
 
-RAWIP 的发送头按 skb 实测，不从链路地址推断。偏移为 14 时仅接受无 VLAN 标签且 EtherType 与 IP 协议相符的以太网头。私有 TUN 收到 IP 包，并将裸 IP 回注 RAWIP 或固定点对点隧道。即使 ifindex 不变，更换隧道承载口、端点或模式也会退役旧绑定。本机 IP 回注不证明回复经过隧道。
+在 RAWIP 上，TCX 逐包测量网络头偏移，验证 EtherType 后才剥除 14 字节头。回复以裸 IP 回注原 PPP、RAWIP 或固定隧道接口；本机回注不代表回复曾穿越隧道。即使 ifindex 不变，更换隧道承载口、端点或模式也会使旧绑定退役。
 
 已关闭的 Host 绑定依次退役。队首删除自己的 gate 和设备映射时，不占捕获注册表或绑定锁。删除失败会保留原设备对及其预算；该出口的旧归属清理完毕前不得重绑。
 

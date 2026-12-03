@@ -52,6 +52,70 @@ fn primary_queue_fault_preserves_rx_prefix_and_concurrent_packet_failure() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn closing_cq_fault_identifies_its_queue_without_kicking_or_acknowledging() {
+    let cq_fault = |worker, dev, ifindex, qid| {
+        drain_queue_tx(
+            worker,
+            dev,
+            ifindex,
+            qid,
+            Err(io::Error::from_raw_os_error(libc::EIO)),
+            (5, 2),
+            || panic!("kick after invalid CQ"),
+        )
+        .map(|(_, pending)| pending)
+    };
+    let start = tokio::time::Instant::now().into_std();
+    let deadline = start + DETACH_BUDGET;
+    let primary = || cq_fault(0, "lan-a", 19, 6);
+    let mut warned = false;
+    for error in [
+        drain_before_detach(deadline, primary, std::future::ready(Ok(())))
+            .await
+            .unwrap()
+            .unwrap_err(),
+        drain_transmit(primary, start, &mut warned)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            "XDP CQ worker=0 dev=lan-a ifindex=19 qid=6"
+        );
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EIO)
+        );
+    }
+    let (workers, _inboxes) = worker::Shared::new(
+        2,
+        128,
+        2,
+        &MemoryBudget::new(32 << 20),
+        Arc::new(true.into()),
+    )
+    .unwrap();
+    workers.quiesce(deadline);
+    workers.failed(1, cq_fault(1, "wan-b", 23, 7).unwrap_err());
+    let error = drain_before_detach(
+        deadline,
+        || Ok(false),
+        poll_fn(|cx| workers.poll_quiesced(cx)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "XDP CQ worker=1 dev=wan-b ifindex=23 qid=7: {}",
+            io::Error::from_raw_os_error(libc::EIO)
+        )
+    );
+    assert_eq!(workers.unquiesced_workers(), [1]);
+}
+
 #[test]
 fn bond_realm_workers_fit_every_member() {
     assert_eq!(realm_worker_count(2, [1, 2].into_iter()), 1);

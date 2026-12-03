@@ -478,7 +478,7 @@ fn host_admission_uses_link_geometry_and_preserves_l3_lan_refusals() {
     }
 }
 
-fn ppp_body(arphrd: u16, kind: &[u8], flags: i32, mtu: u32) -> Vec<u8> {
+fn host_link_body(arphrd: u16, kind: &[u8], flags: i32, mtu: u32) -> Vec<u8> {
     let mut body = link_body(7, mtu, true, arphrd, b"ppp0\0");
     body[8..12].copy_from_slice(&flags.to_ne_bytes());
     if !kind.is_empty() {
@@ -489,7 +489,7 @@ fn ppp_body(arphrd: u16, kind: &[u8], flags: i32, mtu: u32) -> Vec<u8> {
     body
 }
 
-const PPP_FLAGS: i32 = libc::IFF_UP | libc::IFF_POINTOPOINT;
+const P2P_UP_FLAGS: i32 = libc::IFF_UP | libc::IFF_POINTOPOINT;
 
 fn decoded_link(body: &[u8]) -> Link {
     let mut snapshot = Snapshot::default();
@@ -506,7 +506,7 @@ fn rawip_host_address_does_not_choose_the_return_header() {
         Some(&[0; 4]),
         Some(&[0; 8]),
     ] {
-        let mut body = ppp_body(
+        let mut body = host_link_body(
             ARPHRD_RAWIP,
             b"tun\0",
             libc::IFF_UP | libc::IFF_BROADCAST,
@@ -547,11 +547,11 @@ fn rawip_host_rejects_big_tcp_and_invalid_geometry() {
         );
     }
     for (flags, mtu) in [
-        (PPP_FLAGS, 1279),
-        (PPP_FLAGS, 65536),
+        (P2P_UP_FLAGS, 1279),
+        (P2P_UP_FLAGS, 65536),
         (libc::IFF_UP | libc::IFF_LOOPBACK, 1500),
     ] {
-        let link = decoded_link(&ppp_body(ARPHRD_RAWIP, b"tun\0", flags, mtu));
+        let link = decoded_link(&host_link_body(ARPHRD_RAWIP, b"tun\0", flags, mtu));
         assert!(AuxLinkInfo::from_host_link(&link).is_err());
     }
     let mut body = link_body(7, 1500, true, ARPHRD_RAWIP, b"raw0\0");
@@ -577,7 +577,12 @@ fn rawip_host_rejects_big_tcp_and_invalid_geometry() {
 
 #[test]
 fn ppp_host_admits_bare_ip_and_rebinds_on_geometry_changes() {
-    let link = decoded_link(&ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492));
+    let link = decoded_link(&host_link_body(
+        libc::ARPHRD_PPP,
+        b"ppp\0",
+        P2P_UP_FLAGS,
+        1492,
+    ));
     let info = AuxLinkInfo::from_host_link(&link).unwrap();
     assert_eq!(
         info,
@@ -605,7 +610,7 @@ fn ppp_host_admits_bare_ip_and_rebinds_on_geometry_changes() {
 #[test]
 fn ppp_host_refuses_hardware_addresses() {
     for address in [[0; 6], [2, 0, 0, 0, 0, 1]] {
-        let mut body = ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492);
+        let mut body = host_link_body(libc::ARPHRD_PPP, b"ppp\0", P2P_UP_FLAGS, 1492);
         attribute(&mut body, libc::IFLA_ADDRESS, &address);
         assert_eq!(
             AuxLinkInfo::from_host_link(&decoded_link(&body))
@@ -624,7 +629,7 @@ fn ppp_host_refuses_big_tcp() {
         IFLA_GSO_IPV4_MAX_SIZE,
         IFLA_GRO_IPV4_MAX_SIZE,
     ] {
-        let mut body = ppp_body(libc::ARPHRD_PPP, b"ppp\0", PPP_FLAGS, 1492);
+        let mut body = host_link_body(libc::ARPHRD_PPP, b"ppp\0", P2P_UP_FLAGS, 1492);
         attribute(
             &mut body,
             kind,
@@ -641,28 +646,28 @@ fn ppp_host_refuses_big_tcp() {
 
 #[test]
 fn ppp_host_requires_point_to_point_framing_and_a_local_self_parent() {
-    let ppp = |kind: &[u8], flags, mtu| ppp_body(libc::ARPHRD_PPP, kind, flags, mtu);
+    let ppp = |kind: &[u8], flags, mtu| host_link_body(libc::ARPHRD_PPP, kind, flags, mtu);
     let refused = |body: &[u8]| AuxLinkInfo::from_host_link(&decoded_link(body)).unwrap_err();
     for body in [
-        ppp(b"", PPP_FLAGS, 1492),
-        ppp(b"tun\0", PPP_FLAGS, 1492),
-        ppp_body(libc::ARPHRD_NONE, b"ppp\0", PPP_FLAGS, 1492),
+        ppp(b"", P2P_UP_FLAGS, 1492),
+        ppp(b"tun\0", P2P_UP_FLAGS, 1492),
+        host_link_body(libc::ARPHRD_NONE, b"ppp\0", P2P_UP_FLAGS, 1492),
         ppp(b"ppp\0", libc::IFF_UP, 1492),
-        ppp(b"ppp\0", PPP_FLAGS | libc::IFF_BROADCAST, 1492),
-        ppp(b"ppp\0", PPP_FLAGS, 1279),
-        ppp(b"ppp\0", PPP_FLAGS, 65536),
+        ppp(b"ppp\0", P2P_UP_FLAGS | libc::IFF_BROADCAST, 1492),
+        ppp(b"ppp\0", P2P_UP_FLAGS, 1279),
+        ppp(b"ppp\0", P2P_UP_FLAGS, 65536),
     ] {
         assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
     }
     for (attr, value) in [(libc::IFLA_LINK, 8u32), (libc::IFLA_LINK_NETNSID, 0)] {
-        let mut body = ppp(b"ppp\0", PPP_FLAGS, 1492);
+        let mut body = ppp(b"ppp\0", P2P_UP_FLAGS, 1492);
         attribute(&mut body, attr, &value.to_ne_bytes());
         assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
     }
     for body in [
-        ppp(b"ppp\0", PPP_FLAGS | libc::IFF_LOOPBACK, 1492),
-        ppp_body(libc::ARPHRD_IPGRE, b"gre\0", PPP_FLAGS, 1492),
-        ppp_body(ARPHRD_IP6GRE, b"ip6gre\0", PPP_FLAGS, 1492),
+        ppp(b"ppp\0", P2P_UP_FLAGS | libc::IFF_LOOPBACK, 1492),
+        host_link_body(libc::ARPHRD_IPGRE, b"gre\0", P2P_UP_FLAGS, 1492),
+        host_link_body(ARPHRD_IP6GRE, b"ip6gre\0", P2P_UP_FLAGS, 1492),
     ] {
         assert_eq!(refused(&body).kind(), io::ErrorKind::Unsupported);
     }
@@ -679,8 +684,8 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     let mut body = link_body(7, 1420, true, arphrd, b"outer\0");
     let flags = match case {
         "multipoint" => libc::IFF_UP,
-        "broadcast" => PPP_FLAGS | libc::IFF_BROADCAST,
-        _ => PPP_FLAGS,
+        "broadcast" => P2P_UP_FLAGS | libc::IFF_BROADCAST,
+        _ => P2P_UP_FLAGS,
     };
     body[8..12].copy_from_slice(&flags.to_ne_bytes());
     let six = arphrd == libc::ARPHRD_TUNNEL6;
@@ -689,10 +694,10 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     } else {
         vec![10, 1, 2, 1]
     };
+    let mut remote = local.clone();
     if case == "new-local" {
         local[1] += 1;
     }
-    let mut remote = local.clone();
     *remote.last_mut().unwrap() = if case == "new-remote" { 3 } else { 2 };
     match case {
         "multicast" => remote[0] = if six { 255 } else { 224 },
@@ -711,10 +716,10 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     let carrier = match case {
         "zero" => 0u32,
         "self" => 7,
-        "new-lower" => 12,
+        "new-lower" | "new-nested-lower" => 12,
         _ => 11,
     };
-    if !matches!(case, "missing-lower" | "nested-only") {
+    if !matches!(case, "missing-lower" | "nested-only" | "new-nested-lower") {
         attribute(&mut body, 5, &carrier.to_ne_bytes());
     }
     if case == "foreign" {
@@ -737,6 +742,16 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     if case != "missing-remote" {
         attribute(&mut data, r, &remote);
     }
+    if arphrd == libc::ARPHRD_IPGRE {
+        attribute(&mut data, 2, &0x2000u16.to_be_bytes()); // GRE_KEY
+        attribute(
+            &mut data,
+            4,
+            &(100 + u32::from(case == "new-gre-key")).to_be_bytes(),
+        );
+    } else if six {
+        attribute(&mut data, 9, &[if case == "new-protocol" { 41 } else { 4 }]);
+    }
     if case == "metadata" {
         attribute(&mut data, md, &[]);
     }
@@ -748,6 +763,10 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     }
     if case == "6rd" {
         attribute(&mut data, 13, &24u16.to_ne_bytes());
+    }
+    if matches!(case, "at-limit" | "over-limit") {
+        let padding = MAX_TUNNEL_IDENTITY + 4 * usize::from(case == "over-limit") - data.len() - 4;
+        attribute(&mut data, 42, &vec![0xa5; padding]);
     }
     let mut info = Vec::new();
     attribute(&mut info, 1, kind);
@@ -821,13 +840,16 @@ fn fixed_tunnel_host_requires_unicast_endpoints_and_local_carrier() {
 #[test]
 fn fixed_tunnel_host_overlap_and_in_place_identity_changes_retire() {
     let name = interface_name(b"outer").unwrap();
-    for shape in FIXED_TUNNELS {
+    for (shape, initial) in FIXED_TUNNELS
+        .into_iter()
+        .flat_map(|shape| [(shape, "ordinary"), (shape, "nested-only")])
+    {
         let mut snapshot = Snapshot {
             tunnel_identity_target: Some(name),
             ..Snapshot::default()
         };
         snapshot
-            .push(libc::RTM_NEWLINK, &tunnel_body(shape, "ordinary"))
+            .push(libc::RTM_NEWLINK, &tunnel_body(shape, initial))
             .unwrap();
         let observed = ObservedAuxLink {
             host: true,
@@ -850,21 +872,186 @@ fn fixed_tunnel_host_overlap_and_in_place_identity_changes_retire() {
                 .check_host_overlap(7, &[interface_name(b"carrier").unwrap()])
                 .is_err()
         );
-        for case in [
-            "ordinary",
-            "new-local",
-            "new-remote",
-            "new-lower",
-            "new-mode",
-        ] {
-            let event = capture_notification(libc::RTM_NEWLINK, &tunnel_body(shape, case));
+        let cases: &[&str] = if initial == "nested-only" {
+            &["nested-only", "new-nested-lower"]
+        } else {
+            &[
+                "ordinary",
+                "new-local",
+                "new-remote",
+                "new-lower",
+                "new-mode",
+            ]
+        };
+        let extra = match (initial, shape.0) {
+            ("ordinary", libc::ARPHRD_IPGRE) => Some("new-gre-key"),
+            ("ordinary", libc::ARPHRD_TUNNEL6) => Some("new-protocol"),
+            _ => None,
+        };
+        for case in cases.iter().copied().chain(extra) {
+            let body = tunnel_body(shape, case);
+            if case == "new-local" {
+                let before = snapshot.links[0].tunnel.unwrap();
+                let after = decoded_link(&body).tunnel.unwrap();
+                assert_ne!(before.local, after.local);
+                assert_eq!(before.remote, after.remote);
+            }
+            let event = capture_notification(libc::RTM_NEWLINK, &body);
             let mut changes = Changes::default();
             changes
                 .inspect(&event, name, Some(ACTIVE), None, observed.clone(), None)
                 .unwrap();
-            assert_eq!(changes.invalidated, case != "ordinary", "{shape:?} {case}");
+            assert_eq!(
+                changes.invalidated,
+                case != initial,
+                "{shape:?} {initial} → {case}"
+            );
         }
     }
+}
+
+#[test]
+fn fixed_tunnel_rejects_a_directed_broadcast_at_either_endpoint() {
+    for (destination, refused) in [
+        ([10, 1, 2, 1], true),
+        ([10, 1, 2, 2], true),
+        ([10, 1, 2, 255], false),
+    ] {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .push(
+                libc::RTM_NEWLINK,
+                &tunnel_body(FIXED_TUNNELS[0], "ordinary"),
+            )
+            .unwrap();
+        let mut route = route_body(2, 32);
+        route[4] = 255;
+        route[7] = 3;
+        attribute(&mut route, 1, &destination);
+        attribute(&mut route, 4, &11u32.to_ne_bytes());
+        snapshot.push(libc::RTM_NEWROUTE, &route).unwrap();
+        let result = snapshot.auxiliary_broadcasts(snapshot.links[0].tunnel);
+        if refused {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(
+                error.to_string(),
+                "Host tunnel endpoint is a directed broadcast"
+            );
+        } else {
+            let (addresses, n) = result.unwrap();
+            assert_eq!(&addresses[..n], &[Ipv4Addr::from(destination)]);
+        }
+    }
+}
+
+#[test]
+fn host_checks_intermediate_carriers_without_following_veth_peers() {
+    let capture = [interface_name(b"lan0").unwrap()];
+    let unknown = "Host egress carrier has an unverifiable lower device";
+    let overlap = "Host egress overlaps physical or auxiliary capture through a master or VLAN";
+    for (kind, nested, parent, foreign, expected) in [
+        ("ip6gre", Some(19u32), None, false, Some(overlap)),
+        ("ip6gre", Some(20), None, false, Some(unknown)),
+        ("ip6gre", Some(19), None, true, Some(unknown)),
+        ("dummy", None, Some(19u32), false, Some(unknown)),
+        ("veth", None, Some(19), true, None),
+    ] {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .push(
+                libc::RTM_NEWLINK,
+                &tunnel_body(FIXED_TUNNELS[0], "ordinary"),
+            )
+            .unwrap();
+        let mut middle = link_body(
+            11,
+            1500,
+            true,
+            if kind == "ip6gre" {
+                ARPHRD_IP6GRE
+            } else {
+                libc::ARPHRD_ETHER
+            },
+            b"middle\0",
+        );
+        let mut info = Vec::new();
+        attribute(&mut info, 1, format!("{kind}\0").as_bytes());
+        if let Some(lower) = nested {
+            let mut data = Vec::new();
+            attribute(&mut data, 1, &lower.to_ne_bytes());
+            attribute(&mut info, 2, &data);
+        }
+        attribute(&mut middle, 18, &info);
+        if let Some(parent) = parent {
+            attribute(&mut middle, 5, &parent.to_ne_bytes());
+        }
+        if foreign {
+            attribute(&mut middle, libc::IFLA_LINK_NETNSID, &0u32.to_ne_bytes());
+        }
+        snapshot.push(libc::RTM_NEWLINK, &middle).unwrap();
+        snapshot
+            .push(
+                libc::RTM_NEWLINK,
+                &link_body(19, 1500, true, libc::ARPHRD_NONE, b"lan0\0"),
+            )
+            .unwrap();
+        assert_eq!(
+            AuxLinkInfo::from_link(&snapshot.links[2]).unwrap().ifindex,
+            19
+        );
+        for (roots, want) in [
+            (&capture[..], expected),
+            (&[][..], expected.filter(|e| *e == unknown)),
+        ] {
+            let refusal = snapshot
+                .check_host_overlap(7, roots)
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                refusal.as_deref(),
+                want,
+                "{kind} {nested:?} {parent:?} {foreign}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_selected_host_retains_a_bounded_tunnel_identity() {
+    let outer = interface_name(b"outer").unwrap();
+    for target in [None, Some(interface_name(b"other").unwrap()), Some(outer)] {
+        for case in ["at-limit", "over-limit"] {
+            let mut snapshot = Snapshot {
+                tunnel_identity_target: target,
+                ..Snapshot::default()
+            };
+            let result = snapshot.push(libc::RTM_NEWLINK, &tunnel_body(FIXED_TUNNELS[0], case));
+            if target == Some(outer) && case == "over-limit" {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                assert_eq!(
+                    error.to_string(),
+                    "Host tunnel identity exceeds bounded capacity"
+                );
+                assert!(snapshot.tunnel_identity.is_none());
+            } else {
+                result.unwrap();
+                assert_eq!(snapshot.links[0].host_carrier(), Some(11));
+                assert_eq!(
+                    snapshot.tunnel_identity.as_deref().map(<[u8]>::len),
+                    (target == Some(outer)).then_some(MAX_TUNNEL_IDENTITY)
+                );
+            }
+        }
+    }
+    let budget =
+        MemoryBudget::new(size_of::<HostCaptures>() + 2 * size_of::<usize>() + MAX_TUNNEL_IDENTITY);
+    let refused = AuxLinkWatch::new_host(&budget, std::iter::empty())
+        .err()
+        .unwrap();
+    assert_eq!(refused.to_string(), "Host tunnel identity capacity");
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
