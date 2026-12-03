@@ -79,6 +79,7 @@ struct State<S, P> {
 /// sockets. `next_event` consumes completions; `recycle` returns a selected receive slab.
 pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
     issuer: NonZeroI32,
+    abandoned: bool,
     state: Option<Box<State<S, P>>>,
 }
 
@@ -130,6 +131,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         let pool = Pool::new(&k, buffers, capacity, budget)?;
         Ok(Self {
             issuer: rustix::thread::gettid().as_raw_nonzero(),
+            abandoned: false,
             state: Some(Box::new(State {
                 slots,
                 starved,
@@ -186,7 +188,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     ) -> io::Result<(usize, usize)> {
         let st = self.state();
         let s = st.live(h)?;
-        if !s.tx.terminal() {
+        if !s.tx.drained() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if s.closing {
@@ -221,15 +223,41 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         r
     }
 
+    /// Request cancellation of this send only. Its target CQE still decides what was sent.
+    pub fn cancel_send(&mut self, h: SocketHandle) {
+        let st = self.state();
+        if let Ok(s) = st.live(h)
+            && !s.closing
+            && s.tx.cancel()
+        {
+            st.k.push(kernel::cancel(h.id(TX), h.id(TX | CANCEL)));
+        }
+    }
+
+    /// Both the send and any cancellation have completed, or this generation is no longer live.
+    pub fn send_drained(&self, h: SocketHandle) -> bool {
+        self.slot(h).is_none_or(|s| s.tx.drained())
+    }
+
+    fn slot(&self, h: SocketHandle) -> Option<&Slot<S, P>> {
+        self.state
+            .as_ref()?
+            .slots
+            .get(h.slot as usize)
+            .filter(|s| s.handle == h && s.socket.is_some())
+    }
+
     pub fn retire(&mut self, h: SocketHandle) {
         self.state().retire(h);
     }
 
     pub fn retained(&self, h: SocketHandle) -> bool {
-        self.state
-            .as_ref()
-            .and_then(|st| st.slots.get(h.slot as usize))
-            .is_some_and(|s| s.handle == h && s.socket.is_some())
+        self.slot(h).is_some()
+    }
+
+    /// Retain all kernel-referenced storage on drop after an unrecoverable issuer failure.
+    pub fn abandon(&mut self) {
+        self.abandoned = true;
     }
 
     pub fn recycle(&mut self, b: Buffer) {
@@ -340,11 +368,13 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
         assert!(s.handle == h && s.socket.is_some());
         let tx = kind & 1 == TX;
         let receipt = c.receipt();
+        let cancelling = s.tx.cancelling();
         let op = if tx { &mut s.tx } else { &mut s.rx };
         op.observe(c);
         let mut event = RingEvent::Ready(h);
         if !receipt && tx {
             if !s.closing
+                && !cancelling
                 && s.send.count > 1
                 && matches!(
                     -c.result,
@@ -396,8 +426,10 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
             self.retire(h);
             self.release(h);
         }
+        let mut retries = 0;
         while self.slots.iter().any(|s| s.socket.is_some()) {
             while let Some(c) = self.k.pop() {
+                retries = 0;
                 let h = SocketHandle::from_id(c.id);
                 if let RingEvent::Received(_, b, _) = self.complete(c) {
                     self.pool.recycle(b)
@@ -409,7 +441,19 @@ impl<S: AsFd, P: AsRef<[u8]>> State<S, P> {
                 self.release(h);
             }
             if self.slots.iter().any(|s| s.socket.is_some()) {
-                self.k.enter(1)?;
+                let pending = self.k.pending();
+                match self.k.enter(1) {
+                    Ok(()) if self.k.pending() < pending => retries = 0,
+                    Ok(()) => (),
+                    Err(e)
+                        if retries < 8
+                            && matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) =>
+                    {
+                        retries += 1;
+                        std::thread::yield_now();
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         self.pool.unregister(&self.k)
@@ -421,6 +465,9 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> Drop for UdpRing<S, P> {
         // An unexpected permanent enter/unregister error or panic is not evidence that the
         // kernel released memory. Keep the complete graph rather than unwinding its buffers.
         let mut state = ManuallyDrop::new(self.state.take().unwrap());
+        if self.abandoned || std::thread::panicking() {
+            return;
+        }
         assert_eq!(self.issuer, rustix::thread::gettid().as_raw_nonzero());
         if let Err(e) = state.shutdown() {
             panic!("UDP ring teardown failed; retaining all referenced storage: {e}")

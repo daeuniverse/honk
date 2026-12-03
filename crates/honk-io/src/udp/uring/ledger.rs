@@ -61,6 +61,10 @@ impl Operation {
         }
     }
 
+    pub fn cancelling(&self) -> bool {
+        self.phase == Phase::Cancelling
+    }
+
     pub fn terminal(&self) -> bool {
         self.phase == Phase::Terminal
     }
@@ -80,7 +84,9 @@ mod tests {
             for receipt_first in [true, false] {
                 let mut op = Operation::default();
                 op.start();
+                assert!(!op.cancelling());
                 assert!(op.cancel());
+                assert!(op.cancelling());
                 assert!(!op.cancel());
                 let target = Cqe {
                     id: 12,
@@ -99,6 +105,7 @@ mod tests {
                 });
                 if receipt_first {
                     op.observe(receipt);
+                    assert!(op.cancelling());
                     assert!(
                         !op.terminal(),
                         "cancel receipt {errno} cannot release target storage"
@@ -106,10 +113,12 @@ mod tests {
                     op.observe(target);
                 } else {
                     op.observe(target);
+                    assert!(!op.cancelling());
                     assert!(op.terminal());
                     assert!(!op.drained());
                     op.observe(receipt);
                 }
+                assert!(!op.cancelling());
                 assert!(op.drained());
                 op.start();
                 op.observe(target);

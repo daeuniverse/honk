@@ -118,7 +118,7 @@ pub(super) struct Kernel {
     #[cfg(test)]
     pub successful_enters: usize,
     #[cfg(test)]
-    pub(super) next_enter_error: Option<rustix::io::Errno>,
+    pub(super) enter_errors: std::collections::VecDeque<rustix::io::Errno>,
     pub fd: OwnedFd,
     _memory: MemoryReservation,
 }
@@ -169,7 +169,7 @@ impl Kernel {
             #[cfg(test)]
             successful_enters: 0,
             #[cfg(test)]
-            next_enter_error: None,
+            enter_errors: Default::default(),
             fd,
             _memory: credit,
         };
@@ -206,7 +206,7 @@ impl Kernel {
 
     fn enter_once(&mut self, min: u32) -> rustix::io::Result<u32> {
         #[cfg(test)]
-        if let Some(error) = self.next_enter_error.take() {
+        if let Some(error) = self.enter_errors.pop_front() {
             return Err(error);
         }
         // SAFETY: SQEs were release-published. All referenced storage is retained until its target CQE.

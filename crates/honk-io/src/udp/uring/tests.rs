@@ -438,12 +438,12 @@ fn transient_enter_preserves_staged_sqes_and_blocking_errors() {
         );
         assert_eq!(r.state().k.pending(), 2);
         assert!(!r.state().k.ready());
-        r.state().k.next_enter_error = Some(errno);
+        r.state().k.enter_errors.push_back(errno);
         assert_eq!(
             r.drive(false).unwrap_err().raw_os_error(),
             Some(errno.raw_os_error())
         );
-        r.state().k.next_enter_error = Some(errno);
+        r.state().k.enter_errors.push_back(errno);
         assert!(matches!(r.wait_event(), Err(e) if e.raw_os_error() == Some(errno.raw_os_error())));
         assert_eq!(r.state().k.pending(), 2);
         r.drive(false).unwrap();
@@ -454,7 +454,7 @@ fn transient_enter_preserves_staged_sqes_and_blocking_errors() {
         }
         let other = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
         r.register(1, other, false).unwrap();
-        r.state().k.next_enter_error = Some(errno);
+        r.state().k.enter_errors.push_back(errno);
         assert!(
             r.drive(false).unwrap(),
             "visible completion must be harvested"
@@ -482,5 +482,167 @@ fn transient_enter_preserves_staged_sqes_and_blocking_errors() {
         }
         r.drive(false).unwrap();
         assert_eq!(r.state().k.pending(), 0);
+    }
+}
+
+#[test]
+fn tx_only_cancel_keeps_rx_and_never_replays_a_rejected_gso_send() {
+    fn raw(r: &mut Ring) -> Cqe {
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            r.drive(true).unwrap();
+            if let Some(c) = r.state().k.pop() {
+                return c;
+            }
+            assert!(Instant::now() < end, "missing kernel completion");
+            std::thread::yield_now();
+        }
+    }
+
+    for receipt_first in [true, false] {
+        let budget = MemoryBudget::new(2 << 20);
+        let Some(mut r) = open(&budget, 1, 4) else {
+            return;
+        };
+        let s = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let addr = s.local_addr().unwrap();
+        super::super::sys::set(&s, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dest = peer.local_addr().unwrap();
+        let meta = || UdpTxMeta::new(dest.into());
+        let h = r.register(0, s, false).unwrap();
+        let mut q = VecDeque::from([Box::from(*b"one") as Box<[u8]>, Box::from(*b"two")]);
+        assert_eq!(r.send(h, meta(), &mut q, 2).unwrap(), (2, 6));
+        // Hold the actual rejected target until its real cancellation receipt is also available.
+        let target = raw(&mut r);
+        assert_eq!(target.id, h.id(TX));
+        assert!(matches!(
+            -target.result,
+            libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE
+        ));
+        r.cancel_send(h);
+        r.cancel_send(h);
+        assert_eq!(r.state().k.pending(), 1);
+        let receipt = raw(&mut r);
+        assert_eq!(receipt.id, h.id(TX | CANCEL));
+        let order = if receipt_first {
+            [receipt, target]
+        } else {
+            [target, receipt]
+        };
+        for (i, c) in order.into_iter().enumerate() {
+            r.state().complete(c);
+            if !c.receipt() {
+                let error = r.take_send(h, &mut q).unwrap().unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(-target.result));
+                if i == 0 {
+                    assert_eq!(
+                        r.send(h, meta(), &mut q, 1).unwrap_err().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+            assert_eq!(r.send_drained(h), i == 1);
+        }
+        assert_eq!(
+            r.state().k.pending(),
+            0,
+            "cancelled GSO staged a plain send"
+        );
+        peer.send_to(b"rx", addr).unwrap();
+        let RingEvent::Received(owner, cell, _) = next(&mut r) else {
+            panic!("RX cancelled")
+        };
+        assert_eq!(owner, h);
+        assert_eq!(cell.segments().next(), Some(&b"rx"[..]));
+        r.recycle(cell);
+        assert_eq!(r.send(h, meta(), &mut q, 1).unwrap(), (1, 3));
+        assert!(matches!(next(&mut r), RingEvent::Ready(owner) if owner == h));
+        assert_eq!(r.take_send(h, &mut q).unwrap().unwrap(), 1);
+        drop(r);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn shutdown_retries_transient_enter_with_a_finite_no_progress_limit() {
+    for errno in [rustix::io::Errno::AGAIN, rustix::io::Errno::BUSY] {
+        for failures in [8, 9] {
+            let budget = MemoryBudget::new(2 << 20);
+            let Some(mut r) = open(&budget, 1, 2) else {
+                return;
+            };
+            let s = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            r.register(0, s, false).unwrap();
+            r.state()
+                .k
+                .enter_errors
+                .extend(std::iter::repeat_n(errno, failures));
+            if failures == 9 {
+                assert_eq!(
+                    r.state().shutdown().unwrap_err().raw_os_error(),
+                    Some(errno.raw_os_error())
+                );
+                assert!(budget.used() > 0);
+            }
+            drop(r);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+}
+
+#[test]
+fn drop_retains_issuer_storage_without_a_second_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    const CHILD: &str = "HONK_IO_TEARDOWN_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        eprint!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "{}: {stdout}",
+            result.status
+        );
+        return;
+    }
+    for mode in ["normal", "abandon", "unwind"] {
+        let budget = MemoryBudget::new(2 << 20);
+        let Some(mut r) = open(&budget, 1, 2) else {
+            return;
+        };
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        r.register(0, socket.clone(), false).unwrap();
+        r.state().k.enter_errors.push_back(rustix::io::Errno::BADF);
+        let result = catch_unwind(AssertUnwindSafe(move || {
+            if mode == "unwind" {
+                panic!("original issuer panic");
+            }
+            if mode == "abandon" {
+                r.abandon();
+            }
+            drop(r);
+        }));
+        match mode {
+            "unwind" => assert_eq!(
+                result.unwrap_err().downcast_ref::<&str>(),
+                Some(&"original issuer panic")
+            ),
+            "abandon" => result.unwrap(),
+            _ => assert!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<String>()
+                    .unwrap()
+                    .contains("UDP ring teardown failed")
+            ),
+        }
+        assert!(budget.used() > 0);
+        assert_eq!(Arc::strong_count(&socket), 2);
     }
 }
