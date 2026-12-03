@@ -521,7 +521,10 @@ fn rawip_host_address_does_not_choose_the_return_header() {
         if matches!(address.map(<[u8]>::len), None | Some(0 | 6)) {
             let info = result.unwrap();
             assert_eq!((info.is_l2, info.local_mac), (false, [0; 6]));
-            assert_eq!(HostLower::from(&link).framing(), HostFraming::RawIpProbe);
+            assert_eq!(
+                HostLower::new(&link, None).framing(),
+                HostFraming::RawIpProbe
+            );
         } else {
             assert!(result.is_err(), "RAWIP address {address:?}");
         }
@@ -777,7 +780,7 @@ fn fixed_tunnel_host_requires_unicast_endpoints_and_local_carrier() {
             let result = AuxLinkInfo::from_host_link(&link);
             if matches!(case, "ordinary" | "top-only" | "nested-only") {
                 assert_eq!(result.unwrap(), ACTIVE);
-                assert_eq!(HostLower::from(&link).framing(), HostFraming::BareIp);
+                assert_eq!(HostLower::new(&link, None).framing(), HostFraming::BareIp);
                 assert_eq!(link.host_carrier(), Some(11));
                 assert_eq!(
                     link.parent,
@@ -819,13 +822,19 @@ fn fixed_tunnel_host_requires_unicast_endpoints_and_local_carrier() {
 fn fixed_tunnel_host_overlap_and_in_place_identity_changes_retire() {
     let name = interface_name(b"outer").unwrap();
     for shape in FIXED_TUNNELS {
-        let mut snapshot = Snapshot::default();
+        let mut snapshot = Snapshot {
+            tunnel_identity_target: Some(name),
+            ..Snapshot::default()
+        };
         snapshot
             .push(libc::RTM_NEWLINK, &tunnel_body(shape, "ordinary"))
             .unwrap();
         let observed = ObservedAuxLink {
             host: true,
-            host_lower: Some(HostLower::from(&snapshot.links[0])),
+            host_lower: Some(HostLower::new(
+                &snapshot.links[0],
+                snapshot.tunnel_identity.clone(),
+            )),
             ..Default::default()
         };
         assert!(snapshot.check_host_overlap(7, &[]).is_err());

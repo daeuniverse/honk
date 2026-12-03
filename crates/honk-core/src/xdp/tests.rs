@@ -8,8 +8,9 @@ pub(super) const RX_LEDGER_DIAGNOSTIC: &str = "WrongState op=rx_ready addr=0x121
 #[test]
 fn primary_queue_fault_preserves_rx_prefix_and_concurrent_packet_failure() {
     for also_failed in [false, true] {
-        let error = primary_queue_error(
+        let error = queue_error(
             "RX",
+            0,
             "member-a",
             17,
             6,
@@ -32,8 +33,9 @@ fn primary_queue_fault_preserves_rx_prefix_and_concurrent_packet_failure() {
             io::ErrorKind::InvalidData
         );
     }
-    let cq = primary_queue_error(
+    let cq = queue_error(
         "CQ",
+        0,
         "member-a",
         17,
         6,

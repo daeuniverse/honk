@@ -16,13 +16,14 @@ async fn secondary_queue_fault_survives_the_admission_fence_and_quiescence() {
         let admission = Arc::new(AtomicBool::new(true));
         let (shared, _inboxes) =
             Shared::new(4, 128, 2, &MemoryBudget::new(32 << 20), admission.clone()).unwrap();
-        let error = super::runtime::secondary_queue_error(
+        let error = queue_error(
             op,
             3,
             "member-b",
             23,
             7,
             io::Error::new(io::ErrorKind::InvalidData, diagnostic),
+            None,
         );
         shared.failed(3, error);
         assert!(!admission.load(Ordering::Acquire));

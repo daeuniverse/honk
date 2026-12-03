@@ -3,20 +3,6 @@ use super::*;
 use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
 use std::task::Waker;
 
-#[cold]
-pub(super) fn secondary_queue_error(
-    op: &str,
-    worker: usize,
-    dev: &str,
-    ifindex: u32,
-    qid: u32,
-    error: io::Error,
-) -> anyhow::Error {
-    anyhow::Error::new(error).context(format!(
-        "XDP {op} worker={worker} dev={dev} ifindex={ifindex} qid={qid}"
-    ))
-}
-
 impl WorkerRuntime {
     pub(super) fn run(
         &mut self,
@@ -215,20 +201,26 @@ impl WorkerRuntime {
 
         let mut progress = false;
         let mut outstanding = false;
-        for queue in self
-            .devices
-            .iter_mut()
-            .flat_map(|device| &mut device.queues)
-        {
-            let port = queue.io.get_mut();
-            progress |= port.complete(|done| release_completed_on(&mut self.realms, done))? != 0;
-            let counters = port.counters();
-            if counters.submitted != counters.completed {
-                outstanding = true;
-                // Check permission per attempt without holding the status lock over the syscall.
-                if draining && self.shared.can_kick_outstanding(self.owner_id) {
-                    port.kick_outstanding_tx()?;
-                }
+        for device in &mut self.devices {
+            for queue in &mut device.queues {
+                let port = queue.io.get_mut();
+                let completed = port.complete(|done| release_completed_on(&mut self.realms, done));
+                let (made_progress, pending) = drain_queue_tx(
+                    self.owner_id,
+                    &device.info.name,
+                    device.info.ifindex,
+                    queue.id,
+                    completed,
+                    port.tx_descriptor_counts(),
+                    || {
+                        if draining && self.shared.can_kick_outstanding(self.owner_id) {
+                            port.kick_outstanding_tx()?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                progress |= made_progress;
+                outstanding |= pending;
             }
         }
         if draining && !outstanding {
@@ -371,13 +363,14 @@ impl WorkerRuntime {
                 progress |= port
                     .complete(|done| release_completed_on(&mut self.realms, done))
                     .map_err(|e| {
-                        secondary_queue_error(
+                        queue_error(
                             "CQ",
                             self.owner_id,
                             &device.info.name,
                             device.info.ifindex,
                             queue.id,
                             e,
+                            None,
                         )
                     })?
                     != 0;
@@ -475,13 +468,14 @@ impl WorkerRuntime {
                         },
                     );
                     progress |= received.map_err(|e| {
-                        secondary_queue_error(
+                        queue_error(
                             "RX",
                             self.owner_id,
                             &device.info.name,
                             device.info.ifindex,
                             queue.id,
                             e,
+                            None,
                         )
                     })? != 0;
                     if let Some(error) = failure {

@@ -3,7 +3,7 @@
 use super::attachment::LinkUpdateAttr;
 use super::gateway::{create_with_flags, lookup, update};
 use super::*;
-use crate::topology::{AuxLinkInfo, AuxLinkWatch, HostFraming};
+use crate::topology::{AuxLinkInfo, AuxLinkWatch};
 use aya_obj::generated::{BPF_F_AFTER, BPF_F_BEFORE, BPF_F_LINK, BPF_F_RDONLY_PROG};
 use honk_ebpf_common::xdp_gateway::{GatewayReason, HOST_PRIVATE_DELAY_NS, HOST_SKB_CHARGE_MAX};
 use honk_netstack::{MemoryBudget, MemoryReservation};
@@ -1007,7 +1007,7 @@ impl AuxTunGuard {
         name: &str,
     ) -> io::Result<AuxReturnLink> {
         verify_host_device(pair, watch, name, info)?;
-        let target = if watch.host_framing()? == HostFraming::Ethernet {
+        let target = if info.is_l2 {
             Some(HostMac::new(info)?)
         } else {
             None

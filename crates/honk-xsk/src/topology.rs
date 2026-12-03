@@ -26,6 +26,8 @@ const IFLA_TUN_NUM_DISABLED_QUEUES: u16 = 9;
 const NLA_F_NET_BYTEORDER: u16 = 1 << 14;
 const NLA_TYPE_MASK: u16 = 0x3fff;
 
+type InterfaceName = [u8; 16];
+const MAX_TUNNEL_IDENTITY: usize = 1024;
 const MAX_OBJECTS: usize = 65_536;
 const RTNL_BUFFER_BYTES: usize = 65_536;
 const DUMP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1478,6 +1480,8 @@ struct Snapshot {
     rules: Vec<Rule>,
     routes: Vec<Route>,
     nexthops: Vec<Nexthop>,
+    tunnel_identity_target: Option<InterfaceName>,
+    tunnel_identity: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone)]
@@ -1503,15 +1507,15 @@ struct Link {
     big_tcp: bool,
     has_hardware_address: bool,
     address_len: u16,
+    tunnel_lower: Option<u32>,
     tunnel: Option<FixedTunnel>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct FixedTunnel {
     carrier: u32,
+    local: IpAddr,
     remote: IpAddr,
-    // Keep the original mode, keys and endpoints; even an in-place changelink can retire a binding.
-    identity: Arc<[u8]>,
 }
 
 fn tunnel_kind(arphrd: u16) -> Option<&'static [u8]> {
@@ -1525,18 +1529,34 @@ fn tunnel_kind(arphrd: u16) -> Option<&'static [u8]> {
 }
 
 fn fixed_tunnel(
-    link: &Link,
+    link: &mut Link,
     parent: Option<u32>,
     address: Option<&[u8]>,
     data: &[u8],
+    valid_info: bool,
 ) -> Option<FixedTunnel> {
-    let kind = tunnel_kind(link.arphrd)?;
-    if link.kind != Some(interface_name(kind).ok()?)
-        || link.foreign_parent
-        || link.loopback
-        || link.flags & (libc::IFF_POINTOPOINT | libc::IFF_BROADCAST) as u32
-            != libc::IFF_POINTOPOINT as u32
-    {
+    let name = link.kind?;
+    let kind = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_bytes();
+    // LINK is attribute 1 for these tunnel families, not for arbitrary INFO_DATA.
+    if !matches!(
+        kind,
+        b"ipip"
+            | b"ip6tnl"
+            | b"sit"
+            | b"gre"
+            | b"ip6gre"
+            | b"gretap"
+            | b"ip6gretap"
+            | b"erspan"
+            | b"ip6erspan"
+            | b"vti"
+            | b"vti6"
+    ) {
+        return None;
+    }
+    // A malformed tunnel dump must not turn a reachable carrier into a proved leaf.
+    link.tunnel_lower = Some(0);
+    if !valid_info {
         return None;
     }
     let family = if kind == b"ip6tnl" { 10 } else { 2 };
@@ -1548,10 +1568,12 @@ fn fixed_tunnel(
     let (mut lower, mut local, mut remote) = (None, None, None);
     let mut seen = 0;
     let mut fixed = true;
-    attributes(data, |n, v| {
+    raw_attributes(data, |raw, v| {
+        let n = raw & NLA_TYPE_MASK;
         unique_attribute(&mut seen, n)?;
         match n {
-            1 => lower = Some(exact_u32(v)?),
+            1 if raw == n => lower = Some(exact_u32(v)?),
+            1 => return Err(malformed("invalid tunnel carrier attribute")),
             n if n == local_attr => local = Some(v),
             n if n == remote_attr => remote = Some(v),
             n if n == metadata => fixed = false,
@@ -1568,6 +1590,15 @@ fn fixed_tunnel(
         Ok(())
     })
     .ok()?;
+    link.tunnel_lower = lower;
+    if tunnel_kind(link.arphrd) != Some(kind)
+        || link.foreign_parent
+        || link.loopback
+        || link.flags & (libc::IFF_POINTOPOINT | libc::IFF_BROADCAST) as u32
+            != libc::IFF_POINTOPOINT as u32
+    {
+        return None;
+    }
     let carrier = lower.or(parent)?;
     let local = local?;
     let remote = remote?;
@@ -1584,8 +1615,8 @@ fn fixed_tunnel(
     }
     Some(FixedTunnel {
         carrier,
+        local: ip_address(family, local).ok()?,
         remote: ip_address(family, remote).ok()?,
-        identity: Arc::from(data),
     })
 }
 
@@ -1848,6 +1879,7 @@ impl Snapshot {
                     big_tcp: false,
                     has_hardware_address: false,
                     address_len: 0,
+                    tunnel_lower: None,
                     tunnel: None,
                 };
                 let mut parent = None;
@@ -1933,8 +1965,21 @@ impl Snapshot {
                     return Err(malformed("invalid TUN link info attributes"));
                 }
                 if let Some(data) = info_data {
-                    if !invalid_tun_info {
-                        link.tunnel = fixed_tunnel(&link, parent, tunnel_address, data);
+                    link.tunnel =
+                        fixed_tunnel(&mut link, parent, tunnel_address, data, !invalid_tun_info);
+                    if link.tunnel.is_some()
+                        && self.tunnel_identity_target.is_some()
+                        && link.name == self.tunnel_identity_target
+                    {
+                        if data.len() > MAX_TUNNEL_IDENTITY {
+                            return Err(unsupported(
+                                "Host tunnel identity exceeds bounded capacity",
+                            ));
+                        }
+                        if self.tunnel_identity.is_some() {
+                            return Err(malformed("duplicate Host tunnel identity"));
+                        }
+                        self.tunnel_identity = Some(Arc::from(data));
                     }
                     if link.kind == Some(interface_name(b"vlan")?) {
                         let mut id = None;
@@ -3456,7 +3501,7 @@ mod tests {
                 xdp_route(2, 100, 3, true, 1),
                 xdp_route(2, 254, 2, false, 1),
             ],
-            nexthops: Vec::new(),
+            ..Snapshot::default()
         }
     }
 }

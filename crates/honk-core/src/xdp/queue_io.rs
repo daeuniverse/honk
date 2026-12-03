@@ -2,8 +2,9 @@ use super::*;
 use honk_xsk::TxBatchWake;
 
 #[cold]
-pub(super) fn primary_queue_error(
+pub(super) fn queue_error(
     op: &str,
+    worker: usize,
     dev: &str,
     ifindex: u32,
     qid: u32,
@@ -15,8 +16,25 @@ pub(super) fn primary_queue_error(
         None => anyhow::Error::new(error),
     };
     error.context(format!(
-        "XDP {op} worker=0 dev={dev} ifindex={ifindex} qid={qid}"
+        "XDP {op} worker={worker} dev={dev} ifindex={ifindex} qid={qid}"
     ))
+}
+
+pub(super) fn drain_queue_tx(
+    worker: usize,
+    dev: &str,
+    ifindex: u32,
+    qid: u32,
+    completed: io::Result<usize>,
+    (submitted, returned): (u64, u64),
+    kick: impl FnOnce() -> io::Result<()>,
+) -> anyhow::Result<(bool, bool)> {
+    let completed = completed.map_err(|e| queue_error("CQ", worker, dev, ifindex, qid, e, None))?;
+    let outstanding = submitted != returned;
+    if outstanding {
+        kick()?;
+    }
+    Ok((completed != 0, outstanding))
 }
 
 #[derive(Clone, Copy)]
@@ -394,8 +412,9 @@ impl Runtime {
                 progress += port
                     .complete(|done| release_completed_on(&mut self.realms, done))
                     .map_err(|e| {
-                        primary_queue_error(
+                        queue_error(
                             "CQ",
+                            0,
                             &device.info.name,
                             device.info.ifindex,
                             queue.id,
@@ -573,8 +592,9 @@ impl Runtime {
                     );
                     match received {
                         Ok(n) => failure.map_or(Ok(n), Err),
-                        Err(e) => Err(primary_queue_error(
+                        Err(e) => Err(queue_error(
                             "RX",
+                            0,
                             &device.info.name,
                             device.info.ifindex,
                             queue.id,

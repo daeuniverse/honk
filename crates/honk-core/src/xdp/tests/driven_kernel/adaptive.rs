@@ -1035,7 +1035,7 @@ async fn serve(
     .await
     {
         std::mem::forget((runtime, owner, plane));
-        return Err(error.into());
+        return Err(error);
     }
     let state = State {
         polling: runtime.polling_test_snapshot(),

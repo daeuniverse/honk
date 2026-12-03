@@ -557,19 +557,28 @@ impl Runtime {
         ready
     }
 
-    fn complete_physical_tx(&mut self, kick_until: Option<Instant>) -> io::Result<bool> {
-        let queues = self
-            .devices
-            .iter_mut()
-            .flat_map(|device| &mut device.queues);
+    fn complete_physical_tx(&mut self, kick_until: Option<Instant>) -> anyhow::Result<bool> {
         let mut outstanding = false;
-        for queue in queues {
-            let port = queue.io.get_mut();
-            port.complete(|done| release_completed_on(&mut self.realms, done))?;
-            if kick_until.is_some_and(|deadline| Instant::now() < deadline) {
-                port.kick_outstanding_tx()?;
+        for device in &mut self.devices {
+            for queue in &mut device.queues {
+                let port = queue.io.get_mut();
+                let completed = port.complete(|done| release_completed_on(&mut self.realms, done));
+                let (_, pending) = drain_queue_tx(
+                    0,
+                    &device.info.name,
+                    device.info.ifindex,
+                    queue.id,
+                    completed,
+                    port.tx_descriptor_counts(),
+                    || {
+                        if kick_until.is_some_and(|deadline| Instant::now() < deadline) {
+                            port.kick_outstanding_tx()?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                outstanding |= pending;
             }
-            outstanding |= port.counters().submitted != port.counters().completed;
         }
         Ok(outstanding)
     }
@@ -986,7 +995,7 @@ async fn physical_drain_window(
 
 async fn drain_before_detach(
     deadline: Instant,
-    mut outstanding: impl FnMut() -> io::Result<bool>,
+    mut outstanding: impl FnMut() -> anyhow::Result<bool>,
     worker: impl Future<Output = anyhow::Result<()>>,
 ) -> Result<anyhow::Result<()>, tokio::time::error::Elapsed> {
     let local = async {
@@ -1004,10 +1013,10 @@ async fn drain_before_detach(
 }
 
 async fn drain_transmit(
-    mut complete: impl FnMut() -> io::Result<bool>,
+    mut complete: impl FnMut() -> anyhow::Result<bool>,
     started: Instant,
     warned: &mut bool,
-) -> io::Result<()> {
+) -> anyhow::Result<()> {
     while complete()? {
         if started.elapsed() > Duration::from_secs(10) && !*warned {
             tracing::warn!(
@@ -1471,7 +1480,7 @@ async fn run_capture(
     {
         tracing::error!(%error, "XDP terminal drain failed; retaining owners and UMEM until process exit");
         fail_local_applications(&mut runtime.realms, false);
-        fold_capture_result(&mut failure, Err(error.into()));
+        fold_capture_result(&mut failure, Err(error));
         runtime.diagnostics.lifecycle(Lifecycle::FailedRetained);
         fold_capture_result(&mut failure, owner.fail_control().await);
         std::mem::forget((runtime, plane));

@@ -15,8 +15,6 @@ const RTM_NEWNEXTHOPBUCKET: u16 = 116;
 const RTM_DELNEXTHOPBUCKET: u16 = 117;
 const ARPHRD_IP6GRE: u16 = 823;
 
-type InterfaceName = [u8; 16];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostFraming {
     Ethernet,
@@ -191,6 +189,7 @@ pub struct AuxLinkWatch {
     netns_cookie: u64,
     state: Mutex<WatchState>,
     host_capture: Option<Arc<HostCaptures>>,
+    _tunnel_identity_memory: Option<MemoryReservation>,
 }
 
 struct HostCaptures {
@@ -281,8 +280,8 @@ struct HostLower {
     tunnel: Option<Arc<[u8]>>,
 }
 
-impl From<&Link> for HostLower {
-    fn from(link: &Link) -> Self {
+impl HostLower {
+    fn new(link: &Link, tunnel: Option<Arc<[u8]>>) -> Self {
         Self {
             arphrd: link.arphrd,
             parent: link.parent,
@@ -290,12 +289,9 @@ impl From<&Link> for HostLower {
             master: link.master,
             kind: link.kind,
             vlan: link.vlan,
-            tunnel: link.tunnel.as_ref().map(|t| Arc::clone(&t.identity)),
+            tunnel,
         }
     }
-}
-
-impl HostLower {
     fn framing(&self) -> HostFraming {
         match self.arphrd {
             libc::ARPHRD_ETHER => HostFraming::Ethernet,
@@ -307,19 +303,40 @@ impl HostLower {
 
 impl AuxLinkWatch {
     pub fn new(budget: &Arc<MemoryBudget>) -> io::Result<Self> {
+        Self::subscribe(budget, None)
+    }
+
+    fn subscribe(
+        budget: &Arc<MemoryBudget>,
+        host_capture: Option<Arc<HostCaptures>>,
+    ) -> io::Result<Self> {
+        // A watch can hold the committed identity and one incoming dump/notification.
+        let identity_memory = if host_capture.is_some() {
+            Some(
+                budget
+                    .reserve(2 * (MAX_TUNNEL_IDENTITY + 2 * size_of::<usize>()))
+                    .ok_or_else(|| io::Error::other("Host tunnel identity capacity"))?,
+            )
+        } else {
+            None
+        };
         let fd = route_socket(true)?;
         join_route_group(fd.as_fd(), libc::RTNLGRP_TC)?;
         join_route_group(fd.as_fd(), libc::RTNLGRP_NEXTHOP)?;
         Ok(Self {
             netns_cookie: netns_cookie(fd.as_fd())?,
             fd,
-            host_capture: None,
+            _tunnel_identity_memory: identity_memory,
             state: Mutex::new(WatchState {
                 buffer: CaptureBuffer::new(budget)?,
-                observed: ObservedAuxLink::default(),
+                observed: ObservedAuxLink {
+                    host: host_capture.is_some(),
+                    ..Default::default()
+                },
                 broadcasts: None,
                 refused_selector: None,
             }),
+            host_capture,
         })
     }
 
@@ -329,7 +346,6 @@ impl AuxLinkWatch {
         budget: &Arc<MemoryBudget>,
         capture_interfaces: impl ExactSizeIterator<Item = &'a str>,
     ) -> io::Result<Self> {
-        let mut watch = Self::new(budget)?;
         let bytes = capture_interfaces
             .len()
             .checked_mul(size_of::<InterfaceName>())
@@ -342,23 +358,22 @@ impl AuxLinkWatch {
         for name in capture_interfaces {
             names.push(interface_name(name.as_bytes())?);
         }
-        watch.host_capture = Some(Arc::new(HostCaptures {
-            names: names.into_boxed_slice(),
-            _memory: memory,
-        }));
-        watch.state.get_mut().map_err(watch_poisoned)?.observed.host = true;
-        Ok(watch)
+        Self::subscribe(
+            budget,
+            Some(Arc::new(HostCaptures {
+                names: names.into_boxed_slice(),
+                _memory: memory,
+            })),
+        )
     }
 
     pub fn resubscribe(&self, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
-        let mut fresh = Self::new(budget)?;
+        let fresh = Self::subscribe(budget, self.host_capture.clone())?;
         if fresh.netns_cookie != self.netns_cookie {
             return Err(unsupported(
                 "auxiliary resubscription crossed network namespaces",
             ));
         }
-        fresh.host_capture.clone_from(&self.host_capture);
-        fresh.state.get_mut().map_err(watch_poisoned)?.observed.host = self.host_capture.is_some();
         Ok(fresh)
     }
 
@@ -395,33 +410,33 @@ impl AuxLinkWatch {
         if self.host_capture.is_none() {
             return Err(malformed("Host verification requires its Host watch"));
         }
-        let previous = self
-            .state
-            .lock()
-            .map_err(watch_poisoned)?
-            .observed
-            .host_lower
-            .clone();
-        let actual = self.read_outer(name, false)?;
-        let current = self
-            .state
-            .lock()
-            .map_err(watch_poisoned)?
-            .observed
-            .host_lower
-            .clone();
-        Ok(actual == Some(expected) && previous.is_some() && current == previous)
+        let mut state = self.state.lock().map_err(watch_poisoned)?;
+        let previous = state.observed.host_lower.clone();
+        let actual = self.read_outer_locked(&mut state, name, false)?;
+        Ok(actual == Some(expected) && previous.is_some() && state.observed.host_lower == previous)
     }
     pub(crate) fn read_outer(
         &self,
         name: &str,
         require_broadcasts: bool,
     ) -> io::Result<Option<AuxLinkInfo>> {
+        let mut state = self.state.lock().map_err(watch_poisoned)?;
+        self.read_outer_locked(&mut state, name, require_broadcasts)
+    }
+
+    fn read_outer_locked(
+        &self,
+        state: &mut WatchState,
+        name: &str,
+        require_broadcasts: bool,
+    ) -> io::Result<Option<AuxLinkInfo>> {
         let name = interface_name(name.as_bytes())?;
         let deadline = Instant::now() + DUMP_TIMEOUT;
-        let mut state = self.state.lock().map_err(watch_poisoned)?;
         let attempt = |dump: &mut TopologyDump<'_>| {
-            let mut snapshot = Snapshot::default();
+            let mut snapshot = Snapshot {
+                tunnel_identity_target: self.host_capture.as_ref().map(|_| name),
+                ..Snapshot::default()
+            };
             dump.append(1, libc::RTM_GETLINK, 16, &mut snapshot)?;
             let link = snapshot.aux_link(name)?;
             let mut read = OuterRead {
@@ -440,7 +455,8 @@ impl AuxLinkWatch {
                 snapshot
                     .check_host_overlap(link.index, &captures.names)
                     .and_then(|()| {
-                        read.host_lower = Some(HostLower::from(link));
+                        read.host_lower =
+                            Some(HostLower::new(link, snapshot.tunnel_identity.clone()));
                         AuxLinkInfo::from_host_link(link)
                     })
             } else {
@@ -453,10 +469,7 @@ impl AuxLinkWatch {
                 }
                 Err(error) => return Err(error),
             };
-            let tunnel_v4 = link.tunnel.as_ref().and_then(|t| match t.remote {
-                IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            });
+            let tunnel = link.tunnel;
             dump.append(2, libc::RTM_GETROUTE, 12, &mut snapshot)?;
             if self.host_capture.is_none() {
                 if snapshot
@@ -480,19 +493,11 @@ impl AuxLinkWatch {
                     return Ok(read.refuse(unsupported(reason)));
                 }
             }
-            match snapshot.ipv4_broadcasts() {
-                Ok((addresses, count))
-                    if tunnel_v4.is_some_and(|ip| addresses[..count].contains(&ip)) =>
-                {
-                    read.selector.broadcasts_refused = true;
-                    return Ok(
-                        read.refuse(unsupported("Host tunnel remote is a directed broadcast"))
-                    );
-                }
+            match snapshot.auxiliary_broadcasts(tunnel) {
                 Ok(inventory) => read.broadcasts = Some(inventory),
                 Err(error) => {
                     read.selector.broadcasts_refused = true;
-                    if require_broadcasts || tunnel_v4.is_some() {
+                    if require_broadcasts || tunnel.is_some_and(|t| t.local.is_ipv4()) {
                         return Ok(read.refuse(error));
                     }
                 }
@@ -738,14 +743,12 @@ fn watch_poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
 
 impl Link {
     fn host_carrier(&self) -> Option<u32> {
-        if let Some(tunnel) = &self.tunnel {
-            return Some(tunnel.carrier);
-        }
-        (self.arphrd == ARPHRD_RAWIP
-            && !self.foreign_parent
-            && self.parent != 0
-            && self.parent != self.index)
-            .then_some(self.parent)
+        self.tunnel
+            .map(|t| t.carrier)
+            .or(self.tunnel_lower)
+            .or_else(|| {
+                (self.arphrd == ARPHRD_RAWIP && self.parent != self.index).then_some(self.parent)
+            })
     }
 }
 
@@ -761,20 +764,24 @@ impl Snapshot {
         Ok(Some(link))
     }
 
-    fn check_host_overlap(&self, host: u32, captures: &[InterfaceName]) -> io::Result<()> {
-        let outer = self
-            .links
-            .iter()
-            .find(|link| link.index == host)
-            .ok_or_else(|| unsupported("missing Host link"))?;
-        if let Some(lower) = outer.host_carrier()
-            && !self.links.iter().any(|link| link.index == lower)
+    fn auxiliary_broadcasts(&self, tunnel: Option<FixedTunnel>) -> io::Result<Ipv4Broadcasts> {
+        let (addresses, count) = self.ipv4_broadcasts()?;
+        if let Some(FixedTunnel {
+            local: IpAddr::V4(local),
+            remote: IpAddr::V4(remote),
+            ..
+        }) = tunnel
+            && [local, remote]
+                .iter()
+                .any(|ip| addresses[..count].contains(ip))
         {
-            return Err(unsupported("Host egress lower device is absent"));
+            return Err(unsupported("Host tunnel endpoint is a directed broadcast"));
         }
-        if captures.is_empty() {
-            return Ok(());
-        }
+        Ok((addresses, count))
+    }
+
+    fn check_host_overlap(&self, host: u32, captures: &[InterfaceName]) -> io::Result<()> {
+        let veth = Some(interface_name(b"veth")?);
         let lower_kinds = [
             interface_name(b"vlan")?,
             interface_name(b"macvlan")?,
@@ -790,13 +797,13 @@ impl Snapshot {
             if link.master != 0 {
                 lowers.entry(link.master).or_default().push(link.index);
             }
+            if link.kind == veth || link.foreign_parent {
+                continue;
+            }
             if let Some(lower) = link.host_carrier() {
                 lowers.entry(link.index).or_default().push(lower);
             }
-            if link.kind.is_some_and(|k| lower_kinds.contains(&k))
-                && !link.foreign_parent
-                && link.parent != link.index
-            {
+            if link.kind.is_some_and(|k| lower_kinds.contains(&k)) && link.parent != link.index {
                 lowers.entry(link.index).or_default().push(link.parent);
             }
         }
@@ -813,7 +820,27 @@ impl Snapshot {
             }
             seen
         };
-        if !descendants(roots).is_disjoint(&descendants(vec![host])) {
+        let mut reachable = descendants(vec![host]);
+        let overlaps = !reachable.is_disjoint(&descendants(roots));
+        let unverifiable = self
+            .links
+            .iter()
+            .filter(|l| reachable.remove(&l.index))
+            .any(|l| {
+                let lower = l.host_carrier();
+                let stacked = l.kind.is_some_and(|k| lower_kinds.contains(&k));
+                l.kind != veth
+                    && (l.foreign_parent
+                        || lower.is_some_and(|i| i == 0 || i == l.index)
+                        || (stacked && (l.parent == 0 || l.parent == l.index))
+                        || (!stacked && l.parent != l.index && lower != Some(l.parent)))
+            });
+        if unverifiable || !reachable.is_empty() {
+            return Err(unsupported(
+                "Host egress carrier has an unverifiable lower device",
+            ));
+        }
+        if overlaps {
             return Err(unsupported(
                 "Host egress overlaps physical or auxiliary capture through a master or VLAN",
             ));
@@ -1131,7 +1158,10 @@ impl Changes {
                 return Err(malformed("interrupted auxiliary notification"));
             }
             let body = &bytes[16..length];
-            let mut parsed = Snapshot::default();
+            let mut parsed = Snapshot {
+                tunnel_identity_target: observed.host.then_some(name),
+                ..Snapshot::default()
+            };
             match kind {
                 libc::RTM_NEWLINK | libc::RTM_DELLINK => {
                     parsed.push(libc::RTM_NEWLINK, body)?;
@@ -1146,10 +1176,12 @@ impl Changes {
                                 || if observed.host {
                                     !AuxLinkInfo::from_host_link(link)
                                         .is_ok_and(|new| info.same_geometry(new))
-                                        || observed
-                                            .host_lower
-                                            .as_ref()
-                                            .is_some_and(|old| *old != HostLower::from(link))
+                                        || observed.host_lower.as_ref().is_some_and(|old| {
+                                            *old != HostLower::new(
+                                                link,
+                                                parsed.tunnel_identity.clone(),
+                                            )
+                                        })
                                 } else {
                                     AuxLinkInfo::from_link(link).ok() != Some(info)
                                 }

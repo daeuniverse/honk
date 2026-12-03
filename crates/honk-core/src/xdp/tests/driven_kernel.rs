@@ -588,9 +588,7 @@ async fn finish_after_capture_close(
     }
     fold_capture_result(
         &mut failure,
-        drain_transmit(|| runtime.complete_physical_tx(None), started, &mut warned)
-            .await
-            .map_err(Into::into),
+        drain_transmit(|| runtime.complete_physical_tx(None), started, &mut warned).await,
     );
     let joined = worker::Worker::stop_and_join(
         &runtime.workers,
