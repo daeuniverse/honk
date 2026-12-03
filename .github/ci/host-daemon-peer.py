@@ -708,7 +708,8 @@ def udp_trial(fixture, source, target, action, *, sock=None, mark=0, fragment=Fa
         assert after == before, ('native datagram used internal TUN', original, target, before, after)
     else:
         assert all(new > old for old, new in zip(before, after, strict=True)), (original, target, before, after)
-    return dict(origin=original, target=target, far_source=observed, tun_before=before, tun_after=after)
+    return dict(origin=original, target=target, far_source=observed, tun_before=before, tun_after=after,
+                bytes_each_direction=len(payload), sha256=hashlib.sha256(payload).hexdigest())
 
 
 def tcp_trial(fixture, source, target, action, *, size=53):
@@ -718,6 +719,7 @@ def tcp_trial(fixture, source, target, action, *, size=53):
         client = tcp_at(owned, 'dut', (source, 0), target)
         assert tun.exact(client, len(tun.BANNER)) == tun.BANNER
         original = local(client)
+        assert client.getpeername()[:2] == target
         tun.tcp_exchange(client, payload)
         closed = tun.tcp_close(client)
     observed = fixture.echo(payload, target, action, original)
@@ -1815,43 +1817,186 @@ def private_delay(fixture):
 
 def unsupported_devices(fixture):
     assert not fixture.mixed and fixture.process.returncode == 0
-    wg.command('modprobe', '-a', 'ip_gre', 'ppp_generic')
+    wg.command('modprobe', 'ip_gre')
     wg.ip('dut', 'link', 'add', 'hgre', 'type', 'gre', 'local', UPLINK[0], 'remote', SERVER)
     with contextlib.ExitStack() as owned:
-        device = fixture.state / 'ppp'
-        os.mknod(device, stat.S_IFCHR | 0o600, os.makedev(108, 0))
-        owned.callback(device.unlink)
+        name = 'hgre'
+        wg.ip('dut', 'link', 'set', name, 'up')
+        assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 778
+        fixture.config.write_text(fixture.text(hosts=(name,)))
+        log = fixture.work / 'hgre-refused.log'
+        process = wg.start_daemon(owned, fixture.binary, fixture.config, fixture.pins, log)
+
+        def resolved():
+            text = log.read_text()
+            if process.poll() is not None or ('waiting_link' in text and name in text):
+                return text
+
+        text = wg.until(resolved, 'specific Host framing refusal for GRE')
+        assert 'Host egress cannot use loopback or GRE' in text and name in text, text
+        assert not wg.tcx('dut', name, attach_type=TCX_EGRESS) and 'Host egress active' not in text
+        if process.poll() is None:
+            process.terminate()
+            assert process.wait(timeout=10) == 0
+        else:
+            assert process.returncode > 0
+    assert cgroup_programs() == fixture.foreign
+    return dict(devices=[dict(name=name, arphrd=778, exit_code=process.returncode)])
+
+
+@contextlib.contextmanager
+def ppp_unit(node, addresses):
+    with wg.dns.namespace('dut'):
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    try:
         with wg.dns.namespace('dut'):
-            ppp = os.open(device, os.O_RDWR | os.O_CLOEXEC)
-            owned.callback(os.close, ppp)
-            unit, = struct.unpack('=i', fcntl.ioctl(ppp, 0xc004743e, struct.pack('=i', -1)))  # PPPIOCNEWUNIT
-        names = (('hgre', 778), (f'ppp{unit}', 512))  # ARPHRD_IPGRE, ARPHRD_PPP
-        outcomes = []
-        for name, arphrd in names:
-            wg.ip('dut', 'link', 'set', name, 'up')
-            assert int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type').strip()) == arphrd
-            fixture.config.write_text(fixture.text(hosts=(name,)))
-            log = fixture.work / f'{name}-refused.log'
-            process = wg.start_daemon(owned, fixture.binary, fixture.config, fixture.pins, log)
+            unit, = struct.unpack('=i', fcntl.ioctl(fd, 0xc004743e, struct.pack('=i', 0)))  # PPPIOCNEWUNIT
+        name = f'ppp{unit}'
+        assert unit == 0 and int(wg.inside('dut', 'cat', f'/sys/class/net/{name}/type')) == 512
+        wg.ip('dut', 'link', 'set', name, 'mtu', '1492', 'up')
+        link = wg.links()[name]
+        assert link['linkinfo']['info_kind'] == 'ppp' and link['mtu'] == 1492
+        assert 'POINTOPOINT' in link['flags'] and 'BROADCAST' not in link['flags'] and not link.get('address')
+        for source, target, width in zip(addresses, TARGET, (32, 128), strict=True):
+            wg.add_address('dut', name, f'{source}/{width}')
+            wg.ip('dut', 'route', 'replace', f'{target}/{width}', 'dev', name, 'src', source)
+            [route] = json.loads(wg.ip('dut', '-j', 'route', 'get', target, 'from', source))
+            assert route['dev'] == name
+        [proxy_route] = json.loads(wg.ip('dut', '-j', 'route', 'get', SERVER))
+        assert proxy_route['dev'] == 'up'
+        yield dict(device=name, arphrd=512, info_kind=link['linkinfo']['info_kind'], flags=link['flags'],
+                   mtu=link['mtu'], ifindex=link['ifindex'], addresses=addresses, proxy_device=proxy_route['dev'])
+    finally:
+        os.close(fd)
 
-            def resolved():
-                text = log.read_text()
-                if process.poll() is not None or ('waiting_link' in text and name in text):
-                    return text
 
-            text = wg.until(resolved, f'specific Host framing refusal for {name}')
-            assert 'Host egress cannot use loopback, PPP or GRE' in text and name in text, text
-            assert not wg.tcx('dut', name, attach_type=TCX_EGRESS)
-            assert 'Host egress active' not in text
-            outcome = process.poll()
-            if outcome is None:
-                process.terminate()
-                assert process.wait(timeout=10) == 0
-            else:
-                assert outcome > 0
-            outcomes.append(dict(name=name, arphrd=arphrd, exit_code=process.returncode))
-        assert cgroup_programs() == fixture.foreign
-    return dict(devices=outcomes)
+def ppp_datagram(tap, origin, target, nonce, packet_type):
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        tap.settimeout(max(0.001, end - time.monotonic()))
+        packet, link = tap.recvfrom(2048)
+        if (link[2] == packet_type and len(packet) >= 28 and packet[0] == 0x45 and packet[9] == socket.IPPROTO_UDP
+                and packet[12:20] == socket.inet_aton(origin[0]) + socket.inet_aton(target[0])
+                and packet[20:24] == struct.pack('!HH', origin[1], target[1]) and packet[28:] == nonce):
+            return packet
+    raise TimeoutError(('missing PPP datagram', origin, target, packet_type))
+
+
+def ppp_return_gate(fixture, binding, source):
+    # Freeze only the fixture daemon during replay: its custody timer would correctly retire a closed live gate.
+    # Replay one genuine proxy reply through its original TUN file description, never through a second reader.
+    target = (TARGET[0], PROXY)
+    with contextlib.ExitStack() as owned:
+        with wg.dns.namespace('dut'):
+            tap = owned.enter_context(socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3)))
+            tap.bind((binding['device'], 0))
+        client = wg.socket_at(owned, 'dut', (source, 0), socket.SOCK_DGRAM)
+        origin = local(client)
+        nonce = os.urandom(53)
+        udp_peer_exchange(client, target, nonce)
+        fixture.echo(nonce, target, 'proxy', origin)
+        reply = ppp_datagram(tap, target, origin, nonce, socket.PACKET_HOST)
+        bypass = os.urandom(53)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x100)
+        assert client.getsockopt(socket.SOL_SOCKET, socket.SO_MARK) == 0x100
+        before = fixture.packets(binding)
+        send(client, bypass, target)
+        ppp_datagram(tap, origin, target, bypass, socket.PACKET_OUTGOING)
+        assert fixture.packets(binding) == before and not select.select([client], [], [], 0.2)[0]
+        assert not any(row.get('payload') == bypass.hex() for row in fixture.events())
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0)
+        peer = wg.dns.probe
+        gate = wg.named_map(binding['return_link'][1], 'honk_aux_gate')
+        assert gate == wg.named_map(binding['outer_link'][1], 'honk_aux_gate')
+        gate_fd = peer.bpf(14, peer.Id(id=gate[0]))
+        owned.callback(os.close, gate_fd)
+        key = wg.dns.C.c_uint32(0)
+
+        def set_gate(value):
+            word = wg.dns.C.c_uint32(value)
+            peer.bpf(2, peer.Element(gate_fd, 0, wg.dns.C.addressof(key), wg.dns.C.addressof(word), 0))
+            assert map_read(gate, bytes(key)) == bytes(word)
+
+        assert map_read(gate, bytes(key)) == struct.pack('=I', 1)
+        pid = fixture.process.pid
+        fixture.process.send_signal(signal.SIGSTOP)
+        owned.callback(fixture.process.send_signal, signal.SIGCONT)
+        assert os.waitid(os.P_PID, pid, os.WSTOPPED).si_status == signal.SIGSTOP
+        pidfd = os.pidfd_open(pid)
+        owned.callback(os.close, pidfd)
+        [fd] = [int(p.name) for p in Path(f'/proc/{pid}/fdinfo').iterdir()
+                if re.search(r'^iff:\s+' + re.escape(binding['tun']) + '$', p.read_text(), re.M)]
+        copy = peer.libc.syscall(438, pidfd, fd, 0)  # pidfd_getfd, x86-64 guest
+        if copy < 0:
+            raise OSError(wg.dns.C.get_errno(), 'copy the fixture TUN file description')
+        owned.callback(os.close, copy)
+        hdr, = struct.unpack('=i', fcntl.ioctl(copy, 0x800454d7, bytes(4)))  # TUNGETVNETHDRSZ
+        assert hdr == 10
+        record_bytes = bytes(hdr) + reply
+        owned.callback(set_gate, 1)
+        deliveries = []
+        for value in (1, 0, 1):
+            set_gate(value)
+            assert wg.tcx('dut', binding['device'], attach_type=TCX_EGRESS) == [binding['outer_link']]
+            assert os.write(copy, record_bytes) == len(record_bytes)
+            ready = bool(select.select([client], [], [], 2 if value else 0.3)[0])
+            assert ready == bool(value), ('PPP return gate', value, ready)
+            if ready:
+                data, remote = client.recvfrom(2048)
+                assert data == nonce and remote[:2] == target
+            deliveries.append(int(ready))
+        assert not select.select([client], [], [], 0.2)[0]
+    return dict(gate_id=gate[0], gate_values=[1, 0, 1], socket_deliveries=deliveries,
+                nonce_sha256=hashlib.sha256(nonce).hexdigest(), marked_native_nonce_sha256=hashlib.sha256(bypass).hexdigest())
+
+
+def ppp_host_egress(fixture):
+    assert not fixture.mixed and fixture.process.returncode == 0
+    wg.command('modprobe', 'ppp_generic')
+    fixture.hosts = ('ppp0', 'up')
+    fixture.log = fixture.work / 'ppp-daemon.log'
+    fixture.config.write_text(fixture.text())
+    node = fixture.state / 'ppp'
+    os.mknod(node, stat.S_IFCHR | 0o600, os.makedev(108, 0))
+    rows = []
+    with contextlib.ExitStack() as owned:
+        owned.callback(node.unlink)
+        for generation, sources in enumerate([('10.88.0.1', 'fd00:88::1'), ('10.88.0.3', 'fd00:88::3')]):
+            offset = wg.log_cursor(fixture.log) if generation else 0
+            with ppp_unit(node, sources) as row:
+                if not generation:
+                    fixture.start()
+                    sibling = fixture.binding(1)
+                    persistent = tcp_at(owned, 'dut', (UPLINK[0], 0), (tun.TARGETS[4][1], PROXY))
+                    assert tun.exact(persistent, len(tun.BANNER)) == tun.BANNER
+                binding = fixture.primary = fixture.binding(0, after=offset)
+                assert binding['mtu'] == binding['private_mtu'] == row['mtu'] and binding['ifindex'] == row['ifindex']
+                assert fixture.binding(1) == sibling
+                tun.tcp_exchange(persistent, os.urandom(47))
+                row.update(binding_id=binding['incarnation'], private_mtu=binding['private_mtu'], sibling_id=sibling['incarnation'], wire={})
+                for source, target, version in zip(sources, TARGET, (4, 6), strict=True):
+                    for proto, trial in [('tcp', tcp_trial), ('udp', udp_trial)]:
+                        counter = f'ppp_{generation}_{proto}{version}'
+                        ip = 'ip6' if version == 6 else 'ip'
+                        wg.inside('dut', 'nft', '-f', '-', input=f'add counter inet host_ci {counter}\n'
+                                  f'insert rule inet host_ci input iifname "ppp0" {ip} saddr {target} {ip} daddr {source} '
+                                  f'{proto} sport {PROXY} counter name {counter}\n')
+                        wire = trial(fixture, source, (target, PROXY), 'proxy', **({'size': 16 * 1024} if proto == 'tcp' else {}))
+                        count = nft_count(counter)
+                        assert count > 0 and wire['origin'][0] == source
+                        row['wire'][f'{proto}{version}'] = dict(ppp_ingress=count, **wire)
+                if not generation:
+                    row['negative'] = ppp_return_gate(fixture, binding, sources[0])
+                else:
+                    assert row['ifindex'] != rows[0]['ifindex'] and row['binding_id'] != rows[0]['binding_id']
+                rows.append(row)
+                wg.ip('dut', 'link', 'set', 'ppp0', 'down')
+                offline(binding)
+                assert fixture.binding(1) == sibling
+                tun.tcp_exchange(persistent, os.urandom(47))
+            wg.until(lambda: 'ppp0' not in wg.links(), 'PPPIOCNEWUNIT owner close did not remove ppp0')
+        tun.tcp_close(persistent)
+    return dict(generations=rows)
 
 
 def last_link(fixture):
@@ -1913,6 +2058,7 @@ STANDALONE = {
     'private-tun-delay': private_delay,
     'graceful-fd-cleanup': graceful,
     'unsupported-devices': unsupported_devices,
+    'ppp-host-egress': ppp_host_egress,
 }
 PRESSURE = {'tcp-direct-capacity': dedicated_tcp_capacity}
 MIXED = {
