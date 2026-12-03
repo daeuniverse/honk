@@ -18,6 +18,7 @@ A rule is in force only while it is in context: re-read this file and the routed
 | real-kernel or eBPF work, `crates/honk-ebpf*`, `crates/honk-core/src/ebpf/`, mock-eBPF development | `.agents/rules/real-ebpf.md`; skill [`honk-real-ebpf-tests`](.agents/skills/honk-real-ebpf-tests/SKILL.md) |
 | `crates/honk-netstack`, `crates/honk-outbound/src/proxy/wireguard/`, WireGuard node runtime or tunnel behavior | `.agents/rules/netstack.md`; `doc/en/design/netstack.md`; `just outbound-ci` |
 | XDP gateway, TUN Endpoint, Host egress capture, `l3_lan` auxiliary TCX/TUN capture or hot rebind | `.agents/rules/netstack.md`; `.agents/rules/real-ebpf.md`; `doc/en/design/datapath.md` |
+| `honk-io`, Direct UDP completion ownership or backend selection | `.agents/rules/netstack.md`; `.agents/rules/test-locations.md` |
 | placing or finding tests, benchmarks | `.agents/rules/test-locations.md` |
 | releases, CI workflows | `.agents/rules/release.md`; skill [`honk-release`](.agents/skills/honk-release/SKILL.md) |
 | deployment, security-sensitive paths | `.agents/rules/deployment.md`, `.agents/rules/security.md` |
@@ -73,6 +74,7 @@ Notable absences (referenced by older docs but **not in this tree**): `Makefile`
 
 - **Language:** Rust, edition 2024 (workspace-wide, including the eBPF crate).
 - **Async runtime:** Tokio (`full`).
+- **Direct UDP I/O:** eligible native Linux XDP workers try one `io_uring` per owned realm shard; plain TUN uses epoll. Backend fallback occurs only during setup, never to replay in-flight sends.
 - **Allocator:** default-on `jemalloc` makes **jemalloc** global in shipped `honk-core` (musl malloc is slow under contention). Static musl builds compile `tikv-jemallocator` natively in `alpine:3.24` via `ci/build-musl.sh` (Rust uses jemalloc, C/C++ such as BoringSSL uses musl `mallocng`; `-stock` uses pure `mallocng`). `tikv-jemalloc-sys` lists `musl` in `NO_BG_THREAD_TARGETS`, so runtime `background_thread` stays off and unsupported on musl. Linux `main.rs` disables THP before Tokio, builds the runtime explicitly, and dispatches the top-level future onto a worker. jemalloc returns unused pages on its own decay schedule (no worker park hook or idle sweep); tune via `_RJEM_MALLOC_CONF` (`MALLOC_CONF` is ignored because symbols are `_rjem_`-prefixed).
 - **eBPF:** userspace [aya](https://github.com/aya-rs/aya) 0.16 (optional `ebpf` feature in `honk-core`); kernel side `aya-ebpf` 0.3 targeting `bpfel-unknown-none` (nightly + `-Zbuild-std=core` + `bpf-linker`).
 - **NFQUEUE:** `honk-nfqueue` uses raw `NETLINK_NETFILTER` for one fixed queue and its nftables transaction; no libnetfilter_queue/libmnl/libnftnl or firewall subprocess.

@@ -24,6 +24,41 @@ fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     }
 }
 
+fn host_unavailable(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+pub(super) fn native_available(scope: &PacketScope) -> bool {
+    let q = scope.direct_udp_queue().unwrap();
+    if q.backend == BackendKind::IoUring {
+        return true;
+    }
+    assert!(
+        host_unavailable(q.probe_errno),
+        "native ring missing without an unavailable-host errno: {:?}",
+        q.probe_errno
+    );
+    eprintln!(
+        "SKIPPED_HOST_UNAVAILABLE: {}",
+        io::Error::from_raw_os_error(q.probe_errno.unwrap())
+    );
+    false
+}
+
+#[test]
+fn ring_setup_invalid_or_out_of_memory_must_fail() {
+    for errno in [libc::EINVAL, libc::ENOMEM] {
+        assert!(
+            !host_unavailable(Some(errno)),
+            "unexpected skip for errno {errno}"
+        );
+    }
+    assert!(!host_unavailable(None));
+}
+
 #[test]
 fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
     let watch_budget = MemoryBudget::new(8192);
@@ -33,20 +68,7 @@ fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
         let budget = MemoryBudget::new(limit);
         let owner = match ring::Owner::open(&budget, &epoll.fd, 0, 64) {
             Ok(owner) => owner,
-            Err(e)
-                if expected == 64
-                    && matches!(
-                        e.raw_os_error(),
-                        Some(
-                            libc::EPERM
-                                | libc::EACCES
-                                | libc::ENOSYS
-                                | libc::EINVAL
-                                | libc::ENOMEM
-                                | libc::EOPNOTSUPP
-                        )
-                    ) =>
-            {
+            Err(e) if expected == 64 && host_unavailable(e.raw_os_error()) => {
                 assert_eq!(budget.used(), 0);
                 eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
                 return;
@@ -288,8 +310,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
     let (mut device, sender) = Device::new(queues, client, dst, uso);
     let scope = device.scopes[device.index].clone();
     let budget = scope.budget();
-    if same_turn && scope.direct_udp_queue().unwrap().backend != BackendKind::IoUring {
-        eprintln!("SKIPPED_HOST_UNAVAILABLE: native UDP ring not active");
+    if same_turn && !native_available(&scope) {
         drop((scope, sender));
         device.stop().await;
         assert_eq!(budget.used(), 0);
@@ -749,6 +770,19 @@ async fn io_uring_readable_turn_delivers_reply_without_extra_spin() {
 }
 
 #[test]
+fn io_uring_warmed_direct_exchange_allocates_nothing() {
+    let name =
+        "control::udp_endpoint::direct::tests::io_uring_warmed_direct_exchange_allocates_nothing";
+    if !crate::test_support::run_exact_in_child("HONK_URING_DIRECT_ALLOC_CHILD", name) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(native::allocations());
+    }
+}
+
+#[test]
 fn io_uring_worker_epoll_wakes_on_delayed_reply_while_blocked() {
     std::thread::spawn(|| {
         tokio::runtime::Builder::new_current_thread()
@@ -771,8 +805,7 @@ async fn blocked_worker_exchange() {
     let (mut device, sender) = Device::new(0, clients[0], dst, false);
     let scope = device.scopes[0].clone();
     let budget = scope.budget();
-    if scope.direct_udp_queue().unwrap().backend != BackendKind::IoUring {
-        eprintln!("SKIPPED_HOST_UNAVAILABLE: blocked-worker native UDP ring not active");
+    if !native_available(&scope) {
         drop((sender, scope));
         device.stop().await;
         assert_eq!(budget.used(), 0);

@@ -105,6 +105,8 @@ jobs:
               - 'crates/honk-xsk/**'
               - 'crates/honk-datapath/**'
               - 'crates/honk-netstack/**'
+              - 'crates/honk-io/**'
+              - 'crates/honk-core/src/control/udp_endpoint/**'
               - 'crates/honk-core/src/xdp.rs'
               - 'crates/honk-core/src/xdp/**'
               - 'crates/honk-core/src/lib.rs'

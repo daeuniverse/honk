@@ -206,6 +206,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `NO_COLOR` | 省略，未设置 | `honk-core` 控制台：非空值关闭 ANSI 颜色。否则只在 stdout 是终端时启用颜色。 |
 | `HONK_UI_DOWNLOAD_URL` | 省略，未设置 | 最高优先级的 dashboard ZIP URL，覆盖 `assets.ui.url`。见 [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url)。 |
 | `HONK_POOL_DISABLE` | 省略，未设置 | 绕过 Ready 流和裸 TCP 两类池。见 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
+| `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作线程上尝试 `io_uring`，否则使用 epoll。`epoll` 跳过建环。显式选择 `io_uring` 但启动时不可用会告警并改用 epoll；在途请求不迁移。TUN 始终使用 epoll。 |
 | `HONK_QUIC_GSO` | 省略，未设置 | 强制开启或关闭 QUIC 出站的 UDP GSO。见 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
 | `HONK_QUIC_BBR` | 省略，`v3` | 选择 `congestion_control: bbr` 背后的 BBR 实现。见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核数 | `honk-core` 的 Tokio worker 数量。见 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |

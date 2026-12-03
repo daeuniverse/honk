@@ -28,10 +28,17 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=2
   cargo test -p honk-nfqueue --lib --no-run --message-format=json
   cargo test -p honk-outbound --lib --no-run --message-format=json
   cargo test -p honk-xsk --lib --no-run --message-format=json
+  cargo test -p honk-io --lib --test alloc_free --no-run --message-format=json
 } | jq -sr '
   def executable($name):
     [.[] | select(.reason == "compiler-artifact" and .target.name == $name and .executable != null) | .executable]
     | unique | if length == 1 then .[0] else error("missing or ambiguous test executable: " + $name) end;
+  def io_test($name; $kind):
+    [.[] | select(.reason == "compiler-artifact" and .profile.test and .target.name == $name
+      and (.target.kind | index($kind)) != null and (.manifest_path | endswith("/crates/honk-io/Cargo.toml")) and .executable != null) | .executable]
+    | unique | if length == 1 then .[0] else error("missing or ambiguous honk-io test: " + $name) end;
+  "HONK_IO_LIB_TEST_BIN=" + (io_test("honk_io"; "lib") | @sh),
+  "HONK_IO_ALLOC_TEST_BIN=" + (io_test("alloc_free"; "test") | @sh),
   "HONK_CORE_TEST_BIN=" + (executable("honk_core") | @sh),
   "HONK_DATAPATH_TEST_BIN=" + (executable("ebpf_datapath_test") | @sh),
   "HONK_NFQUEUE_TEST_BIN=" + (executable("honk_nfqueue") | @sh),

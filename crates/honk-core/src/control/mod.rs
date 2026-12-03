@@ -500,6 +500,7 @@ impl ControlPlane {
         }
     }
 
+    #[cfg(any(target_os = "linux", all(feature = "embedded", packet_datapath)))]
     pub(crate) fn packet_udp_capacity(&self) -> usize {
         self.resource_budget.udp_endpoints.min(64)
     }

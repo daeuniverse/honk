@@ -80,6 +80,8 @@ struct Table {
 pub(crate) struct Queue {
     epoll: Arc<BudgetedEpollFd>,
     backend: BackendKind,
+    #[cfg(all(test, target_os = "linux"))]
+    probe_errno: Option<i32>,
     rx_buffers: u8,
     tag: u64,
     fence: Arc<DirectRelayFence>,
@@ -408,12 +410,21 @@ impl DirectUdpReactor {
             .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
             .checked_add(size_of::<Queue>() + 2 * size_of::<usize>() + saved_handle_bytes)?;
         let memory = budget.reserve(bytes)?;
+        #[cfg(all(test, target_os = "linux"))]
+        let mut probe_errno = None;
         #[cfg(target_os = "linux")]
-        let native = BackendKind::open_native(owner, || ring::Owner::open(&budget, &epoll, tag, n))
-            .unwrap_or_else(|error| {
-                tracing::warn!(?owner,%error,"UDP I/O backend request unavailable; using epoll");
-                None
-            });
+        let native = BackendKind::open_native(owner, || {
+            let result = ring::Owner::open(&budget, &epoll, tag, n);
+            #[cfg(test)]
+            if let Err(error) = &result {
+                probe_errno = error.raw_os_error();
+            }
+            result
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(?owner,%error,"UDP I/O backend request unavailable; using epoll");
+            None
+        });
         #[cfg(target_os = "linux")]
         let backend = if native.is_some() {
             BackendKind::IoUring
@@ -432,6 +443,8 @@ impl DirectUdpReactor {
         let queue = Arc::new(Queue {
             epoll,
             backend,
+            #[cfg(all(test, target_os = "linux"))]
+            probe_errno,
             rx_buffers: rx_buffers as u8,
             tag,
             budget,

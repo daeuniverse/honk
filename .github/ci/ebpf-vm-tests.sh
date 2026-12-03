@@ -54,6 +54,23 @@ case ${HONK_CI_HOST_SELECTION:?} in
   *) exit 2 ;;
 esac
 
+uring_test() {
+  local bin=$1 name=$2 marker=$3 log="$log_dir/$3.log"
+  test "$("$bin" "$name" --exact --list --format terse)" = "$name: test"
+  "$bin" "$name" --exact --nocapture --test-threads=1 2>&1 | tee "$log"
+  if grep -Fq SKIPPED_HOST_UNAVAILABLE "$log"; then return 1; fi
+  grep -Fq "$marker" "$log"
+  grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+}
+udp=control::udp_endpoint::direct::tests
+uring_test "$HONK_IO_LIB_TEST_BIN" udp::uring::tests::two_socket_batch_preserves_family_packet_info_ecn_gro_and_empty_payload HOST_URING_LOOPBACK_EXECUTED
+uring_test "$HONK_IO_LIB_TEST_BIN" udp::uring::tests::epoll_blocked_issuer_wakes_on_async_reply_after_empty_cq HOST_URING_EPOLL_BLOCKED_WAKE_EXECUTED
+uring_test "$HONK_IO_ALLOC_TEST_BIN" warmed_io_uring_batch_round_trips_without_allocating HOST_URING_ALLOC_FREE_EXECUTED
+uring_test "$HONK_CORE_TEST_BIN" "$udp::provided_buffers_step_down_only_as_far_as_the_budget_requires" HOST_URING_PBUF_LADDER_EXECUTED
+uring_test "$HONK_CORE_TEST_BIN" "$udp::io_uring_readable_turn_delivers_reply_without_extra_spin" HOST_URING_SAME_TURN_EXECUTED
+uring_test "$HONK_CORE_TEST_BIN" "$udp::io_uring_worker_epoll_wakes_on_delayed_reply_while_blocked" HOST_URING_WORKER_EPOLL_BLOCKED_WAKE_EXECUTED
+uring_test "$HONK_CORE_TEST_BIN" "$udp::io_uring_warmed_direct_exchange_allocates_nothing" HOST_URING_DIRECT_ALLOC_FREE_EXECUTED
+
 "$HONK_CORE_TEST_BIN" ebpf::real::tests --ignored --test-threads=1 \
   2>&1 | tee "$log_dir/honk-core-real.log"
 for real_test in \

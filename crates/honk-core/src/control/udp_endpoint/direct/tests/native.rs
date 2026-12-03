@@ -6,6 +6,7 @@ struct Fixture {
     peer: std::net::UdpSocket,
     scope: PacketScope,
     stats: Arc<StatsManager>,
+    published_peer: Option<crate::xdp::worker::PeerHold>,
     alive: Arc<honk_outbound::alive::AliveDialerSet>,
 }
 
@@ -25,12 +26,17 @@ fn client(port: u16) -> SocketAddr {
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    async fn new() -> Option<Self> {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let dst = peer.local_addr().unwrap();
         let (device, sender) = Device::new(0, client(41000), dst, false);
         let scope = device.scopes[0].clone();
+        if !native_available(&scope) {
+            drop((scope, sender));
+            device.stop().await;
+            return None;
+        }
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 8,
@@ -39,14 +45,15 @@ impl Fixture {
             )
             .unwrap(),
         );
-        Self {
+        Some(Self {
             device,
             peer,
             scope,
             pool,
             stats: Arc::new(StatsManager::new()),
+            published_peer: None,
             alive: Arc::new(honk_outbound::alive::AliveDialerSet::new()),
-        }
+        })
     }
 
     fn enqueue(&self, client: SocketAddr, data: &[u8]) -> EndpointReservation {
@@ -82,11 +89,11 @@ impl Fixture {
         let reply = if port == 41000 {
             self.pool.create_reply_socket(self.scope.scope(), dst, None)
         } else {
-            let hold = self
-                .scope
-                .hold_udp_source(client)
-                .unwrap()
-                .with_peer(self.device.drivers[0].local_peer_hold(client.ip()).unwrap());
+            let hold = self.scope.hold_udp_source(client).unwrap().with_peer(
+                self.published_peer
+                    .take()
+                    .expect("first published physical peer"),
+            );
             self.pool
                 .create_reply_socket(self.scope.scope(), dst, Some(&hold))
         }
@@ -182,6 +189,7 @@ impl Fixture {
         let (n, mut owner) = output.unwrap();
         let ip = wire::parse_ip(&frame[..n]).unwrap();
         let udp = &frame[ip.payload];
+        self.published_peer = self.device.drivers[0].local_peer_hold(client(41000).ip());
         assert!(self.device.drivers[0].complete_local(&mut owner));
         (u16::from_be_bytes([udp[2], udp[3]]), udp[8..].to_vec())
     }
@@ -192,8 +200,10 @@ impl Fixture {
             pool,
             scope,
             peer,
+            published_peer,
             ..
         } = self;
+        drop(published_peer);
         let budget = scope.budget();
         let dst = peer.local_addr().unwrap();
         for f in &flows {
@@ -215,7 +225,9 @@ impl Fixture {
 
 #[tokio::test]
 async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
-    let mut f = Fixture::new().await;
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
     assert_eq!(f.reactor().native.as_ref().unwrap().buffer_count(), 8);
     let (a, aa) = f.active(41000).await;
     let scope = f.scope.clone();
@@ -278,7 +290,9 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
 #[tokio::test]
 async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
     for receipt_first in [true, false] {
-        let mut f = Fixture::new().await;
+        let Some(mut f) = Fixture::new().await else {
+            return;
+        };
         let (a, addr) = f.active(41000).await;
         assert!(matches!(
             f.enqueue(a.client, b"cancel"),
@@ -329,7 +343,9 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
         (&[0; 65508][..], false, false),
         (FIRST, true, true),
     ] {
-        let mut f = Fixture::new().await;
+        let Some(mut f) = Fixture::new().await else {
+            return;
+        };
         let mut a = f.start_with(41000, data).await;
         let due = f.submit_before_timeout(&a.socket, cancel);
         let mut wire = [0; 32];
@@ -383,7 +399,9 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
 
 #[tokio::test]
 async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() {
-    let mut f = Fixture::new().await;
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
     let permits = f.pool.global_payload_bytes.available_permits();
     let mut a = f.start(41000).await;
     let due = f.submit_before_timeout(&a.socket, false);
@@ -447,4 +465,66 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
     a.socket.wake();
     drop(q);
     f.close(vec![a]).await;
+}
+
+pub(super) async fn allocations() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    let (a, addr) = f.active(41000).await;
+    let (up, down) = a.endpoint.byte_counters();
+    let mut cx = Context::from_waker(Waker::noop());
+    for seq in 0..8u8 {
+        assert!(matches!(
+            f.enqueue(a.client, &[seq]),
+            EndpointReservation::Enqueued
+        ));
+        f.peer.send_to(&[seq], addr).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut published = false;
+        loop {
+            let now = Instant::now();
+            assert!(now < until, "warmed ring stalled");
+            let reactor = f.reactor();
+            let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+            let more = reactor.service(&mut cx, now);
+            let delta = region.change();
+            if seq != 0 {
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "steady Direct UDP turn {seq}"
+                );
+            }
+            if !published && f.scope.with_udp_replies(|q| q.queued()) != 0 {
+                assert_eq!(f.publish(), (a.client.port(), vec![seq]));
+                published = true;
+                continue;
+            }
+            if published
+                && down.load(Ordering::Relaxed) == u64::from(seq) + 1
+                && up.load(Ordering::Relaxed) == FIRST.len() as u64 + u64::from(seq) + 1
+            {
+                break;
+            }
+            if !more {
+                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+                let n = f
+                    .device
+                    .epoll
+                    .as_ref()
+                    .unwrap()
+                    .wait(Some(until), Instant::now(), &mut events)
+                    .unwrap();
+                for e in &events[..n] {
+                    f.device.drivers[0].direct_socket_ready(e.u64, e.events);
+                }
+            }
+        }
+        let mut byte = [0; 1];
+        assert_eq!(f.peer.recv_from(&mut byte).unwrap(), (1, addr));
+        assert_eq!(byte, [seq]);
+    }
+    f.close(vec![a]).await;
+    println!("HOST_URING_DIRECT_ALLOC_FREE_EXECUTED");
 }

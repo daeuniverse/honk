@@ -468,6 +468,11 @@ mod tests {
             "127.0.0.1:9".parse().unwrap(),
             false,
         );
+        if !super::super::tests::native_available(&device.scopes[0]) {
+            drop(sender);
+            device.stop().await;
+            return;
+        }
         let budget = device.scopes[0].budget();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             device.drivers[0]

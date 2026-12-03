@@ -25,7 +25,7 @@ Added
 - Recognize the kernel's sole LINKDOWN flag on native IPv6 multicast routes only while their captured physical output is awaiting XDP-attach carrier recovery; keep final admission and other route facts strict.
 - Wait for the owned adaptive-test capture link to regain carrier before reconstructing its owner, retaining the original fixture deadline and strict production admission.
 - Re-arm XDP queue and topology read readiness after clearing a stale event, so a packet arriving after an empty owner pass wakes the owner instead of waiting for an unrelated deadline.
-- Compile honk-netstack, honk-xsk and honk-datapath at optimization level 3 in release-derived profiles while retaining the size-oriented default for other crates.
+- Compile honk-netstack, honk-xsk, honk-datapath and honk-io at optimization level 3 in release-derived profiles while retaining the size-oriented default for other crates.
 - Add `honk-io` for budgeted UDP batches with optional ECN and packet information; socket readiness and routing remain with the caller. On Linux, native thread owners can stage multiple sockets on one budgeted `io_uring`; cancellation does not release storage before the original operation completes.
 - Retain staged UDP sends on temporary ring submission pressure and retry on the same worker. UDP drop observations report `truncated_udp_datagram` for truncated data or control and `malformed_udp_peer` for invalid sender addresses.
 - Publish bounded, timestamped XDP socket and ring observations through native datapath details and Clash stats independently of DEBUG logging, preserving idle scheduling, explicit unavailable samples and capture lifecycle.
@@ -56,7 +56,7 @@ Added
 - Relay eligible plain TUN Direct TCP connections on their owning queues and retain the connected socket on registration refusal.
 - Build release versions of `honk-core` with `opt-level = 2` and stripped symbols.
 - Reuse bounded UDP reply slots on physical XDP and encode eligible single-frame replies directly in UMEM. Confirm these sends only after publishing their TX descriptors; return frame credit on completion.
-- Eligible plain TUN queues drive private Direct UDP on epoll. Native physical XDP workers batch these sockets on one `io_uring` watch per realm, with epoll fallback and no change in packet accounting. Selection follows the final unsniffed route; registration refusal returns the original socket. TUN credits funded output, XDP credits published descriptors, and shared or proxied flows keep their own drivers.
+- Eligible plain TUN queues drive private Direct UDP on epoll. Native physical XDP workers batch these sockets on one `io_uring` watch per worker-owned realm shard, with startup epoll fallback. A slow receiver can hold at most four shared slabs; a send timeout cancels only the send, not the receive socket. Selection follows the final unsniffed route; registration refusal returns the original socket. TUN credits funded output, XDP credits published descriptors, and shared or proxied flows keep their own drivers.
 - Direct sockets batch ready datagrams with Linux GRO and per-message GSO. If segmentation is refused, only the unsent suffix is retried on the same socket. Separately, plain TUN can offload single UDP checksums or coalesce compatible replies when the device negotiated USO.
 
 - Let embedders protect physical outbound sockets before use, supply bootstrap resolvers, and invalidate connections across network changes.
