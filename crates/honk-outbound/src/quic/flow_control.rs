@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use quinn::{Connection, VarInt};
+use super::{QuicConnStats, QuicConnection};
 
 use super::{AdaptiveFlowProfile, AdaptiveFlowProfiles};
 
@@ -20,80 +20,52 @@ impl AdaptiveFlowProfiles {
 pub(super) struct AdaptiveFlowSampler {
     last_sample_ms: u64,
     last_received_bytes: u64,
-    last_sent_bytes: u64,
     last_stream_data_blocked: u64,
     last_data_blocked: u64,
     receive_rate_ewma: u64,
-    send_rate_ewma: u64,
     connection_receive_high_samples: u8,
-    send_high_samples: u8,
 }
 
 impl AdaptiveFlowSampler {
-    pub(super) fn new(stats: &quinn::ConnectionStats, now: u64) -> Self {
+    pub(super) fn new(stats: &QuicConnStats, now: u64) -> Self {
         Self {
             last_sample_ms: now,
-            last_received_bytes: stats.flow_control.received_bytes,
-            last_sent_bytes: stats.flow_control.sent_bytes,
-            last_stream_data_blocked: stats.frame_rx.stream_data_blocked,
-            last_data_blocked: stats.frame_rx.data_blocked,
+            last_received_bytes: stats.rx_bytes,
+            last_stream_data_blocked: stats.stream_blocked,
+            last_data_blocked: stats.data_blocked,
             receive_rate_ewma: 0,
-            send_rate_ewma: 0,
             connection_receive_high_samples: 0,
-            send_high_samples: 0,
         }
     }
 
     pub(super) fn observe(
         &mut self,
         profile: &mut AdaptiveFlowProfile,
-        stats: &quinn::ConnectionStats,
+        stats: &QuicConnStats,
         now: u64,
     ) {
         let elapsed_ms = now.saturating_sub(self.last_sample_ms);
         if elapsed_ms == 0 {
             return;
         }
-        let received = stats
-            .flow_control
-            .received_bytes
-            .saturating_sub(self.last_received_bytes);
-        let sent = stats
-            .flow_control
-            .sent_bytes
-            .saturating_sub(self.last_sent_bytes);
+        let received = stats.rx_bytes.saturating_sub(self.last_received_bytes);
         let stream_data_blocked = stats
-            .frame_rx
-            .stream_data_blocked
+            .stream_blocked
             .saturating_sub(self.last_stream_data_blocked);
-        let data_blocked = stats
-            .frame_rx
-            .data_blocked
-            .saturating_sub(self.last_data_blocked);
+        let data_blocked = stats.data_blocked.saturating_sub(self.last_data_blocked);
         self.last_sample_ms = now;
-        self.last_received_bytes = stats.flow_control.received_bytes;
-        self.last_sent_bytes = stats.flow_control.sent_bytes;
-        self.last_stream_data_blocked = stats.frame_rx.stream_data_blocked;
-        self.last_data_blocked = stats.frame_rx.data_blocked;
+        self.last_received_bytes = stats.rx_bytes;
+        self.last_stream_data_blocked = stats.stream_blocked;
+        self.last_data_blocked = stats.data_blocked;
         self.receive_rate_ewma = flow_rate_ewma(
             self.receive_rate_ewma,
             bytes_per_second(received, elapsed_ms),
         );
-        self.send_rate_ewma =
-            flow_rate_ewma(self.send_rate_ewma, bytes_per_second(sent, elapsed_ms));
-
-        let receive_bdp = flow_bdp_bytes(self.receive_rate_ewma, stats.path.rtt);
-        let send_bdp = flow_bdp_bytes(self.send_rate_ewma, stats.path.rtt);
-        let receive_credit_pressured = flow_credit_pressured(
-            stats.flow_control.receive_window_available,
-            stats.flow_control.receive_window,
-        );
-        let receive_near = stats.path.rtt >= FLOW_CONTROL_MIN_RTT
-            && flow_nears_window(
-                receive_bdp,
-                stats.flow_control.receive_window,
-                receive_credit_pressured,
-            );
+        let receive_bdp = flow_bdp_bytes(self.receive_rate_ewma, stats.rtt);
+        let receive_credit_pressured =
+            flow_credit_pressured(stats.receive_available, stats.receive_window);
+        let receive_near = stats.rtt >= FLOW_CONTROL_MIN_RTT
+            && flow_nears_window(receive_bdp, stats.receive_window, receive_credit_pressured);
         // DATA_BLOCKED is direct peer evidence that our advertised window is
         // the constraint: it fires below the RTT gate and independent of the
         // goodput estimate, which is understated exactly while the window
@@ -108,7 +80,7 @@ impl AdaptiveFlowSampler {
             received == 0 && receive_near && receive_credit_pressured,
             receive_bdp,
             if receive_blocked {
-                stats.flow_control.receive_window.saturating_mul(2)
+                stats.receive_window.saturating_mul(2)
             } else {
                 0
             },
@@ -118,27 +90,7 @@ impl AdaptiveFlowSampler {
             &mut profile.stream_receive_floor,
             &mut profile.last_stream_receive_adjust_ms,
             stream_data_blocked != 0,
-            stats.flow_control.stream_receive_window,
-            now,
-        );
-        let send_credit_pressured = flow_credit_pressured(
-            stats.flow_control.send_window_available,
-            stats.flow_control.send_window,
-        );
-        let send_near = stats.path.rtt >= FLOW_CONTROL_MIN_RTT
-            && flow_nears_window(
-                send_bdp,
-                stats.flow_control.send_window,
-                send_credit_pressured,
-            );
-        update_flow_window(
-            &mut self.send_high_samples,
-            &mut profile.send_floor,
-            &mut profile.last_send_adjust_ms,
-            sent != 0 && send_near,
-            sent == 0 && send_near && send_credit_pressured,
-            send_bdp,
-            0,
+            stats.stream_window,
             now,
         );
     }
@@ -234,36 +186,21 @@ fn update_stream_receive_window(
 }
 
 pub(super) fn apply_flow_control_profile(
-    conn: &Connection,
-    stats: &quinn::ConnectionStats,
+    conn: &QuicConnection,
+    stats: &QuicConnStats,
     profile: &AdaptiveFlowProfile,
 ) {
-    if profile.stream_receive_floor > stats.flow_control.stream_receive_window {
-        conn.set_stream_receive_window(
-            VarInt::try_from(profile.stream_receive_floor)
-                .expect("stream receive floor originated from a QUIC window"),
+    if profile.stream_receive_floor > stats.stream_window
+        || profile.connection_receive_floor > stats.receive_window
+    {
+        conn.ensure_recv_window_lower_bound(
+            profile.connection_receive_floor,
+            profile.stream_receive_floor,
         );
-    }
-    if profile.connection_receive_floor > stats.flow_control.receive_window {
-        conn.set_receive_window(
-            VarInt::try_from(profile.connection_receive_floor)
-                .expect("connection receive floor originated from a QUIC window"),
-        );
-    }
-    if profile.send_floor > stats.flow_control.send_window {
-        conn.set_send_window(profile.send_floor);
     }
 }
 
-pub(super) fn seed_flow_control_profile(
-    profile: &mut AdaptiveFlowProfile,
-    stats: &quinn::ConnectionStats,
-) {
-    profile.connection_receive_floor = profile
-        .connection_receive_floor
-        .max(stats.flow_control.receive_window);
-    profile.stream_receive_floor = profile
-        .stream_receive_floor
-        .max(stats.flow_control.stream_receive_window);
-    profile.send_floor = profile.send_floor.max(stats.flow_control.send_window);
+pub(super) fn seed_flow_control_profile(profile: &mut AdaptiveFlowProfile, stats: &QuicConnStats) {
+    profile.connection_receive_floor = profile.connection_receive_floor.max(stats.receive_window);
+    profile.stream_receive_floor = profile.stream_receive_floor.max(stats.stream_window);
 }

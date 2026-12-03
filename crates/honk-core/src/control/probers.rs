@@ -87,7 +87,7 @@ pub(super) struct QuicScoreTarget {
     addr: SocketAddr,
     host: String,
     identity: ScoreTarget,
-    config: quinn::ClientConfig,
+    config: Arc<honk_outbound::quic::QuicClientConfig>,
 }
 
 pub(super) struct QuicScoreProbeTarget {
@@ -566,8 +566,7 @@ async fn score_quic_probe(
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
-            &target.host,
-            &target.config,
+            target.config.clone(),
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             cancel.clone(),
         )
@@ -715,6 +714,8 @@ async fn resolve_quic_score_target(
         .parse::<std::net::IpAddr>()
         .map_or_else(|_| ScoreTarget::domain(&host, port), |_| addr.into());
     let tls_node = Node {
+        host: host.clone(),
+        port,
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 quic: honk_config::node::QuicOptions {

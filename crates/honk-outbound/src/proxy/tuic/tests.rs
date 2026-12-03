@@ -1,6 +1,6 @@
 use super::*;
 use crate::quic::testutil;
-use quinn::VarInt;
+
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -57,7 +57,7 @@ async fn start_server_with_alpn(
     addr
 }
 
-async fn handle_connection(conn: quinn::Connection, password: &'static str) {
+async fn handle_connection(conn: crate::quic::QuicConnection, password: &'static str) {
     // Uni streams: authenticate + UDP-over-stream packets.
     let uni_conn = conn.clone();
     tokio::spawn(async move {
@@ -86,7 +86,7 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
                             return;
                         }
                         if token != rest[16..] {
-                            conn.close(VarInt::from_u32(0xfffffff1), b"authentication failed");
+                            conn.close(0xfffffff1, b"authentication failed");
                         }
                     }
                     (TUIC_VERSION, CMD_PACKET) => {
@@ -133,7 +133,7 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
                 let mut buf = [0u8; 8192];
                 loop {
                     match recv.read(&mut buf).await {
-                        Ok(Some(n)) => {
+                        Ok(n) if n != 0 => {
                             if send.write_all(&buf[..n]).await.is_err() {
                                 return;
                             }
@@ -150,7 +150,7 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
             break;
         };
         if data.len() >= 2 && data[0] == TUIC_VERSION && data[1] == CMD_PACKET {
-            let _ = conn.send_datagram(data);
+            let _ = conn.send_datagram(data).await;
         }
     }
 }

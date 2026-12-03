@@ -38,10 +38,12 @@ pub(super) struct SessionPolicy {
 impl PreparedTls {
     pub(crate) async fn for_node(node: &Node, alpn: &[&[u8]]) -> Result<Self> {
         let tls = node.tls().context("node has no QUIC TLS configuration")?;
-        ensure!(
-            tls.alpn.is_empty(),
-            "TCP TLS ALPN is unsupported for QUIC; use protocol-specific ALPN"
-        );
+        if !tls.alpn.is_empty() {
+            return Err(honk_config::ConfigError::Validation(
+                "TCP TLS ALPN is unsupported for QUIC; use protocol-specific ALPN".into(),
+            )
+            .into());
+        }
         let name = tls.sni.as_deref().unwrap_or(node.host());
         let ech = match crate::tls::load_ech_config_list(node)? {
             None if tls.ech_enabled => crate::tls::discover_ech_config(name).await?,

@@ -6,7 +6,7 @@ use super::{
     core::QuicConnCore,
     receipts::{ReceiptNotifications, SendReceipts, StreamRange},
 };
-use crate::quic::endpoint::gso_transmit_segments;
+use crate::quic::gso_transmit_segments;
 
 pub(crate) struct FlatSegMeta {
     pub bytes: Range<usize>,

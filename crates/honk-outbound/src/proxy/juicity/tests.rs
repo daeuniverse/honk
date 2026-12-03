@@ -1,6 +1,6 @@
 use super::*;
 use crate::quic::testutil;
-use quinn::VarInt;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// AUTHENTICATE command byte (the shared `exporter_auth` writes it
@@ -49,7 +49,7 @@ async fn start_server(password: &'static str) -> SocketAddr {
 
 /// Uni stream: authenticate (stays open; only the first 50 bytes are the
 /// auth frame).
-fn authenticate(uni_conn: quinn::Connection, password: &'static str) {
+fn authenticate(uni_conn: crate::quic::QuicConnection, password: &'static str) {
     tokio::spawn(async move {
         loop {
             let Ok(mut recv) = uni_conn.accept_uni().await else {
@@ -77,14 +77,14 @@ fn authenticate(uni_conn: quinn::Connection, password: &'static str) {
                     return;
                 }
                 if token != rest[16..] {
-                    conn.close(VarInt::from_u32(0xfffffff1), b"authentication failed");
+                    conn.close(0xfffffff1, b"authentication failed");
                 }
             });
         }
     });
 }
 
-async fn handle_connection(conn: quinn::Connection, password: &'static str) {
+async fn handle_connection(conn: crate::quic::QuicConnection, password: &'static str) {
     authenticate(conn.clone(), password);
     // Bi streams: TCP echo / UDP frame echo.
     loop {
@@ -104,7 +104,7 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
                     let mut buf = [0u8; 8192];
                     loop {
                         match recv.read(&mut buf).await {
-                            Ok(Some(n)) => {
+                            Ok(n) if n != 0 => {
                                 if send.write_all(&buf[..n]).await.is_err() {
                                     return;
                                 }
@@ -273,7 +273,7 @@ fn ip(addr: &str) -> Peer {
     Peer::Ip(addr.parse().unwrap())
 }
 
-async fn read_peer(recv: &mut quinn::RecvStream) -> Option<Peer> {
+async fn read_peer(recv: &mut crate::quic::QuicRecvStream) -> Option<Peer> {
     let mut atyp = [0u8; 1];
     read_exact(recv, &mut atyp).await.ok()?;
     Some(match atyp[0] {
@@ -367,7 +367,7 @@ async fn start_wire_server() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
                                         }
                                     }
                                     Cmd::Fail => {
-                                        let _ = send.reset(VarInt::from_u32(7));
+                                        let _ = send.reset(7);
                                         stopper.notify_one();
                                         return;
                                     }
@@ -391,7 +391,7 @@ async fn start_wire_server() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
                             _ = frames_in => {}
                             _ = stop.notified() => {}
                         }
-                        let _ = recv.stop(VarInt::from_u32(7));
+                        let _ = recv.stop(7);
                     });
                 }
             });

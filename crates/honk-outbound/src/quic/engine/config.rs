@@ -14,12 +14,11 @@ use super::{
     tls::{PreparedTls, SessionPolicy},
 };
 use crate::quic::{
-    endpoint::{clamp_quic_payload_size, default_gso_enabled},
-    flow_control::FLOW_CONTROL_MAX_WINDOW,
+    clamp_quic_payload_size, default_gso_enabled, flow_control::FLOW_CONTROL_MAX_WINDOW,
 };
 
 #[derive(Clone, Copy, Default)]
-pub(crate) enum QuicCongestion {
+pub enum QuicCongestion {
     #[default]
     Cubic,
     NewReno,
@@ -28,7 +27,7 @@ pub(crate) enum QuicCongestion {
 }
 
 impl QuicCongestion {
-    pub(crate) fn named(name: Option<&str>) -> Self {
+    pub fn named(name: Option<&str>) -> Self {
         match name.unwrap_or("cubic") {
             "cubic" => Self::Cubic,
             "reno" | "new_reno" => Self::NewReno,
@@ -72,14 +71,14 @@ impl QuicCongestion {
 }
 
 #[derive(Copy, Clone)]
-pub(crate) enum Usage {
+pub enum Usage {
     Proxy { datagrams: bool },
     Doq,
     Doh3,
 }
 
 #[derive(Clone)]
-pub(crate) struct TransportOptions {
+pub struct TransportOptions {
     pub usage: Usage,
     pub congestion: QuicCongestion,
     pub keep_alive: Option<Duration>,
@@ -89,6 +88,15 @@ pub(crate) struct TransportOptions {
     pub disable_pmtud: bool,
     pub obfuscated: bool,
     pub port_hopping: bool,
+}
+
+impl TransportOptions {
+    pub fn with_congestion(name: Option<&str>) -> Self {
+        Self {
+            congestion: QuicCongestion::named(name),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for TransportOptions {
@@ -107,16 +115,23 @@ impl Default for TransportOptions {
     }
 }
 
-pub(crate) struct QuicClientConfig {
+pub struct QuicClientConfig {
     pub(super) wire: quiche::Config,
     pub(super) session: SessionPolicy,
     pub keep_alive: Option<Duration>,
     pub max_udp_payload_size: u16,
     pub gso_enabled: bool,
     pub datagrams: bool,
-    pub is_brutal: bool,
 }
 
+impl std::fmt::Debug for QuicClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuicClientConfig")
+            .field("max_udp_payload_size", &self.max_udp_payload_size)
+            .field("datagrams", &self.datagrams)
+            .finish_non_exhaustive()
+    }
+}
 impl QuicClientConfig {
     pub(crate) fn new(tls: PreparedTls, options: TransportOptions) -> Result<Self> {
         let mut wire =
@@ -124,7 +139,8 @@ impl QuicClientConfig {
         wire.set_application_protos_wire_format(&tls.alpn_wire)?;
         options.congestion.apply(&mut wire);
         wire.set_max_idle_timeout(30_000);
-        wire.set_send_capacity_factor(2.0);
+        // This fork multiplies min(cwnd, remaining MAX_DATA); a factor above one can overrun peer credit.
+        wire.set_send_capacity_factor(1.0);
         wire.set_max_outstanding_sent_packets(NonZeroUsize::new(65_536));
         wire.set_max_recv_buf_chunks(NonZeroUsize::new(1024));
         let stream = options.stream_window;
@@ -165,8 +181,20 @@ impl QuicClientConfig {
                 && !options.port_hopping
                 && GSO_OVERRIDE.unwrap_or_else(|| default_gso_enabled(mtu)),
             datagrams,
-            is_brutal: matches!(options.congestion, QuicCongestion::Brutal(_)),
         })
+    }
+
+    pub fn for_dns(host: &str, port: u16, sni: &str, doh3: bool) -> Result<Arc<Self>> {
+        let alpn: &[u8] = if doh3 { b"h3" } else { b"doq" };
+        let tls = PreparedTls::new(host, port, sni, &[alpn], Default::default())?;
+        Ok(Arc::new(Self::new(
+            tls,
+            TransportOptions {
+                usage: if doh3 { Usage::Doh3 } else { Usage::Doq },
+                keep_alive: Some(Duration::from_secs(15)),
+                ..Default::default()
+            },
+        )?))
     }
 
     pub(crate) fn connect(

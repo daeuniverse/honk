@@ -13,7 +13,7 @@ use super::{
     buf::BytesBufFactory,
     config::QuicClientConfig,
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
-    receipts::{ReceiptNotifications, SendReceipt, SendReceipts},
+    receipts::{ReceiptNotifications, SendReceipts},
     tls::TicketUpdate,
 };
 
@@ -39,7 +39,7 @@ pub(crate) struct QuicConnCore {
 pub(crate) struct Waiters {
     pub read: HashMap<u64, Waker>,
     pub write: HashMap<u64, Waker>,
-    stopped: HashMap<u64, StreamError>,
+    pub(super) stopped: HashMap<u64, StreamError>,
     pub open_bidi: Vec<Waker>,
     pub open_uni: Vec<Waker>,
     pub accept_bidi: Vec<Waker>,
@@ -55,11 +55,6 @@ impl Waiters {
         if !list.iter().any(|other| other.will_wake(w)) {
             list.push(w.clone());
         }
-    }
-
-    pub(crate) fn forget_stream(&mut self, id: u64) {
-        self.read.remove(&id);
-        self.forget_writer(id);
     }
 
     pub(super) fn forget_writer(&mut self, id: u64) {
@@ -90,43 +85,54 @@ impl CoreEvents {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct IoCount {
     pub bytes: u64,
     pub datagrams: u64,
     pub ios: u64,
 }
 
-impl IoCount {
-    pub(crate) fn record(&mut self, bytes: usize, datagrams: usize) {
-        self.bytes += bytes as u64;
-        self.datagrams += datagrams as u64;
-        self.ios += 1;
-    }
-}
-
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct UdpIoStats {
     pub rx: IoCount,
     pub tx: IoCount,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct QuicConnStats {
     pub tx_bytes: u64,
     pub rx_bytes: u64,
     pub acknowledged: u64,
-    pub lost: usize,
+    pub lost: u64,
     pub pmtu_drops: u64,
     pub handshake_confirmed: bool,
-    pub path: Option<quiche::PathStats>,
-    pub flow: quiche::FlowControlStats,
-    pub transport: quiche::Stats,
+    pub sent: u64,
+    pub sent_ack_eliciting: u64,
+    pub ack_frames: u64,
+    pub sent_pmtud_probes: u64,
+    pub lost_pmtud_probes: u64,
+    pub congestion_events: u64,
+    pub rtt: std::time::Duration,
+    pub cwnd: u64,
+    pub mtu: u64,
+    pub lost_bytes: u64,
+    pub receive_window: u64,
+    pub receive_available: u64,
+    pub stream_window: u64,
+    pub send_window: u64,
+    pub send_available: u64,
+    pub data_blocked: u64,
+    pub stream_blocked: u64,
+    pub dgram_sent: u64,
+    pub dgram_recv: u64,
     pub udp: UdpIoStats,
 }
 
-pub(crate) struct Written {
+type Accepted = (usize, Option<std::ops::Range<u64>>);
+
+pub struct Written {
     pub bytes: usize,
-    pub receipt: Option<SendReceipt>,
+    pub receipt: Option<super::receipts::SendReceipt>,
 }
 
 impl QuicConnCore {
@@ -135,12 +141,14 @@ impl QuicConnCore {
         config: Arc<QuicClientConfig>,
         offered_ticket: Option<Bytes>,
     ) -> Self {
+        let local = u64::from(conn.is_server());
+        let peer = 1 - local;
         Self {
             conn,
             gso_enabled: config.gso_enabled,
-            next_local: [0, 2],
-            next_peer: [1, 3],
-            peer_limit: [1, 3],
+            next_local: [local, local + 2],
+            next_peer: [peer, peer + 2],
+            peer_limit: [peer, peer + 2],
             config,
             offered_ticket,
             h3: None,
@@ -177,16 +185,33 @@ impl QuicConnCore {
             }
             self.last_pmtu = Some((p.local_addr, p.peer_addr, p.pmtu));
         }
+        let transport = self.conn.stats();
         QuicConnStats {
             tx_bytes: flow.tx_data,
             rx_bytes: flow.rx_consumed,
             acknowledged: path.as_ref().map_or(0, |p| p.acked_ack_eliciting),
-            lost: path.as_ref().map_or(0, |p| p.lost),
+            lost: path.as_ref().map_or(0, |p| p.lost as u64),
             handshake_confirmed: self.conn.is_handshake_confirmed(),
             pmtu_drops: self.pmtu_drops,
-            path,
-            flow,
-            transport: self.conn.stats(),
+            sent: path.as_ref().map_or(0, |p| p.sent as u64),
+            sent_ack_eliciting: path.as_ref().map_or(0, |p| p.sent_ack_eliciting),
+            ack_frames: path.as_ref().map_or(0, |p| p.ack_frames_rx),
+            sent_pmtud_probes: path.as_ref().map_or(0, |p| p.sent_pmtud_probes),
+            lost_pmtud_probes: path.as_ref().map_or(0, |p| p.lost_pmtud_probes),
+            congestion_events: path.as_ref().map_or(0, |p| p.congestion_events),
+            rtt: path.as_ref().map_or(std::time::Duration::ZERO, |p| p.rtt),
+            cwnd: path.as_ref().map_or(0, |p| p.cwnd as u64),
+            mtu: path.as_ref().map_or(0, |p| p.pmtu as u64),
+            lost_bytes: path.as_ref().map_or(0, |p| p.lost_bytes),
+            receive_window: flow.rx_window,
+            receive_available: flow.rx_max_data.saturating_sub(flow.rx_data),
+            stream_window: flow.max_stream_rx_window,
+            send_window: flow.tx_max_data,
+            send_available: flow.tx_max_data.saturating_sub(flow.tx_data),
+            data_blocked: transport.data_blocked_recv_count,
+            stream_blocked: transport.stream_data_blocked_recv_count,
+            dgram_sent: transport.dgram_sent as u64,
+            dgram_recv: transport.dgram_recv as u64,
             udp: self.udp,
         }
     }
@@ -217,7 +242,11 @@ impl QuicConnCore {
     }
 
     fn discover_peer_streams(&mut self) {
-        for id in self.conn.readable().filter(|id| id & 1 == 1) {
+        for id in self
+            .conn
+            .readable()
+            .filter(|id| id & 1 == self.next_peer[0] & 1)
+        {
             let limit = &mut self.peer_limit[((id >> 1) & 1) as usize];
             *limit = (*limit).max(id + 4);
         }
@@ -287,9 +316,23 @@ impl QuicConnCore {
         &mut self,
         id: u64,
         chunks: &mut [Bytes],
+        prefix: usize,
+        track: bool,
+    ) -> Poll<Result<Written, StreamError>> {
+        self.accept_chunks(id, chunks, prefix, track)
+            .map_ok(|(bytes, range)| Written {
+                bytes,
+                receipt: range.map(|range| self.receipts.register(id, range)),
+            })
+    }
+
+    pub(super) fn accept_chunks(
+        &mut self,
+        id: u64,
+        chunks: &mut [Bytes],
         unobserved_prefix: usize,
         register_receipt: bool,
-    ) -> Poll<Result<Written, StreamError>> {
+    ) -> Poll<Result<Accepted, StreamError>> {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
@@ -356,11 +399,9 @@ impl QuicConnCore {
                 Err(_) => break,
             }
         }
-        let receipt = (register_receipt && bytes > unobserved_prefix).then(|| {
-            self.receipts
-                .register(id, start + unobserved_prefix as u64..start + bytes as u64)
-        });
-        Poll::Ready(Ok(Written { bytes, receipt }))
+        let range = (register_receipt && bytes > unobserved_prefix)
+            .then(|| start + unobserved_prefix as u64..start + bytes as u64);
+        Poll::Ready(Ok((bytes, range)))
     }
 
     pub(crate) fn read_stream(
@@ -376,7 +417,7 @@ impl QuicConnCore {
             Err(quiche::Error::Done) => Poll::Pending,
             // A higher-numbered peer stream implicitly opens the intervening IDs.
             Err(quiche::Error::InvalidStreamState(_))
-                if id & 1 == 1 && !self.conn.stream_closed(id) =>
+                if id & 1 == self.next_peer[0] & 1 && !self.conn.stream_closed(id) =>
             {
                 Poll::Pending
             }

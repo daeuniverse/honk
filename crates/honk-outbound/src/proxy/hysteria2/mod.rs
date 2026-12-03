@@ -1,4 +1,4 @@
-//! Hysteria2 proxy handler over real QUIC (quinn), wire-compatible with the
+//! Hysteria2 proxy handler over real QUIC, wire-compatible with the
 //! official hysteria2 server and sing-box's hysteria2 outbound.
 //!
 //! Protocol summary, implemented against the sing-quic reference
@@ -26,7 +26,7 @@
 //! - **Salamander obfuscation** (`salamander.go`): when `hy2_obfs` is set,
 //!   every UDP datagram on the wire gets an 8-byte random salt prefix and the
 //!   payload XORed with `BLAKE2b-256(password ++ salt)` repeated. Implemented
-//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`).
+//!   as a per-socket datagram filter.
 //! - **Congestion control**: without bandwidth hints the connection runs BBR
 //!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
 //!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in
@@ -43,7 +43,7 @@
 //! accepts both forms).
 
 use std::collections::HashMap;
-use std::io::{self, IoSliceMut, Write as _};
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,7 +56,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use honk_config::node::Node;
 use honk_config::options::vocab::parse_port_hopping;
-use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -119,7 +118,7 @@ const UDP_SESSION_QUEUE_CAP: usize = 256;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     udp_disabled: bool,
     sessions: SessionMap,
     next_session: AtomicU32,
@@ -131,7 +130,11 @@ struct Hy2ConnState {
     /// H3 client preface streams (control + QPACK encoder/decoder). Held
     /// open for the life of the connection: dropping the send half finishes
     /// the stream, and closing a critical H3 stream is a connection error.
-    _preface: (quinn::SendStream, quinn::SendStream, quinn::SendStream),
+    _preface: (
+        crate::quic::QuicSendStream,
+        crate::quic::QuicSendStream,
+        crate::quic::QuicSendStream,
+    ),
 }
 
 impl QuicConnState for Hy2ConnState {
@@ -149,9 +152,13 @@ impl QuicConnState for Hy2ConnState {
 
 impl Hy2ConnState {
     fn new(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         udp_disabled: bool,
-        preface: (quinn::SendStream, quinn::SendStream, quinn::SendStream),
+        preface: (
+            crate::quic::QuicSendStream,
+            crate::quic::QuicSendStream,
+            crate::quic::QuicSendStream,
+        ),
     ) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -467,7 +474,7 @@ impl Hy2Client {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<Hy2ConnState>)> {
+    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<Hy2ConnState>)> {
         let password = &self.password;
         let rx_bytes_per_second = self.rx_bytes_per_second;
         self.quic
@@ -482,7 +489,7 @@ impl Hy2Client {
 /// with the `POST https://hysteria/auth` exchange (`client.go:533-605`).
 /// Runs inside the single-flight critical section of `QuicClient`.
 async fn authenticate(
-    conn: &quinn::Connection,
+    conn: &crate::quic::QuicConnection,
     password: &str,
     rx_bytes_per_second: u64,
     timeout: Duration,
@@ -601,50 +608,39 @@ impl Hysteria2Handler {
                 ))
             })
             .transpose()?;
-        let server_name = hy2
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
         // A positive upload hint selects the fixed-rate sender; no hint uses BBR.
-        let factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match hy2.up_mbps
-        {
-            Some(mbps) if mbps > 0 => Arc::new(crate::quic::BrutalConfig::from_bps(
-                u64::from(mbps) * 1_000_000,
-            )),
-            _ => crate::quic::congestion_factory(Some("bbr")),
+        let congestion = match hy2.up_mbps {
+            Some(mbps) if mbps > 0 => {
+                crate::quic::QuicCongestion::Brutal(u64::from(mbps) * 1_000_000)
+            }
+            _ => crate::quic::QuicCongestion::Bbr,
         };
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
-                congestion: Some(factory),
+                congestion,
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
-                // Download throughput is capped by our advertised receive
-                // windows (window/RTT): quinn's 1.25 MiB stream default
-                // tops out around 2 Gbps on a LAN. Stream window keeps the
-                // single-flow ceiling high. The conn window starts at 8 MiB
-                // and quinn doubles it up to 32 MiB only while the
-                // application drains it faster than four RTTs per window.
-                stream_receive_window: hy2.init_stream_recv_window.or(Some(8 << 20)),
-                conn_receive_window: hy2.init_conn_recv_window.or(Some(8 << 20)),
-                disable_mtu_discovery: hy2.disable_mtu_discovery == Some(true),
-                max_udp_payload_size: hy2.quic.mtu,
+                stream_window: hy2.init_stream_recv_window.unwrap_or(8 << 20),
+                conn_window: hy2.init_conn_recv_window.unwrap_or(8 << 20),
+                disable_pmtud: hy2.disable_mtu_discovery == Some(true),
+                max_udp_payload_size: hy2.quic.mtu.unwrap_or(1252),
+                obfuscated: obfs.is_some(),
+                port_hopping: hop.is_some(),
+                ..Default::default()
             },
         )
         .await?;
-        let quic = QuicClient::new(node.host().to_string(), node.port, server_name, config)
+        let quic = QuicClient::new(node.host().to_string(), node.port, config)
             .with_flow_control_profiles(profiles);
-        let mtu = hy2.quic.mtu.unwrap_or(1252);
-        let quic = quic.with_max_udp_payload_size(mtu);
         let quic = match (obfs, hop) {
             (None, None) => quic,
-            (obfs, hop) => quic.with_endpoint_factory(hy2_endpoint_factory(
-                obfs.map(|p| Arc::from(p.as_bytes())),
-                hop,
-                mtu,
-            )),
+            (obfs, hop) => {
+                let obfs: Option<Arc<[u8]>> = obfs.map(|p| Arc::from(p.as_bytes()));
+                quic.with_udp_filter_factory(move || {
+                    Box::new(Hy2PacketFilter::new(obfs.clone(), hop.clone()))
+                })
+            }
         };
         Ok(Arc::new(Hy2Client {
             quic,

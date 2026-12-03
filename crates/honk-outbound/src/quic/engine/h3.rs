@@ -12,7 +12,7 @@ use super::{
 const CANCEL: u64 = 0x10c;
 
 #[derive(Debug, Default)]
-pub(crate) struct H3Response {
+pub struct H3Response {
     pub status: u16,
     pub headers: Vec<Header>,
     pub body: Vec<u8>,
@@ -124,7 +124,11 @@ impl QuicConnCore {
                             Ok(n) if n <= slot.max - response.body.len() => {
                                 response.body.extend_from_slice(&buf[..n])
                             }
-                            Ok(_) => break Err(protocol("HTTP/3 response body exceeds limit")),
+                            Ok(n) => {
+                                break Err(H3Error::BodyLimit(
+                                    response.body.len().saturating_add(n),
+                                ));
+                            }
                             Err(h3::Error::Done) => break Ok(()),
                             Err(e) => break Err(protocol(e)),
                         }
@@ -161,7 +165,7 @@ impl Drop for Session {
     }
 }
 #[derive(Clone)]
-pub(crate) struct H3Client(Arc<Session>);
+pub struct H3Client(Arc<Session>);
 struct Doh3RequestGuard<'a> {
     conn: &'a QuicConnection,
     id: u64,
@@ -180,7 +184,7 @@ impl Drop for Doh3RequestGuard<'_> {
     }
 }
 impl H3Client {
-    pub(crate) fn new(conn: QuicConnection) -> Result<Self, H3Error> {
+    pub fn new(conn: QuicConnection) -> Result<Self, H3Error> {
         let shared = conn.shared();
         let mut c = shared.core.lock();
         if let Some(e) = c.close_reason() {
@@ -202,11 +206,26 @@ impl H3Client {
         Ok(Self(Arc::new(Session(conn))))
     }
 
-    pub(crate) async fn send_request(
+    pub fn is_draining(&self) -> bool {
+        self.0.0.shared().core.lock().requests.goaway
+    }
+
+    pub async fn send_request(
+        &self,
+        headers: &[Header],
+        body: Bytes,
+        max_response_bytes: usize,
+    ) -> Reply {
+        self.send_request_observed(headers, body, max_response_bytes, || {})
+            .await
+    }
+
+    pub async fn send_request_observed(
         &self,
         headers: &[Header],
         mut body: Bytes,
         max_response_bytes: usize,
+        sent: impl FnOnce(),
     ) -> Reply {
         let conn = &self.0.0;
         let shared = conn.shared();
@@ -278,6 +297,9 @@ impl H3Client {
             if !body.is_empty() {
                 tokio::select! { r = &mut reply => return r.map_err(protocol)?, _ = progress => () }
             }
+        }
+        if body.is_empty() {
+            sent();
         }
         reply.await.map_err(protocol)?
     }

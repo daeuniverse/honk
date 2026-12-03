@@ -78,7 +78,7 @@ impl Shared {
             let mut core = self.core.lock();
             core.gso_enabled = gso;
             core.udp.tx.ios += calls;
-            if confirmed {
+            if bytes != 0 {
                 core.udp.tx.bytes += bytes as u64;
                 core.udp.tx.datagrams += count as u64;
             }
@@ -177,7 +177,17 @@ impl Driver {
     ) -> anyhow::Result<Self> {
         let local = io.local(remote);
         let cid = rand::random::<[u8; 16]>();
-        let mut core = config.connect(&quiche::ConnectionId::from_ref(&cid), local, remote)?;
+        let core = config.connect(&quiche::ConnectionId::from_ref(&cid), local, remote)?;
+        Self::from_core(io, local, remote, core, admission)
+    }
+
+    pub(super) fn from_core(
+        io: DriverIo,
+        local: SocketAddr,
+        remote: SocketAddr,
+        mut core: QuicConnCore,
+        admission: Admission,
+    ) -> anyhow::Result<Self> {
         core.gso_enabled &= io.supports_gso();
         if let Some(token) = admission.token {
             token.epoch.check()?;
@@ -205,7 +215,19 @@ impl Driver {
     }
 
     pub(super) fn start(self, owner: Option<&Arc<TaskOwner>>) -> io::Result<SharedTask> {
-        spawn_joinable(owner, self.run())
+        if matches!(self.io, DriverIo::Direct(_)) {
+            let stop = Arc::new(Notify::new());
+            let signal = stop.clone();
+            let shared = self.shared();
+            spawn_joinable(owner, Some(stop), async move {
+                let mut run = std::pin::pin!(self.run());
+                tokio::select! {()=&mut run=>(),_=signal.notified()=>{
+                    shared.close(0,b"outbound runtime closed");let _=tokio::time::timeout(Duration::from_secs(2),run).await;
+                }}
+            })
+        } else {
+            spawn_joinable(owner, None, self.run())
+        }
     }
 
     pub(super) async fn run(mut self) {

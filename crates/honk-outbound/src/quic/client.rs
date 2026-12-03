@@ -1,16 +1,14 @@
 use std::future::Future;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter};
 use anyhow::{Context as _, anyhow};
-use quinn::{ClientConfig, Connection, Endpoint, VarInt};
 use tokio::sync::Mutex;
 
 use crate::transport_quality::TransportQuality;
 
-use super::endpoint::{clamp_quic_payload_size, client_endpoint_with_socket, marked_udp_socket};
 use super::metrics::{QuicClientConnectionMonitor, spawn_quic_client_connection_monitor};
 use super::{
     AdaptiveFlowProfiles, QUIC_SAMPLE_INTERVAL, QuicClient, QuicConnState, State, TrackedConnection,
@@ -23,9 +21,7 @@ impl<C> State<C> {
                 return true;
             }
             if tracked.connection.close_reason().is_none() {
-                tracked
-                    .connection
-                    .close(VarInt::from_u32(0), b"state dropped");
+                tracked.connection.close(0, b"state dropped");
             }
             false
         });
@@ -35,7 +31,7 @@ impl<C> State<C> {
 fn spawn_tracked_connection_cleanup<C: Send + Sync + 'static>(
     state: Weak<Mutex<State<C>>>,
     id: u64,
-    connection: Connection,
+    connection: QuicConnection,
     owner: Weak<C>,
     monitor: Arc<QuicClientConnectionMonitor>,
 ) {
@@ -45,7 +41,7 @@ fn spawn_tracked_connection_cleanup<C: Send + Sync + 'static>(
         loop {
             if owner.upgrade().is_none() {
                 if connection.close_reason().is_none() {
-                    connection.close(VarInt::from_u32(0), b"state dropped");
+                    connection.close(0, b"state dropped");
                 }
                 break;
             }
@@ -67,10 +63,10 @@ fn spawn_tracked_connection_cleanup<C: Send + Sync + 'static>(
     });
 }
 
-struct ConnectionCloseGuard(Option<Connection>);
+struct ConnectionCloseGuard(Option<QuicConnection>);
 
 impl ConnectionCloseGuard {
-    fn new(conn: Connection) -> Self {
+    fn new(conn: QuicConnection) -> Self {
         Self(Some(conn))
     }
 
@@ -82,7 +78,7 @@ impl ConnectionCloseGuard {
 impl Drop for ConnectionCloseGuard {
     fn drop(&mut self) {
         if let Some(conn) = self.0.take() {
-            conn.close(VarInt::from_u32(0), b"connection setup cancelled");
+            conn.close(0, b"connection setup cancelled");
         }
     }
 }
@@ -91,23 +87,20 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     pub fn new(
         server_host: impl Into<String>,
         server_port: u16,
-        server_name: impl Into<String>,
-        config: ClientConfig,
+        config: Arc<QuicClientConfig>,
     ) -> Self {
         Self {
             server_host: server_host.into(),
             server_port,
-            server_name: server_name.into(),
             config,
-            endpoint_factory: None,
-            mtu: 1252,
+            udp_filter_factory: None,
             flow_control_profiles: Arc::new(AdaptiveFlowProfiles::default()),
             task_scope: crate::runtime::TaskScope::capture(),
             #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
             state: Arc::new(Mutex::new(State {
                 network_epoch: crate::util::current_network_epoch(),
-                endpoint: None,
+                socket: None,
                 conn: None,
                 connections: Vec::new(),
                 next_connection_id: 1,
@@ -127,24 +120,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         self
     }
 
-    /// Advertise a larger `max_udp_payload_size` on paths known to carry it
-    /// (anything but PMTU-black-holed last miles — see [`super::client_endpoint`]).
-    /// Larger datagrams directly lower the per-packet processing cost that
-    /// caps single-connection QUIC throughput (~180k pps at 1252B).
-    pub fn with_max_udp_payload_size(mut self, mtu: u16) -> Self {
-        self.mtu = clamp_quic_payload_size(mtu);
+    pub fn with_udp_filter_factory(
+        mut self,
+        factory: impl Fn() -> Box<dyn UdpFilter> + Send + Sync + 'static,
+    ) -> Self {
+        self.udp_filter_factory = Some(Arc::new(factory));
         self
     }
 
-    /// Use a custom endpoint constructor instead of [`super::client_endpoint`] (see
-    /// the field docs). Each dial supplies a fresh admitted socket.
-    pub fn with_endpoint_factory(
-        mut self,
-        factory: impl Fn(std::net::UdpSocket) -> io::Result<Endpoint> + Send + Sync + 'static,
-    ) -> Self {
-        self.endpoint_factory = Some(Arc::new(factory));
-        self
-    }
     pub(crate) async fn enable_metrics(&self, quality: Arc<TransportQuality>)
     where
         C: QuicConnState,
@@ -168,9 +151,9 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         &self,
         connect_timeout: Duration,
         setup: F,
-    ) -> anyhow::Result<(Connection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
     where
-        F: FnOnce(Connection) -> Fut,
+        F: FnOnce(QuicConnection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
     {
         self.task_scope
@@ -182,10 +165,10 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         &self,
         connect_timeout: Duration,
         setup: F,
-    ) -> anyhow::Result<(Connection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
     where
         C: QuicConnState,
-        F: FnOnce(Connection) -> Fut,
+        F: FnOnce(QuicConnection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
     {
         self.task_scope
@@ -202,11 +185,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         connect_timeout: Duration,
         setup: F,
         mut on_publish: H,
-    ) -> anyhow::Result<(Connection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
     where
-        F: FnOnce(Connection) -> Fut,
+        F: FnOnce(QuicConnection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
-        H: FnMut(&C, &Connection),
+        H: FnMut(&C, &QuicConnection),
     {
         #[cfg(feature = "socket-protect")]
         let _setup = self
@@ -270,13 +253,9 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 // Every dial binds a fresh socket, so a redial does not inherit the
                 // local port of a black-holed flow: middleboxes keep dropping its NAT
                 // mapping for later connections.
-                let socket = marked_udp_socket(ipv6).await?;
-                let endpoint =
-                    crate::runtime::new_owned_quic_endpoint(|| match &self.endpoint_factory {
-                        Some(factory) => factory(socket),
-                        None => client_endpoint_with_socket(socket, self.mtu, (), None),
-                    })
-                    .with_context(|| format!("create QUIC endpoint (ipv6={ipv6})"))?;
+                let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
+                let (socket, admission) = DirectUdp::bind(server_addr, filter).await?;
+                let socket = Arc::new(socket);
                 if let Some(selection) = selection {
                     selection.selected_ip(server_addr.ip());
                 }
@@ -286,44 +265,21 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 for attempt in 1..=3u8 {
                     let mut observation = crate::runtime::flow_observation::TransportAttempt::start(
                         Some(server_addr), crate::runtime::flow_observation::ResolutionLocation::Unknown);
-                    let connecting = match endpoint.connect_with(
-                        dial_config.clone(),
-                        server_addr,
-                        &self.server_name,
-                    ) {
-                        Ok(connecting) => connecting,
+                    let connection = QuicConnection::start_direct(socket.clone(), server_addr, dial_config.clone(), admission)?;
+                    match connection.handshake(connect_timeout).await {
                         Err(error) => {
+                            let timed_out = matches!(error.downcast_ref(), Some(super::ConnectionError::TimedOut));
                             if let Some(observation) = observation.as_mut() {
-                                observation.finish(crate::runtime::flow_observation::TransportStatus::Failed, Some(crate::runtime::flow_observation::TransportError::QuicConnectFailed));
+                                use crate::runtime::flow_observation::{TransportError, TransportStatus};
+                                observation.finish(TransportStatus::Failed, Some(if timed_out { TransportError::QuicConnectTimeout } else { TransportError::QuicConnectFailed }));
                             }
-                            return Err(error.into());
+                            last_error = Some(crate::proxy::quic_carrier_error(error).context(format!("QUIC connect to {server_addr} (attempt {attempt})")));
                         }
-                    };
-                    match tokio::time::timeout(connect_timeout, connecting).await {
-                        Err(_) => {
-                            if let Some(observation) = observation.as_mut() {
-                                observation.finish(crate::runtime::flow_observation::TransportStatus::Failed, Some(crate::runtime::flow_observation::TransportError::QuicConnectTimeout));
-                            }
-                            last_error = Some(anyhow!(
-                                "QUIC connect to {server_addr} timed out (attempt {attempt})"
-                            ));
-                        }
-                        Ok(Err(error)) => {
-                            if let Some(observation) = observation.as_mut() {
-                                observation.finish(crate::runtime::flow_observation::TransportStatus::Failed, Some(crate::runtime::flow_observation::TransportError::QuicConnectFailed));
-                            }
-                            last_error = Some(
-                                crate::proxy::NodeFailure(anyhow::Error::new(error).context(
-                                    format!("QUIC connect to {server_addr} (attempt {attempt})"),
-                                ))
-                                .into(),
-                            );
-                        }
-                        Ok(Ok(connection)) => {
+                        Ok(connection) => {
                             if let Some(observation) = observation.as_mut() {
                                 observation.finish(crate::runtime::flow_observation::TransportStatus::Succeeded, None);
                             }
-                            return Ok((connection, endpoint, ipv6));
+                            return Ok((connection, socket, ipv6));
                         }
                     }
                 }
@@ -331,7 +287,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             }
         })
         .await;
-        let (conn, endpoint, ipv6) = match raced {
+        let (conn, socket, ipv6) = match raced {
             Some(result) => result?,
             None => anyhow::bail!("resolve {host}: no addresses"),
         };
@@ -340,7 +296,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             Ok(ctx) => ctx,
             Err(error) => {
                 close_guard.disarm();
-                conn.close(VarInt::from_u32(0), b"setup failed");
+                conn.close(0, b"setup failed");
                 return Err(crate::proxy::quic_carrier_error(error));
             }
         };
@@ -369,7 +325,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         state.connections.push(TrackedConnection {
             id,
             connection: conn.clone(),
-            _endpoint: endpoint.clone(),
             state: owner.clone(),
             monitor: Arc::clone(&monitor),
         });
@@ -380,7 +335,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             owner,
             monitor,
         );
-        state.endpoint = Some(endpoint);
+        state.socket = Some(socket);
         state.conn = Some((conn.clone(), Arc::clone(&ctx)));
         Ok((conn, ctx))
     }
@@ -388,7 +343,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// Drop the cached connection if it is `conn`, forcing the next
     /// [`connection_with`](Self::connection_with) call to re-dial. Used when a
     /// stream operation fails on a half-dead connection.
-    pub async fn invalidate(&self, conn: &Connection) {
+    pub async fn invalidate(&self, conn: &QuicConnection) {
         let mut state = self.state.lock().await;
         if let Some((cached, _)) = &state.conn
             && cached.stable_id() == conn.stable_id()
@@ -403,7 +358,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     pub async fn release_cached(&self) {
         let mut state = self.state.lock().await;
         state.conn = None;
-        state.endpoint = None;
+        state.socket = None;
         state.prune_connections();
     }
 
@@ -418,19 +373,17 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             .acquire()
             .await
             .expect("setup admission never closes");
-        let endpoint = {
-            let mut state = self.state.lock().await;
-            state.closed = true;
-            state.conn = None;
-            for tracked in state.connections.drain(..) {
-                tracked
-                    .connection
-                    .close(VarInt::from_u32(0), b"generation shutdown");
-            }
-            state.endpoint.take()
-        };
-        if let Some(endpoint) = endpoint {
-            endpoint.close(VarInt::from_u32(0), b"generation shutdown");
+        let mut state = self.state.lock().await;
+        state.closed = true;
+        state.conn = None;
+        state.socket.take();
+        let tracked = std::mem::take(&mut state.connections);
+        drop(state);
+        for tracked in &tracked {
+            tracked.connection.close(0, b"generation shutdown");
+        }
+        for tracked in tracked {
+            tracked.connection.shutdown(Duration::from_secs(2)).await;
         }
     }
 }

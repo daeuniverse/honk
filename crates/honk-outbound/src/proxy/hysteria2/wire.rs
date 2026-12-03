@@ -62,7 +62,7 @@ pub(super) fn write_varint(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-pub(super) async fn read_varint_stream(recv: &mut quinn::RecvStream) -> io::Result<u64> {
+pub(super) async fn read_varint_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<u64> {
     let mut first = [0u8; 1];
     read_exact(recv, &mut first).await?;
     let len = 1usize << (first[0] >> 6);
@@ -75,7 +75,10 @@ pub(super) async fn read_varint_stream(recv: &mut quinn::RecvStream) -> io::Resu
     Ok(value)
 }
 
-pub(super) async fn skip_bytes(recv: &mut quinn::RecvStream, mut n: u64) -> io::Result<()> {
+pub(super) async fn skip_bytes(
+    recv: &mut crate::quic::QuicRecvStream,
+    mut n: u64,
+) -> io::Result<()> {
     let mut buf = [0u8; 512];
     while n > 0 {
         let chunk = n.min(buf.len() as u64) as usize;

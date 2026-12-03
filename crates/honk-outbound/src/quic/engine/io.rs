@@ -19,7 +19,7 @@ const MAX_RECV: usize = 64;
 const RECV_YIELD_EVERY: usize = 32;
 
 /// Decode returns the logical peer and the in-place plaintext prefix, or drops this datagram.
-pub(crate) trait UdpFilter: Send + 'static {
+pub trait UdpFilter: Send + 'static {
     fn encode(
         &mut self,
         peer: SocketAddr,
@@ -31,13 +31,34 @@ pub(crate) trait UdpFilter: Send + 'static {
 
 pub(crate) struct DirectUdp {
     socket: AsyncFd<UdpSocket>,
+    // Drop the FD before returning its DNS budget credit.
+    pub(crate) credit: Option<tokio::sync::OwnedSemaphorePermit>,
     filter: Option<Mutex<Box<dyn UdpFilter>>>,
     pub(super) local: SocketAddr,
     #[cfg(test)]
     pub(super) gso_error: Arc<std::sync::atomic::AtomicI32>,
+    #[cfg(all(test, feature = "flow-observation"))]
+    pub(crate) gate: Option<Arc<crate::quic::testutil::SubmissionGate>>,
 }
 
 impl DirectUdp {
+    pub(crate) async fn bind(
+        peer: SocketAddr,
+        filter: Option<Box<dyn UdpFilter>>,
+    ) -> io::Result<(Self, crate::util::SocketAdmission)> {
+        let bind = if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        }
+        .parse()
+        .unwrap();
+        let (socket, admission) =
+            crate::util::marked_udp_socket_with_mark(bind, None, crate::util::bypass_mark())
+                .await?;
+        Ok((Self::new(socket, filter)?, admission))
+    }
+
     pub(crate) fn new(socket: UdpSocket, filter: Option<Box<dyn UdpFilter>>) -> io::Result<Self> {
         let local = socket.local_addr()?;
         socket.set_nonblocking(true)?;
@@ -50,10 +71,13 @@ impl DirectUdp {
         let socket = AsyncFd::new(socket)?;
         Ok(Self {
             socket,
+            credit: None,
             filter: filter.map(Mutex::new),
             local,
             #[cfg(test)]
             gso_error: Default::default(),
+            #[cfg(all(test, feature = "flow-observation"))]
+            gate: None,
         })
     }
 
@@ -115,6 +139,10 @@ impl DirectUdp {
         let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
+            #[cfg(all(test, feature = "flow-observation"))]
+            if let Some(g) = &self.gate {
+                g.receive().await;
+            }
             let mut calls = 0;
             let n = self
                 .socket
@@ -182,6 +210,22 @@ impl DirectUdp {
             let dest = SockAddr::from(peer);
             let parts = &parts[..count];
             let slab = &batch.slab[batch.segs[i].bytes.start..batch.segs[i + count - 1].bytes.end];
+            #[cfg(all(test, feature = "flow-observation"))]
+            let confirmed = if let Some(g) = &self.gate {
+                let relevant = || {
+                    let core = shared.core.lock();
+                    batch.segs[i..i + count].iter().any(|s| {
+                        batch.ranges[s.stream_ranges.clone()]
+                            .iter()
+                            .any(|(id, r)| core.receipts.intersects(*id, r))
+                    })
+                };
+                g.submitting(relevant).await
+            } else {
+                true
+            };
+            #[cfg(not(all(test, feature = "flow-observation")))]
+            let confirmed = true;
             let mut calls = 0;
             let sent = self
                 .socket
@@ -222,7 +266,7 @@ impl DirectUdp {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             let bytes = parts[..sent].iter().map(|p| p.len()).sum();
-            shared.submitted(batch, sent, true, bytes, calls, state.gso);
+            shared.submitted(batch, sent, confirmed, bytes, calls, state.gso);
         }
         Ok(())
     }
@@ -361,7 +405,7 @@ impl PacketTransportIo {
 }
 
 pub(super) enum DriverIo {
-    Direct(DirectUdp),
+    Direct(Arc<DirectUdp>),
     Packet(PacketTransportIo),
 }
 
@@ -454,7 +498,7 @@ impl DriverIo {
                             shared.submitted(
                                 current,
                                 1,
-                                confirmed,
+                                false,
                                 if confirmed { len } else { 0 },
                                 1,
                                 false,

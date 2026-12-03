@@ -214,7 +214,7 @@ async fn oversized_response_fails_only_that_request() {
         let hdr = headers(b"/dns-query");
         assert!(matches!(
             h.send_request(&hdr, Bytes::new(), 3).await,
-            Err(H3Error::Protocol(_))
+            Err(H3Error::BodyLimit(4))
         ));
         assert_eq!(
             h.send_request(&hdr, Bytes::new(), 4).await.unwrap().body,

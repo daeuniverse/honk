@@ -299,7 +299,7 @@ async fn socket_closed_before_admission_on_normal_exit_and_abort() {
                 })),
             };
             let driver = Driver::new(
-                DriverIo::Direct(DirectUdp::new(socket, None).unwrap()),
+                DriverIo::Direct(Arc::new(DirectUdp::new(socket, None).unwrap())),
                 server.addr,
                 settings("drop-order", Default::default()),
                 lease,
@@ -330,7 +330,7 @@ async fn cancelling_an_unpublished_handshake_releases_the_socket() {
         let local = socket.local;
         let (released, done) = tokio::sync::oneshot::channel();
         let driver = Driver::new(
-            DriverIo::Direct(socket),
+            DriverIo::Direct(Arc::new(socket)),
             silent.local_addr().unwrap(),
             settings("cancel-handshake", Default::default()),
             Admission {

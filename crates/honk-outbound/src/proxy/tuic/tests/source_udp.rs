@@ -5,9 +5,9 @@ async fn udp_wire_peer(
     target: SocketAddr,
     domain: Option<&str>,
 ) -> (
-    quinn::Endpoint,
+    crate::quic::testutil::ServerEndpoint,
     Arc<dyn PacketTransport>,
-    quinn::Connection,
+    crate::quic::QuicConnection,
     u16,
 ) {
     let (endpoint, address) = testutil::server_endpoint(&[b"tuic"], datagrams).unwrap();
@@ -88,9 +88,9 @@ fn reply_frame(
     frame
 }
 
-async fn send_reply(conn: &quinn::Connection, datagrams: bool, frame: Vec<u8>) {
+async fn send_reply(conn: &crate::quic::QuicConnection, datagrams: bool, frame: Vec<u8>) {
     if datagrams {
-        conn.send_datagram_wait(frame.into()).await.unwrap();
+        conn.send_datagram(frame.into()).await.unwrap();
     } else {
         let mut send = conn.open_uni().await.unwrap();
         send.write_all(&frame).await.unwrap();
@@ -305,11 +305,10 @@ async fn udp_domain_reply_requires_exact_captured_target() {
 #[tokio::test]
 async fn udp_stream_partial_write_marks_admission_without_replay() {
     let mut config = testutil::server_config(&[b"tuic"], false).unwrap();
-    let mut limits = quinn::TransportConfig::default();
-    limits.stream_receive_window(64u32.into());
-    limits.datagram_receive_buffer_size(None);
-    config.transport_config(Arc::new(limits));
-    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    config.options.stream_window = 64;
+    let endpoint =
+        crate::quic::testutil::ServerEndpoint::server(config, "127.0.0.1:0".parse().unwrap())
+            .unwrap();
     let server = endpoint.clone();
     let peer = tokio::spawn(async move {
         let conn = server.accept().await.unwrap().await.unwrap();
@@ -359,7 +358,7 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
         "partial packet must not be replayed"
     );
     admitted.store(false, Ordering::Release);
-    transport.state.conn.close(0u32.into(), b"test closed");
+    transport.state.conn.close(0, b"test closed");
     assert!(
         transport
             .send_to(target, None, b"next", Some(&admitted))
@@ -478,7 +477,7 @@ async fn udp_request_observation_follows_each_source_view() {
                 [a.context().flow_id, b.context().flow_id]
             };
             assert_eq!(events.lock().as_slice(), &expected);
-            transport.state.conn.close(0u32.into(), b"test closed");
+            transport.state.conn.close(0, b"test closed");
             assert!(
                 failed
                     .scope(transport.send_to(other, None, b"failed", None))
@@ -537,7 +536,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
         }
         assert_eq!(transport.relay_addr(), target);
         admitted.store(false, Ordering::Release);
-        transport.state.conn.close(0u32.into(), b"test closed");
+        transport.state.conn.close(0, b"test closed");
         assert!(
             transport
                 .send_to(other, None, b"next", Some(&admitted))

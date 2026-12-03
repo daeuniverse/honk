@@ -42,8 +42,7 @@ async fn main() -> anyhow::Result<()> {
         let elapsed = honk_outbound::quic::quic_handshake_probe(
             transport,
             target,
-            "inner.test",
-            &config,
+            config.clone(),
             timeout,
             honk_outbound::alive::ProbeCancellation::default(),
         )

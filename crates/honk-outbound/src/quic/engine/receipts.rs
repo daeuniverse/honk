@@ -3,11 +3,36 @@ use std::{collections::BTreeMap, ops::Range};
 use tokio::sync::oneshot;
 
 pub(crate) type StreamRange = (u64, Range<u64>);
+
 pub(crate) type SendReceipt = oneshot::Receiver<bool>;
+
+pub(crate) enum ReceiptSink {
+    Oneshot(oneshot::Sender<bool>),
+    #[cfg(feature = "flow-observation")]
+    Observer(crate::runtime::flow_observation::Submission),
+}
+impl ReceiptSink {
+    fn pending(&self) -> bool {
+        match *self {
+            Self::Oneshot(ref tx) => !tx.is_closed(),
+            #[cfg(feature = "flow-observation")]
+            Self::Observer(ref submission) => submission.pending(),
+        }
+    }
+    fn notify(self, confirmed: bool) {
+        match self {
+            Self::Oneshot(tx) => {
+                let _ = tx.send(confirmed);
+            }
+            #[cfg(feature = "flow-observation")]
+            Self::Observer(s) => s.notify(confirmed),
+        }
+    }
+}
 
 struct Pending {
     next: u64,
-    result: oneshot::Sender<bool>,
+    result: ReceiptSink,
 }
 
 #[derive(Default)]
@@ -18,19 +43,23 @@ pub(crate) struct SendReceipts {
 
 #[must_use = "deliver after releasing the connection lock"]
 #[derive(Default)]
-pub(crate) struct ReceiptNotifications(Vec<(oneshot::Sender<bool>, bool)>);
+pub(crate) struct ReceiptNotifications(Vec<(ReceiptSink, bool)>);
 
 impl ReceiptNotifications {
     pub(crate) fn notify(self) {
         for (sender, confirmed) in self.0 {
-            let _ = sender.send(confirmed);
+            sender.notify(confirmed);
         }
     }
 }
 
 impl SendReceipts {
     pub(super) fn register(&mut self, id: u64, range: Range<u64>) -> SendReceipt {
-        let (result, receipt) = oneshot::channel();
+        let (tx, rx) = oneshot::channel();
+        self.insert(id, range, ReceiptSink::Oneshot(tx));
+        rx
+    }
+    pub(super) fn insert(&mut self, id: u64, range: Range<u64>, result: ReceiptSink) {
         let old = self.pending.insert(
             (id, range.end),
             Pending {
@@ -39,7 +68,6 @@ impl SendReceipts {
             },
         );
         debug_assert!(old.is_none());
-        receipt
     }
 
     pub(crate) fn confirm_committed<'a>(
@@ -62,7 +90,7 @@ impl SendReceipts {
                 if confirmed && range.start <= pending.next {
                     pending.next = end;
                 }
-                if !confirmed || pending.next == key.1 || pending.result.is_closed() {
+                if !confirmed || pending.next == key.1 || !pending.result.pending() {
                     let complete = confirmed && pending.next == key.1;
                     notifications
                         .0
@@ -77,6 +105,21 @@ impl SendReceipts {
         notifications
     }
 
+    #[cfg(all(test, feature = "flow-observation"))]
+    pub(super) fn intersects(&self, id: u64, range: &Range<u64>) -> bool {
+        self.pending
+            .range((id, range.start + 1)..=(id, u64::MAX))
+            .next()
+            .is_some_and(|(_, p)| p.next < range.end && p.result.pending())
+    }
+    pub(super) fn fail_stream(&mut self, id: u64) -> ReceiptNotifications {
+        let mut out = ReceiptNotifications::default();
+        while let Some((&key, _)) = self.pending.range((id, 0)..=(id, u64::MAX)).next() {
+            out.0
+                .push((self.pending.remove(&key).unwrap().result, false));
+        }
+        out
+    }
     pub(crate) fn fail_all_receipts(&mut self) -> ReceiptNotifications {
         ReceiptNotifications(
             std::mem::take(&mut self.pending)

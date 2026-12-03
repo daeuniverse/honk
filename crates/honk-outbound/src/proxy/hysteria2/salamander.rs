@@ -1,6 +1,5 @@
 use std::time::Instant;
 
-use parking_lot::Mutex;
 use rand::{Rng, RngExt};
 
 use super::*;
@@ -162,51 +161,46 @@ pub(super) fn salamander_open(password: &[u8], buf: &mut [u8]) -> Option<usize> 
     Some(len)
 }
 
-/// quinn `AsyncUdpSocket` for hysteria2 with optional salamander
-/// obfuscation and optional client-side port hopping (`mport`/`mhop`).
-///
-/// Built directly on a tokio socket (no GSO/GRO segmentation), so every
-/// `Transmit`/`RecvMeta` carries exactly one datagram to (de)obfuscate.
-#[derive(Debug)]
-pub(super) struct Hy2UdpSocket {
-    socket: Arc<tokio::net::UdpSocket>,
+pub(super) struct Hy2PacketFilter {
     obfs: Option<Arc<[u8]>>,
-    obfs_send: Option<Mutex<Vec<u8>>>,
-    hop: Mutex<Option<HopState>>,
+    hop: Option<HopState>,
 }
 
-impl Hy2UdpSocket {
-    pub(super) fn from_socket(
-        socket: tokio::net::UdpSocket,
-        obfs: Option<Arc<[u8]>>,
-        hop: Option<(Vec<u16>, Duration)>,
-    ) -> Self {
-        let obfs_send = obfs.as_ref().map(|_| Mutex::new(Vec::with_capacity(2048)));
+impl Hy2PacketFilter {
+    pub(super) fn new(obfs: Option<Arc<[u8]>>, hop: Option<(Vec<u16>, Duration)>) -> Self {
         Self {
-            socket: Arc::new(socket),
             obfs,
-            obfs_send,
-            hop: Mutex::new(hop.map(|(ports, interval)| HopState::new(ports, interval))),
+            hop: hop.map(|(ports, interval)| HopState::new(ports, interval)),
         }
     }
+}
 
-    fn send_one(&self, transmit: &quinn::udp::Transmit) -> io::Result<bool> {
-        let destination = match &mut *self.hop.lock() {
-            Some(hop) => SocketAddr::new(
-                transmit.destination.ip(),
-                hop.port(transmit.destination.port()),
-            ),
-            None => transmit.destination,
-        };
-        let send = |bytes: &[u8]| Ok(self.socket.try_send_to(bytes, destination)? == bytes.len());
-        match (&self.obfs, &self.obfs_send) {
-            (Some(password), Some(buffer)) => {
-                let mut packet = buffer.lock();
-                salamander_seal_into(password, transmit.contents, &mut packet);
-                send(&packet)
-            }
-            _ => send(transmit.contents),
+impl crate::quic::UdpFilter for Hy2PacketFilter {
+    fn encode(
+        &mut self,
+        mut peer: SocketAddr,
+        packet: &[u8],
+        wire: &mut Vec<u8>,
+    ) -> io::Result<SocketAddr> {
+        if let Some(hop) = &mut self.hop {
+            peer.set_port(hop.port(peer.port()));
         }
+        if let Some(password) = &self.obfs {
+            salamander_seal_into(password, packet, wire);
+        } else {
+            wire.extend_from_slice(packet);
+        }
+        Ok(peer)
+    }
+    fn decode(&mut self, mut source: SocketAddr, wire: &mut [u8]) -> Option<(SocketAddr, usize)> {
+        if let Some(port) = self.hop.as_ref().and_then(HopState::base_port) {
+            source.set_port(port);
+        }
+        let n = match &self.obfs {
+            Some(password) => salamander_open(password, wire)?,
+            None => wire.len(),
+        };
+        Some((source, n))
     }
 }
 
@@ -271,131 +265,5 @@ impl HopState {
     /// Nominal remote port for receive-side source rewriting (see above).
     pub(super) fn base_port(&self) -> Option<u16> {
         self.base
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Hy2UdpPoller {
-    socket: Arc<tokio::net::UdpSocket>,
-}
-
-impl UdpPoller for Hy2UdpPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.socket.poll_send_ready(cx)
-    }
-}
-
-impl AsyncUdpSocket for Hy2UdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Hy2UdpPoller {
-            socket: Arc::clone(&self.socket),
-        })
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.send_one(transmit).map(|_| ())
-    }
-
-    fn try_send_with_status(&self, transmit: &quinn::udp::Transmit) -> io::Result<bool> {
-        // Obfuscation and port hopping operate on one wire datagram at a time.
-        if transmit
-            .segment_size
-            .is_some_and(|stride| stride == 0 || stride < transmit.contents.len())
-        {
-            return Ok(false);
-        }
-        self.send_one(transmit)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        let base_port = self.hop.lock().as_ref().and_then(HopState::base_port);
-        let mut count = 0;
-        for _ in 0..bufs.len().min(meta.len()) {
-            let mut read_buf = ReadBuf::new(&mut bufs[count][..]);
-            match self.socket.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(addr)) => {
-                    let len = match &self.obfs {
-                        Some(password) => salamander_open(password, read_buf.filled_mut()),
-                        None => Some(read_buf.filled().len()),
-                    };
-                    if let Some(len) = len {
-                        let addr = match base_port {
-                            Some(port) => SocketAddr::new(addr.ip(), port),
-                            None => addr,
-                        };
-                        meta[count] = quinn::udp::RecvMeta {
-                            addr,
-                            len,
-                            stride: len,
-                            ecn: None,
-                            dst_ip: None,
-                        };
-                        count += 1;
-                    }
-                }
-                Poll::Ready(Err(error)) => {
-                    return if count == 0 {
-                        Poll::Ready(Err(error))
-                    } else {
-                        Poll::Ready(Ok(count))
-                    };
-                }
-                Poll::Pending => {
-                    return if count == 0 {
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(Ok(count))
-                    };
-                }
-            }
-        }
-        Poll::Ready(Ok(count))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
-    }
-    /// Salamander adds eight wire bytes, and quic-go can send 1280-byte
-    /// handshake packets despite a smaller advertised peer maximum. Giving
-    /// Quinn two receive segments enlarges its buffer without raising that
-    /// advertised steady-state MTU; each `RecvMeta` still describes one packet.
-    fn max_receive_segments(&self) -> usize {
-        2
-    }
-
-    /// The tokio socket does not set DONTFRAG; reporting `true` also keeps
-    /// quinn's MTU discovery off the obfuscated path (the +8 byte salt would
-    /// otherwise skew probe sizes).
-    fn may_fragment(&self) -> bool {
-        true
-    }
-}
-
-/// Endpoint factory for hysteria2 QUIC connections with optional salamander
-/// obfuscation and/or port hopping (`client.go:275-277`).
-pub(super) fn hy2_endpoint_factory(
-    obfs: Option<Arc<[u8]>>,
-    hop: Option<(Vec<u16>, Duration)>,
-    mtu: u16,
-) -> impl Fn(std::net::UdpSocket) -> io::Result<Endpoint> + Send + Sync {
-    move |socket| {
-        let socket = Arc::new(Hy2UdpSocket::from_socket(
-            tokio::net::UdpSocket::from_std(socket)?,
-            obfs.clone(),
-            hop.clone(),
-        ));
-        let runtime = quinn::default_runtime()
-            .ok_or_else(|| io::Error::other("no async runtime available for QUIC"))?;
-        Endpoint::new_with_abstract_socket(
-            crate::quic::endpoint_config_with_mtu(mtu)?,
-            None,
-            socket,
-            runtime,
-        )
     }
 }

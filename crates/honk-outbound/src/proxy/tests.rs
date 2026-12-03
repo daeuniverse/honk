@@ -30,11 +30,11 @@ use super::*;
 
 /// Closes the QUIC carrier under an open UDP relay and requires both directions to report node failure.
 pub(super) async fn assert_udp_carrier_close_is_node_failure(
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     transport: &dyn PacketTransport,
     timeout: std::time::Duration,
 ) {
-    conn.close(quinn::VarInt::from_u32(0), b"carrier closed");
+    conn.close(0, b"carrier closed");
     let error = transport.send_packet(b"query").await.unwrap_err();
     assert_eq!(
         crate::group::ScoreOutcome::from_io_error(&error),
@@ -95,22 +95,24 @@ fn packet_error_class_separates_backpressure_from_dead_tunnel() {
         )),
         PacketErrorClass::Other
     );
-    let quic_error = std::io::Error::other(quinn::SendDatagramError::ConnectionLost(
-        quinn::ConnectionError::Reset,
+    let quic_error = std::io::Error::other(crate::quic::SendDatagramError::ConnectionLost(
+        crate::quic::ConnectionError::LocallyClosed,
     ));
     assert_eq!(
         packet_error_class(&quic_error),
         PacketErrorClass::ConnectionDead
     );
-    let too_large = std::io::Error::other(quinn::SendDatagramError::TooLarge);
+    let too_large = std::io::Error::other(crate::quic::SendDatagramError::TooLarge);
     assert_eq!(packet_error_class(&too_large), PacketErrorClass::Congestion);
     for (cause, expected) in [
         (
-            quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::Reset),
+            crate::quic::SendDatagramError::ConnectionLost(
+                crate::quic::ConnectionError::LocallyClosed,
+            ),
             PacketErrorClass::ConnectionDead,
         ),
         (
-            quinn::SendDatagramError::TooLarge,
+            crate::quic::SendDatagramError::TooLarge,
             PacketErrorClass::Congestion,
         ),
     ] {
@@ -191,11 +193,11 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     );
 
     let error = anyhow::Error::new(NodeFailure(anyhow::Error::new(
-        quinn::ConnectionError::TimedOut,
+        crate::quic::ConnectionError::TimedOut,
     )));
     assert_eq!(ScoreOutcome::from_error(&error), ScoreOutcome::NodeFailure);
-    let error = std::io::Error::from(quinn::ReadError::ConnectionLost(
-        quinn::ConnectionError::TimedOut,
+    let error = std::io::Error::from(crate::quic::StreamError::ConnectionLost(
+        crate::quic::ConnectionError::TimedOut,
     ));
     let kind = error.kind();
     assert_eq!(ScoreOutcome::from_io_error(&error), ScoreOutcome::Io(kind));
@@ -204,9 +206,9 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     assert_eq!(ScoreOutcome::from_io_error(&error), ScoreOutcome::Io(kind));
     assert!(!node_failure(&anyhow::Error::new(error)));
 
-    let error = quic_carrier_io_error(std::io::Error::from(quinn::ReadError::ConnectionLost(
-        quinn::ConnectionError::TimedOut,
-    )));
+    let error = quic_carrier_io_error(std::io::Error::from(
+        crate::quic::StreamError::ConnectionLost(crate::quic::ConnectionError::TimedOut),
+    ));
     assert_eq!(error.kind(), kind);
     let shared = crate::SharedError::new(anyhow::Error::new(error).context("proxy carrier"));
     let error = std::io::Error::other(std::io::Error::other(shared));
@@ -218,12 +220,12 @@ fn failure_provenance_survives_shared_io_context_without_losing_cause() {
     assert!(matches!(
         anyhow::Error::new(error)
             .root_cause()
-            .downcast_ref::<quinn::ConnectionError>(),
-        Some(quinn::ConnectionError::TimedOut)
+            .downcast_ref::<crate::quic::ConnectionError>(),
+        Some(crate::quic::ConnectionError::TimedOut)
     ));
     for error in [
-        std::io::Error::from(quinn::ReadError::Reset(quinn::VarInt::from_u32(0))),
-        std::io::Error::from(quinn::WriteError::Stopped(quinn::VarInt::from_u32(0))),
+        std::io::Error::from(crate::quic::StreamError::Reset(0)),
+        std::io::Error::from(crate::quic::StreamError::Stopped(0)),
     ] {
         let error = quic_carrier_io_error(error);
         assert_eq!(

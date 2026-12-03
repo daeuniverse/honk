@@ -317,9 +317,12 @@ fn proxied_quic_fixture_for_protocol(
     }
 }
 
-pub(super) async fn insecure_quic_config(alpn: &[u8]) -> quinn::ClientConfig {
+pub(super) async fn insecure_quic_config(
+    alpn: &[u8],
+) -> Arc<honk_outbound::quic::QuicClientConfig> {
     honk_outbound::quic::client_config(
         &Node {
+            host: "localhost".into(),
             outbound: honk_config::node::OutboundConfig::Hysteria2(
                 honk_config::node::Hysteria2Config {
                     quic: honk_config::node::QuicOptions {
@@ -335,28 +338,23 @@ pub(super) async fn insecure_quic_config(alpn: &[u8]) -> quinn::ClientConfig {
             ..Default::default()
         },
         &[alpn],
-        honk_outbound::quic::QuicClientOptions::default(),
+        honk_outbound::quic::QuicClientOptions {
+            usage: if alpn == b"doq" {
+                honk_outbound::quic::QuicUsage::Doq
+            } else {
+                honk_outbound::quic::QuicUsage::Doh3
+            },
+            ..Default::default()
+        },
     )
     .await
     .unwrap()
 }
 
-pub(super) fn quic_server_endpoint(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr) {
-    let (endpoint, address, _) = quic_server_with_roots(alpn);
-    (endpoint, address)
-}
-
-fn quic_server_with_roots(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr, rustls::RootCertStore) {
-    let (mut tls, roots) = self_signed_server_config();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-    let endpoint = quinn::Endpoint::server(
-        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-    let address = endpoint.local_addr().unwrap();
-    (endpoint, address, roots)
+pub(super) fn quic_server_endpoint(
+    alpn: &[u8],
+) -> (honk_outbound::quic::testutil::ServerEndpoint, SocketAddr) {
+    honk_outbound::quic::testutil::server_endpoint(&[alpn], false).unwrap()
 }
 
 pub(super) fn spawn_doq_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -371,7 +369,7 @@ pub(super) fn spawn_doq_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (address, task)
 }
 
-async fn serve_one_doq_response(connection: &quinn::Connection) -> Vec<u8> {
+async fn serve_one_doq_response(connection: &honk_outbound::quic::QuicConnection) -> Vec<u8> {
     let (mut send, mut recv) = connection.accept_bi().await.unwrap();
     let mut length = [0; 2];
     recv.read_exact(&mut length).await.unwrap();
@@ -469,35 +467,26 @@ async fn quic_dns_queries_distinguish_exit_refusals_from_packet_dials() {
             "{protocol:?}: an exit refusal reached the QUIC peer"
         );
 
-        let (result, handshakes) = tokio::time::timeout(Duration::from_secs(6), async {
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(pool.query("fallback", &query), async {
-                let mut connections = [None, None];
-                for slot in &mut connections {
-                    let connection = slot.insert(peer.accept().await.unwrap().accept().unwrap());
-                    let handshake = connection
-                        .handshake_data()
-                        .await
-                        .unwrap()
-                        .downcast::<quinn::crypto::rustls::HandshakeData>()
-                        .unwrap();
-                    assert_eq!(handshake.protocol.as_deref(), Some(alpn));
+                // Both handshakes reach the independent UDP listener before certificate rejection.
+                for _ in 0..2 {
+                    let incoming = peer.accept().await.unwrap();
+                    assert!(incoming.await.is_err());
                 }
-                connections
             })
         })
         .await
         .expect("the eligible packet sibling must reach the peer and retry once");
         // TLS unknown_ca (48) from the ordinary production certificate check.
-        let unknown_ca = quinn::TransportErrorCode::crypto(48);
         let error = result.expect_err("server certificate must be verified");
         assert!(
             error.chain().any(|cause| matches!(
-                cause.downcast_ref::<quinn::ConnectionError>(),
-                Some(quinn::ConnectionError::TransportError(error)) if error.code == unknown_ca
+                cause.downcast_ref::<honk_outbound::quic::ConnectionError>(),
+                Some(honk_outbound::quic::ConnectionError::TlsAlert(48))
             )),
             "{protocol:?}: {error:#}"
         );
-        drop(handshakes);
         assert_eq!(fixture.runtime_dials.load(Ordering::SeqCst), 2);
         assert_eq!(pool.lifecycle_stats().init_count, 1);
         pool.close().await;
@@ -516,7 +505,20 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         (DnsProtocol::Quic, b"doq".as_slice()),
         (DnsProtocol::H3, b"h3".as_slice()),
     ] {
-        let (endpoint, address, roots) = quic_server_with_roots(alpn);
+        let mut server_config =
+            honk_outbound::quic::testutil::server_config(&[alpn], false).unwrap();
+        server_config.options.usage = if protocol == DnsProtocol::Quic {
+            honk_outbound::quic::QuicUsage::Doq
+        } else {
+            honk_outbound::quic::QuicUsage::Doh3
+        };
+        let config = server_config.trusted_client("localhost", 443).unwrap();
+        let endpoint = honk_outbound::quic::testutil::ServerEndpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let address = endpoint.local_addr().unwrap();
         let mut query = build_dns_query("example.com", 1);
         query[..2].copy_from_slice(&[0x12, 0x34]);
         let mut expected = query.clone();
@@ -530,10 +532,7 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
                 let received = if protocol == DnsProtocol::Quic {
                     serve_one_doq_response(&conn).await
                 } else {
-                    h3 = h3::server::builder()
-                        .build(h3_quinn::Connection::new(conn.clone()))
-                        .await
-                        .unwrap();
+                    h3 = honk_outbound::quic::testutil::H3Server::new(conn.clone()).unwrap();
                     super::doh3::tests::respond_h3(&mut h3, 200, answer.clone()).await
                 };
                 assert_eq!(received, expected);
@@ -602,17 +601,6 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
         pool.set_runtime_generation(generation).unwrap();
 
-        let mut tls = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![alpn.to_vec()];
-        let config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-        ));
         for upstream in ["sibling", "collapse"] {
             let dial = pool
                 .selected_dial_context_for_test(upstream, address)
@@ -627,11 +615,7 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
                 client.close().await;
                 result
             } else {
-                let client = super::Doh3Client::with_quic_config(
-                    dial,
-                    config.clone(),
-                    Arc::new(AtomicUsize::new(0)),
-                );
+                let client = super::Doh3Client::with_quic_config(dial, config.clone());
                 let result = client.exchange(&query, None).await;
                 client.close().await;
                 result

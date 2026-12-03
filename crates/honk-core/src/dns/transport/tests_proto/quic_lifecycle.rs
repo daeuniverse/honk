@@ -218,7 +218,7 @@ async fn cold_non_raw_upstream_bootstrap_shares_the_two_credit_bound() {
             )
             .unwrap()
         };
-        let endpoints = super::super::SharedQuicEndpoint::new();
+        let endpoints = super::super::dns_drivers();
         let config = insecure_quic_config(match protocol {
             DnsProtocol::Quic => b"doq",
             DnsProtocol::H3 => b"h3",

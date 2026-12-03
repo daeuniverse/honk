@@ -1,10 +1,11 @@
 use super::*;
-use std::io::IoSliceMut;
 use std::sync::atomic::AtomicUsize;
 
-use futures_util::task::AtomicWaker;
+use crate::quic::{
+    QuicConnection as Connection,
+    testutil::{Permit, SubmissionGate as Gate},
+};
 use parking_lot::Mutex;
-use quinn::{AsyncUdpSocket, Connection, Endpoint, UdpPoller, udp};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
@@ -17,148 +18,22 @@ use crate::runtime::flow_observation::{self, Milestone, observe_chain_request};
 
 const TROJAN: &[u8] = b"95c7fbca92ac5083afda62a564a3d014fc3b72c9140e3cb99ea6bf12\r\n\x01\x01\xc0\x00\x02\x01\x01\xbb\r\n";
 
-#[derive(Debug, PartialEq)]
-enum Permit {
-    Open,
-    Armed,
-    Held,
-    One(bool),
-}
-
-// One connection driver per fixture. Ordinary ACK, DATAGRAM and STREAM transmits bypass the gate.
-#[derive(Debug)]
-struct Gate {
-    socket: Arc<dyn AsyncUdpSocket>,
-    permit: Mutex<Permit>,
-    ready: AtomicWaker,
-    blocked: Notify,
-    strict: AtomicUsize,
-    pause_recv: AtomicBool,
-    recv_waker: AtomicWaker,
-}
-
-impl Gate {
-    fn hold(&self) {
-        *self.permit.lock() = Permit::Armed;
-    }
-
-    async fn held(&self) {
-        while *self.permit.lock() != Permit::Held {
-            self.blocked.notified().await;
-        }
-    }
-
-    fn release(&self, one: Option<bool>) {
-        *self.permit.lock() = one.map_or(Permit::Open, Permit::One);
-        self.ready.wake();
-    }
-}
-
-impl AsyncUdpSocket for Gate {
-    fn try_send(&self, tx: &udp::Transmit<'_>) -> io::Result<()> {
-        if self.pause_recv.load(Relaxed) {
-            // During the no-ACK checkpoint verify the suffix's syscall even if sticky failure
-            // already canceled its receipt. Do not expose this extra fact to the Quinn driver.
-            assert!(self.socket.try_send_with_status(tx)?);
-            return Ok(());
-        }
-        self.socket.try_send(tx)
-    }
-
-    fn try_send_with_status(&self, tx: &udp::Transmit<'_>) -> io::Result<bool> {
-        let mut permit = self.permit.lock();
-        let confirm = match *permit {
-            Permit::Armed | Permit::Held => {
-                *permit = Permit::Held;
-                self.blocked.notify_one();
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            Permit::Open => true,
-            Permit::One(confirm) => confirm,
-        };
-        assert!(self.socket.try_send_with_status(tx)?);
-        self.strict.fetch_add(1, Relaxed);
-        if matches!(*permit, Permit::One(_)) {
-            *permit = Permit::Armed;
-        }
-        Ok(confirm)
-    }
-
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Poller(self.socket.clone().create_io_poller(), self))
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [udp::RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        self.recv_waker.register(cx.waker());
-        if self.pause_recv.load(Relaxed) {
-            return Poll::Pending;
-        }
-        self.socket.poll_recv(cx, bufs, meta)
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        self.socket.max_receive_segments()
-    }
-}
-
-#[derive(Debug)]
-struct Poller(Pin<Box<dyn UdpPoller>>, Arc<Gate>);
-
-impl UdpPoller for Poller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.1.ready.register(cx.waker());
-        if *self.1.permit.lock() == Permit::Held {
-            Poll::Pending
-        } else {
-            self.0.as_mut().poll_writable(cx)
-        }
-    }
-}
-
-async fn establish(client: &Endpoint, server: &Endpoint) -> (Connection, Connection) {
-    let config = quic::client_config(&tls_node(skip_verify_tls()), &[b"h3"], Default::default())
+async fn connected() -> (Connection, Connection, Arc<Gate>) {
+    let (server, _) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let cfg = quic::client_config(&tls_node(skip_verify_tls()), &[b"h3"], Default::default())
         .await
         .unwrap();
-    let connecting = client
-        .connect_with(config, server.local_addr().unwrap(), "localhost")
+    quic::testutil::gated(&server, cfg).await
+}
+
+async fn unrelated(
+    send: &mut quic::QuicSendStream,
+) -> (usize, tokio::sync::oneshot::Receiver<bool>) {
+    let mut chunks = [bytes::Bytes::from_static(b"other")];
+    let w = std::future::poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
+        .await
         .unwrap();
-    let (client, server) = tokio::join!(connecting, async { server.accept().await.unwrap().await });
-    (client.unwrap(), server.unwrap())
-}
-
-async fn connected() -> (Connection, Connection, Arc<Gate>) {
-    let (_, client, server, gate) = connected_with_endpoint().await;
-    (client, server, gate)
-}
-
-async fn connected_with_endpoint() -> (Endpoint, Connection, Connection, Arc<Gate>) {
-    let runtime = quinn::default_runtime().unwrap();
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.set_nonblocking(true).unwrap();
-    let gate = Arc::new(Gate {
-        socket: runtime.wrap_udp_socket(socket).unwrap(),
-        permit: Mutex::new(Permit::Armed),
-        ready: AtomicWaker::new(),
-        blocked: Notify::new(),
-        strict: AtomicUsize::new(0),
-        pause_recv: AtomicBool::new(false),
-        recv_waker: AtomicWaker::new(),
-    });
-    let endpoint =
-        Endpoint::new_with_abstract_socket(Default::default(), None, gate.clone(), runtime)
-            .unwrap();
-    let (server, _) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
-    let (client, server) = establish(&endpoint, &server).await;
-    (endpoint, client, server, gate)
+    (w.bytes, w.receipt.unwrap())
 }
 
 async fn stream(client: &Connection) -> QuicBiStream {
@@ -264,8 +139,9 @@ async fn quic_chain_request_waits_for_every_accepted_prefix() {
             let mut other = client.open_uni().await.unwrap();
             client
                 .send_datagram(bytes::Bytes::from_static(b"datagram"))
+                .await
                 .unwrap();
-            let (n, unrelated) = other.write_with_receipt(b"other").await.unwrap();
+            let (n, unrelated) = unrelated(&mut other).await;
             assert_eq!(n, 5);
             gate.held().await;
             let (send, recv) = client.open_bi().await.unwrap();
@@ -276,7 +152,7 @@ async fn quic_chain_request_waits_for_every_accepted_prefix() {
             let mut dial = Box::pin(observer.scope(observe_chain_request(trojan(carrier))));
             assert!(futures_util::poll!(dial.as_mut()).is_pending());
             gate.release(Some(true));
-            unrelated.await.unwrap();
+            assert!(unrelated.await.unwrap());
             assert_eq!(&server.read_datagram().await.unwrap()[..], b"datagram");
             let mut other_rx = server.accept_uni().await.unwrap();
             assert_eq!(other_rx.id(), other.id());
@@ -290,13 +166,14 @@ async fn quic_chain_request_waits_for_every_accepted_prefix() {
             assert_eq!(sent(&events), 0, "local acceptance is not submission");
             server
                 .send_datagram(bytes::Bytes::from_static(b"after seal"))
+                .await
                 .unwrap();
             assert_eq!(&client.read_datagram().await.unwrap()[..], b"after seal");
             assert_eq!(sent(&events), 0, "unrelated traffic after seal");
 
             gate.pause_recv.store(true, Relaxed);
             gate.release(Some(prefix_confirmed));
-            let (_tx, mut rx) = server.accept_bi().await.unwrap();
+            let (mut response, mut rx) = server.accept_bi().await.unwrap();
             assert_eq!(rx.id(), id);
             let mut header = [0; 68];
             rx.read_exact(&mut header[..17]).await.unwrap();
@@ -321,6 +198,8 @@ async fn quic_chain_request_waits_for_every_accepted_prefix() {
                 .unwrap();
             tunnel.stream.shutdown().await.unwrap();
             assert_eq!(rx.read_to_end(5).await.unwrap(), b"after");
+            response.finish().unwrap();
+            assert_eq!(tunnel.stream.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(
                 acked.await.unwrap(),
                 None,
@@ -341,10 +220,10 @@ async fn quic_chain_request_waits_for_every_accepted_prefix() {
 
 // Only entry establishment is substituted. ChainHandler selects the real final protocol and
 // scopes the request exactly as it does for a production QUIC entry.
-struct QuinnEntry(Mutex<Option<Box<dyn AsyncReadWrite>>>);
+struct QuicEntry(Mutex<Option<Box<dyn AsyncReadWrite>>>);
 
 #[async_trait::async_trait]
-impl TcpOutbound for QuinnEntry {
+impl TcpOutbound for QuicEntry {
     async fn dial(
         &self,
         _: &Node,
@@ -398,7 +277,7 @@ async fn dispatch_trojan(
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(
         NodeProtocol::Hysteria2,
-        Arc::new(QuinnEntry(Mutex::new(Some(Box::new(carrier))))),
+        Arc::new(QuicEntry(Mutex::new(Some(Box::new(carrier))))),
     ));
     registry.register(ProtocolEntry::new(
         NodeProtocol::Trojan,
@@ -523,7 +402,7 @@ async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
 }
 
 #[tokio::test]
-async fn unobserved_and_masked_requests_use_ordinary_quinn_writes() {
+async fn unobserved_and_masked_requests_use_unobserved_writes() {
     timeout(TIMEOUT, async {
         let (client, server, gate) = connected().await;
         let (observer, events) = observed();
@@ -556,8 +435,14 @@ async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
         let (server, remote) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let transport = Arc::new(UdpSocketTransport::new(Arc::new(socket), remote));
-        let endpoint = quic::packet_transport_endpoint(transport, remote).unwrap();
-        let (client, peer) = establish(endpoint.endpoint(), &server).await;
+        let cfg = quic::client_config(&tls_node(skip_verify_tls()), &[b"h3"], Default::default())
+            .await
+            .unwrap();
+        let (client, peer) = tokio::join!(
+            Connection::connect_packet_transport(transport, remote, cfg, false, None),
+            async { server.accept().await.unwrap().await.unwrap() }
+        );
+        let client = client.unwrap();
         let (observer, events) = observed();
         let mut tunnel = observer
             .scope(observe_chain_request(trojan(stream(&client).await)))
@@ -577,7 +462,7 @@ async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
             0,
             "peer delivery/response cannot pay for an unconfirmed queue handoff"
         );
-        assert!(endpoint.close(Duration::from_millis(50)).await);
+        assert!(client.shutdown(Duration::from_millis(50)).await);
     })
     .await
     .expect("queue-backed QUIC delivery timed out");
@@ -645,7 +530,7 @@ async fn stopped_final_stream_preserves_ordinary_write_error() {
                 let (mut tx, rx) = client.open_bi().await.unwrap();
                 tx.write_all(b"open").await.unwrap();
                 let (_reply, mut stop) = server.accept_bi().await.unwrap();
-                let code = quinn::VarInt::from_u32(19);
+                let code = 19;
                 stop.stop(code).unwrap();
                 assert_eq!(tx.stopped().await.unwrap(), Some(code));
                 let (observer, events) = observed();
@@ -705,8 +590,7 @@ fn socks_refusal_reaps_settled_submission_before_returning() {
                     TunnelDialOptions::new(TIMEOUT),
                 );
                 let mut dial = std::pin::pin!(observer.scope(observe_chain_request(dial)));
-                // Only Quinn and the peer run. The dial gets polled but its spawned receipt
-                // monitor cannot run: a synchronous reap must preserve the actual socket verdict.
+                // No task spawned on the foreground runtime can run: publication must be synchronous.
                 let foreground = std::future::poll_fn(|cx| {
                     let _scope = receipts.enter();
                     dial.as_mut().poll(cx)
@@ -722,7 +606,7 @@ fn socks_refusal_reaps_settled_submission_before_returning() {
                     let mut connect = [0; 10];
                     rx.read_exact(&mut connect).await.unwrap();
                     assert_eq!(connect, [5, 1, 0, 1, 192, 0, 2, 1, 1, 187]);
-                    assert_eq!(sent(&events), 0);
+                    assert_eq!(sent(&events), usize::from(confirmed));
                     tx.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
                         .await
                         .unwrap();
@@ -821,7 +705,7 @@ async fn full_task_owner_survives_observed_final_quic_write() {
             let (observer, events) = observed();
             gate.hold();
             let mut other = client.open_uni().await.unwrap();
-            let (_, unrelated) = other.write_with_receipt(b"other").await.unwrap();
+            let (_, unrelated) = unrelated(&mut other).await;
             other.finish().unwrap();
             gate.held().await;
             let dial = observe_chain_request(trojan(stream(&client).await));
@@ -832,7 +716,7 @@ async fn full_task_owner_survives_observed_final_quic_write() {
             }
             .unwrap();
             gate.release(Some(true));
-            unrelated.await.unwrap();
+            assert!(unrelated.await.unwrap());
             let mut sibling = server.accept_uni().await.unwrap();
             assert_eq!(sibling.id(), other.id());
             let mut bytes = [0; 5];

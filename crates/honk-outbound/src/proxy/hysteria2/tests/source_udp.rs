@@ -3,7 +3,12 @@ use super::*;
 async fn udp_wire_peer(
     target: SocketAddr,
     domain: Option<&str>,
-) -> (Endpoint, Arc<dyn PacketTransport>, quinn::Connection, u32) {
+) -> (
+    Endpoint,
+    Arc<dyn PacketTransport>,
+    crate::quic::QuicConnection,
+    u32,
+) {
     let (endpoint, address) = testutil::server_endpoint(&[b"h3"], true).unwrap();
     let server = endpoint.clone();
     let peer = tokio::spawn(async move {
@@ -91,11 +96,9 @@ async fn udp_reply_source_survives_reassembly() {
                 } else {
                     peer
                 };
-                conn.send_datagram_wait(reply_frame(
-                    session, packet, fragment, total, peer, payload,
-                ))
-                .await
-                .unwrap();
+                conn.send_datagram(reply_frame(session, packet, fragment, total, peer, payload))
+                    .await
+                    .unwrap();
             }
             let mut buf = [0; 32];
             let (n, source) =
@@ -122,7 +125,7 @@ async fn udp_fragments_reject_conflicting_sources() {
         (0, "192.0.2.88:5353", b"wrong".as_slice()),
         (0, "192.0.2.99:5353", b"head".as_slice()),
     ] {
-        conn.send_datagram_wait(reply_frame(session, 1, fragment, 2, peer, payload))
+        conn.send_datagram(reply_frame(session, 1, fragment, 2, peer, payload))
             .await
             .unwrap();
     }
@@ -135,7 +138,7 @@ async fn udp_fragments_reject_conflicting_sources() {
         (peer, &buf[..n]),
         ("192.0.2.99:5353".parse().unwrap(), b"headtail".as_slice())
     );
-    conn.send_datagram_wait(reply_frame(session, 2, 0, 1, "192.0.2.88:5353", b"next"))
+    conn.send_datagram(reply_frame(session, 2, 0, 1, "192.0.2.88:5353", b"next"))
         .await
         .unwrap();
     let (n, peer) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
@@ -164,7 +167,7 @@ async fn udp_domain_reply_requires_exact_captured_target() {
             (3, reply_domain, b"domain".as_slice()),
             (4, "192.0.2.1:53", b"numeric".as_slice()),
         ] {
-            conn.send_datagram_wait(reply_frame(session, packet, 0, 1, peer, payload))
+            conn.send_datagram(reply_frame(session, packet, 0, 1, peer, payload))
                 .await
                 .unwrap();
         }
@@ -291,7 +294,7 @@ async fn udp_request_observation_follows_each_source_view() {
             [a.context().flow_id, b.context().flow_id]
         };
         assert_eq!(events.lock().as_slice(), &expected);
-        transport.state.conn.close(0u32.into(), b"test closed");
+        transport.state.conn.close(0, b"test closed");
         assert!(
             failed
                 .scope(transport.send_to(other, None, b"failed", None))
@@ -345,7 +348,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
     assert_eq!((source, &buf[..n]), (other, b"other target".as_slice()));
     assert_eq!(transport.relay_addr(), target);
     admitted.store(false, Ordering::Release);
-    transport.state.conn.close(0u32.into(), b"test closed");
+    transport.state.conn.close(0, b"test closed");
     assert!(
         transport
             .send_to(other, None, b"next", Some(&admitted))
@@ -363,7 +366,7 @@ async fn cancelled_receiver_hands_off_with_one_acquisition() {
     testutil::check_cancelled_receiver(
         transport.as_ref(),
         async {
-            conn.send_datagram_wait(reply_frame(session, 1, 0, 1, peer, b"reply"))
+            conn.send_datagram(reply_frame(session, 1, 0, 1, peer, b"reply"))
                 .await
                 .unwrap();
         },

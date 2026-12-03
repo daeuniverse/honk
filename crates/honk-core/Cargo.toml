@@ -76,10 +76,6 @@ aho-corasick.workspace = true
 # DNS transports (DoH H2 / DoQ / DoH3)
 h2.workspace = true
 http.workspace = true
-quinn.workspace = true
-# Distinguish endpoint loss from H3 response errors without parsing error text.
-h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn.workspace = true
 
 # Persistence (state database)
 rusqlite.workspace = true
@@ -161,6 +157,8 @@ brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+quinn.workspace = true
+honk-outbound = { workspace = true, features = ["quic-test-support"] }
 aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.
 md-5.workspace = true

@@ -58,7 +58,7 @@ async fn quic_explicit_cancel_erases_pending_socket_verdict() {
 }
 
 async fn setup_with_pending_verdict(end: End) {
-    let (endpoint, client, server, gate) = connected_with_endpoint().await;
+    let (client, server, gate) = connected().await;
     // An endpoint close ends all its connections, so that row has a separate sibling.
     let other = if end == End::EndpointClosed {
         Some(connected().await)
@@ -156,7 +156,7 @@ async fn setup_with_pending_verdict(end: End) {
         );
     }
 
-    let code = quinn::VarInt::from_u32(23);
+    let code = 23;
     match end {
         End::Confirmed | End::Uncertain | End::Cancelled => {
             gate.release((end != End::Cancelled).then_some(end == End::Confirmed));
@@ -174,22 +174,25 @@ async fn setup_with_pending_verdict(end: End) {
             send.reset(code).unwrap();
             released.closed().await;
             gate.release(None);
-            assert_eq!(rx.received_reset().await.unwrap(), Some(code));
+            let error = rx.read_to_end(64).await.unwrap_err();
+            assert!(
+                matches!(error.get_ref().and_then(|e|e.downcast_ref::<crate::quic::StreamError>()),Some(crate::quic::StreamError::Reset(c)) if *c==code)
+            );
         }
         End::EndpointClosed => {
-            endpoint.close(code, b"fixture closed");
+            client.close(code, b"fixture closed");
             assert!(matches!(
                 client.closed().await,
-                quinn::ConnectionError::LocallyClosed
+                crate::quic::ConnectionError::LocallyClosed
             ));
             released.closed().await;
             drop(retained);
             gate.release(None);
             assert!(matches!(
                 server.closed().await,
-                quinn::ConnectionError::ApplicationClosed(close) if close.error_code == code
+                crate::quic::ConnectionError::ApplicationClosed{error_code,..} if error_code == code
             ));
-            endpoint.wait_idle().await;
+            client.shutdown(Duration::from_secs(1)).await;
         }
     }
     let strict_send = matches!(end, End::Confirmed | End::Uncertain);

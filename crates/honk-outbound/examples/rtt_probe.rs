@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use honk_config::node::Node;
-use honk_outbound::{quic, quic_boring::BoringHandshakeData};
+use honk_outbound::quic::{self, QuicHandshakeData};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -45,29 +45,27 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
 
     for i in 0..rounds {
-        let mut endpoint = quic::client_endpoint(addr.is_ipv6()).await?;
-        endpoint.set_default_client_config(config.clone());
         let t0 = Instant::now();
-        match endpoint.connect(addr, &sni)?.await {
+        match quic::QuicConnection::connect_marked(addr, config.clone(), None, None).await {
             Ok(conn) => {
                 let hs = t0.elapsed();
-                let data = conn
+                let QuicHandshakeData {
+                    cipher_suite: suite,
+                    session_reused: reused,
+                    early_data_accepted: early,
+                } = conn
                     .handshake_data()
-                    .and_then(|d| d.downcast::<BoringHandshakeData>().ok());
-                let (suite, reused, early) = data
-                    .map(|d| (d.cipher_suite, d.session_reused, d.early_data_accepted))
-                    .unwrap_or((0, false, false));
+                    .ok_or_else(|| anyhow::anyhow!("missing handshake data"))?;
                 println!(
                     "hs{i}: {:?} rtt={:?} suite=0x{suite:04x} session_reused={reused} early_data_accepted={early}",
                     hs,
                     conn.rtt()
                 );
-                conn.close(0u32.into(), b"done");
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                conn.close(0, b"done");
             }
             Err(e) => println!("hs{i}: connect error: {e}"),
         }
-        // Let the session ticket arrive before the next round.
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
     Ok(())
 }

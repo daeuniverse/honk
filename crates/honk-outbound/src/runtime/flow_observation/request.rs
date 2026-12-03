@@ -14,8 +14,71 @@ use parking_lot::Mutex;
 use super::{FlowObserver, Milestone, REQUEST_WRITE, current, is_suppressed};
 use crate::proxy::ProxyStream;
 
-mod submission;
-pub(crate) use submission::QuicSubmissions;
+#[derive(Debug, Default)]
+pub(crate) struct QuicSubmissions {
+    state: Mutex<SubmissionState>,
+}
+#[derive(Debug, Default)]
+struct SubmissionState {
+    cancelled: bool,
+    next: u64,
+    pending: std::collections::HashMap<u64, RequestDelivery>,
+}
+impl QuicSubmissions {
+    fn cancel(&self) {
+        let pending = {
+            let mut s = self.state.lock();
+            s.cancelled = true;
+            std::mem::take(&mut s.pending)
+        };
+        drop(pending);
+    }
+    fn publish(&self, report: impl FnOnce()) {
+        let state = self.state.lock();
+        if !state.cancelled {
+            report();
+        }
+    }
+    fn register(self: Arc<Self>, delivery: RequestDelivery) -> Submission {
+        let mut s = self.state.lock();
+        let id = s.next;
+        s.next = s.next.wrapping_add(1);
+        if !s.cancelled {
+            s.pending.insert(id, delivery);
+        }
+        drop(s);
+        Submission::Owned(self, id)
+    }
+}
+
+pub(crate) enum Submission {
+    Owned(Arc<QuicSubmissions>, u64),
+    Direct(RequestDelivery),
+}
+impl Submission {
+    pub(crate) fn pending(&self) -> bool {
+        let live = |d: &RequestDelivery| !d.request().0.failed.load(Ordering::Acquire);
+        match self {
+            Self::Owned(owner, id) => owner.state.lock().pending.get(id).is_some_and(live),
+            Self::Direct(d) => live(d),
+        }
+    }
+    pub(crate) fn notify(self, confirmed: bool) {
+        match self {
+            Self::Owned(owner, id) => {
+                let delivery = owner.state.lock().pending.remove(&id);
+                if confirmed && let Some(d) = delivery {
+                    d.complete();
+                }
+            }
+            Self::Direct(d) => {
+                if confirmed {
+                    d.complete();
+                }
+            }
+        }
+    }
+}
 
 struct Attempt(Option<Arc<QuicSubmissions>>);
 
@@ -41,9 +104,6 @@ pub(crate) async fn observe_chain_request<F: Future<Output = anyhow::Result<Prox
     match observer.scope(dial).await {
         Ok(stream) => Ok(stream.with_owner(attempt)),
         Err(error) => {
-            // A protocol error after a successful request write does not undo its submission.
-            // Reap available facts before the caller records the terminal dial result.
-            owner.reap_ready();
             if crate::proxy::packet_rejection(&error)
                 != Some(crate::proxy::PacketRejection::Cancelled)
             {
@@ -61,7 +121,6 @@ pub(crate) struct RequestWrite(Arc<Request>);
 struct Request {
     target: Target,
     failed: AtomicBool,
-    private_receipts: Mutex<std::sync::Weak<QuicSubmissions>>,
 }
 
 #[derive(Debug)]
@@ -101,7 +160,6 @@ impl RequestWrite {
     fn new(target: Target) -> Self {
         Self(Arc::new(Request {
             target,
-            private_receipts: Default::default(),
             failed: AtomicBool::new(false),
         }))
     }
@@ -136,23 +194,13 @@ impl RequestWrite {
         }
     }
 
-    pub(crate) fn track(self, receipt: quinn::SendReceipt) {
-        let owner = if let Some(attempt) = self.lifetime() {
-            let Some(owner) = attempt.upgrade() else {
-                return;
-            };
-            owner
-        } else {
-            // A manually composed request, or a frame joining distinct owners, must not
-            // charge its whole submission to the lifetime of an arbitrary first parent.
-            let mut slot = self.0.private_receipts.lock();
-            slot.upgrade().unwrap_or_else(|| {
-                let owner = Arc::new(QuicSubmissions::default());
-                *slot = Arc::downgrade(&owner);
-                owner
-            })
-        };
-        owner.track(receipt, self);
+    pub(crate) fn receipt(self) -> Submission {
+        let owner = self.lifetime().and_then(std::sync::Weak::upgrade);
+        let delivery = self.pending();
+        match owner {
+            Some(owner) => owner.register(delivery),
+            None => Submission::Direct(delivery),
+        }
     }
 
     pub(crate) fn pending(self) -> RequestDelivery {
