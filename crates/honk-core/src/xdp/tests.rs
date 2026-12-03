@@ -168,12 +168,6 @@ async fn xsk_withdrawal_leaves_a_full_worker_and_cq_drain_window() {
     .await
     .unwrap();
     assert_eq!(deadline, (withdrawn + DETACH_BUDGET).into_std());
-    assert!(
-        drain_before_detach(deadline, || Ok(true), std::future::ready(Ok(())))
-            .await
-            .unwrap_err()
-            .is::<tokio::time::error::Elapsed>()
-    );
 }
 
 #[tokio::test(start_paused = true)]

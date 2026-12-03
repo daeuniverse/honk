@@ -451,7 +451,6 @@ async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
             .unwrap(),
         );
         let fixed = budget.used() - baseline;
-        eprintln!("pool_capacity={capacity} pool_reserved_bytes={fixed}");
         let (removed, mut removals) = mpsc::channel(expected);
         pool.set_remove_sink(removed);
         let slow = Arc::new(tokio::sync::Semaphore::new(expected + 1));

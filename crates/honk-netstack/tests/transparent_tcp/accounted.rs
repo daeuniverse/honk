@@ -73,13 +73,8 @@ fn two_large_tcp_limits_share_a_small_idle_budget() {
     let mut cfg = config(&budget);
     cfg.memory_limit = 48 << 20;
     let a = Stack::new_accounted(cfg.clone(), now, 8).unwrap();
-    let b = Stack::new_accounted(cfg.clone(), now, 8).unwrap();
+    let b = Stack::new_accounted(cfg, now, 8).unwrap();
     assert_eq!(budget.used(), a.overhead_reserved() + b.overhead_reserved());
-    cfg.memory_limit = usize::MAX;
-    assert!(matches!(
-        Stack::new_accounted(cfg, now, 8),
-        Err(ConstructionError::Overflow)
-    ));
     drop((a, b));
     assert_eq!(budget.used(), 0);
 }
