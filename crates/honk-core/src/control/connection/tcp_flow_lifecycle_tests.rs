@@ -73,6 +73,7 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
     ConnectionEntry {
         id: id.to_string(),
         source: "192.0.2.1:50000".to_string(),
+        src_mac: None,
         destination: "203.0.113.2:443".to_string(),
         proxy: "direct".to_string(),
         #[cfg(feature = "native-api")]

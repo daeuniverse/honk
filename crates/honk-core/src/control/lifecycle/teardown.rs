@@ -86,7 +86,7 @@ impl ControlPlane {
         // The tracker covers published UUIDs; the epoch also owns pre-ID TCP work.
         if let Ok(summary) = self
             .connection_tracker
-            .close_matching(Some("tcp"), None, usize::MAX)
+            .close_matching(Some("tcp"), None, None, usize::MAX)
             .await
             && summary.failed
         {

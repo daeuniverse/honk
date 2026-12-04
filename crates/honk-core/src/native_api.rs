@@ -527,6 +527,7 @@ fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Conne
         pname: entry.process.clone(),
         state: "active",
         src: full.then(|| entry.source.clone()),
+        src_mac: entry.src_mac.clone(),
         dst: full.then(|| entry.destination.clone()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
@@ -558,7 +559,7 @@ fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Conne
 }
 
 fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Response, ApiError> {
-    let query = parse_query(uri, &["type", "src", "limit", "detail"], id)?;
+    let query = parse_query(uri, &["type", "src", "mac", "limit", "detail"], id)?;
     let full = full_detail(&query, id)?;
     let kind = query.get("type").map(String::as_str).unwrap_or("all");
     if !matches!(kind, "all" | "tcp" | "udp") {
@@ -569,6 +570,10 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
         .transpose()
         .map_err(|_| invalid_query(id))?;
+    let mac = query
+        .get("mac")
+        .map(|value| crate::routing::normalize_mac(value).ok_or_else(|| invalid_query(id)))
+        .transpose()?;
     let limit = pages::limit(&query, id)?;
     let mut total_tcp = 0;
     let mut total_udp = 0;
@@ -588,6 +593,9 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
                     .map(|addr| addr.ip().to_canonical())
                     != Some(ip)
             })
+            || mac
+                .as_ref()
+                .is_some_and(|mac| entry.src_mac.as_ref() != Some(mac))
         {
             return;
         }

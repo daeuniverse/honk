@@ -71,7 +71,7 @@ pub(super) async fn close_bulk(
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let query = parse_query(request.uri(), &["type", "src", "all"], id)?;
+    let query = parse_query(request.uri(), &["type", "src", "mac", "all"], id)?;
     let network = match query.get("type").map(String::as_str).unwrap_or("all") {
         "all" => None,
         "tcp" => Some("tcp"),
@@ -83,18 +83,22 @@ pub(super) async fn close_bulk(
         .map(|value| value.parse::<IpAddr>())
         .transpose()
         .map_err(|_| invalid_query(id))?;
+    let mac = query
+        .get("mac")
+        .map(|value| crate::routing::normalize_mac(value).ok_or_else(|| invalid_query(id)))
+        .transpose()?;
     let all = match query.get("all").map(String::as_str).unwrap_or("false") {
         "true" => true,
         "false" => false,
         _ => return Err(invalid_query(id)),
     };
-    if network.is_none() && source.is_none() && !all {
+    if network.is_none() && source.is_none() && mac.is_none() && !all {
         return Err(invalid_query(id));
     }
     admit(request, id).await?;
     let summary = state
         .tracker
-        .close_matching(network, source, MAX_BULK_CLOSE)
+        .close_matching(network, source, mac.as_deref(), MAX_BULK_CLOSE)
         .await
         .map_err(|()| {
             error(

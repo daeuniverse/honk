@@ -79,12 +79,12 @@ async fn tcp_close_claims_share_guard_retirement() -> anyhow::Result<()> {
         let connection = tracker.snapshot().pop().unwrap();
         let backend = fixture.handle.ebpf.write().await;
         let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(Some("tcp"), None, None, 1000)
             .unwrap()
             .pop()
             .unwrap();
         let disappeared = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(Some("tcp"), None, None, 1000)
             .unwrap()
             .pop()
             .unwrap();
@@ -125,6 +125,7 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
             tracker.register(crate::connection_tracker::ConnectionEntry {
                 id: format!("observed-{index}"),
                 source: format!("[::ffff:127.0.0.1]:{}", index + 1),
+                src_mac: None,
                 destination: "192.0.2.1:443".into(),
                 proxy: "direct".into(),
                 routed_outbound: None,
@@ -204,7 +205,7 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
                 .any(|step| step["data"]["milestone"] == "terminal")
         );
         let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(Some("tcp"), None, None, 1000)
             .unwrap()
             .pop()
             .unwrap();
@@ -212,7 +213,7 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
         let mut duplicate = Box::pin(
             tracker.close_selected(
                 tracker
-                    .snapshot_close(Some("tcp"), None, 1000)
+                    .snapshot_close(Some("tcp"), None, None, 1000)
                     .unwrap()
                     .pop()
                     .unwrap(),

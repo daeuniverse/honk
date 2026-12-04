@@ -587,6 +587,7 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
     state.tracker.register(ConnectionEntry {
         id: "connection-visible-id".into(),
         source: "192.0.2.1:31000".into(),
+        src_mac: None,
         destination: "198.51.100.1:443".into(),
         proxy: "leaf".into(),
         routed_outbound: Some("group/name@host".into()),
