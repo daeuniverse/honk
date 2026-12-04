@@ -23,6 +23,10 @@ const GUARDED: i16 = IDENTITY_PTR - 4;
 // Host does not use the physical XDP metadata staging area.
 const TCP_SLOT: i16 = META;
 const TCP_SLOT_REALM: i16 = META + 8;
+const HOST_L2_LEN: i16 = META + 12;
+const _: () = assert!(
+    TCP_SLOT + 8 <= TCP_SLOT_REALM && TCP_SLOT_REALM + 4 <= HOST_L2_LEN && HOST_L2_LEN + 4 <= VALUE
+);
 const SKB_MARK: i16 = 8;
 const SKB_PRIORITY: i16 = 32;
 const TC_ACT_REDIRECT: i32 = 7;
@@ -196,6 +200,9 @@ pub(super) fn frame_header(
     stale: Target,
     bad: Target,
 ) {
+    if framing == HostFraming::RawIpProbe {
+        b.word(HOST_L2_LEN, 0);
+    }
     b.load(LDX_H, 1, 0, headers.0);
     if framing == HostFraming::Ethernet {
         b.add(1, 14);
@@ -225,25 +232,26 @@ pub(super) fn frame_header(
     b.imm(0, 0);
     b.rebase_cursor(bad);
     if framing == HostFraming::RawIpProbe {
-        b.mov(0, 6);
-        b.add(0, 14);
-        b.jump(JGT_X, 0, 7, 0, next);
-    } else {
-        b.bound(14, bad);
+        b.load(LDX_W, 0, 10, FULL_LEN);
+        b.jump(JLT_K, 0, 0, 14, next);
     }
+    b.bound(14, bad);
     b.load(LDX_H, 5, 6, 12);
     b.emit(BE16, 5, 0, 0, 16);
     b.load(LDX_W, 0, 9, 16);
     b.emit(BE16, 0, 0, 0, 16);
     b.jump(JNE_X, 0, 5, 0, next);
     b.word(L2_LEN, 14);
+    if framing == HostFraming::RawIpProbe {
+        b.word(HOST_L2_LEN, 14);
+    }
     b.bind(parsed);
 }
 
 pub(super) fn check_record_length(b: &mut GatewayBuilder, framing: HostFraming, capacity: Target) {
     b.load(LDX_W, 0, 9, 0);
     if framing == HostFraming::RawIpProbe {
-        b.load(LDX_W, 1, 10, L2_LEN);
+        b.load(LDX_W, 1, 10, HOST_L2_LEN);
         b.jump(JLT_X, 0, 1, 0, capacity);
         b.emit(SUB_X, 0, 1, 0, 0);
     }

@@ -50,7 +50,7 @@ host_smoke() {
 }
 case ${HONK_CI_HOST_SELECTION:?} in
   all) ;;
-  host-ct-reply|host-pname) host_smoke; exit ;;
+  host-ct-reply|host-pname|rawip-host-egress|tunnel-host-egress) host_smoke; exit ;;
   *) exit 2 ;;
 esac
 

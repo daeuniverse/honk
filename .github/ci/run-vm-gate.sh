@@ -4,10 +4,10 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 cd "$repo"
 source .github/ci/pins.env
-lane=${1:?usage: run-vm-gate.sh <floor|recent> [host-ct-reply|host-pname]}
+lane=${1:?usage: run-vm-gate.sh <floor|recent> [all|host-ct-reply|host-pname|rawip-host-egress|tunnel-host-egress]}
 host_selection=${2:-all}
 [[ $# -le 2 && ( $lane == floor || $lane == recent ) ]]
-case $host_selection in all|host-ct-reply|host-pname) ;; *) exit 2 ;; esac
+case $host_selection in all|host-ct-reply|host-pname|rawip-host-egress|tunnel-host-egress) ;; *) exit 2 ;; esac
 prefix="KERNEL_${lane^^}"
 declare -n base="${prefix}_BASE" image="${prefix}_IMAGE" modules="${prefix}_MODULES"
 declare -n image_sha256="${prefix}_IMAGE_SHA256" modules_sha256="${prefix}_MODULES_SHA256"

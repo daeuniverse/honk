@@ -53,22 +53,26 @@ fn run(
     extend: bool,
     gso_size: u32,
 ) -> (i32, Vec<usize>) {
-    run_with_broadcasts(b, packet, linear, extend, gso_size, Some(&[]))
+    run_skb(b, packet, linear, extend, gso_size, Some(&[]), 0)
 }
 
 const BROADCAST_ROOT: u64 = 101;
 const BROADCAST_INNER: u64 = 102;
 
-fn run_with_broadcasts(
+fn run_skb(
     b: &GatewayBuilder,
     packet: &[u8],
     mut linear: usize,
     extend: bool,
     gso_size: u32,
     broadcasts: Option<&[Ipv4Addr]>,
+    network_header: u16,
 ) -> (i32, Vec<usize>) {
     let mut frame = [0; 512];
     let mut registers = [0; 11];
+    const SK_BUFF: u64 = 100;
+    const AUTH_WORD: u64 = 103;
+    registers[0] = SK_BUFF;
     registers[10] = frame.len() as u64;
     registers[9] = 9;
     let mut base = 1024;
@@ -88,9 +92,21 @@ fn run_with_broadcasts(
                         SKB_LEN => packet.len() as u64,
                         SKB_DATA => base,
                         SKB_DATA_END => base + linear as u64,
+                        SKB_PROTOCOL => u64::from(0x0800u16.to_be()),
+                        SKB_IFINDEX => 1,
+                        20 => 0, // vlan_present
                         SKB_GSO_SIZE => u64::from(gso_size),
                         _ => panic!("unexpected skb read {i:?}"),
                     }
+                } else if y == SK_BUFF {
+                    match i.off {
+                        10 => 0, // mac_header
+                        12 => u64::from(network_header),
+                        _ => panic!("unexpected sk_buff read {i:?}"),
+                    }
+                } else if y == AUTH_WORD {
+                    assert_eq!(i.off, 0);
+                    1
                 } else {
                     let addr = y.checked_add_signed(i64::from(i.off)).unwrap();
                     let bytes = if src == 10 {
@@ -142,6 +158,7 @@ fn run_with_broadcasts(
                     BROADCAST_INNER => {
                         u64::from(broadcasts.unwrap().contains(&Ipv4Addr::from(bytes)))
                     }
+                    u64::MAX => AUTH_WORD, // builder's admitted device, realm and gate
                     other => panic!("unexpected lookup map {other}"),
                 };
                 registers[1..=5].fill(u64::MAX);
@@ -163,6 +180,8 @@ fn run_with_broadcasts(
             }
             JEQ_K => x == k,
             JEQ32_K => x as u32 == k as u32,
+            JNE32_K => x as u32 != k as u32,
+            0x1d => x == y, // BPF_JEQ | BPF_X
             JNE_K => x != k,
             JGT_K => x > k,
             JGE_K => x >= k,
@@ -359,34 +378,68 @@ fn rawip_header_is_checked_before_the_measured_offset_is_committed() {
     }
 }
 
+fn rawip_record_program() -> GatewayBuilder {
+    let mut b = builder();
+    let hook = b.auxiliary.unwrap();
+    let next = b.target();
+    let bad = b.target();
+    let capacity = b.target();
+    let framing = crate::topology::HostFraming::RawIpProbe;
+    super::super::host::frame_header(&mut b, framing, (10, 12), hook, next, bad, bad);
+    // routing_call discards the parser's L2_LEN before returning to the Host epilogue.
+    b.word(L2_LEN, 0);
+    super::super::host::check_record_length(&mut b, framing, capacity);
+    b.imm(0, VERDICT_ENDPOINT);
+    b.emit(EXIT, 0, 0, 0, 0);
+    for (target, result) in [(next, TCX_NEXT), (bad, TCX_DROP), (capacity, 0)] {
+        b.bind(target);
+        b.imm(0, result);
+        b.emit(EXIT, 0, 0, 0, 0);
+    }
+    b
+}
+
 #[test]
 fn rawip_capacity_counts_exactly_the_measured_ip_bytes() {
-    for (l2, length, fits) in [
-        (0, 65_536, true),
-        (0, 65_537, false),
-        (14, 65_550, true),
-        (14, 65_551, false),
-        (14, 13, false),
+    let b = rawip_record_program();
+    let mut packet = vec![0; 65_551];
+    packet[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    for (offset, len, verdict) in [
+        (0, 65_536, VERDICT_ENDPOINT),
+        (0, 65_537, 0),
+        (14, 65_550, VERDICT_ENDPOINT),
+        (14, 65_551, 0),
     ] {
-        let mut b = builder();
-        let capacity = b.target();
-        b.word(L2_LEN, l2);
-        super::super::host::check_record_length(
-            &mut b,
-            crate::topology::HostFraming::RawIpProbe,
-            capacity,
-        );
-        b.imm(0, 1);
-        b.emit(EXIT, 0, 0, 0, 0);
-        b.bind(capacity);
-        b.imm(0, 0);
-        b.emit(EXIT, 0, 0, 0, 0);
         assert_eq!(
-            run(&b, &vec![0; length], 0, false, 0).0 != 0,
-            fits,
-            "{l2}/{length}"
+            run_skb(&b, &packet[..len], len, true, 0, None, offset).0,
+            verdict,
+            "{offset}/{len}"
         );
     }
+}
+
+#[test]
+fn rawip_nonlinear_header_pulls_only_a_complete_record_prefix() {
+    let b = rawip_record_program();
+    let mut packet = [0; 15];
+    packet[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    assert_eq!(
+        run_skb(&b, &packet, 8, true, 0, None, 14),
+        (VERDICT_ENDPOINT, vec![14])
+    );
+    assert_eq!(
+        run_skb(&b, &packet[..13], 8, true, 0, None, 14),
+        (TCX_NEXT, vec![])
+    );
+    assert_eq!(
+        run_skb(&b, &packet, 8, false, 0, None, 14),
+        (TCX_DROP, vec![14])
+    );
+    packet[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+    assert_eq!(
+        run_skb(&b, &packet, 8, true, 0, None, 14),
+        (TCX_NEXT, vec![14])
+    );
 }
 
 #[test]
@@ -395,9 +448,8 @@ fn host_broadcast_change_reaches_existing_program_before_fragment_lookup() {
     let destination = [192, 0, 2, 63];
     let mut packet = udp_ip(destination);
     packet[6..8].copy_from_slice(&1u16.to_be_bytes());
-    let classify = |set: Option<&[Ipv4Addr]>| {
-        run_with_broadcasts(&program, &packet, packet.len(), true, 0, set).0
-    };
+    let classify =
+        |set: Option<&[Ipv4Addr]>| run_skb(&program, &packet, packet.len(), true, 0, set, 0).0;
     assert_eq!(classify(Some(&[destination.into()])), VERDICT_PASS);
     assert_eq!(classify(Some(&[])), VERDICT_ENDPOINT);
     assert_eq!(classify(None), VERDICT_DROP);

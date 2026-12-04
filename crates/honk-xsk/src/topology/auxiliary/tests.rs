@@ -558,7 +558,7 @@ fn rawip_host_rejects_big_tcp_and_invalid_geometry() {
     attribute(&mut body, libc::IFLA_LINK, &8u32.to_ne_bytes());
     let mut snapshot = Snapshot::default();
     snapshot.push(libc::RTM_NEWLINK, &body).unwrap();
-    assert!(snapshot.check_host_overlap(7, &[]).is_err());
+    assert!(snapshot.check_host_overlap(7, &[], &[]).is_err());
     snapshot
         .push(
             libc::RTM_NEWLINK,
@@ -567,10 +567,10 @@ fn rawip_host_rejects_big_tcp_and_invalid_geometry() {
         .unwrap();
     assert!(
         snapshot
-            .check_host_overlap(7, &[interface_name(b"lan0").unwrap()])
+            .check_host_overlap(7, &[interface_name(b"lan0").unwrap()], &[])
             .is_err()
     );
-    snapshot.check_host_overlap(7, &[]).unwrap();
+    snapshot.check_host_overlap(7, &[], &[]).unwrap();
     attribute(&mut body, libc::IFLA_LINK_NETNSID, &0u32.to_ne_bytes());
     assert!(AuxLinkInfo::from_host_link(&decoded_link(&body)).is_err());
 }
@@ -764,6 +764,14 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     if case == "6rd" {
         attribute(&mut data, 13, &24u16.to_ne_bytes());
     }
+    let encap = if arphrd == libc::ARPHRD_IPGRE { 14 } else { 15 };
+    match case {
+        "encap-none" => attribute(&mut data, encap, &0u16.to_ne_bytes()),
+        "fou" => attribute(&mut data, encap, &1u16.to_ne_bytes()),
+        "gue" => attribute(&mut data, encap, &2u16.to_ne_bytes()),
+        "bad-encap" => attribute(&mut data, encap, &[0]),
+        _ => (),
+    }
     if matches!(case, "at-limit" | "over-limit") {
         let padding = MAX_TUNNEL_IDENTITY + 4 * usize::from(case == "over-limit") - data.len() - 4;
         attribute(&mut data, 42, &vec![0xa5; padding]);
@@ -773,6 +781,26 @@ fn tunnel_body((arphrd, kind): (u16, &[u8]), case: &str) -> Vec<u8> {
     attribute(&mut info, 2, &data);
     attribute(&mut body, 18, &info);
     body
+}
+
+#[test]
+fn fixed_tunnel_host_requires_native_encapsulation() {
+    for shape in FIXED_TUNNELS {
+        for (case, allowed) in [
+            ("ordinary", true),
+            ("encap-none", true),
+            ("fou", false),
+            ("gue", false),
+            ("bad-encap", false),
+        ] {
+            let link = decoded_link(&tunnel_body(shape, case));
+            assert_eq!(
+                AuxLinkInfo::from_host_link(&link).is_ok(),
+                allowed,
+                "{shape:?} {case}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -859,17 +887,20 @@ fn fixed_tunnel_host_overlap_and_in_place_identity_changes_retire() {
             )),
             ..Default::default()
         };
-        assert!(snapshot.check_host_overlap(7, &[]).is_err());
+        assert!(snapshot.check_host_overlap(7, &[], &[]).is_err());
         snapshot
             .push(
                 libc::RTM_NEWLINK,
                 &link_body(11, 1500, true, libc::ARPHRD_ETHER, b"carrier\0"),
             )
             .unwrap();
-        snapshot.check_host_overlap(7, &[]).unwrap();
+        snapshot.check_host_overlap(7, &[], &[]).unwrap();
+        let carrier = interface_name(b"carrier").unwrap();
+        assert!(snapshot.check_host_overlap(7, &[], &[carrier]).is_err());
+        assert!(snapshot.check_host_overlap(11, &[], &[name]).is_err());
         assert!(
             snapshot
-                .check_host_overlap(7, &[interface_name(b"carrier").unwrap()])
+                .check_host_overlap(7, &[interface_name(b"carrier").unwrap()], &[])
                 .is_err()
         );
         let cases: &[&str] = if initial == "nested-only" {
@@ -946,6 +977,105 @@ fn fixed_tunnel_rejects_a_directed_broadcast_at_either_endpoint() {
 }
 
 #[test]
+fn intermediate_tunnel_never_becomes_a_leaf_on_missing_attributes() {
+    for shape in FIXED_TUNNELS.into_iter().chain([
+        (ARPHRD_IP6GRE, &b"ip6gre\0"[..]),
+        (libc::ARPHRD_ETHER, b"gretap\0"),
+        (libc::ARPHRD_ETHER, b"ip6gretap\0"),
+        (libc::ARPHRD_ETHER, b"erspan\0"),
+        (libc::ARPHRD_ETHER, b"ip6erspan\0"),
+        (libc::ARPHRD_TUNNEL, b"vti\0"),
+        (libc::ARPHRD_TUNNEL6, b"vti6\0"),
+        (libc::ARPHRD_TUNNEL, b""),
+    ]) {
+        for has_data in [false, true] {
+            let mut snapshot = Snapshot::default();
+            snapshot
+                .push(
+                    libc::RTM_NEWLINK,
+                    &tunnel_body(FIXED_TUNNELS[0], "ordinary"),
+                )
+                .unwrap();
+            let mut middle = link_body(11, 1420, true, shape.0, b"middle\0");
+            let mut info = Vec::new();
+            if !shape.1.is_empty() {
+                attribute(&mut info, 1, shape.1);
+            }
+            if has_data {
+                attribute(&mut info, 2, &[]);
+            }
+            attribute(&mut middle, 18, &info);
+            snapshot.push(libc::RTM_NEWLINK, &middle).unwrap();
+            assert_eq!(
+                snapshot.links[1].host_carrier(),
+                Some(0),
+                "{shape:?} data={has_data}"
+            );
+            assert!(snapshot.check_host_overlap(7, &[], &[]).is_err());
+        }
+    }
+}
+
+#[test]
+fn host_carrier_requires_a_verifiable_leaf_without_restricting_top_level_hosts() {
+    for (name, kind, arphrd, flags, top) in [
+        ("vxlan0", "vxlan", libc::ARPHRD_ETHER, 1, false),
+        ("gn0", "geneve", libc::ARPHRD_ETHER, 1, false),
+        ("wg0", "wireguard", libc::ARPHRD_NONE, 1, true),
+        ("ppp0", "ppp", libc::ARPHRD_PPP, P2P_UP_FLAGS, true),
+        ("tun0", "tun", libc::ARPHRD_NONE, 1, true),
+        ("honk-host-0", "tun", libc::ARPHRD_NONE, 1, true),
+        ("honk-l3-0", "tun", libc::ARPHRD_NONE, 1, true),
+        ("ovpn0", "ovpn", libc::ARPHRD_NONE, 1, true),
+        ("xfrm0", "xfrm", libc::ARPHRD_NONE, 1, true),
+        ("bare0", "bareudp", libc::ARPHRD_NONE, 1, false),
+        (
+            "lo",
+            "",
+            libc::ARPHRD_LOOPBACK,
+            libc::IFF_UP | libc::IFF_LOOPBACK,
+            false,
+        ),
+    ] {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .push(
+                libc::RTM_NEWLINK,
+                &tunnel_body(FIXED_TUNNELS[0], "ordinary"),
+            )
+            .unwrap();
+        let mut middle = link_body(11, 1500, true, arphrd, format!("{name}\0").as_bytes());
+        middle[8..12].copy_from_slice(&flags.to_ne_bytes());
+        if !kind.is_empty() {
+            let mut info = Vec::new();
+            attribute(&mut info, 1, format!("{kind}\0").as_bytes());
+            attribute(&mut middle, 18, &info);
+        }
+        snapshot.push(libc::RTM_NEWLINK, &middle).unwrap();
+        assert!(
+            snapshot.check_host_overlap(7, &[], &[]).is_err(),
+            "unverified carrier {name}"
+        );
+        let captured = interface_name(name.as_bytes()).unwrap();
+        assert_eq!(
+            snapshot
+                .check_host_overlap(7, &[captured], &[])
+                .unwrap_err()
+                .to_string(),
+            "Host egress overlaps physical or auxiliary capture through a master or VLAN"
+        );
+        assert_eq!(
+            snapshot
+                .check_host_overlap(11, &[], &[])
+                .and_then(|()| AuxLinkInfo::from_host_link(&snapshot.links[1]))
+                .is_ok(),
+            top,
+            "top-level {name}"
+        );
+    }
+}
+
+#[test]
 fn host_checks_intermediate_carriers_without_following_veth_peers() {
     let capture = [interface_name(b"lan0").unwrap()];
     let unknown = "Host egress carrier has an unverifiable lower device";
@@ -1005,7 +1135,7 @@ fn host_checks_intermediate_carriers_without_following_veth_peers() {
             (&[][..], expected.filter(|e| *e == unknown)),
         ] {
             let refusal = snapshot
-                .check_host_overlap(7, roots)
+                .check_host_overlap(7, roots, &[])
                 .err()
                 .map(|e| e.to_string());
             assert_eq!(
@@ -1047,7 +1177,7 @@ fn only_the_selected_host_retains_a_bounded_tunnel_identity() {
     }
     let budget =
         MemoryBudget::new(size_of::<HostCaptures>() + 2 * size_of::<usize>() + MAX_TUNNEL_IDENTITY);
-    let refused = AuxLinkWatch::new_host(&budget, std::iter::empty())
+    let refused = AuxLinkWatch::new_host(&budget, std::iter::empty(), std::iter::empty())
         .err()
         .unwrap();
     assert_eq!(refused.to_string(), "Host tunnel identity capacity");
@@ -1076,9 +1206,22 @@ fn host_overlap_walks_master_and_vlan_edges_but_never_veth_peers() {
     add(20, b"peer\0", b"veth\0", Some(11), None);
     let captures = [interface_name(b"bond0").unwrap()];
     for index in [10, 11, 12] {
-        assert!(snapshot.check_host_overlap(index, &captures).is_err());
+        assert!(snapshot.check_host_overlap(index, &captures, &[]).is_err());
     }
-    snapshot.check_host_overlap(20, &captures).unwrap();
+    snapshot.check_host_overlap(20, &captures, &[]).unwrap();
+    let first = interface_name(b"bond0.5").unwrap();
+    assert!(snapshot.check_host_overlap(12, &[], &captures).is_err());
+    assert!(snapshot.check_host_overlap(10, &[], &[first]).is_err());
+    let mut second = link_body(13, 1500, true, libc::ARPHRD_ETHER, b"bond0.6\0");
+    let mut info = Vec::new();
+    attribute(&mut info, 1, b"vlan\0");
+    attribute(&mut second, 18, &info);
+    attribute(&mut second, 5, &10u32.to_ne_bytes());
+    snapshot.push(libc::RTM_NEWLINK, &second).unwrap();
+    snapshot
+        .check_host_overlap(12, &[], &[interface_name(b"bond0.6").unwrap()])
+        .unwrap();
+    snapshot.check_host_overlap(13, &[], &[first]).unwrap();
 }
 
 #[test]

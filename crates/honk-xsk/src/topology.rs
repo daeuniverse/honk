@@ -1528,17 +1528,9 @@ fn tunnel_kind(arphrd: u16) -> Option<&'static [u8]> {
     })
 }
 
-fn fixed_tunnel(
-    link: &mut Link,
-    parent: Option<u32>,
-    address: Option<&[u8]>,
-    data: &[u8],
-    valid_info: bool,
-) -> Option<FixedTunnel> {
-    let name = link.kind?;
-    let kind = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_bytes();
-    // LINK is attribute 1 for these tunnel families, not for arbitrary INFO_DATA.
-    if !matches!(
+// IFLA_INFO_DATA attribute 1 is a lower ifindex only for these families.
+fn has_tunnel_lower(kind: &[u8]) -> bool {
+    matches!(
         kind,
         b"ipip"
             | b"ip6tnl"
@@ -1551,7 +1543,22 @@ fn fixed_tunnel(
             | b"ip6erspan"
             | b"vti"
             | b"vti6"
-    ) {
+    )
+}
+
+fn fixed_tunnel(
+    link: &mut Link,
+    parent: Option<u32>,
+    address: Option<&[u8]>,
+    data: Option<&[u8]>,
+    valid_info: bool,
+) -> Option<FixedTunnel> {
+    let name = link.kind.unwrap_or_default();
+    let kind = std::ffi::CStr::from_bytes_until_nul(&name).ok()?.to_bytes();
+    if !has_tunnel_lower(kind) {
+        if tunnel_kind(link.arphrd).is_some() {
+            link.tunnel_lower = Some(0);
+        }
         return None;
     }
     // A malformed tunnel dump must not turn a reachable carrier into a proved leaf.
@@ -1559,6 +1566,12 @@ fn fixed_tunnel(
     if !valid_info {
         return None;
     }
+    let data = data?;
+    let encap_type = match kind {
+        b"gre" => Some(14),                       // IFLA_GRE_ENCAP_TYPE
+        b"ipip" | b"ip6tnl" | b"sit" => Some(15), // IFLA_IPTUN_ENCAP_TYPE
+        _ => None,
+    };
     let family = if kind == b"ip6tnl" { 10 } else { 2 };
     let (local_attr, remote_attr, metadata) = if kind == b"gre" {
         (6, 7, 18)
@@ -1577,6 +1590,12 @@ fn fixed_tunnel(
             n if n == local_attr => local = Some(v),
             n if n == remote_attr => remote = Some(v),
             n if n == metadata => fixed = false,
+            n if Some(n) == encap_type => {
+                let value = v
+                    .try_into()
+                    .map_err(|_| malformed("invalid tunnel encapsulation type length"))?;
+                fixed &= raw == n && u16::from_ne_bytes(value) == 0;
+            }
             // Fixed SIT dumps include the default 2002::/16, relay 0/0 even without a 6rd configuration.
             8 if kind == b"sit" => fixed &= v == [0, 0],
             11 if kind == b"sit" => {
@@ -1590,7 +1609,9 @@ fn fixed_tunnel(
         Ok(())
     })
     .ok()?;
-    link.tunnel_lower = lower;
+    if let Some(lower) = lower {
+        link.tunnel_lower = Some(lower);
+    }
     if tunnel_kind(link.arphrd) != Some(kind)
         || link.foreign_parent
         || link.loopback
@@ -1964,9 +1985,14 @@ impl Snapshot {
                 if invalid_tun_info && link.kind == Some(interface_name(b"tun")?) {
                     return Err(malformed("invalid TUN link info attributes"));
                 }
+                link.tunnel = fixed_tunnel(
+                    &mut link,
+                    parent,
+                    tunnel_address,
+                    info_data,
+                    !invalid_tun_info,
+                );
                 if let Some(data) = info_data {
-                    link.tunnel =
-                        fixed_tunnel(&mut link, parent, tunnel_address, data, !invalid_tun_info);
                     if link.tunnel.is_some()
                         && self.tunnel_identity_target.is_some()
                         && link.name == self.tunnel_identity_target

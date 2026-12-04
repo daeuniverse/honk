@@ -494,6 +494,10 @@ pub(super) async fn prepare(
                 id,
                 index,
                 datapath.interfaces.iter().map(|p| p.name.as_str()),
+                host_ports
+                    .iter()
+                    .filter(|sibling| *sibling != name)
+                    .map(String::as_str),
                 &budget,
             )?;
             scope_pairs.push((PacketRealm::singleton(scope)?, vec![owner]));

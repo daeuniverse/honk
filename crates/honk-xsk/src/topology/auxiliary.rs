@@ -194,6 +194,7 @@ pub struct AuxLinkWatch {
 
 struct HostCaptures {
     names: Box<[InterfaceName]>,
+    capture_count: usize,
     _memory: MemoryReservation,
 }
 
@@ -345,23 +346,28 @@ impl AuxLinkWatch {
     pub fn new_host<'a>(
         budget: &Arc<MemoryBudget>,
         capture_interfaces: impl ExactSizeIterator<Item = &'a str>,
+        sibling_hosts: impl Iterator<Item = &'a str> + Clone,
     ) -> io::Result<Self> {
-        let bytes = capture_interfaces
-            .len()
+        let capture_count = capture_interfaces.len();
+        let count = capture_count
+            .checked_add(sibling_hosts.clone().count())
+            .ok_or_else(|| malformed("Host capture name capacity overflow"))?;
+        let bytes = count
             .checked_mul(size_of::<InterfaceName>())
             .and_then(|bytes| bytes.checked_add(size_of::<HostCaptures>() + 2 * size_of::<usize>()))
             .ok_or_else(|| malformed("Host capture name capacity overflow"))?;
         let memory = budget
             .reserve(bytes)
             .ok_or_else(|| io::Error::other("Host capture name capacity"))?;
-        let mut names = Vec::with_capacity(capture_interfaces.len());
-        for name in capture_interfaces {
+        let mut names = Vec::with_capacity(count);
+        for name in capture_interfaces.chain(sibling_hosts) {
             names.push(interface_name(name.as_bytes())?);
         }
         Self::subscribe(
             budget,
             Some(Arc::new(HostCaptures {
                 names: names.into_boxed_slice(),
+                capture_count,
                 _memory: memory,
             })),
         )
@@ -452,8 +458,9 @@ impl AuxLinkWatch {
                 return Ok(read);
             };
             let info = if let Some(captures) = &self.host_capture {
+                let (interfaces, sibling_hosts) = captures.names.split_at(captures.capture_count);
                 snapshot
-                    .check_host_overlap(link.index, &captures.names)
+                    .check_host_overlap(link.index, interfaces, sibling_hosts)
                     .and_then(|()| {
                         read.host_lower =
                             Some(HostLower::new(link, snapshot.tunnel_identity.clone()));
@@ -780,7 +787,12 @@ impl Snapshot {
         Ok((addresses, count))
     }
 
-    fn check_host_overlap(&self, host: u32, captures: &[InterfaceName]) -> io::Result<()> {
+    fn check_host_overlap(
+        &self,
+        host: u32,
+        captures: &[InterfaceName],
+        sibling_hosts: &[InterfaceName],
+    ) -> io::Result<()> {
         let veth = Some(interface_name(b"veth")?);
         let lower_kinds = [
             interface_name(b"vlan")?,
@@ -788,11 +800,24 @@ impl Snapshot {
             interface_name(b"macvtap")?,
             interface_name(b"ipvlan")?,
         ];
+        let leaves = [
+            None,
+            Some([0; 16]),
+            veth,
+            Some(interface_name(b"dummy")?),
+            Some(interface_name(b"bridge")?),
+            Some(interface_name(b"bond")?),
+            Some(interface_name(b"team")?),
+        ];
         let mut lowers = std::collections::HashMap::<u32, Vec<u32>>::new();
         let mut roots = Vec::new();
+        let mut siblings = Vec::new();
         for link in &self.links {
             if link.name.is_some_and(|name| captures.contains(&name)) {
                 roots.push(link.index);
+            }
+            if link.name.is_some_and(|name| sibling_hosts.contains(&name)) {
+                siblings.push(link.index);
             }
             if link.master != 0 {
                 lowers.entry(link.master).or_default().push(link.index);
@@ -821,7 +846,25 @@ impl Snapshot {
             seen
         };
         let mut reachable = descendants(vec![host]);
-        let overlaps = !reachable.is_disjoint(&descendants(roots));
+        let captured = descendants(roots);
+        if !captured.is_empty()
+            && self
+                .links
+                .iter()
+                .any(|link| captured.contains(&link.index) && reachable.contains(&link.index))
+        {
+            return Err(unsupported(
+                "Host egress overlaps physical or auxiliary capture through a master or VLAN",
+            ));
+        }
+        if !siblings.is_empty()
+            && (siblings.iter().any(|i| reachable.contains(i))
+                || descendants(siblings).contains(&host))
+        {
+            return Err(unsupported(
+                "Host egress overlaps another Host through its carrier",
+            ));
+        }
         let unverifiable = self
             .links
             .iter()
@@ -829,20 +872,17 @@ impl Snapshot {
             .any(|l| {
                 let lower = l.host_carrier();
                 let stacked = l.kind.is_some_and(|k| lower_kinds.contains(&k));
-                l.kind != veth
-                    && (l.foreign_parent
-                        || lower.is_some_and(|i| i == 0 || i == l.index)
-                        || (stacked && (l.parent == 0 || l.parent == l.index))
-                        || (!stacked && l.parent != l.index && lower != Some(l.parent)))
+                l.loopback
+                    || (l.index != host && !stacked && lower.is_none() && !leaves.contains(&l.kind))
+                    || l.kind != veth
+                        && (l.foreign_parent
+                            || lower.is_some_and(|i| i == 0 || i == l.index)
+                            || (stacked && (l.parent == 0 || l.parent == l.index))
+                            || (!stacked && l.parent != l.index && lower != Some(l.parent)))
             });
         if unverifiable || !reachable.is_empty() {
             return Err(unsupported(
                 "Host egress carrier has an unverifiable lower device",
-            ));
-        }
-        if overlaps {
-            return Err(unsupported(
-                "Host egress overlaps physical or auxiliary capture through a master or VLAN",
             ));
         }
         Ok(())

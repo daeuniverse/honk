@@ -262,6 +262,7 @@ impl PreparedAux {
         realm: u32,
         index: usize,
         capture_interfaces: impl ExactSizeIterator<Item = &'a str>,
+        sibling_hosts: impl Iterator<Item = &'a str> + Clone,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         ensure!(
@@ -273,7 +274,7 @@ impl PreparedAux {
             realm,
             Self::host_device_name(index),
             true,
-            AuxLinkWatch::new_host(root, capture_interfaces)?,
+            AuxLinkWatch::new_host(root, capture_interfaces, sibling_hosts)?,
             root,
         )
     }
