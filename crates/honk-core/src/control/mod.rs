@@ -616,6 +616,15 @@ impl ControlPlane {
         self.command_tx.clone()
     }
 
+    pub(crate) fn close_unstarted_commands(&mut self) -> bool {
+        let Some(mut rx) = self.command_rx.take() else {
+            return false;
+        };
+        rx.close();
+        while rx.try_recv().is_ok() {}
+        true
+    }
+
     pub fn control_client(&self) -> ControlClient {
         ControlClient::new(self.command_sender())
     }

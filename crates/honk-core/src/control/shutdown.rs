@@ -31,7 +31,7 @@ impl ControlPlane {
         Ok(())
     }
 
-    pub(in crate::control) async fn finalize_userspace_shutdown(&mut self) -> anyhow::Result<()> {
+    pub(crate) async fn finalize_userspace_shutdown(&mut self) -> anyhow::Result<()> {
         if let Some(worker) = &mut self.uid_worker {
             worker.stop().await;
             self.uid_worker.take();

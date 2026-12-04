@@ -198,6 +198,121 @@ async fn replacement_during_fetch_keeps_original_revision_until_publication_fenc
 }
 
 #[tokio::test]
+async fn daemon_prepare_failure_releases_queued_subscription() {
+    use futures::FutureExt as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    let provider = authorized(id, 1, format!("http://{}", listener.local_addr().unwrap()));
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    let mut supervisor = SubscriptionSupervisor::prepare(&mut config, None, Vec::new())
+        .await
+        .unwrap();
+    let observations = Arc::clone(&supervisor.prepared.as_ref().unwrap().observations);
+    let plane = crate::control::tests::support::control_plane(config);
+    let dns = plane.dns_service();
+    assert!(dns.try_acquire_runtime().is_ok());
+    let commands = plane.command_sender();
+    supervisor.start(commands.clone());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        supervisor.handle().reconcile(vec![provider]).await.unwrap();
+        serve_once(listener, "socks5://127.0.0.1:1080").await;
+        // This supervisor is the only command producer; leave its merge queued.
+        while commands.capacity() == commands.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("subscription merge was not queued");
+
+    let mut remaining = None;
+    let teardown = crate::finish_daemon_run(
+        "xdp",
+        Some(plane),
+        Err(anyhow::anyhow!("simulated prepare failure")),
+        #[cfg(feature = "native-api")]
+        None,
+        std::array::from_fn(|_| tokio::spawn(std::future::pending())),
+        supervisor
+            .shutdown()
+            .inspect(|result| remaining = Some(*result.as_ref().unwrap())),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), teardown)
+        .await
+        .expect("teardown stalled on an unstarted command receiver")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "simulated prepare failure");
+    assert_eq!(remaining, Some(0));
+    let load = &observations.read()[&id].load;
+    assert_eq!(load.error, Some("publication_unavailable"));
+    assert!(load.updated_at.is_none());
+    assert!(dns.try_acquire_runtime().is_err());
+}
+
+#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn daemon_prepare_failure_publishes_failed_and_stops_native_listener() {
+    use crate::control::{
+        EnginePhase,
+        client::{ControlError, ModeRequest},
+    };
+    use crate::native_api::{NativeRuntime, logs, observation::NativeObservation};
+    use tokio::net::TcpStream;
+
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    config.experimental.native_api.listen = "127.0.0.1:0".into();
+    let mut supervisor = SubscriptionSupervisor::prepare(&mut config, None, Vec::new())
+        .await
+        .unwrap();
+    let mut plane = crate::control::tests::support::control_plane(config);
+    let mut phase = plane.observe_phase();
+    let observation = NativeObservation::attach(&mut plane).await;
+    let (_, binding) = logs::tracing_layer::<tracing_subscriber::Registry>();
+    let native = NativeRuntime::start(
+        &mut plane,
+        observation,
+        SystemTime::now(),
+        std::time::Instant::now(),
+        logs::EngineLevel::default(),
+        &binding,
+    )
+    .await
+    .unwrap();
+    let addr = native.listen;
+    drop(TcpStream::connect(addr).await.unwrap());
+    supervisor.start(plane.command_sender());
+    let client = plane.control_client();
+    let mut waiter = std::pin::pin!(client.mode(ModeRequest::Native {
+        mode: "rule".into(),
+        target: None,
+    }));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(*phase.borrow_and_update(), EnginePhase::Starting);
+
+    let teardown = crate::finish_daemon_run(
+        "tun",
+        Some(plane),
+        Err(anyhow::anyhow!("simulated prepare failure")),
+        Some(native),
+        std::array::from_fn(|_| tokio::spawn(std::future::pending())),
+        supervisor.shutdown(),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), teardown)
+        .await
+        .expect("native teardown stalled")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "simulated prepare failure");
+    assert_eq!(*phase.borrow(), EnginePhase::Failed);
+    assert!(matches!(waiter.await, Err(ControlError::Unavailable)));
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+}
+
+#[tokio::test]
 async fn shutdown_waits_for_admitted_merge_acknowledgement() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let subscription = authorized(

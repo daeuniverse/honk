@@ -24,6 +24,8 @@ use crate::subscription::SubscriptionSupervisorHandle;
 /// The native listener and, once started, the configuration coordinator.
 pub(crate) struct NativeRuntime {
     server: NativeServer,
+    #[cfg(test)]
+    pub(crate) listen: std::net::SocketAddr,
     observation: Arc<NativeObservation>,
     /// The coordinator's shutdown; its type is private to `config`.
     stop_configuration: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -60,6 +62,8 @@ impl NativeRuntime {
         info!(target: "honk_core", %listen, message = "native API listener ready");
         Ok(Self {
             server,
+            #[cfg(test)]
+            listen,
             observation,
             stop_configuration: None,
         })

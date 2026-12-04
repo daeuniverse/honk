@@ -1756,14 +1756,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
-    info!(
-        backend = match backend {
-            Backend::Tc => "tc",
-            Backend::Xdp => "xdp",
-            Backend::Tun => "tun",
-        },
-        "Starting selected datapath owner"
-    );
+    let backend_name = match backend {
+        Backend::Tc => "tc",
+        Backend::Xdp => "xdp",
+        Backend::Tun => "tun",
+    };
+    info!(backend = backend_name, "Starting selected datapath owner");
 
     let cmd_tx = control_plane.command_sender();
 
@@ -1932,6 +1930,33 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             unreachable!("TUN admission requires Linux")
         }
     };
+    finish_daemon_run(
+        backend_name,
+        control_plane,
+        control_result,
+        #[cfg(feature = "native-api")]
+        native,
+        [sig_handle, sighup_handle],
+        subscription_supervisor.shutdown(),
+    )
+    .await
+}
+
+async fn finish_daemon_run(
+    backend_name: &str,
+    mut control_plane: Option<control::ControlPlane>,
+    control_result: anyhow::Result<()>,
+    #[cfg(feature = "native-api")] native: Option<native_api::NativeRuntime>,
+    signals: [tokio::task::JoinHandle<()>; 2],
+    subscription_shutdown: impl Future<Output = anyhow::Result<usize>>,
+) -> anyhow::Result<()> {
+    if let Err(error) = &control_result {
+        error!(backend = backend_name, error = %format_args!("{error:#}"), "Datapath exited with error; stopping services");
+    }
+    // No command loop took this receiver. Drop its replies before joining their waiters.
+    let unstarted_control = control_plane
+        .as_mut()
+        .is_some_and(control::ControlPlane::close_unstarted_commands);
     #[cfg(feature = "native-api")]
     native_api::NativeRuntime::shutdown(native, control_plane.as_ref(), control_result.is_err())
         .await;
@@ -1940,11 +1965,19 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     let _ = libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Stopping]);
 
-    sig_handle.abort();
-    sighup_handle.abort();
-    let _ = sig_handle.await;
-    let _ = sighup_handle.await;
-    let subscription_result = subscription_supervisor.shutdown().await;
+    for signal in &signals {
+        signal.abort();
+    }
+    for signal in signals {
+        let _ = signal.await;
+    }
+    let subscription_result = subscription_shutdown.await;
+    if unstarted_control
+        && let Some(plane) = control_plane.as_mut()
+        && let Err(error) = plane.finalize_userspace_shutdown().await
+    {
+        warn!(%error, "Failed to finalize unstarted control plane shutdown");
+    }
     drop(control_plane);
     info!("honk-core stopped");
 
