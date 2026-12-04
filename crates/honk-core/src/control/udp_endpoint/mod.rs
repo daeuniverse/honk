@@ -917,6 +917,34 @@ impl ReplySocket {
         }
     }
 
+    async fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        client: SocketAddr,
+        sent: &mut super::netstack::BatchSend,
+        suffix_current: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<()> {
+        let socket = match &self.socket {
+            ReplySocketFd::Packet(sender) => {
+                return sender
+                    .send_batch_checked(payloads, client, sent, suffix_current)
+                    .await;
+            }
+            ReplySocketFd::Kernel(socket) => socket,
+            #[cfg(test)]
+            ReplySocketFd::Untracked(socket) => socket.as_ref(),
+        };
+        for &payload in payloads {
+            if sent.accepted != 0 && !suffix_current() {
+                break;
+            }
+            let n = socket.send_to(payload, client).await?;
+            sent.accepted += 1;
+            sent.bytes += n;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn untracked(scope: ScopeId, socket: Arc<UdpSocket>) -> Self {
         Self {

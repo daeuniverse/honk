@@ -34,6 +34,8 @@ struct Slot {
     payload: Vec<u8>,
     storage: Option<MemoryReservation>,
     waiter: Option<Waker>,
+    // Enrolled alongside its predecessor by one batch waiter, under the FIFO lock.
+    follows: bool,
 }
 
 impl Slot {
@@ -51,6 +53,7 @@ pub(super) struct Replies {
     live_bytes: usize,
     cached_bytes: usize,
     closed: bool,
+    previous_failed: bool,
 }
 
 impl Replies {
@@ -69,6 +72,7 @@ impl Replies {
             live_bytes: 0,
             cached_bytes: 0,
             closed: false,
+            previous_failed: false,
         }
     }
 
@@ -96,7 +100,7 @@ impl Replies {
             };
             self.free.push(id.index);
             result
-        } else if self.closed {
+        } else if self.closed && !(matches!(slot.phase, Phase::Claimed) && slot.route.is_none()) {
             self.cancel(shared, id);
             Err(shared.reply_closed())
         } else {
@@ -156,6 +160,7 @@ impl Replies {
                 .cloned(),
         });
         slot.generation = generation;
+        slot.follows = false;
         slot.phase = Phase::Queued;
         self.free.pop();
         self.live_bytes += payload.len();
@@ -195,20 +200,25 @@ impl Replies {
         slot.route = None;
         self.live_bytes -= slot.payload.len();
         slot.payload.clear();
-        if slot.payload.capacity() <= UDP_BYTES - self.cached_bytes {
+        if !self.closed && slot.payload.capacity() <= UDP_BYTES - self.cached_bytes {
             self.cached_bytes += slot.payload.capacity();
         } else {
             slot.discard_storage();
         }
     }
 
+    pub(super) fn refused_follower(&self, id: ReplyId) -> bool {
+        self.previous_failed && self.slots[usize::from(id.index)].follows
+    }
+
     pub(super) fn finish(&mut self, id: ReplyId, result: io::Result<usize>) -> Option<Waker> {
         assert_eq!(self.slots[usize::from(id.index)].generation, id.generation);
+        self.previous_failed = result.is_err();
         self.release_packet(id.index);
         let slot = &mut self.slots[usize::from(id.index)];
         match slot.phase {
-            Phase::Claimed if !self.closed => slot.phase = Phase::Done(result),
-            Phase::Claimed | Phase::Detached => {
+            Phase::Claimed => slot.phase = Phase::Done(result),
+            Phase::Detached => {
                 slot.phase = Phase::Empty;
                 self.free.push(id.index);
             }
@@ -256,26 +266,40 @@ impl Replies {
         self.closed = true;
         self.fifo.clear();
         shared.has_replies.store(false, Ordering::Release);
-        self.live_bytes = 0;
         self.cached_bytes = 0;
         std::array::from_fn(|i| {
             let slot = &mut self.slots[i];
-            slot.discard_storage();
-            slot.route = None;
-            if matches!(slot.phase, Phase::Queued) {
-                slot.phase = Phase::Empty;
+            if !matches!(slot.phase, Phase::Claimed | Phase::Detached) {
+                if matches!(slot.phase, Phase::Queued) {
+                    self.live_bytes -= slot.payload.len();
+                    slot.phase = Phase::Empty;
+                    self.free.push(i as u8);
+                }
+                slot.discard_storage();
+                slot.route = None;
             }
             slot.waiter.take()
         })
     }
 }
 
+struct ClaimedReply {
+    id: ReplyId,
+    route: ReplyRoute,
+    payload: Vec<u8>,
+    follows: bool,
+    result: Option<io::Result<usize>>,
+}
+
 pub(crate) struct ReplyBatch<'a> {
     scope: &'a PacketScope,
     shared: &'a LocalShared,
-    replies: MutexGuard<'a, Replies>,
-    receipts: [Option<(ReplyId, io::Result<usize>)>; honk_netstack::MAX_TX_BURST],
-    count: usize,
+    claims: [Option<ClaimedReply>; honk_netstack::MAX_TX_BURST],
+    len: usize,
+    used: usize,
+    previous_failed: bool,
+    peer_cache: Option<crate::xdp::worker::CheckedReplyPath>,
+    updating: Option<(IpAddr, SourceUpdate<'a>)>,
 }
 
 impl PacketDriver {
@@ -308,78 +332,148 @@ impl PacketDriver {
 }
 
 impl PacketScope {
-    // The producer frontier and its receipts share one transaction with cancellation and close.
+    // One device owner drives this FIFO; producers, cancellation and close may run during encoding.
     pub(crate) fn with_udp_replies<T>(&self, work: impl FnOnce(&mut ReplyBatch<'_>) -> T) -> T {
         let shared = self.0.local.get().expect("local output scope");
+        let mut replies = shared.replies.lock();
+        let len = replies.fifo.len().min(honk_netstack::MAX_TX_BURST);
+        let previous_failed = replies.previous_failed;
+        let mut claims = [const { None }; honk_netstack::MAX_TX_BURST];
+        for cell in &mut claims[..len] {
+            let id = replies.claim(shared).expect("counted reply");
+            let slot = &mut replies.slots[usize::from(id.index)];
+            *cell = Some(ClaimedReply {
+                id,
+                route: slot.route.take().expect("queued route"),
+                payload: std::mem::take(&mut slot.payload),
+                follows: slot.follows,
+                result: None,
+            });
+        }
+        drop(replies);
         let mut batch = ReplyBatch {
             scope: self,
             shared,
-            replies: shared.replies.lock(),
-            receipts: [const { None }; honk_netstack::MAX_TX_BURST],
-            count: 0,
+            claims,
+            len,
+            used: 0,
+            previous_failed,
+            peer_cache: None,
+            updating: None,
         };
-        // GeneratedTx closes and publishes its completed prefix before unwinding here.
-        let result = catch_unwind(AssertUnwindSafe(|| work(&mut batch)));
+        work(&mut batch)
+    }
+}
+
+impl Drop for ReplyBatch<'_> {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let shared = self.shared;
+        self.updating.take();
         let mut wakes = [const { None }; honk_netstack::MAX_TX_BURST];
-        for (wake, receipt) in wakes.iter_mut().zip(&mut batch.receipts[..batch.count]) {
-            let (id, result) = receipt.take().expect("resolved prefix");
-            *wake = batch.replies.finish(id, result);
+        let mut replies = shared.replies.lock();
+        let closed = replies.closed;
+        let mut released = self.used != 0;
+        for (i, cell) in self.claims[..self.len].iter_mut().enumerate().rev() {
+            let claim = cell.as_mut().expect("original batch claim");
+            let slot = &mut replies.slots[usize::from(claim.id.index)];
+            slot.payload = std::mem::take(&mut claim.payload);
+            if i >= self.used {
+                let claim = cell.take().unwrap();
+                match slot.phase {
+                    Phase::Claimed if !closed => {
+                        slot.route = Some(claim.route);
+                        slot.phase = Phase::Queued;
+                        replies.fifo.push_front(claim.id.index);
+                    }
+                    Phase::Claimed => {
+                        replies.release_packet(claim.id.index);
+                        let slot = &mut replies.slots[usize::from(claim.id.index)];
+                        slot.phase = Phase::Done(Err(shared.reply_closed()));
+                        wakes[i] = slot.waiter.take();
+                        released = true;
+                    }
+                    Phase::Detached => {
+                        replies.release_packet(claim.id.index);
+                        replies.slots[usize::from(claim.id.index)].phase = Phase::Empty;
+                        replies.free.push(claim.id.index);
+                        released = true;
+                    }
+                    _ => unreachable!("unresolved claim still belongs to the worker"),
+                }
+            }
         }
-        let more = batch.count != 0 && !batch.replies.fifo.is_empty();
-        let count = batch.count;
-        let room = count != 0 && !batch.replies.room.is_empty();
-        drop(batch);
-        if room {
-            shared.wake_room();
+        // GeneratedTx publishes its completed prefix before its caller unwinds into this guard.
+        // An interrupted current claim is ambiguous: never replay it or report success.
+        for (cell, wake) in self.claims[..self.used].iter_mut().zip(&mut wakes) {
+            let claim = cell.take().unwrap();
+            *wake = replies.finish(
+                claim.id,
+                claim
+                    .result
+                    .unwrap_or_else(|| Err(io::Error::other("UDP reply publication interrupted"))),
+            );
         }
+        let queued = !replies.fifo.is_empty();
+        shared.has_replies.store(queued, Ordering::Release);
+        let room = released && !replies.room.is_empty();
+        drop(replies);
         let mut outcome = Ok(());
-        for waker in wakes[..count].iter_mut().filter_map(Option::take) {
-            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| waker.wake())));
+        if room {
+            outcome = catch_unwind(AssertUnwindSafe(|| shared.wake_room()));
         }
-        if more {
+        for w in wakes.into_iter().flatten() {
+            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| w.wake())));
+        }
+        if self.used != 0 && queued {
             outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| shared.wake.wake())));
         }
-        let value = result.unwrap_or_else(|panic| resume_unwind(panic));
-        resume_wake_panic(outcome);
-        value
+        if !std::thread::panicking() {
+            resume_wake_panic(outcome);
+        }
     }
 }
 
 impl ReplyBatch<'_> {
     pub(crate) fn queued(&self) -> usize {
-        self.replies.fifo.len()
+        self.len - self.used
     }
 
     pub(crate) fn head(
-        &self,
+        &mut self,
         driver: &PacketDriver,
     ) -> io::Result<(crate::xdp::ReturnPath, bool, usize)> {
-        let index = *self.replies.fifo.front().expect("queued reply");
-        let slot = &self.replies.slots[usize::from(index)];
-        let route = slot.route.as_ref().expect("queued route");
+        let claim = self.claims[self.used].as_ref().expect("queued reply");
+        if self.shared.shutdown.load(Ordering::Acquire) != 0
+            || (self.previous_failed && claim.follows)
+        {
+            return Err(closed());
+        }
+        let route = &claim.route;
         let addr = route.client.ip();
         let owner = driver.local.as_ref().expect("local UDP driver");
         let path = route
             .peer
             .as_ref()
             .or_else(|| owner.inner.peer_hold_at(addr))
-            .and_then(|peer| peer.current_reply_path(self.scope.scope(), addr))
+            .and_then(|peer| peer.cached_reply_path(self.scope.scope(), addr, &mut self.peer_cache))
             .ok_or_else(|| invalid("UDP reply lost its admitted physical peer"))?;
         Ok((
             path,
             addr.is_ipv6(),
-            honk_netstack::wire::ip_header_len(addr.is_ipv6()) + 8 + slot.payload.len(),
+            honk_netstack::wire::ip_header_len(addr.is_ipv6()) + 8 + claim.payload.len(),
         ))
     }
 
-    fn record(&mut self, id: ReplyId, result: io::Result<usize>) {
-        self.receipts[self.count] = Some((id, result));
-        self.count += 1;
-    }
-
     pub(crate) fn reject(&mut self, error: io::Error) {
-        let id = self.replies.claim(self.shared).expect("rejected head");
-        self.record(id, Err(error));
+        self.claims[self.used]
+            .as_mut()
+            .expect("rejected head")
+            .result = Some(Err(error));
+        self.used += 1;
+        self.previous_failed = true;
     }
 
     pub(crate) fn emit(
@@ -388,6 +482,13 @@ impl ReplyBatch<'_> {
         l3: Option<&mut [u8]>,
         publish: impl FnOnce(Transmit, OutputOwner) -> io::Result<()>,
     ) -> io::Result<bool> {
+        if self.shared.shutdown.load(Ordering::Acquire) != 0
+            || (self.previous_failed
+                && self.claims[self.used].as_ref().expect("reply head").follows)
+        {
+            self.reject(closed());
+            return Ok(false);
+        }
         let owner = driver.local.as_mut().expect("local UDP driver");
         let lease = match owner.inner.ledger.reserve_tx(TxClass::Bulk) {
             Ok(lease) => lease,
@@ -397,17 +498,23 @@ impl ReplyBatch<'_> {
             ) => return Ok(false),
             Err(error) => return Err(io::Error::other(error)),
         };
-        let id = self.replies.claim(self.shared).expect("funded reply head");
-        let (route, payload) = self.replies.packet(id);
-        let _update = self.shared.source_update(Some(route.client.ip()));
+        let claim = self.claims[self.used].as_mut().expect("funded reply head");
+        self.used += 1;
+        let route = &claim.route;
+        let payload = &claim.payload;
+        let ip = route.client.ip();
+        if self.updating.as_ref().is_none_or(|(old, _)| *old != ip) {
+            self.updating.take();
+            self.updating = Some((ip, self.shared.source_update(Some(ip))));
+        }
         let result = if let Some(frame) = l3 {
             match owner.encode_udp_reply(self.scope, lease, route, payload, frame) {
                 Ok((n, receipt)) => {
                     if let Err(error) = publish(n, receipt) {
-                        self.record(
-                            id,
-                            Err(io::Error::other("UDP descriptor could not be submitted")),
-                        );
+                        self.previous_failed = true;
+                        claim.result = Some(Err(io::Error::other(
+                            "UDP descriptor could not be submitted",
+                        )));
                         return Err(error);
                     }
                     Ok(payload.len())
@@ -421,7 +528,8 @@ impl ReplyBatch<'_> {
             owner.inner.release_unused_local_peer(route.client.ip());
         }
         let accepted = result.is_ok();
-        self.record(id, result);
+        self.previous_failed = !accepted;
+        claim.result = Some(result);
         Ok(accepted)
     }
 }
@@ -525,6 +633,88 @@ impl Drop for ReplyWait<'_> {
     }
 }
 
+struct ReplyBatchWait<'a> {
+    shared: &'a LocalShared,
+    sent: &'a mut BatchSend,
+    ids: [Option<ReplyId>; honk_netstack::MAX_TX_BURST],
+    next: usize,
+    len: usize,
+    failed: bool,
+}
+
+impl Future for ReplyBatchWait<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let shared = this.shared;
+        let mut replies = shared.replies.lock();
+        let start = this.next;
+        let result = loop {
+            if this.next == this.len {
+                break Poll::Ready(Ok(()));
+            }
+            let id = this.ids[this.next].expect("enrolled reply");
+            let Poll::Ready(result) = replies.poll_receipt(shared, id, cx) else {
+                break Poll::Pending;
+            };
+            this.next += 1;
+            match result {
+                Ok(bytes) => {
+                    this.sent.accepted += 1;
+                    this.sent.bytes += bytes;
+                }
+                Err(error) => {
+                    this.failed = true;
+                    break Poll::Ready(Err(error));
+                }
+            }
+        };
+        let room = this.next != start && !replies.room.is_empty();
+        drop(replies);
+        if room {
+            shared.wake_room();
+        }
+        result
+    }
+}
+
+impl Drop for ReplyBatchWait<'_> {
+    fn drop(&mut self) {
+        if self.next == self.len {
+            return;
+        }
+        let mut replies = self.shared.replies.lock();
+        let mut wake = false;
+        for &id in self.ids[self.next..self.len].iter().flatten() {
+            // A timeout can beat the task wake for an already published prefix.
+            let slot = &replies.slots[usize::from(id.index)];
+            if !self.failed
+                && slot.generation == id.generation
+                && matches!(slot.phase, Phase::Done(Ok(_)))
+            {
+                if let Poll::Ready(Ok(bytes)) =
+                    replies.poll_receipt(self.shared, id, &Context::from_waker(Waker::noop()))
+                {
+                    self.sent.accepted += 1;
+                    self.sent.bytes += bytes;
+                }
+            } else {
+                self.failed = true;
+                wake |= replies.cancel(self.shared, id);
+            }
+        }
+        let room = !replies.room.is_empty();
+        drop(replies);
+        if room {
+            self.shared.wake_room();
+        }
+        if wake {
+            self.shared.wake.wake();
+        }
+    }
+}
+
 impl LocalShared {
     pub(super) fn wake_room(&self) {
         loop {
@@ -551,6 +741,67 @@ impl LocalShared {
         }
         outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| self.wake.wake())));
         resume_wake_panic(outcome);
+    }
+
+    pub(in crate::control::netstack) async fn send_udp_batch(
+        &self,
+        sender: &DatagramSender,
+        payloads: &[&[u8]],
+        client: SocketAddr,
+        sent: &mut BatchSend,
+        suffix_current: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<()> {
+        while sent.accepted < payloads.len() {
+            let end = if payloads.len() > 1 && !suffix_current() {
+                1
+            } else {
+                payloads.len()
+            };
+            let start = sent.accepted;
+            if start >= end {
+                break;
+            }
+            let mut wait = ReplyBatchWait {
+                shared: self,
+                sent,
+                ids: [None; honk_netstack::MAX_TX_BURST],
+                next: 0,
+                len: 0,
+                failed: false,
+            };
+            let mut wake = false;
+            let mut error = None;
+            {
+                let mut replies = self.replies.lock();
+                for &data in payloads[start..end].iter().take(wait.ids.len()) {
+                    if wait.len != 0
+                        && (replies.free.is_empty() || data.len() > UDP_BYTES - replies.live_bytes)
+                    {
+                        break;
+                    }
+                    match replies.enqueue(self, sender, data, client) {
+                        Ok((id, notify)) => {
+                            replies.slots[usize::from(id.index)].follows = wait.len != 0;
+                            wait.ids[wait.len] = Some(id);
+                            wait.len += 1;
+                            wake |= notify;
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+            if wake {
+                self.wake.wake();
+            }
+            wait.await?;
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::control::netstack) async fn send_udp(
@@ -660,6 +911,31 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    #[tokio::test]
+    async fn cancelling_an_unpublished_batch_refunds_claimed_slots() {
+        let (scope, owner, driver) = physical();
+        let (sender, client) = sender(&scope);
+        let shared = scope.0.local.get().unwrap();
+        let payloads = [&b"one"[..], b"", b"three"];
+        let mut send = Box::pin(sender.send_batch(&payloads, client));
+        assert!(futures::poll!(&mut send).is_pending());
+        scope.with_udp_replies(|b| {
+            assert_eq!(b.queued(), 3);
+            drop(send);
+        });
+        {
+            let q = shared.replies.lock();
+            assert_eq!(
+                (q.fifo.len(), q.free.len(), q.live_bytes),
+                (0, UDP_FRAMES, 0)
+            );
+        }
+        drop(sender);
+        scope.shutdown(true);
+        drop(driver);
+        owner.run().await;
+    }
+
     struct CheckUnlock(PacketScope, AtomicUsize);
     impl Wake for CheckUnlock {
         fn wake(self: Arc<Self>) {
@@ -715,6 +991,36 @@ mod tests {
         let stats = region.change();
         assert_eq!((stats.allocations, stats.reallocations), (0, 0));
         assert!(witness.1.load(Ordering::Relaxed) >= 2050);
+        let mut pair = || {
+            let packets = [&b"first"[..], b"second"];
+            shared.wake.register(&waker);
+            let mut send = std::pin::pin!(sender.send_batch(&packets, client));
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+            for packet in packets {
+                driver.local.as_mut().unwrap().reply_turn(shared);
+                let mut outputs = [None];
+                assert_eq!(
+                    driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut outputs),
+                    Poll::Ready(Some(1))
+                );
+                let output = outputs[0].take().unwrap();
+                assert!(output.packet().ends_with(packet));
+                assert!(driver.complete_local(&mut output.into_owner()));
+            }
+            let Poll::Ready(sent) = send.as_mut().poll(&mut cx) else {
+                panic!("missing batch receipts")
+            };
+            assert_eq!((sent.accepted, sent.bytes), (2, 11));
+            assert!(sent.error.is_none());
+        };
+        pair();
+        pair();
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        for _ in 0..128 {
+            pair();
+        }
+        let delta = region.change();
+        assert_eq!((delta.allocations, delta.reallocations), (0, 0));
         scope.shutdown(true);
         drop(driver);
         owner.run().await;

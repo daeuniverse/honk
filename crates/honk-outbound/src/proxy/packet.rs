@@ -141,6 +141,17 @@ pub trait PacketTransport: Send + Sync + Debug {
         Err(super::PacketRejection::Policy.into())
     }
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
+    /// Receive an ordered prefix of nonempty caller-provided slots.
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
+        let slot = slots.first_mut().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let (len, peer) = self.recv_packet(&mut slot.wire).await?;
+        slot.packet = Ok(Some((0..len, peer)));
+        Ok(1)
+    }
+
+    fn receive_backlog(&self) -> bool {
+        false
+    }
 }
 
 /// One caller-owned wire buffer. A batch preserves each datagram's decode result in arrival order.
@@ -474,6 +485,14 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
 
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         self.inner.recv_packet(buf).await
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
+        self.inner.recv_packets(slots).await
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.inner.receive_backlog()
     }
 }
 

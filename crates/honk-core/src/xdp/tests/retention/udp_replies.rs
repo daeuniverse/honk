@@ -90,6 +90,95 @@ impl std::task::Wake for ReplyWake {
 }
 
 #[tokio::test]
+async fn close_during_generated_publication_preserves_only_the_real_prefix() {
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let remote = "198.51.100.9:443".parse().unwrap();
+    let (scope, owner, driver, sender) =
+        PacketScope::udp_reply_fixture(client, remote, path(), honk_netstack::TxCaps::NONE);
+    let mut realm = output_realm(driver, path(), 1280);
+    realm.driver.enable_generated_udp();
+    let payloads = [&b"first"[..], b"second"];
+    let mut send = Box::pin(sender.send_batch(&payloads, client));
+    assert!(futures::poll!(&mut send).is_pending());
+    let mut frame = [0; 1302];
+    let mut receipt = None;
+    std::thread::scope(|threads| {
+        let (start, entered) = std::sync::mpsc::channel();
+        let (stopped, done) = std::sync::mpsc::channel();
+        let closing = scope.clone();
+        threads.spawn(move || {
+            entered.recv().unwrap();
+            closing.shutdown(true);
+            stopped.send(()).unwrap();
+        });
+        scope.with_udp_replies(|batch| {
+            assert!(
+                realm
+                    .generate_udp_head(batch, 10, &mut frame, |_, o| {
+                        start.send(()).unwrap();
+                        done.recv_timeout(std::time::Duration::from_secs(2))
+                            .expect("close blocked on encoder");
+                        assert!(
+                            send.as_mut()
+                                .poll(&mut Context::from_waker(Waker::noop()))
+                                .is_pending()
+                        );
+                        receipt = Some(o);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+    });
+    let sent = send.await;
+    assert_eq!((sent.accepted, sent.bytes), (1, 5));
+    assert_eq!(sent.error.unwrap().kind(), io::ErrorKind::ConnectionAborted);
+    assert!(realm.driver.complete_local(&mut receipt.unwrap()));
+    drop(sender);
+    close(scope, owner, realm).await;
+}
+
+#[tokio::test]
+async fn panicking_publisher_releases_claims_without_replaying_the_failed_tail() {
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let remote = "198.51.100.9:443".parse().unwrap();
+    let (scope, owner, driver, sender) =
+        PacketScope::udp_reply_fixture(client, remote, path(), honk_netstack::TxCaps::NONE);
+    let mut realm = output_realm(driver, path(), 1280);
+    realm.driver.enable_generated_udp();
+    let packets = [&b"yes"[..], b"uncertain", b"tail"];
+    let mut send = Box::pin(sender.send_batch(&packets, client));
+    assert!(futures::poll!(&mut send).is_pending());
+    let mut frame = [0; 1302];
+    let mut published = None;
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scope.with_udp_replies(
+            |batch| {
+                assert!(
+                    realm
+                        .generate_udp_head(batch, 10, &mut frame, |_, o| {
+                            published = Some(o);
+                            Ok(())
+                        })
+                        .unwrap()
+                );
+                let _ = realm.generate_udp_head(batch, 10, &mut frame, |_, _| {
+                    panic!("interrupted publication")
+                });
+            }
+        )))
+        .is_err()
+    );
+    let sent = send.await;
+    assert_eq!((sent.accepted, sent.bytes), (1, 3));
+    assert!(sent.error.is_some());
+    assert_eq!(scope.with_udp_replies(|b| b.queued()), 0);
+    assert!(realm.driver.complete_local(&mut published.unwrap()));
+    drop(sender);
+    close(scope, owner, realm).await;
+}
+
+#[tokio::test]
 async fn udp_generated_wire_matches_cpu_including_empty_and_vlan() {
     for (client, remote) in [
         ("192.0.2.1:41000", "198.51.100.9:443"),

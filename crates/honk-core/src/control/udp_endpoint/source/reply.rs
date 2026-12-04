@@ -136,11 +136,12 @@ impl ReplyNotifications {
             self.flush();
         }
     }
-    async fn during<T>(&mut self, operation: impl Future<Output = T>) -> T {
+    async fn during<T>(&mut self, suspended: &AtomicBool, operation: impl Future<Output = T>) -> T {
         let mut op = std::pin::pin!(operation);
         std::future::poll_fn(|cx| {
             let result = op.as_mut().poll(cx);
             if result.is_pending() {
+                suspended.store(true, Ordering::Relaxed);
                 self.flush();
             }
             result
@@ -210,14 +211,37 @@ async fn source_reply_distinguishes_retired_binding_from_failed_delivery() {
     ));
 }
 
-pub(super) async fn deliver_source_reply(
+// Cancellation can follow a committed TUN/kernel prefix or already published XDP receipts.
+struct DeliveredPrefix<'a> {
+    endpoint: &'a Arc<UdpEndpoint>,
+    stats: &'a StatsManager,
+    notices: &'a mut ReplyNotifications,
+    sent: crate::control::netstack::BatchSend,
+}
+
+impl Drop for DeliveredPrefix<'_> {
+    fn drop(&mut self) {
+        if self.sent.accepted != 0 {
+            self.endpoint
+                .advance_reply_at(monotonic_nanos(), self.sent.accepted);
+            if let Some(elapsed) = self.endpoint.take_first_reply_metric() {
+                self.stats.record_udp_first_reply_latency(elapsed);
+            }
+            self.endpoint.record_source_reply(self.sent.bytes as u64);
+            self.notices.0 = Some(Arc::clone(self.endpoint));
+        }
+    }
+}
+
+pub(super) async fn deliver_source_reply_batch(
     pool: &UdpEndpointPool,
     owner: &SourceOwner,
     peer: SocketAddr,
-    data: &[u8],
+    target: SourceReplyTarget,
+    payloads: &[&[u8]],
     notices: &mut ReplyNotifications,
 ) -> SourceReplyDisposition {
-    match pool.classify_source_reply(owner, peer) {
+    match target {
         SourceReplyTarget::Flow { endpoint, source } => {
             notices.enter(&endpoint);
             endpoint.native.reply_received();
@@ -227,6 +251,7 @@ pub(super) async fn deliver_source_reply(
                     .dropped("reply_family_mismatch", Some("reply_family_mismatch"));
                 return SourceReplyDisposition::Drop;
             }
+            let suspended = AtomicBool::new(false);
             #[cfg(test)]
             {
                 let hook = endpoint.source_reply_hook.lock().clone();
@@ -234,35 +259,69 @@ pub(super) async fn deliver_source_reply(
                     notices.flush();
                     hook.entered.notify_one();
                     hook.release.notified().await;
+                    suspended.store(true, Ordering::Relaxed);
                 }
             }
-            match notices
-                .during(send_reply(
-                    endpoint.source_reply_socket(),
-                    data,
-                    owner.scope.client,
-                ))
-                .await
-            {
-                SourceReplyDisposition::Delivered => {}
-                SourceReplyDisposition::Drop => return SourceReplyDisposition::Drop,
-                SourceReplyDisposition::Observed => {
+            // The synchronous prefix shares admission. A suspended suffix must still belong
+            // to the original live view, never its replacement at the same tuple.
+            let current = || {
+                if !suspended.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let live = matches!(pool.classify_source_reply(owner, peer), SourceReplyTarget::Flow { endpoint: found, .. } if Arc::ptr_eq(&found,&endpoint));
+                if live {
+                    suspended.store(false, Ordering::Relaxed);
+                }
+                live
+            };
+            let mut prefix = DeliveredPrefix {
+                endpoint: &endpoint,
+                stats: &owner.stats,
+                notices,
+                sent: Default::default(),
+            };
+            let result = prefix
+                .notices
+                .during(&suspended, async {
+                    let mut send = std::pin::pin!(endpoint.source_reply_socket().send_batch(
+                        payloads,
+                        owner.scope.client,
+                        &mut prefix.sent,
+                        &current
+                    ));
+                    match std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx))).await {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => {
+                            suspended.store(true, Ordering::Relaxed);
+                            tokio::time::timeout(TRANSPORT_SEND_TIMEOUT, send)
+                                .await
+                                .map_err(io::Error::from)?
+                        }
+                    }
+                })
+                .await;
+            let failed = match result {
+                Err(e) if !is_auxiliary_retirement(&e) => {
                     endpoint
                         .native
                         .dropped("client_delivery_failed", Some("client_send_failed"));
                     debug!("UDP source reply delivery failed");
-                    return SourceReplyDisposition::Observed;
+                    true
                 }
+                _ => false,
+            };
+            if prefix.sent.accepted != 0 {
+                SourceReplyDisposition::Delivered
+            } else if failed {
+                SourceReplyDisposition::Observed
+            } else {
+                SourceReplyDisposition::Drop
             }
-            endpoint.advance_reply_at(monotonic_nanos(), 1);
-            if let Some(elapsed) = endpoint.take_first_reply_metric() {
-                owner.stats.record_udp_first_reply_latency(elapsed);
-            }
-            endpoint.record_source_reply(data.len() as u64);
-            notices.0 = Some(endpoint);
-            SourceReplyDisposition::Delivered
         }
         SourceReplyTarget::Foreign(source) => {
+            let [data] = *payloads else {
+                unreachable!("foreign replies are admitted individually")
+            };
             notices.flush();
             if source.is_ipv4() != owner.scope.client.is_ipv4() {
                 return SourceReplyDisposition::Drop;

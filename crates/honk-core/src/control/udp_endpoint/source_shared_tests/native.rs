@@ -398,3 +398,32 @@ async fn native_batch_rechecks_view_after_a_pending_receipt_and_tuple_reuse() {
     w.f.shutdown().await;
     assert_eq!(budget.used(), 0);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
+    let budget = honk_netstack::MemoryBudget::new(16 << 20);
+    let w = Wire::new(Some(&budget)).await;
+    let (a, b, foreign) = (w.f.target(0), w.f.target(1), w.f.target(2));
+    for n in [2, 5] {
+        w.return_packets(&(0..n).map(|i| (b, i as u8)).collect::<Vec<_>>());
+        w.delivered(b, n).await;
+    }
+    let hook = Arc::new(ReplyAdmissionHook::default());
+    *w.a.source_reply_hook.lock() = Some(hook.clone());
+    w.return_packets(&[(a, 10), (a, 11), (foreign, 12), (b, 13), (a, 14)]);
+    hook.entered.notified().await;
+    hook.release.notify_one();
+    for (peer, byte) in [(a, 10), (a, 11), (foreign, 12), (b, 13)] {
+        assert_eq!(received(&w.f.client).await, (vec![byte], peer));
+    }
+    hook.entered.notified().await;
+    hook.release.notify_one();
+    assert_eq!(received(&w.f.client).await, (vec![14], a));
+    assert_eq!(w.a.reply_epoch.load(Ordering::Acquire), 3);
+    assert_eq!(w.a.download.load(Ordering::Acquire), 3);
+    assert_eq!(w.b.download.load(Ordering::Acquire), 8);
+    drop((w.a, w.b, w.owner, w.control));
+    w.f.shutdown().await;
+    assert_eq!(budget.used(), 0);
+}

@@ -2,18 +2,20 @@
 //! https://github.com/trojan-gfw/trojan
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use honk_config::node::Node;
 use sha2::{Digest, Sha224};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use super::addr;
 use super::{
-    AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport,
-    ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
-    WarmRequirement, WarmableOutbound,
+    AsyncReadWrite, DatagramSlot, MultiTargetTransport, PacketOutbound, PacketTransport,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
+    TunnelDialOptions, WarmRequirement, WarmableOutbound,
 };
 
 const CRLF: &[u8] = b"\r\n";
@@ -614,6 +616,7 @@ struct TrojanUdpTransport {
     /// append a frame to a torn one.
     poison: super::FramePoison,
     reader: tokio::sync::Mutex<BufReader<ReadHalf<Box<dyn AsyncReadWrite>>>>,
+    buffered_backlog: AtomicBool,
     /// Encoded `relay_addr`/`domain`: the destination of `send_packet`.
     addr_header: Vec<u8>,
     domain: Option<Box<str>>,
@@ -645,7 +648,8 @@ impl TrojanUdpTransport {
                 stream: wr,
                 scratch: Vec::new(),
             }),
-            reader: tokio::sync::Mutex::new(BufReader::with_capacity(8 * 1024, rd)),
+            reader: tokio::sync::Mutex::new(BufReader::with_capacity(32 * 1024, rd)),
+            buffered_backlog: AtomicBool::new(false),
             poison: super::FramePoison::default(),
             addr_header,
             domain: domain.map(Box::from),
@@ -748,6 +752,75 @@ impl PacketTransport for TrojanUdpTransport {
 
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let mut rd = self.reader.lock().await;
+        let result = self.read_frame(&mut rd, buf).await;
+        self.buffered_backlog
+            .store(!rd.buffer().is_empty(), Ordering::Release);
+        result
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
+        let (first, rest) = slots
+            .split_first_mut()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut rd = self.reader.lock().await;
+        let result = self
+            .read_frame(&mut rd, &mut first.wire)
+            .await
+            .map(|(len, peer)| {
+                first.packet = Ok(Some((0..len, peer)));
+                let mut filled = 1;
+                for slot in rest {
+                    loop {
+                        let buffered = rd.buffer();
+                        let mut tail = buffered;
+                        // A borrowed slice cannot block. Only advance the real reader after a whole valid frame.
+                        let Some(Ok(peer)) = addr::read_reply_source(
+                            &mut tail,
+                            self.domain.as_deref(),
+                            self.relay_addr,
+                        )
+                        .now_or_never() else {
+                            return filled;
+                        };
+                        let Some((head, body)) = tail.split_at_checked(4) else {
+                            return filled;
+                        };
+                        let len = usize::from(u16::from_be_bytes([head[0], head[1]]));
+                        if &head[2..] != CRLF
+                            || len > body.len()
+                            || (peer.is_some() && len > slot.wire.len())
+                        {
+                            return filled;
+                        }
+                        let used = buffered.len() - body.len() + len;
+                        if let Some(peer) = peer {
+                            slot.wire[..len].copy_from_slice(&body[..len]);
+                            slot.packet = Ok(Some((0..len, peer)));
+                            rd.consume(used);
+                            filled += 1;
+                            break;
+                        }
+                        rd.consume(used);
+                    }
+                }
+                filled
+            });
+        self.buffered_backlog
+            .store(!rd.buffer().is_empty(), Ordering::Release);
+        result
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.buffered_backlog.load(Ordering::Acquire)
+    }
+}
+
+impl TrojanUdpTransport {
+    async fn read_frame(
+        &self,
+        rd: &mut BufReader<ReadHalf<Box<dyn AsyncReadWrite>>>,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
         let framing_error = |error: std::io::Error| match self.exit {
             Some(exit) => {
                 let error = std::io::Error::new(error.kind(), super::NodeFailure(error.into()));

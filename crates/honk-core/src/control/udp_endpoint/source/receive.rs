@@ -21,7 +21,7 @@ impl ReceiveSlots {
     pub(super) fn grow(
         &mut self,
         count: usize,
-        native: Option<&dyn NativeDatagrams>,
+        backlog: impl FnOnce() -> bool,
         budget: Option<&Arc<MemoryBudget>>,
     ) {
         let old = self.slots.len();
@@ -30,11 +30,11 @@ impl ReceiveSlots {
             4 => (MAX_NATIVE_DATAGRAMS, 1),
             _ => return,
         };
-        let Some((io, budget)) = native.zip(budget) else {
+        let Some(budget) = budget else {
             return;
         };
         // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
-        if count != old || !io.receive_backlog() {
+        if count != old || !backlog() {
             return;
         }
         let Some(credit) =
@@ -52,11 +52,12 @@ impl ReceiveSlots {
 pub(super) async fn deliver(
     pool: &UdpEndpointPool,
     owner: &SourceOwner,
-    slots: &mut [DatagramSlot],
+    mut slots: &mut [DatagramSlot],
     last_reply: &mut tokio::time::Instant,
 ) -> io::Result<()> {
     let mut notices = ReplyNotifications::default();
-    for slot in slots {
+    while let Some((slot, tail)) = slots.split_first_mut() {
+        slots = tail;
         if !owner.is_ready() {
             break;
         }
@@ -64,7 +65,22 @@ pub(super) async fn deliver(
             notices.flush();
             continue;
         };
-        let result = deliver_source_reply(pool, owner, peer, payload, &mut notices).await;
+        let target = pool.classify_source_reply(owner, peer);
+        let mut run = [&[][..]; MAX_NATIVE_DATAGRAMS];
+        run[0] = payload;
+        let followers = if matches!(target, reply::SourceReplyTarget::Flow { .. }) {
+            slots.iter().take(run.len()-1).take_while(|slot| matches!(&slot.packet, Ok(Some((range, next))) if *next == peer && slot.wire.get(range.clone()).is_some())).count()
+        } else {
+            0
+        };
+        let (same, tail) = slots.split_at_mut(followers);
+        slots = tail;
+        for (out, slot) in run[1..].iter_mut().zip(same) {
+            *out = slot.take_packet()?.expect("checked same-peer reply").0;
+        }
+        let result =
+            deliver_source_reply_batch(pool, owner, peer, target, &run[..=followers], &mut notices)
+                .await;
         match result {
             SourceReplyDisposition::Delivered if owner.is_ready() => {
                 owner.report_available();

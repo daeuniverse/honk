@@ -8,7 +8,7 @@ mod uplink_stall;
 pub(in crate::control) use preparation::SourcePreparation;
 #[cfg(all(test, feature = "rprx"))]
 pub(super) use reply::SourceReplyTarget;
-use reply::{SourceReplyDisposition, deliver_source_reply};
+use reply::{SourceReplyDisposition, deliver_source_reply_batch};
 use transport::SourceTransport;
 pub(in crate::control) use transport::{PreparedSourceTransport, SourcePath};
 pub(in crate::control) use uplink_stall::UplinkStall;
@@ -868,7 +868,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                     Err(e)=>Err(e),
                 };
                 match result {
-                    Ok(n)=>slots.grow(n,native,pool.memory_budget.as_ref()),
+                    Ok(n)=>slots.grow(n, || native.is_some_and(NativeDatagrams::receive_backlog) || owner.transport.packet_transport().receive_backlog(), pool.memory_budget.as_ref()),
                     Err(error)=>{if !owner.handle_transport_error(&error){owner.fail(ScoreOutcome::from_io_error(&error),Some(&error));}return;}
                 }
             }

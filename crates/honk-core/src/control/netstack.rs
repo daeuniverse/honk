@@ -2989,6 +2989,14 @@ impl Drop for OutputOwner {
 #[error("auxiliary packet binding retired")]
 pub(in crate::control) struct AuxiliaryBindingRetired;
 
+/// Confirmed logical datagrams, not queue enrollment or NIC completion.
+#[derive(Debug, Default)]
+pub struct BatchSend {
+    pub accepted: usize,
+    pub bytes: usize,
+    pub error: Option<io::Error>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DatagramSender {
     scope: PacketScope,
@@ -3009,10 +3017,7 @@ impl DatagramSender {
             .and_then(SourceWork::optional_context)
     }
 
-    /// Acceptance happens once, only after reserving the first frame and descriptor.
-    /// Later fragments stay in the accounted stack queue and are never re-sent here.
-    /// Fragment-queue/shared-budget exhaustion is a terminal capacity refusal, not acceptance.
-    pub async fn send_to(&self, payload: &[u8], client: SocketAddr) -> io::Result<usize> {
+    fn output_scope(&self, client: SocketAddr) -> io::Result<&PacketScope> {
         if self
             .packet_source
             .as_ref()
@@ -3024,33 +3029,111 @@ impl DatagramSender {
         {
             return Err(invalid("exact UDP source belongs to another client"));
         }
-        let scope = self.realm.as_ref().map_or(&self.scope, |realm| {
+        Ok(self.realm.as_ref().map_or(&self.scope, |realm| {
             &realm.owners()[realm.worker_for_udp(client)]
-        });
+        }))
+    }
+
+    /// A packet is accepted only after funded Stack or physical producer publication.
+    pub async fn send_to(&self, payload: &[u8], client: SocketAddr) -> io::Result<usize> {
+        let scope = self.output_scope(client)?;
         #[cfg(target_os = "linux")]
         if let Some(local) = scope.0.local.get() {
             return local.send_udp(self, payload, client).await;
         }
+        let mut sent = BatchSend::default();
+        let mut waiter = Waiter::new(scope);
+        poll_fn(|cx| self.poll_cpu_batch(&[payload], client, &mut waiter, cx, &mut sent)).await?;
+        Ok(sent.bytes)
+    }
+
+    /// Never replay the accepted prefix, including when a later datagram fails.
+    pub async fn send_batch(&self, payloads: &[&[u8]], client: SocketAddr) -> BatchSend {
+        let mut sent = BatchSend::default();
+        sent.error = self
+            .send_batch_checked(payloads, client, &mut sent, &|| true)
+            .await
+            .err();
+        sent
+    }
+
+    pub(in crate::control) async fn send_batch_checked(
+        &self,
+        payloads: &[&[u8]],
+        client: SocketAddr,
+        sent: &mut BatchSend,
+        suffix_current: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<()> {
+        let scope = self.output_scope(client)?;
+        #[cfg(target_os = "linux")]
+        if let Some(local) = scope.0.local.get() {
+            return local
+                .send_udp_batch(self, payloads, client, sent, suffix_current)
+                .await;
+        }
         let mut waiter = Waiter::new(scope);
         poll_fn(|cx| {
-            scope.0.with(|inner| {
-                let current = scope.binding();
-                if self.binding != current || current & 1 != 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        AuxiliaryBindingRetired,
-                    )));
-                }
-                if inner.closing || inner.aborted {
-                    return Poll::Ready(Err(closed()));
-                }
-                if self.packet_source.is_none() && inner.source_work.is_host() {
-                    return Poll::Ready(Err(invalid("Host output requires original source")));
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
-                    inner.remember_peer(peer);
-                }
+            let end = if payloads.len() > 1 && !suffix_current() {
+                1
+            } else {
+                payloads.len()
+            };
+            if sent.accepted >= end {
+                return Poll::Ready(Ok(()));
+            }
+            self.poll_cpu_batch(&payloads[..end], client, &mut waiter, cx, sent)
+        })
+        .await
+    }
+
+    fn poll_cpu_batch(
+        &self,
+        payloads: &[&[u8]],
+        client: SocketAddr,
+        waiter: &mut Waiter<'_>,
+        cx: &Context<'_>,
+        sent: &mut BatchSend,
+    ) -> Poll<io::Result<()>> {
+        let scope = waiter.scope;
+        scope.0.with(|inner| {
+            let current = scope.binding();
+            if self.binding != current || current & 1 != 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    AuxiliaryBindingRetired,
+                )));
+            }
+            if inner.closing || inner.aborted {
+                return Poll::Ready(Err(closed()));
+            }
+            if self.packet_source.is_none() && inner.source_work.is_host() {
+                return Poll::Ready(Err(invalid("Host output requires original source")));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
+                inner.remember_peer(peer);
+            }
+            let context = self.source_context();
+            #[cfg(packet_datapath)]
+            let (segment_cap, payload_cap) = if payloads.len() > 1
+                && context.is_none()
+                && inner.cpu_tx_caps.uso(client.is_ipv6())
+            {
+                (
+                    inner
+                        .stack
+                        .as_ref()
+                        .expect("open scope stack")
+                        .udp_segment_capacity(client.is_ipv6()),
+                    inner
+                        .frame_size
+                        .min(usize::from(u16::MAX))
+                        .saturating_sub(honk_netstack::wire::ip_header_len(client.is_ipv6()) + 8),
+                )
+            } else {
+                (0, 0)
+            };
+            while let Some(&first) = payloads.get(sent.accepted) {
                 let lease = match inner.ledger.reserve_tx(TxClass::Bulk) {
                     Ok(lease) => lease,
                     Err(
@@ -3061,16 +3144,34 @@ impl DatagramSender {
                     }
                     Err(error) => return Poll::Ready(Err(io::Error::other(error))),
                 };
-                Poll::Ready(inner.send_reserved_udp(
-                    lease,
-                    self.source,
-                    client,
-                    payload,
-                    self.source_context(),
-                ))
-            })
+                let (n, bytes) = {
+                    #[cfg(packet_datapath)]
+                    if !first.is_empty() && first.len() <= segment_cap {
+                        honk_netstack::udp_gso_prefix(&payloads[sent.accepted..], payload_cap)
+                    } else {
+                        (1, first.len())
+                    }
+                    #[cfg(not(packet_datapath))]
+                    {
+                        (1, first.len())
+                    }
+                };
+                if n == 1 {
+                    inner.send_reserved_udp(lease, self.source, client, first, context)?;
+                } else {
+                    #[cfg(packet_datapath)]
+                    inner.send_reserved_udp_gso(
+                        lease,
+                        self.source,
+                        client,
+                        &payloads[sent.accepted..sent.accepted + n],
+                    )?;
+                }
+                sent.accepted += n;
+                sent.bytes += bytes;
+            }
+            Poll::Ready(Ok(()))
         })
-        .await
     }
 }
 

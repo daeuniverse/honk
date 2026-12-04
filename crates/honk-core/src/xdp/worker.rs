@@ -106,6 +106,16 @@ pub(crate) struct PeerHold {
     path: ReturnPath,
 }
 
+pub(crate) struct CheckedReplyPath {
+    authority: Arc<PeerAuthority>,
+    scope: ScopeId,
+    slot: usize,
+    generation: u64,
+    client: IpAddr,
+    path: ReturnPath,
+    revision: u64,
+}
+
 impl PeerHold {
     pub(crate) fn address(&self) -> IpAddr {
         self.address
@@ -120,6 +130,42 @@ impl PeerHold {
         self.path
     }
     pub(crate) fn current_reply_path(&self, scope: ScopeId, client: IpAddr) -> Option<ReturnPath> {
+        self.reply_revision(scope, client).map(|_| self.path)
+    }
+
+    pub(crate) fn cached_reply_path(
+        &self,
+        scope: ScopeId,
+        client: IpAddr,
+        cache: &mut Option<CheckedReplyPath>,
+    ) -> Option<ReturnPath> {
+        if let Some(old) = cache.as_ref()
+            && old.scope == scope
+            && old.client == client
+            && self.address == client
+            && old.slot == self.pin.slot
+            && old.generation == self.generation
+            && old.path == self.path
+            && Arc::ptr_eq(&old.authority, &self.pin.authority)
+            && old.revision != u64::MAX
+            && old.revision == self.pin.authority.revision.load(Ordering::Acquire)
+        {
+            return Some(self.path);
+        }
+        let revision = self.reply_revision(scope, client)?;
+        *cache = Some(CheckedReplyPath {
+            authority: Arc::clone(&self.pin.authority),
+            scope,
+            slot: self.pin.slot,
+            generation: self.generation,
+            client,
+            path: self.path,
+            revision,
+        });
+        Some(self.path)
+    }
+
+    fn reply_revision(&self, scope: ScopeId, client: IpAddr) -> Option<u64> {
         if !self.learned() || self.address != client {
             return None;
         }
@@ -129,7 +175,7 @@ impl PeerHold {
             && peer.generation == self.generation
             && peer.path == self.path
             && peer.conflict.is_none())
-        .then_some(peer.path)
+        .then(|| self.pin.authority.revision.load(Ordering::Relaxed))
     }
     pub(crate) fn reserve_pins(&self, count: usize) -> Option<FundedPins> {
         if count == 0 || !self.learned() {

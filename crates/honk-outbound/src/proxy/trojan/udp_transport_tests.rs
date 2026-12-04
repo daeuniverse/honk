@@ -135,7 +135,72 @@ async fn prefetched_frames_keep_tail_and_reduce_inner_reads() {
     let bytes = reads.largest_offer.load(Ordering::Relaxed);
     eprintln!("TROJAN_PREFETCH frames=16 polls={polls} refill_bytes={bytes}");
     assert_eq!(polls, 1, "Trojan burst inner reads");
-    assert_eq!(bytes, 8192, "bounded Trojan read-ahead");
+    assert_eq!(bytes, 32 * 1024, "bounded Trojan read-ahead");
+}
+
+#[tokio::test]
+async fn buffered_receive_returns_valid_prefix_before_framing_errors() {
+    let a = "192.0.2.7:53".parse().unwrap();
+    let b = "[2001:db8::3]:41".parse().unwrap();
+    let mut delimiter = frame(wire_addr(b), b"x");
+    let last = delimiter.len() - 2;
+    delimiter[last] = b'!';
+    for bad in [vec![0xff], delimiter, frame(wire_addr(a), b"oversize")] {
+        let mut bytes = frame(wire_addr(a), b"one");
+        bytes.extend(frame(
+            wire_domain("not-mine.test", 7),
+            b"long discarded payload",
+        ));
+        bytes.extend(frame(wire_addr(b), b""));
+        bytes.extend_from_slice(&bad);
+        let t = transport_over(
+            tokio::io::join(std::io::Cursor::new(bytes), tokio::io::sink()),
+            a,
+            None,
+        );
+        let mut slots = std::array::from_fn::<_, 4, _>(|_| DatagramSlot::new(3));
+        assert_eq!(t.recv_packets(&mut slots).await.unwrap(), 2);
+        assert_eq!(
+            slots[0].take_packet().unwrap(),
+            Some((b"one".as_slice(), a))
+        );
+        assert_eq!(slots[1].take_packet().unwrap(), Some((b"".as_slice(), b)));
+        assert!(t.receive_backlog());
+        let error = t.recv_packets(&mut slots).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        if bad[0] == 0xff {
+            assert!(
+                error
+                    .get_ref()
+                    .unwrap()
+                    .is::<addr::UnknownReplyAddressType>()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn buffered_receive_does_not_wait_for_an_incomplete_tail() {
+    let peer = "192.0.2.7:53".parse().unwrap();
+    let (stream, mut writer) = tokio::io::duplex(1024);
+    let t = transport_over(stream, peer, None);
+    let tail = frame(wire_addr(peer), b"b");
+    let mut first = frame(wire_addr(peer), b"a");
+    first.extend_from_slice(&tail[..3]);
+    writer.write_all(&first).await.unwrap();
+    let mut slots = [DatagramSlot::new(2), DatagramSlot::new(2)];
+    assert_eq!(
+        t.recv_packets(&mut slots).now_or_never().unwrap().unwrap(),
+        1
+    );
+    assert!(t.receive_backlog());
+    writer.write_all(&tail[3..]).await.unwrap();
+    assert_eq!(t.recv_packets(&mut slots).await.unwrap(), 1);
+    assert_eq!(
+        slots[0].take_packet().unwrap(),
+        Some((b"b".as_slice(), peer))
+    );
+    assert!(!t.receive_backlog());
 }
 
 #[tokio::test]

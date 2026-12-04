@@ -151,6 +151,60 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     assert_eq!(budget.used(), 0);
 }
 
+#[cfg(packet_datapath)]
+#[tokio::test]
+async fn udp_batch_preserves_uso_boundaries_and_credit_across_a_partial_error() {
+    let budget = MemoryBudget::new(32 << 20);
+    let caps = TxCaps {
+        uso4: true,
+        udp_csum4: true,
+        ..TxCaps::NONE
+    };
+    let (scope, owner) = PacketScope::new_with_output(
+        config(),
+        budget.clone(),
+        limits(),
+        Instant::now(),
+        caps,
+        u16::MAX as usize,
+    )
+    .unwrap();
+    let sender = scope.datagram_sender("203.0.113.4:53".parse().unwrap());
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let oversized = vec![0; 65536];
+    let packets = [
+        &b"aaaa"[..],
+        b"bbbb",
+        b"c",
+        b"DDDDDD",
+        b"EEEEE",
+        b"",
+        &oversized,
+        b"never",
+    ];
+    let mut send = Box::pin(sender.send_batch(&packets, client));
+    for (expected, stride) in [
+        (&b"aaaabbbbc"[..], Some(4)),
+        (b"DDDDDDEEEEE", Some(6)),
+        (b"", None),
+    ] {
+        assert!(futures::poll!(&mut send).is_pending());
+        let record = output(&scope);
+        assert_eq!(&record.packet()[28..], expected);
+        assert_eq!(
+            record.transmit().gso.map(|g| (g.kind, g.size)),
+            stride.map(|s| (honk_netstack::GsoKind::UdpL4, s))
+        );
+        record.release();
+    }
+    let done = send.await;
+    assert_eq!((done.accepted, done.bytes), (6, 20));
+    assert_eq!(done.error.unwrap().kind(), io::ErrorKind::InvalidInput);
+    assert!(scope.poll_output(&mut context()).is_pending());
+    drop((sender, owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
     for client in ["10.0.0.2:40000", "[fd00::2]:40000"] {

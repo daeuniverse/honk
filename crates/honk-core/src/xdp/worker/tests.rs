@@ -354,6 +354,11 @@ fn peer_holds_keep_original_qos_and_prevent_identity_replacement() {
     let original = peers
         .retain(scope, source(4000, Some(tcp::SYN)), path(), now, false)
         .unwrap();
+    let mut replies = None;
+    assert_eq!(
+        original.cached_reply_path(scope, original.address(), &mut replies),
+        Some(path())
+    );
     let mut priority = path();
     priority.vlan_tci[0] |= 5 << 13;
     let pending = peers
@@ -364,6 +369,18 @@ fn peer_holds_keep_original_qos_and_prevent_identity_replacement() {
         .retain(scope, source(4000, Some(tcp::ACK)), priority, now, false)
         .unwrap();
     assert_eq!(fresh.path(), Some(priority));
+    assert_eq!(
+        original.cached_reply_path(scope, original.address(), &mut replies),
+        None
+    );
+    assert_eq!(
+        fresh.cached_reply_path(scope, fresh.address(), &mut replies),
+        Some(priority)
+    );
+    assert_eq!(
+        fresh.cached_reply_path(ScopeId::HOST, fresh.address(), &mut replies),
+        None
+    );
     assert_eq!(
         original.path(),
         Some(path()),

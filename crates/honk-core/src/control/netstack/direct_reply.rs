@@ -60,7 +60,7 @@ impl DirectReplySink {
     }
     pub(in crate::control) fn submit(
         &mut self,
-        mut packets: &[&[u8]],
+        packets: &[&[u8]],
         cx: &mut Context<'_>,
     ) -> ReplyProgress {
         #[cfg(target_os = "linux")]
@@ -69,83 +69,27 @@ impl DirectReplySink {
                 .physical
                 .submit(shared, &self.sender, self.client, packets, cx);
         }
-        let mut progress = ReplyProgress::default();
+        let mut sent = BatchSend::default();
         let mut waiter = Waiter {
             scope: &self.scope,
             index: self.credit.take(),
         };
-        self.scope.0.with(|inner| {
-            let binding = self.scope.binding();
-            if self.sender.binding != binding || binding & 1 != 0 || inner.closing || inner.aborted
+        let error =
+            match self
+                .sender
+                .poll_cpu_batch(packets, self.client, &mut waiter, cx, &mut sent)
             {
-                progress.error = Some(closed());
-                return;
-            }
-            let context = self.sender.source_context();
-            let v6 = self.client.is_ipv6();
-            let segment_cap = if context.is_none() && inner.cpu_tx_caps.uso(v6) {
-                inner
-                    .stack
-                    .as_ref()
-                    .expect("open scope stack")
-                    .udp_segment_capacity(v6)
-            } else {
-                0
-            };
-            let payload_cap = inner
-                .frame_size
-                .min(usize::from(u16::MAX))
-                .saturating_sub(honk_netstack::wire::ip_header_len(v6) + 8);
-            while let Some(&first) = packets.first() {
-                let lease = match inner.ledger.reserve_tx(TxClass::Bulk) {
-                    Ok(lease) => lease,
-                    Err(
-                        honk_datapath::buffer::LedgerError::NoFrame
-                        | honk_datapath::buffer::LedgerError::NoDescriptor,
-                    ) => {
-                        match waiter.pending::<()>(inner, cx, WaitFor::Credit) {
-                            Poll::Pending => self.credit = waiter.index.take(),
-                            Poll::Ready(Err(e)) => progress.error = Some(e),
-                            Poll::Ready(Ok(())) => unreachable!(),
-                        }
-                        break;
-                    }
-                    Err(e) => {
-                        progress.error = Some(io::Error::other(e));
-                        break;
-                    }
-                };
-                let n = if packets.len() > 1 && !first.is_empty() && first.len() <= segment_cap {
-                    honk_netstack::udp_gso_prefix(packets, payload_cap).0
-                } else {
-                    1
-                };
-                let result = if n > 1 {
-                    inner.send_reserved_udp_gso(
-                        lease,
-                        self.sender.source,
-                        self.client,
-                        &packets[..n],
-                    )
-                } else {
-                    inner
-                        .send_reserved_udp(lease, self.sender.source, self.client, first, context)
-                        .map(|_| ())
-                };
-                match result {
-                    Ok(()) => {
-                        packets = &packets[n..];
-                        progress.consumed += n;
-                        progress.accepted += n;
-                    }
-                    Err(e) => {
-                        progress.error = Some(e);
-                        break;
-                    }
+                Poll::Ready(result) => result.err(),
+                Poll::Pending => {
+                    self.credit = waiter.index.take();
+                    None
                 }
-            }
-        });
-        progress
+            };
+        ReplyProgress {
+            consumed: sent.accepted,
+            accepted: sent.accepted,
+            error,
+        }
     }
     pub(in crate::control) fn collect(
         &mut self,

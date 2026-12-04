@@ -1190,6 +1190,21 @@ impl LocalOwner {
                 return;
             }
             let id = replies.claim(shared).expect("funded queued reply");
+            if replies.refused_follower(id) {
+                if let Ok(lease) = grant {
+                    self.inner
+                        .ledger
+                        .cancel_tx(lease)
+                        .expect("unpublished UDP credit");
+                }
+                let waker = replies.finish(id, Err(closed()));
+                drop(replies);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                shared.wake_room();
+                continue;
+            }
             let (route, payload) = replies.packet(id);
             let _source_update = shared.source_update(Some(route.client.ip()));
             let result = grant
