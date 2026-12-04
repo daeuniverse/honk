@@ -1954,9 +1954,10 @@ async fn finish_daemon_run(
         error!(backend = backend_name, error = %format_args!("{error:#}"), "Datapath exited with error; stopping services");
     }
     // No command loop took this receiver. Drop its replies before joining their waiters.
-    let unstarted_control = control_plane
-        .as_mut()
-        .is_some_and(control::ControlPlane::close_unstarted_commands);
+    let unstarted_control = match &mut control_plane {
+        Some(plane) => plane.close_unstarted_commands().await,
+        None => false,
+    };
     #[cfg(feature = "native-api")]
     native_api::NativeRuntime::shutdown(native, control_plane.as_ref(), control_result.is_err())
         .await;

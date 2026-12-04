@@ -117,6 +117,22 @@ async fn closing_cq_fault_identifies_its_queue_without_kicking_or_acknowledging(
 }
 
 #[test]
+fn closing_tx_kick_fault_identifies_its_queue() {
+    let error = drain_queue_tx(1, "wan-b", 23, 7, Ok(1), (5, 2), || {
+        Err(io::Error::from_raw_os_error(libc::ENETDOWN))
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "XDP TX-kick worker=1 dev=wan-b ifindex=23 qid=7"
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::ENETDOWN)
+    );
+}
+
+#[test]
 fn bond_realm_workers_fit_every_member() {
     assert_eq!(realm_worker_count(2, [1, 2].into_iter()), 1);
     assert_eq!(realm_worker_count(4, [4, 1].into_iter()), 1);

@@ -1334,6 +1334,8 @@ async fn tun_dns_bind_requires_preparation_before_startup() {
     })
     .await;
     let dns_scope = scope.scope();
+    let commands = plane.command_sender();
+    let mut reclaimed = None;
     let (_endpoints, mut owner, mut drivers) =
         PacketEndpoints::start_driven(plane, vec![(scope, scope_owner)], 1, None, dns_scope)
             .await
@@ -1342,10 +1344,17 @@ async fn tun_dns_bind_requires_preparation_before_startup() {
         for driver in &mut drivers {
             driver.service(cx, Instant::now());
         }
-        owner.poll_ready(cx)
+        owner.poll_ready_with(cx, |p| reclaimed = Some(p))
     })
     .await
     .expect_err("TUN cannot resolve a bind endpoint after routing setup");
+    assert!(
+        commands.same_channel(
+            &reclaimed
+                .expect("joined TUN supervisor lost its control plane")
+                .command_sender()
+        )
+    );
     assert_eq!(
         error.downcast_ref::<io::Error>().map(io::Error::kind),
         Some(io::ErrorKind::InvalidInput)

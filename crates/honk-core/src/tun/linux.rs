@@ -166,11 +166,12 @@ impl Runtime {
         &mut self,
         cx: &mut Context<'_>,
         timer: Pin<&mut Option<tokio::time::Sleep>>,
+        plane: &mut Option<ControlPlane>,
     ) -> Poll<anyhow::Result<()>> {
-        if let Poll::Ready(result) = self.owner.poll_ready(cx) {
+        if let Poll::Ready(result) = self.owner.poll_ready_with(cx, |p| *plane = Some(p)) {
             return Poll::Ready(result);
         }
-        // A failed startup consumes its supervisor join in poll_ready, but still needs driving.
+        // Failed supervisor startup still needs its drivers until the join returns the plane.
         self.closing |= self.pump.endpoints.is_closing();
         match self.poll_service(cx, timer, false) {
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -616,22 +617,23 @@ async fn run_owned(
             );
         }
     };
-    let (endpoints, owner, drivers) =
-        match PacketEndpoints::start_driven(plane, pairs, capacity, dns, plain_scope).await {
-            Ok(started) => started,
-            Err(error) => {
-                drop(io);
-                return (
-                    None,
-                    Err(finish_startup(
-                        Some(setup),
-                        #[cfg(feature = "packet-ebpf")]
-                        source,
-                        error,
-                    )),
-                );
-            }
-        };
+    let (mut plane, started) =
+        PacketEndpoints::start_driven_reclaim(plane, pairs, capacity, dns, plain_scope).await;
+    let (endpoints, owner, drivers) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            drop(io);
+            return (
+                plane,
+                Err(finish_startup(
+                    Some(setup),
+                    #[cfg(feature = "packet-ebpf")]
+                    source,
+                    error,
+                )),
+            );
+        }
+    };
     let mut runtime = Runtime {
         pump: TunPump {
             io: Some(io),
@@ -665,7 +667,7 @@ async fn run_owned(
                 poll_fn(|cx| Poll::Ready(driver.register_tun_direct(cx))).await?;
             }
         }
-        poll_fn(|cx| runtime.poll_startup(cx, timer.as_mut())).await
+        poll_fn(|cx| runtime.poll_startup(cx, timer.as_mut(), &mut plane)).await
     }
     .await;
     if let Err(mut error) = started {
@@ -674,12 +676,13 @@ async fn run_owned(
         }
         while !runtime.owner.is_joined() {
             match poll_fn(|cx| runtime.poll_turn(cx, timer.as_mut())).await {
-                Turn::Joined(result) => {
-                    if let Err(cleanup) = result.and_then(|(_, result)| result) {
+                Turn::Joined(Ok((reclaimed, result))) => {
+                    plane = Some(reclaimed);
+                    if let Err(cleanup) = result {
                         error = error.context(cleanup);
                     }
                 }
-                Turn::Serviced(Err(cleanup)) => {
+                Turn::Joined(Err(cleanup)) | Turn::Serviced(Err(cleanup)) => {
                     error = error.context(cleanup);
                 }
                 Turn::Serviced(Ok(())) => {}
@@ -689,7 +692,7 @@ async fn run_owned(
         runtime.pump.drivers.clear();
         drop(runtime.pump.io.take());
         return (
-            None,
+            plane,
             Err(finish_startup(
                 runtime.setup.take(),
                 #[cfg(feature = "packet-ebpf")]

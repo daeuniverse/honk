@@ -487,6 +487,7 @@ impl PacketEndpoints {
         Ok((endpoints, owner))
     }
 
+    #[cfg(test)]
     /// `new` for a capture owner that drives these scopes itself: the same validation,
     /// with one exclusive driver per scope in `scopes` order before readiness. Service
     /// them while polling `PacketEndpointOwner::poll_ready`; failed-start cleanup needs it.
@@ -497,15 +498,39 @@ impl PacketEndpoints {
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
-        Self::start(
-            &mut Some(plane),
+        Self::start_driven_reclaim(
+            plane,
+            scopes,
+            udp_capacity,
+            prepared_dns_addresses,
+            standalone_dns_scope,
+        )
+        .await
+        .1
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) async fn start_driven_reclaim<P: Into<PacketRealmPlan>>(
+        plane: ControlPlane,
+        scopes: Vec<P>,
+        udp_capacity: usize,
+        prepared_dns_addresses: Option<PreparedDnsBind>,
+        standalone_dns_scope: ScopeId,
+    ) -> (
+        Option<ControlPlane>,
+        anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)>,
+    ) {
+        let mut plane = Some(plane);
+        let started = Self::start(
+            &mut plane,
             scopes,
             udp_capacity,
             true,
             prepared_dns_addresses,
             standalone_dns_scope,
         )
-        .await
+        .await;
+        (plane, started)
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
@@ -1466,6 +1491,14 @@ impl PacketEndpointOwner {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<anyhow::Result<()>> {
+        self.poll_ready_with(cx, drop)
+    }
+
+    pub(crate) fn poll_ready_with(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        reclaim: impl FnOnce(ControlPlane),
+    ) -> std::task::Poll<anyhow::Result<()>> {
         if let Some(ready) = &mut self.ready {
             let started = std::task::ready!(std::pin::Pin::new(ready).poll(cx)).is_ok();
             self.ready = None;
@@ -1474,8 +1507,13 @@ impl PacketEndpointOwner {
             }
         }
         std::task::Poll::Ready(Err(match std::task::ready!(self.poll_join_plane(cx)) {
-            Ok((_, Err(error))) | Err(error) => error,
-            Ok((_, Ok(()))) => anyhow::anyhow!("packet supervisor failed before admission"),
+            Err(error) => error,
+            Ok((plane, result)) => {
+                reclaim(plane);
+                result
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("packet supervisor failed before admission"))
+            }
         }))
     }
 

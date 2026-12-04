@@ -250,6 +250,76 @@ async fn daemon_prepare_failure_releases_queued_subscription() {
     assert!(dns.try_acquire_runtime().is_err());
 }
 
+#[tokio::test]
+async fn daemon_prepare_failure_drains_preclose_command_permit() {
+    let plane = crate::control::tests::support::control_plane(Config::default());
+    let tx = plane.command_sender();
+    let permit = tx.reserve().await.unwrap();
+    let (result, reply) = tokio::sync::oneshot::channel();
+    let mut finish = std::pin::pin!(crate::finish_daemon_run(
+        "xdp",
+        Some(plane),
+        Err(anyhow::anyhow!("prepare failed")),
+        #[cfg(feature = "native-api")]
+        None,
+        std::array::from_fn(|_| tokio::spawn(std::future::pending())),
+        async {
+            assert!(reply.await.is_err());
+            Ok(0)
+        },
+    ));
+    assert!(futures::poll!(&mut finish).is_pending());
+    assert!(tx.is_closed());
+    permit.send(ControlCommand::MergeSubscription {
+        subscription_id: uuid::Uuid::nil(),
+        revision: 1,
+        nodes: vec![],
+        diagnostics: vec![],
+        result,
+    });
+    let error = tokio::time::timeout(Duration::from_secs(2), finish)
+        .await
+        .expect("pre-close command kept its reply")
+        .unwrap_err();
+    assert_eq!(error.to_string(), "prepare failed");
+    assert!(tx.is_closed());
+}
+
+#[cfg(all(feature = "native-api", target_os = "linux"))]
+#[tokio::test]
+async fn driven_start_failure_reaches_daemon_finalization() {
+    use crate::control::{
+        EnginePhase,
+        netstack::{PacketOwner, PacketScope},
+        packet_endpoint::PacketEndpoints,
+    };
+    let mut plane = crate::control::tests::support::control_plane(Config::default());
+    let phase = plane.observe_phase();
+    let dns = plane.dns_service();
+    let (plane, start) = PacketEndpoints::start_driven_reclaim(
+        plane,
+        Vec::<(PacketScope, PacketOwner)>::new(),
+        1,
+        None,
+        honk_datapath::ScopeId::HOST,
+    )
+    .await;
+    let error = start.err().expect("empty realm configuration must fail");
+    let error = crate::finish_daemon_run(
+        "tun",
+        plane,
+        Err(error),
+        None,
+        std::array::from_fn(|_| tokio::spawn(std::future::pending())),
+        async { Ok(0) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "invalid packet realm/owner count");
+    assert_eq!(*phase.borrow(), EnginePhase::Failed);
+    assert!(dns.try_acquire_runtime().is_err());
+}
+
 #[cfg(feature = "native-api")]
 #[tokio::test]
 async fn daemon_prepare_failure_publishes_failed_and_stops_native_listener() {

@@ -32,7 +32,7 @@ pub(super) fn drain_queue_tx(
     let completed = completed.map_err(|e| queue_error("CQ", worker, dev, ifindex, qid, e, None))?;
     let outstanding = submitted != returned;
     if outstanding {
-        kick()?;
+        kick().map_err(|e| queue_error("TX-kick", worker, dev, ifindex, qid, e, None))?;
     }
     Ok((completed != 0, outstanding))
 }

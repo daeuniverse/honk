@@ -266,19 +266,19 @@ pub(super) async fn run(
         Err(error) => return (Some(plane), Err(finish_failed_setup(setup, error.into()))),
     };
     let scope = realm.scope();
-    let (endpoints, mut owner, mut drivers) = match PacketEndpoints::start_driven(
+    let (mut plane, started) = PacketEndpoints::start_driven_reclaim(
         plane,
         vec![(realm.clone(), owners)],
         capacity,
         dns,
         scope,
     )
-    .await
-    {
+    .await;
+    let (endpoints, mut owner, mut drivers) = match started {
         Ok(value) => value,
         Err(error) => {
             drop(devices);
-            return (None, Err(finish_failed_setup(setup, error)));
+            return (plane, Err(finish_failed_setup(setup, error)));
         }
     };
     let direct = PacketDriver::prepare_tun_direct(&mut drivers, &budget);
@@ -305,7 +305,7 @@ pub(super) async fn run(
             biased;
             _ = shutdown.wait() => anyhow::bail!("TUN shutdown before capture publication"),
             _ = gate.closed() => anyhow::bail!("TUN worker stopped before capture publication"),
-            value = publish_after_ready(acks, poll_fn(|cx| owner.poll_ready(cx)), || {
+            value = publish_after_ready(acks, poll_fn(|cx| owner.poll_ready_with(cx, |p| plane = Some(p))), || {
                 gate.publish(|| {
                     ensure!(!endpoints.is_closing() && !shutdown.requested(), "TUN closed before capture publication");
                     let topology = setup.activate(devices.iter().map(|io| io.get_ref()))?;
@@ -358,7 +358,7 @@ pub(super) async fn run(
             record_error(&mut outcome, error);
             None
         }
-        None => None,
+        None => plane,
     };
     if let Err(error) = setup.finish(outcome.is_ok()) {
         record_error(&mut outcome, error);

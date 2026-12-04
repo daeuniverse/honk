@@ -1159,8 +1159,8 @@ async fn run_capture(
     let mut devices = StartupDevices(devices);
     plane.stats_handle().install_xdp(Arc::clone(&diagnostics));
     let udp_capacity = plane.xdp_udp_capacity();
-    let (endpoints, mut owner, mut drivers) = match shared_runtime
-        .spawn(PacketEndpoints::start_driven(
+    let (mut plane, started) = match shared_runtime
+        .spawn(PacketEndpoints::start_driven_reclaim(
             plane,
             scope_pairs,
             udp_capacity,
@@ -1169,15 +1169,17 @@ async fn run_capture(
         ))
         .await
     {
-        Ok(Ok(started)) => started,
-        result => {
-            let error = match result {
-                Ok(Err(error)) => error,
-                Err(error) => error.into(),
-                Ok(Ok(_)) => unreachable!(),
-            };
+        Ok(result) => result,
+        Err(error) => {
             diagnostics.lifecycle(Lifecycle::FailedRetained);
-            return (None, Err(error));
+            return (None, Err(error.into()));
+        }
+    };
+    let (endpoints, mut owner, mut drivers) = match started {
+        Ok(started) => started,
+        Err(error) => {
+            diagnostics.lifecycle(Lifecycle::FailedRetained);
+            return (plane, Err(error));
         }
     };
     // The outer coordinator retains every relay registration and the endpoint close authority
@@ -1305,7 +1307,7 @@ async fn run_capture(
         &workers,
         true,
         &shutdown,
-        |cx| owner.poll_ready(cx),
+        |cx| owner.poll_ready_with(cx, |reclaimed| plane = Some(reclaimed)),
         |cx| runtime.poll_scopes(cx, timer.as_mut(), remote_realms),
     )
     .await
@@ -1412,7 +1414,7 @@ async fn run_capture(
     }
     let mut warned = false;
     let joined = if owner.is_joined() {
-        Some(None)
+        Some(plane)
     } else if let Some(epoll) = &epoll {
         // Polling async channels from a synchronous loop must not inherit an exhaustible Tokio task budget.
         let outcome = tokio::task::unconstrained(async {

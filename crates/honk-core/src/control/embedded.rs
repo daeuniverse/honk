@@ -70,20 +70,21 @@ impl Standby {
             .expect("exclusive Standby publisher");
         let drain = plane.drain_tracker.clone();
         let task = tokio::spawn(async move {
-            loop {
-                let command = tokio::select! {biased; _=&mut receive=>break, command=commands.recv()=>command};
+            plane.command_rx = loop {
+                let command = tokio::select! {biased; _=&mut receive=>break Some(commands), command=commands.recv()=>command};
                 let Some(command) = command else {
-                    break;
+                    break Some(commands);
                 };
                 if !plane
                     .dispatch_control_command(command, &drain, &mut auth)
                     .await
                 {
                     plane.publish_phase(EnginePhase::Failed);
-                    break;
+                    commands.close();
+                    while commands.recv().await.is_some() {}
+                    break None;
                 }
-            }
-            plane.command_rx = Some(commands);
+            };
             plane.embedded.as_mut().unwrap().authorizations = Some(auth);
             plane
         });
@@ -134,5 +135,38 @@ impl ControlPlane {
                 let _ = reply.send(out.and(dns));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn standby_pause_preserves_commands_but_shutdown_drains_permits() {
+        let mut plane = super::super::tests::support::control_plane(honk_config::Config::default());
+        let background = plane.embedded_background(Default::default()).await.unwrap();
+        let tx = plane.command_sender();
+        let plane = Standby::start(plane).reclaim().await.unwrap();
+        assert!(!tx.is_closed());
+        let standby = Standby::start(plane);
+        let (reply, ack) = oneshot::channel();
+        tx.send(ControlCommand::Embedded(Command::SetUid(None, reply)))
+            .await
+            .unwrap();
+        ack.await.unwrap();
+        let permit = tx.reserve().await.unwrap();
+        tx.send(ControlCommand::Shutdown).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tx.closed().await;
+            let (reply, ack) = oneshot::channel();
+            permit.send(ControlCommand::Embedded(Command::SetUid(None, reply)));
+            assert!(ack.await.is_err());
+            let mut plane = standby.reclaim().await.unwrap();
+            assert!(plane.command_rx.is_none());
+            background.stop(&mut plane).await.unwrap();
+        })
+        .await
+        .expect("Standby left a pre-close command without a consumer");
     }
 }
