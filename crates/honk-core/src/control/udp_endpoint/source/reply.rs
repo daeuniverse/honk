@@ -19,10 +19,8 @@ impl Drop for ForeignReplyGuard<'_> {
 }
 
 impl UdpEndpointPool {
-    /// Admits a reply to the bound flow in one endpoint-map observation: the
-    /// entry must be a live `Ready` view of this owner whose source is still
-    /// attached. Nothing awaits between lookup and delivery, so there is no
-    /// second lookup to revalidate generation, token, or endpoint identity.
+    /// One lookup admits a synchronous run to a live, attached view. After suspension,
+    /// the remaining suffix must revalidate against that same endpoint.
     pub(in crate::control::udp_endpoint) fn classify_source_reply(
         &self,
         owner: &SourceOwner,

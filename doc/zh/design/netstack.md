@@ -224,7 +224,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 每个已配置的 `l3_lan` 从同一 384 MiB 预算独立预留 4 MiB，等待设备时也保留。其 Stack 有 16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
 
-单队列 TUN 选择 bulk 128 与配置的逻辑 MTU（默认 1500），使用一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU frame 各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列使用一个非物理 realm，在各归属者之间划分 Stack 与输出容量，realm 内共享半开 TCP、待处理 UDP 和 ICMP 限额。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
+单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 

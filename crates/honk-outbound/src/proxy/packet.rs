@@ -141,7 +141,8 @@ pub trait PacketTransport: Send + Sync + Debug {
         Err(super::PacketRejection::Policy.into())
     }
     async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
-    /// Receive an ordered prefix of nonempty caller-provided slots.
+    /// Receive into a nonempty slice of slots. Success fills an ordered prefix of
+    /// `1..=slots.len()` slots; a datagram payload may be empty.
     async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
         let slot = slots.first_mut().ok_or(std::io::ErrorKind::InvalidInput)?;
         let (len, peer) = self.recv_packet(&mut slot.wire).await?;
@@ -149,6 +150,7 @@ pub trait PacketTransport: Send + Sync + Debug {
         Ok(1)
     }
 
+    /// A backlog hint, not proof that another complete datagram is ready.
     fn receive_backlog(&self) -> bool {
         false
     }
