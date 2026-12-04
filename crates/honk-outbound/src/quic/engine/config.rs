@@ -138,6 +138,7 @@ impl QuicClientConfig {
             quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, tls.builder)?;
         wire.set_application_protos_wire_format(&tls.alpn_wire)?;
         options.congestion.apply(&mut wire);
+        wire.set_pacing_granularity(Duration::from_millis(1));
         wire.set_max_idle_timeout(30_000);
         // This fork multiplies min(cwnd, remaining MAX_DATA); a factor above one can overrun peer credit.
         wire.set_send_capacity_factor(1.0);

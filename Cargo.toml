@@ -110,7 +110,7 @@ subtle = "2.6.1"
 
 # Networking
 socket2 = { version = "0.6", features = ["all"] }
-quiche = { git = "https://github.com/Glassyiris/quiche", rev = "e74717c84f12537b2eb1113874bf34a8fc9bc193", default-features = false, features = ["boringssl-boring-crate"] }
+quiche = { git = "https://github.com/Glassyiris/quiche", rev = "d5434960371af57b5494ff1719211f4c96acf2cf", default-features = false, features = ["boringssl-boring-crate"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = [
     "connect",
 ] }

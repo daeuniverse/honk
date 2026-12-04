@@ -109,7 +109,7 @@ impl QuicConnCore {
             let first = batch.segs.first();
             if first.is_some()
                 && (mode == SendMode::ControlOnly
-                    || !release.is_some_and(|r| r.can_burst())
+                    || !release.is_some_and(|r| r.can_burst() || r.time(now).is_none())
                         && self.conn.gcongestion_enabled() != Some(false))
             {
                 break;

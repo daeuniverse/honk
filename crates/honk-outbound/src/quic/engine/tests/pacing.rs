@@ -143,6 +143,79 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
     assert!((4.5..=5.0).contains(&mbps), "peer received {mbps:.3} Mbps");
 }
 
+fn backlogged_brutal_at_release() -> Pipe {
+    let mut cfg = config(
+        tls("late-wake", "localhost", skip()),
+        TransportOptions {
+            congestion: QuicCongestion::Brutal(50_000_000),
+            max_udp_payload_size: 1224,
+            disable_pmtud: true,
+            ..Default::default()
+        },
+    );
+    Arc::get_mut(&mut cfg).unwrap().gso_enabled = true;
+    let mut p = Pipe::new(&cfg, &mut Peer::new());
+    p.handshake().unwrap();
+    for _ in 0..32 {
+        p.turn();
+    }
+    let data = &[0x41; 16 * 1024];
+    p.client.conn.stream_send(0, data, false).unwrap();
+    p.deliver_to_server();
+    p.deliver_to_client(1500);
+    let release = p.client.conn.get_next_release_time().unwrap();
+    assert!(!release.can_burst());
+    p.advance(release.time(p.now).unwrap() - p.now);
+    p.client.conn.stream_send(0, data, false).unwrap();
+    p
+}
+
+#[test]
+fn brutal_50m_retains_wire_credit_after_late_wake() {
+    let mut p = backlogged_brutal_at_release();
+    let due = p.now;
+    p.advance(Duration::from_micros(1200));
+    p.client.pack_tx_batch_at(&mut p.batch, p.now, 16).unwrap();
+    assert_eq!(
+        (p.batch.ready_prefix(p.now).len(), p.batch.gso_stride),
+        (5, Some(1224)),
+        "50 Mbps must pack five full segments per millisecond"
+    );
+    assert_eq!(p.batch.slab.len(), 5 * 1224);
+    let release = p.client.conn.get_next_release_time().unwrap();
+    // Five wire segments cost 979.2 µs at 50 Mbps, charged from the missed deadline.
+    let charged = release.time(due).unwrap() - due;
+    assert!((975..=980).contains(&charged.as_micros()), "{charged:?}");
+    assert!(release.time(p.now).is_none());
+}
+
+#[test]
+fn late_wake_packs_due_segment_without_burst_token() {
+    // Cap the first run at one packet to observe the decision inside the second run's batch.
+    for limit in [1, 2] {
+        let mut p = backlogged_brutal_at_release();
+        p.client.pack_tx_batch_at(&mut p.batch, p.now, 4).unwrap();
+        assert_eq!(p.batch.segs.len(), 4);
+        p.batch
+            .commit_prefix(&mut p.client.receipts, 4, true)
+            .notify();
+        assert!(p.client.conn.get_next_release_time().unwrap().can_burst());
+        p.advance(Duration::from_micros(1200));
+        p.client
+            .pack_tx_batch_at(&mut p.batch, p.now, limit)
+            .unwrap();
+        assert_eq!(
+            p.batch.ready_prefix(p.now).len(),
+            limit,
+            "a due segment must join the same batch without a burst token"
+        );
+        if limit == 1 {
+            let release = p.client.conn.get_next_release_time().unwrap();
+            assert!(!release.can_burst() && release.time(p.now).is_none());
+        }
+    }
+}
+
 #[test]
 fn gso_batch_retains_unsubmitted_suffix_and_clamps_segment_count() {
     let mut p = burst_pipe(true);

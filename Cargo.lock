@@ -2812,7 +2812,7 @@ dependencies = [
 [[package]]
 name = "octets"
 version = "0.3.7"
-source = "git+https://github.com/Glassyiris/quiche?rev=e74717c84f12537b2eb1113874bf34a8fc9bc193#e74717c84f12537b2eb1113874bf34a8fc9bc193"
+source = "git+https://github.com/Glassyiris/quiche?rev=d5434960371af57b5494ff1719211f4c96acf2cf#d5434960371af57b5494ff1719211f4c96acf2cf"
 
 [[package]]
 name = "oid-registry"
@@ -3061,7 +3061,7 @@ dependencies = [
 [[package]]
 name = "quiche"
 version = "0.30.1"
-source = "git+https://github.com/Glassyiris/quiche?rev=e74717c84f12537b2eb1113874bf34a8fc9bc193#e74717c84f12537b2eb1113874bf34a8fc9bc193"
+source = "git+https://github.com/Glassyiris/quiche?rev=d5434960371af57b5494ff1719211f4c96acf2cf#d5434960371af57b5494ff1719211f4c96acf2cf"
 dependencies = [
  "boring",
  "boring-sys",
