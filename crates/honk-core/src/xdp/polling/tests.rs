@@ -334,6 +334,38 @@ fn event_totals_need_no_default_pps_window_and_survive_parameter_publication() {
 }
 
 #[test]
+fn event_observes_delivery_without_clock_or_ring_reads_and_rearms_on_reload() {
+    let mut config = configuration(PollMode::Event);
+    let publication = PollingPublication::new(&config);
+    let mut state = AdaptivePoll::new(Arc::clone(&publication), None);
+    state
+        .test_control
+        .set_clock_fault(testing::ClockFault::Unavailable);
+    let mut rings = honk_xsk::RingSnapshot::default();
+    assert!(!state.ring_progress(&mut rings, || panic!("Event read XSK ring indices")));
+    state.boundary(12, 7);
+    assert!(
+        state.last_clock.is_none() && state.clock_error.is_none(),
+        "Event sampled the scheduling clock"
+    );
+    assert_eq!(
+        (state.qualified_rx_total, state.published_tx_total),
+        (12, 7)
+    );
+    config.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Adaptive);
+    publication.publish(&config, None);
+    state.synchronize();
+    assert!(state.ring_progress(&mut rings, || honk_xsk::RingSnapshot {
+        rx_producer: 3,
+        ..Default::default()
+    }));
+    state.boundary(2, 1);
+    assert_eq!(state.clock_error, Some("clock_unavailable"));
+    assert!(!state.status.high);
+    assert_eq!(state.qualified_rx_total, 14);
+}
+
+#[test]
 fn capture_worker_participants_share_one_actual_process_grant() {
     use crate::control::poll_budget::PollBudgetBinding;
     let config = configuration(PollMode::Adaptive);

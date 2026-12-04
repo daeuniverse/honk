@@ -111,38 +111,14 @@ impl WorkerRuntime {
     }
 
     fn observe_round(&mut self) -> bool {
-        let mut transmitted = 0u64;
-        let mut progressed = false;
-        for queue in self
-            .devices
-            .iter_mut()
-            .flat_map(|device| &mut device.queues)
-        {
-            let counters = queue.io.get_ref().counters();
-            let rings = queue.io.get_ref().rings();
-            match counters
-                .published_packets
-                .checked_sub(queue.observed.published_packets)
-                .and_then(|delta| transmitted.checked_add(delta))
-            {
-                Some(value) => transmitted = value,
-                None => self.qualification_unavailable = true,
-            }
-            self.qualification_unavailable |= counters.publication_count_unavailable;
-            progressed |= counters.rx != queue.observed.rx
-                || counters.completed != queue.observed.completed
-                || counters.published_packets != queue.observed.published_packets
-                || rings != queue.observed_rings;
-            queue.observed = counters;
-            queue.observed_rings = rings;
-        }
-        if self.qualification_unavailable {
-            self.polling.counter_unavailable();
-        }
-        let had_clock = self.polling.last_clock.is_some();
-        self.polling
-            .boundary(std::mem::take(&mut self.qualified_rx), transmitted);
-        if self.polling.clock_requires_policy_recheck(had_clock) {
+        let (progressed, recheck) = self.polling.observe_ports(
+            self.devices
+                .iter_mut()
+                .flat_map(|device| &mut device.queues),
+            &mut self.qualified_rx,
+            &mut self.qualification_unavailable,
+        );
+        if recheck {
             self.context_recheck = true;
         }
         progressed
@@ -177,11 +153,13 @@ impl WorkerRuntime {
         }
         self.shared
             .apply_polling_context(self.owner_id, &mut self.polling);
-        let had_clock = self.polling.last_clock.is_some();
-        self.polling.boundary(0, 0);
-        if self.polling.clock_requires_policy_recheck(had_clock) {
-            self.context_recheck = true;
-            return Ok(true);
+        if self.polling.adaptive() {
+            let had_clock = self.polling.last_clock.is_some();
+            self.polling.boundary(0, 0);
+            if self.polling.clock_requires_policy_recheck(had_clock) {
+                self.context_recheck = true;
+                return Ok(true);
+            }
         }
         let initial = self.poll(cx, None)?;
         if self.shared.is_closing() {
@@ -195,7 +173,7 @@ impl WorkerRuntime {
             self.polling.leave("closing_or_clock_change");
             return Ok(initial);
         }
-        if turns.poll_due(&self.realms) {
+        if !self.polling.adaptive() || turns.poll_due(&self.realms) {
             return Ok(initial);
         }
         let now = Instant::now();

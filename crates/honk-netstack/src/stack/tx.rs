@@ -1,11 +1,14 @@
 use super::*;
 
+const COMPETING_BURST: usize = 8;
+
 struct FlowBurst<'a> {
     stack: &'a mut Stack,
     id: FlowId,
     now: Instant,
     emitted: usize,
     deficit: u32,
+    rotate: bool,
 }
 
 impl Drop for FlowBurst<'_> {
@@ -21,7 +24,7 @@ impl Drop for FlowBurst<'_> {
         t.rearm_pto(self.now);
         t.rearm(self.now);
         slot.deficit = self.deficit;
-        if self.deficit < u32::from(stack.cfg.mtu) {
+        if self.rotate || self.deficit < u32::from(stack.cfg.mtu) {
             let id = stack.ready.pop_front().expect("active bulk sender");
             debug_assert_eq!(id, self.id);
             stack.ready.push_back(id);
@@ -150,10 +153,12 @@ impl Stack {
             let mut index = 0;
             while index < limit {
                 if !control_only
-                    && let Some((count, keep_going)) =
-                        self.new_tcp_burst(now, caps, &mut frames[index..limit], |i, bytes, tx| {
-                            emit(index + i, bytes, tx, None)
-                        })
+                    && let Some((count, keep_going)) = self.new_tcp_burst::<false>(
+                        now,
+                        caps,
+                        &mut frames[index..limit],
+                        |i, bytes, tx| emit(index + i, bytes, tx, None),
+                    )
                 {
                     index += count;
                     if !keep_going {
@@ -179,11 +184,9 @@ impl Stack {
         result
     }
 
-    /// Sole established bulk sender, when every other output class is empty.
-    /// The witness is valid until the next mutation of this stack.
-    pub fn sole_bulk_tcp(&self) -> Option<(FlowId, std::net::IpAddr)> {
-        if self.ready.len() != 1
-            || !self.controls.is_empty()
+    /// Front established sender and its full-segment reservation bound. One means use scalar output.
+    pub fn next_bulk_tcp(&self, now: Instant) -> Option<(FlowId, std::net::IpAddr, usize)> {
+        if !self.controls.is_empty()
             || !self.timewait_ready.is_empty()
             || self.udp_tx.pending()
             || self.reasm.pending_icmp()
@@ -195,11 +198,48 @@ impl Stack {
         let Some(Flow::Tcp(t)) = &slot.flow else {
             return None;
         };
-        (slot.generation == id.generation && slot.on_tx && t.state == TcpState::Established)
-            .then_some((id, t.tuple.remote.ip()))
+        if slot.generation != id.generation || !slot.on_tx || t.state != TcpState::Established {
+            return None;
+        }
+        let limit = if self.ready.len() > 1 {
+            COMPETING_BURST
+        } else {
+            MAX_TX_BURST
+        };
+        Some((
+            id,
+            t.tuple.remote.ip(),
+            t.burst_demand(now, limit, self.pool.chunk()),
+        ))
     }
 
-    fn new_tcp_burst(
+    /// Emit only new full-sized segments for the named front flow. A zero result consumes
+    /// nothing; retry the normal scheduler for control, recovery, short data or scarce credit.
+    pub fn poll_tcp_flow_burst(
+        &mut self,
+        id: FlowId,
+        now: Instant,
+        caps: TxCaps,
+        frames: &mut [&mut [u8]],
+        emit: impl FnMut(usize, &[u8], Transmit) -> bool,
+    ) -> usize {
+        if self.ready.front() != Some(&id) || !self.transparent() {
+            return 0;
+        }
+        let limit = frames.len().min(if self.ready.len() > 1 {
+            COMPETING_BURST
+        } else {
+            MAX_TX_BURST
+        });
+        let count = self
+            .new_tcp_burst::<true>(now, caps, &mut frames[..limit], emit)
+            .map_or(0, |(n, _)| n);
+        #[cfg(feature = "fuzz-checks")]
+        self.check();
+        count
+    }
+
+    fn new_tcp_burst<const PINNED: bool>(
         &mut self,
         now: Instant,
         caps: TxCaps,
@@ -247,6 +287,7 @@ impl Stack {
             now,
             emitted: 0,
             deficit,
+            rotate: PINNED && competing,
         };
         let Some(Flow::Tcp(t)) = &mut run.stack.table.slots[id.idx as usize].flow else {
             unreachable!()
@@ -266,7 +307,7 @@ impl Stack {
             tx.source = source;
             tx.csum = csum;
             keep_going = emit(index, &out[..len], tx);
-            if !keep_going || (competing && run.deficit < quantum) {
+            if !keep_going || (!PINNED && competing && run.deficit < quantum) {
                 break;
             }
         }

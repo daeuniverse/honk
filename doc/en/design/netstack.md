@@ -53,6 +53,8 @@ Callers pass the same ingress timestamp to every `receive` of one receive batch 
 4. **Queued UDP fragments** of an oversized `udp_send_from` (transparent mode), in FIFO order.
 5. **ICMP Time Exceeded** for timed-out reassemblies (transparent mode).
 
+Physical XDP can reserve UMEM for the ready TCP flow at the front without requiring it to be the only flow. A generated burst with competing flows emits at most eight full-sized new-data segments for that flow, then rotates. Recovery, control, short data and a single available frame use the ordinary scheduler.
+
 A flow's reply obligations are bits (`DATA`, `OOO`, `WINDOW_UPDATE`, `PROBE_RESPONSE`, `CHALLENGE`, `FIN_ACK`), not an inferred "`rcv_nxt` moved" test, because window updates, zero-window probe responses and challenge ACKs do not advance `rcv_nxt`. A caller that stops pulling therefore loses nothing; it is the back-pressure.
 
 Control-only pulls use a separate, lazily allocated ready queue and class cursor; they cannot rotate ordinary readiness or consume its DRR credit. An adapter must also offer ordinary pulls for payload progress. The explicit core packet runtime alternates the first output class while reserving each class's frame and descriptor before pulling. Callers that never use control-only pulls, including WireGuard, allocate no control-only queue.
@@ -218,7 +220,7 @@ For a single-member, two-owner realm with a base of 256 bulk frames, startup fir
 
 Three- and four-owner physical realms do not widen. At the single-frame tier each owner gets 8 control and 64 bulk frames; smaller bulk budgets remain split. These limits do not establish four-queue hardware support or a scaling result.
 
-The larger RX tier requires a `direct: endpoint` gateway with one physical member, one logical realm, forced ZeroCopy (not Auto), and 1–8 queues. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. This is a startup screen, not an 8 MiB UMEM allocation: each Port reserves its actual UMEM, metadata and rings separately. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC rings and the 32-output class/realm turn limit are unchanged. A sole single-frame scope's 256 bulk owners leave 224 Port bulk frames; other realms can use that headroom. No throughput or fairness guarantee follows.
+The larger RX tier requires a `direct: endpoint` gateway with one physical member, one logical realm, 1–8 queues and ZeroCopy selected explicitly or by Auto. Auto on a Copy-only device keeps the smaller tier. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. Each Port reserves its actual UMEM, metadata and rings. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC hardware rings do not change. A single-frame scope's 256 bulk owners leave 224 Port bulk frames for other realms; no throughput or fairness guarantee follows.
 
 The larger optimized Port and scope reservations reduce startup headroom for many selected queues/realms under the 384 MiB budget. Successfully mapped UMEM remains charged until process exit, including after a later startup failure, and also counts against the unchanged 512 MiB process-wide retained-UMEM ceiling. Restarting capture in the same process does not reclaim it.
 

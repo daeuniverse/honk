@@ -307,30 +307,36 @@ pub(super) fn service_generated_output(
             }
             if class == TxClass::Bulk
                 && remaining >= 2
-                && let Some(target) = realm.driver.bulk_target()
+                && let Some(target) = realm.driver.bulk_target(now)
             {
                 let header = realm.output_header(target.path, ifindex, target.address.is_ipv6())?;
                 if header.len() != realm.generated.unwrap().0 {
                     return Err(io::Error::other("generated Endpoint header length changed").into());
                 }
-                match port.transmit_generated_burst(class, max_length, remaining, |frames, sink| {
-                    let mut heads: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
-                    let mut bodies: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
-                    let count = frames.len();
-                    for (i, frame) in frames.iter_mut().enumerate() {
-                        (heads[i], bodies[i]) = frame.split_at_mut(header.len());
-                    }
-                    realm.driver.materialize_burst_into(
-                        now,
-                        target,
-                        &mut bodies[..count],
-                        |i, tx, owner| {
-                            heads[i].copy_from_slice(&header);
-                            sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
-                        },
-                    )
-                }) {
-                    Ok((count, more)) => return Ok(OutputBatch::Ready(count, more)),
+                match port.transmit_generated_burst(
+                    class,
+                    max_length,
+                    remaining.min(target.demand),
+                    |frames, sink| {
+                        let mut heads: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                        let mut bodies: [&mut [u8]; BATCH] = std::array::from_fn(|_| &mut [][..]);
+                        let count = frames.len();
+                        for (i, frame) in frames.iter_mut().enumerate() {
+                            (heads[i], bodies[i]) = frame.split_at_mut(header.len());
+                        }
+                        realm.driver.materialize_burst_into(
+                            now,
+                            target,
+                            &mut bodies[..count],
+                            |i, tx, owner| {
+                                heads[i].copy_from_slice(&header);
+                                sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
+                            },
+                        )
+                    },
+                ) {
+                    Ok(0) => {} // Reduced credit or a deferred front still permits a scalar pull.
+                    Ok(count) => return Ok(OutputBatch::Ready(count, true)),
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => no_credit = true,
                     Err(error) => return Err(error.into()),
                 }

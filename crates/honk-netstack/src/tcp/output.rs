@@ -143,14 +143,12 @@ pub(crate) struct NewBurst {
 }
 
 impl Tcb {
-    pub(crate) fn new_burst(
-        &mut self,
+    fn burst_credit(
+        &self,
         now: Instant,
-        pool: &mut Pool,
         max: usize,
-        first_len: usize,
-        partial: bool,
-    ) -> Option<NewBurst> {
+        chunk: usize,
+    ) -> Option<(usize, usize, Options, Pacer)> {
         if self.state != TcpState::Established
             || self.rst_pending
             || self.fin_requested
@@ -171,7 +169,7 @@ impl Tcb {
         }
         let options = self.options(now, false);
         let cap = self.payload_cap(&options);
-        if cap == 0 || cap > pool.chunk() {
+        if cap == 0 || cap > chunk {
             return None;
         }
         let flight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
@@ -186,6 +184,38 @@ impl Tcb {
         if count == 0 {
             return None;
         }
+        let mss = self.send_mss();
+        let mut pacer = self.pacer;
+        if let Some(rate) = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain()) {
+            let by_size = rate / 1000 / cap as u64;
+            let burst_cap = (max as u64)
+                .min(by_size.max(super::pacing::BURST_SEGMENTS))
+                .max(super::pacing::BURST_SEGMENTS);
+            if pacer
+                .check(now, (cap as u32).min(mss), rate, mss, burst_cap)
+                .is_some()
+            {
+                return None;
+            }
+            count = count.min(usize::try_from(pacer.tokens() / cap as u64).unwrap_or(usize::MAX));
+        }
+        (count != 0).then_some((count, cap, options, pacer))
+    }
+
+    pub(crate) fn burst_demand(&self, now: Instant, max: usize, chunk: usize) -> usize {
+        self.burst_credit(now, max, chunk)
+            .map_or(1, |(count, ..)| count)
+    }
+
+    pub(crate) fn new_burst(
+        &mut self,
+        now: Instant,
+        pool: &mut Pool,
+        max: usize,
+        first_len: usize,
+        partial: bool,
+    ) -> Option<NewBurst> {
+        let (mut count, cap, options, pacer) = self.burst_credit(now, max, pool.chunk())?;
         let hdr = Header {
             src_port: self.tuple.local.port(),
             dst_port: self.tuple.remote.port(),
@@ -206,24 +236,6 @@ impl Tcb {
         if first_len < header.len() + cap {
             return None;
         }
-        let mss = self.send_mss();
-        let mut pacer = self.pacer;
-        if let Some(rate) = Pacer::rate(self.cc.cwnd(), self.rtt.srtt(), self.cc.pacing_gain()) {
-            let by_size = rate / 1000 / cap as u64;
-            let burst_cap = (max as u64)
-                .min(by_size.max(super::pacing::BURST_SEGMENTS))
-                .max(super::pacing::BURST_SEGMENTS);
-            if pacer
-                .check(now, (cap as u32).min(mss), rate, mss, burst_cap)
-                .is_some()
-            {
-                return None;
-            }
-            count = count.min(usize::try_from(pacer.tokens() / cap as u64).unwrap_or(usize::MAX));
-        }
-        if count == 0 {
-            return None;
-        }
         // Grow only at the scalar allocation boundary. A competing flow or an early
         // consumer stop must see the same committed capacity as after one pull.
         if matches!(self.sent.ensure_room(pool, 2), Room::Refused) {
@@ -232,7 +244,9 @@ impl Tcb {
         count = count.min(self.sent.queue.capacity() - self.sent.queue.len() - 1);
         Some(NewBurst {
             header,
-            cursor: self.tx.cursor(flight),
+            cursor: self
+                .tx
+                .cursor(self.snd_nxt.wrapping_sub(self.snd_una) as usize),
             cap,
             remaining: count,
             pacer,

@@ -74,6 +74,28 @@ pub(super) fn queue_sizing(
     )
 }
 
+#[cold]
+fn physical_port_config(
+    info: &DeviceInfo,
+    requested: Option<BindMode>,
+    metadata_len: usize,
+    single_gateway: bool,
+    remaining: usize,
+) -> PortConfig {
+    if single_gateway && requested != Some(BindMode::Copy) {
+        let candidate = queue_sizing(info.mtu, info.queues.len(), remaining).0;
+        if requested == Some(BindMode::ZeroCopy)
+            || matches!(
+                select_xsk_mode(info, None, candidate, metadata_len),
+                Ok(BindMode::ZeroCopy)
+            )
+        {
+            return candidate;
+        }
+    }
+    device_sizing(info.mtu).0
+}
+
 pub(super) const XDP_CHECKSUM_CAPS: honk_netstack::TxCaps = honk_netstack::TxCaps {
     csum4: true,
     csum6: true,
@@ -273,23 +295,16 @@ pub(super) async fn prepare(
                 .collect()
         })
         .unwrap_or_default();
-    let eligible_queues = match infos.as_slice() {
-        [device]
-            if gateway_enabled
-                && requested_mode == Some(BindMode::ZeroCopy)
-                && plan.as_ref().is_some_and(|plan| plan.realms().len() == 1) =>
-        {
-            device.queues.len()
-        }
-        _ => 0,
-    };
-    let physical_config = |mtu| {
-        queue_sizing(
-            mtu,
-            eligible_queues,
+    let single_gateway =
+        gateway_enabled && infos.len() == 1 && plan.as_ref().is_some_and(|p| p.realms().len() == 1);
+    let physical_config = |info: &DeviceInfo| {
+        physical_port_config(
+            info,
+            requested_mode,
+            metadata_len,
+            single_gateway,
             budget.limit().saturating_sub(budget.used()),
         )
-        .0
     };
     let topology = if let Some(plan) = &plan {
         if gateway_enabled
@@ -308,7 +323,7 @@ pub(super) async fn prepare(
         for info in &infos {
             for (reason, details) in member_admission_issues(
                 info,
-                physical_config(info.mtu),
+                physical_config(info),
                 requested_mode,
                 metadata_len,
                 honk_xsk::xdp_absent(info.ifindex),
@@ -572,7 +587,7 @@ pub(super) async fn prepare(
     let source_support = crate::ebpf::PnameSupport::Unavailable;
     let mut devices = StartupDevices(Vec::with_capacity(infos.len()));
     for (device_index, info) in infos.into_iter().enumerate() {
-        let port_config = physical_config(info.mtu);
+        let port_config = physical_config(&info);
         let binding_mode = select_xsk_mode(&info, requested_mode, port_config, metadata_len)?;
         let vlan_offload = prepare_vlan_offload(&info, &budget)?;
         // A device without a complete feature identity (virtio reports no firmware version)
@@ -884,6 +899,47 @@ pub(super) async fn prepare(
         polling_budget: budget,
         diagnostics,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
+    let mut info = DeviceInfo {
+        name: "test0".into(),
+        ifindex: 1,
+        upper_ifindices: vec![],
+        queues: vec![0, 1],
+        mtu: 1500,
+        mac: [2; 6],
+        xdp_features: 3 | 8,
+        zerocopy_max_segments: 1,
+        vlan_metadata: false,
+        tx_checksum: false,
+        physical_member: true,
+        direct_relay_physical: false,
+    };
+    let tier = |dev: &DeviceInfo, mode, single, budget| {
+        let c = physical_port_config(dev, mode, METADATA_LEN, single, budget);
+        (c.rx_frames, c.ring_size)
+    };
+    for mode in [None, Some(BindMode::ZeroCopy)] {
+        assert_eq!(tier(&info, mode, true, CAPTURE_MEMORY), (512, 1024));
+    }
+    assert_eq!(tier(&info, None, false, CAPTURE_MEMORY), (256, 512));
+    assert_eq!(tier(&info, None, true, CAPTURE_MEMORY / 2), (256, 512));
+    assert_eq!(
+        tier(&info, Some(BindMode::Copy), true, CAPTURE_MEMORY),
+        (256, 512)
+    );
+    info.xdp_features = 3;
+    assert_eq!(tier(&info, None, true, CAPTURE_MEMORY), (256, 512));
+    info.mtu = 4074;
+    info.xdp_features = 3 | 8 | 32;
+    assert_eq!(
+        tier(&info, None, true, CAPTURE_MEMORY),
+        (256, 512),
+        "metadata requires a second RX segment"
+    );
 }
 
 #[cfg(test)]

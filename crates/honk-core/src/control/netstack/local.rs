@@ -3155,7 +3155,7 @@ mod source_work_tests {
                 .tcp_write(id, &[0x42; 5000]),
             Ok(5000)
         );
-        let target = driver.bulk_target().expect("sole learned flow");
+        let target = driver.bulk_target(now).expect("learned bulk flow");
         assert_eq!(target.path, path());
         let mut buffers = [[0u8; 1280]; 8];
         let mut frames = buffers.each_mut().map(|data| &mut data[..]);
@@ -3190,6 +3190,79 @@ mod source_work_tests {
         drop(flow);
         scope.shutdown(true);
         driver.service_closing(&mut cx, now);
+        assert!(owner.reclaim().await);
+        owner.run().await;
+    }
+
+    #[tokio::test]
+    async fn competing_generated_bursts_size_and_rotate_original_flow_owners() {
+        let now = Instant::now();
+        let budget = MemoryBudget::new(32 << 20);
+        let (realm, mut owners) = capture_realm(1280, 64, 32, 1, 1, &budget).unwrap();
+        let owner = owners.pop().unwrap();
+        let scope = realm.owners()[0].clone();
+        let mut driver = owner.hand_off();
+        driver.make_local(1).unwrap();
+        let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+        let mut flows = Vec::new();
+        for (client, dst) in [
+            ("192.0.2.3:44000", "198.51.100.7:443"),
+            ("192.0.2.4:44001", "198.51.100.8:443"),
+        ] {
+            let (client, dst) = (client.parse().unwrap(), dst.parse().unwrap());
+            let (flow, ack) = accept(&mut driver, &peers, client, dst, now);
+            receive(
+                &mut driver,
+                &peers,
+                &input(client, dst, 101, ack, tcp::ACK, b""),
+                now,
+            );
+            flows.push((flow, client));
+        }
+        for ((flow, _), size) in flows.iter().zip([16000, 3500]) {
+            assert_eq!(
+                driver
+                    .local
+                    .as_mut()
+                    .unwrap()
+                    .inner
+                    .stack
+                    .as_mut()
+                    .unwrap()
+                    .tcp_write(flow.flow_id(), &vec![0x42; size]),
+                Ok(size)
+            );
+        }
+        let mut receipts = Vec::new();
+        for (idx, (flow, client)) in flows.iter().enumerate() {
+            let t = driver.bulk_target(now).expect("eligible competing sender");
+            let demand = t.demand;
+            assert!((2..=8).contains(&demand));
+            if idx == 1 {
+                assert!(demand < 8, "short flow over-reserved: {demand}");
+            }
+            assert_eq!(t.address, client.ip());
+            let mut buffers = [[0; 1280]; 16];
+            let mut frames = buffers.each_mut().map(|b| &mut b[..]);
+            let n = driver
+                .materialize_burst_into(now, t, &mut frames, |_, tx, o| {
+                    assert_eq!(tx.flow, Some(flow.flow_id()));
+                    assert_eq!(o.flow_id(), tx.flow);
+                    receipts.push(o);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(n, demand);
+            for frame in &buffers[..n] {
+                assert_eq!(wire::packet_addresses(frame).unwrap().1, client.ip());
+            }
+        }
+        for mut o in receipts.into_iter().rev() {
+            assert!(driver.complete_local(&mut o));
+        }
+        drop(flows);
+        scope.shutdown(true);
+        driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
         assert!(owner.reclaim().await);
         owner.run().await;
     }

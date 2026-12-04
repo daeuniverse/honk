@@ -1,18 +1,19 @@
 use super::*;
 use crate::xdp::ReturnPath;
-use honk_netstack::{BurstStop, MAX_TX_BURST};
+use honk_netstack::MAX_TX_BURST;
 
 pub(crate) struct BulkTarget {
     id: FlowId,
     slot: usize,
     peer: usize,
     scope: ScopeId,
+    pub(crate) demand: usize,
     pub(crate) address: IpAddr,
     pub(crate) path: ReturnPath,
 }
 
 impl PacketDriver {
-    pub(crate) fn bulk_target(&mut self) -> Option<BulkTarget> {
+    pub(crate) fn bulk_target(&mut self, now: Instant) -> Option<BulkTarget> {
         if self.scope.local_failed() {
             return None;
         }
@@ -24,7 +25,10 @@ impl PacketDriver {
         {
             return None;
         }
-        let (id, address) = inner.stack.as_ref()?.sole_bulk_tcp()?;
+        let (id, address, demand) = inner.stack.as_ref()?.next_bulk_tcp(now)?;
+        if demand < 2 {
+            return None;
+        }
         let slot = inner.slot_index(id)?;
         let flow = inner.slots[slot].as_ref()?;
         if !flow.accepted || !flow.app_open || flow.retiring || flow.client.ip() != address {
@@ -45,6 +49,7 @@ impl PacketDriver {
             peer,
             scope: self.scope.scope(),
             address,
+            demand,
             path,
         })
     }
@@ -57,7 +62,7 @@ impl PacketDriver {
         target: BulkTarget,
         frames: &mut [&mut [u8]],
         publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
-    ) -> io::Result<(usize, bool)> {
+    ) -> io::Result<usize> {
         let inner = &mut self.local.as_mut().expect("local bulk output target").inner;
         inner.install_burst(&self.scope, now, target, frames, publish)
     }
@@ -94,10 +99,10 @@ impl Inner {
         target: BulkTarget,
         frames: &mut [&mut [u8]],
         mut publish: impl FnMut(usize, honk_netstack::Transmit, OutputOwner) -> io::Result<()>,
-    ) -> io::Result<(usize, bool)> {
-        let max = frames.len().min(MAX_TX_BURST);
-        if max == 0 {
-            return Ok((0, false));
+    ) -> io::Result<usize> {
+        let max = frames.len().min(target.demand).min(MAX_TX_BURST);
+        if max < 2 {
+            return Ok(0);
         }
         let frame_size = self.frame_size;
         if frames[..max].iter().any(|f| f.len() != frame_size) {
@@ -138,22 +143,21 @@ impl Inner {
                 Err(e) => return Err(io::Error::other(e)),
             }
         }
-        if credit.funded == 0 {
-            return Ok((0, false));
+        if credit.funded < 2 {
+            return Ok(0);
         }
         let mut pins = peer
             .reserve_pins(credit.funded)
             .ok_or_else(|| io::Error::other("local peer pins exhausted"))?;
         let mut error = None;
         let stack = self.stack.as_mut().expect("live bulk TCP stack");
-        let (count, stop) = stack.poll_transmit_burst(
+        let count = stack.poll_tcp_flow_burst(
+            target.id,
             now,
             self.cpu_tx_caps,
-            false,
             &mut frames[..credit.funded],
-            |i, bytes, tx, fragment| {
+            |i, bytes, tx| {
                 assert_eq!(tx.flow, Some(target.id));
-                assert!(fragment.is_none());
                 debug_assert_eq!(
                     honk_netstack::wire::packet_addresses(bytes).unwrap().1,
                     target.address
@@ -188,13 +192,6 @@ impl Inner {
         if let Some(error) = error {
             return Err(error);
         }
-        match stop {
-            BurstStop::Idle | BurstStop::Deferred => self.note_empty_output_class(TxClass::Bulk),
-            BurstStop::Limit => {}
-            BurstStop::NeedsIcmp | BurstStop::BufferTooSmall => {
-                return Err(invalid("inconsistent local TCP burst outcome"));
-            }
-        }
-        Ok((count, matches!(stop, BurstStop::Limit)))
+        Ok(count)
     }
 }

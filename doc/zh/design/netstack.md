@@ -53,6 +53,8 @@ flowchart LR
 4. **排队的 UDP 分片**：`udp_send_from` 发送超长数据报时剩余的分片（透明模式），按 FIFO 输出。
 5. **ICMP Time Exceeded**：重组超时产生（透明模式）。
 
+物理 XDP 可按队首 TCP 流的需求预留 UMEM，无需等待其他流清空。有流竞争时，每批只为队首流发送最多 8 个满段的新数据包，随后轮转。恢复、控制、短数据或只剩一个可用帧时，沿用普通调度。
+
 流的回复义务是位（`DATA`、`OOO`、`WINDOW_UPDATE`、`PROBE_RESPONSE`、`CHALLENGE`、`FIN_ACK`），而不是通过“`rcv_nxt` 是否前移”推断，因为窗口更新、零窗口探测响应和 challenge ACK 都不推进 `rcv_nxt`。所以调用方停止拉取不会丢失任何义务，这本身就是背压。
 
 仅控制拉取使用独立、惰性分配的 ready 队列和类别游标，不能轮转普通 readiness 或消耗其 DRR credit。适配器还须提供普通拉取，才能推进载荷。显式 core packet runtime 轮换优先输出类别，每次拉取前先预留该类别的 frame 和 descriptor。从不使用仅控制拉取的调用方（包括 WireGuard）不会分配该队列。
@@ -216,7 +218,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 有 3 或 4 个 owner 的物理 realm 不扩窗。单帧档位每个 owner 保留 8 个 control 帧和 64 个 bulk 帧；较小的 bulk 预算仍然分摊。这不是四队列网卡验证或扩展性能结论。
 
-较大 RX 档仅用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、强制 ZeroCopy（不能是 Auto），且有 1–8 个队列。Host 的预留先从预算扣除。从 384 MiB 捕获预算中为协议栈留出一半后，每队列还须有至少 8 MiB 余量。这是启动筛选条件，不是实际分配 8 MiB UMEM：每个 Port 的 UMEM、元数据和 ring 各按实际额度预留。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出。网卡硬件 ring 和每轮每 realm 每类别 32 个输出的限制不变。单帧 scope 的 256 个 bulk owner 会留下 224 个 Port bulk 帧，其他 realm 的输出也可使用，不承诺吞吐或公平性。
+较大 RX 档用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、1–8 个队列，且显式指定或由 Auto 选中 ZeroCopy。Auto 在仅支持 Copy 的设备上保留较小档位。先扣除 Host 预留，再从 384 MiB 捕获预算中为协议栈留出一半，每队列还须至少有 8 MiB 余量。各 Port 按实际 UMEM、元数据和 ring 计费。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出，不改变网卡硬件 ring。单帧 scope 的 256 个 bulk owner 留下 224 个 Port bulk 帧供其他 realm 使用，不承诺吞吐或公平性。
 
 优化后的 Port 与 scope 预留更大，因此在 384 MiB 预算下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
 

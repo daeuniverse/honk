@@ -19,6 +19,8 @@
 //! Pass one ingress timestamp to every packet in a receive batch (at most 64 packets).
 //! Drain [`Stack::poll_transmit`] after the batch; each call emits one complete IP packet.
 //! [`Stack::poll_transmit_burst`] lends at most 32 independent packets at one service time.
+//! [`Stack::poll_tcp_flow_burst`] instead pins a generated burst to one front flow,
+//! rotating after at most eight new-data segments when another sender is ready.
 //! Software bursts of full-MSS new TCP data size pacing credit against 1 ms of rate.
 //! Accounted shard owners can distinguish a short output frame with [`AccountedTransmit::BufferTooSmall`].
 //! A short output buffer preserves the pending packet. Arm [`Stack::poll_timeout`] and

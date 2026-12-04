@@ -390,7 +390,14 @@ impl AdaptivePoll {
 
     pub(crate) fn synchronize(&mut self) {
         if self.publication.revision() != self.config.revision {
-            self.config = self.publication.snapshot();
+            let next = self.publication.snapshot();
+            if next.mode != self.config.mode {
+                self.clock = SchedulingClock::new();
+                self.last_clock = None;
+                self.clock_error = None;
+                self.last_trace_ns = None;
+            }
+            self.config = next;
             self.parameter_sha256 = self.config.busy.as_ref().map(parameter_digest);
             self.quota = self.config.quota();
             self.metadata_dirty = true;
@@ -422,7 +429,72 @@ impl AdaptivePoll {
         }
     }
 
+    pub(in crate::xdp) fn adaptive(&self) -> bool {
+        self.config.mode == PollMode::Adaptive
+    }
+
+    fn ring_progress(
+        &self,
+        previous: &mut honk_xsk::RingSnapshot,
+        read: impl FnOnce() -> honk_xsk::RingSnapshot,
+    ) -> bool {
+        if !self.adaptive() {
+            return false;
+        }
+        let current = read();
+        std::mem::replace(previous, current) != current
+    }
+
+    pub(in crate::xdp) fn observe_ports<'a>(
+        &mut self,
+        queues: impl Iterator<Item = &'a mut crate::xdp::Queue>,
+        qualified: &mut u64,
+        unavailable: &mut bool,
+    ) -> (bool, bool) {
+        let mut transmitted = 0u64;
+        let mut progress = false;
+        for queue in queues {
+            let port = queue.io.get_ref();
+            let counters = port.counters();
+            if let Some(n) = counters
+                .published_packets
+                .checked_sub(queue.observed.published_packets)
+                .and_then(|n| transmitted.checked_add(n))
+            {
+                transmitted = n;
+            } else {
+                *unavailable = true;
+            }
+            *unavailable |= counters.publication_count_unavailable;
+            progress |= self.ring_progress(&mut queue.observed_rings, || port.rings());
+            progress |= counters.rx != queue.observed.rx
+                || counters.published_packets != queue.observed.published_packets
+                || counters.completed != queue.observed.completed
+                || counters.fill != queue.observed.fill;
+            queue.observed = counters;
+        }
+        if *unavailable {
+            self.counter_unavailable();
+        }
+        let had_clock = self.last_clock.is_some();
+        self.boundary(std::mem::take(qualified), transmitted);
+        (
+            progress,
+            self.adaptive() && self.clock_requires_policy_recheck(had_clock),
+        )
+    }
+
+    pub(in crate::xdp) fn event_diagnostics(&mut self) {
+        if !self.adaptive() && tracing::enabled!(tracing::Level::DEBUG) {
+            let observed = self.clock.sample(None);
+            self.clock_error = observed.as_ref().err().copied();
+            self.last_clock = observed.ok();
+            self.transition(false, "explicit_event");
+        }
+    }
+
     pub(crate) fn boundary(&mut self, qualified_rx: u64, published_tx: u64) -> bool {
+        let was_adaptive = self.adaptive();
         self.synchronize();
         let totals = self
             .qualified_rx_total
@@ -433,6 +505,13 @@ impl AdaptivePoll {
             self.published_tx_total = tx;
         } else {
             self.counter_unavailable();
+        }
+        // Lifetime totals span modes. Event traffic cannot qualify the first Adaptive window.
+        if !self.adaptive() {
+            if self.metadata_dirty || self.reason != "explicit_event" {
+                self.transition(false, "explicit_event");
+            }
+            return false;
         }
         let gap = self
             .config
@@ -446,8 +525,16 @@ impl AdaptivePoll {
         let observation = self.clock.sample(gap);
         let continuous = self.accept_clock_observation(
             observation,
-            if self.counter_failed { 0 } else { qualified_rx },
-            if self.counter_failed { 0 } else { published_tx },
+            if self.counter_failed || !was_adaptive {
+                0
+            } else {
+                qualified_rx
+            },
+            if self.counter_failed || !was_adaptive {
+                0
+            } else {
+                published_tx
+            },
         );
         if self.counter_failed {
             self.reset();

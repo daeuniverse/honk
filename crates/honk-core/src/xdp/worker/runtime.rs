@@ -1,6 +1,7 @@
 use super::epoll::WorkerEpoll;
 use super::*;
 use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
+use honk_xsk::TxBatchWake;
 use std::task::Waker;
 
 #[derive(Default)]
@@ -45,6 +46,31 @@ impl SecondaryRx {
                 e,
                 rx.0.map(Into::into),
             )),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TurnWake(bool);
+
+impl TurnWake {
+    fn output(&mut self) -> TxBatchWake {
+        if std::mem::take(&mut self.0) {
+            TxBatchWake::Settle
+        } else {
+            TxBatchWake::Immediate
+        }
+    }
+
+    fn finish<T>(
+        self,
+        work: anyhow::Result<T>,
+        settle: impl FnOnce() -> io::Result<()>,
+    ) -> anyhow::Result<T> {
+        if self.0 {
+            finish_transmit(work, settle())
+        } else {
+            work
         }
     }
 }
@@ -332,7 +358,23 @@ impl WorkerRuntime {
         for realm in &mut self.realms {
             realm.driver.begin_local_turn(cx, now);
         }
-        let result = self.poll_turn(cx, interval, now);
+        let mut wake = TurnWake::default();
+        let work = self.poll_turn(cx, interval, now, &mut wake);
+        let result = wake.finish(work, || {
+            // Only the sole live Port can defer. Revocation wins even on an early error/close.
+            let lifecycle = self.shared.lifecycle.lock();
+            let state = &lifecycle.owners[self.owner_id];
+            if state.failure.is_none()
+                && (matches!(state.drain, Drain::Unarmed)
+                    || state.drain.deadline().is_some_and(|at| Instant::now() < at))
+            {
+                self.devices[0].queues[0]
+                    .io
+                    .get_mut()
+                    .settle_deferred_tx()?;
+            }
+            Ok(())
+        });
         for realm in &mut self.realms {
             if realm.driver.local_turn_open() {
                 if result.is_err() {
@@ -350,6 +392,7 @@ impl WorkerRuntime {
         cx: &mut Context<'_>,
         interval: Option<&BusyInterval>,
         now: Instant,
+        wake: &mut TurnWake,
     ) -> anyhow::Result<bool> {
         let mut progress = false;
         let deadline = interval.and_then(|_| self.next_deadline(now, self.needs_service_retry()));
@@ -383,6 +426,9 @@ impl WorkerRuntime {
             }
             progress = true;
         }
+        let coalesce = interval.is_none()
+            && self.polling.config.mode == honk_config::datapath::PollMode::Event
+            && matches!((&self.devices[..], &self.realms[..]), ([d],[r]) if d.queues.len()==1 && r.device==d.index && r.members.as_slice()==[d.index]);
         let start_device = self.rx_device;
         for offset in 0..self.devices.len() {
             let device_index = (start_device + offset) % self.devices.len();
@@ -429,100 +475,102 @@ impl WorkerRuntime {
                     let qualified = &mut self.qualified_rx;
                     let unavailable = &mut self.qualification_unavailable;
                     let mut local_peer = None;
-                    progress |= SecondaryRx::receive(
-                        self.owner_id,
-                        &device.info.name,
-                        device.info.ifindex,
-                        queue.id,
-                        |rx| {
-                            receive_batch(
-                                port,
-                                BATCH,
-                                if device.capture.vlan_metadata {
-                                    METADATA_LEN
-                                } else {
-                                    0
-                                },
-                                |batch, segments, metadata, _| {
-                                    rx.packet(batch, |batch| {
-                                        let decoded = device
-                                            .capture
-                                            .decode(segments, metadata, queue.id)
-                                            .map_err(|_| {
-                                                io::Error::from(io::ErrorKind::InvalidData)
-                                            })?;
-                                        let placement = placements.iter().find(|placement| {
-                                            placement.device == device.index
-                                                && placement.link.mac == decoded.destination_mac
-                                                && placement.link.path.vlan_count
-                                                    == decoded.vlan_count
-                                                && placement.link.path.vlan_proto
-                                                    == decoded.vlan_proto
-                                                && placement
-                                                    .link
-                                                    .path
-                                                    .vlan_tci
-                                                    .iter()
-                                                    .zip(decoded.vlan_tci)
-                                                    .all(|(configured, captured)| {
-                                                        configured & 0x0fff == captured & 0x0fff
+                    let boundary = if coalesce {
+                        TxBatchWake::DeferUnchanged
+                    } else {
+                        TxBatchWake::Immediate
+                    };
+                    let (received, kick, deferred) = port.transmit_batch_with(boundary, |port| {
+                        SecondaryRx::receive(
+                            self.owner_id,
+                            &device.info.name,
+                            device.info.ifindex,
+                            queue.id,
+                            |rx| {
+                                receive_batch(
+                                    port,
+                                    BATCH,
+                                    if device.capture.vlan_metadata {
+                                        METADATA_LEN
+                                    } else {
+                                        0
+                                    },
+                                    |batch, segments, metadata, _| {
+                                        rx.packet(batch, |batch| {
+                                            let decoded = device
+                                                .capture
+                                                .decode(segments, metadata, queue.id)
+                                                .map_err(|_| {
+                                                    io::Error::from(io::ErrorKind::InvalidData)
+                                                })?;
+                                            let placement = placements.iter().find(|placement| {
+                                                placement.device == device.index
+                                                    && placement.link.mac == decoded.destination_mac
+                                                    && placement.link.path.vlan_count
+                                                        == decoded.vlan_count
+                                                    && placement.link.path.vlan_proto
+                                                        == decoded.vlan_proto
+                                                    && placement
+                                                        .link
+                                                        .path
+                                                        .vlan_tci
+                                                        .iter()
+                                                        .zip(decoded.vlan_tci)
+                                                        .all(|(configured, captured)| {
+                                                            configured & 0x0fff == captured & 0x0fff
+                                                        })
+                                            });
+                                            let Some(placement) = placement else {
+                                                batch.take();
+                                                return Ok(());
+                                            };
+                                            let path = ReturnPath {
+                                                realm: placement.realm_id,
+                                                device: device.index,
+                                                mac: decoded.source_mac,
+                                                vlan_tci: decoded.vlan_tci,
+                                                vlan_proto: decoded.vlan_proto,
+                                                vlan_count: decoded.vlan_count,
+                                            };
+                                            let mut l3 = [&[][..]; 18];
+                                            let count = l3_segments(segments, decoded, &mut l3)
+                                                .ok_or_else(|| {
+                                                    io::Error::from(io::ErrorKind::InvalidData)
+                                                })?;
+                                            let view = PacketView::new(&l3[..count])
+                                                .map_err(io::Error::other)?;
+                                            let report = shared.physical_endpoint(
+                                                batch,
+                                                endpoints,
+                                                &placement.realm,
+                                                self.owner_id,
+                                                &l3[..count],
+                                                view,
+                                                staging,
+                                                (now, now),
+                                                path,
+                                                realms
+                                                    .iter_mut()
+                                                    .find(|r| {
+                                                        r.realm_id == path.realm
+                                                            && r.driver.is_local()
                                                     })
+                                                    .map(|r| &mut r.driver),
+                                                &mut local_peer,
+                                            )?;
+                                            if report.qualified_rx {
+                                                qualify_packet(qualified, unavailable);
+                                            }
+                                            Ok(())
                                         });
-                                        let Some(placement) = placement else {
-                                            batch.take();
-                                            return Ok(());
-                                        };
-                                        let path = ReturnPath {
-                                            realm: placement.realm_id,
-                                            device: device.index,
-                                            mac: decoded.source_mac,
-                                            vlan_tci: decoded.vlan_tci,
-                                            vlan_proto: decoded.vlan_proto,
-                                            vlan_count: decoded.vlan_count,
-                                        };
-                                        let mut l3 = [&[][..]; 18];
-                                        let count = l3_segments(segments, decoded, &mut l3)
-                                            .ok_or_else(|| {
-                                                io::Error::from(io::ErrorKind::InvalidData)
-                                            })?;
-                                        let view = PacketView::new(&l3[..count])
-                                            .map_err(io::Error::other)?;
-                                        let report = shared.physical_endpoint(
-                                            batch,
-                                            endpoints,
-                                            &placement.realm,
-                                            self.owner_id,
-                                            &l3[..count],
-                                            view,
-                                            staging,
-                                            (now, now),
-                                            path,
-                                            realms
-                                                .iter_mut()
-                                                .find(|r| {
-                                                    r.realm_id == path.realm && r.driver.is_local()
-                                                })
-                                                .map(|r| &mut r.driver),
-                                            &mut local_peer,
-                                        )?;
-                                        if report.qualified_rx {
-                                            qualify_packet(qualified, unavailable);
-                                        }
-                                        Ok(())
-                                    });
-                                },
-                            )
-                        },
-                    )? != 0;
+                                    },
+                                )
+                            },
+                        )
+                    });
+                    wake.0 |= deferred;
+                    progress |= finish_transmit(received, kick)? != 0;
                 }
-                if self.shared.is_closing() {
-                    return Ok(progress);
-                }
-                port.refill()?;
-                if self.shared.is_closing() {
-                    return Ok(progress);
-                }
-                port.kick()?;
             }
         }
         let start_realm = self.tx_realm;
@@ -589,10 +637,12 @@ impl WorkerRuntime {
                 now,
                 &self.endpoints,
                 &self.shared,
+                wake,
             )? != 0;
         }
         if now.saturating_duration_since(self.sampled) >= Duration::from_secs(1) {
             self.sampled = now;
+            self.polling.event_diagnostics();
             if let Some(diagnostics) = self.shared.diagnostics.get() {
                 let mut base = 0;
                 for device in &self.devices {
@@ -629,6 +679,7 @@ fn service_output(
     now: Instant,
     endpoints: &PacketEndpoints,
     shared: &Shared,
+    wake: &mut TurnWake,
 ) -> anyhow::Result<usize> {
     if realm.generated.is_some() {
         realm.driver.begin_turn(now);
@@ -641,41 +692,43 @@ fn service_output(
         }
         return Ok(0);
     }
-    let (work, kick) = port.transmit_batch(|port| -> anyhow::Result<usize> {
-        let mut serviced = 0;
-        for class in [TxClass::Control, TxClass::Bulk] {
-            if shared.is_closing() {
-                break;
-            }
-            if realm.generated.is_some() {
-                let ifindex = realm.link.path.physical_ifindex;
-                let (count, _) =
-                    service_generated_output(realm, port, cx, now, class, ifindex, endpoints)?;
-                serviced += count;
-                continue;
-            }
-            let mut outputs: [Option<OutputLease>; BATCH] = std::array::from_fn(|_| None);
-            let capacity = port.tx_packet_capacity(class)?;
-            let (selected, pending_path) = realm.poll_outputs(cx, class, capacity, &mut outputs);
-            let count = match selected {
-                Poll::Ready(Some(count)) => count,
-                Poll::Ready(None) if !endpoints.is_closing() => {
-                    anyhow::bail!("worker Stack ended before common close")
+    let (work, kick, _) =
+        port.transmit_batch_with(wake.output(), |port| -> anyhow::Result<usize> {
+            let mut serviced = 0;
+            for class in [TxClass::Control, TxClass::Bulk] {
+                if shared.is_closing() {
+                    break;
                 }
-                _ => 0,
-            };
-            if realm.transmit_cpu_outputs(
-                port,
-                class,
-                realm.link.path.physical_ifindex,
-                pending_path,
-                &mut outputs[..count],
-            )? {
-                serviced += count;
+                if realm.generated.is_some() {
+                    let ifindex = realm.link.path.physical_ifindex;
+                    let (count, _) =
+                        service_generated_output(realm, port, cx, now, class, ifindex, endpoints)?;
+                    serviced += count;
+                    continue;
+                }
+                let mut outputs: [Option<OutputLease>; BATCH] = std::array::from_fn(|_| None);
+                let capacity = port.tx_packet_capacity(class)?;
+                let (selected, pending_path) =
+                    realm.poll_outputs(cx, class, capacity, &mut outputs);
+                let count = match selected {
+                    Poll::Ready(Some(count)) => count,
+                    Poll::Ready(None) if !endpoints.is_closing() => {
+                        anyhow::bail!("worker Stack ended before common close")
+                    }
+                    _ => 0,
+                };
+                if realm.transmit_cpu_outputs(
+                    port,
+                    class,
+                    realm.link.path.physical_ifindex,
+                    pending_path,
+                    &mut outputs[..count],
+                )? {
+                    serviced += count;
+                }
             }
-        }
-        Ok(serviced)
-    });
+            Ok(serviced)
+        });
     if realm.generated.is_some() {
         realm.driver.finish_turn(cx, now);
     }
@@ -685,6 +738,36 @@ fn service_output(
 #[cfg(test)]
 mod rx_tests {
     use super::*;
+
+    #[test]
+    fn deferred_secondary_wake_is_settled_once_on_output_or_early_exit() {
+        for output in [false, true] {
+            let mut wake = TurnWake(true);
+            let mut kicks = 0;
+            if output && matches!(wake.output(), TxBatchWake::Settle) {
+                kicks += 1;
+            }
+            let work = Err::<(), _>(anyhow::anyhow!("RX failed"));
+            let error = wake
+                .finish(work, || {
+                    kicks += 1;
+                    Err(io::Error::from_raw_os_error(libc::EIO))
+                })
+                .unwrap_err();
+            assert_eq!(kicks, 1);
+            assert_eq!(error.root_cause().to_string(), "RX failed");
+            assert_eq!(
+                error
+                    .chain()
+                    .any(|e| e.to_string() == "TX wakeup also failed"),
+                !output
+            );
+        }
+        assert!(matches!(
+            TurnWake::default().output(),
+            TxBatchWake::Immediate
+        ));
+    }
 
     #[test]
     fn secondary_rx_keeps_packet_and_batch_failures() {
