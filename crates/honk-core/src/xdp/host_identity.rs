@@ -10,8 +10,15 @@ use aya::{
     programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr, links::FdLink},
 };
 use aya_obj::generated::{
-    BPF_F_NO_PREALLOC, bpf_attach_type::*, bpf_attr, bpf_cmd::BPF_PROG_QUERY,
+    BPF_F_NO_PREALLOC, BPF_F_QUERY_EFFECTIVE,
+    bpf_attach_type::*,
+    bpf_attr,
+    bpf_cmd::{self, *},
+    bpf_link_info,
+    bpf_link_type::BPF_LINK_TYPE_CGROUP,
     bpf_map_type::BPF_MAP_TYPE_SK_STORAGE,
+    bpf_prog_info,
+    bpf_prog_type::*,
 };
 use honk_ebpf_common::host::{HostSkDecision, HostSkIdentity};
 use honk_netstack::{MemoryBudget, MemoryReservation};
@@ -20,7 +27,7 @@ use std::{
     fs::File,
     io::{BufRead as _, BufReader, Read as _},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::fs::MetadataExt as _,
     },
     path::{Path, PathBuf},
@@ -375,11 +382,130 @@ fn attached<'a>(
         .context("Host cgroup query exceeds local program limit")
 }
 
+// SAFETY: T is the zero-initializable kernel info for this pair of ID commands;
+// the callback may read only fields in the requested UAPI prefix.
+unsafe fn visit_bpf_info<T>(
+    next: bpf_cmd,
+    open: bpf_cmd,
+    prefix: usize,
+    mut visit: impl FnMut(&T),
+) -> Option<()> {
+    let mut id = 0;
+    for _ in 0..65_536 {
+        let mut attr: bpf_attr = unsafe { std::mem::zeroed() };
+        attr.__bindgen_anon_6.__bindgen_anon_1.start_id = id;
+        match unsafe { syscall::bpf_syscall(next as _, &mut attr) } {
+            Ok(_) => (),
+            Err(e) if e == libc::ENOENT as libc::c_long => return Some(()),
+            Err(_) => return None,
+        }
+        let next_id = unsafe { attr.__bindgen_anon_6.next_id };
+        if next_id <= id {
+            return None;
+        }
+        id = next_id;
+        let mut attr: bpf_attr = unsafe { std::mem::zeroed() };
+        attr.__bindgen_anon_6.__bindgen_anon_1.start_id = id;
+        let fd = match unsafe { syscall::bpf_syscall(open as _, &mut attr) } {
+            Ok(fd) => unsafe { OwnedFd::from_raw_fd(fd as _) },
+            Err(e) if e == libc::ENOENT as libc::c_long => continue,
+            Err(_) => return None,
+        };
+        let mut info: T = unsafe { std::mem::zeroed() };
+        let mut attr: bpf_attr = unsafe { std::mem::zeroed() };
+        attr.info.bpf_fd = fd.as_raw_fd() as u32;
+        attr.info.info_len = size_of::<T>().try_into().ok()?;
+        attr.info.info = (&raw mut info) as u64;
+        unsafe { syscall::bpf_syscall(BPF_OBJ_GET_INFO_BY_FD as _, &mut attr) }.ok()?;
+        if (unsafe { attr.info.info_len } as usize) < prefix {
+            return None;
+        }
+        visit(&info);
+    }
+    None
+}
+
+fn count_loaded_cgroup_progs() -> Option<[usize; 2]> {
+    let mut counts = [0; 2];
+    unsafe {
+        visit_bpf_info(
+            BPF_PROG_GET_NEXT_ID,
+            BPF_PROG_GET_FD_BY_ID,
+            size_of::<u32>(),
+            |info: &bpf_prog_info| {
+                if info.type_ == BPF_PROG_TYPE_CGROUP_SOCK as u32 {
+                    counts[0] += 1;
+                } else if info.type_ == BPF_PROG_TYPE_CGROUP_SOCK_ADDR as u32 {
+                    counts[1] += 1;
+                }
+            },
+        )?;
+    }
+    Some(counts)
+}
+
+fn count_cgroup_links() -> Option<[usize; HOOKS.len()]> {
+    let mut counts = [0; HOOKS.len()];
+    let prefix =
+        std::mem::offset_of!(bpf_link_info, __bindgen_anon_1.cgroup.attach_type) + size_of::<u32>();
+    unsafe {
+        visit_bpf_info(
+            BPF_LINK_GET_NEXT_ID,
+            BPF_LINK_GET_FD_BY_ID,
+            prefix,
+            |info: &bpf_link_info| {
+                if info.type_ == BPF_LINK_TYPE_CGROUP as u32
+                    && let Some(idx) = HOOKS.iter().position(|(_, kind)| {
+                        *kind as u32 == info.__bindgen_anon_1.cgroup.attach_type
+                    })
+                {
+                    counts[idx] += 1;
+                }
+            },
+        )?;
+    }
+    Some(counts)
+}
+
+fn dying_effective_bound(
+    max_visible: usize,
+    dying: usize,
+    loaded_progs: Option<usize>,
+    cgroup_links: Option<usize>,
+) -> Option<usize> {
+    let local_cap = dying.checked_mul(LOCAL_PROGRAM_LIMIT)?;
+    // Legacy attachments are unique per program per cgroup; links may repeat a program.
+    let added = match (loaded_progs, cgroup_links) {
+        (Some(0), _) => 0,
+        (Some(p), Some(links)) => dying
+            .checked_mul(p.min(LOCAL_PROGRAM_LIMIT))?
+            .checked_add(links)?
+            .min(local_cap),
+        _ => local_cap,
+    };
+    max_visible.checked_add(added)
+}
+
 // Linux recomputes inherited program arrays for each descendant on a root
 // attach. Charge the observed hierarchy and its retiring arrays. Future cgroup
 // creation/removal is initiated and allocated by the external hierarchy owner.
 fn hierarchy_charge(root: &File, budget: &Arc<MemoryBudget>) -> anyhow::Result<MemoryReservation> {
-    use aya_obj::generated::BPF_F_QUERY_EFFECTIVE;
+    hierarchy_charge_with(
+        root,
+        budget,
+        |group, kind| query(group, kind, BPF_F_QUERY_EFFECTIVE, &mut []),
+        count_loaded_cgroup_progs,
+        count_cgroup_links,
+    )
+}
+
+fn hierarchy_charge_with(
+    root: &File,
+    budget: &Arc<MemoryBudget>,
+    effective: impl Fn(&File, u32) -> anyhow::Result<usize>,
+    loaded_progs: impl FnOnce() -> Option<[usize; 2]>,
+    cgroup_links: impl FnOnce() -> Option<[usize; HOOKS.len()]>,
+) -> anyhow::Result<MemoryReservation> {
     let path = PathBuf::from(format!("/proc/thread-self/fd/{}", root.as_raw_fd()));
     let mut stat = String::new();
     const STAT_MAX: usize = 16 * 1024;
@@ -414,9 +540,11 @@ fn hierarchy_charge(root: &File, budget: &Arc<MemoryBudget>) -> anyhow::Result<M
             .checked_mul(4)
     };
     let mut bytes = 0usize;
+    let mut max_visible = [0; HOOKS.len()];
     visit_hierarchy(&path, root.metadata()?.dev(), visible, budget, |group| {
-        for (_, kind) in HOOKS {
-            let programs = query(group, kind as _, BPF_F_QUERY_EFFECTIVE, &mut [])?;
+        for (idx, (_, kind)) in HOOKS.into_iter().enumerate() {
+            let programs = effective(group, kind as u32)?;
+            max_visible[idx] = max_visible[idx].max(programs);
             bytes = charge(programs)
                 .and_then(|v| bytes.checked_add(v))
                 .context("Host cgroup charge overflow")?;
@@ -424,19 +552,21 @@ fn hierarchy_charge(root: &File, budget: &Arc<MemoryBudget>) -> anyhow::Result<M
         Ok(())
     })?;
     if dying != 0 {
-        // Deleted directories cannot be queried. At most 64 local programs
-        // per attach type at each level can enter an effective array.
-        let max_chain = visible
-            .checked_add(dying)
-            .and_then(|n| n.checked_mul(LOCAL_PROGRAM_LIMIT))
-            .context("Host dying cgroup depth overflow")?;
-        let extra = charge(max_chain)
-            .and_then(|v| v.checked_mul(HOOKS.len()))
+        let loaded = loaded_progs();
+        let links = loaded.filter(|p| *p != [0; 2]).and_then(|_| cgroup_links());
+        for (idx, (_, kind)) in HOOKS.into_iter().enumerate() {
+            let slot = usize::from(kind != BPF_CGROUP_INET_SOCK_CREATE);
+            bytes = dying_effective_bound(
+                max_visible[idx],
+                dying,
+                loaded.map(|p| p[slot]),
+                links.map(|l| l[idx]),
+            )
+            .and_then(charge)
             .and_then(|v| v.checked_mul(dying))
+            .and_then(|v| bytes.checked_add(v))
             .context("Host dying cgroup charge overflow")?;
-        bytes = bytes
-            .checked_add(extra)
-            .context("Host cgroup charge overflow")?;
+        }
     }
     budget
         .reserve(bytes)
@@ -568,6 +698,45 @@ fn attach(object: &mut Ebpf, cgroup: &File) -> anyhow::Result<(Vec<FdLink>, u32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dying_cgroups_without_loaded_programs_fit_the_capture_budget() {
+        let tree = tempfile::tempdir().unwrap();
+        for i in 0..68 {
+            std::fs::create_dir(tree.path().join(i.to_string())).unwrap();
+        }
+        std::fs::write(
+            tree.path().join("cgroup.stat"),
+            "nr_descendants 68\nnr_dying_descendants 253\n",
+        )
+        .unwrap();
+        let budget = MemoryBudget::new(crate::control::netstack::CAPTURE_MEMORY);
+        assert_eq!(dying_effective_bound(0, 253, Some(0), None), Some(0));
+        let reservation = hierarchy_charge_with(
+            &File::open(tree.path()).unwrap(),
+            &budget,
+            |_, _| Ok(0),
+            || Some([0; 2]),
+            || panic!("no cgroup program can own a link"),
+        )
+        .expect("69 visible and 253 dying empty cgroups must fit the capture budget");
+        assert_eq!(reservation.bytes(), 824_320);
+    }
+
+    #[test]
+    fn dying_program_bounds_cover_legacy_links_unknown_inventory_and_overflow() {
+        assert_eq!(dying_effective_bound(2, 10, Some(1), Some(0)), Some(12));
+        assert_eq!(dying_effective_bound(2, 10, Some(1), Some(3)), Some(15));
+        assert_eq!(
+            dying_effective_bound(0, 10, Some(100), Some(5000)),
+            Some(640)
+        );
+        assert_eq!(dying_effective_bound(2, 10, None, Some(0)), Some(642));
+        assert_eq!(dying_effective_bound(2, 10, Some(1), None), Some(642));
+        assert_eq!(dying_effective_bound(0, usize::MAX, None, None), None);
+        assert_eq!(dying_effective_bound(0, 1, Some(1), Some(usize::MAX)), None);
+        assert_eq!(dying_effective_bound(usize::MAX, 1, None, None), None);
+    }
 
     #[test]
     fn wide_and_deep_hierarchy_charges_pending_paths_before_allocation() {

@@ -1985,6 +1985,27 @@ def bare_return_gate(fixture, binding, source, *, tx_header=0, native_echo=False
                 nonce_sha256=hashlib.sha256(nonce).hexdigest(), marked_native_nonce_sha256=hashlib.sha256(bypass).hexdigest())
 
 
+def pin_dying_cgroups(owned):
+    origin, = (line[3:] for line in Path('/proc/self/cgroup').read_text().splitlines() if line.startswith('0::'))
+    home = CGROUP / origin.lstrip('/') / 'cgroup.procs'
+    child = CGROUP / 'honk-retiring'
+    for _ in range(80):
+        child.mkdir()
+        try:
+            (child / 'cgroup.procs').write_text('0')
+            try:
+                # The socket keeps its creation cgroup alive after migration and rmdir.
+                owned.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            finally:
+                home.write_text('0')
+        finally:
+            child.rmdir()
+
+
+def dying_cgroup_count():
+    return int(dict(line.split() for line in (CGROUP / 'cgroup.stat').read_text().splitlines())['nr_dying_descendants'])
+
+
 def ppp_host_egress(fixture):
     assert not fixture.mixed and fixture.process.returncode == 0
     wg.command('modprobe', 'ppp_generic')
@@ -2000,7 +2021,13 @@ def ppp_host_egress(fixture):
             offset = wg.log_cursor(fixture.log) if generation else 0
             with ppp_unit(node, sources) as row:
                 if not generation:
-                    fixture.start()
+                    with contextlib.ExitStack() as pins:
+                        pin_dying_cgroups(pins)
+                        row['dying_before_start'] = dying_cgroup_count()
+                        assert row['dying_before_start'] >= 80
+                        fixture.start()
+                        row['dying_after_ready'] = dying_cgroup_count()
+                        assert row['dying_after_ready'] >= 80
                     sibling = fixture.binding(1)
                     persistent = tcp_at(owned, 'dut', (UPLINK[0], 0), (tun.TARGETS[4][1], PROXY))
                     assert tun.exact(persistent, len(tun.BANNER)) == tun.BANNER
