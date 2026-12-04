@@ -76,3 +76,4 @@ Added
 - Relay authenticated Shadowsocks downlink slices directly to plain standalone TUN and legacy TC clients without a second relay download buffer.
 - Support point-to-point PPP interfaces such as `pppoe0` for XDP Host egress, including rebinding after redial.
 - Support RAWIP and fixed point-to-point IPIP, IPv6 tunnel, SIT and IPv4 GRE interfaces for XDP Host egress; tunnel endpoint or carrier changes retire the old binding.
+- Preserve the full RAWIP record limit for verified Ethernet headers, reject unverified or overlapping Host carriers, and finish pending control requests on packet startup failure without reporting success.

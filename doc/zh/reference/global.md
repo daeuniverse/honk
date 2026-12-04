@@ -553,6 +553,8 @@ datapath {
 
 `ARPHRD_RAWIP` 接受缺失、空或 6 字节的链路地址。发送时逐包核验：只接收裸 IP 或带 14 字节以太网头的 IP；回注始终使用裸 IP。底层承载口（包括设备未报告的承载口）不得与捕获树重叠。点对点 `ipip`、`ip6tnl`、`sit` 和 IPv4 `gre` 要求固定单播端点，并显式指定同一网络命名空间内不重叠的承载口。不接受 `ip6gre`、多点或元数据 GRE、GRE tap/ERSPAN、自动 SIT、`vti`/`vti6`/`bareudp`。这些规则不扩大 `l3_lan` 的准入范围。
 
+固定隧道不支持 FOU/GUE。承载口不能是回环口、无法核验的设备（包括私有 TUN）或另一个已配置的 Host 接口；同级 VLAN 可以共用未被捕获的底层接口。
+
 `pppoe0` 等 PPP 出口必须为 `ARPHRD_PPP`、kind `ppp`，带 `POINTOPOINT` 而不带 `BROADCAST`，无硬件地址或独立父接口，MTU 为 1280–65535，且不启用 BIG TCP。RTNL 不暴露 PPP 通道的承载设备：不得将底层物理口、其 VLAN 或主接口同时纳入物理或辅助捕获。删除重建接口，或改变 ifindex、管理状态、MTU，会触发重绑；仅更换 IP 地址不会重绑。已有 TCP 连接不迁移到新绑定。
 
 已证明的 Direct 保留原 socket，Endpoint 流固定在原出口，回复从该出口注入 Linux。进程名称来自 socket，不能证明每次 `sendmsg` 的调用者。honk 自发 socket、管理和 DNS 监听必须使用有效 bypass mark。容量与延迟包见 [Host 来源托管](../design/datapath.md#host-来源托管)。`backend: tun` 的 `host_facts` 契约独立。

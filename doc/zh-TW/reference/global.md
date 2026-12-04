@@ -490,13 +490,6 @@ IP6GRE 如果只有單播 remote、沒有明確的 local 位址，可能不帶 `
 
 `preconnect_node_count`、`udp_warm_node_count` 和 `max_concurrent_dials` 取非負整數，例如 `4`；`preconnect_node_count` 還接受不區分大小寫的 `auto`。其他值會以 `invalid-config-value` 拒絕設定。這三個欄位與代理群組的互動見[群組設計](../design/groups.md)。
 
-## 相關文件
-
-- [設定指南](../configuration.md)
-- [節點參考](./nodes.md)
-- [群組參考](./groups.md)
-- [群組設計](../design/groups.md)
-
 ## XDP 端點與舊路由器設定
 
 XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 TC。舊的 `direct: core`、`firewall` 及 `nat` 會被拒絕，不會自動改用端點或忽略安全規則。重新匯入舊版產生的結構化設定前，請移除空的 `nat` 和 `firewall: null`。詳見[遷移說明](../../migration/zh/xdp-core.md)。
@@ -510,3 +503,12 @@ XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 
 ### XDP Host 的 RAWIP 與固定隧道出口
 
 `ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。MTU 必須為 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大 `l3_lan` 的准入範圍。
+
+固定隧道不支援 FOU/GUE。承載介面不得是迴路介面、無法驗證的裝置（包含私有 TUN）或另一個已設定的 Host 介面；同層 VLAN 可以共用未受擷取的底層介面。
+
+## 相關文件
+
+- [設定指南](../configuration.md)
+- [節點參考](./nodes.md)
+- [群組參考](./groups.md)
+- [群組設計](../design/groups.md)
