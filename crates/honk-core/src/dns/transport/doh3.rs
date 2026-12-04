@@ -3,84 +3,57 @@
 //! One long-lived QUIC connection with ALPN `h3`, carrying POST requests of
 //! `application/dns-message` to the configured path (default `/dns-query`).
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
-
-use bytes::{Buf, Bytes};
-use h3::client::SendRequest;
-use h3_quinn::Connection as H3QuinnConnection;
-use quinn::ClientConfig;
-use tokio::sync::Mutex;
-use tracing::debug;
-
 use super::framing::force_dns_id_zero;
 use super::lifecycle::{LifecycleSlot, SessionFailure, SessionObservation};
-use super::owned_task::OwnedTask;
-use super::quic::{QuicEndpoint, with_packet_cause};
-use super::{DialContext, RouteExchange};
+use super::quic::with_packet_cause;
 use super::{
-    DnsMessageBody, SharedQuicEndpoint, build_doh_request, check_doh_status, dns_quic_config,
-    doh_content_length, finish_doh_response, quic_connect_endpoint,
+    DialContext, RouteExchange, build_doh_request, check_doh_status, dns_drivers,
+    finish_doh_response, quic_connect_endpoint,
 };
-
-type H3Sender = SendRequest<h3_quinn::OpenStreams, Bytes>;
+use bytes::Bytes;
+use honk_outbound::quic::{H3Client, H3Error, H3Header, QuicClientConfig, QuicConnection};
+use std::sync::Arc;
+use std::time::Duration;
 
 struct H3Session {
-    sender: Mutex<Option<H3Sender>>,
-    connection: quinn::Connection,
-    endpoint: QuicEndpoint,
+    sender: H3Client,
+    connection: QuicConnection,
     _metrics: honk_outbound::quic::QuicConnectionMonitor,
-    driver: OwnedTask,
 }
-
 impl H3Session {
     async fn close(self: Arc<Self>, timeout: Duration) {
-        self.sender.lock().await.take();
-        self.connection.close(0_u32.into(), b"shutdown");
-        self.driver.shutdown(timeout).await;
-        self.endpoint.close(timeout).await;
+        self.connection.shutdown(timeout).await;
     }
-}
-
-async fn close_failed_connection(connection: &quinn::Connection, endpoint: &QuicEndpoint) {
-    connection.close(0_u32.into(), b"DoH3 setup failed");
-    endpoint.close(Duration::ZERO).await;
 }
 
 /// DoH3 client for one upstream.
 pub struct Doh3Client {
     dial: DialContext,
-    quic_config: ClientConfig,
-    quic_ep: SharedQuicEndpoint,
+    quic_config: Arc<QuicClientConfig>,
+    quic_ep: Arc<honk_outbound::runtime::TaskOwner>,
     session: LifecycleSlot<H3Session>,
-    active_tasks: Arc<AtomicUsize>,
 }
 
 impl Doh3Client {
     pub async fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
-        Self::new_tracked(dial, Arc::new(AtomicUsize::new(0))).await
-    }
-
-    pub(crate) async fn new_tracked(
-        dial: DialContext,
-        active_tasks: Arc<AtomicUsize>,
-    ) -> anyhow::Result<Arc<Self>> {
-        let quic_config = dns_quic_config(&[b"h3"]).await?;
-        Ok(Self::with_quic_config(dial, quic_config, active_tasks))
+        let config = QuicClientConfig::for_dns(
+            &dial.endpoint.host,
+            dial.endpoint.port,
+            &dial.endpoint.sni,
+            true,
+        )?;
+        Ok(Self::with_quic_config(dial, config))
     }
 
     pub(super) fn with_quic_config(
         dial: DialContext,
-        quic_config: ClientConfig,
-        active_tasks: Arc<AtomicUsize>,
+        quic_config: Arc<QuicClientConfig>,
     ) -> Arc<Self> {
         Arc::new(Self {
             dial,
             quic_config,
-            quic_ep: SharedQuicEndpoint::new(),
+            quic_ep: dns_drivers(),
             session: LifecycleSlot::new(),
-            active_tasks,
         })
     }
 
@@ -121,7 +94,7 @@ impl Doh3Client {
         raw_query: &[u8],
         reporter: Option<&honk_outbound::group::ScoreReporter>,
     ) -> anyhow::Result<Vec<u8>> {
-        let (session, mut sender) = self.get_sender().await?;
+        let session = self.get_sender().await?;
         if let Some(reporter) = reporter {
             reporter.setup_succeeded();
         }
@@ -131,41 +104,34 @@ impl Doh3Client {
             let orig_id = force_dns_id_zero(&mut wire);
 
             let request = build_doh_request(&self.dial.endpoint, None, "DoH3")?;
-            let mut stream = sender.send_request(request).await.map_err(|error| {
-                with_packet_cause(session.endpoint.packet(), error.into())
-                    .context("DoH3 send_request")
-            })?;
-
-            stream.send_data(Bytes::from(wire)).await.map_err(|error| {
-                with_packet_cause(session.endpoint.packet(), error.into()).context("DoH3 send_data")
-            })?;
-            stream.finish().await.map_err(|error| {
-                with_packet_cause(session.endpoint.packet(), error.into()).context("DoH3 finish")
-            })?;
-            if let Some(reporter) = reporter {
-                reporter.tx(raw_query.len() as u64);
-            }
-
-            let response = stream.recv_response().await.map_err(|error| {
-                with_packet_cause(session.endpoint.packet(), error.into())
-                    .context("DoH3 recv_response")
-            })?;
-
-            check_doh_status("DoH3", response.status())?;
-            let content_length = doh_content_length("DoH3", response.headers())?;
-            let mut buf = DnsMessageBody::new("DoH3", content_length)?;
-            while let Some(mut bytes) = stream.recv_data().await.map_err(|error| {
-                with_packet_cause(session.endpoint.packet(), error.into()).context("DoH3 recv_data")
-            })? {
-                while bytes.has_remaining() {
-                    let chunk = bytes.chunk();
-                    let len = chunk.len();
-                    buf.push(chunk)?;
-                    bytes.advance(len);
-                }
-            }
-
-            let response = finish_doh_response("DoH3", buf.into_bytes(), orig_id)?;
+            let uri = request.uri();
+            let headers = [
+                H3Header::new(b":method", b"POST"),
+                H3Header::new(b":scheme", b"https"),
+                H3Header::new(b":authority", uri.authority().unwrap().as_str().as_bytes()),
+                H3Header::new(b":path", uri.path_and_query().unwrap().as_str().as_bytes()),
+                H3Header::new(b"content-type", b"application/dns-message"),
+                H3Header::new(b"accept", b"application/dns-message"),
+            ];
+            let result = session
+                .sender
+                .send_request_observed(
+                    &headers,
+                    Bytes::from(wire),
+                    super::body::MAX_DNS_MESSAGE_SIZE,
+                    || {
+                        if let Some(r) = reporter {
+                            r.tx(raw_query.len() as u64);
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| match e {
+                    H3Error::BodyLimit(size) => super::body::DnsMessageTooLarge::doh3(size).into(),
+                    other => with_packet_cause(other.into()),
+                })?;
+            check_doh_status("DoH3", http::StatusCode::from_u16(result.status)?)?;
+            let response = finish_doh_response("DoH3", result.body, orig_id)?;
             if let Some(reporter) = reporter
                 && super::is_valid_response(raw_query, &response)
             {
@@ -186,38 +152,34 @@ impl Doh3Client {
 
     /// A sender on a live QUIC connection; one that closed between queries
     /// is rebuilt before the query goes out rather than failing it.
-    async fn get_sender(&self) -> anyhow::Result<(Arc<H3Session>, H3Sender)> {
+    async fn get_sender(&self) -> anyhow::Result<Arc<H3Session>> {
         let observation = SessionObservation::start();
         let result = async {
             for attempt in 0..2 {
                 let (session, reused) = self.session.acquire(|| self.handshake()).await?;
-                match session.connection.close_reason() {
-                    None => {
-                        let sender = session.sender.lock().await.clone().ok_or_else(|| {
-                            SessionFailure::new(
-                                Arc::clone(&session),
-                                anyhow::anyhow!("DoH3 session is closing"),
-                            )
-                        })?;
-                        if reused {
-                            super::lifecycle::attached();
-                        }
-                        return Ok((session, sender));
+                if let Some(reason) = session
+                    .connection
+                    .close_reason()
+                    .map(H3Error::Connection)
+                    .or_else(|| session.sender.is_draining().then_some(H3Error::GoAway))
+                {
+                    if attempt == 1 {
+                        return Err(
+                            SessionFailure::new(session, with_packet_cause(reason.into())).into(),
+                        );
                     }
-                    Some(reason) if attempt == 0 => {
-                        observation.record(honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionReadyFailed);
-                        observation.record(honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionRetryStarted);
-                        debug!(error = %reason, transport = "doh3", "DoH3 connection is closed; rebuilding");
-                        self.retire_session(&session).await;
+                    use honk_outbound::runtime::flow_observation::SessionEvent;
+                    observation.record(SessionEvent::DnsSessionReadyFailed);
+                    observation.record(SessionEvent::DnsSessionRetryStarted);
+                    self.retire_session(&session).await;
+                } else {
+                    if reused {
+                        super::lifecycle::attached();
                     }
-                    Some(reason) => {
-                        let error = with_packet_cause(session.endpoint.packet(), reason.into())
-                            .context("DoH3 connection closed");
-                        return Err(SessionFailure::new(session, error).into());
-                    }
+                    return Ok(session);
                 }
             }
-            unreachable!("the loop returns or fails on its second pass")
+            unreachable!()
         }
         .await;
         observation.finish(
@@ -225,54 +187,27 @@ impl Doh3Client {
             honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionReadySucceeded,
         )
     }
-
     async fn handshake(&self) -> anyhow::Result<H3Session> {
-        let deadline = tokio::time::Instant::now() + self.dial.dial_timeout;
-        let (conn, endpoint) = quic_connect_endpoint(
+        let conn = quic_connect_endpoint(
             &self.dial,
             &self.quic_ep,
             &self.quic_config,
             &self.dial.endpoint,
-            deadline,
+            tokio::time::Instant::now() + self.dial.dial_timeout,
             "DoH3 QUIC",
         )
         .await?;
-        let quinn_conn = H3QuinnConnection::new(conn.clone());
-        let h3 = tokio::time::timeout_at(deadline, h3::client::new(quinn_conn)).await;
-        let (mut driver, sender) = match h3 {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
-                let error = with_packet_cause(endpoint.packet(), error.into())
-                    .context("DoH3 h3::client::new");
-                close_failed_connection(&conn, &endpoint).await;
-                return Err(error);
-            }
-            Err(_) => {
-                close_failed_connection(&conn, &endpoint).await;
-                return Err(anyhow::anyhow!(
-                    "DoH3 dial timed out after {:?}",
-                    self.dial.dial_timeout
-                ));
+        let sender = match H3Client::new(conn.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                conn.shutdown(Duration::ZERO).await;
+                return Err(with_packet_cause(e.into()));
             }
         };
-
-        let driver = OwnedTask::spawn(
-            async move {
-                let error = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
-                debug!(
-                    error = %error,
-                    transport = "doh3",
-                    "dns transport driver stopped"
-                );
-            },
-            Arc::clone(&self.active_tasks),
-        );
         Ok(H3Session {
-            sender: Mutex::new(Some(sender)),
-            connection: conn.clone(),
-            endpoint,
+            sender,
             _metrics: honk_outbound::quic::monitor_quic_connection(&conn),
-            driver,
+            connection: conn,
         })
     }
 
@@ -285,12 +220,12 @@ impl Doh3Client {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.session.is_inactive(|session| {
-            session.connection.close_reason().is_some() || session.driver.is_finished()
+            session.connection.close_reason().is_some() || session.sender.is_draining()
         })
     }
 
     pub(crate) fn tasks_failed(&self) -> bool {
-        self.quic_ep.tasks_failed()
+        self.quic_ep.has_failed()
     }
 
     pub(crate) async fn close(&self) {
@@ -304,15 +239,11 @@ impl Doh3Client {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{
-        DnsMessageBody, DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE, exchange_with_retry,
-        is_valid_response,
-    };
-    use super::{Doh3Client, LifecycleSlot, OwnedTask, SharedQuicEndpoint};
-    use bytes::{Buf, Bytes};
+    use super::super::doh_message::DeterministicResponse;
+    use super::super::{DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE, is_valid_response};
+    use super::{Doh3Client, H3Error};
     use honk_config::types::DnsProtocol;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     use crate::dns::forwarder::build_dns_query;
@@ -332,19 +263,16 @@ pub(super) mod tests {
                 let mut queries = Vec::new();
                 for (status, body) in [(503, Vec::new()), (200, answer)] {
                     let connection = endpoint.accept().await.unwrap().await.unwrap();
-                    let mut h3 = h3::server::builder()
-                        .build(h3_quinn::Connection::new(connection.clone()))
-                        .await
-                        .unwrap();
+                    let mut h3 =
+                        honk_outbound::quic::testutil::H3Server::new(connection.clone()).unwrap();
                     queries.push(respond_h3(&mut h3, status, body).await);
                     connection.closed().await;
                 }
                 queries
             });
             let budget = super::super::DnsSocketBudget::new(1);
-            let active_tasks = Arc::new(AtomicUsize::new(0));
-            let client = Arc::new(Doh3Client {
-                dial: super::DialContext {
+            let client = Doh3Client::with_quic_config(
+                super::DialContext {
                     endpoint: crate::dns::endpoint::DnsEndpoint::parse(
                         &format!("{address}/dns-query"),
                         DnsProtocol::H3,
@@ -356,11 +284,8 @@ pub(super) mod tests {
                     socket_budget: budget.clone(),
                     proxy: None,
                 },
-                quic_config: insecure_quic_config(b"h3").await,
-                quic_ep: SharedQuicEndpoint::new(),
-                session: LifecycleSlot::new(),
-                active_tasks: Arc::clone(&active_tasks),
-            });
+                insecure_quic_config(b"h3").await,
+            );
 
             let response = client.exchange(&query, None).await.unwrap();
             assert!(is_valid_response(&query, &response));
@@ -368,7 +293,6 @@ pub(super) mod tests {
             assert_eq!(client.session.init_count(), 2);
             assert_eq!(budget.available_sockets(), 0);
             client.close().await;
-            assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
             let queries = server.await.unwrap();
             let mut wire_query = query;
             wire_query[..2].fill(0);
@@ -384,36 +308,6 @@ pub(super) mod tests {
         .expect("one-credit DoH3 retry must release the retired socket before admission");
     }
 
-    #[test]
-    fn h3_body_rejects_hostile_multichunk_response_before_append() {
-        // Given
-        let mut body = DnsMessageBody::new("DoH3", None).expect("body");
-        body.push(&vec![0; 40_000]).expect("first chunk");
-
-        // When
-        let error = body
-            .push(&vec![0; 30_000])
-            .expect_err("oversized second chunk");
-
-        // Then
-        assert_eq!(body.len(), 40_000);
-        assert!(error.downcast_ref::<DnsMessageTooLarge>().is_some());
-    }
-
-    #[test]
-    fn h3_body_accepts_exact_protocol_boundary() {
-        // Given
-        let mut body =
-            DnsMessageBody::new("DoH3", Some(MAX_DNS_MESSAGE_SIZE)).expect("bounded body");
-
-        // When
-        body.push(&vec![0; MAX_DNS_MESSAGE_SIZE])
-            .expect("exact boundary");
-
-        // Then
-        assert_eq!(body.len(), MAX_DNS_MESSAGE_SIZE);
-    }
-
     #[tokio::test]
     async fn proxied_doh3_reuses_and_closes_packet_endpoint() {
         let (endpoint, address) = quic_server_endpoint(b"h3");
@@ -422,12 +316,16 @@ pub(super) mod tests {
         answer[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
         let server = tokio::spawn(async move {
             let connection = endpoint.accept().await.unwrap().await.unwrap();
-            let mut h3 = h3::server::builder()
-                .build(h3_quinn::Connection::new(connection.clone()))
-                .await
-                .unwrap();
-            for (status, body) in [(400, Vec::new()), (200, vec![0; 3]), (200, answer)] {
-                respond_h3(&mut h3, status, body).await;
+            let mut h3 = honk_outbound::quic::testutil::H3Server::new(connection.clone()).unwrap();
+            let oversized = vec![b'x'; MAX_DNS_MESSAGE_SIZE + 1];
+            for (status, body) in [
+                (400, oversized.as_slice()),
+                (200, &[0; 3]),
+                (200, oversized.as_slice()),
+                (200, answer.as_slice()),
+            ] {
+                let (id, _) = h3.request().await.unwrap();
+                h3.respond_streamed(id, status, body).await.unwrap();
             }
             connection.closed().await;
         });
@@ -442,24 +340,28 @@ pub(super) mod tests {
             active,
             runtime_dials,
         } = proxied_quic_fixture(endpoint);
-        let active_tasks = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(Doh3Client {
-            dial,
-            quic_config: insecure_quic_config(b"h3").await,
-            quic_ep: SharedQuicEndpoint::new(),
-            session: LifecycleSlot::new(),
-            active_tasks: Arc::clone(&active_tasks),
-        });
+        let client = Doh3Client::with_quic_config(dial, insecure_quic_config(b"h3").await);
         let query = build_dns_query("example.com", 1);
 
-        for _ in 0..2 {
-            let error = client.exchange(&query, None).await.unwrap_err();
-            assert!(
-                error
-                    .chain()
-                    .any(|cause| cause.is::<super::super::doh_message::DeterministicResponse>())
-            );
-        }
+        let error = client.exchange(&query, None).await.unwrap_err();
+        let status = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<DeterministicResponse>())
+            .expect("400 must remain a typed HTTP status despite its large body");
+        assert_eq!(
+            status.reason,
+            format!("HTTP status {}", http::StatusCode::BAD_REQUEST)
+        );
+
+        let error = client.exchange(&query, None).await.unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<DeterministicResponse>())
+        );
+
+        let error = client.exchange(&query, None).await.unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<DnsMessageTooLarge>()));
         let response = client.exchange(&query, None).await.unwrap();
         assert!(is_valid_response(&query, &response));
         assert_eq!(&response[..2], &query[..2]);
@@ -468,7 +370,6 @@ pub(super) mod tests {
 
         client.close().await;
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -476,63 +377,44 @@ pub(super) mod tests {
     }
 
     pub(in crate::dns::transport) async fn respond_h3(
-        h3: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
+        h3: &mut honk_outbound::quic::testutil::H3Server,
         status: u16,
         body: Vec<u8>,
     ) -> Vec<u8> {
-        let resolver = h3.accept().await.unwrap().unwrap();
-        let (_request, mut stream) = resolver.resolve_request().await.unwrap();
-        let mut query = Vec::new();
-        while let Some(mut data) = stream.recv_data().await.unwrap() {
-            query.extend_from_slice(&data.copy_to_bytes(data.remaining()));
-        }
-        stream
-            .send_response(http::Response::builder().status(status).body(()).unwrap())
-            .await
-            .unwrap();
-        if !body.is_empty() {
-            stream.send_data(Bytes::from(body)).await.unwrap();
-        }
-        stream.finish().await.unwrap();
+        let (id, query) = h3.request().await.unwrap();
+        h3.respond(id, status, &body).unwrap();
         query
     }
 
     #[tokio::test]
     async fn final_attempt_goaway_does_not_block_later_query() {
         let (endpoint, address) = quic_server_endpoint(b"h3");
-        let (goaway_sent, goaway_received) = tokio::sync::oneshot::channel();
         let mut answer = build_dns_query("example.com", 1);
         answer[..2].fill(0);
         answer[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
         let server = tokio::spawn(async move {
-            let first = endpoint.accept().await.unwrap().await.unwrap();
-            let first_peer = tokio::spawn(async move {
-                let mut h3 = h3::server::builder()
-                    .build(h3_quinn::Connection::new(first.clone()))
-                    .await
-                    .unwrap();
-                let query = respond_h3(&mut h3, 503, Vec::new()).await;
+            let first_query = {
+                let first = endpoint.accept().await.unwrap().await.unwrap();
+                let mut h3 = honk_outbound::quic::testutil::H3Server::new(first.clone()).unwrap();
+                let (id, query) = h3.request().await.unwrap();
+                let body = vec![b'x'; MAX_DNS_MESSAGE_SIZE + 1];
+                h3.respond_streamed(id, 503, &body).await.unwrap();
                 first.closed().await;
                 query
-            });
+            };
 
             let draining = endpoint.accept().await.unwrap().await.unwrap();
-            let mut h3 = h3::server::builder()
-                .build::<_, Bytes>(h3_quinn::Connection::new(draining.clone()))
-                .await
-                .unwrap();
-            h3.shutdown(0).await.unwrap();
-            goaway_sent.send(()).unwrap();
+            let mut h3 = honk_outbound::quic::testutil::H3Server::new(draining.clone()).unwrap();
+            assert_eq!(h3.request_stream().await.unwrap(), 0);
+            h3.goaway(0).unwrap();
 
             let recovered = endpoint.accept().await.unwrap().await.unwrap();
-            let mut recovered_h3 = h3::server::builder()
-                .build(h3_quinn::Connection::new(recovered.clone()))
-                .await
-                .unwrap();
+            let mut recovered_h3 =
+                honk_outbound::quic::testutil::H3Server::new(recovered.clone()).unwrap();
             let recovered_query = respond_h3(&mut recovered_h3, 200, answer).await;
             recovered.closed().await;
             draining.closed().await;
-            (first_peer.await.unwrap(), recovered_query)
+            (first_query, recovered_query)
         });
 
         let endpoint = crate::dns::endpoint::DnsEndpoint::parse(
@@ -546,83 +428,24 @@ pub(super) mod tests {
             active,
             runtime_dials,
         } = proxied_quic_fixture(endpoint);
-        let active_tasks = Arc::new(AtomicUsize::new(0));
-        let client = Arc::new(Doh3Client {
-            dial,
-            quic_config: insecure_quic_config(b"h3").await,
-            quic_ep: SharedQuicEndpoint::new(),
-            session: LifecycleSlot::new(),
-            active_tasks: Arc::clone(&active_tasks),
-        });
-        client.session.acquire(|| client.handshake()).await.unwrap();
-        let mut final_session = client.handshake().await.unwrap();
-        goaway_received.await.unwrap();
-
-        // Wait for the real H3 driver to consume GOAWAY, without sending a DNS body.
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let mut sender = final_session.sender.lock().await.clone().unwrap();
-            loop {
-                let request =
-                    super::build_doh_request(&client.dial.endpoint, None, "DoH3").unwrap();
-                match sender.send_request(request).await {
-                    Err(h3::error::StreamError::RemoteClosing) => break,
-                    Err(error) => panic!("unexpected H3 setup error: {error}"),
-                    Ok(stream) => drop(stream),
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("peer GOAWAY reached the client");
-
-        // Hold completion of the real driver's teardown beyond the final query deadline.
-        let (release_driver, driver_released) = tokio::sync::oneshot::channel();
-        let (driver_started, driver_running) = tokio::sync::oneshot::channel();
-        let connection = final_session.connection.clone();
-        let driver = final_session.driver;
-        final_session.driver = OwnedTask::spawn(
-            async move {
-                driver_started.send(()).unwrap();
-                connection.closed().await;
-                driver.shutdown(Duration::ZERO).await;
-                let _ = driver_released.await;
-            },
-            Arc::clone(&active_tasks),
-        );
-        driver_running.await.unwrap();
-
+        let client = Doh3Client::with_quic_config(dial, insecure_quic_config(b"h3").await);
         let query = build_dns_query("example.com", 1);
-        let attempts = AtomicUsize::new(0);
-        // The production retry boundary owns reset; only session publication is gated here.
-        exchange_with_retry(
-            "DoH3",
-            &query,
-            |_| async {
-                if attempts.fetch_add(1, Ordering::SeqCst) == 1 {
-                    tokio::time::pause();
-                }
-                client.exchange_once(&query, None).await
-            },
-            |error| {
-                let session = super::SessionFailure::<super::H3Session>::session(error).unwrap();
-                let client = &client;
-                async move {
-                    client.retire_session(&session).await;
-                    client
-                        .session
-                        .acquire(|| async { Ok(final_session) })
-                        .await
-                        .unwrap();
-                }
-            },
-            None,
-        )
-        .await
-        .expect_err("503 followed by GOAWAY exhausts the two query attempts");
-        tokio::time::resume();
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        let _ = release_driver.send(());
-
+        let error = tokio::time::timeout(Duration::from_secs(5), client.exchange(&query, None))
+            .await
+            .expect("the query's two attempts must finish")
+            .unwrap_err();
+        assert!(
+            error
+                .chain()
+                .any(|cause| matches!(cause.downcast_ref::<H3Error>(), Some(H3Error::GoAway))),
+            "{error:#}"
+        );
+        assert!(
+            error.to_string().contains("(first: DoH3 HTTP status 503"),
+            "{error:#}"
+        );
+        assert_eq!(runtime_dials.load(Ordering::SeqCst), 2);
+        assert!(client.is_empty());
         let response = tokio::time::timeout(Duration::from_secs(2), client.exchange(&query, None))
             .await
             .expect("a later query must not wait on an abandoned close")
@@ -633,7 +456,6 @@ pub(super) mod tests {
 
         client.close().await;
         assert_eq!(active.load(Ordering::SeqCst), 0);
-        assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
         let (first_query, recovered_query) = tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -642,5 +464,107 @@ pub(super) mod tests {
         wire_query[..2].fill(0);
         assert_eq!(first_query, wire_query);
         assert_eq!(recovered_query, wire_query);
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use crate::dns::{
+        endpoint::DnsEndpoint,
+        forwarder::build_dns_query,
+        transport::tests_proto::{insecure_quic_config, quic_server_endpoint},
+    };
+    #[tokio::test]
+    async fn dns_timeout_stops_only_the_request_with_h3_request_cancelled() {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (ep, address) = quic_server_endpoint(b"h3");
+            let (seen, received) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let c = ep.accept().await.unwrap().await.unwrap();
+                assert!(c.max_datagram_size().is_none());
+                let mut h = honk_outbound::quic::testutil::H3Server::new(c.clone()).unwrap();
+                let id = h.request_stream().await.unwrap();
+                seen.send(()).unwrap();
+                let code = h.stopped(id).await.unwrap();
+                assert!(c.close_reason().is_none());
+                code
+            });
+            let client = Doh3Client::with_quic_config(
+                DialContext {
+                    endpoint: DnsEndpoint::parse(
+                        &address.to_string(),
+                        honk_config::types::DnsProtocol::H3,
+                        Some("localhost"),
+                    )
+                    .unwrap(),
+                    query_timeout: Duration::from_millis(100),
+                    dial_timeout: Duration::from_secs(2),
+                    socket_budget: Default::default(),
+                    proxy: None,
+                },
+                insecure_quic_config(b"h3").await,
+            );
+            let query = build_dns_query("timeout.example", 1);
+            let ((), result) = tokio::join!(
+                async { received.await.unwrap() },
+                client.exchange_once(&query, None)
+            );
+            assert!(result.unwrap_err().to_string().contains("timed out"));
+            assert_eq!(peer.await.unwrap(), 0x10c);
+            client.close().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn received_goaway_replaces_the_cached_sender_before_next_query() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (ep, address) = quic_server_endpoint(b"h3");
+            let (go, signal) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let first = ep.accept().await.unwrap().await.unwrap();
+                let mut h = honk_outbound::quic::testutil::H3Server::new(first.clone()).unwrap();
+                h.goaway(0).unwrap();
+                go.send(()).unwrap();
+                let next = ep.accept().await.unwrap().await.unwrap();
+                let mut h = honk_outbound::quic::testutil::H3Server::new(next.clone()).unwrap();
+                let (id, mut wire) = h.request().await.unwrap();
+                assert_eq!(&wire[..2], &[0, 0]);
+                wire[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                h.respond(id, 200, &wire).unwrap();
+                next.closed().await;
+            });
+            let client = Doh3Client::with_quic_config(
+                DialContext {
+                    endpoint: DnsEndpoint::parse(
+                        &address.to_string(),
+                        honk_config::types::DnsProtocol::H3,
+                        Some("localhost"),
+                    )
+                    .unwrap(),
+                    query_timeout: Duration::from_secs(1),
+                    dial_timeout: Duration::from_secs(2),
+                    socket_budget: super::super::DnsSocketBudget::new(1),
+                    proxy: None,
+                },
+                insecure_quic_config(b"h3").await,
+            );
+            let (first, _) = client.session.acquire(|| client.handshake()).await.unwrap();
+            signal.await.unwrap();
+            while !first.sender.is_draining() {
+                tokio::task::yield_now().await;
+            }
+            assert!(first.connection.close_reason().is_none());
+            let query = build_dns_query("goaway.example", 1);
+            let answer = client.exchange_once(&query, None).await.unwrap();
+            assert!(super::super::is_valid_response(&query, &answer));
+            assert_eq!(client.session.init_count(), 2);
+            client.close().await;
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

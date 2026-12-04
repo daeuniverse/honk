@@ -208,7 +208,7 @@ An exhausted [compiled-routing publication counter](../design/routing.md#synchro
 | `HONK_POOL_DISABLE` | Omitted; unset | Bypass the ready-stream and bare-TCP pools. See [`HONK_POOL_DISABLE`](#honk_pool_disable). |
 | `HONK_UDP_IO_BACKEND` | `auto` | Private Direct UDP: `auto` tries `io_uring` on native Linux XDP workers, otherwise epoll. `epoll` skips ring setup. An explicit `io_uring` request that fails at startup warns and uses epoll; in-flight requests never migrate. TUN stays on epoll. |
 | `HONK_QUIC_GSO` | Omitted; unset | Force UDP GSO on or off for QUIC outbounds. See [`HONK_QUIC_GSO`](#honk_quic_gso). |
-| `HONK_QUIC_BBR` | Omitted; `v3` | Select the BBR implementation behind `congestion_control: bbr`. See [`HONK_QUIC_BBR`](#honk_quic_bbr). |
+| `HONK_QUIC_BBR` | Omitted | Legacy BBR v1 request; see [`HONK_QUIC_BBR`](#honk_quic_bbr). |
 | `TOKIO_WORKER_THREADS` | Omitted; core count | Tokio worker count for `honk-core`. See [`TOKIO_WORKER_THREADS`](#tokio_worker_threads). |
 | `HONK_VMLINUX_BTF` | Omitted; `/sys/kernel/btf/vmlinux`, then `/usr/lib/debug/boot/vmlinux` | Raw kernel BTF override for process-name routing and native UDP receive tracing. See [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf). |
 | `DAE_LOCATION_ASSET` | Omitted; unset | Directory that `honk-core` and `honk-tool` check first for `geoip.dat` and `geosite.dat`. |
@@ -237,9 +237,9 @@ The value is cached on first use. `1` and case-insensitive `true` enable it.
 HONK_QUIC_GSO=1 honk-core
 ```
 
-`1` or case-insensitive `true` forces UDP GSO on. Any other value, empty included, forces it off. The value is cached on first use.
+`1` or case-insensitive `true` requests GSO on regular sockets; any other value disables it. The override is cached on first use. Hysteria2 obfuscation and port hopping always disable GSO.
 
-Without an override, the conservative 1252-byte MTU keeps GSO off. An explicit larger `mtu` enables batches capped at 16 segments.
+Without an override, the default `max_udp_payload_size` of 1252 bytes keeps GSO off; a larger `mtu` enables batches of up to 16 segments. If a GSO send returns `EMSGSIZE`, the driver disables GSO for that connection and sends the remaining datagrams without segmentation.
 
 ### HONK_QUIC_BBR
 
@@ -247,11 +247,7 @@ Without an override, the conservative 1252-byte MTU keeps GSO off. An explicit l
 HONK_QUIC_BBR=v1 honk-core
 ```
 
-Selects the controller behind the `bbr` congestion setting: TUIC `congestion_control: bbr`, Juicity, and Hysteria2 without an upload rate.
-
-`v3` is BBRv3. `v1` is quinn's original BBR, which ignores loss; quinn-proto 0.11.16+ receivers can abort its uploads on high-BDP paths with `too many gaps in stream buffer`.
-
-The default is `v3`. Other values warn and keep the default.
+TUIC with `congestion_control: bbr`, Juicity, and Hysteria2 without an upload rate use quiche’s `Bbr2Gcongestion` with BBRv3 parameters. `v1` logs a warning once and falls back to that same controller; it does not enable BBR v1.
 
 ### TOKIO_WORKER_THREADS
 

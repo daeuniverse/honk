@@ -7,51 +7,54 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{ClientConfig, Connection};
+use honk_outbound::quic::{QuicClientConfig, QuicConnection};
 
 use super::framing::{
     force_dns_id_zero, read_length_prefixed, restore_dns_id, write_length_prefixed,
 };
 use super::lifecycle::{LifecycleSlot, SessionFailure, SessionObservation};
-use super::quic::{QuicEndpoint, with_packet_cause};
-use super::{
-    DialContext, RouteExchange, SharedQuicEndpoint, dns_quic_config, quic_connect_endpoint,
-};
+use super::quic::with_packet_cause;
+use super::{DialContext, RouteExchange, dns_drivers, quic_connect_endpoint};
 
 /// One physical DoQ connection and its socket/driver owner.
 struct DoqConnection {
-    connection: Connection,
-    endpoint: QuicEndpoint,
+    connection: QuicConnection,
     _metrics: honk_outbound::quic::QuicConnectionMonitor,
 }
 
 impl DoqConnection {
     async fn close(self: Arc<Self>, timeout: Duration) {
-        self.connection.close(0_u32.into(), b"shutdown");
-        let _ = tokio::time::timeout(timeout, self.connection.closed()).await;
-        self.endpoint.close(timeout).await;
+        self.connection.shutdown(timeout).await;
     }
 }
 
 /// DoQ client for one upstream.
 pub struct DoqClient {
     dial: DialContext,
-    quic_config: ClientConfig,
-    quic_ep: SharedQuicEndpoint,
+    quic_config: Arc<QuicClientConfig>,
+    quic_ep: Arc<honk_outbound::runtime::TaskOwner>,
     connection: LifecycleSlot<DoqConnection>,
 }
 
 impl DoqClient {
     pub async fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
-        let quic_config = dns_quic_config(&[b"doq"]).await?;
+        let quic_config = QuicClientConfig::for_dns(
+            &dial.endpoint.host,
+            dial.endpoint.port,
+            &dial.endpoint.sni,
+            false,
+        )?;
         Ok(Self::with_quic_config(dial, quic_config))
     }
 
-    pub(super) fn with_quic_config(dial: DialContext, quic_config: ClientConfig) -> Arc<Self> {
+    pub(super) fn with_quic_config(
+        dial: DialContext,
+        quic_config: Arc<QuicClientConfig>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             dial,
             quic_config,
-            quic_ep: SharedQuicEndpoint::new(),
+            quic_ep: dns_drivers(),
             connection: LifecycleSlot::new(),
         })
     }
@@ -97,20 +100,21 @@ impl DoqClient {
         if let Some(reporter) = reporter {
             reporter.setup_succeeded();
         }
-        let io_error = |error| with_packet_cause(conn.endpoint.packet(), error);
+        let io_error = with_packet_cause;
         tokio::time::timeout(self.dial.query_timeout, async {
-            let (mut send, mut recv) = conn.connection.open_bi().await.map_err(|error| {
-                with_packet_cause(conn.endpoint.packet(), error.into()).context("DoQ open_bi")
-            })?;
+            let (mut send, mut recv) = conn
+                .connection
+                .open_bi()
+                .await
+                .map_err(|error| with_packet_cause(error.into()).context("DoQ open_bi"))?;
 
             let mut wire = raw_query.to_vec();
             let orig_id = force_dns_id_zero(&mut wire);
             write_length_prefixed(&mut send, &wire)
                 .await
                 .map_err(io_error)?;
-            send.finish().map_err(|error| {
-                with_packet_cause(conn.endpoint.packet(), error.into()).context("DoQ finish send")
-            })?;
+            send.finish()
+                .map_err(|error| with_packet_cause(error.into()).context("DoQ finish send"))?;
             if let Some(reporter) = reporter {
                 reporter.tx(raw_query.len() as u64);
             }
@@ -149,7 +153,6 @@ impl DoqClient {
                     honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionRetryStarted,
                 );
                 self.retire_connection(&connection).await;
-                // Closed Quinn handles still retain their socket and admission credit.
                 drop(connection);
                 let (connection, reused) = self.connection.acquire(|| self.dial()).await?;
                 if reused {
@@ -169,7 +172,7 @@ impl DoqClient {
         )
     }
     async fn dial(&self) -> anyhow::Result<DoqConnection> {
-        let (connection, endpoint) = quic_connect_endpoint(
+        let connection = quic_connect_endpoint(
             &self.dial,
             &self.quic_ep,
             &self.quic_config,
@@ -181,7 +184,6 @@ impl DoqClient {
         let metrics = honk_outbound::quic::monitor_quic_connection(&connection);
         Ok(DoqConnection {
             connection,
-            endpoint,
             _metrics: metrics,
         })
     }
@@ -199,7 +201,7 @@ impl DoqClient {
     }
 
     pub(crate) fn tasks_failed(&self) -> bool {
-        self.quic_ep.tasks_failed()
+        self.quic_ep.has_failed()
     }
 
     pub(crate) async fn close(&self) {
@@ -237,6 +239,7 @@ mod tests {
     async fn direct_doq_redial_with_one_socket_credit(peer_close: bool) {
         tokio::time::timeout(Duration::from_secs(6), async {
             let (endpoint, address) = quic_server_endpoint(b"doq");
+            let (consumed, mut response_read) = tokio::sync::oneshot::channel();
             let server = tokio::spawn(async move {
                 for attempt in 0..2 {
                     let connection = endpoint.accept().await.unwrap().await.unwrap();
@@ -245,7 +248,7 @@ mod tests {
                         .await
                         .unwrap();
                     if attempt == 0 && !peer_close {
-                        send.reset(7_u32.into()).unwrap();
+                        send.reset(7).unwrap();
                         connection.closed().await;
                         continue;
                     }
@@ -253,8 +256,8 @@ mod tests {
                     write_length_prefixed(&mut send, &response).await.unwrap();
                     send.finish().unwrap();
                     if attempt == 0 {
-                        let _ = send.stopped().await;
-                        connection.close(7_u32.into(), b"peer rotation");
+                        (&mut response_read).await.unwrap();
+                        connection.close(7, b"peer rotation");
                     } else {
                         connection.closed().await;
                     }
@@ -275,13 +278,14 @@ mod tests {
                     proxy: None,
                 },
                 quic_config: insecure_quic_config(b"doq").await,
-                quic_ep: SharedQuicEndpoint::new(),
+                quic_ep: dns_drivers(),
                 connection: LifecycleSlot::new(),
             });
             let query = build_dns_query("redial.example", 1);
             if peer_close {
                 let response = client.exchange(&query, None).await.unwrap();
                 assert!(super::super::is_valid_response(&query, &response));
+                consumed.send(()).unwrap();
                 assert_eq!(budget.available_sockets(), 0);
                 let (observed, _) = client.connection.acquire(|| client.dial()).await.unwrap();
                 observed.connection.closed().await;
@@ -322,7 +326,7 @@ mod tests {
         let client = Arc::new(DoqClient {
             dial,
             quic_config: insecure_quic_config(b"doq").await,
-            quic_ep: SharedQuicEndpoint::new(),
+            quic_ep: dns_drivers(),
             connection: LifecycleSlot::new(),
         });
         #[cfg(feature = "native-api")]

@@ -358,10 +358,27 @@ pub fn tunnel_unsupported(error: &anyhow::Error) -> bool {
     find_cause::<TunnelUnsupported>(error.as_ref()).is_some()
 }
 
+fn is_proxy_carrier_loss(error: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::quic::ConnectionError::*;
+    !is_local_dial_rejection(error)
+        && matches!(
+            find_cause::<crate::quic::ConnectionError>(error),
+            Some(
+                TlsAlert(_)
+                    | TimedOut
+                    | ApplicationClosed { .. }
+                    | TransportError { .. }
+                    | LocallyClosed
+                    | CarrierLost(_)
+                    | Quic(_)
+            )
+        )
+}
+
 // Only proxy-owned QUIC carriers may add node provenance. End-to-end QUIC
 // (for example DoQ through a packet proxy) belongs to the requested target.
 pub(crate) fn quic_carrier_error(error: anyhow::Error) -> anyhow::Error {
-    if !node_failure(&error) && find_cause::<quinn::ConnectionError>(error.as_ref()).is_some() {
+    if !node_failure(&error) && is_proxy_carrier_loss(error.as_ref()) {
         NodeFailure(error).into()
     } else {
         error
@@ -369,7 +386,7 @@ pub(crate) fn quic_carrier_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 pub(crate) fn quic_carrier_io_error(error: std::io::Error) -> std::io::Error {
-    if !io_node_failure(&error) && find_cause::<quinn::ConnectionError>(&error).is_some() {
+    if !io_node_failure(&error) && is_proxy_carrier_loss(&error) {
         std::io::Error::new(error.kind(), NodeFailure(error.into()))
     } else {
         error
@@ -469,13 +486,12 @@ pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
         return PacketErrorClass::Congestion;
     }
 
-    if let Some(quic_error) = find_cause::<quinn::SendDatagramError>(error) {
+    if let Some(quic_error) = find_cause::<crate::quic::SendDatagramError>(error) {
         return match quic_error {
-            quinn::SendDatagramError::ConnectionLost(_) => PacketErrorClass::ConnectionDead,
-            quinn::SendDatagramError::TooLarge => PacketErrorClass::Congestion,
-            quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
-                PacketErrorClass::Other
-            }
+            crate::quic::SendDatagramError::ConnectionLost(_) => PacketErrorClass::ConnectionDead,
+            crate::quic::SendDatagramError::TooLarge => PacketErrorClass::Congestion,
+            crate::quic::SendDatagramError::UnsupportedByPeer
+            | crate::quic::SendDatagramError::Disabled => PacketErrorClass::Other,
         };
     }
 
@@ -494,5 +510,52 @@ pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
         PacketErrorClass::ConnectionDead
     } else {
         PacketErrorClass::Other
+    }
+}
+
+#[cfg(test)]
+mod quic_attribution {
+    use super::*;
+    use crate::quic::{ConnectionError as C, H3Error, StreamError};
+    #[test]
+    fn proxy_tls_alert_keeps_typed_scope_while_local_refusals_stay_neutral() {
+        for cause in [
+            C::TlsAlert(48),
+            C::TimedOut,
+            C::ApplicationClosed {
+                error_code: 19,
+                reason: bytes::Bytes::from_static(b"closed"),
+            },
+        ] {
+            let target = anyhow::Error::new(H3Error::Connection(cause.clone()));
+            assert!(!node_failure(&target));
+            let proxy = quic_carrier_error(target);
+            assert!(node_failure(&proxy), "{cause:?}");
+            let recovered = find_cause::<C>(proxy.as_ref()).unwrap();
+            assert!(match (&cause, recovered) {
+                (C::TlsAlert(48), C::TlsAlert(48)) | (C::TimedOut, C::TimedOut) => true,
+                (
+                    C::ApplicationClosed {
+                        error_code: a,
+                        reason: x,
+                    },
+                    C::ApplicationClosed {
+                        error_code: b,
+                        reason: y,
+                    },
+                ) => a == b && x == y,
+                _ => false,
+            });
+        }
+        let rejection =
+            quic_carrier_error(C::CarrierLost(Arc::new(PacketRejection::Capacity.into())).into());
+        assert_eq!(
+            packet_rejection(&rejection),
+            Some(PacketRejection::Capacity)
+        );
+        assert!(!node_failure(&rejection));
+        let reset = quic_carrier_io_error(StreamError::Reset(7).into());
+        assert!(!io_node_failure(&reset));
+        assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
     }
 }

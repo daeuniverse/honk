@@ -285,7 +285,8 @@ mod request;
 pub(crate) use request::RequestDelivery;
 #[cfg(feature = "flow-observation")]
 pub(crate) use request::{
-    DriverRequest, QuicSubmissions, RelayedPipe, RequestWrite, observe_chain_request, request_write,
+    DriverRequest, QuicSubmissions, RelayedPipe, RequestWrite, Submission, observe_chain_request,
+    request_write,
 };
 
 #[expect(

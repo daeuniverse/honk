@@ -584,6 +584,31 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
 }
 
 #[tokio::test]
+async fn hy2_source_peer_rejects_wrong_credential() {
+    let mut peer = QuicUdpPeer::start(QuicUdpMode::Hysteria2, "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let honk_config::node::OutboundConfig::Hysteria2(config) = &mut peer.node.outbound else {
+        unreachable!()
+    };
+    config.auth = Some("source-test-password-extra".into());
+    let result = honk_outbound::proxy::ProxyRegistry::default_resolver()
+        .unwrap()
+        .dial_udp_transport(
+            &peer.node,
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            TEST_TIMEOUT,
+        )
+        .await;
+    assert!(result.is_err(), "peer accepted the wrong Hy2 credential");
+    assert_eq!(
+        peer.close().await.unwrap_err().to_string(),
+        "Hy2 auth credential"
+    );
+}
+
+#[tokio::test]
 async fn hy2_source_sends_empty_request_but_rejects_empty_reply() {
     let mut f = Fixture::new(QuicUdpMode::Hysteria2, false).await;
     let endpoint = f.flow(0, b"").await;

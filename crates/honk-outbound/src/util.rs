@@ -374,15 +374,33 @@ pub(crate) async fn connect_proxy_addr(
 /// classify and redirect the packets back into daens, creating a loop.
 /// Single bypass-mark implementation shared with `quic::marked_udp_socket`.
 pub async fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    Ok(marked_udp_socket_with_mark(bind_addr, None, bypass_mark())
-        .await?
-        .0)
+    marked_udp_socket_with_dual_stack(bind_addr, false).await
+}
+
+pub(crate) async fn marked_udp_socket_with_dual_stack(
+    bind_addr: SocketAddr,
+    dual_stack: bool,
+) -> io::Result<std::net::UdpSocket> {
+    Ok(
+        bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack)
+            .await?
+            .0,
+    )
 }
 
 pub(crate) async fn marked_udp_socket_with_mark(
     bind_addr: SocketAddr,
     peer: Option<std::net::IpAddr>,
+    mark: u32,
+) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
+    bind_marked_udp_socket(bind_addr, peer, mark, false).await
+}
+
+async fn bind_marked_udp_socket(
+    bind_addr: SocketAddr,
+    peer: Option<std::net::IpAddr>,
     _mark: u32,
+    dual_stack: bool,
 ) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
@@ -408,8 +426,19 @@ pub(crate) async fn marked_udp_socket_with_mark(
         let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);
         let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
     }
-    socket.bind(&bind_addr.into())?;
+    bind_udp_socket(&socket, bind_addr, dual_stack)?;
     Ok((socket.into(), admission))
+}
+
+fn bind_udp_socket(
+    socket: &socket2::Socket,
+    bind_addr: SocketAddr,
+    dual_stack: bool,
+) -> io::Result<()> {
+    if dual_stack {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&bind_addr.into())
 }
 
 pub async fn udp_bind_for_peer(
@@ -431,6 +460,18 @@ pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::Ud
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_bind_keeps_ipv6_only_unless_dual_stack_is_requested() {
+        let bind_addr = SocketAddr::from(([0u16; 8], 0));
+        for dual_stack in [false, true] {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+            socket.set_only_v6(true).unwrap();
+            bind_udp_socket(&socket, bind_addr, dual_stack).unwrap();
+            assert_eq!(socket.only_v6().unwrap(), !dual_stack);
+        }
+    }
 
     fn assert_mark_policy(required: bool) {
         init_dae_socket_mark(0x200, required).unwrap();

@@ -562,9 +562,8 @@ async fn quiet_targets_are_not_captured() {
     let baseline = next(&mut stream).await;
     drop(stream);
     tracing::dispatcher::with_default(&dispatch, || {
-        tracing::error!(target: "quinn::endpoint", "I/O error: broken pipe");
         tracing::warn!(target: "boringtun::noise::timers", "HANDSHAKE(REKEY_TIMEOUT)");
-        tracing::error!(target: "honk_core::control::runtime", "after the quinn error");
+        tracing::error!(target: "honk_core::control::runtime", "after the WireGuard warning");
     });
     let mut resumed = response(&store, "", Some(cursor(&baseline)))
         .into_body()

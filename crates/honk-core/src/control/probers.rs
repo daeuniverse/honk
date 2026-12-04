@@ -87,7 +87,7 @@ pub(super) struct QuicScoreTarget {
     addr: SocketAddr,
     host: String,
     identity: ScoreTarget,
-    config: quinn::ClientConfig,
+    config: Arc<honk_outbound::quic::QuicClientConfig>,
 }
 
 pub(super) struct QuicScoreProbeTarget {
@@ -562,20 +562,20 @@ async fn score_quic_probe(
         let transport = transport.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC probe dial timed out")
         })??;
+        let dial_elapsed = start.elapsed();
         measurement = HealthMeasurement::QuicHandshake;
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
-            &target.host,
-            &target.config,
+            target.config.clone(),
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             cancel.clone(),
         )
         .await
-        .map(Some)
+        .map(|sample| Some((sample, dial_elapsed)))
     };
     let result = match attempt.await {
-        Ok(Some(sample)) => Ok(sample),
+        Ok(Some(measured)) => Ok(measured),
         Ok(None) => return None,
         Err(error)
             if error
@@ -587,7 +587,7 @@ async fn score_quic_probe(
         Err(error) => Err(error),
     };
     if !matches!(&result, Err(error) if udp_probe_local_refusal(error)) {
-        let sample = result.as_ref().ok();
+        let sample = result.as_ref().ok().map(|(sample, _)| sample);
         *observation = Some(HealthObservation::probe(
             ProbeDomain::DataUdp,
             measurement,
@@ -597,8 +597,8 @@ async fn score_quic_probe(
         ));
     }
     match result {
-        Ok(_) => {
-            let elapsed = start.elapsed();
+        Ok((sample, dial_elapsed)) => {
+            let elapsed = dial_elapsed + sample.latency;
             if let Some(reporter) = &reporter {
                 reporter.probe_latency(elapsed);
             }
@@ -715,6 +715,8 @@ async fn resolve_quic_score_target(
         .parse::<std::net::IpAddr>()
         .map_or_else(|_| ScoreTarget::domain(&host, port), |_| addr.into());
     let tls_node = Node {
+        host: host.clone(),
+        port,
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 quic: honk_config::node::QuicOptions {

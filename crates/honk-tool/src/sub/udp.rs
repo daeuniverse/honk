@@ -177,6 +177,8 @@ pub(super) async fn probe_udp_quic(
     };
 
     let probe_node = Node {
+        host: url_host.to_owned(),
+        port: url_port,
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 quic: honk_config::node::QuicOptions {
@@ -207,8 +209,7 @@ pub(super) async fn probe_udp_quic(
         honk_outbound::quic::quic_handshake_probe(
             transport,
             addr,
-            url_host,
-            &config,
+            config,
             timeout,
             honk_outbound::alive::ProbeCancellation::default(),
         )

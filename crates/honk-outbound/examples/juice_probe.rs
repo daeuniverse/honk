@@ -50,17 +50,15 @@ async fn main() -> anyhow::Result<()> {
             .next()
             .ok_or_else(|| anyhow::anyhow!("resolve failed"))?;
         let addr = std::net::SocketAddr::new(ip, port);
-        let mut endpoint = quic::client_endpoint(ip.is_ipv6()).await?;
-        endpoint.set_default_client_config(config);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(8),
-            endpoint.connect(addr, &sni)?,
+            quic::QuicConnection::connect_marked(addr, config, None, None),
         )
         .await;
         match result {
             Ok(Ok(conn)) => {
                 println!("chrome={}: CONNECTED rtt={:?}", chrome, conn.rtt());
-                conn.close(0u32.into(), b"done");
+                conn.close(0, b"done");
             }
             Ok(Err(e)) => println!("chrome={}: connect error: {}", chrome, e),
             Err(_) => println!("chrome={}: TIMEOUT", chrome),

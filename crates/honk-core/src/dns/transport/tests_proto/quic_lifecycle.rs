@@ -104,9 +104,15 @@ async fn failed_and_cancelled_quic_handshakes_keep_adapter_cleanup_in_dns_pause(
             );
             if cancel_handshake {
                 provider.begin_pause();
-                assert!(query.await.unwrap().is_err());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), query)
+                .await
+                .expect("query waited for the unpublished worker's release")
+                .unwrap();
+            if cancel_handshake {
+                assert!(result.is_err());
             } else {
-                assert!(query.await.unwrap().unwrap().is_err());
+                assert!(result.unwrap().is_err());
                 provider.begin_pause();
             }
             let pausing = Arc::clone(&provider);
@@ -114,6 +120,10 @@ async fn failed_and_cancelled_quic_handshakes_keep_adapter_cleanup_in_dns_pause(
             tokio::time::timeout(Duration::from_secs(2), fault.dropping.notified())
                 .await
                 .unwrap();
+            assert!(
+                !fault.completed.load(Ordering::Acquire),
+                "worker finished without explicit release"
+            );
             assert_eq!(
                 budget.available_proxy_streams(),
                 0,
@@ -218,7 +228,7 @@ async fn cold_non_raw_upstream_bootstrap_shares_the_two_credit_bound() {
             )
             .unwrap()
         };
-        let endpoints = super::super::SharedQuicEndpoint::new();
+        let endpoints = super::super::dns_drivers();
         let config = insecure_quic_config(match protocol {
             DnsProtocol::Quic => b"doq",
             DnsProtocol::H3 => b"h3",

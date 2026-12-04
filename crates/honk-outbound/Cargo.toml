@@ -45,18 +45,19 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 percent-encoding.workspace = true
 # QUIC transport (TUIC / Hysteria2 / Juicity outbounds)
-quinn.workspace = true
-quinn-proto.workspace = true
+quiche.workspace = true
 # HTTP/2 client for the urltest latency probe (urltest.rs)
 h2.workspace = true
 http.workspace = true
 # WireGuard outbound: userspace Noise transport and the inner TCP/UDP stack
+honk-io.workspace = true
 honk-netstack.workspace = true
 boringtun = { version = "0.7.1", default-features = false }
 ipnet.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+honk-io = { workspace = true, features = ["test-support"] }
 rcgen.workspace = true
 serde_json.workspace = true
 tracing-subscriber.workspace = true
@@ -85,6 +86,7 @@ rprx = []
 socket-protect = []
 flow-observation = []
 owned-tasks = []
+quic-test-support = []
 
 [[bench]]
 name = "ss_aead"

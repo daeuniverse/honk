@@ -5,9 +5,9 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use super::{QuicConnection, QuicRecvStream, QuicSendStream};
 use anyhow::{Context as _, anyhow};
 use bytes::Bytes;
-use quinn::{Connection, RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
@@ -18,20 +18,20 @@ use super::{QuicClient, now_secs};
 /// A proxy-carrier QUIC stream as a single `AsyncRead + AsyncWrite` object.
 ///
 /// Connection loss carries [`crate::proxy::NodeFailure`]; stream resets do not.
-/// End-to-end QUIC users should use Quinn's streams directly.
+/// End-to-end QUIC users should use the raw streams directly.
 ///
 /// Dropping the send half finishes the stream (sends FIN), which is what the
 /// relay's half-close semantics rely on. The [`StreamDropGuard`] lets the
 /// owning protocol track open-stream counts (for idle connection reaping)
 /// without wrapping the stream again.
 pub struct QuicBiStream {
-    send: SendStream,
-    recv: RecvStream,
+    send: QuicSendStream,
+    recv: QuicRecvStream,
     guard: StreamDropGuard,
 }
 
 /// Fires the registered callback when dropped. Lives inside
-/// [`QuicBiStream`]; users that split the stream into its raw quinn halves
+/// [`QuicBiStream`]; users that split the stream into its raw stream halves
 /// ([`QuicBiStream::into_parts`]) keep the guard for the same lifetime
 /// accounting.
 pub(crate) struct StreamDropGuard(Option<Box<dyn Fn() + Send + Sync>>);
@@ -46,15 +46,12 @@ impl Drop for StreamDropGuard {
 
 impl std::fmt::Debug for QuicBiStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QuicBiStream")
-            .field("send", &self.send)
-            .field("recv", &self.recv)
-            .finish_non_exhaustive()
+        f.debug_struct("QuicBiStream").finish_non_exhaustive()
     }
 }
 
 impl QuicBiStream {
-    pub fn new(send: SendStream, recv: RecvStream) -> Self {
+    pub fn new(send: QuicSendStream, recv: QuicRecvStream) -> Self {
         Self {
             send,
             recv,
@@ -76,39 +73,20 @@ impl QuicBiStream {
         chunks: &mut [Bytes],
         unobserved_prefix: usize,
     ) -> Poll<io::Result<usize>> {
-        use std::future::Future;
-
         #[cfg(feature = "flow-observation")]
-        if let Some(request) = crate::runtime::flow_observation::RequestWrite::current() {
-            // Hy2's lazy opener belongs to the intermediate hop. Only the accepted suffix
-            // can provide evidence for the final request.
-            let (written, receipt) = std::task::ready!(
-                std::pin::pin!(
-                    self.send
-                        .write_chunks_with_receipt_after(chunks, unobserved_prefix)
-                )
-                .poll(cx)
-            )
-            .map_err(|error| quic_carrier_io_error(io::Error::other(error)))?;
-            if written.bytes > unobserved_prefix {
-                request.track(receipt);
-            }
-            return Poll::Ready(Ok(written.bytes));
-        }
+        let callback = crate::runtime::flow_observation::RequestWrite::current()
+            .map(|r| move || super::engine::receipts::ReceiptSink::Observer(r.receipt()));
         #[cfg(not(feature = "flow-observation"))]
-        let _ = unobserved_prefix;
-        let result = std::pin::pin!(self.send.write_chunks(chunks)).poll(cx);
-        result.map(|result| {
-            result
-                .map(|written| written.bytes)
-                .map_err(|error| quic_carrier_io_error(io::Error::other(error)))
-        })
+        let callback = None::<fn() -> super::engine::receipts::ReceiptSink>;
+        self.send
+            .poll_chunks(cx, chunks, unobserved_prefix, callback)
+            .map_err(|e| quic_carrier_io_error(io::Error::from(e)))
     }
 
-    /// Split into the raw quinn halves plus the drop guard (open-stream
+    /// Split into the raw stream halves plus the drop guard (open-stream
     /// accounting) — for users that drive the halves separately, e.g. UDP
     /// session bridges.
-    pub(crate) fn into_parts(self) -> (SendStream, RecvStream, StreamDropGuard) {
+    pub(crate) fn into_parts(self) -> (QuicSendStream, QuicRecvStream, StreamDropGuard) {
         (self.send, self.recv, self.guard)
     }
 }
@@ -119,8 +97,6 @@ impl AsyncRead for QuicBiStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // Fully-qualified calls: quinn's inherent `poll_read`/`poll_write`
-        // methods (different error types) would shadow the trait methods.
         AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf).map_err(quic_carrier_io_error)
     }
 }
@@ -133,13 +109,12 @@ impl AsyncWrite for QuicBiStream {
     ) -> Poll<io::Result<usize>> {
         #[cfg(feature = "flow-observation")]
         if let Some(request) = crate::runtime::flow_observation::RequestWrite::current() {
-            let (n, receipt) =
-                std::task::ready!(std::pin::pin!(self.send.write_with_receipt(buf)).poll(cx))
-                    .map_err(|error| quic_carrier_io_error(error.into()))?;
-            if n != 0 {
-                request.track(receipt);
-            }
-            return Poll::Ready(Ok(n));
+            return self
+                .send
+                .poll_observed_write(cx, buf, || {
+                    super::engine::receipts::ReceiptSink::Observer(request.receipt())
+                })
+                .map_err(quic_carrier_io_error);
         }
         AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf).map_err(quic_carrier_io_error)
     }
@@ -180,13 +155,13 @@ pub(crate) trait QuicConnState: Send + Sync + 'static {
 /// period for that to surface as a dial error here instead of a stream
 /// failure on the first proxied connection. Returns the auth stream.
 pub(crate) async fn exporter_auth(
-    conn: &Connection,
+    conn: &QuicConnection,
     uuid: &[u8; 16],
     password: &str,
     version: u8,
     finish: bool,
     grace: Duration,
-) -> anyhow::Result<SendStream> {
+) -> anyhow::Result<QuicSendStream> {
     let mut token = [0u8; 32];
     conn.export_keying_material(&mut token, uuid, password.as_bytes())
         .map_err(|e| anyhow!("QUIC exporter auth: TLS keying material export failed: {e:?}"))?;
@@ -216,7 +191,7 @@ pub(crate) async fn exporter_auth(
 
 /// Per-tick callback for [`spawn_conn_reaper`] (TUIC's heartbeat datagram);
 /// returning false ends the reaper loop.
-type ReaperTick = Box<dyn Fn(&Connection) -> bool + Send + 'static>;
+type ReaperTick = Box<dyn Fn(&QuicConnection) -> bool + Send + 'static>;
 
 /// Spawn the idle-connection reaper shared by the QUIC protocol handlers:
 /// every `interval`, close the connection when the owning protocol state was
@@ -224,7 +199,7 @@ type ReaperTick = Box<dyn Fn(&Connection) -> bool + Send + 'static>;
 /// `idle_timeout` ("idle"). `on_tick` runs after the liveness checks (TUIC's
 /// heartbeat datagram); returning false ends the loop.
 pub(crate) fn spawn_conn_reaper(
-    conn: Connection,
+    conn: QuicConnection,
     open: Weak<AtomicUsize>,
     last_activity: Weak<AtomicU64>,
     interval: Duration,
@@ -241,12 +216,12 @@ pub(crate) fn spawn_conn_reaper(
             }
             let (Some(open), Some(last)) = (open.upgrade(), last_activity.upgrade()) else {
                 // Protocol state dropped: nothing can use this connection.
-                conn.close(VarInt::from_u32(0), b"state dropped");
+                conn.close(0, b"state dropped");
                 break;
             };
             let idle = now_secs().saturating_sub(last.load(Ordering::Relaxed));
             if open.load(Ordering::Relaxed) == 0 && idle > idle_timeout.as_secs() {
-                conn.close(VarInt::from_u32(0), b"idle");
+                conn.close(0, b"idle");
                 break;
             }
             if let Some(on_tick) = &on_tick
@@ -271,9 +246,9 @@ pub(crate) async fn dial_quic_stream<S, Connect, Fut, Make, MakeFut>(
 where
     S: QuicConnState,
     Connect: Fn(Duration) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<(Connection, Arc<S>)>>,
-    Make: Fn(Connection) -> MakeFut,
-    MakeFut: std::future::Future<Output = anyhow::Result<(SendStream, RecvStream)>>,
+    Fut: std::future::Future<Output = anyhow::Result<(QuicConnection, Arc<S>)>>,
+    Make: Fn(QuicConnection) -> MakeFut,
+    MakeFut: std::future::Future<Output = anyhow::Result<(QuicSendStream, QuicRecvStream)>>,
 {
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 0..2 {

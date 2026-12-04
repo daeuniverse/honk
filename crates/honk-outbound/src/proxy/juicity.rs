@@ -40,7 +40,7 @@ const AUTH_GRACE: Duration = Duration::ZERO;
 /// as `None`; an oversized deliverable payload is consumed before returning
 /// a buffer-size error.
 async fn read_udp_frame(
-    recv: &mut quinn::RecvStream,
+    recv: &mut crate::quic::QuicRecvStream,
     payload: &mut [u8],
     target: SocketAddr,
     target_domain: Option<&str>,
@@ -73,10 +73,10 @@ async fn read_udp_frame(
 /// Per-QUIC-connection protocol state.
 struct JuicityConnState {
     /// Owns the underlying connection for this protocol state’s lifetime.
-    _conn: quinn::Connection,
+    _conn: crate::quic::QuicConnection,
     /// Kept open for the connection lifetime — dropping it would send FIN on
     /// the authenticate stream (see module docs).
-    _auth_stream: quinn::SendStream,
+    _auth_stream: crate::quic::QuicSendStream,
     /// Number of open TCP streams + UDP bridges on this connection.
     open: Arc<AtomicUsize>,
     /// Last activity (unix seconds) for the idle-connection reaper.
@@ -98,7 +98,7 @@ impl QuicConnState for JuicityConnState {
 }
 
 impl JuicityConnState {
-    fn new(conn: quinn::Connection, auth_stream: quinn::SendStream) -> Self {
+    fn new(conn: crate::quic::QuicConnection, auth_stream: crate::quic::QuicSendStream) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let state = Self {
             _conn: conn.clone(),
@@ -149,7 +149,7 @@ impl JuicityClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<JuicityConnState>)> {
+    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<JuicityConnState>)> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -192,12 +192,6 @@ impl JuicityHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("Juicity node '{}': invalid uuid", node.name))?;
         let password = juicity.password.as_deref().unwrap_or("").to_string();
-        let server_name = juicity
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
         // Upstream juicity (Go and juicity-rs) defaults to BBR on the client
         // when no congestion_control is configured.
         let config = crate::quic::client_config(
@@ -205,21 +199,14 @@ impl JuicityHandler {
             &[b"h3"],
             crate::quic::QuicClientOptions {
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
-                max_udp_payload_size: juicity.quic.mtu,
-                // Same receive-window rationale as hy2/tuic: quinn's
-                // 1.25 MiB stream default caps downloads around 2 Gbps
-                // on a LAN. Conn window doubles as the per-connection
-                // memory budget (see hy2).
-                stream_receive_window: Some(8 << 20),
-                conn_receive_window: Some(8 << 20),
+                max_udp_payload_size: juicity.quic.mtu.unwrap_or(1252),
                 ..crate::quic::QuicClientOptions::with_congestion(Some("bbr"))
             },
         )
         .await?;
         Ok(Arc::new(JuicityClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, server_name, config)
-                .with_flow_control_profiles(profiles)
-                .with_max_udp_payload_size(juicity.quic.mtu.unwrap_or(1252)),
+            quic: QuicClient::new(node.host().to_string(), node.port, config)
+                .with_flow_control_profiles(profiles),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -230,11 +217,11 @@ impl JuicityHandler {
     /// the opener's request milestone; a shared UDP stream's header names only
     /// its first destination, so its flows publish per datagram instead.
     async fn open_stream(
-        conn: &quinn::Connection,
+        conn: &crate::quic::QuicConnection,
         network: u8,
         addr: &JuiceAddr,
         observe: bool,
-    ) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream)> {
+    ) -> anyhow::Result<(crate::quic::QuicSendStream, crate::quic::QuicRecvStream)> {
         let (mut send, recv) = conn
             .open_bi()
             .await
@@ -518,12 +505,12 @@ impl ProbeableOutbound for JuicityHandler {
 /// directions and for any destination.
 struct JuicityUdpTransport {
     state: Arc<JuicityConnState>,
-    send: tokio::sync::Mutex<quinn::SendStream>,
+    send: tokio::sync::Mutex<crate::quic::QuicSendStream>,
     /// Set while a frame is being written, cleared once it is accepted:
     /// `write_chunk` is not cancellation safe, so a write cancelled halfway
     /// leaves it set and no sibling destination may extend the torn frame.
     poison: super::FramePoison,
-    recv: tokio::sync::Mutex<quinn::RecvStream>,
+    recv: tokio::sync::Mutex<crate::quic::QuicRecvStream>,
     /// Keeps the connection's open-stream accounting alive for the
     /// transport's lifetime (see `QuicBiStream::into_parts`).
     _guard: crate::quic::StreamDropGuard,
@@ -648,7 +635,7 @@ impl JuicityUdpTransport {
         let write = self.poison.begin(admitted)?;
         send.write_chunk(frame)
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::from)
             .map_err(super::quic_carrier_io_error)?;
         write.complete();
         Ok(())

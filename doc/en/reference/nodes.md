@@ -149,11 +149,9 @@ In a share link, a malformed or out-of-range value is ignored rather than reject
 
 ### `quic_mtu`
 
-Sets the QUIC UDP payload size from `mtu`. Takes an integer from 1200 to 65527. The advertised receive size defaults to `1252` and shares that range.
+`mtu` sets the QUIC `max_udp_payload_size` for both send and receive. The default is 1252 bytes; the range is 1200–65527. Path MTU discovery can limit the actual packet size.
 
-Send MTU starts at 1200 and grows through path-MTU discovery. An explicit `mtu` sets both the initial send MTU and the discovery bound.
-
-A value above 1252 enables GSO on regular sockets, excluding the Hysteria2 obfuscation and hopping socket. `HONK_QUIC_GSO=0` disables GSO.
+A value above 1252 enables GSO on regular sockets, excluding the Hysteria2 obfuscation and hopping socket. `HONK_QUIC_GSO=0` disables GSO. A GSO `EMSGSIZE` switches the connection to unsegmented sends.
 
 In a share link, a malformed or out-of-range `mtu` is ignored rather than rejecting the link.
 
@@ -628,7 +626,7 @@ node {
 | Protocol | Link input | Node field / behavior |
 | --- | --- | --- |
 | TUIC | `uuid:password` userinfo | Generic `username` / `password`; handler fallback for `tuic_uuid` / `tuic_password` |
-| TUIC | `congestion_control` | `cubic`, `new_reno`, or `bbr` (quinn's original BBR or BBRv3, selected by `HONK_QUIC_BBR`); `cubic` when omitted; unknown values warn and fall back to cubic |
+| TUIC | `congestion_control` | `cubic`, `new_reno`, or `bbr` (quiche `Bbr2Gcongestion` with BBRv3 parameters); `cubic` when omitted; unknown values warn and fall back to cubic |
 | TUIC | `alpn` | Comma-separated ALPN override; share links default to `tuic`; original Clash/Mihomo imports use the source default described below |
 | TUIC | `initStreamReceiveWindow` / `initConnReceiveWindow` | Receive-window overrides |
 | Juicity | `uuid:password` userinfo | Generic `username` / `password`; handler fallback for `juicity_uuid` / `juicity_password` |
@@ -643,7 +641,7 @@ node {
 }
 ```
 
-`HONK_QUIC_BBR` selects the BBR variant behind `congestion_control=bbr`; see [environment variables](cli.md#environment-variables).
+`HONK_QUIC_BBR=v1` warns and keeps `Bbr2Gcongestion`; see [environment variables](cli.md#environment-variables).
 
 Original Clash/Mihomo `proxies` entries materialize `h3` when TUIC `alpn` is missing or null. Explicit nonempty lists retain their order; explicit empty lists or blank strings retain honk's existing `tuic` fallback, not a no-ALPN handshake. This source default does not apply to native share links, flat nodes, sing-box `outbounds`, or textual record formats.
 

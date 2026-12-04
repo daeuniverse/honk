@@ -207,7 +207,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `HONK_POOL_DISABLE` | 省略，未設定 | 繞過 Ready 流和裸 TCP 兩類池。見 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
 | `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作執行緒上嘗試 `io_uring`，否則使用 epoll。`epoll` 略過環形佇列的建立。明確選擇 `io_uring` 但啟動時無法使用，會記錄警告並改用 epoll；不移轉處理中的請求。TUN 一律使用 epoll。 |
 | `HONK_QUIC_GSO` | 省略，未設定 | 強制開啟或關閉 QUIC 出站的 UDP GSO。見 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
-| `HONK_QUIC_BBR` | 省略，`v3` | 選擇 `congestion_control: bbr` 背後的 BBR 實作。見 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
+| `HONK_QUIC_BBR` | 省略 | 相容舊的 BBR v1 要求，見 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核心數 | `honk-core` 的 Tokio worker 數量。見 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |
 | `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆寫行程名路由和原生 UDP 接收追蹤共用的原始核心 BTF。見 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
 | `DAE_LOCATION_ASSET` | 省略，未設定 | `honk-core` 和 `honk-tool` 最先檢查其中 `geoip.dat` 和 `geosite.dat` 的目錄。 |
@@ -236,9 +236,9 @@ HONK_POOL_DISABLE=1 honk-core
 HONK_QUIC_GSO=1 honk-core
 ```
 
-`1` 或不區分大小寫的 `true` 強制開啟 UDP GSO；其他任何值都強制關閉，空值也一樣。該值第一次使用後快取。
+`1` 或不區分大小寫的 `true` 要求在一般 socket 上開啟 GSO，其餘值均關閉。覆寫值在首次使用後快取。Hysteria2 混淆與連接埠跳躍一律停用 GSO。
 
-未覆寫時，GSO 在保守的 1252 位元組 MTU 下保持關閉。明確設定更大的 `mtu` 時，honk 會自動開啟 GSO，並把批次限制在最多 16 個 segment。
+未覆寫時，`max_udp_payload_size` 預設為 1252 位元組，GSO 關閉；較大的 `mtu` 啟用最多 16 段的批次傳送。GSO 傳送回報 `EMSGSIZE` 時，驅動程式會為該連線關閉 GSO，改以不分段方式傳送尚未送出的資料包。
 
 ### HONK_QUIC_BBR
 
@@ -246,11 +246,7 @@ HONK_QUIC_GSO=1 honk-core
 HONK_QUIC_BBR=v1 honk-core
 ```
 
-選擇 `bbr` 擁塞控制背後的實作，適用於 TUIC 的 `congestion_control: bbr`、Juicity，以及沒有設定上傳速率的 Hysteria2。
-
-`v3` 是 BBRv3。`v1` 是 quinn 原有的 BBR，不會對封包遺失做出反應；在高頻寬延遲乘積路徑上，quinn-proto 0.11.16 及以上的接收端可能以 `too many gaps in stream buffer` 中止它的上傳。
-
-預設 `v3`；其他值會觸發 warning，並保持預設。
+TUIC 的 `congestion_control: bbr`、Juicity 和未設定上傳速率的 Hysteria2 都使用 quiche 的 `Bbr2Gcongestion`，採用 BBRv3 參數。`v1` 會記錄一次警告並退回同一控制器，不會啟用 BBR v1。
 
 ### TOKIO_WORKER_THREADS
 

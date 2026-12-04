@@ -10,7 +10,6 @@ pub struct Hy2UdpTransport {
     pub(super) rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
     pub(super) addr: String,
     pub(super) target_domain_len: Option<usize>,
-    pub(super) max_datagram: usize,
     pub(super) target: SocketAddr,
     pub(super) request_observer:
         parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
@@ -145,6 +144,13 @@ impl Hy2UdpTransport {
         if data.len() > MAX_UDP_SIZE {
             return Err(crate::proxy::PacketRejection::InvalidSize.into());
         }
+        let max_datagram = self.state.conn.max_datagram_size().ok_or_else(|| {
+            let cause = self.state.conn.close_reason().map_or(
+                crate::quic::SendDatagramError::UnsupportedByPeer,
+                crate::quic::SendDatagramError::from,
+            );
+            crate::proxy::quic_carrier_io_error(io::Error::other(cause))
+        })?;
         // Scoped so the 2 KiB address buffer is not kept in the future across
         // the send awaits: the enclosing driver future is shared by every
         // ordinary UDP transport and is moved on every packet.
@@ -168,7 +174,7 @@ impl Hy2UdpTransport {
                 .packet_id
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1);
-            fragment_udp_message(self.session_id, packet_id, addr, data, self.max_datagram)
+            fragment_udp_message(self.session_id, packet_id, addr, data, max_datagram)
                 .map_err(io::Error::other)?
         };
         packets

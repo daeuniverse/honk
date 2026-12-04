@@ -5,8 +5,8 @@ use super::wire::{
     fragment_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
 };
 use super::*;
+use crate::quic::{UdpFilter as _, testutil::ServerEndpoint as Endpoint};
 use crate::quic::{recv_read_exact as read_exact, testutil};
-use quinn::EndpointConfig;
 use std::time::Instant;
 
 use std::sync::atomic::AtomicBool;
@@ -156,19 +156,13 @@ async fn start_server_config(
 /// Same server behind a salamander-obfuscated socket.
 async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8]) -> SocketAddr {
     let config = testutil::server_config(&[b"h3"], true).unwrap();
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::from(obfs_password)),
-        None,
-    ));
-    let runtime = quinn::default_runtime().unwrap();
-    let endpoint = Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        Some(config),
-        socket,
-        runtime,
+    let endpoint = Endpoint::filtered(
+        config,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(Box::new(Hy2PacketFilter::new(
+            Some(Arc::from(obfs_password)),
+            None,
+        ))),
     )
     .unwrap();
     let addr = endpoint.local_addr().unwrap();
@@ -184,7 +178,7 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
 }
 
 async fn handle_connection(
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     password: &'static str,
     response_delay: Duration,
     response_status: u8,
@@ -201,7 +195,7 @@ async fn handle_connection(
             };
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
-                while matches!(recv.read(&mut buf).await, Ok(Some(_))) {}
+                while matches!(recv.read(&mut buf).await, Ok(n) if n != 0) {}
             });
         }
     });
@@ -233,13 +227,13 @@ async fn handle_connection(
         let Ok(data) = conn.read_datagram().await else {
             break;
         };
-        let _ = conn.send_datagram(data);
+        let _ = conn.send_datagram(data).await;
     }
 }
 
 async fn handle_server_stream(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    mut send: crate::quic::QuicSendStream,
+    mut recv: crate::quic::QuicRecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     response_delay: Duration,
@@ -261,8 +255,8 @@ async fn handle_server_stream(
 }
 
 async fn handle_auth_request(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    send: &mut crate::quic::QuicSendStream,
+    recv: &mut crate::quic::QuicRecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     server_udp_enabled: bool,
@@ -314,8 +308,8 @@ async fn handle_auth_request(
 }
 
 async fn handle_tcp_request(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    send: &mut crate::quic::QuicSendStream,
+    recv: &mut crate::quic::QuicRecvStream,
     response_delay: Duration,
     response_status: u8,
 ) {
@@ -338,7 +332,7 @@ async fn handle_tcp_request(
     let mut first_payload = [0; 8192];
     let first_payload_len = if response_status == 0 {
         match recv.read(&mut first_payload).await {
-            Ok(Some(count)) => count,
+            Ok(count) if count != 0 => count,
             _ => return,
         }
     } else {
@@ -360,7 +354,7 @@ async fn handle_tcp_request(
     let mut buffer = [0; 8192];
     loop {
         match recv.read(&mut buffer).await {
-            Ok(Some(count)) => {
+            Ok(count) if count != 0 => {
                 if send.write_all(&buffer[..count]).await.is_err() {
                     return;
                 }
@@ -558,108 +552,27 @@ fn test_salamander_roundtrip() {
 #[tokio::test]
 async fn test_salamander_receives_quic_go_initial_size() {
     let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
-    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut filter = Hy2PacketFilter::new(Some(password.clone()), None);
+    let peer = "127.0.0.1:443".parse().unwrap();
     let payload = vec![0x5a; 1280];
-    let packet = salamander_seal(&password, &payload);
-    sender
-        .send_to(&packet, socket.local_addr().unwrap())
-        .await
-        .unwrap();
-
-    let mut output = vec![0; 1252 * socket.max_receive_segments()];
-    let mut meta = [quinn::udp::RecvMeta::default()];
-    let count = {
-        let mut bufs = [std::io::IoSliceMut::new(&mut output)];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].len, payload.len());
-    assert_eq!(&output[..payload.len()], payload);
+    let mut wire = salamander_seal(&password, &payload);
+    let (from, n) = filter.decode(peer, &mut wire).unwrap();
+    assert_eq!(from, peer);
+    assert_eq!(&wire[..n], payload);
 }
 
-#[tokio::test]
-async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
-    let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(Hy2UdpSocket::from_socket(
-        tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-        Some(Arc::clone(&password)),
-        None,
-    ));
-    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let destination = socket.local_addr().unwrap();
-    let source = sender.local_addr().unwrap();
-
-    sender
-        .send_to(&[0; SALAMANDER_SALT_LEN], destination)
-        .await
-        .unwrap();
-    sender
-        .send_to(&salamander_seal(&password, b"valid"), destination)
-        .await
-        .unwrap();
-
-    let mut first = [0u8; 64];
-    let mut second = [0u8; 64];
-    let mut meta = [quinn::udp::RecvMeta::default(); 2];
-    let count = {
-        let mut bufs = [
-            std::io::IoSliceMut::new(&mut first),
-            std::io::IoSliceMut::new(&mut second),
-        ];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].addr, source);
-    assert_eq!(meta[0].len, 5);
-    assert_eq!(meta[0].stride, 5);
-    assert_eq!(&first[..5], b"valid");
-
-    for _ in 0..2 {
-        sender
-            .send_to(&[0; SALAMANDER_SALT_LEN], destination)
-            .await
-            .unwrap();
+#[test]
+fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
+    let mut filter = Hy2PacketFilter::new(Some(Arc::from(b"test".as_slice())), None);
+    let from = "127.0.0.1:443".parse().unwrap();
+    for mut wire in [vec![0; 8], vec![], salamander_seal(b"test", b"next")] {
+        if wire.len() <= 8 {
+            assert!(filter.decode(from, &mut wire).is_none());
+        } else {
+            assert_eq!(filter.decode(from, &mut wire), Some((from, 4)));
+            assert_eq!(&wire[..4], b"next");
+        }
     }
-    sender
-        .send_to(&salamander_seal(&password, b"next"), destination)
-        .await
-        .unwrap();
-
-    let count = {
-        let mut bufs = [
-            std::io::IoSliceMut::new(&mut first),
-            std::io::IoSliceMut::new(&mut second),
-        ];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 0, "one poll must inspect at most the provided slots");
-
-    let count = {
-        let mut bufs = [std::io::IoSliceMut::new(&mut first)];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta[..1]))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].addr, source);
-    assert_eq!(meta[0].len, 4);
-    assert_eq!(meta[0].stride, 4);
-    assert_eq!(&first[..4], b"next");
 }
 
 #[test]
@@ -1066,28 +979,18 @@ async fn udp_carrier_close_is_node_failure() {
         )
         .await
         .unwrap();
-    let endpoint =
-        crate::quic::packet_transport_endpoint(transport.clone(), transport.relay_addr()).unwrap();
     let (conn, _) = client.connection(timeout).await.unwrap();
-    conn.close(quinn::VarInt::from_u32(0), b"carrier closed");
+    conn.close(0, b"carrier closed");
     let error = transport.send_packet(b"query").await.unwrap_err();
     assert_eq!(
         crate::group::ScoreOutcome::from_io_error(&error),
         crate::group::ScoreOutcome::NodeFailure
     );
-    let error = tokio::time::timeout(timeout, async {
-        loop {
-            if let Some(error) = endpoint.terminal_error() {
-                break error;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    let error = tokio::time::timeout(timeout, transport.recv_packet(&mut [0; 32]))
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(crate::group::ScoreOutcome::from_io_error(&error).is_node_failure());
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-    endpoint.close(Duration::ZERO).await;
 }
 
 #[tokio::test]
@@ -1636,4 +1539,81 @@ async fn network_policy_protects_salamander_before_first_datagram() {
     let mut buf = [0; 1500];
     tokio::select! {res=&mut attempt=>panic!("unexpected handshake result: {:?}",res.err()),packet=tokio::time::timeout(Duration::from_secs(1),server.recv_from(&mut buf))=>{let (n,_)=packet.unwrap().unwrap();assert!(n>=1200);}}
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_datagram() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (ep, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+        let peer = tokio::spawn(async move {
+            let c = ep.accept().await.unwrap().await.unwrap();
+            assert!(c.max_datagram_size().is_some());
+            let mut control = c.accept_uni().await.unwrap();
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 0);
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 4);
+            let size = usize::try_from(read_varint_stream(&mut control).await.unwrap()).unwrap();
+            let mut bytes = vec![0; size];
+            read_exact(&mut control, &mut bytes).await.unwrap();
+            fn take(s: &mut &[u8]) -> u64 {
+                let width = 1usize << (s[0] >> 6);
+                let (b, r) = s.split_at(width);
+                *s = r;
+                b[1..]
+                    .iter()
+                    .fold(u64::from(b[0] & 63), |v, b| v << 8 | u64::from(*b))
+            }
+            let mut settings = std::collections::BTreeMap::new();
+            let mut b = bytes.as_slice();
+            while !b.is_empty() {
+                let k = take(&mut b);
+                assert!(settings.insert(k, take(&mut b)).is_none());
+            }
+            assert_eq!(settings.get(&8), Some(&1));
+            assert!(
+                !settings.contains_key(&0x33) && !settings.contains_key(&0x276),
+                "advertised H3 DATAGRAM: {settings:?}"
+            );
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(read_varint_stream(&mut rx).await.unwrap(), 1);
+            let authenticated = Arc::new(AtomicBool::new(false));
+            handle_auth_request(&mut tx, &mut rx, authenticated.clone(), TEST_PASSWORD, true).await;
+            assert!(authenticated.load(Ordering::Relaxed));
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(
+                read_varint_stream(&mut rx).await.unwrap(),
+                FRAME_TYPE_TCP_REQUEST
+            );
+            handle_tcp_request(&mut tx, &mut rx, Duration::ZERO, 0).await;
+            let data = c.read_datagram().await.unwrap();
+            c.send_datagram(data).await.unwrap();
+            c.closed().await;
+        });
+        let handler = Hysteria2Handler::new();
+        let client = handler
+            .build_client(&test_node(addr.port(), TEST_PASSWORD), None)
+            .await
+            .unwrap();
+        let target = "192.0.2.6:443".parse().unwrap();
+        let t = Duration::from_secs(2);
+        let mut tcp = handler
+            .dial_via_client(client.clone(), target, None, t)
+            .await
+            .unwrap();
+        tcp.stream.write_all(b"stream").await.unwrap();
+        tcp.stream.shutdown().await.unwrap();
+        let mut bytes = [0; 6];
+        tcp.stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"stream");
+        let udp = handler
+            .udp_transport_via_client(client.clone(), target, None, t)
+            .await
+            .unwrap();
+        udp.send_packet(b"first").await.unwrap();
+        let (n, from) = udp.recv_packet(&mut bytes).await.unwrap();
+        assert_eq!((&bytes[..n], from), (&b"first"[..], target));
+        client.quic.force_close().await;
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
 }

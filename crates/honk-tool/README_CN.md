@@ -45,9 +45,8 @@ AAAA（如 `ipversion_prefer: 4`）族探测也能工作。可用
 - 经 `urltest_node` 的代理延迟（默认目标
   `https://www.gstatic.com/generate_204`);
 - UDP 探活：经节点 `dial_udp_transport` 发送最小 DNS A 查询，以及一次**真实 QUIC
-  握手**(h3，跳过证书验证）——复用 honk-outbound 的
-  `quic::quic_handshake_probe`（在隧道上叠自定义 `AsyncUdpSocket` 驱动
-  quinn)。
+  握手**（h3，跳过证书验证）。`quic::quic_handshake_probe` 在探测任务中通过节点的
+  `PacketTransport` 驱动 quiche，不另开直连 UDP socket。
 
 末尾输出双栈存活数和延迟中位数。
 

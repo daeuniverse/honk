@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
 use honk_config::node::Node;
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt as _, sync::mpsc};
 use tracing::debug;
 
 use crate::quic::defrag::{Defragmenter, ReceiveMutex};
@@ -84,7 +84,7 @@ impl TuicAddr {
 
     /// Read an address from a QUIC stream (used for inbound UDP-over-stream
     /// packets).
-    async fn read_from_stream(recv: &mut quinn::RecvStream) -> io::Result<TuicAddr> {
+    async fn read_from_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<TuicAddr> {
         let mut atyp = [0u8; 1];
         read_exact(recv, &mut atyp).await?;
         if atyp[0] == ATYP_NONE {
@@ -139,7 +139,7 @@ fn decode_udp_message(data: &[u8]) -> io::Result<UdpInbound> {
 }
 
 /// Read a full PACKET frame (after `[version, command]`) from a uni stream.
-async fn read_udp_message_stream(recv: &mut quinn::RecvStream) -> io::Result<UdpInbound> {
+async fn read_udp_message_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<UdpInbound> {
     let mut fixed = [0u8; 8];
     read_exact(recv, &mut fixed).await?;
     let session_id = u16::from_be_bytes(fixed[0..2].try_into().expect("array length"));
@@ -235,7 +235,7 @@ const UDP_SESSION_QUEUE_CAP: usize = 256;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, task set).
 struct TuicConnState {
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     /// UDP-over-stream fallback: the peer did not negotiate QUIC datagrams.
     udp_over_stream: bool,
     sessions: SessionMap,
@@ -262,7 +262,7 @@ impl QuicConnState for TuicConnState {
 }
 
 impl TuicConnState {
-    fn new(conn: quinn::Connection) -> Self {
+    fn new(conn: crate::quic::QuicConnection) -> Self {
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let state = Self {
@@ -297,14 +297,8 @@ impl TuicConnState {
             if state.udp_over_stream {
                 None
             } else {
-                Some(Box::new(|conn: &quinn::Connection| {
-                    !matches!(
-                        conn.send_datagram(bytes::Bytes::from_static(&[
-                            TUIC_VERSION,
-                            CMD_HEARTBEAT,
-                        ])),
-                        Err(quinn::SendDatagramError::ConnectionLost(_))
-                    )
+                Some(Box::new(|conn: &crate::quic::QuicConnection| {
+                    conn.try_heartbeat(bytes::Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
                 }))
             },
         );
@@ -323,7 +317,7 @@ impl TuicConnState {
     /// Inbound QUIC datagrams: PACKET frames are demultiplexed by session id
     /// (sing `loopMessages`, `client_packet.go:12-50`).
     async fn datagram_loop(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
@@ -358,7 +352,7 @@ impl TuicConnState {
     /// Inbound uni streams carry one PACKET frame each in UDP-over-stream
     /// mode (sing `loopUniStreams`, `client_packet.go:52-93`).
     async fn uni_stream_loop(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
@@ -420,7 +414,7 @@ impl TuicClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<TuicConnState>)> {
+    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<TuicConnState>)> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -456,12 +450,6 @@ impl TuicHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("TUIC node '{}': invalid uuid", node.name))?;
         let password = tuic.password.as_deref().unwrap_or("").to_string();
-        let server_name = tuic
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
         // ALPN override from the share link (`alpn=h3`, comma-separated);
         // servers configured without `tuic` in their ALPN list reject the
         // handshake at the TLS layer otherwise.
@@ -478,19 +466,18 @@ impl TuicHandler {
             alpn.push(b"tuic");
         }
         let options = crate::quic::QuicClientOptions {
-            congestion: Some(crate::quic::congestion_factory(tuic.congestion.as_deref())),
+            congestion: crate::quic::QuicCongestion::named(tuic.congestion.as_deref()),
             // Keep both protocol and QUIC PING liveness in fallback mode.
             keep_alive: Some(HEARTBEAT_INTERVAL),
-            stream_receive_window: Some(tuic.init_stream_recv_window.unwrap_or(8 << 20)),
-            conn_receive_window: Some(tuic.init_conn_recv_window.unwrap_or(8 << 20)),
-            max_udp_payload_size: tuic.quic.mtu,
+            stream_window: tuic.init_stream_recv_window.unwrap_or(8 << 20),
+            conn_window: tuic.init_conn_recv_window.unwrap_or(8 << 20),
+            max_udp_payload_size: tuic.quic.mtu.unwrap_or(1252),
             ..Default::default()
         };
         let config = crate::quic::client_config(node, &alpn, options).await?;
         Ok(Arc::new(TuicClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, server_name, config)
-                .with_flow_control_profiles(profiles)
-                .with_max_udp_payload_size(tuic.quic.mtu.unwrap_or(1252)),
+            quic: QuicClient::new(node.host().to_string(), node.port, config)
+                .with_flow_control_profiles(profiles),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -651,7 +638,7 @@ impl TuicHandler {
         Ok(())
     }
 
-    async fn send_dissociate(conn: &quinn::Connection, session_id: u16) {
+    async fn send_dissociate(conn: &crate::quic::QuicConnection, session_id: u16) {
         if let Ok(mut stream) = conn.open_uni().await {
             let mut buf = Vec::with_capacity(4);
             buf.push(TUIC_VERSION);

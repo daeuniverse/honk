@@ -20,19 +20,14 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
     }
 }
 
-/// quinn logs every endpoint-driver death at ERROR; probe/warm endpoints over
-/// retiring AnyTLS sessions die as a matter of course (the SYNACK watchdog
-/// kills them on purpose), so that target is silenced unless `RUST_LOG` says
-/// otherwise. boringtun logs its handshake retries at WARN (every few seconds per
-/// dead peer) and session expiry at ERROR (every few minutes per idle tunnel), none
-/// with a node name; honk reports the same lifecycle once, with context.
-pub(crate) const QUIET_LOG_TARGETS: &str = "quinn::endpoint=off,boringtun=off";
+/// WireGuard reports these repeating peer failures once with node context.
+pub(crate) const QUIET_LOG_TARGETS: &str = "boringtun=off";
 
 /// The targets [`QUIET_LOG_TARGETS`] silences; Clash and native log capture
 /// always exclude them.
 #[cfg(any(feature = "clash-api", feature = "native-api"))]
 pub(crate) fn is_quiet_target(target: &str) -> bool {
-    target == "quinn::endpoint" || target == "boringtun" || target.starts_with("boringtun::")
+    target == "boringtun" || target.starts_with("boringtun::")
 }
 
 /// WARN when a persisting state is entered, DEBUG for its repeats, so a

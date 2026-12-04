@@ -1077,11 +1077,9 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 
 每条流最多 16 个客户端，每个客户端最多排队 64 个事件，每 15 秒发一次心跳注释。16 个名额用满后，新连接返回 `503 temporarily_unavailable`，带 `Retry-After`。游标过期、属于别的流或实例、或过滤器不同时，在 HTTP 200 之前返回 `409 event_cursor_expired`；队列已满或重放记录丢失时直接断流。
 
-与 Clash `/logs` 相同，捕获始终排除 `quinn::endpoint` 与 `boringtun` 目标：前者的端点驱动任务 ERROR 与 honk 自行报告、带有上下文的 carrier 故障重复；boringtun 的握手重试和会话过期日志不带节点名（同样的事件由 WireGuard driver 只报告一次）。
+与 Clash `/logs` 相同，捕获排除 `boringtun`：其握手重试和会话过期日志不带节点名，WireGuard 驱动会报告带节点名的事件。
 
 缩容会让被淘汰记录的游标失效。
-
-和 Clash `/logs` 一样，捕获始终排除 `quinn::endpoint` 目标：它由 endpoint 驱动任务报出的 ERROR，会和 honk 自己报告、带上下文的 carrier 故障重复。
 
 `PATCH /runtime/settings` 使用 JSON 合并语义，只接受 capability 声明列出的字段：
 
@@ -1621,7 +1619,7 @@ HTTP/2 驱动任务在完成或取消后释放，因此组扫描不会为每个�
 
 两个延迟接口都会一直持有已接纳的任务，直到测量清理结束，即使 HTTP 客户端已经断开。owner 接纳失败时返回 `503`，这个响应会区分容量耗尽、检查已停止和 worker 失败。
 
-QUIC 探测超时，或等待正常关闭，都属于测量结果，不代表健康检查 owner 失败。有限的对端通知宽限期结束之后，先停止并等 Quinn 驱动任务结束，再停止并等 packet-adapter worker 结束。
+QUIC 探测超时或等待正常关闭都属于测量结果，不代表健康检查任务失败。探测在调用方任务内驱动握手和限时关闭，关闭宽限期不计入延迟。
 
 真正的受管 worker 失败，仍然会关闭健康检查的接纳。
 
@@ -1772,21 +1770,22 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 | --- | --- |
 | `srttUs`、`cwndBytes`、`currentMtu` | 活动连接的平均值；没有活动连接时为零 |
 | `receiveWindowBytes`、`receiveWindowAvailableBytes`、`streamReceiveWindowBytes` | 活动连接的平均值；没有活动连接时为零 |
-| `sendWindowBytes`、`sendWindowAvailableBytes` | 活动连接的平均值；没有活动连接时为零 |
-| `flowReceivedBytes` | 已交付给应用的流字节数 |
-| `flowSentBytes` | 已被对端确认的流字节数 |
+| `sendWindowBytes`、`sendWindowAvailableBytes` | 分别为对端通告的累计连接额度和剩余额度。两者均取活动连接的平均值；无活动连接时为零。 |
+| `flowReceivedBytes` | 解除接收流控占用的流字节数，包含丢弃的数据，不只统计应用读取量。 |
+| `flowSentBytes` | 计入待发送的流字节数，不是对端已确认的字节数。取消尚未发送的数据可能减少此计数。 |
 
 字节计数包含已完成的池化连接。报文、UDP 字节、I/O、丢包、黑洞和拥塞计数同样包含这些连接。
 
-池中的 TUIC、Juicity 与 Hysteria2 连接每秒采样一次流量控制状态。
+池中的 TUIC、Juicity 与 Hysteria2 连接每秒采样一次流量控制状态。只有连接和流的接收下限会自适应调整。接收速率 EWMA 使用连接的接收字节计数变化估算 BDP，初始化后每个新样本的权重为 10%。
 
 | 窗口增长依据 | 效果 |
 | --- | --- |
-| 收发方向的十秒有效吞吐量 EWMA，RTT 至少 80 ms，且连续三个样本确认高 BDP | 将活动连接的接收或发送下限提高到约 `2 x BDP`。 |
-| 对端的 `DATA_BLOCKED` 或 `STREAM_DATA_BLOCKED` | 直接表明已通告窗口受限。绕过 RTT 门限，将连接或流的接收下限加倍。 |
-| 连接额度仍受限时的零进展样本 | 保留但不增加连接级连续样本计数。 |
+| 接收有进展、RTT 至少为 80 ms，且估算的 BDP 接近当前连接接收窗口 | 计入一个合格的连接样本。升档目标约为 `2 × BDP`，需要累计三个合格样本。 |
+| 对端的 `DATA_BLOCKED` | 绕过 RTT 门限计入一个合格的连接样本。升档目标取常规 BDP 目标和当前连接接收窗口两倍中的较大值，因为受限窗口可能压低估算的速率。 |
+| 对端的 `STREAM_DATA_BLOCKED` | 目标为当前流接收窗口的两倍，无需三个样本。连接的聚合吞吐量无法反映单条流的需求。 |
+| 接收无进展且没有新的 `DATA_BLOCKED` | 只有 RTT 和 BDP 仍符合条件且接收额度仍受限，才保留而不增加已有的连接级连续样本计数。 |
 
-窗口正在限制流量时，有效吞吐量的估计会偏低，不能拿来作为升档依据。每个下限独立执行五分钟的调整冷却。自动提高的上限是 32 MiB，但不会降低更大的显式配置。
+两个接收下限各有五分钟的升档冷却期。自动升档上限为 32 MiB，但不会降低更大的显式配置。下限适用于当前连接及其现有和后续的流，无需重连。
 
 honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活动连接上切换拥塞控制。
 
@@ -1797,9 +1796,9 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 | `lostPackets` | 排除 PLPMTUD 探测的丢包数 |
 | `sentPlpmtudProbes`、`lostPlpmtudProbes` | 独立的 PLPMTUD 探测计数 |
 | `txIos`、`rxIos` | 反映批处理效率的 I/O 次数 |
-| `transportTxWouldBlock` | 64 包适配器队列已满的次数；Quinn 会重试 |
+| `transportTxWouldBlock` | 保留的兼容字段；发送路径不再经过中间队列 |
 | `transportTxDrops` | 代理传输报告拥塞或超时后主动丢弃的报文数 |
-| `transportRxDrops` | 适配器接收队列已满的次数 |
+| `transportRxDrops` | 保留的兼容字段；驱动直接从传输层接收 |
 | `sessionRxDrops` | TUIC/Hysteria2 的 256 包 session 队列已满的次数 |
 | `sendTimeouts` | 启用指标的连接上，仍计入当前 no-ACK 等待、但发送期限已到的 UDP 发送次数 |
 | `pathStalls` | 路径监视器在完整 no-ACK 宽限期后退役的共享 QUIC 连接数 |

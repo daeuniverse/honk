@@ -28,17 +28,18 @@ fn health(last_ack: u64, epoch: u64, waiting: bool) -> QuicPathHealth {
     }
 }
 
-fn flow_stats(received: u64, sent: u64, window: u64) -> quinn::ConnectionStats {
-    let mut stats = quinn::ConnectionStats::default();
-    stats.path.rtt = Duration::from_millis(125);
-    stats.flow_control.received_bytes = received;
-    stats.flow_control.sent_bytes = sent;
-    stats.flow_control.receive_window = window;
-    stats.flow_control.receive_window_available = window;
-    stats.flow_control.stream_receive_window = window;
-    stats.flow_control.send_window = window;
-    stats.flow_control.send_window_available = window;
-    stats
+fn flow_stats(received: u64, sent: u64, window: u64) -> QuicConnStats {
+    QuicConnStats {
+        rtt: Duration::from_millis(125),
+        rx_bytes: received,
+        tx_bytes: sent,
+        receive_window: window,
+        receive_available: window,
+        stream_window: window,
+        send_window: window,
+        send_available: window,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -49,17 +50,16 @@ fn sustained_high_bdp_promotes_with_cooldown_and_cap() {
     let mut profile = AdaptiveFlowProfile::default();
 
     for step in 1..=3 {
-        stats.flow_control.received_bytes += 48 * MIB;
-        stats.flow_control.sent_bytes += 48 * MIB;
+        stats.rx_bytes += 48 * MIB;
+        stats.tx_bytes += 48 * MIB;
         sampler.observe(&mut profile, &stats, 1_000 + step * 1_000);
         if step < 3 {
             assert_eq!(
                 (
                     profile.connection_receive_floor,
                     profile.stream_receive_floor,
-                    profile.send_floor,
                 ),
-                (0, 0, 0),
+                (0, 0),
             );
         }
     }
@@ -67,42 +67,39 @@ fn sustained_high_bdp_promotes_with_cooldown_and_cap() {
         (
             profile.connection_receive_floor,
             profile.stream_receive_floor,
-            profile.send_floor,
         ),
-        (12 * MIB, 0, 12 * MIB),
+        (12 * MIB, 0),
     );
 
-    stats.flow_control.receive_window = 12 * MIB;
-    stats.flow_control.stream_receive_window = 12 * MIB;
-    stats.flow_control.send_window = 12 * MIB;
+    stats.receive_window = 12 * MIB;
+    stats.stream_window = 12 * MIB;
+    stats.send_window = 12 * MIB;
     let mut cooldown_sampler = AdaptiveFlowSampler::new(&stats, 4_000);
     for step in 1..=3 {
-        stats.flow_control.received_bytes += 256 * MIB;
-        stats.flow_control.sent_bytes += 256 * MIB;
+        stats.rx_bytes += 256 * MIB;
+        stats.tx_bytes += 256 * MIB;
         cooldown_sampler.observe(&mut profile, &stats, 4_000 + step * 1_000);
     }
     assert_eq!(
         (
             profile.connection_receive_floor,
             profile.stream_receive_floor,
-            profile.send_floor,
         ),
-        (12 * MIB, 0, 12 * MIB),
+        (12 * MIB, 0),
     );
 
     let mut resumed_sampler = AdaptiveFlowSampler::new(&stats, 304_000);
     for step in 1..=3 {
-        stats.flow_control.received_bytes += 256 * MIB;
-        stats.flow_control.sent_bytes += 256 * MIB;
+        stats.rx_bytes += 256 * MIB;
+        stats.tx_bytes += 256 * MIB;
         resumed_sampler.observe(&mut profile, &stats, 304_000 + step * 1_000);
     }
     assert_eq!(
         (
             profile.connection_receive_floor,
             profile.stream_receive_floor,
-            profile.send_floor,
         ),
-        (FLOW_CONTROL_MAX_WINDOW, 0, FLOW_CONTROL_MAX_WINDOW),
+        (FLOW_CONTROL_MAX_WINDOW, 0),
     );
 
     let mut idle_sampler = AdaptiveFlowSampler::new(&stats, 307_000);
@@ -113,9 +110,8 @@ fn sustained_high_bdp_promotes_with_cooldown_and_cap() {
         (
             profile.connection_receive_floor,
             profile.stream_receive_floor,
-            profile.send_floor,
         ),
-        (FLOW_CONTROL_MAX_WINDOW, 0, FLOW_CONTROL_MAX_WINDOW),
+        (FLOW_CONTROL_MAX_WINDOW, 0),
     );
     assert!(!flow_nears_window(4 * MIB, 8 * MIB, false));
     assert!(flow_nears_window(4 * MIB, 8 * MIB, true));
@@ -129,13 +125,13 @@ fn aggregate_bdp_does_not_train_stream_window() {
     let mut sampler = AdaptiveFlowSampler::new(&stats, 1_000);
     let mut profile = AdaptiveFlowProfile::default();
     for step in 1..=3 {
-        stats.flow_control.received_bytes += 48 * MIB;
+        stats.rx_bytes += 48 * MIB;
         sampler.observe(&mut profile, &stats, 1_000 + step * 1_000);
     }
     assert_eq!(profile.connection_receive_floor, 12 * MIB);
     assert_eq!(profile.stream_receive_floor, 0);
 
-    stats.frame_rx.stream_data_blocked += 1;
+    stats.stream_blocked += 1;
     sampler.observe(&mut profile, &stats, 5_000);
     assert_eq!(profile.stream_receive_floor, 16 * MIB);
 }
@@ -145,16 +141,16 @@ fn credit_stalls_preserve_but_do_not_advance_promotion() {
     const MIB: u64 = 1 << 20;
     fn sampled_floor(pressured: bool) -> u64 {
         let mut stats = flow_stats(0, 0, 8 * MIB);
-        stats.flow_control.send_window_available = if pressured { 0 } else { 8 * MIB };
+        stats.receive_available = if pressured { 0 } else { 8 * MIB };
         let mut sampler = AdaptiveFlowSampler::new(&stats, 1_000);
         let mut profile = AdaptiveFlowProfile::default();
         for step in 1..=7 {
             if matches!(step, 1 | 4 | 7) {
-                stats.flow_control.sent_bytes += 48 * MIB;
+                stats.rx_bytes += 48 * MIB;
             }
             sampler.observe(&mut profile, &stats, 1_000 + step * 1_000);
         }
-        profile.send_floor
+        profile.connection_receive_floor
     }
 
     assert!(sampled_floor(true) > 8 * MIB);
@@ -201,14 +197,14 @@ fn configured_window_does_not_start_cooldown() {
 fn blocked_frames_raise_windows_below_the_rtt_gate() {
     const MIB: u64 = 1 << 20;
     let mut stats = flow_stats(0, 0, 8 * MIB);
-    stats.path.rtt = Duration::from_millis(50);
+    stats.rtt = Duration::from_millis(50);
     let mut sampler = AdaptiveFlowSampler::new(&stats, 1_000);
     let mut profile = AdaptiveFlowProfile::default();
 
     // Throttled by the window: goodput-derived BDP stays far below the
     // window, so the estimator path must stay silent at this RTT.
     for step in 1..=3 {
-        stats.flow_control.received_bytes += MIB;
+        stats.rx_bytes += MIB;
         sampler.observe(&mut profile, &stats, 1_000 + step * 1_000);
     }
     assert_eq!(
@@ -219,15 +215,15 @@ fn blocked_frames_raise_windows_below_the_rtt_gate() {
         (0, 0),
     );
 
-    stats.frame_rx.stream_data_blocked += 1;
-    stats.frame_rx.data_blocked += 1;
+    stats.stream_blocked += 1;
+    stats.data_blocked += 1;
     sampler.observe(&mut profile, &stats, 5_000);
     assert_eq!(profile.stream_receive_floor, 16 * MIB);
     assert_eq!(profile.connection_receive_floor, 0);
 
     for step in 6..=7 {
-        stats.flow_control.received_bytes += MIB;
-        stats.frame_rx.data_blocked += 1;
+        stats.rx_bytes += MIB;
+        stats.data_blocked += 1;
         sampler.observe(&mut profile, &stats, step * 1_000);
     }
     assert_eq!(profile.connection_receive_floor, 16 * MIB);
@@ -239,11 +235,11 @@ fn metric_tracker_counts_post_close_reads_once() {
     let totals = &quic_metrics().totals.flow_received_bytes;
     let before = totals.load(Ordering::Relaxed);
     let mut tracker = QuicMetricTracker::default();
-    let stats = quinn::ConnectionStats::default();
+    let stats = QuicConnStats::default();
     tracker.sample(stats);
     tracker.close(stats);
     let mut drained = stats;
-    drained.flow_control.received_bytes = DELIVERED;
+    drained.rx_bytes = DELIVERED;
     tracker.finish(drained);
 
     assert!(totals.load(Ordering::Relaxed).wrapping_sub(before) >= DELIVERED);

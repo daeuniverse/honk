@@ -337,7 +337,7 @@ impl<S: Subscriber> Filter<S> for CaptureFilter {
     }
 
     // A filter without a hint raises the global max level to TRACE, which makes
-    // every disabled span elsewhere (e.g. quinn's per-poll spans) reach the registry.
+    // every disabled span elsewhere reach the registry.
     fn max_level_hint(&self) -> Option<LevelFilter> {
         Some(self.0.max_level())
     }

@@ -1,0 +1,289 @@
+use std::sync::Arc;
+
+use boring::{
+    ssl::{SslAlert, SslVerifyError, SslVerifyMode},
+    x509::store::X509StoreBuilder,
+};
+use bytes::Bytes;
+
+use super::super::{
+    error::ConnectionError,
+    testutil::*,
+    tls::{TICKETS, TicketCache, TlsOptions},
+};
+
+#[test]
+fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
+    let cfg = config(tls("rotate", "localhost", skip()), Default::default());
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    let mut peer = Peer::new();
+    peer.config.set_initial_max_streams_bidi(4);
+    let mut first = Pipe::new(&cfg, &mut peer);
+    assert!(first.client.offered_ticket.is_none());
+    first.deliver_to_server();
+    first.deliver_to_client(1500);
+    first.deliver_to_server();
+    let mut tickets = Vec::new();
+    let mut buf = [0; 128];
+    while let Ok((n, info)) = first.server.send_on_path_with_meta_at(
+        &mut buf,
+        None,
+        None,
+        first.now,
+        quiche::SendMode::Normal,
+        |_, _| {},
+    ) {
+        let res = first.client.on_recv_batch(
+            first.now,
+            [(
+                &mut buf[..n],
+                quiche::RecvInfo {
+                    from: info.from,
+                    to: info.to,
+                },
+            )],
+        );
+        res.unwrap();
+        first.client.collect_events().notify();
+        assert!(first.client.conn.take_tls_session_der().is_none());
+        if let Some(der) = TICKETS.lock().get(key)
+            && tickets.last() != Some(&der)
+        {
+            tickets.push(der);
+        }
+    }
+    assert!(tickets.len() >= 2, "must receive distinct complete tickets");
+    first.handshake().unwrap();
+    assert_eq!(first.client.conn.peer_streams_left_bidi(), 4);
+    peer.config.set_initial_max_streams_bidi(1);
+    let mut second = Pipe::new(&cfg, &mut peer);
+    assert_eq!(second.client.offered_ticket, tickets.last().cloned());
+    second.handshake().unwrap();
+    let hs = second.client.handshake_data().unwrap();
+    assert!(hs.session_reused && !hs.early_data_accepted && second.server.is_resumed());
+    assert_eq!(second.client.conn.peer_streams_left_bidi(), 1);
+    assert_eq!(
+        write(
+            &mut second.client,
+            0,
+            &mut [Bytes::from_static(b"request")],
+            0,
+            false
+        )
+        .bytes,
+        7
+    );
+    assert!(
+        second
+            .client
+            .write_stream_chunks(4, &mut [Bytes::from_static(b"blocked")], 0, false)
+            .is_pending()
+    );
+    second.turn();
+    assert!(second.server.peer_error().is_none());
+    assert_eq!(
+        second.client.conn.set_tls_session_1rtt(&tickets[0]),
+        Err(quiche::Error::InvalidState)
+    );
+    let mut started = client(&cfg);
+    assert!(
+        started
+            .conn
+            .send_on_path_with_meta_at(
+                &mut [0; 1500],
+                None,
+                None,
+                first.now,
+                quiche::SendMode::Normal,
+                |_, _| {}
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        started.conn.set_tls_session_1rtt(&tickets[0]),
+        Err(quiche::Error::InvalidState)
+    );
+}
+
+#[test]
+fn verification_policy_and_pin_never_share_resumption() {
+    let mut peer = Peer::new();
+    let open = config(
+        tls("pin-isolation", "localhost", skip()),
+        Default::default(),
+    );
+    Pipe::new(&open, &mut peer).handshake().unwrap();
+    let key = open.session.ticket_key.as_ref().unwrap();
+    let ticket = TICKETS.lock().get(key).unwrap();
+    let strict = config(
+        tls("pin-isolation", "localhost", Default::default()),
+        Default::default(),
+    );
+    let mut verify = Pipe::new(&strict, &mut peer);
+    assert!(verify.client.offered_ticket.is_none());
+    assert!(matches!(
+        verify.handshake(),
+        Err(ConnectionError::TlsAlert(_))
+    ));
+    for (pin, pass) in [(peer.pin(), true), ([0; 32], false)] {
+        let cfg = config(
+            tls(
+                "pin-isolation",
+                "localhost",
+                TlsOptions {
+                    pin_sha256: Some(pin),
+                    ..skip()
+                },
+            ),
+            Default::default(),
+        );
+        let mut p = Pipe::new(&cfg, &mut peer);
+        assert!(p.client.offered_ticket.is_none());
+        if pass {
+            p.handshake().unwrap();
+            p.turn();
+            assert!(!p.client.handshake_data().unwrap().session_reused);
+        } else {
+            assert!(matches!(p.handshake(), Err(ConnectionError::TlsAlert(42))));
+        }
+        assert_eq!(TICKETS.lock().get(key), Some(ticket.clone()));
+    }
+}
+
+#[test]
+fn rejected_cached_ticket_falls_back_to_verified_1rtt() {
+    let mut peer = Peer::new();
+    for (name, valid) in [("localhost", true), ("wrong.test", false)] {
+        let mut policy = tls("rejected-ticket", name, Default::default());
+        let mut roots = X509StoreBuilder::new().unwrap();
+        roots.add_cert(peer.cert.clone()).unwrap();
+        policy.builder.set_verify_cert_store(roots.build()).unwrap();
+        let key = Arc::clone(policy.session.ticket_key.as_ref().unwrap());
+        TICKETS.lock().insert(Arc::clone(&key), Bytes::new());
+
+        let mut pipe = Pipe::new(&config(policy, Default::default()), &mut peer);
+        assert!(pipe.client.offered_ticket.is_none());
+        assert!(TICKETS.lock().get(&key).is_none());
+        if valid {
+            pipe.handshake().unwrap();
+            let hs = pipe.client.handshake_data().unwrap();
+            assert!(!hs.session_reused && !hs.early_data_accepted);
+        } else {
+            assert!(matches!(
+                pipe.handshake(),
+                Err(ConnectionError::TlsAlert(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn failed_handshake_evicts_only_the_session_it_offered() {
+    let mut peer = Peer::new();
+    let cfg = config(
+        tls("compare-evict", "localhost", skip()),
+        Default::default(),
+    );
+    Pipe::new(&cfg, &mut peer).handshake().unwrap();
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    let mut stale = Pipe::new(&cfg, &mut peer);
+    let mut rejected = Pipe::new(&cfg, &mut peer);
+    let old = stale.client.offered_ticket.clone().unwrap();
+    rejected
+        .client
+        .carrier_lost(std::io::Error::other("handshake carrier lost"))
+        .notify();
+    assert!(TICKETS.lock().get(key).is_none());
+    let mut replacement = Pipe::new(&cfg, &mut peer);
+    replacement.handshake().unwrap();
+    let new = TICKETS.lock().get(key).unwrap();
+    assert_ne!(old, new);
+    stale
+        .client
+        .carrier_lost(std::io::Error::other("stale carrier lost"))
+        .notify();
+    assert_eq!(TICKETS.lock().get(key), Some(new));
+}
+
+#[test]
+fn ticket_cache_evicts_fifo_at_64_entries() {
+    let mut cache = TicketCache::default();
+    for i in 0..64 {
+        cache.insert(Arc::from(i.to_string()), Bytes::from_static(b"old"));
+    }
+    cache.insert(Arc::from("0"), Bytes::from_static(b"renewed"));
+    assert!(cache.get("1").is_some());
+    cache.insert(Arc::from("64"), Bytes::from_static(b"new"));
+    assert!(cache.get("1").is_none());
+    assert_eq!(cache.get("0").unwrap(), b"renewed"[..]);
+}
+
+#[test]
+fn ip_san_verified_without_sni_and_wrong_ip_rejected() {
+    let mut peer = Peer::new();
+    for (ip, valid) in [("127.0.0.1", true), ("127.0.0.2", false)] {
+        let mut t = tls("ip-san", ip, Default::default());
+        let mut roots = X509StoreBuilder::new().unwrap();
+        roots.add_cert(peer.cert.clone()).unwrap();
+        t.builder.set_verify_cert_store(roots.build()).unwrap();
+        let mut p = Pipe::new(&config(t, Default::default()), &mut peer);
+        assert_eq!(p.handshake().is_ok(), valid);
+        assert_eq!(p.server.server_name(), None);
+    }
+}
+
+#[test]
+fn unknown_ca_flushes_typed_transport_close_to_peer() {
+    let mut options = tls("alert", "localhost", Default::default());
+    options
+        .builder
+        .set_custom_verify_callback(SslVerifyMode::PEER, |_| {
+            Err(SslVerifyError::Invalid(SslAlert::UNKNOWN_CA))
+        });
+    let mut p = Pipe::new(&config(options, Default::default()), &mut Peer::new());
+    assert!(matches!(p.handshake(), Err(ConnectionError::TlsAlert(48))));
+    assert!(p.deliver_to_server() > 0);
+    let close = p.server.peer_error().unwrap();
+    assert!(!close.is_app);
+    assert_eq!(close.error_code, 0x100 + 48);
+    assert!(matches!(
+        ConnectionError::from(close),
+        ConnectionError::TlsAlert(48)
+    ));
+}
+
+#[test]
+fn chrome_grease_connects_but_real_ech_fails_closed_against_plain_peer() {
+    let mut peer = Peer::new();
+    let cfg = config(
+        tls(
+            "chrome-grease",
+            "localhost",
+            TlsOptions {
+                chrome: true,
+                ..skip()
+            },
+        ),
+        Default::default(),
+    );
+    let mut grease = Pipe::new(&cfg, &mut peer);
+    grease.handshake().unwrap();
+    let list = include_bytes!("../../../../tests/fixtures/echconfiglist");
+    let cfg = config(
+        tls(
+            "ech-real",
+            "localhost",
+            TlsOptions {
+                chrome: true,
+                ech: Some(list.to_vec()),
+                ..skip()
+            },
+        ),
+        Default::default(),
+    );
+    let key = cfg.session.ticket_key.as_ref().unwrap();
+    TICKETS.lock().insert(Arc::clone(key), Bytes::new());
+    let mut ech = Pipe::new(&cfg, &mut peer);
+    assert!(matches!(ech.handshake(), Err(ConnectionError::TlsAlert(_))));
+    assert_ne!(ech.server.server_name(), Some("localhost"));
+}

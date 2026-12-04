@@ -2,6 +2,7 @@ use futures_util::FutureExt as _;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SharedTask {
+    stop: Option<std::sync::Arc<tokio::sync::Notify>>,
     abort: tokio::task::AbortHandle,
     join: futures_util::future::Shared<futures_util::future::BoxFuture<'static, bool>>,
 }
@@ -31,7 +32,13 @@ impl TaskEntry {
     }
 
     fn abort(&self) {
-        self.abort_handle().abort();
+        if let Self::Shared(task) = self
+            && let Some(stop) = &task.stop
+        {
+            stop.notify_one();
+        } else {
+            self.abort_handle().abort();
+        }
     }
 
     fn is_finished(&self) -> bool {
@@ -59,6 +66,7 @@ impl Future for TaskEntry {
 /// Both a transport and its enclosing runtime may await the same worker.
 pub(crate) fn spawn_joinable<F>(
     owner: Option<&std::sync::Arc<TaskOwner>>,
+    stop: Option<std::sync::Arc<tokio::sync::Notify>>,
     future: F,
 ) -> std::io::Result<SharedTask>
 where
@@ -80,6 +88,7 @@ where
     let build = |scope| {
         let task = tokio::spawn(OWNER.scope(scope, future));
         let task = SharedTask {
+            stop,
             abort: task.abort_handle(),
             join: async move { join_succeeded(task.await) }.boxed().shared(),
         };
@@ -169,60 +178,6 @@ impl TaskScope {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct RuntimeEndpoint {
-    endpoint: quinn::Endpoint,
-    #[cfg(feature = "owned-tasks")]
-    _lease: Option<std::sync::Arc<()>>,
-}
-
-impl std::ops::Deref for RuntimeEndpoint {
-    type Target = quinn::Endpoint;
-
-    fn deref(&self) -> &Self::Target {
-        &self.endpoint
-    }
-}
-
-pub(crate) fn new_owned_quic_endpoint(
-    build: impl FnOnce() -> std::io::Result<quinn::Endpoint>,
-) -> std::io::Result<RuntimeEndpoint> {
-    #[cfg(feature = "owned-tasks")]
-    if let Some(owner) = capture_owner() {
-        let owner = owner
-            .upgrade()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Interrupted))?;
-        owner.reap_endpoints();
-        let mut state = owner.state.lock();
-        if state.closed {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        if owner
-            .limit
-            .is_some_and(|limit| state.endpoints.len() >= limit)
-        {
-            state.capacity_rejected = true;
-            drop(state);
-            owner.abort();
-            return Err(crate::proxy::PacketRejection::Capacity.into());
-        }
-        let endpoint = build()?;
-        let lease = std::sync::Arc::new(());
-        state
-            .endpoints
-            .push((std::sync::Arc::downgrade(&lease), endpoint.clone()));
-        return Ok(RuntimeEndpoint {
-            endpoint,
-            _lease: Some(lease),
-        });
-    }
-    Ok(RuntimeEndpoint {
-        endpoint: build()?,
-        #[cfg(feature = "owned-tasks")]
-        _lease: None,
-    })
-}
-
 #[cfg(feature = "owned-tasks")]
 pub(super) fn capture_owner() -> Option<std::sync::Weak<TaskOwner>> {
     OWNER.try_with(Clone::clone).ok().flatten()
@@ -249,7 +204,6 @@ struct OwnedTasks {
     closed: bool,
     capacity_rejected: bool,
     tasks: Vec<TaskEntry>,
-    endpoints: Vec<(std::sync::Weak<()>, quinn::Endpoint)>,
 }
 
 #[derive(Debug)]
@@ -324,26 +278,6 @@ impl TaskOwner {
                 true
             }
         });
-        self.reap_endpoints();
-    }
-
-    fn reap_endpoints(&self) {
-        let candidates: Vec<_> = self
-            .state
-            .lock()
-            .endpoints
-            .iter()
-            .filter(|(lease, _)| lease.strong_count() == 0)
-            .cloned()
-            .collect();
-        for (lease, endpoint) in candidates {
-            if futures_util::FutureExt::now_or_never(endpoint.wait_idle()).is_some() {
-                self.state
-                    .lock()
-                    .endpoints
-                    .retain(|(current, _)| !current.ptr_eq(&lease));
-            }
-        }
     }
 
     pub(super) fn sync_scope<T>(self: &std::sync::Arc<Self>, build: impl FnOnce() -> T) -> T {
@@ -462,13 +396,10 @@ impl TaskOwner {
         for task in &state.tasks {
             task.abort();
         }
-        for (_, endpoint) in &state.endpoints {
-            endpoint.close(quinn::VarInt::from_u32(0), b"outbound runtime closed");
-        }
         self.closed.notify_waiters();
     }
 
-    /// Await every retained task and QUIC endpoint. Cancellation preserves ownership.
+    /// Await every retained task. Cancellation preserves ownership.
     /// Started blocking jobs cannot be aborted and can delay completion.
     pub async fn close(&self) {
         self.abort();
@@ -484,16 +415,6 @@ impl TaskOwner {
             };
             report_join(&self.failed, task.task.as_mut().unwrap().await);
             task.task.take();
-        }
-        loop {
-            let endpoint = self.state.lock().endpoints.pop();
-            let Some(endpoint) = endpoint else { return };
-            let mut endpoint = PendingEndpoint {
-                owner: self,
-                endpoint: Some(endpoint),
-            };
-            endpoint.endpoint.as_ref().unwrap().1.wait_idle().await;
-            endpoint.endpoint.take();
         }
     }
 }
@@ -529,19 +450,6 @@ impl Drop for PendingJoin<'_> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             self.owner.state.lock().tasks.push(task);
-        }
-    }
-}
-
-struct PendingEndpoint<'a> {
-    owner: &'a TaskOwner,
-    endpoint: Option<(std::sync::Weak<()>, quinn::Endpoint)>,
-}
-
-impl Drop for PendingEndpoint<'_> {
-    fn drop(&mut self) {
-        if let Some(endpoint) = self.endpoint.take() {
-            self.owner.state.lock().endpoints.push(endpoint);
         }
     }
 }
@@ -782,7 +690,7 @@ mod tests {
         let local = Arc::new(TaskOwner::production());
         let task = parent
             .sync_scope(|| {
-                spawn_joinable(Some(&local), async {
+                spawn_joinable(Some(&local), None, async {
                     panic!("shared adapter worker failed");
                 })
             })
@@ -803,9 +711,9 @@ mod tests {
         let owner = Arc::new(TaskOwner::new(Some(2)));
         owner.sync_scope(|| {
             for _ in 0..2 {
-                spawn_joinable(Some(&owner), std::future::pending()).unwrap();
+                spawn_joinable(Some(&owner), None, std::future::pending()).unwrap();
             }
-            let error = spawn_joinable(Some(&owner), std::future::pending()).unwrap_err();
+            let error = spawn_joinable(Some(&owner), None, std::future::pending()).unwrap_err();
             assert_eq!(
                 crate::proxy::io_packet_rejection(&error),
                 Some(crate::proxy::PacketRejection::Capacity)
@@ -818,7 +726,7 @@ mod tests {
         let running = Arc::clone(&ran);
         assert!(
             owner
-                .sync_scope(|| spawn_joinable(Some(&local), async move {
+                .sync_scope(|| spawn_joinable(Some(&local), None, async move {
                     running.store(true, Ordering::Release);
                 }))
                 .is_err()

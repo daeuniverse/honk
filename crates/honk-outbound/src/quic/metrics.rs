@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Instant;
 
+use super::{QuicConnStats, QuicConnection};
 use parking_lot::Mutex as SyncMutex;
-use quinn::Connection;
 
 use crate::transport_quality::{CarrierSample, CarrierSampler, TransportQuality};
 
@@ -17,7 +17,7 @@ use super::{
     QuicMetricTracker, QuicMetrics,
 };
 
-/// Process-wide QUIC path telemetry. Connection labels are intentionally not
+/// Process-wide QUIC path telemetry. QuicConnection labels are intentionally not
 /// retained; the snapshot is suitable for the aggregate `/stats` surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuicStatsSnapshot {
@@ -55,35 +55,33 @@ pub struct QuicStatsSnapshot {
 }
 
 impl QuicMetricTotals {
-    fn add_stats(&self, stats: &quinn::ConnectionStats) {
-        self.sent_packets
-            .fetch_add(stats.path.sent_packets, Ordering::Relaxed);
+    fn add_stats(&self, stats: &QuicConnStats) {
+        self.sent_packets.fetch_add(stats.sent, Ordering::Relaxed);
         self.ack_frames
-            .fetch_add(stats.frame_rx.acks, Ordering::Relaxed);
-        self.lost_packets
-            .fetch_add(stats.path.lost_packets, Ordering::Relaxed);
+            .fetch_add(stats.ack_frames, Ordering::Relaxed);
+        self.lost_packets.fetch_add(stats.lost, Ordering::Relaxed);
         self.sent_plpmtud_probes
-            .fetch_add(stats.path.sent_plpmtud_probes, Ordering::Relaxed);
+            .fetch_add(stats.sent_pmtud_probes, Ordering::Relaxed);
         self.lost_plpmtud_probes
-            .fetch_add(stats.path.lost_plpmtud_probes, Ordering::Relaxed);
+            .fetch_add(stats.lost_pmtud_probes, Ordering::Relaxed);
         self.black_holes
-            .fetch_add(stats.path.black_holes_detected, Ordering::Relaxed);
+            .fetch_add(stats.pmtu_drops, Ordering::Relaxed);
         self.congestion_events
-            .fetch_add(stats.path.congestion_events, Ordering::Relaxed);
+            .fetch_add(stats.congestion_events, Ordering::Relaxed);
         self.flow_received_bytes
-            .fetch_add(stats.flow_control.received_bytes, Ordering::Relaxed);
+            .fetch_add(stats.rx_bytes, Ordering::Relaxed);
         self.flow_sent_bytes
-            .fetch_add(stats.flow_control.sent_bytes, Ordering::Relaxed);
+            .fetch_add(stats.tx_bytes, Ordering::Relaxed);
         self.tx_bytes
-            .fetch_add(stats.udp_tx.bytes, Ordering::Relaxed);
+            .fetch_add(stats.udp.tx.bytes, Ordering::Relaxed);
         self.rx_bytes
-            .fetch_add(stats.udp_rx.bytes, Ordering::Relaxed);
+            .fetch_add(stats.udp.rx.bytes, Ordering::Relaxed);
         self.tx_datagrams
-            .fetch_add(stats.udp_tx.datagrams, Ordering::Relaxed);
+            .fetch_add(stats.udp.tx.datagrams, Ordering::Relaxed);
         self.rx_datagrams
-            .fetch_add(stats.udp_rx.datagrams, Ordering::Relaxed);
-        self.tx_ios.fetch_add(stats.udp_tx.ios, Ordering::Relaxed);
-        self.rx_ios.fetch_add(stats.udp_rx.ios, Ordering::Relaxed);
+            .fetch_add(stats.udp.rx.datagrams, Ordering::Relaxed);
+        self.tx_ios.fetch_add(stats.udp.tx.ios, Ordering::Relaxed);
+        self.rx_ios.fetch_add(stats.udp.rx.ios, Ordering::Relaxed);
     }
 
     fn add_received_bytes(&self, bytes: u64) {
@@ -97,7 +95,7 @@ pub(super) fn quic_metrics() -> &'static QuicMetrics {
     &QUIC_METRICS
 }
 
-fn register_quic_connection(stats: quinn::ConnectionStats) -> u64 {
+fn register_quic_connection(stats: QuicConnStats) -> u64 {
     let metrics = quic_metrics();
     let id = metrics
         .next_id
@@ -107,14 +105,14 @@ fn register_quic_connection(stats: quinn::ConnectionStats) -> u64 {
     id
 }
 
-fn update_quic_connection(id: u64, stats: quinn::ConnectionStats) {
+fn update_quic_connection(id: u64, stats: QuicConnStats) {
     let metrics = quic_metrics();
     if let Some(entry) = metrics.entries.lock().get_mut(&id) {
         entry.stats = stats;
     }
 }
 
-fn finish_quic_connection(id: u64, stats: quinn::ConnectionStats) -> bool {
+fn finish_quic_connection(id: u64, stats: QuicConnStats) -> bool {
     let metrics = quic_metrics();
     let mut entries = metrics.entries.lock();
     if entries.remove(&id).is_none() {
@@ -125,7 +123,7 @@ fn finish_quic_connection(id: u64, stats: quinn::ConnectionStats) -> bool {
 }
 
 impl QuicMetricTracker {
-    pub(super) fn sample(&mut self, stats: quinn::ConnectionStats) {
+    pub(super) fn sample(&mut self, stats: QuicConnStats) {
         if self.finished || self.closed_received_bytes.is_some() {
             return;
         }
@@ -135,21 +133,21 @@ impl QuicMetricTracker {
         }
     }
 
-    pub(super) fn close(&mut self, stats: quinn::ConnectionStats) {
+    pub(super) fn close(&mut self, stats: QuicConnStats) {
         let Some(id) = self.id else {
             return;
         };
         if finish_quic_connection(id, stats) {
-            self.closed_received_bytes = Some(stats.flow_control.received_bytes);
+            self.closed_received_bytes = Some(stats.rx_bytes);
         }
     }
 
-    pub(super) fn finish(&mut self, stats: quinn::ConnectionStats) {
+    pub(super) fn finish(&mut self, stats: QuicConnStats) {
         self.finished = true;
         if let Some(closed) = self.closed_received_bytes.take() {
             quic_metrics()
                 .totals
-                .add_received_bytes(stats.flow_control.received_bytes.saturating_sub(closed));
+                .add_received_bytes(stats.rx_bytes.saturating_sub(closed));
         } else if let Some(id) = self.id {
             finish_quic_connection(id, stats);
         }
@@ -157,38 +155,28 @@ impl QuicMetricTracker {
     }
 }
 
-fn add_active_stats(snapshot: &mut QuicStatsSnapshot, stats: &quinn::ConnectionStats) {
-    snapshot.sent_packets = snapshot
-        .sent_packets
-        .saturating_add(stats.path.sent_packets);
-    snapshot.ack_frames = snapshot.ack_frames.saturating_add(stats.frame_rx.acks);
-    snapshot.lost_packets = snapshot
-        .lost_packets
-        .saturating_add(stats.path.lost_packets);
+fn add_active_stats(snapshot: &mut QuicStatsSnapshot, stats: &QuicConnStats) {
+    snapshot.sent_packets = snapshot.sent_packets.saturating_add(stats.sent);
+    snapshot.ack_frames = snapshot.ack_frames.saturating_add(stats.ack_frames);
+    snapshot.lost_packets = snapshot.lost_packets.saturating_add(stats.lost);
     snapshot.sent_plpmtud_probes = snapshot
         .sent_plpmtud_probes
-        .saturating_add(stats.path.sent_plpmtud_probes);
+        .saturating_add(stats.sent_pmtud_probes);
     snapshot.lost_plpmtud_probes = snapshot
         .lost_plpmtud_probes
-        .saturating_add(stats.path.lost_plpmtud_probes);
-    snapshot.black_holes = snapshot
-        .black_holes
-        .saturating_add(stats.path.black_holes_detected);
+        .saturating_add(stats.lost_pmtud_probes);
+    snapshot.black_holes = snapshot.black_holes.saturating_add(stats.pmtu_drops);
     snapshot.congestion_events = snapshot
         .congestion_events
-        .saturating_add(stats.path.congestion_events);
-    snapshot.flow_received_bytes = snapshot
-        .flow_received_bytes
-        .saturating_add(stats.flow_control.received_bytes);
-    snapshot.flow_sent_bytes = snapshot
-        .flow_sent_bytes
-        .saturating_add(stats.flow_control.sent_bytes);
-    snapshot.tx_bytes = snapshot.tx_bytes.saturating_add(stats.udp_tx.bytes);
-    snapshot.rx_bytes = snapshot.rx_bytes.saturating_add(stats.udp_rx.bytes);
-    snapshot.tx_datagrams = snapshot.tx_datagrams.saturating_add(stats.udp_tx.datagrams);
-    snapshot.rx_datagrams = snapshot.rx_datagrams.saturating_add(stats.udp_rx.datagrams);
-    snapshot.tx_ios = snapshot.tx_ios.saturating_add(stats.udp_tx.ios);
-    snapshot.rx_ios = snapshot.rx_ios.saturating_add(stats.udp_rx.ios);
+        .saturating_add(stats.congestion_events);
+    snapshot.flow_received_bytes = snapshot.flow_received_bytes.saturating_add(stats.rx_bytes);
+    snapshot.flow_sent_bytes = snapshot.flow_sent_bytes.saturating_add(stats.tx_bytes);
+    snapshot.tx_bytes = snapshot.tx_bytes.saturating_add(stats.udp.tx.bytes);
+    snapshot.rx_bytes = snapshot.rx_bytes.saturating_add(stats.udp.rx.bytes);
+    snapshot.tx_datagrams = snapshot.tx_datagrams.saturating_add(stats.udp.tx.datagrams);
+    snapshot.rx_datagrams = snapshot.rx_datagrams.saturating_add(stats.udp.rx.datagrams);
+    snapshot.tx_ios = snapshot.tx_ios.saturating_add(stats.udp.tx.ios);
+    snapshot.rx_ios = snapshot.rx_ios.saturating_add(stats.udp.rx.ios);
 }
 
 /// Return aggregate QUIC counters and averages for active paths.
@@ -212,11 +200,9 @@ pub fn quic_stats_snapshot() -> QuicStatsSnapshot {
         rx_datagrams: metrics.totals.rx_datagrams.load(Ordering::Relaxed),
         tx_ios: metrics.totals.tx_ios.load(Ordering::Relaxed),
         rx_ios: metrics.totals.rx_ios.load(Ordering::Relaxed),
-        transport_tx_would_block: metrics
-            .totals
-            .transport_tx_would_block
-            .load(Ordering::Relaxed),
-        transport_rx_drops: metrics.totals.transport_rx_drops.load(Ordering::Relaxed),
+        // Keep the public compatibility counters even without transport queues.
+        transport_tx_would_block: 0,
+        transport_rx_drops: 0,
         transport_tx_drops: metrics.totals.transport_tx_drops.load(Ordering::Relaxed),
         session_rx_drops: metrics.totals.session_rx_drops.load(Ordering::Relaxed),
         send_timeouts: metrics.totals.send_timeouts.load(Ordering::Relaxed),
@@ -234,14 +220,14 @@ pub fn quic_stats_snapshot() -> QuicStatsSnapshot {
     let mut send_window_available = 0u128;
     for entry in entries.values() {
         add_active_stats(&mut snapshot, &entry.stats);
-        rtt_us += entry.stats.path.rtt.as_micros();
-        cwnd_bytes += entry.stats.path.cwnd as u128;
-        mtu += entry.stats.path.current_mtu as u128;
-        receive_window += u128::from(entry.stats.flow_control.receive_window);
-        receive_window_available += u128::from(entry.stats.flow_control.receive_window_available);
-        stream_receive_window += u128::from(entry.stats.flow_control.stream_receive_window);
-        send_window += u128::from(entry.stats.flow_control.send_window);
-        send_window_available += u128::from(entry.stats.flow_control.send_window_available);
+        rtt_us += entry.stats.rtt.as_micros();
+        cwnd_bytes += entry.stats.cwnd as u128;
+        mtu += entry.stats.mtu as u128;
+        receive_window += u128::from(entry.stats.receive_window);
+        receive_window_available += u128::from(entry.stats.receive_available);
+        stream_receive_window += u128::from(entry.stats.stream_window);
+        send_window += u128::from(entry.stats.send_window);
+        send_window_available += u128::from(entry.stats.send_available);
     }
     let data_sent = snapshot
         .sent_packets
@@ -287,19 +273,6 @@ pub fn record_quic_path_stall() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
-pub(super) fn record_transport_tx_would_block() {
-    quic_metrics()
-        .totals
-        .transport_tx_would_block
-        .fetch_add(1, Ordering::Relaxed);
-}
-
-pub(super) fn record_transport_rx_drop() {
-    quic_metrics()
-        .totals
-        .transport_rx_drops
-        .fetch_add(1, Ordering::Relaxed);
-}
 pub(super) fn record_transport_tx_drop() {
     quic_metrics()
         .totals
@@ -317,7 +290,7 @@ pub(crate) fn record_quic_session_rx_drop() {
 /// Keeps one QUIC connection in the aggregate metrics registry until it is
 /// closed or the owning pooled client drops it.
 pub struct QuicConnectionMonitor {
-    conn: Connection,
+    conn: QuicConnection,
     tracker: Arc<SyncMutex<QuicMetricTracker>>,
     task: Option<tokio::task::AbortHandle>,
 }
@@ -332,7 +305,7 @@ impl Drop for QuicConnectionMonitor {
 }
 
 /// Register a pooled QUIC connection for one-second aggregate sampling.
-pub fn monitor_quic_connection(conn: &Connection) -> QuicConnectionMonitor {
+pub fn monitor_quic_connection(conn: &QuicConnection) -> QuicConnectionMonitor {
     let tracker = Arc::new(SyncMutex::new(QuicMetricTracker::default()));
     tracker.lock().sample(conn.stats());
     let task_conn = conn.clone();
@@ -360,58 +333,47 @@ pub fn monitor_quic_connection(conn: &Connection) -> QuicConnectionMonitor {
 
 struct QuicCarrierPressure {
     quality: Arc<TransportQuality>,
-    remote: SocketAddr,
     sampler: CarrierSampler,
 }
 
 impl QuicCarrierPressure {
-    fn new(quality: Arc<TransportQuality>, mut remote: SocketAddr) -> Self {
-        remote.set_ip(remote.ip().to_canonical());
+    fn new(quality: Arc<TransportQuality>, remote: SocketAddr) -> Self {
+        let ipv6 = remote.ip().to_canonical().is_ipv6();
         Self {
-            sampler: CarrierSampler::new(Arc::clone(&quality), remote.is_ipv6()),
+            sampler: CarrierSampler::new(Arc::clone(&quality), ipv6),
             quality,
-            remote,
         }
     }
 
-    fn observe(&mut self, stats: &quinn::ConnectionStats, mut remote: SocketAddr, at: Instant) {
-        remote.set_ip(remote.ip().to_canonical());
-        if remote != self.remote {
-            self.remote = remote;
-            self.sampler = CarrierSampler::new(Arc::clone(&self.quality), remote.is_ipv6());
-        }
+    fn observe(&mut self, stats: &QuicConnStats, at: Instant) {
         // Confirmation and runtime admission each start a fresh carrier baseline.
-        if !self.quality.is_enabled() || stats.frame_rx.handshake_done == 0 {
+        if !self.quality.is_enabled() || !stats.handshake_confirmed {
             self.sampler.reset();
             return;
         }
-        let Some(transmitted) = stats
-            .path
-            .sent_packets
-            .checked_sub(stats.path.sent_plpmtud_probes)
-        else {
+        let Some(transmitted) = stats.sent.checked_sub(stats.sent_pmtud_probes) else {
             self.sampler.reset();
             return;
         };
         self.sampler.observe(CarrierSample {
             at,
-            rtt: Some(stats.path.rtt),
-            acknowledged: Some(stats.path.acked_ack_eliciting_packets),
+            rtt: Some(stats.rtt),
+            acknowledged: Some(stats.acknowledged),
             transmitted: Some(transmitted),
-            // Quinn already excludes PLPMTUD losses; do not subtract them twice.
-            lost: Some(stats.path.lost_packets),
-            lost_bytes: Some(stats.path.lost_bytes),
-            // These are ACKed stream bytes, not all offered UDP payload bytes.
-            tx_bytes: Some(stats.flow_control.sent_bytes),
-            rx_bytes: Some(stats.flow_control.received_bytes),
-            tx_datagrams: Some(stats.frame_tx.datagram),
-            rx_datagrams: Some(stats.frame_rx.datagram),
+            // Path loss already excludes PLPMTUD losses; do not subtract them twice.
+            lost: Some(stats.lost),
+            lost_bytes: Some(stats.lost_bytes),
+            // Stream accounting is qualified separately by authenticated ACK progress.
+            tx_bytes: Some(stats.tx_bytes),
+            rx_bytes: Some(stats.rx_bytes),
+            tx_datagrams: Some(stats.dgram_sent),
+            rx_datagrams: Some(stats.dgram_recv),
         });
     }
 }
 
 pub(super) struct QuicClientConnectionMonitor {
-    conn: Connection,
+    conn: QuicConnection,
     metrics_enabled: Arc<AtomicBool>,
     tracker: Arc<SyncMutex<QuicMetricTracker>>,
     task: Option<tokio::task::AbortHandle>,
@@ -433,9 +395,8 @@ impl QuicClientConnectionMonitor {
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(&current.quality, &quality))
         {
-            let remote = self.conn.remote_address();
-            let mut sampler = QuicCarrierPressure::new(quality, remote);
-            sampler.observe(&stats, remote, at);
+            let mut sampler = QuicCarrierPressure::new(quality, self.conn.remote_address());
+            sampler.observe(&stats, at);
             *pressure = Some(sampler);
         }
     }
@@ -451,7 +412,7 @@ impl Drop for QuicClientConnectionMonitor {
 }
 
 pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
-    conn: Connection,
+    conn: QuicConnection,
     profiles: Arc<AdaptiveFlowProfiles>,
     ipv6: bool,
     owner: Weak<C>,
@@ -468,9 +429,8 @@ pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
     let mut sampler = AdaptiveFlowSampler::new(&initial_stats, path_now_millis());
     let metrics_enabled = quality.is_some();
     let pressure = Arc::new(SyncMutex::new(quality.map(|quality| {
-        let remote = conn.remote_address();
-        let mut sampler = QuicCarrierPressure::new(quality, remote);
-        sampler.observe(&initial_stats, remote, Instant::now());
+        let mut sampler = QuicCarrierPressure::new(quality, conn.remote_address());
+        sampler.observe(&initial_stats, Instant::now());
         sampler
     })));
     let tracker = Arc::new(SyncMutex::new(QuicMetricTracker::default()));
@@ -509,7 +469,7 @@ pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
                     if task_conn.close_reason().is_none()
                         && let Some(pressure) = task_pressure.lock().as_mut()
                     {
-                        pressure.observe(&stats, task_conn.remote_address(), at);
+                        pressure.observe(&stats, at);
                     }
                 }
             }
@@ -537,18 +497,19 @@ mod tests {
     use super::*;
     use crate::transport_quality::PressureReason;
 
-    fn loss_stats(tick: u64) -> quinn::ConnectionStats {
-        let mut stats = quinn::ConnectionStats::default();
-        stats.frame_rx.handshake_done = 1;
-        stats.path.rtt = Duration::from_millis(20);
-        stats.path.acked_ack_eliciting_packets = 32 * tick;
-        stats.path.sent_packets = 64 * tick;
-        stats.path.sent_plpmtud_probes = 32 * tick;
-        stats.path.lost_plpmtud_probes = 32 * tick;
-        stats.path.lost_packets = 3 * tick;
-        stats.path.lost_bytes = 3600 * tick;
-        stats.frame_tx.datagram = 32 * tick;
-        stats
+    fn loss_stats(tick: u64) -> QuicConnStats {
+        QuicConnStats {
+            handshake_confirmed: true,
+            rtt: Duration::from_millis(20),
+            acknowledged: 32 * tick,
+            sent: 64 * tick,
+            sent_pmtud_probes: 32 * tick,
+            lost_pmtud_probes: 32 * tick,
+            lost: 3 * tick,
+            lost_bytes: 3600 * tick,
+            dgram_sent: 32 * tick,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -559,10 +520,10 @@ mod tests {
         let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
         let now = Instant::now();
         for tick in 0..=2 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
-        pressure.observe(&loss_stats(3), remote, now + Duration::from_secs(3));
+        pressure.observe(&loss_stats(3), now + Duration::from_secs(3));
         let event = quality.snapshot()[0].unwrap();
         assert_eq!(event.reason, PressureReason::Loss);
         assert_eq!(event.observed_at, now + Duration::from_secs(3));
@@ -579,23 +540,22 @@ mod tests {
         for tick in 0..=12 {
             let mut stats = loss_stats(tick);
             // Even one tiny heartbeat each second is below the TUIC idle fence.
-            stats.frame_tx.datagram = tick;
-            stats.flow_control.sent_bytes = 64 * tick;
-            stats.udp_tx.bytes = 65536 * tick;
-            stats.frame_tx.ping = tick;
-            stats.frame_rx.acks = 64 * tick;
-            stats.path.rtt = Duration::from_millis(if tick < 5 { 20 } else { 80 });
-            pressure.observe(&stats, remote, now + Duration::from_secs(tick));
+            stats.dgram_sent = tick;
+            stats.tx_bytes = 64 * tick;
+            stats.udp.tx.bytes = 65536 * tick;
+            stats.ack_frames = 64 * tick;
+            stats.rtt = Duration::from_millis(if tick < 5 { 20 } else { 80 });
+            pressure.observe(&stats, now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot().iter().all(Option::is_none));
         for tick in 13..=24 {
             let mut stats = loss_stats(tick);
-            stats.frame_tx.datagram = 12;
-            stats.flow_control.sent_bytes = 64 * 12;
-            stats.path.sent_packets = stats.path.sent_plpmtud_probes;
-            stats.path.lost_packets = 0;
-            stats.path.lost_bytes = 0;
-            pressure.observe(&stats, remote, now + Duration::from_secs(tick));
+            stats.dgram_sent = 12;
+            stats.tx_bytes = 64 * 12;
+            stats.sent = stats.sent_pmtud_probes;
+            stats.lost = 0;
+            stats.lost_bytes = 0;
+            pressure.observe(&stats, now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot().iter().all(Option::is_none));
     }
@@ -609,9 +569,9 @@ mod tests {
         let now = Instant::now();
         for tick in 0..=8 {
             let mut stats = loss_stats(tick);
-            stats.frame_tx.datagram = 0;
-            stats.frame_rx.datagram = 32 * tick;
-            pressure.observe(&stats, remote, now + Duration::from_secs(tick));
+            stats.dgram_sent = 0;
+            stats.dgram_recv = 32 * tick;
+            pressure.observe(&stats, now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot().iter().all(Option::is_none));
     }
@@ -623,21 +583,21 @@ mod tests {
         let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
         let now = Instant::now();
         for tick in 0..=4 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
         quality.enable();
         for tick in 5..=9 {
             let mut stats = loss_stats(tick);
-            stats.frame_rx.handshake_done = 0;
-            pressure.observe(&stats, remote, now + Duration::from_secs(tick));
+            stats.handshake_confirmed = false;
+            pressure.observe(&stats, now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
         for tick in 10..=12 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
-        pressure.observe(&loss_stats(13), remote, now + Duration::from_secs(13));
+        pressure.observe(&loss_stats(13), now + Duration::from_secs(13));
         assert_eq!(
             quality.snapshot()[0].unwrap().observed_at,
             now + Duration::from_secs(13)
@@ -651,14 +611,14 @@ mod tests {
         let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
         let now = Instant::now();
         for tick in 0..=2 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         quality.enable();
         for tick in 3..=5 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
-        pressure.observe(&loss_stats(6), remote, now + Duration::from_secs(6));
+        pressure.observe(&loss_stats(6), now + Duration::from_secs(6));
         assert_eq!(
             quality.snapshot()[0].unwrap().observed_at,
             now + Duration::from_secs(6)
@@ -673,16 +633,16 @@ mod tests {
         let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
         let now = Instant::now();
         for tick in 0..=2 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         let mut invalid = loss_stats(3);
-        invalid.path.sent_packets = invalid.path.sent_plpmtud_probes - 1;
-        pressure.observe(&invalid, remote, now + Duration::from_secs(3));
+        invalid.sent = invalid.sent_pmtud_probes - 1;
+        pressure.observe(&invalid, now + Duration::from_secs(3));
         for tick in 4..=6 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert!(quality.snapshot()[0].is_none());
-        pressure.observe(&loss_stats(7), remote, now + Duration::from_secs(7));
+        pressure.observe(&loss_stats(7), now + Duration::from_secs(7));
         assert_eq!(
             quality.snapshot()[0].unwrap().observed_at,
             now + Duration::from_secs(7)
@@ -690,57 +650,20 @@ mod tests {
     }
 
     #[test]
-    fn mapped_ipv4_retains_current_pressure_streak() {
+    fn mapped_ipv4_reports_pressure_in_ipv4_family() {
         let quality = Arc::new(TransportQuality::default());
         quality.enable();
-        let remote = "127.0.0.1:443".parse().unwrap();
         let mapped = "[::ffff:127.0.0.1]:443".parse().unwrap();
-        let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
+        let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), mapped);
         let now = Instant::now();
-        for tick in 0..=2 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
+        for tick in 0..=3 {
+            pressure.observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
-        pressure.observe(&loss_stats(3), mapped, now + Duration::from_secs(3));
         assert_eq!(
             quality.snapshot()[0].unwrap().observed_at,
             now + Duration::from_secs(3)
         );
         assert!(quality.snapshot()[1].is_none());
-    }
-
-    #[test]
-    fn peer_tuple_changes_reseed_and_switch_family() {
-        let quality = Arc::new(TransportQuality::default());
-        quality.enable();
-        let remote = "127.0.0.1:443".parse().unwrap();
-        let next_port = "127.0.0.1:444".parse().unwrap();
-        let ipv6 = "[::1]:444".parse().unwrap();
-        let mut pressure = QuicCarrierPressure::new(Arc::clone(&quality), remote);
-        let now = Instant::now();
-        for tick in 0..=2 {
-            pressure.observe(&loss_stats(tick), remote, now + Duration::from_secs(tick));
-        }
-        for tick in 3..=5 {
-            pressure.observe(
-                &loss_stats(tick),
-                next_port,
-                now + Duration::from_secs(tick),
-            );
-        }
-        assert!(quality.snapshot()[0].is_none());
-        pressure.observe(&loss_stats(6), next_port, now + Duration::from_secs(6));
-        let first = quality.snapshot()[0].unwrap().observed_at;
-        assert_eq!(first, now + Duration::from_secs(6));
-        for tick in 7..=9 {
-            pressure.observe(&loss_stats(tick), ipv6, now + Duration::from_secs(tick));
-            assert!(quality.snapshot()[1].is_none());
-        }
-        pressure.observe(&loss_stats(10), ipv6, now + Duration::from_secs(10));
-        assert_eq!(
-            quality.snapshot()[1].unwrap().observed_at,
-            now + Duration::from_secs(10)
-        );
-        assert_eq!(quality.snapshot()[0].unwrap().observed_at, first);
     }
 
     #[tokio::test]
@@ -753,6 +676,7 @@ mod tests {
             async move { endpoint.accept().await.unwrap().await.unwrap() }
         });
         let mut node = honk_config::node::Node {
+            host: "localhost".into(),
             outbound: honk_config::node::OutboundConfig::Hysteria2(Default::default()),
             ..Default::default()
         };
@@ -760,10 +684,7 @@ mod tests {
         let config = quic::client_config(&node, &[b"h3"], quic::QuicClientOptions::default())
             .await
             .unwrap();
-        let endpoint = quic::client_endpoint(false).await.unwrap();
-        let conn = endpoint
-            .connect_with(config, remote, "localhost")
-            .unwrap()
+        let conn = QuicConnection::connect_marked(remote, config, None, None)
             .await
             .unwrap();
         let server = accepted.await.unwrap();
@@ -781,19 +702,19 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(20);
         for tick in 0..=3 {
             monitor.enable_metrics(Arc::clone(&quality));
-            monitor.pressure.lock().as_mut().unwrap().observe(
-                &loss_stats(tick),
-                remote,
-                now + Duration::from_secs(tick),
-            );
+            monitor
+                .pressure
+                .lock()
+                .as_mut()
+                .unwrap()
+                .observe(&loss_stats(tick), now + Duration::from_secs(tick));
         }
         assert_eq!(
             quality.snapshot()[0].unwrap().observed_at,
             now + Duration::from_secs(3)
         );
         drop(monitor);
-        server.close(quinn::VarInt::from_u32(0), b"test complete");
-        endpoint.close(quinn::VarInt::from_u32(0), b"test complete");
-        server_endpoint.close(quinn::VarInt::from_u32(0), b"test complete");
+        server.close(0, b"test complete");
+        server_endpoint.close(0, b"test complete");
     }
 }

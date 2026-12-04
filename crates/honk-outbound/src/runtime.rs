@@ -20,9 +20,7 @@ mod wireguard;
 pub use route::{MAX_ROUTE_RUNTIMES, RouteRuntime};
 pub use tasks::TaskOwner;
 pub use tasks::TaskScope;
-pub(crate) use tasks::{
-    RuntimeEndpoint, SharedTask, new_owned_quic_endpoint, spawn_joinable, spawn_owned,
-};
+pub(crate) use tasks::{SharedTask, spawn_joinable, spawn_owned};
 pub use wireguard::WireGuardRuntime;
 #[cfg(any(feature = "rprx", test))]
 mod vless;

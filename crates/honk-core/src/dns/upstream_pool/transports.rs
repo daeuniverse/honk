@@ -250,9 +250,7 @@ impl UpstreamPool {
                 Arc::clone(&self.active_transport_tasks),
             )?),
             DnsProtocol::Quic => PooledTransport::Doq(DoqClient::new(dial).await?),
-            DnsProtocol::H3 => PooledTransport::Doh3(
-                Doh3Client::new_tracked(dial, Arc::clone(&self.active_transport_tasks)).await?,
-            ),
+            DnsProtocol::H3 => PooledTransport::Doh3(Doh3Client::new(dial).await?),
         })
     }
 
