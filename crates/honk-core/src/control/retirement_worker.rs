@@ -431,6 +431,7 @@ mod tests {
         flow.track(ConnectionEntry {
             id: "admitted-cancellation".to_string(),
             source: client.to_string(),
+            src_mac: None,
             destination: destination.to_string(),
             proxy: "direct".to_string(),
             #[cfg(feature = "native-api")]

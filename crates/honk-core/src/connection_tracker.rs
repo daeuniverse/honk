@@ -203,6 +203,9 @@ pub struct ConnectionSnapshot {
 pub struct ConnectionEntry {
     pub id: String,
     pub source: String,
+    /// Source MAC of the flow's first Ethernet frame in lower-case colon
+    /// form; None when none was captured.
+    pub src_mac: Option<String>,
     pub destination: String,
     pub proxy: String,
     #[cfg(feature = "native-api")]
@@ -357,6 +360,7 @@ impl ConnectionTracker {
         &self,
         network: Option<&str>,
         source: Option<IpAddr>,
+        mac: Option<&str>,
         maximum: usize,
     ) -> Result<Vec<SelectedConnection>, ()> {
         let source = source.map(normalize_ip);
@@ -371,6 +375,7 @@ impl ConnectionTracker {
                         .ok()
                         .is_none_or(|addr| normalize_ip(addr.ip()) != source)
                 })
+                || mac.is_some_and(|mac| entry.src_mac.as_deref() != Some(mac))
             {
                 continue;
             }
@@ -390,12 +395,13 @@ impl ConnectionTracker {
         &self,
         network: Option<&str>,
         source: Option<IpAddr>,
+        mac: Option<&str>,
         maximum: usize,
     ) -> Result<CloseSummary, ()> {
         use futures::StreamExt;
         // All claims precede the first wait; caller cancellation cannot abandon a suffix.
         let mut pending: futures::stream::FuturesUnordered<_> = self
-            .snapshot_close(network, source, maximum)?
+            .snapshot_close(network, source, mac, maximum)?
             .into_iter()
             .map(|selected| self.start_close(selected).wait())
             .collect();
@@ -571,6 +577,7 @@ mod tests {
             ConnectionEntry {
                 id: id.into(),
                 source: "127.0.0.1:1".into(),
+                src_mac: None,
                 destination: "127.0.0.1:2".into(),
                 proxy: "direct".into(),
                 routed_outbound: Some("direct".into()),

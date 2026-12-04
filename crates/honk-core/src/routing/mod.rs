@@ -775,12 +775,14 @@ fn protocol_value(protocol: &str) -> u8 {
 
 /// Normalize MAC to canonical `aa:bb:cc:dd:ee:ff` form.
 /// Accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff`, `aabbccddeeff`.
-fn normalize_mac(s: &str) -> Option<String> {
+pub(crate) fn normalize_mac(s: &str) -> Option<String> {
     let stripped: String = s
         .chars()
         .filter(|&c| c != ':' && c != '-' && c != '.')
         .collect();
-    if stripped.len() != 12 {
+    // Hex digits only: slicing panics inside a multi-byte character, and
+    // from_str_radix accepts a leading sign.
+    if stripped.len() != 12 || !stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes: Vec<u8> = (0..12)
