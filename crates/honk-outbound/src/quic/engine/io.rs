@@ -212,6 +212,8 @@ impl DirectUdp {
                 }
                 (segs[0].info.to, segs.len())
             };
+            #[cfg(all(test, feature = "flow-observation"))]
+            let count = if self.gate.is_some() { 1 } else { count };
             let dest = SockAddr::from(peer);
             let parts = &parts[..count];
             let slab = &batch.slab[batch.segs[i].bytes.start..batch.segs[i + count - 1].bytes.end];
