@@ -63,14 +63,21 @@ fn protocol(err: impl std::fmt::Display) -> H3Error {
 }
 
 fn check_content_length(headers: &[Header], max: usize) -> Result<(), H3Error> {
-    let Some(header) = headers.iter().find(|h| h.name() == b"content-length") else {
-        return Ok(());
-    };
-    let length = std::str::from_utf8(header.value())
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| protocol("invalid HTTP/3 Content-Length"))?;
-    if length > max as u64 {
+    let mut length = None;
+    for header in headers.iter().filter(|h| h.name() == b"content-length") {
+        let n = std::str::from_utf8(header.value())
+            .ok()
+            .map(|v| v.trim_matches([' ', '\t']))
+            .filter(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| protocol("invalid HTTP/3 Content-Length"))?;
+        if length.replace(n).is_some_and(|previous| previous != n) {
+            return Err(protocol("conflicting HTTP/3 Content-Length"));
+        }
+    }
+    if let Some(length) = length
+        && length > max as u64
+    {
         return Err(H3Error::BodyLimit(
             usize::try_from(length).unwrap_or(usize::MAX),
         ));

@@ -244,6 +244,77 @@ async fn oversized_response_fails_only_that_request() {
 }
 
 #[tokio::test]
+async fn content_length_validates_ows_digits_and_all_fields_on_one_connection() {
+    const VALUES: &[&[&[u8]]] = &[
+        &[b" \t4\t"],
+        &[b"+4"],
+        &[b"\r4"],
+        &[b"4\n"],
+        &[b""],
+        &[b"18446744073709551616"],
+        &[b"4", b"5"],
+        &[b"5", b"4"],
+        &[b"4", b" 04\t"],
+        &[b"-4"],
+        &[b"4 0"],
+        &[b"4\x0c"],
+        &[b"4,4"],
+        &[b"4", b"+4"],
+    ];
+    bounded(async {
+        let server = Server::new(server_h3(|h, c| {
+            while let Ok((id, event)) = h.poll(c) {
+                let Event::Headers { list, .. } = event else {
+                    continue;
+                };
+                let index: usize = std::str::from_utf8(&field(&list, b":path")[1..])
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let mut headers = vec![Header::new(b":status", b"200")];
+                headers.extend(
+                    VALUES[index]
+                        .iter()
+                        .map(|v| Header::new(b"content-length", v)),
+                );
+                h.send_response(c, id, &headers, false).unwrap();
+                if field(&list, b"x-body") == b"yes" {
+                    h.send_body(c, id, b"four", true).unwrap();
+                }
+            }
+        }))
+        .await;
+        let conn = connect(server.addr, settings("h3-length", Default::default())).await;
+        let h = H3Client::new(conn.clone()).unwrap();
+        let request = |index, max, body| {
+            let h = &h;
+            async move {
+                let mut hdr = headers(format!("/{index}").as_bytes());
+                hdr.push(Header::new(b"x-body", if body { b"yes" } else { b"no" }));
+                h.send_request(&hdr, Bytes::new(), max).await
+            }
+        };
+        assert!(
+            matches!(request(0, 3, false).await, Err(H3Error::BodyLimit(4))),
+            "OWS length must be checked before DATA"
+        );
+        for index in 1..VALUES.len() {
+            if index == 8 {
+                assert_eq!(request(index, 4, true).await.unwrap().body, b"four");
+            } else {
+                assert!(
+                    matches!(request(index, 4, false).await, Err(H3Error::Protocol(_))),
+                    "malformed length at index {index}"
+                );
+            }
+        }
+        assert_eq!(request(0, 4, true).await.unwrap().body, b"four");
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn early_success_retires_unfinished_upload() {
     bounded(async {
         let (reset, observed) = tokio::sync::oneshot::channel();
