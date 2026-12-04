@@ -23,6 +23,8 @@ use crate::{
 };
 
 pub(super) struct Shared {
+    // Orders local UDP submission and its receipt against close or stream reset. Lock before core.
+    pub(super) submit: Mutex<()>,
     pub core: Mutex<QuicConnCore>,
     pub tx_wake: Notify,
     pub timer_changed: Notify,
@@ -66,7 +68,10 @@ impl Shared {
     }
 
     pub(super) fn close(&self, code: u64, reason: &[u8]) {
-        let events = self.core.lock().close(code, reason);
+        let events = {
+            let _submit = self.submit.lock();
+            self.core.lock().close(code, reason)
+        };
         events.notify();
         self.protocol_progress.notify_waiters();
         self.tx_wake.notify_one();
@@ -193,6 +198,7 @@ impl Driver {
             token.epoch.check()?;
         }
         let shared = Arc::new(Shared {
+            submit: Mutex::new(()),
             core: Mutex::new(core),
             tx_wake: Notify::new(),
             timer_changed: Notify::new(),

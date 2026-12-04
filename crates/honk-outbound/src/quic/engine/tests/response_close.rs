@@ -66,6 +66,7 @@ fn complete_response_precedes_peer_close_in_the_same_receive_batch() {
     let count = datagrams.len();
     let bytes = datagrams.iter().map(|(b, _)| b.len()).sum();
     let shared = Shared {
+        submit: Default::default(),
         core: parking_lot::Mutex::new(p.client),
         tx_wake: Default::default(),
         timer_changed: Default::default(),

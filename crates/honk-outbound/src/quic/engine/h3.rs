@@ -215,11 +215,13 @@ struct Doh3RequestGuard<'a> {
 impl Drop for Doh3RequestGuard<'_> {
     fn drop(&mut self) {
         let shared = self.conn.shared();
+        let submit = shared.submit.lock();
         let mut lock = shared.core.lock();
         let c = &mut *lock;
         if let Some(slot) = c.requests.slots.remove(&self.id) {
             cancel_request(c.h3.as_mut().unwrap(), &mut c.conn, self.id);
             drop(lock);
+            drop(submit);
             drop(slot);
             shared.tx_wake.notify_one();
         }
@@ -228,6 +230,7 @@ impl Drop for Doh3RequestGuard<'_> {
 impl H3Client {
     pub fn new(conn: QuicConnection) -> Result<Self, H3Error> {
         let shared = conn.shared();
+        let submit = shared.submit.lock();
         let mut c = shared.core.lock();
         if let Some(e) = c.close_reason() {
             return Err(e.clone().into());
@@ -243,6 +246,7 @@ impl H3Client {
         }
         let events = c.pump_h3();
         drop(c);
+        drop(submit);
         events.notify();
         shared.tx_wake.notify_one();
         Ok(Self(Arc::new(Session(conn))))

@@ -303,6 +303,174 @@ fn closing_discards_retained_application_ciphertext_and_flushes_local_close() {
 }
 
 #[tokio::test]
+async fn direct_submission_releases_core_but_precedes_close_and_reset() {
+    use std::sync::mpsc;
+
+    bounded(async {
+        for reset in [false, true] {
+            let (seen, delivered) = tokio::sync::oneshot::channel();
+            let mut seen = Some(seen);
+            let server = Server::new(move |c| {
+                let mut buf = [0; 16];
+                while let Ok((n, _)) = c.stream_recv(0, &mut buf) {
+                    match &buf[..n] {
+                        b"ready" => assert_eq!(c.stream_send(0, b"ready", false), Ok(5)),
+                        b"x" => seen.take().unwrap().send(()).unwrap(),
+                        b"" => break,
+                        other => panic!("unexpected bytes: {other:?}"),
+                    }
+                }
+            })
+            .await;
+            let io = Arc::new(direct(None));
+            let driver = Driver::new(
+                DriverIo::Direct(io.clone()),
+                server.addr,
+                settings("submit-order", Default::default()),
+                Admission::default(),
+            )
+            .unwrap();
+            let shared = driver.shared();
+            let conn = QuicConnection::connect(driver, None).await.unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            send.write_all(b"ready").await.unwrap();
+            let mut echo = [0; 5];
+            recv.read_exact(&mut echo).await.unwrap();
+            assert_eq!(&echo, b"ready");
+
+            let (entered, inside) = mpsc::channel();
+            let (attempt, attempting) = mpsc::sync_channel(0);
+            let (done, returned) = mpsc::channel();
+            *io.before_plain.lock() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                attempting.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_eq!(
+                    returned.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout),
+                    "termination returned before the admitted UDP write"
+                );
+            }));
+            let receipt =
+                poll_fn(|cx| send.poll_write_chunks(cx, &mut [Bytes::from_static(b"x")], 0))
+                    .await
+                    .unwrap()
+                    .receipt
+                    .unwrap();
+            let terminator = std::thread::spawn(move || {
+                inside.recv_timeout(Duration::from_secs(3)).unwrap();
+                let progress = shared.core.try_lock_for(Duration::from_secs(1)).is_some();
+                attempt.send(()).unwrap();
+                if reset {
+                    send.reset(17).unwrap();
+                } else {
+                    shared.close(17, b"race");
+                }
+                let _ = done.send(());
+                progress
+            });
+            let confirmed = receipt.await;
+            assert!(
+                terminator.join().unwrap(),
+                "core blocked inside UDP submission"
+            );
+            assert_eq!(confirmed, Ok(true));
+            delivered.await.unwrap();
+            assert!(conn.shutdown(Duration::from_secs(1)).await);
+            if !reset {
+                server.expect_close(17, b"race").await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readiness() {
+    bounded(async {
+        for retry in [false, true] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let remote = receiver.local_addr().unwrap();
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.connect(remote).unwrap();
+            let trigger = socket.try_clone().unwrap();
+            let io = Arc::new(DirectUdp::new(socket, None).unwrap());
+            let cfg = settings("close-admission", Default::default());
+            let cid = quiche::ConnectionId::from_ref(b"testpeer");
+            let mut p = Pipe {
+                client: cfg.connect(&cid, io.local, remote).unwrap(),
+                server: quiche::accept(&cid, None, remote, io.local, &mut Peer::new().config)
+                    .unwrap(),
+                now: Instant::now(),
+                batch: TxBatch::default(),
+            };
+            p.handshake().unwrap();
+            p.turn();
+            let receipt = write(&mut p.client, 0, &mut [Bytes::from_static(b"old")], 0, true)
+                .receipt
+                .unwrap();
+            prepare_batch(&mut p.client, &mut p.batch, p.now, 1).unwrap();
+            assert_eq!(p.batch.ranges, [(0, 0..3)]);
+            let driver = Driver::from_core(
+                DriverIo::Direct(io.clone()),
+                io.local,
+                remote,
+                p.client,
+                Admission::default(),
+            )
+            .unwrap();
+            let shared = driver.shared();
+            let mut state = TxState::new(false);
+            if retry {
+                let (attempt, attempted) = tokio::sync::oneshot::channel();
+                io.plain_send.lock().push_back(Err(libc::EAGAIN));
+                *io.before_plain.lock() = Some(Box::new(move || attempt.send(()).unwrap()));
+                let mut send = std::pin::pin!(io.send(&shared, &mut p.batch, &mut state, 1, false));
+                tokio::select! {
+                    biased;
+                    r = &mut send => panic!("EAGAIN completed submission: {r:?}"),
+                    r = attempted => r.unwrap(),
+                }
+                shared.close(17, b"closed");
+                // HUP supplies a real epoll edge after Tokio cleared the injected EAGAIN.
+                socket2::SockRef::from(&trigger)
+                    .shutdown(std::net::Shutdown::Both)
+                    .unwrap();
+                send.await.unwrap();
+            } else {
+                shared.close(17, b"closed");
+                io.send(&shared, &mut p.batch, &mut state, 1, false)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(receipt.await, Ok(false));
+            assert_eq!(p.batch.next_seg_idx, 0);
+            let tx = shared.core.lock().udp.tx;
+            assert_eq!((tx.ios, tx.datagrams, tx.bytes), (u64::from(retry), 0, 0));
+            let mut wire = [0; 1500];
+            assert_eq!(
+                receiver.try_recv(&mut wire).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            if !retry {
+                let (_, closing) =
+                    prepare_batch(&mut shared.core.lock(), &mut p.batch, p.now, 1).unwrap();
+                assert!(closing);
+                io.send(&shared, &mut p.batch, &mut state, 1, closing)
+                    .await
+                    .unwrap();
+                let (n, from) = receiver.recv_from(&mut wire).await.unwrap();
+                p.server
+                    .recv_at(&mut wire[..n], quiche::RecvInfo { from, to: remote }, p.now)
+                    .unwrap();
+                assert_eq!(p.server.peer_error().unwrap().reason, b"closed");
+                assert!(!p.server.stream_readable(0));
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn brutal_full_duplex_drains_downstream_while_upload_is_saturated() {
     bounded(async {
         const UP: usize = 384 * 1024;

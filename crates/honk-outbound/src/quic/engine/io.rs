@@ -39,6 +39,8 @@ pub(crate) struct DirectUdp {
     pub(super) gso_error: Arc<std::sync::atomic::AtomicI32>,
     #[cfg(test)]
     pub(super) plain_send: Mutex<std::collections::VecDeque<Result<usize, i32>>>,
+    #[cfg(test)]
+    pub(super) before_plain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(all(test, feature = "flow-observation"))]
     pub(crate) gate: Option<Arc<crate::quic::testutil::SubmissionGate>>,
 }
@@ -80,6 +82,8 @@ impl DirectUdp {
             gso_error: Default::default(),
             #[cfg(test)]
             plain_send: Default::default(),
+            #[cfg(test)]
+            before_plain: Default::default(),
             #[cfg(all(test, feature = "flow-observation"))]
             gate: None,
         })
@@ -196,27 +200,17 @@ impl DirectUdp {
         }
         while batch.next_seg_idx < end {
             let i = batch.next_seg_idx;
-            let mut parts = [&[][..]; MAX_SEND];
             let (peer, count) = if self.filter.is_some() {
                 let rest = &state.filtered[i - start..n];
                 let dest = rest[0].0;
                 let count = rest.iter().take_while(|(addr, _)| *addr == dest).count();
-                for (slot, (_, wire)) in parts.iter_mut().zip(&rest[..count]) {
-                    *slot = wire;
-                }
                 (dest, count)
             } else {
-                let segs = &batch.segs[i..end];
-                for (slot, seg) in parts.iter_mut().zip(segs) {
-                    *slot = &batch.slab[seg.bytes.clone()];
-                }
-                (segs[0].info.to, segs.len())
+                (batch.segs[i].info.to, end - i)
             };
             #[cfg(all(test, feature = "flow-observation"))]
             let count = if self.gate.is_some() { 1 } else { count };
             let dest = SockAddr::from(peer);
-            let parts = &parts[..count];
-            let slab = &batch.slab[batch.segs[i].bytes.start..batch.segs[i + count - 1].bytes.end];
             #[cfg(all(test, feature = "flow-observation"))]
             let confirmed = if let Some(g) = &self.gate {
                 let relevant = || {
@@ -238,10 +232,24 @@ impl DirectUdp {
                 .socket
                 .async_io(Interest::WRITABLE, |socket| {
                     // A retained write can outlive a TX turn and a concurrent close.
-                    let core = shared.core.lock();
-                    if !can_submit(&core, closing) {
+                    let _submit = shared.submit.lock();
+                    if !can_submit(&shared.core.lock(), closing) {
                         return Ok(None);
                     }
+                    let segs = &batch.segs[i..i + count];
+                    let mut parts = [&[][..]; MAX_SEND];
+                    let parts = &mut parts[..count];
+                    if self.filter.is_some() {
+                        for (slot, (_, wire)) in parts.iter_mut().zip(&state.filtered[i - start..])
+                        {
+                            *slot = wire;
+                        }
+                    } else {
+                        for (slot, seg) in parts.iter_mut().zip(segs) {
+                            *slot = &batch.slab[seg.bytes.clone()];
+                        }
+                    }
+                    let slab = &batch.slab[segs[0].bytes.start..segs[count - 1].bytes.end];
                     calls += 1;
                     let (result, plain) = if state.gso
                         && count > 1
@@ -254,14 +262,9 @@ impl DirectUdp {
                     } else {
                         (self.send_plain(socket, &dest, parts), true)
                     };
-                    match result {
-                        Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-                        Ok(sent) => Ok(Some((
-                            core,
-                            sent,
-                            confirmed,
-                            parts[..sent].iter().map(|p| p.len()).sum(),
-                        ))),
+                    let (sent, confirmed, bytes) = match result {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(sent) => (sent, confirmed, parts[..sent].iter().map(|p| p.len()).sum()),
                         // sendmmsg returns its committed prefix before reporting an error at its head.
                         Err(e)
                             if plain
@@ -270,19 +273,19 @@ impl DirectUdp {
                                     Some(libc::EMSGSIZE | libc::ENOBUFS)
                                 ) =>
                         {
-                            Ok(Some((core, 1, false, 0)))
+                            (1, false, 0)
                         }
-                        Err(e) => Err(e),
-                    }
+                        Err(e) => return Err(e),
+                    };
+                    let notifications = shared
+                        .core
+                        .lock()
+                        .submitted(batch, sent, confirmed, bytes, calls, state.gso);
+                    Ok(Some(notifications))
                 })
                 .await;
             match outcome {
-                Ok(Some((mut core, count, confirmed, bytes))) => {
-                    let notifications =
-                        core.submitted(batch, count, confirmed, bytes, calls, state.gso);
-                    drop(core);
-                    notifications.notify();
-                }
+                Ok(Some(notifications)) => notifications.notify(),
                 other => {
                     if calls != 0 {
                         let notifications = shared
@@ -304,6 +307,10 @@ impl DirectUdp {
         dest: &SockAddr,
         parts: &[&[u8]],
     ) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_plain.lock().take() {
+            hook();
+        }
         #[cfg(test)]
         let parts = match self.plain_send.lock().pop_front() {
             Some(Ok(count)) => &parts[..count],

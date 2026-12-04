@@ -501,6 +501,7 @@ impl QuicSendStream {
             return Ok(());
         }
         let shared = self.conn.shared();
+        let submit = reset.map(|_| shared.submit.lock());
         let mut core = shared.core.lock();
         if let Some(e) = core.waiters.writer_error(self.id) {
             return Err(e.clone());
@@ -521,6 +522,7 @@ impl QuicSendStream {
         core.waiters.write.remove(&self.id);
         let notifications = reset.map(|_| core.receipts.fail_stream(self.id));
         drop(core);
+        drop(submit);
         if let Some(n) = notifications {
             n.notify();
         }
