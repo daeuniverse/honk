@@ -412,7 +412,7 @@ async fn test_into_tcp_stream_plain_tcp() {
 }
 
 #[tokio::test]
-async fn test_raw_fd_plain_tcp() {
+async fn test_borrowed_fd_plain_tcp() {
     use std::os::unix::io::AsRawFd;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -423,11 +423,11 @@ async fn test_raw_fd_plain_tcp() {
         target_addr: addr,
         target_domain: None,
     };
-    assert_eq!(ps.raw_fd(), Some(expected));
+    assert_eq!(ps.borrowed_fd().map(|fd| fd.as_raw_fd()), Some(expected));
 }
 
 #[tokio::test]
-async fn test_raw_fd_none_for_non_tcp() {
+async fn test_borrowed_fd_none_for_non_tcp() {
     // A stream without a reachable socket (duplex bridge, as used by
     // the WebSocket transport) must report "cannot probe".
     let (client, _server) = tokio::io::duplex(64);
@@ -437,7 +437,83 @@ async fn test_raw_fd_none_for_non_tcp() {
         target_addr: addr,
         target_domain: None,
     };
-    assert_eq!(ps.raw_fd(), None);
+    assert!(ps.borrowed_fd().is_none());
+}
+
+#[tokio::test]
+async fn test_borrowed_fd_plain_and_batched_tls_trojan() {
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let handler = crate::proxy::trojan::TrojanHandler::new();
+        let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
+
+        let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_listener.local_addr().unwrap();
+        let plain_tcp = tokio::net::TcpStream::connect(plain_addr).await.unwrap();
+        let plain_expected = plain_tcp.as_raw_fd();
+        let (_plain_peer, _) = plain_listener.accept().await.unwrap();
+        let mut plain_node = Node::from_share_link(&format!(
+            "trojan://secret@{plain_addr}?sni=localhost#plain-fd"
+        ))
+        .unwrap();
+        plain_node.tls_mut().unwrap().enabled = false;
+        plain_node.id = plain_node.derive_id();
+        let plain_ps = handler
+            .dial_with_tcp(&plain_node, target, None, plain_tcp, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            plain_ps.borrowed_fd().map(|fd| fd.as_raw_fd()),
+            Some(plain_expected)
+        );
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+        let server_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut header = [0u8; 68];
+            tls.read_exact(&mut header).await.unwrap();
+            let _ = done_rx.await;
+            let _ = tls.shutdown().await;
+        });
+
+        let tls_tcp = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        let tls_expected = tls_tcp.as_raw_fd();
+        let mut tls_node = Node::from_share_link(&format!(
+            "trojan://secret@{server_addr}?sni=localhost&allowInsecure=1#tls-fd"
+        ))
+        .unwrap();
+        tls_node.id = tls_node.derive_id();
+        let tls_ps = handler
+            .dial_with_tcp(&tls_node, target, None, tls_tcp, Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            tls_ps.borrowed_fd().map(|fd| fd.as_raw_fd()),
+            Some(tls_expected)
+        );
+        let _ = done_tx.send(());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

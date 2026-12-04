@@ -68,6 +68,12 @@ pub(crate) struct ObservedTcp {
     active: bool,
 }
 
+impl std::os::fd::AsFd for ObservedTcp {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
 impl std::os::fd::AsRawFd for ObservedTcp {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         std::os::fd::AsRawFd::as_raw_fd(&self.inner)
