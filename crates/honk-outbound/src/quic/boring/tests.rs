@@ -727,3 +727,28 @@ fn cross_impl_initial_keys_match_rustls() {
         assert_eq!(buf, original, "{name} HP roundtrip");
     }
 }
+
+/// IP-literal server names must not be sent as SNI (RFC 6066 defines SNI
+/// for DNS names only); their certificates verify against iPAddress SANs.
+/// Regression: the QUIC session setup sent the IP as SNI and verified it
+/// as a DNS name, so IP-certificate Hysteria2 servers failed with
+/// CERTIFICATE_VERIFY_FAILED.
+#[test]
+fn ip_server_name_sends_no_sni() {
+    let ctx = SslContextBuilder::new(SslMethod::tls()).unwrap().build();
+
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    assert!(apply_server_name(&mut ssl, "203.0.113.10").unwrap());
+    assert_eq!(ssl.servername(boring::ssl::NameType::HOST_NAME), None);
+
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    assert!(apply_server_name(&mut ssl, "2001:db8::1").unwrap());
+    assert_eq!(ssl.servername(boring::ssl::NameType::HOST_NAME), None);
+
+    let mut ssl = Ssl::new(&ctx).unwrap();
+    assert!(!apply_server_name(&mut ssl, "example.com").unwrap());
+    assert_eq!(
+        ssl.servername(boring::ssl::NameType::HOST_NAME),
+        Some("example.com")
+    );
+}
