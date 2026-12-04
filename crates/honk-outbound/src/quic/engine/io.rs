@@ -253,7 +253,12 @@ impl DirectUdp {
                     calls += 1;
                     let (result, plain) = if state.gso
                         && count > 1
-                        && slab.len() <= if peer.is_ipv4() { 65_507 } else { 65_527 }
+                        && slab.len()
+                            <= if peer.ip().to_canonical().is_ipv4() {
+                                65_507
+                            } else {
+                                65_527
+                            }
                         && let Some(stride) = batch.gso_stride
                     {
                         let result = self.segmented(socket, &dest, slab, stride, &mut state.gso);
@@ -265,6 +270,9 @@ impl DirectUdp {
                     let (sent, confirmed, bytes) = match result {
                         Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                         Ok(sent) => (sent, confirmed, parts[..sent].iter().map(|p| p.len()).sum()),
+                        Err(e) if !plain && e.raw_os_error() == Some(libc::ENOBUFS) => {
+                            (count, false, 0)
+                        }
                         // sendmmsg returns its committed prefix before reporting an error at its head.
                         Err(e)
                             if plain

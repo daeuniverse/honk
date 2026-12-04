@@ -384,6 +384,198 @@ async fn direct_submission_releases_core_but_precedes_close_and_reset() {
     .await;
 }
 
+fn direct_pipe(local: SocketAddr, remote: SocketAddr) -> Pipe {
+    let cfg = settings(
+        "direct-submit",
+        TransportOptions {
+            disable_pmtud: true,
+            ..Default::default()
+        },
+    );
+    let mut p = Pipe {
+        client: cfg
+            .connect(&quiche::ConnectionId::from_ref(b"client01"), local, remote)
+            .unwrap(),
+        server: quiche::accept(
+            &quiche::ConnectionId::from_ref(b"server01"),
+            None,
+            remote,
+            local,
+            &mut Peer::new().config,
+        )
+        .unwrap(),
+        now: Instant::now(),
+        batch: TxBatch::default(),
+    };
+    p.handshake().unwrap();
+    p.turn();
+    p
+}
+
+#[tokio::test]
+async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
+    bounded(async {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let remote = receiver.local_addr().unwrap();
+        let io = Arc::new(direct(None));
+        let mut p = direct_pipe(io.local, remote);
+        p.client.gso_enabled = true;
+        let mtu = p.client.conn.max_send_udp_payload_size();
+        let written = write(
+            &mut p.client,
+            0,
+            &mut [Bytes::from(vec![7; 4 * mtu])],
+            0,
+            false,
+        );
+        assert_eq!(written.bytes, 4 * mtu);
+        let offsets = [0, mtu as u64, 2 * mtu as u64];
+        let [first, second, mut tail] = offsets.map(|n| p.client.receipts.register(0, n..n + 1));
+        p.client.conn.stream_priority(0, 255, false).unwrap();
+        prepare_batch(&mut p.client, &mut p.batch, p.now, 3).unwrap();
+        assert_eq!(p.batch.gso_stride, Some(mtu as u16));
+        assert_eq!(p.batch.segs.len(), 3);
+        for (seg, offset) in p.batch.segs.iter().zip(offsets) {
+            assert_eq!(seg.bytes.len(), mtu);
+            assert!(
+                p.batch.ranges[seg.stream_ranges.clone()]
+                    .iter()
+                    .any(|(id, range)| *id == 0 && range.contains(&offset))
+            );
+        }
+        let driver = Driver::from_core(
+            DriverIo::Direct(io.clone()),
+            io.local,
+            remote,
+            p.client,
+            Admission::default(),
+        )
+        .unwrap();
+        let shared = driver.shared();
+        let mut state = TxState::new(true);
+        io.gso_error.store(libc::ENOBUFS, SeqCst);
+        io.send(&shared, &mut p.batch, &mut state, 2, false)
+            .await
+            .expect("GSO ENOBUFS must not terminate the carrier");
+        assert_eq!((first.await, second.await), (Ok(false), Ok(false)));
+        assert!(matches!(
+            tail.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(p.batch.next_seg_idx, 2);
+        {
+            let core = shared.core.lock();
+            assert!(core.close_reason().is_none() && core.gso_enabled);
+            let tx = core.udp.tx;
+            assert_eq!((tx.datagrams, tx.bytes, tx.ios), (0, 0, 1));
+        }
+        let mut wire = [0; 1500];
+        assert_eq!(
+            receiver.recv_from(&mut wire).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        io.send(&shared, &mut p.batch, &mut state, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(tail.await, Ok(true));
+        let (n, from) = receiver.recv_from(&mut wire).unwrap();
+        assert_eq!(&wire[..n], &p.batch.slab[p.batch.segs[2].bytes.clone()]);
+        let info = quiche::RecvInfo { from, to: remote };
+        p.server.recv_at(&mut wire[..n], info, p.now).unwrap();
+        assert!(!p.server.stream_readable(0));
+        let receipt = {
+            let mut core = shared.core.lock();
+            let written = write(&mut core, 4, &mut [Bytes::from_static(b"next")], 0, true);
+            core.conn.stream_priority(4, 0, false).unwrap();
+            prepare_batch(&mut core, &mut p.batch, p.now, 1).unwrap();
+            written.receipt.unwrap()
+        };
+        io.send(&shared, &mut p.batch, &mut state, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(receipt.await, Ok(true));
+        let n = receiver.recv(&mut wire).unwrap();
+        p.server.recv_at(&mut wire[..n], info, p.now).unwrap();
+        let (n, _) = p.server.stream_recv(4, &mut wire).unwrap();
+        assert_eq!(&wire[..n], b"next");
+        assert!(!p.server.stream_readable(0));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn direct_gso_uses_the_wire_family_payload_limit() {
+    for (ip, mapped, bytes, tries_gso) in [
+        ("127.0.0.1:0", true, 65_508usize, false),
+        ("127.0.0.1:0", true, 65_507, true),
+        ("127.0.0.1:0", false, 65_507, true),
+        ("[::1]:0", false, 65_527, true),
+    ] {
+        let receiver = std::net::UdpSocket::bind(ip).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut peer = receiver.local_addr().unwrap();
+        let domain = if mapped || peer.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap();
+        if mapped {
+            socket.set_only_v6(false).unwrap();
+            peer.set_ip(std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().into());
+        }
+        let bind: SocketAddr = if mapped { "[::]:0" } else { ip }.parse().unwrap();
+        socket.bind(&bind.into()).unwrap();
+        let io = Arc::new(DirectUdp::new(socket.into(), None).unwrap());
+        let driver = Driver::new(
+            DriverIo::Direct(io.clone()),
+            peer,
+            settings("wire-limit", Default::default()),
+            Admission::default(),
+        )
+        .unwrap();
+        let shared = driver.shared();
+        let stride = bytes.div_ceil(2);
+        let mut batch = TxBatch {
+            slab: vec![0; bytes],
+            gso_stride: Some(stride as u16),
+            ..Default::default()
+        };
+        batch.slab[stride..].fill(1);
+        for span in [0..stride, stride..bytes] {
+            batch.segs.push(FlatSegMeta {
+                bytes: span,
+                info: quiche::SendInfo {
+                    from: io.local,
+                    to: peer,
+                    at: Instant::now(),
+                },
+                stream_ranges: 0..0,
+            });
+        }
+        // Refusal witnesses the GSO branch without depending on the NIC's offload support.
+        io.gso_error.store(libc::EOPNOTSUPP, SeqCst);
+        io.send(&shared, &mut batch, &mut TxState::new(true), 2, false)
+            .await
+            .expect("wire-family cap must choose plain before InvalidInput");
+        assert_eq!(
+            io.gso_error.load(SeqCst),
+            if tries_gso { 0 } else { libc::EOPNOTSUPP }
+        );
+        let mut wire = vec![0; stride];
+        for seg in &batch.segs {
+            let n = receiver.recv(&mut wire).unwrap();
+            assert_eq!(&wire[..n], &batch.slab[seg.bytes.clone()]);
+        }
+        let tx = shared.core.lock().udp.tx;
+        assert_eq!(
+            (tx.datagrams, tx.bytes, tx.ios),
+            (2, bytes as u64, 1 + u64::from(tries_gso))
+        );
+    }
+}
+
 #[tokio::test]
 async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readiness() {
     bounded(async {
@@ -394,17 +586,7 @@ async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readin
             socket.connect(remote).unwrap();
             let trigger = socket.try_clone().unwrap();
             let io = Arc::new(DirectUdp::new(socket, None).unwrap());
-            let cfg = settings("close-admission", Default::default());
-            let cid = quiche::ConnectionId::from_ref(b"testpeer");
-            let mut p = Pipe {
-                client: cfg.connect(&cid, io.local, remote).unwrap(),
-                server: quiche::accept(&cid, None, remote, io.local, &mut Peer::new().config)
-                    .unwrap(),
-                now: Instant::now(),
-                batch: TxBatch::default(),
-            };
-            p.handshake().unwrap();
-            p.turn();
+            let mut p = direct_pipe(io.local, remote);
             let receipt = write(&mut p.client, 0, &mut [Bytes::from_static(b"old")], 0, true)
                 .receipt
                 .unwrap();
