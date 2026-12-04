@@ -254,7 +254,7 @@ pub(super) async fn deliver_source_reply(
                     return SourceReplyDisposition::Observed;
                 }
             }
-            endpoint.advance_reply_at(monotonic_nanos());
+            endpoint.advance_reply_at(monotonic_nanos(), 1);
             if let Some(elapsed) = endpoint.take_first_reply_metric() {
                 owner.stats.record_udp_first_reply_latency(elapsed);
             }

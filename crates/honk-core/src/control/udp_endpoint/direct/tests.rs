@@ -24,6 +24,26 @@ fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     }
 }
 
+#[tokio::test]
+async fn four_tun_queues_fund_two_reply_batches_on_one_busy_flow() {
+    let client = "192.0.2.1:41832".parse().unwrap();
+    let (device, sender) = Device::new(4, client, "198.51.100.4:53".parse().unwrap(), false);
+    let budget = device.scopes[device.index].budget();
+    for n in 0..(2 * crate::tun::pump::BATCH) {
+        assert!(
+            matches!(
+                futures::poll!(std::pin::pin!(sender.send_to(&[1], client))),
+                std::task::Poll::Ready(Ok(1))
+            ),
+            "bulk credit ran out at reply {n}"
+        );
+    }
+    assert!(futures::poll!(std::pin::pin!(sender.send_to(&[1], client))).is_pending());
+    drop(sender);
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+}
+
 fn host_unavailable(errno: Option<i32>) -> bool {
     matches!(
         errno,

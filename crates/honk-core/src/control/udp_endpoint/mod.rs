@@ -523,15 +523,15 @@ impl UdpEndpoint {
     }
 
     pub fn mark_reply(&self) {
-        self.mark_reply_at(monotonic_nanos());
+        self.mark_reply_at(monotonic_nanos(), 1);
     }
 
-    fn mark_reply_at(&self, now: i64) {
-        self.advance_reply_at(now);
+    fn mark_reply_at(&self, now: i64, count: usize) {
+        self.advance_reply_at(now, count);
         self.reply_notify.notify_waiters();
     }
 
-    fn advance_reply_at(&self, now: i64) {
+    fn advance_reply_at(&self, now: i64, count: usize) {
         let first = !self.has_reply.swap(true, Ordering::Relaxed);
         if first && let Some(flow) = self.native.flow() {
             flow.transition(
@@ -542,7 +542,7 @@ impl UdpEndpoint {
             );
         }
         self.refresh_at(now);
-        self.reply_epoch.fetch_add(1, Ordering::Release);
+        self.reply_epoch.fetch_add(count as u64, Ordering::Release);
     }
 
     fn take_first_reply_metric(&self) -> Option<Duration> {

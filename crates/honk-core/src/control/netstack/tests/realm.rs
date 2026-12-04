@@ -28,7 +28,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
         tso4: true,
         ..TxCaps::NONE
     };
-    for queues in [1, 2, 3, 8] {
+    for (queues, bulk_per_queue) in [(1, 128), (2, 64), (3, 64), (4, 64), (8, 64)] {
         let (realm, owners) = capture_tun_realm(1280, queues, caps, &budget).unwrap();
         assert_eq!(realm.owners().len(), queues);
         assert_eq!(owners.len(), queues);
@@ -44,7 +44,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             let inner = scope.0.inner.lock();
             let ledger = inner.ledger.drain_state();
             assert_eq!(ledger.control_free, share(CAPTURE_CONTROL_FRAMES));
-            assert_eq!(ledger.bulk_free, share(128));
+            assert_eq!(ledger.bulk_free, bulk_per_queue);
             assert_eq!(inner.waiters.len(), share(256));
             assert_eq!(
                 inner.slots.len(),

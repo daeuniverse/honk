@@ -377,7 +377,7 @@ pub(crate) fn capture_tun_realm(
     let (scopes, owners) = capture_partition(
         mtu,
         1,
-        128,
+        128.max(queues.saturating_mul(64)),
         queues,
         u16::MAX as usize,
         caps,

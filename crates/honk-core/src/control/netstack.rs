@@ -1439,14 +1439,7 @@ impl Shared {
         loop {
             let (index, id, callback) = {
                 let mut inner = self.inner.lock();
-                if inner.closed_apps == 0 {
-                    break;
-                }
-                let protocol_changed = inner
-                    .stack
-                    .as_mut()
-                    .is_some_and(Stack::take_tcp_retention_change);
-                if !inner.reap_pending && !protocol_changed {
+                if !inner.needs_reap() {
                     break;
                 }
                 let found = inner.slots.iter().position(|slot| {
@@ -1508,6 +1501,17 @@ impl Shared {
 }
 
 impl Inner {
+    fn needs_reap(&mut self) -> bool {
+        if self.closed_apps == 0 {
+            return false;
+        }
+        self.reap_pending |= self
+            .stack
+            .as_mut()
+            .is_some_and(Stack::take_tcp_retention_change);
+        self.reap_pending
+    }
+
     fn send_reserved_udp(
         &mut self,
         lease: FrameLease,
@@ -2441,19 +2445,18 @@ impl PacketDriver {
             return;
         }
         let shared = &self.scope.0;
-        let wakes = {
-            let mut inner = shared.inner.lock();
-            if inner.rights != Rights::Driven {
-                self.deadline = None;
-                return;
-            }
-            if inner.turn_needs_scan.is_none() {
-                register(&mut inner.output_waker, cx.waker());
-            }
-            Shared::events(&mut inner, None)
-        };
-        shared.reap();
         let mut inner = shared.inner.lock();
+        if inner.rights != Rights::Driven {
+            self.deadline = None;
+            return;
+        }
+        if inner.turn_needs_scan.is_none() {
+            register(&mut inner.output_waker, cx.waker());
+        }
+        let wakes = Shared::events(&mut inner, None);
+        if inner.needs_reap() {
+            MutexGuard::unlocked(&mut inner, || shared.reap());
+        }
         let armed = inner.output_waker.take();
         if inner.finish() {
             shared.stack_present.store(false, Ordering::Release);

@@ -623,6 +623,14 @@ impl DirectReactor {
         })
     }
 
+    pub(crate) fn has_tcp_work(&self, turn: &ServiceTurn, now: Instant) -> bool {
+        turn.ready != 0
+            || (turn.timers != 0
+                && [DRAIN, REPORT]
+                    .into_iter()
+                    .any(|kind| self.head(kind).is_some_and(|(_, deadline)| deadline <= now)))
+    }
+
     /// The caller closes and reaps the original flow before waking its completion task.
     pub(crate) fn next_finished(
         &mut self,

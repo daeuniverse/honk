@@ -756,7 +756,7 @@ async fn run_owned(
             }
             Some(Turn::Serviced(Ok(()))) | None => {}
         }
-        tokio::task::yield_now().await;
+        tokio::task::coop::consume_budget().await;
     };
     if !runtime.closing
         && let Err(error) = runtime.close_capture()

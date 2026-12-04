@@ -190,7 +190,7 @@ impl Worker {
                     outcome = Err(error);
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::task::coop::consume_budget().await;
         }
     }
 }

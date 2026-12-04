@@ -76,7 +76,14 @@ pub(super) async fn receive_loop(
         };
         let delivered = reply_socket.send_to(&buf[..n], client_addr).await;
         delivered.map_err(|error| endpoint.delivery_error(error))?;
-        endpoint.delivered(n, &alive_set, &stats, &outbound_tracker, monotonic_nanos());
+        endpoint.delivered_batch(
+            1,
+            n,
+            &alive_set,
+            &stats,
+            &outbound_tracker,
+            monotonic_nanos(),
+        );
     }
 }
 
@@ -120,21 +127,22 @@ impl UdpEndpoint {
         local_reply_error(error)
     }
 
-    pub(in crate::control::udp_endpoint) fn delivered(
+    pub(in crate::control::udp_endpoint) fn delivered_batch(
         &self,
-        n: usize,
+        count: usize,
+        bytes: usize,
         alive: &honk_outbound::alive::AliveDialerSet,
         stats: &StatsManager,
         outbound: &OutboundTracker,
         now: i64,
     ) {
-        self.mark_reply_at(now);
+        self.mark_reply_at(now, count);
         if let Some(elapsed) = self.take_first_reply_metric() {
             stats.record_udp_first_reply_latency(elapsed);
         }
-        self.tracker_download(n as u64);
-        self.score_reply(n as u64);
-        outbound.add_bytes(0, n as u64);
+        self.tracker_download(bytes as u64);
+        self.score_reply(bytes as u64);
+        outbound.add_bytes(0, bytes as u64);
         if self.take_alive_report_slot_at(now) {
             if let Some(evidence) = &self.evidence {
                 evidence.report_reply();

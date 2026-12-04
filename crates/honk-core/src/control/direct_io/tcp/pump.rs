@@ -5,7 +5,7 @@ use honk_netstack::StreamError;
 use std::io::{IoSliceMut, Read, Write};
 use std::net::Shutdown;
 
-const DIRECTION_BYTES: usize = 64 << 10;
+const DIRECTION_BYTES: usize = 256 << 10;
 const SMALL_READ: usize = 4 << 10;
 const CALLS: usize = 8;
 

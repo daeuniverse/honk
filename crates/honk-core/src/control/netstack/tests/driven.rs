@@ -681,6 +681,32 @@ async fn held_output_blocks_driver_return_until_its_actual_release() {
 }
 
 #[tokio::test]
+async fn idle_finish_turn_rearms_the_current_device_without_postponing_credit() {
+    let now = Instant::now();
+    let (scope, owner, _) = runtime(now);
+    let mut driver = owner.hand_off();
+    let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
+    let client = "10.0.0.2:40000".parse().unwrap();
+    sender.send_to(b"held", client).await.unwrap();
+    let held = exported(&mut driver, &mut context(), TxClass::Bulk).unwrap();
+    let mut next = std::pin::pin!(sender.send_to(b"next", client));
+    assert!(next.as_mut().poll(&mut context()).is_pending());
+    let old = Arc::new(DeviceWakes(AtomicUsize::new(0)));
+    let current = Arc::new(DeviceWakes(AtomicUsize::new(0)));
+    for (elapsed, target) in [(Duration::ZERO, &old), (READINESS_FALLBACK / 2, &current)] {
+        let waker = Waker::from(Arc::clone(target));
+        driver.begin_turn(now + elapsed);
+        driver.finish_turn(&mut Context::from_waker(&waker), now + elapsed);
+        assert_eq!(driver.deadline(), Some(now + READINESS_FALLBACK));
+    }
+    assert_eq!(old.0.load(Ordering::SeqCst), 0);
+    held.release();
+    assert!(next.as_mut().poll(&mut context()).is_ready());
+    assert_eq!(old.0.load(Ordering::SeqCst), 0);
+    assert_ne!(current.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn driven_refund_fallback_stays_armed_until_serviced() {
     let now = Instant::now();
     let (scope, owner, _) = runtime(now);

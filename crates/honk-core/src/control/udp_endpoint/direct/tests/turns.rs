@@ -1,5 +1,14 @@
 use super::*;
 
+#[derive(Default)]
+struct DeviceWakes(AtomicUsize);
+
+impl Wake for DeviceWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Check {
     Gro,
@@ -85,6 +94,7 @@ pub(super) async fn exercise(
         }
         if check == Check::Followup {
             peer.send_to(b"three", addr).await.unwrap();
+            peer.send_to(b"", addr).await.unwrap();
         }
         assert_eq!(socket.receive_batch(&mut cells).unwrap(), 2);
         assert_eq!(cells[0].segments().next(), Some(b"one".as_slice()));
@@ -114,15 +124,24 @@ pub(super) async fn exercise(
         .interest
         .fetch_or(READ | WRITE, Ordering::Relaxed);
     socket.wake();
-    let mut cx = Context::from_waker(Waker::noop());
+    let wakes = Arc::new(DeviceWakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
     let now = Instant::now();
     let (up, down) = endpoint.byte_counters();
+    let epoch = endpoint.reply_epoch.load(Ordering::Acquire);
     if check == Check::Gro {
         let mut byte = [0; 1];
         let initial = up.load(Ordering::Relaxed);
         for i in 1..=4u8 {
             enqueue(&[i]);
+            let before = wakes.0.load(Ordering::SeqCst);
             reactor.service(&mut cx, now);
+            assert_eq!(
+                wakes.0.load(Ordering::SeqCst),
+                before,
+                "same-turn self-wake"
+            );
             assert_eq!(
                 up.load(Ordering::Relaxed),
                 initial + u64::from(i),
@@ -134,29 +153,42 @@ pub(super) async fn exercise(
         assert_eq!(down.load(Ordering::Relaxed), 64);
         reactor.service(&mut cx, now);
         assert_eq!(down.load(Ordering::Relaxed), 96);
+        assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire) - epoch, 96);
     } else {
-        assert!(reactor.service(&mut cx, now));
-        assert_eq!(down.load(Ordering::Relaxed), 3);
         assert!(
-            reactor.service(&mut cx, now),
-            "discarded tail must requeue without an epoll edge"
+            !reactor.service(&mut cx, now),
+            "read through the actual EAGAIN"
         );
         assert_eq!(
             reactor.deadline(),
             Some(now + REPLY_IDLE_TIMEOUT),
             "discarded tail lost the reply idle deadline"
         );
-        reactor.service(&mut cx, now);
+        assert!(!socket.interested(READ));
         if check == Check::Followup {
             assert_eq!(
                 down.load(Ordering::Relaxed),
                 8,
                 "already-readable reply waited for a new edge"
             );
+            assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire) - epoch, 3);
+        } else {
+            assert_eq!(down.load(Ordering::Relaxed), 3);
+            assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire) - epoch, 1);
         }
     }
     assert!(!reactor.service(&mut cx, now));
     assert!(!socket.interested(READ));
+    let before = wakes.0.load(Ordering::SeqCst);
+    std::thread::scope(|s| {
+        s.spawn(|| socket.wake());
+    });
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        before + 1,
+        "lost external wake after idle"
+    );
+    assert!(!reactor.service(&mut cx, now));
     let deadline = now + REPLY_IDLE_TIMEOUT;
     assert_eq!(reactor.deadline(), Some(deadline));
     reactor.service(&mut cx, deadline - Duration::from_nanos(1));

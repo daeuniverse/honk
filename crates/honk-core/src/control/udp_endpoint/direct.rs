@@ -543,18 +543,14 @@ impl DirectUdpReactor {
         #[cfg(target_os = "linux")] mut native: Option<&mut Native>,
     ) -> bool {
         let q = &self.queue;
-        q.wake.register(cx.waker());
+        let mut table = q.table.lock();
+        q.wake.take();
         if !self.occupied() {
             self.deadline = None;
-            return false;
         }
-        let mut table = q.table.lock();
         if self.buffers.is_none() {
             self.buffers = table.buffers.take();
         }
-        let Some(buffers) = self.buffers.as_mut() else {
-            return false;
-        };
         if self.deadline.is_some_and(|due| due <= now) {
             self.deadline = None;
             for i in 0..table.slots.len() {
@@ -573,8 +569,11 @@ impl DirectUdpReactor {
         }
         let count = table.ready.len().min(TURN);
         if count == 0 {
+            q.wake.register(cx.waker());
             return false;
         }
+        // Registration funds the buffers before a slot can enter the ready queue.
+        let buffers = self.buffers.as_mut().expect("ready Direct UDP buffers");
         let mut turn = Turn {
             now,
             ns: monotonic_nanos(),
@@ -624,7 +623,12 @@ impl DirectUdpReactor {
                 table = q.table.lock();
             }
         }
-        !table.ready.is_empty()
+        let more = !table.ready.is_empty();
+        if !more {
+            // Publish the waiter under the same lock as the next empty-to-ready transition.
+            q.wake.register(cx.waker());
+        }
+        more
     }
 }
 

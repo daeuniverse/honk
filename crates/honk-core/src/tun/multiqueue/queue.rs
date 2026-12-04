@@ -43,6 +43,7 @@ struct Record {
     complete: Option<OwnedPacket>,
     meta: RxMeta,
     ingress_at: Instant,
+    is_fragment: bool,
 }
 
 struct Inbox {
@@ -98,6 +99,7 @@ impl Handoffs {
                 complete,
                 meta,
                 ingress_at,
+                is_fragment: matches!(kind, Dispatch::FragmentToOwner0),
             });
             inbox.cross[kind as usize].fetch_add(1, Ordering::Relaxed);
             record_peak(&inbox.max_inbox_depth, records.len());
@@ -403,7 +405,12 @@ impl ReceiveTurn<'_> {
             return Ok(());
         }
         self.handoffs.inboxes[target].local[kind as usize].fetch_add(1, Ordering::Relaxed);
-        if let Some(complete) = self.local(packet, meta, ingress_at)? {
+        if let Some(complete) = self.local(
+            packet,
+            meta,
+            ingress_at,
+            matches!(kind, Dispatch::FragmentToOwner0),
+        )? {
             self.completed(complete)?;
         }
         Ok(())
@@ -414,9 +421,11 @@ impl ReceiveTurn<'_> {
         packet: &[u8],
         meta: RxMeta,
         ingress_at: Instant,
+        is_fragment: bool,
     ) -> io::Result<Option<OwnedPacket>> {
         let service_at = Instant::now();
-        if self.index == 0 && matches!(wire::parse_ip(packet), Err(wire::ParseError::Fragment)) {
+        if is_fragment {
+            debug_assert_eq!(self.index, 0);
             return Ok(self.realm.owners()[0]
                 .reassemble_for_dispatch(packet, ingress_at, service_at)
                 .ok()
@@ -499,7 +508,7 @@ impl ReceiveTurn<'_> {
             };
             let packet = record.complete.as_deref().unwrap_or(&record.cell);
             bytes += packet.len();
-            let result = self.local(packet, record.meta, record.ingress_at);
+            let result = self.local(packet, record.meta, record.ingress_at, record.is_fragment);
             // The final fragment's credit is available for the second handoff even when
             // this drain started with all 64 cells occupied.
             self.handoffs.free.lock().push(record.cell);

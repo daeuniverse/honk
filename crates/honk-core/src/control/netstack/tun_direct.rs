@@ -224,7 +224,7 @@ impl PacketDriver {
             }
         }
         let mut turn = reactor.begin_service()?;
-        loop {
+        while reactor.has_tcp_work(&turn, now) {
             // The guard ends before any external wake, terminal send, or next pump quota.
             let action = {
                 let mut inner = shared.inner.lock();
@@ -248,6 +248,10 @@ impl PacketDriver {
                 }
                 DirectStep::Finished(_, terminal) => terminal.publish(),
             }
+        }
+        if !shared.stack_present.load(Ordering::Acquire) {
+            self.close_tun_direct();
+            return Ok(false);
         }
         let udp = reactor.service_udp(cx, now);
         Ok(reactor.poll_ready(cx)? || turn.worked || udp)

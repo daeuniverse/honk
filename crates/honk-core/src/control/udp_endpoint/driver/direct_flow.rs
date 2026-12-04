@@ -134,8 +134,8 @@ impl DirectUdpFlow {
         let batch = self
             .sink
             .collect(&mut Context::from_waker(&self.waker), &mut sizes);
-        for &size in &sizes[..batch.accepted] {
-            self.delivered(size, now);
+        if batch.accepted != 0 {
+            self.delivered_batch(batch.accepted, sizes[..batch.accepted].iter().sum(), now);
         }
         if let Some(error) = batch.error {
             return Err(self.context.endpoint.delivery_error(error));
@@ -143,10 +143,16 @@ impl DirectUdpFlow {
         Ok(())
     }
 
-    fn delivered(&self, size: usize, now: i64) {
+    fn delivered_batch(&self, count: usize, bytes: usize, now: i64) {
         let c = &self.context;
-        c.endpoint
-            .delivered(size, &c.alive_set, &c.stats, &c.outbound_tracker, now);
+        c.endpoint.delivered_batch(
+            count,
+            bytes,
+            &c.alive_set,
+            &c.stats,
+            &c.outbound_tracker,
+            now,
+        );
     }
 
     pub(in crate::control::udp_endpoint) fn cancel(&mut self) {
@@ -442,9 +448,16 @@ impl DirectUdpFlow {
         if pending {
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
-        self.read_batch(drive, turn)?;
-        let buffers = &mut *drive.buffers;
-        if !self.rx.is_empty() {
+        loop {
+            self.read_batch(drive, turn)?;
+            if self.rx.is_empty() {
+                break;
+            }
+            if turn.packets == 0 || turn.bytes == 0 {
+                self.socket.wake();
+                return Ok(());
+            }
+            let buffers = &mut *drive.buffers;
             while self.rx.front().is_some_and(|b| b.invalid.is_some()) {
                 let size = self.rx[0].next_len().min(budget::RECEIVE_BYTES);
                 if turn.packets == 0 || size > turn.bytes {
@@ -456,6 +469,10 @@ impl DirectUdpFlow {
                 if self.rx[0].advance() {
                     buffers.recycle(self.rx.pop_front().unwrap());
                 }
+            }
+            if self.rx.is_empty() {
+                self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                continue;
             }
             let mut slices = [&[][..]; TURN];
             let (mut count, mut bytes) = (0, 0);
@@ -474,17 +491,21 @@ impl DirectUdpFlow {
                 count += 1;
             }
             if count == 0 {
-                if self.rx.is_empty() && !self.sink.pending() {
-                    self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
-                }
-                // An empty prefetched vector is not EPOLLET's WouldBlock frontier.
                 self.socket.wake();
                 return Ok(());
             }
             let batch = self
                 .sink
                 .submit(&slices[..count], &mut Context::from_waker(&self.waker));
-            for i in 0..batch.consumed {
+            if batch.accepted != 0 {
+                let accepted_bytes = if batch.accepted == count {
+                    bytes
+                } else {
+                    slices[..batch.accepted].iter().map(|data| data.len()).sum()
+                };
+                self.delivered_batch(batch.accepted, accepted_bytes, turn.ns);
+            }
+            for _ in 0..batch.consumed {
                 let b = self.rx.front_mut().expect("received prefix");
                 let len = b.next_len();
                 if b.advance() {
@@ -492,27 +513,21 @@ impl DirectUdpFlow {
                 }
                 turn.packets -= 1;
                 turn.bytes -= len;
-                if i < batch.accepted {
-                    self.delivered(len, turn.ns);
-                }
-            }
-            if batch.consumed == count && !self.rx.is_empty() && !self.sink.pending() {
-                self.socket.wake();
             }
             if let Some(error) = batch.error {
                 self.sink_error = Some(self.context.endpoint.delivery_error(error));
             }
-            if self.sink.pending() || !self.rx.is_empty() {
-                self.idle = None;
+            self.idle = (!self.sink.pending() && self.rx.is_empty())
+                .then_some(turn.now + REPLY_IDLE_TIMEOUT);
+            if self.sink.pending() {
+                return Ok(());
             }
-            if !self.sink.pending() {
-                if let Some(error) = self.sink_error.take() {
-                    return Err(error);
-                }
-                if self.rx.is_empty() {
-                    self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
-                    self.socket.wake();
-                }
+            if let Some(error) = self.sink_error.take() {
+                return Err(error);
+            }
+            if batch.consumed < count {
+                // The sink registered for credit. Its wake owns the unconsumed prefix.
+                return Ok(());
             }
         }
         if self.idle.is_some_and(|at| turn.now >= at) {
