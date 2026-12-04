@@ -24,23 +24,10 @@ impl DirectReplySink {
         client: SocketAddr,
         _index: usize,
     ) -> io::Result<Self> {
-        if sender
-            .packet_source
-            .as_ref()
-            .and_then(SourceWork::plain_client)
-            .is_some_and(|addr| {
-                addr.port() != client.port()
-                    || addr.ip().to_canonical() != client.ip().to_canonical()
-            })
-        {
-            return Err(invalid("exact UDP source belongs to another client"));
-        }
-        let scope = sender.realm.as_ref().map_or(&sender.scope, |realm| {
-            &realm.owners()[realm.worker_for_udp(client)]
-        });
+        let scope = sender.output_scope(client)?.clone();
         Ok(Self {
             sender: sender.clone(),
-            scope: scope.clone(),
+            scope,
             client,
             credit: None,
             #[cfg(target_os = "linux")]

@@ -116,7 +116,7 @@ async fn udp_first_fragment_retries_after_idle_chunk_refund() {
                 .is_pending()
         );
         let occupied = budget.reserve(budget.limit() - budget.used()).unwrap();
-        scope.with_udp_replies(|batch| {
+        scope.with_udp_replies(1, |batch| {
             assert!(
                 batch
                     .emit(&mut driver, None, |_, _| panic!("fragment bypassed CPU"))

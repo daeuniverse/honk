@@ -21,6 +21,7 @@ enum Phase {
     Empty,
     Queued,
     Claimed,
+    Emitting,
     // The waiter left after claim. Only the owner can release this generation.
     Detached,
     Done(io::Result<usize>),
@@ -100,7 +101,7 @@ impl Replies {
             };
             self.free.push(id.index);
             result
-        } else if self.closed && !(matches!(slot.phase, Phase::Claimed) && slot.route.is_none()) {
+        } else if self.closed && !matches!(slot.phase, Phase::Emitting) {
             self.cancel(shared, id);
             Err(shared.reply_closed())
         } else {
@@ -217,7 +218,7 @@ impl Replies {
         self.release_packet(id.index);
         let slot = &mut self.slots[usize::from(id.index)];
         match slot.phase {
-            Phase::Claimed => slot.phase = Phase::Done(result),
+            Phase::Claimed | Phase::Emitting => slot.phase = Phase::Done(result),
             Phase::Detached => {
                 slot.phase = Phase::Empty;
                 self.free.push(id.index);
@@ -249,7 +250,7 @@ impl Replies {
                 self.free.push(id.index);
                 pos == 0
             }
-            Phase::Claimed => {
+            Phase::Claimed | Phase::Emitting => {
                 slot.phase = Phase::Detached;
                 false
             }
@@ -269,7 +270,10 @@ impl Replies {
         self.cached_bytes = 0;
         std::array::from_fn(|i| {
             let slot = &mut self.slots[i];
-            if !matches!(slot.phase, Phase::Claimed | Phase::Detached) {
+            if !matches!(
+                slot.phase,
+                Phase::Claimed | Phase::Emitting | Phase::Detached
+            ) {
                 if matches!(slot.phase, Phase::Queued) {
                     self.live_bytes -= slot.payload.len();
                     slot.phase = Phase::Empty;
@@ -333,15 +337,24 @@ impl PacketDriver {
 
 impl PacketScope {
     // One device owner drives this FIFO; producers, cancellation and close may run during encoding.
-    pub(crate) fn with_udp_replies<T>(&self, work: impl FnOnce(&mut ReplyBatch<'_>) -> T) -> T {
+    pub(crate) fn with_udp_replies<T>(
+        &self,
+        limit: usize,
+        work: impl FnOnce(&mut ReplyBatch<'_>) -> T,
+    ) -> T {
         let shared = self.0.local.get().expect("local output scope");
         let mut replies = shared.replies.lock();
-        let len = replies.fifo.len().min(honk_netstack::MAX_TX_BURST);
+        let len = replies
+            .fifo
+            .len()
+            .min(limit)
+            .min(honk_netstack::MAX_TX_BURST);
         let previous_failed = replies.previous_failed;
         let mut claims = [const { None }; honk_netstack::MAX_TX_BURST];
         for cell in &mut claims[..len] {
             let id = replies.claim(shared).expect("counted reply");
             let slot = &mut replies.slots[usize::from(id.index)];
+            slot.phase = Phase::Emitting;
             *cell = Some(ClaimedReply {
                 id,
                 route: slot.route.take().expect("queued route"),
@@ -383,12 +396,12 @@ impl Drop for ReplyBatch<'_> {
             if i >= self.used {
                 let claim = cell.take().unwrap();
                 match slot.phase {
-                    Phase::Claimed if !closed => {
+                    Phase::Emitting if !closed => {
                         slot.route = Some(claim.route);
                         slot.phase = Phase::Queued;
                         replies.fifo.push_front(claim.id.index);
                     }
-                    Phase::Claimed => {
+                    Phase::Emitting => {
                         replies.release_packet(claim.id.index);
                         let slot = &mut replies.slots[usize::from(claim.id.index)];
                         slot.phase = Phase::Done(Err(shared.reply_closed()));
@@ -635,7 +648,7 @@ impl Drop for ReplyWait<'_> {
 
 struct ReplyBatchWait<'a> {
     shared: &'a LocalShared,
-    sent: &'a mut BatchSend,
+    sent: &'a Mutex<BatchSend>,
     ids: [Option<ReplyId>; honk_netstack::MAX_TX_BURST],
     next: usize,
     len: usize,
@@ -649,6 +662,7 @@ impl Future for ReplyBatchWait<'_> {
         let this = self.get_mut();
         let shared = this.shared;
         let mut replies = shared.replies.lock();
+        let mut sent = this.sent.lock();
         let start = this.next;
         let result = loop {
             if this.next == this.len {
@@ -661,8 +675,8 @@ impl Future for ReplyBatchWait<'_> {
             this.next += 1;
             match result {
                 Ok(bytes) => {
-                    this.sent.accepted += 1;
-                    this.sent.bytes += bytes;
+                    sent.accepted += 1;
+                    sent.bytes += bytes;
                 }
                 Err(error) => {
                     this.failed = true;
@@ -670,6 +684,7 @@ impl Future for ReplyBatchWait<'_> {
                 }
             }
         };
+        drop(sent);
         let room = this.next != start && !replies.room.is_empty();
         drop(replies);
         if room {
@@ -686,6 +701,7 @@ impl Drop for ReplyBatchWait<'_> {
         }
         let mut replies = self.shared.replies.lock();
         let mut wake = false;
+        let mut sent = self.sent.lock();
         for &id in self.ids[self.next..self.len].iter().flatten() {
             // A timeout can beat the task wake for an already published prefix.
             let slot = &replies.slots[usize::from(id.index)];
@@ -696,14 +712,15 @@ impl Drop for ReplyBatchWait<'_> {
                 if let Poll::Ready(Ok(bytes)) =
                     replies.poll_receipt(self.shared, id, &Context::from_waker(Waker::noop()))
                 {
-                    self.sent.accepted += 1;
-                    self.sent.bytes += bytes;
+                    sent.accepted += 1;
+                    sent.bytes += bytes;
                 }
             } else {
                 self.failed = true;
                 wake |= replies.cancel(self.shared, id);
             }
         }
+        drop(sent);
         let room = !replies.room.is_empty();
         drop(replies);
         if room {
@@ -748,16 +765,19 @@ impl LocalShared {
         sender: &DatagramSender,
         payloads: &[&[u8]],
         client: SocketAddr,
-        sent: &mut BatchSend,
+        sent: &Mutex<BatchSend>,
         suffix_current: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<()> {
-        while sent.accepted < payloads.len() {
+        loop {
+            let start = sent.lock().accepted;
+            if start == payloads.len() {
+                break;
+            }
             let end = if payloads.len() > 1 && !suffix_current() {
                 1
             } else {
                 payloads.len()
             };
-            let start = sent.accepted;
             if start >= end {
                 break;
             }
@@ -919,7 +939,10 @@ mod tests {
         let payloads = [&b"one"[..], b"", b"three"];
         let mut send = Box::pin(sender.send_batch(&payloads, client));
         assert!(futures::poll!(&mut send).is_pending());
-        scope.with_udp_replies(|b| {
+        for limit in [0, 1] {
+            scope.with_udp_replies(limit, |b| assert_eq!(b.queued(), limit));
+        }
+        scope.with_udp_replies(payloads.len(), |b| {
             assert_eq!(b.queued(), 3);
             drop(send);
         });

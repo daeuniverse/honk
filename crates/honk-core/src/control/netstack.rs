@@ -3049,19 +3049,22 @@ impl DatagramSender {
 
     /// Never replay the accepted prefix, including when a later datagram fails.
     pub async fn send_batch(&self, payloads: &[&[u8]], client: SocketAddr) -> BatchSend {
-        let mut sent = BatchSend::default();
-        sent.error = self
-            .send_batch_checked(payloads, client, &mut sent, &|| true)
+        let sent = Mutex::default();
+        let error = self
+            .send_batch_checked(payloads, client, &sent, &|| true)
             .await
             .err();
-        sent
+        BatchSend {
+            error,
+            ..sent.into_inner()
+        }
     }
 
     pub(in crate::control) async fn send_batch_checked(
         &self,
         payloads: &[&[u8]],
         client: SocketAddr,
-        sent: &mut BatchSend,
+        sent: &Mutex<BatchSend>,
         suffix_current: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<()> {
         let scope = self.output_scope(client)?;
@@ -3078,10 +3081,11 @@ impl DatagramSender {
             } else {
                 payloads.len()
             };
+            let mut sent = sent.lock();
             if sent.accepted >= end {
                 return Poll::Ready(Ok(()));
             }
-            self.poll_cpu_batch(&payloads[..end], client, &mut waiter, cx, sent)
+            self.poll_cpu_batch(&payloads[..end], client, &mut waiter, cx, &mut sent)
         })
         .await
     }

@@ -53,6 +53,11 @@ impl SourceTransport {
         if let Some(io) = native {
             return std::future::poll_fn(|cx| io.poll_recv(cx, slots)).await;
         }
+        if let [slot] = slots {
+            let (len, peer) = self.packet_transport().recv_packet(&mut slot.wire).await?;
+            slot.packet = Ok(Some((0..len, peer)));
+            return Ok(1);
+        }
         self.packet_transport().recv_packets(slots).await
     }
     pub(super) fn packet_transport(&self) -> &dyn PacketTransport {

@@ -111,7 +111,7 @@ async fn close_during_generated_publication_preserves_only_the_real_prefix() {
             closing.shutdown(true);
             stopped.send(()).unwrap();
         });
-        scope.with_udp_replies(|batch| {
+        scope.with_udp_replies(payloads.len(), |batch| {
             assert!(
                 realm
                     .generate_udp_head(batch, 10, &mut frame, |_, o| {
@@ -153,6 +153,7 @@ async fn panicking_publisher_releases_claims_without_replaying_the_failed_tail()
     let mut published = None;
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scope.with_udp_replies(
+            packets.len(),
             |batch| {
                 assert!(
                     realm
@@ -172,7 +173,7 @@ async fn panicking_publisher_releases_claims_without_replaying_the_failed_tail()
     let sent = send.await;
     assert_eq!((sent.accepted, sent.bytes), (1, 3));
     assert!(sent.error.is_some());
-    assert_eq!(scope.with_udp_replies(|b| b.queued()), 0);
+    assert_eq!(scope.with_udp_replies(usize::MAX, |b| b.queued()), 0);
     assert!(realm.driver.complete_local(&mut published.unwrap()));
     drop(sender);
     close(scope, owner, realm).await;
@@ -260,23 +261,26 @@ async fn udp_generated_wire_matches_cpu_including_empty_and_vlan() {
                     let mut frame = vec![0xa5; direct.generated.unwrap().1];
                     let mut receipt = None;
                     let mut published = None;
-                    direct.udp_reply_scope().unwrap().with_udp_replies(|batch| {
-                        assert!(
-                            direct
-                                .generate_udp_head(batch, 10, &mut frame, |n, retained| {
-                                    assert_eq!(n.len, reference.len());
-                                    assert_eq!(n.l2_len, header.len());
-                                    published = Some(n);
-                                    receipt = Some(retained);
-                                    Ok(())
-                                })
-                                .unwrap()
-                        );
-                        assert!(
-                            !notice.0.load(Ordering::Acquire),
-                            "unpublished reply woke its waiter"
-                        );
-                    });
+                    direct
+                        .udp_reply_scope()
+                        .unwrap()
+                        .with_udp_replies(1, |batch| {
+                            assert!(
+                                direct
+                                    .generate_udp_head(batch, 10, &mut frame, |n, retained| {
+                                        assert_eq!(n.len, reference.len());
+                                        assert_eq!(n.l2_len, header.len());
+                                        published = Some(n);
+                                        receipt = Some(retained);
+                                        Ok(())
+                                    })
+                                    .unwrap()
+                            );
+                            assert!(
+                                !notice.0.load(Ordering::Acquire),
+                                "unpublished reply woke its waiter"
+                            );
+                        });
                     assert!(notice.0.load(Ordering::Acquire));
                     assert_eq!(send.await.unwrap(), payload.len());
                     complete_udp(&mut frame, published.unwrap(), offload_direct);
@@ -315,7 +319,7 @@ async fn older_udp_cpu_frame_is_sent_before_a_new_direct_reply() {
         let mut early = None;
         if let Some(eligible) = realm.udp_reply_scope() {
             eligible
-                .with_udp_replies(|batch| {
+                .with_udp_replies(1, |batch| {
                     realm.generate_udp_head(batch, 10, &mut frame, |n, owner| {
                         early = Some((n, owner));
                         Ok(())
@@ -340,23 +344,26 @@ async fn older_udp_cpu_frame_is_sent_before_a_new_direct_reply() {
         );
         realm.generated = layout;
         let mut receipt = None;
-        realm.udp_reply_scope().unwrap().with_udp_replies(|batch| {
-            assert!(
-                realm
-                    .generate_udp_head(batch, 10, &mut frame, |n, o| {
-                        assert_eq!(n.len, 22 + 28 + 12);
-                        receipt = Some(o);
-                        Ok(())
-                    })
-                    .unwrap()
-            )
-        });
+        realm
+            .udp_reply_scope()
+            .unwrap()
+            .with_udp_replies(1, |batch| {
+                assert!(
+                    realm
+                        .generate_udp_head(batch, 10, &mut frame, |n, o| {
+                            assert_eq!(n.len, 22 + 28 + 12);
+                            receipt = Some(o);
+                            Ok(())
+                        })
+                        .unwrap()
+                )
+            });
         assert_eq!(next.await.unwrap(), 12);
         assert!(frame[..22 + 28 + 12].ends_with(b"later direct"));
         drop(receipt);
         let mut invalid = std::pin::pin!(sender.send_to(b"changed ifindex", client));
         assert!(invalid.as_mut().poll(&mut cx).is_pending());
-        realm.udp_reply_scope().unwrap().with_udp_replies(|b| {
+        realm.udp_reply_scope().unwrap().with_udp_replies(1, |b| {
             assert!(
                 !realm
                     .generate_udp_head(b, 11, &mut frame, |_, _| panic!("changed path transmitted"))
@@ -385,7 +392,7 @@ async fn fragmented_udp_refuses_busy_without_confirmation_or_lost_credit() {
         let mut send = std::pin::pin!(sender.send_to(&payload, client));
         assert!(send.as_mut().poll(&mut cx).is_pending());
         let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
-        realm.udp_reply_scope().unwrap().with_udp_replies(|b| {
+        realm.udp_reply_scope().unwrap().with_udp_replies(1, |b| {
             assert!(
                 !realm
                     .generate_udp_head(b, 10, &mut frame, |_, _| panic!("fragment encoded in UMEM"))
@@ -402,7 +409,7 @@ async fn fragmented_udp_refuses_busy_without_confirmation_or_lost_credit() {
         drop(pressure);
         let mut send = std::pin::pin!(sender.send_to(&payload, client));
         assert!(send.as_mut().poll(&mut cx).is_pending());
-        realm.udp_reply_scope().unwrap().with_udp_replies(|b| {
+        realm.udp_reply_scope().unwrap().with_udp_replies(1, |b| {
             assert!(
                 !realm
                     .generate_udp_head(b, 10, &mut frame, |_, _| panic!("fragment encoded in UMEM"))

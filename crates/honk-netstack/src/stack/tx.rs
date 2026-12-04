@@ -184,6 +184,14 @@ impl Stack {
         result
     }
 
+    fn bulk_burst_limit(&self) -> usize {
+        if self.ready.len() > 1 {
+            COMPETING_BURST
+        } else {
+            MAX_TX_BURST
+        }
+    }
+
     /// Front established sender and its full-segment reservation bound. One means use scalar output.
     pub fn next_bulk_tcp(&self, now: Instant) -> Option<(FlowId, std::net::IpAddr, usize)> {
         if !self.controls.is_empty()
@@ -201,15 +209,10 @@ impl Stack {
         if slot.generation != id.generation || !slot.on_tx || t.state != TcpState::Established {
             return None;
         }
-        let limit = if self.ready.len() > 1 {
-            COMPETING_BURST
-        } else {
-            MAX_TX_BURST
-        };
         Some((
             id,
             t.tuple.remote.ip(),
-            t.burst_demand(now, limit, self.pool.chunk()),
+            t.burst_demand(now, self.bulk_burst_limit(), self.pool.chunk()),
         ))
     }
 
@@ -226,11 +229,7 @@ impl Stack {
         if self.ready.front() != Some(&id) || !self.transparent() {
             return 0;
         }
-        let limit = frames.len().min(if self.ready.len() > 1 {
-            COMPETING_BURST
-        } else {
-            MAX_TX_BURST
-        });
+        let limit = frames.len().min(self.bulk_burst_limit());
         let count = self
             .new_tcp_burst::<true>(now, caps, &mut frames[..limit], emit)
             .map_or(0, |(n, _)| n);

@@ -484,14 +484,14 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
         if same_turn {
             device.readable_ring_turn(socket.watch.queue.tag);
             assert_eq!(
-                scope.with_udp_replies(|batch| batch.queued()),
+                scope.with_udp_replies(usize::MAX, |batch| batch.queued()),
                 1,
                 "ring EPOLLIN did not hand the reply to output in the same turn"
             );
         } else {
             peer.send_to(b"next!", addr).await.unwrap();
             device
-                .until(|| scope.with_udp_replies(|batch| batch.queued()) == 2)
+                .until(|| scope.with_udp_replies(usize::MAX, |batch| batch.queued()) == 2)
                 .await;
         }
         assert!(
@@ -501,7 +501,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
         assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 0);
         let mut retained = None;
         let mut packet = [0; 1500];
-        scope.with_udp_replies(|batch| {
+        scope.with_udp_replies(1, |batch| {
             assert!(
                 batch
                     .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
@@ -534,7 +534,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
             );
             peer.send_to(b"next!", addr).await.unwrap();
             device
-                .until(|| scope.with_udp_replies(|batch| batch.queued()) == 1)
+                .until(|| scope.with_udp_replies(usize::MAX, |batch| batch.queued()) == 1)
                 .await;
         } else {
             device.until(|| endpoint.has_reply()).await;
@@ -553,7 +553,7 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
         );
         assert!(device.drivers[0].complete_local(&mut owner));
         let mut tail = None;
-        scope.with_udp_replies(|batch| {
+        scope.with_udp_replies(1, |batch| {
             assert!(
                 batch
                     .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
@@ -902,7 +902,7 @@ async fn blocked_worker_exchange() {
         if i == 0 {
             peer.send_to(nonce.as_bytes(), addr).unwrap();
             device
-                .until(|| scope.with_udp_replies(|b| b.queued()) == 1)
+                .until(|| scope.with_udp_replies(usize::MAX, |b| b.queued()) == 1)
                 .await;
         } else {
             let poll = device.epoll.as_ref().unwrap();
@@ -989,7 +989,7 @@ async fn blocked_worker_exchange() {
         }
         let mut packet = [0; 1500];
         let mut published = None;
-        scope.with_udp_replies(|batch| {
+        scope.with_udp_replies(usize::MAX, |batch| {
             assert_eq!(batch.queued(), 1, "missing reply in the waking turn");
             assert!(
                 batch

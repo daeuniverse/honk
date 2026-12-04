@@ -175,8 +175,8 @@ impl Realm {
             return Ok((0, false));
         };
         let (_, max_length) = self.generated.expect("eligible reply scope");
-        scope.with_udp_replies(|batch| {
-            let want = batch.queued().min(limit);
+        scope.with_udp_replies(limit, |batch| {
+            let want = batch.queued();
             if want == 0 {
                 return Ok((0, false));
             }

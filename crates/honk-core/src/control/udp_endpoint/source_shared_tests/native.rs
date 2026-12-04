@@ -12,14 +12,17 @@ struct Wire {
     b: Arc<UdpEndpoint>,
 }
 impl Wire {
-    async fn new(budget: Option<&Arc<honk_netstack::MemoryBudget>>) -> Self {
+    async fn association(
+        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+        domain: ScopeId,
+    ) -> (Fixture, UdpSocket, TcpStream, SourceAttachment) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = relay.local_addr().unwrap().port().to_be_bytes();
         let f = Fixture::at(false, 8, listener.local_addr().unwrap(), budget).await;
         let registry = honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap();
         let prepare = f.pool.prepare_source(
-            ScopeId::HOST,
+            domain,
             &registry,
             Arc::clone(&f.generation),
             Arc::clone(&f.runtime),
@@ -51,6 +54,10 @@ impl Wire {
         };
         let (prep, control) = tokio::join!(prepare, accept);
         let attachment = prep.unwrap().commit(&f.pool).await.unwrap();
+        (f, relay, control, attachment)
+    }
+    async fn new(budget: Option<&Arc<honk_netstack::MemoryBudget>>) -> Self {
+        let (f, relay, control, attachment) = Self::association(budget, ScopeId::HOST).await;
         let owner = attachment.owner();
         let lease = f.reserve(f.client(), f.target(0), b"first");
         let (a, mut d) = f
@@ -299,8 +306,11 @@ async fn native_view_gate_waits_share_deadlines_and_only_admission_clears_stall(
 
 impl Wire {
     fn return_packets(&self, items: &[(SocketAddr, u8)]) {
-        let socket = socket2::SockRef::from(&self.relay);
-        let dst = socket2::SockAddr::from(self.source);
+        Self::return_to(&self.relay, self.source, items);
+    }
+    fn return_to(relay: &UdpSocket, source: SocketAddr, items: &[(SocketAddr, u8)]) {
+        let socket = socket2::SockRef::from(relay);
+        let dst = socket2::SockAddr::from(source);
         for &(target, byte) in items {
             let SocketAddr::V4(t) = target else {
                 panic!("IPv4 fixture")
@@ -412,12 +422,16 @@ async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
     let hook = Arc::new(ReplyAdmissionHook::default());
     *w.a.source_reply_hook.lock() = Some(hook.clone());
     w.return_packets(&[(a, 10), (a, 11), (foreign, 12), (b, 13), (a, 14)]);
-    hook.entered.notified().await;
+    tokio::time::timeout(TEST_TIMEOUT, hook.entered.notified())
+        .await
+        .unwrap();
     hook.release.notify_one();
     for (peer, byte) in [(a, 10), (a, 11), (foreign, 12), (b, 13)] {
         assert_eq!(received(&w.f.client).await, (vec![byte], peer));
     }
-    hook.entered.notified().await;
+    tokio::time::timeout(TEST_TIMEOUT, hook.entered.notified())
+        .await
+        .unwrap();
     hook.release.notify_one();
     assert_eq!(received(&w.f.client).await, (vec![14], a));
     assert_eq!(w.a.reply_epoch.load(Ordering::Acquire), 3);
@@ -425,5 +439,73 @@ async fn one_admitted_run_delivers_consecutive_peers_but_not_foreign_views() {
     assert_eq!(w.b.download.load(Ordering::Acquire), 8);
     drop((w.a, w.b, w.owner, w.control));
     w.f.shutdown().await;
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tun_accounts_same_peer_prefix_before_tail_credit() {
+    let budget = honk_netstack::MemoryBudget::new(32 << 20);
+    let (scope, tun_owner) = crate::control::netstack::capture_scope(1500, 1, 1, &budget).unwrap();
+    let domain = scope.scope();
+    let (f, relay, control, attachment) = Wire::association(Some(&budget), domain).await;
+    let (client, target) = (f.client(), f.target(0));
+    let EndpointReservation::Initializing(mut lease) = f.pool.reserve_or_enqueue(
+        domain,
+        client,
+        target,
+        b"prime",
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        &f.stats,
+    ) else {
+        panic!("expected a vacant packet tuple")
+    };
+    let endpoint = Arc::new(UdpEndpoint::new_source_scored(
+        attachment,
+        target,
+        None,
+        Arc::new(ReplySocket {
+            scope: domain,
+            packet_source: None,
+            socket: ReplySocketFd::Packet(scope.datagram_sender(target)),
+            _permit: None,
+        }),
+        f.stats
+            .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+        f.node.id,
+        f.family,
+        None,
+    ));
+    assert!(lease.bind_selected(f.node.id, None));
+    assert!(lease.commit_ready(endpoint.clone()));
+    drop(lease);
+    endpoint.send_packet(b"prime", true).await.unwrap();
+    let (_, source) = tokio::time::timeout(TEST_TIMEOUT, relay.recv_from(&mut [0; 64]))
+        .await
+        .unwrap()
+        .unwrap();
+    // The foreign packet fills the scalar slot; the two bound replies enter the next receive together.
+    Wire::return_to(
+        &relay,
+        source,
+        &[(f.target(1), 0), (target, 10), (target, 11)],
+    );
+    for (epoch, byte) in [(1, 10), (2, 11)] {
+        let frame = tokio::time::timeout(TEST_TIMEOUT, scope.next_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&frame.packet()[28..], &[byte]);
+        assert!(
+            endpoint.has_reply(),
+            "published TUN prefix waited for tail credit"
+        );
+        assert_eq!(endpoint.reply_epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(endpoint.download.load(Ordering::Acquire), epoch);
+        frame.release();
+    }
+    drop(endpoint);
+    f.shutdown().await;
+    drop((control, tun_owner, scope));
     assert_eq!(budget.used(), 0);
 }

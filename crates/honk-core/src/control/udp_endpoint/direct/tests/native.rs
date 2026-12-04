@@ -173,7 +173,7 @@ impl Fixture {
     fn publish(&mut self) -> (u16, Vec<u8>) {
         let mut frame = [0; 1500];
         let mut output = None;
-        self.scope.with_udp_replies(|q| {
+        self.scope.with_udp_replies(1, |q| {
             assert!(
                 q.emit(
                     &mut self.device.drivers[0],
@@ -233,7 +233,7 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
     let scope = f.scope.clone();
     f.peer.send_to(b"prime", aa).unwrap();
     f.device
-        .until(|| scope.with_udp_replies(|q| q.queued()) == 1)
+        .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 1)
         .await;
     assert_eq!(f.publish(), (41000, b"prime".to_vec()));
     f.device
@@ -241,7 +241,7 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
         .await;
     f.peer.send_to(b"hold", aa).unwrap();
     f.device
-        .until(|| scope.with_udp_replies(|q| q.queued()) == 1)
+        .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 1)
         .await;
     let (b, ba) = f.active(41001).await;
     let q = a.socket.watch.queue.clone();
@@ -265,13 +265,13 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
     assert_eq!(resident(), 4);
     f.peer.send_to(b"b", ba).unwrap();
     f.device
-        .until(|| scope.with_udp_replies(|q| q.queued()) == 2)
+        .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 2)
         .await;
     assert_eq!(resident(), 4);
     assert_eq!(f.publish(), (41000, b"hold".to_vec()));
     assert_eq!(f.publish(), (41001, b"b".to_vec()));
     f.device
-        .until(|| scope.with_udp_replies(|q| q.queued()) == 4)
+        .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 4)
         .await;
     for n in 0..4 {
         assert_eq!(f.publish(), (41000, vec![n]));
@@ -327,7 +327,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
         f.peer.send_to(b"reply", addr).unwrap();
         let scope = f.scope.clone();
         f.device
-            .until(|| scope.with_udp_replies(|q| q.queued()) == 1)
+            .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 1)
             .await;
         assert_eq!(f.publish(), (41000, b"reply".to_vec()));
         drop(scope);
@@ -496,7 +496,7 @@ pub(super) async fn allocations() {
                     "steady Direct UDP turn {seq}"
                 );
             }
-            if !published && f.scope.with_udp_replies(|q| q.queued()) != 0 {
+            if !published && f.scope.with_udp_replies(1, |q| q.queued()) != 0 {
                 assert_eq!(f.publish(), (a.client.port(), vec![seq]));
                 published = true;
                 continue;

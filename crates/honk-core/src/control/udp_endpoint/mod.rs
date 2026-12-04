@@ -921,7 +921,7 @@ impl ReplySocket {
         &self,
         payloads: &[&[u8]],
         client: SocketAddr,
-        sent: &mut super::netstack::BatchSend,
+        sent: &Mutex<super::netstack::BatchSend>,
         suffix_current: &(dyn Fn() -> bool + Sync),
     ) -> io::Result<()> {
         let socket = match &self.socket {
@@ -934,11 +934,12 @@ impl ReplySocket {
             #[cfg(test)]
             ReplySocketFd::Untracked(socket) => socket.as_ref(),
         };
-        for &payload in payloads {
-            if sent.accepted != 0 && !suffix_current() {
+        for (i, &payload) in payloads.iter().enumerate() {
+            if i != 0 && !suffix_current() {
                 break;
             }
             let n = socket.send_to(payload, client).await?;
+            let mut sent = sent.lock();
             sent.accepted += 1;
             sent.bytes += n;
         }
