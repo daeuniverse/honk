@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+mod draft;
 mod headers;
 mod protocol;
 mod validation;
@@ -10,6 +11,7 @@ mod wire;
 mod wireguard;
 mod xhttp;
 
+pub use draft::{DraftError, NodeDraft};
 pub use protocol::*;
 pub(crate) use validation::bind_node_collection;
 pub use validation::{MAX_CHAIN_HOPS, validate_node_collection, validate_partial_node_collection};
@@ -106,6 +108,34 @@ impl Default for Node {
 }
 
 impl Node {
+    /// Full configuration equality for runtime reuse, ignoring only the two parse timestamps.
+    pub fn semantic_eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            address,
+            host,
+            port,
+            outbound,
+            mark,
+            tags,
+            subscription_id,
+            group_id,
+            created_at: _,
+            updated_at: _,
+        } = self;
+        id == &other.id
+            && name == &other.name
+            && address == &other.address
+            && host == &other.host
+            && port == &other.port
+            && outbound == &other.outbound
+            && mark == &other.mark
+            && tags == &other.tags
+            && subscription_id == &other.subscription_id
+            && group_id == &other.group_id
+    }
+
     pub fn protocol(&self) -> NodeProtocol {
         self.outbound.protocol()
     }

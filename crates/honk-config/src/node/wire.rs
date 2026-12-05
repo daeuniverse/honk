@@ -78,151 +78,89 @@ fn raw_presence<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::E
     Ok(true)
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-struct FlatNode {
-    #[serde(default)]
-    id: uuid::Uuid,
-    name: String,
-    protocol: NodeProtocol,
-    address: String,
-    #[serde(default)]
-    host: String,
-    port: u16,
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    password: Option<String>,
-    #[serde(default)]
-    encryption: Option<String>,
-    #[serde(default)]
-    vless_mode: RawVlessMode,
-    #[serde(default)]
-    packet_encoding: Option<VlessUdpEncoding>,
-    #[serde(default)]
-    multiplex: Option<VlessMultiplex>,
-    #[serde(default)]
-    plugin: Option<String>,
-    #[serde(default)]
-    plugin_opts: Option<String>,
-    #[serde(default = "super::default_transport")]
-    transport: String,
-    #[serde(default, deserialize_with = "deserialize_xhttp")]
-    xhttp: Option<super::XhttpOptions>,
-    #[serde(default)]
-    tls: bool,
-    #[serde(default)]
-    sni: Option<String>,
-    #[serde(default)]
-    tls_alpn: Vec<String>,
-    #[serde(default)]
-    skip_cert_verify: bool,
-    #[serde(default)]
-    ech_enabled: bool,
-    #[serde(default)]
-    ech_config: Option<String>,
-    #[serde(default)]
-    ech_config_path: Option<String>,
-    #[serde(default)]
-    reality_public_key: Option<String>,
-    #[serde(default)]
-    reality_short_id: Option<String>,
-    #[serde(default)]
-    reality_spider_x: Option<String>,
-    #[serde(default)]
-    flow: Option<String>,
-    #[serde(default)]
-    network: Option<String>,
-    #[serde(default)]
-    ws_path: Option<String>,
-    #[serde(default)]
-    ws_host: Option<String>,
-    #[serde(default)]
-    ws_headers: BTreeMap<String, String>,
-    #[serde(default)]
-    grpc_service: Option<String>,
-    #[serde(default)]
-    hy2_auth: Option<String>,
-    #[serde(default)]
-    hy2_obfs: Option<String>,
-    #[serde(default)]
-    hy2_up_mbps: Option<u32>,
-    #[serde(default)]
-    hy2_down_mbps: Option<u32>,
-    #[serde(default)]
-    hy2_port_hopping: Option<String>,
-    #[serde(default)]
-    hy2_hop_interval: Option<u64>,
-    #[serde(default)]
-    tls_pin_sha256: Option<String>,
-    #[serde(default)]
-    hy2_init_stream_recv_window: Option<u64>,
-    #[serde(default)]
-    hy2_init_conn_recv_window: Option<u64>,
-    #[serde(default)]
-    hy2_disable_mtu_discovery: Option<bool>,
-    #[serde(default)]
-    quic_mtu: Option<u16>,
-    #[serde(default)]
-    tuic_uuid: Option<String>,
-    #[serde(default)]
-    tuic_password: Option<String>,
-    #[serde(default)]
-    tuic_congestion: Option<String>,
-    #[serde(default)]
-    tuic_alpn: Option<String>,
-    #[serde(default)]
-    tuic_init_stream_recv_window: Option<u64>,
-    #[serde(default)]
-    tuic_init_conn_recv_window: Option<u64>,
-    #[serde(default)]
-    juicity_uuid: Option<String>,
-    #[serde(default)]
-    juicity_password: Option<String>,
-    #[serde(default)]
-    anytls_password: Option<String>,
-    #[serde(default)]
-    anytls_min_idle_session: Option<usize>,
-    #[serde(default)]
-    anytls_idle_session_check_interval: Option<u64>,
-    #[serde(default)]
-    anytls_idle_session_timeout: Option<u64>,
-    #[serde(default)]
-    wg_private_key: Option<WireGuardKey>,
-    #[serde(default)]
-    wg_public_key: Option<WireGuardKey>,
-    #[serde(default)]
-    wg_preshared_key: Option<WireGuardKey>,
-    #[serde(default)]
-    wg_addresses: Vec<String>,
-    #[serde(default)]
-    wg_mtu: Option<u16>,
-    #[serde(default)]
-    wg_keepalive: Option<u16>,
-    #[serde(default)]
-    wg_reserved: Option<[u8; 3]>,
-    #[serde(default)]
-    wg_allowed_ips: Option<Vec<ipnet::IpNet>>,
-    #[serde(
-        default,
-        rename = "peers",
-        alias = "wg_peers",
-        deserialize_with = "raw_presence"
-    )]
-    wg_peers: bool,
-    #[serde(default)]
-    hops: Vec<String>,
-    #[serde(default)]
-    mark: Option<u32>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    subscription_id: Option<uuid::Uuid>,
-    #[serde(default)]
-    group_id: Option<uuid::Uuid>,
-    #[serde(default = "chrono::Utc::now")]
-    created_at: chrono::DateTime<chrono::Utc>,
-    #[serde(default = "chrono::Utc::now")]
-    updated_at: chrono::DateTime<chrono::Utc>,
+macro_rules! flat_node_wire {
+    ($lt:lifetime; $( $(#[$input_attr:meta])* $field:ident: $input:ty $(=> $(#[$output_attr:meta])* $output:ty)? ),* $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Deserialize)]
+        struct FlatNode { $( $(#[$input_attr])* $field: $input, )* }
+
+        #[derive(Default, Serialize)]
+        #[serde(rename = "Node")]
+        struct WireOptions<$lt> { $( $( $(#[$output_attr])* $field: $output, )? )* }
+    };
+}
+
+flat_node_wire! { 'a;
+    #[serde(default)] id: uuid::Uuid => uuid::Uuid,
+    name: String => &'a str,
+    protocol: NodeProtocol => NodeProtocol,
+    address: String => &'a str,
+    #[serde(default)] host: String => &'a str,
+    port: u16 => u16,
+    #[serde(default)] username: Option<String> => Option<&'a str>,
+    #[serde(default)] password: Option<String> => Option<&'a str>,
+    #[serde(default)] encryption: Option<String> => Option<&'a str>,
+    #[serde(default)] vless_mode: RawVlessMode => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a str>,
+    #[serde(default)] packet_encoding: Option<VlessUdpEncoding> => #[serde(skip_serializing_if = "Option::is_none")] Option<VlessUdpEncoding>,
+    #[serde(default)] multiplex: Option<VlessMultiplex> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a VlessMultiplex>,
+    #[serde(default)] plugin: Option<String> => Option<&'a str>,
+    #[serde(default)] plugin_opts: Option<String> => Option<&'a str>,
+    #[serde(default = "super::default_transport")] transport: String => &'a str,
+    #[serde(default, deserialize_with = "deserialize_xhttp")] xhttp: Option<super::XhttpOptions> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a super::XhttpOptions>,
+    #[serde(default)] tls: bool => bool,
+    #[serde(default)] sni: Option<String> => Option<&'a str>,
+    #[serde(default)] tls_alpn: Vec<String> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a [String]>,
+    #[serde(default)] skip_cert_verify: bool => bool,
+    #[serde(default)] ech_enabled: bool => bool,
+    #[serde(default)] ech_config: Option<String> => Option<&'a str>,
+    #[serde(default)] ech_config_path: Option<String> => Option<&'a str>,
+    #[serde(default)] reality_public_key: Option<String> => Option<&'a str>,
+    #[serde(default)] reality_short_id: Option<String> => Option<&'a str>,
+    #[serde(default)] reality_spider_x: Option<String> => Option<&'a str>,
+    #[serde(default)] flow: Option<String> => Option<&'a str>,
+    #[serde(default)] network: Option<String> => Option<&'a str>,
+    #[serde(default)] ws_path: Option<String> => Option<&'a str>,
+    #[serde(default)] ws_host: Option<String> => Option<&'a str>,
+    #[serde(default)] ws_headers: BTreeMap<String, String> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a BTreeMap<String, String>>,
+    #[serde(default)] grpc_service: Option<String> => Option<&'a str>,
+    #[serde(default)] hy2_auth: Option<String> => Option<&'a str>,
+    #[serde(default)] hy2_obfs: Option<String> => Option<&'a str>,
+    #[serde(default)] hy2_up_mbps: Option<u32> => Option<u32>,
+    #[serde(default)] hy2_down_mbps: Option<u32> => Option<u32>,
+    #[serde(default)] hy2_port_hopping: Option<String> => Option<&'a str>,
+    #[serde(default)] hy2_hop_interval: Option<u64> => Option<u64>,
+    #[serde(default)] tls_pin_sha256: Option<String> => Option<&'a str>,
+    #[serde(default)] hy2_init_stream_recv_window: Option<u64> => Option<u64>,
+    #[serde(default)] hy2_init_conn_recv_window: Option<u64> => Option<u64>,
+    #[serde(default)] hy2_disable_mtu_discovery: Option<bool> => Option<bool>,
+    #[serde(default)] quic_mtu: Option<u16> => Option<u16>,
+    #[serde(default)] tuic_uuid: Option<String> => Option<&'a str>,
+    #[serde(default)] tuic_password: Option<String> => Option<&'a str>,
+    #[serde(default)] tuic_congestion: Option<String> => Option<&'a str>,
+    #[serde(default)] tuic_alpn: Option<String> => Option<&'a str>,
+    #[serde(default)] tuic_init_stream_recv_window: Option<u64> => Option<u64>,
+    #[serde(default)] tuic_init_conn_recv_window: Option<u64> => Option<u64>,
+    #[serde(default)] juicity_uuid: Option<String> => Option<&'a str>,
+    #[serde(default)] juicity_password: Option<String> => Option<&'a str>,
+    #[serde(default)] anytls_password: Option<String> => Option<&'a str>,
+    #[serde(default)] anytls_min_idle_session: Option<usize> => Option<usize>,
+    #[serde(default)] anytls_idle_session_check_interval: Option<u64> => Option<u64>,
+    #[serde(default)] anytls_idle_session_timeout: Option<u64> => Option<u64>,
+    #[serde(default)] wg_private_key: Option<WireGuardKey> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a WireGuardKey>,
+    #[serde(default)] wg_public_key: Option<WireGuardKey> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a WireGuardKey>,
+    #[serde(default)] wg_preshared_key: Option<WireGuardKey> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a WireGuardKey>,
+    #[serde(default)] wg_addresses: Vec<String> => #[serde(skip_serializing_if = "Option::is_none")] Option<Vec<std::net::IpAddr>>,
+    #[serde(default)] wg_mtu: Option<u16> => #[serde(skip_serializing_if = "Option::is_none")] Option<u16>,
+    #[serde(default)] wg_keepalive: Option<u16> => #[serde(skip_serializing_if = "Option::is_none")] Option<u16>,
+    #[serde(default)] wg_reserved: Option<[u8; 3]> => #[serde(skip_serializing_if = "Option::is_none")] Option<[u8; 3]>,
+    #[serde(default)] wg_allowed_ips: Option<Vec<ipnet::IpNet>> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a [ipnet::IpNet]>,
+    #[serde(default, rename = "peers", alias = "wg_peers", deserialize_with = "raw_presence")] wg_peers: bool,
+    #[serde(default)] hops: Vec<String> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a [String]>,
+    #[serde(default)] mark: Option<u32> => Option<u32>,
+    #[serde(default)] tags: Vec<String> => &'a [String],
+    #[serde(default)] subscription_id: Option<uuid::Uuid> => Option<uuid::Uuid>,
+    #[serde(default)] group_id: Option<uuid::Uuid> => Option<uuid::Uuid>,
+    #[serde(default = "chrono::Utc::now")] created_at: chrono::DateTime<chrono::Utc> => chrono::DateTime<chrono::Utc>,
+    #[serde(default = "chrono::Utc::now")] updated_at: chrono::DateTime<chrono::Utc> => chrono::DateTime<chrono::Utc>,
 }
 
 impl FlatNode {
@@ -281,24 +219,10 @@ impl FlatNode {
         source: &SourceRef,
         setting: &SettingPath,
     ) {
-        let stream = matches!(
-            self.protocol,
-            NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess
-        );
-        let tls = matches!(
-            self.protocol,
-            NodeProtocol::Trojan
-                | NodeProtocol::VMess
-                | NodeProtocol::VLess
-                | NodeProtocol::Hysteria2
-                | NodeProtocol::Tuic
-                | NodeProtocol::Juicity
-                | NodeProtocol::AnyTLS
-        );
-        let reality = matches!(
-            self.protocol,
-            NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess
-        );
+        let capabilities = self.protocol.capabilities();
+        let stream = capabilities.stream;
+        let tls = capabilities.tls;
+        let reality = stream;
         let unused_username_credential = if self.username.is_some() {
             match self.protocol {
                 NodeProtocol::Trojan | NodeProtocol::VLess
@@ -804,96 +728,6 @@ impl FlatNode {
         }
         Ok(node)
     }
-}
-
-#[derive(Default, Serialize)]
-#[serde(rename = "Node")]
-struct WireOptions<'a> {
-    id: uuid::Uuid,
-    name: &'a str,
-    protocol: NodeProtocol,
-    address: &'a str,
-    host: &'a str,
-    port: u16,
-    username: Option<&'a str>,
-    password: Option<&'a str>,
-    encryption: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    vless_mode: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    packet_encoding: Option<VlessUdpEncoding>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    multiplex: Option<&'a VlessMultiplex>,
-    plugin: Option<&'a str>,
-    plugin_opts: Option<&'a str>,
-    transport: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    xhttp: Option<&'a super::XhttpOptions>,
-    tls: bool,
-    sni: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tls_alpn: Option<&'a [String]>,
-    skip_cert_verify: bool,
-    ech_enabled: bool,
-    ech_config: Option<&'a str>,
-    ech_config_path: Option<&'a str>,
-    reality_public_key: Option<&'a str>,
-    reality_short_id: Option<&'a str>,
-    reality_spider_x: Option<&'a str>,
-    flow: Option<&'a str>,
-    network: Option<&'a str>,
-    ws_path: Option<&'a str>,
-    ws_host: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ws_headers: Option<&'a BTreeMap<String, String>>,
-    grpc_service: Option<&'a str>,
-    hy2_auth: Option<&'a str>,
-    hy2_obfs: Option<&'a str>,
-    hy2_up_mbps: Option<u32>,
-    hy2_down_mbps: Option<u32>,
-    hy2_port_hopping: Option<&'a str>,
-    hy2_hop_interval: Option<u64>,
-    tls_pin_sha256: Option<&'a str>,
-    hy2_init_stream_recv_window: Option<u64>,
-    hy2_init_conn_recv_window: Option<u64>,
-    hy2_disable_mtu_discovery: Option<bool>,
-    quic_mtu: Option<u16>,
-    tuic_uuid: Option<&'a str>,
-    tuic_password: Option<&'a str>,
-    tuic_congestion: Option<&'a str>,
-    tuic_alpn: Option<&'a str>,
-    tuic_init_stream_recv_window: Option<u64>,
-    tuic_init_conn_recv_window: Option<u64>,
-    juicity_uuid: Option<&'a str>,
-    juicity_password: Option<&'a str>,
-    anytls_password: Option<&'a str>,
-    anytls_min_idle_session: Option<usize>,
-    anytls_idle_session_check_interval: Option<u64>,
-    anytls_idle_session_timeout: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_private_key: Option<&'a WireGuardKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_public_key: Option<&'a WireGuardKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_preshared_key: Option<&'a WireGuardKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_addresses: Option<Vec<std::net::IpAddr>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_mtu: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_keepalive: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_reserved: Option<[u8; 3]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wg_allowed_ips: Option<&'a [ipnet::IpNet]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hops: Option<&'a [String]>,
-    mark: Option<u32>,
-    tags: &'a [String],
-    subscription_id: Option<uuid::Uuid>,
-    group_id: Option<uuid::Uuid>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl<'a> WireOptions<'a> {

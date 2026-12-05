@@ -1560,12 +1560,9 @@ fn parse_structured(
             return Err(structured_decode_error(source, track.path(), location));
         }
     };
-    let canonical_present = match format {
-        ConfigFormat::Json => json_has_global_nfqueue_enable(content),
-        ConfigFormat::Yaml => yaml_has_global_nfqueue_enable(content),
-        ConfigFormat::Toml => toml_has_global_nfqueue_enable(content),
-    };
-    config.apply_legacy_nfqueue(canonical_present);
+    if config.experimental.legacy_udp_nfqueue.is_some() {
+        config.apply_legacy_nfqueue(structured_has_nfqueue_enable(content, format));
+    }
     Ok(config)
 }
 
@@ -1781,30 +1778,59 @@ fn node_schema_field(field: &str) -> Option<&'static str> {
     })
 }
 
-fn json_has_global_nfqueue_enable(content: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_object().cloned())
-        .is_some_and(|global| global.contains_key("nfqueue_enable"))
+#[cfg(test)]
+thread_local! { static NFQUEUE_DOM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn structured_has_nfqueue_enable(content: &str, format: ConfigFormat) -> bool {
+    #[cfg(test)]
+    NFQUEUE_DOM_READS.set(NFQUEUE_DOM_READS.get() + 1);
+    match format {
+        ConfigFormat::Json => serde_json::from_str::<serde_json::Value>(content)
+            .ok()
+            .is_some_and(|root| {
+                root.get("global")
+                    .and_then(|g| g.get("nfqueue_enable"))
+                    .is_some()
+            }),
+        ConfigFormat::Yaml => serde_yaml::from_str::<serde_yaml::Value>(content)
+            .ok()
+            .is_some_and(|root| {
+                root.get("global")
+                    .and_then(|g| g.get("nfqueue_enable"))
+                    .is_some()
+            }),
+        ConfigFormat::Toml => toml::from_str::<toml::Value>(content)
+            .ok()
+            .is_some_and(|root| {
+                root.get("global")
+                    .and_then(|g| g.get("nfqueue_enable"))
+                    .is_some()
+            }),
+    }
 }
 
-fn toml_has_global_nfqueue_enable(content: &str) -> bool {
-    toml::from_str::<toml::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_table().cloned())
-        .is_some_and(|global| global.contains_key("nfqueue_enable"))
-}
-
-fn yaml_has_global_nfqueue_enable(content: &str) -> bool {
-    serde_yaml::from_str::<serde_yaml::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_mapping().cloned())
-        .is_some_and(|global| {
-            global.contains_key(serde_yaml::Value::String("nfqueue_enable".into()))
-        })
+#[test]
+fn legacy_nfqueue_alone_triggers_the_second_dom_read() {
+    for (input, expected_reads, enabled) in [
+        (r#"{"global":{"nfqueue_enable":false}}"#, 0, false),
+        (
+            r#"{"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
+            1,
+            false,
+        ),
+        (
+            r#"{"global":{"nfqueue_enable":true},"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
+            1,
+            true,
+        ),
+    ] {
+        NFQUEUE_DOM_READS.set(0);
+        let config = Config::from_json_str(input).unwrap();
+        assert_eq!(
+            (NFQUEUE_DOM_READS.get(), config.global.nfqueue_enable),
+            (expected_reads, enabled)
+        );
+    }
 }
 
 #[cfg(test)]

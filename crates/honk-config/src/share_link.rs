@@ -19,11 +19,10 @@
 
 use std::borrow::Cow;
 
-use base64::Engine as _;
-
 use crate::diagnostic::{SettingPath, SourceRef};
 use crate::error::{ConfigError, DetailedConfigError, ErrorCategory};
-use crate::node::{Node, OutboundConfig, ShadowsocksConfig};
+use crate::node::{DraftError, Node, NodeDraft, OutboundConfig, ShadowsocksConfig};
+use crate::options::base64_decode_flexible;
 use crate::options::vocab::{optional_text, vmess_cipher, xhttp_stream_transport};
 
 mod encode;
@@ -90,7 +89,7 @@ impl Node {
     ) -> Result<Node, crate::error::DetailedConfigError> {
         // A node entry that parses only ever warns with `legacy-*` codes, so native
         // clients read any other warning on the entry as the entry being dropped.
-        let mut node = Self::decode_share_link(link, source, &mut |diagnostic| {
+        let node = Self::decode_share_link(link, source, &mut |diagnostic| {
             debug_assert!(
                 diagnostic.code.starts_with("legacy-"),
                 "share-link warning {} must use a legacy-* code",
@@ -98,26 +97,19 @@ impl Node {
             );
             emit(diagnostic);
         })?;
-        node.normalize_wireguard();
-        node.normalize_stream_transport()
-            .map_err(|(field, message)| {
-                DetailedConfigError::new(
-                    ErrorCategory::Validation,
-                    "invalid-config-value",
-                    source.clone(),
-                    SettingPath::new("nodes").field(field),
-                    message,
-                )
-            })?;
-        if let Some(config) = node.vless_mut() {
-            config.normalize();
-        }
-        node.validate_detailed().map_err(|mut error| {
-            error.diagnostic.source = source.clone();
-            error
-        })?;
-        node.id = node.derive_id();
-        Ok(node)
+        NodeDraft(node).finish().map_err(|error| match error {
+            DraftError::Field(field, message) => DetailedConfigError::new(
+                ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                SettingPath::new("nodes").field(field),
+                message,
+            ),
+            DraftError::Invalid(mut error) => {
+                error.diagnostic.source = source.clone();
+                error
+            }
+        })
     }
 
     fn decode_share_link(
@@ -688,18 +680,6 @@ fn extract_hy2_hop_ports(link: &str) -> Result<(Cow<'_, str>, Option<String>), C
 fn valid_hop_port_spec(spec: &str) -> bool {
     spec.split(',').all(|segment| !segment.trim().is_empty())
         && crate::options::vocab::parse_port_hopping(spec).is_some()
-}
-
-/// Base64-decode tolerantly: URL-safe without padding first, then the other
-/// common alphabets/padding combinations.
-fn base64_decode_flexible(input: &str) -> Option<Vec<u8>> {
-    let input = input.trim();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(input)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(input))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(input))
-        .ok()
 }
 
 /// Percent-decode a string into bytes, then lossily into UTF-8.

@@ -545,7 +545,7 @@ pub(super) fn encode(node: &Node) -> Result<String, ConfigError> {
     {
         let sid = tls.reality_short_id.as_deref().unwrap_or("").trim();
         if !(node.vless().is_some() || node.trojan().is_some())
-            || !super::base64_decode_flexible(key).is_some_and(|k| k.len() == 32)
+            || !crate::options::base64_decode_flexible(key).is_some_and(|k| k.len() == 32)
             || sid.len() > 16
             || !sid.len().is_multiple_of(2)
             || !sid.bytes().all(|b| b.is_ascii_hexdigit())

@@ -433,7 +433,7 @@ where
 
 impl NodeRuntime {
     pub(crate) fn matches_config(&self, node: &Node) -> bool {
-        same_node_config(&self.node, node)
+        self.node.semantic_eq(node)
     }
 
     fn build_xhttp(node: &Node) -> Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>> {
@@ -842,36 +842,6 @@ impl Drop for EphemeralRuntimeGuard {
     }
 }
 
-/// Full node-config equality for runtime reuse across generations, ignoring
-/// the parse-time `created_at`/`updated_at` stamps (metadata, not dial
-/// configuration).
-fn same_node_config(a: &Node, b: &Node) -> bool {
-    let Node {
-        id,
-        name,
-        address,
-        host,
-        port,
-        outbound,
-        mark,
-        tags,
-        subscription_id,
-        group_id,
-        created_at: _,
-        updated_at: _,
-    } = a;
-    id == &b.id
-        && name == &b.name
-        && address == &b.address
-        && host == &b.host
-        && port == &b.port
-        && outbound == &b.outbound
-        && mark == &b.mark
-        && tags == &b.tags
-        && subscription_id == &b.subscription_id
-        && group_id == &b.group_id
-}
-
 /// Registry build/validation errors. A failure here aborts the reload
 /// (the current generation stays live).
 #[derive(Debug, thiserror::Error)]
@@ -1196,7 +1166,7 @@ impl OutboundRuntimeRegistry {
                 {
                     return None;
                 }
-                same_node_config(&runtime.node, node).then_some(runtime)
+                runtime.matches_config(node).then_some(runtime)
             });
             let runtime = match reused_runtime {
                 Some(runtime) => {
@@ -1481,6 +1451,22 @@ async fn quic_client_count_is_unknown_during_unlocked_setup() {
     finish.send(()).unwrap();
     build.await.unwrap();
     assert_eq!(runtime.client_count(), Some(1));
+}
+
+#[test]
+fn runtime_rebuilds_for_changed_tls_verification_with_the_same_id() {
+    let mut node = Node::from_share_link("trojan://p@edge.test:443#stable").unwrap();
+    let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    assert_eq!(node.derive_id(), node.id);
+    let (next, reused) =
+        OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&node), 64, Some(&first))
+            .unwrap();
+    assert!(reused.is_empty());
+    assert!(!Arc::ptr_eq(
+        &first.get(&node.id).unwrap(),
+        &next.get(&node.id).unwrap()
+    ));
 }
 
 #[cfg(test)]

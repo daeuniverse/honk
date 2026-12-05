@@ -6,9 +6,9 @@ use crate::node::{
     Hysteria2Config, Node, OutboundConfig, QuicOptions, Udp443Policy, VlessConfig, VlessMultiplex,
     VlessUdpEncoding,
 };
+use crate::options::OptionReader;
 use crate::options::vocab::{
-    coalesce_equal, optional_flow, optional_text, verification_text, vmess_cipher,
-    xhttp_stream_transport,
+    optional_flow, optional_text, verification_text, vmess_cipher, xhttp_stream_transport,
 };
 use crate::types::{NodeProtocol, parse_duration_secs};
 
@@ -164,29 +164,31 @@ pub(super) fn apply_tls(
             "TLS security claims must be supported and agree",
         )
     };
-    let security = coalesce_equal(
-        query.values("security").map(|value| {
-            if shadowrocket_vmess && !matches!(value, "none" | "tls") {
-                vmess_cipher([value])
-            } else {
-                Ok(Some(value))
-            }
-        }),
-        "conflicting security parameters",
-    )
-    .map_err(|_| invalid_tls())?;
-    let explicit_tls = coalesce_equal(
-        query.values("tls").map(|value| match value {
-            "0" => Ok(Some(false)),
-            "1" => Ok(Some(true)),
-            _ if protocol == NodeProtocol::VLess || shadowrocket_vmess => {
-                Err("unsupported tls parameter")
-            }
-            _ => Ok(None),
-        }),
-        "conflicting tls parameters",
-    )
-    .map_err(|_| invalid_tls())?;
+    let security = OptionReader(query.values("security"))
+        .read(
+            |value| {
+                if shadowrocket_vmess && !matches!(value, "none" | "tls") {
+                    vmess_cipher([value])
+                } else {
+                    Ok(Some(value))
+                }
+            },
+            "conflicting security parameters",
+        )
+        .map_err(|_| invalid_tls())?;
+    let explicit_tls = OptionReader(query.values("tls"))
+        .read(
+            |value| match value {
+                "0" => Ok(Some(false)),
+                "1" => Ok(Some(true)),
+                _ if protocol == NodeProtocol::VLess || shadowrocket_vmess => {
+                    Err("unsupported tls parameter")
+                }
+                _ => Ok(None),
+            },
+            "conflicting tls parameters",
+        )
+        .map_err(|_| invalid_tls())?;
     let security_tls = match security {
         Some("none") => Some(false),
         Some("tls" | "reality") => Some(true),
@@ -762,24 +764,26 @@ fn apply_vless(
         }
     };
 
-    if let Some(enabled) = coalesce_equal(
-        query.values("udp").map(|value| {
-            if value == "1" || value.eq_ignore_ascii_case("true") {
-                Ok(Some(true))
-            } else if value == "0" || value.eq_ignore_ascii_case("false") {
-                Ok(Some(false))
-            } else {
-                Err("unsupported VLESS udp value (expected 1/true or 0/false)")
-            }
-        }),
-        "conflicting VLESS udp parameters",
-    )
-    .map_err(|_| {
-        invalid(
-            &["network"],
-            "VLESS udp must be 1/true or 0/false; repeated values must agree",
+    if let Some(enabled) = OptionReader(query.values("udp"))
+        .read(
+            |value| {
+                if value == "1" || value.eq_ignore_ascii_case("true") {
+                    Ok(Some(true))
+                } else if value == "0" || value.eq_ignore_ascii_case("false") {
+                    Ok(Some(false))
+                } else {
+                    Err("unsupported VLESS udp value (expected 1/true or 0/false)")
+                }
+            },
+            "conflicting VLESS udp parameters",
         )
-    })? {
+        .map_err(|_| {
+            invalid(
+                &["network"],
+                "VLESS udp must be 1/true or 0/false; repeated values must agree",
+            )
+        })?
+    {
         config.network = (!enabled).then(|| "tcp".to_string());
     }
     let flow_error = |category| {
