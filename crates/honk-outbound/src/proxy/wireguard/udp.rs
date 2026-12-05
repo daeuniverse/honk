@@ -9,13 +9,14 @@ use std::task::Poll;
 use async_trait::async_trait;
 use honk_netstack::{BindError, FlowId};
 
-use super::tunnel::{Gone, Slot, Tunnel};
-use crate::proxy::{MultiTargetTransport, PacketRejection, PacketTransport};
+use super::tunnel::{Gone, Slot, Tunnel, UdpQueue};
+use crate::proxy::{DatagramSlot, MultiTargetTransport, PacketRejection, PacketTransport};
 
 pub(crate) struct WgUdpTransport {
     tunnel: Tunnel,
     id: FlowId,
     target: SocketAddr,
+    backlog: AtomicBool,
 }
 
 impl fmt::Debug for WgUdpTransport {
@@ -62,6 +63,7 @@ impl Tunnel {
                 tunnel: self.clone(),
                 id,
                 target: SocketAddr::new(target.ip().to_canonical(), target.port()),
+                backlog: AtomicBool::new(false),
             }),
             Err(BindError::NoLocalAddress) => Err(PacketRejection::Policy.into()),
             Err(BindError::AddrInUse | BindError::FlowLimit) => {
@@ -72,6 +74,33 @@ impl Tunnel {
 }
 
 impl WgUdpTransport {
+    async fn receive<T>(&self, mut drain: impl FnMut(&mut UdpQueue) -> Option<T>) -> io::Result<T> {
+        std::future::poll_fn(|cx| {
+            self.tunnel.0.with(|inner| {
+                if let Some(error) = inner.forced(self.id) {
+                    self.backlog.store(false, Ordering::Release);
+                    return Poll::Ready(Err(error));
+                }
+                let Some(slot) = inner.flows.get_mut(&self.id) else {
+                    self.backlog.store(false, Ordering::Release);
+                    return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+                };
+                let queue = slot
+                    .udp
+                    .as_mut()
+                    .expect("UDP binding owns a datagram queue");
+                let result = drain(queue);
+                self.backlog.store(!queue.is_empty(), Ordering::Release);
+                if let Some(received) = result {
+                    return Poll::Ready(Ok(received));
+                }
+                slot.rx = Some(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     /// The one send path behind `send_packet` and `send_to`, unboxed.
     async fn send(
         &self,
@@ -121,23 +150,29 @@ impl PacketTransport for WgUdpTransport {
     }
 
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let id = self.id;
-        std::future::poll_fn(|cx| {
-            self.tunnel.0.with(|inner| {
-                if let Some(error) = inner.forced(id) {
-                    return Poll::Ready(Err(error));
-                }
-                let Some(slot) = inner.flows.get_mut(&id) else {
-                    return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        self.receive(|queue| queue.pop(buf)).await
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
+        if slots.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.receive(|queue| {
+            let mut filled = 0;
+            for slot in slots.iter_mut().take(crate::proxy::MAX_NATIVE_DATAGRAMS) {
+                let Some((len, peer)) = queue.pop(&mut slot.wire) else {
+                    break;
                 };
-                if let Some(received) = slot.udp.as_mut().and_then(|queue| queue.pop(buf)) {
-                    return Poll::Ready(Ok(received));
-                }
-                slot.rx = Some(cx.waker().clone());
-                Poll::Pending
-            })
+                slot.packet = Ok(Some((0..len, peer)));
+                filled += 1;
+            }
+            (filled != 0).then_some(filled)
         })
         .await
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
     }
 }
 

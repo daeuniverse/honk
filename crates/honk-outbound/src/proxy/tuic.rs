@@ -19,6 +19,7 @@ use crate::quic::{
 };
 use crate::transport_quality::TransportQuality;
 
+use super::DatagramSlot;
 use super::addr::{self, SocksAddr};
 use super::{
     PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, QuicSendToken, TcpOutbound,
@@ -564,6 +565,7 @@ impl TuicHandler {
                 session_id,
                 packet_id: AtomicU16::new(0),
                 rx: ReceiveMutex::new((rx, Defragmenter::new(u16::MAX as usize))),
+                backlog: AtomicBool::new(false),
                 target_addr,
                 target,
                 request_observer: parking_lot::Mutex::new(
@@ -779,6 +781,7 @@ pub struct TuicUdpTransport {
     session_id: u16,
     packet_id: AtomicU16,
     rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
+    backlog: AtomicBool,
     target_addr: TuicAddr,
     target: SocketAddr,
     request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
@@ -850,10 +853,63 @@ impl PacketTransport for TuicUdpTransport {
     }
 
     async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        loop {
-            let mut rx = self.rx.lock().await;
-            let (queue, defrag) = &mut *rx;
-            let msg = queue.recv().await.ok_or_else(|| {
+        self.receive(buf, &mut []).await.map(|(packet, _)| packet)
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
+        let (first, rest) = slots.split_first_mut().ok_or(io::ErrorKind::InvalidInput)?;
+        let ((len, peer), count) = self.receive(&mut first.wire, rest).await?;
+        first.packet = Ok(Some((0..len, peer)));
+        Ok(count)
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
+    }
+}
+
+impl TuicUdpTransport {
+    async fn receive(
+        &self,
+        first: &mut [u8],
+        rest: &mut [DatagramSlot],
+    ) -> io::Result<((usize, SocketAddr), usize)> {
+        crate::quic::defrag::receive(
+            &self.rx,
+            &self.backlog,
+            first,
+            rest,
+            |msg, defrag, buf| {
+                let peer = match &msg.addr {
+                    TuicAddr::Addr(SocksAddr::V4(peer)) => Some((*peer).into()),
+                    TuicAddr::Addr(SocksAddr::V6(peer)) => Some((*peer).into()),
+                    TuicAddr::Addr(SocksAddr::Domain(domain, port)) => {
+                        Some(super::addr::dialed_domain_peer(
+                            self.target_domain(),
+                            self.target,
+                            domain,
+                            *port,
+                        )?)
+                    }
+                    TuicAddr::None if msg.frag_id != 0 => None,
+                    _ => return None,
+                };
+                defrag
+                    .feed(
+                        msg.packet_id,
+                        msg.frag_id,
+                        msg.frag_total,
+                        peer,
+                        msg.data,
+                        buf,
+                    )
+                    .map(|packet| {
+                        packet.map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
+                        })
+                    })
+            },
+            || {
                 io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     super::NodeFailure(
@@ -864,41 +920,11 @@ impl PacketTransport for TuicUdpTransport {
                             .unwrap_or_else(|| anyhow::anyhow!("TUIC connection closed")),
                     ),
                 )
-            })?;
-            let peer = match &msg.addr {
-                TuicAddr::Addr(SocksAddr::V4(peer)) => Some((*peer).into()),
-                TuicAddr::Addr(SocksAddr::V6(peer)) => Some((*peer).into()),
-                TuicAddr::Addr(SocksAddr::Domain(domain, port)) => {
-                    let Some(peer) = super::addr::dialed_domain_peer(
-                        self.target_domain(),
-                        self.target,
-                        domain,
-                        *port,
-                    ) else {
-                        continue;
-                    };
-                    Some(peer)
-                }
-                TuicAddr::None if msg.frag_id != 0 => None,
-                _ => continue,
-            };
-            if let Some(packet) = defrag.feed(
-                msg.packet_id,
-                msg.frag_id,
-                msg.frag_total,
-                peer,
-                msg.data,
-                buf,
-            ) {
-                return packet.map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
-                });
-            }
-        }
+            },
+        )
+        .await
     }
-}
 
-impl TuicUdpTransport {
     pub fn server_addr(&self) -> SocketAddr {
         self.state.conn.remote_address()
     }

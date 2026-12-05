@@ -740,6 +740,7 @@ impl Hysteria2Handler {
             session_id,
             packet_id: AtomicU16::new(0),
             rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
+            backlog: AtomicBool::new(false),
             addr,
             target_domain_len: target_domain.map(str::len),
             target,

@@ -77,6 +77,59 @@ async fn one_association_reaches_two_targets_and_reports_the_real_peer() {
 }
 
 #[tokio::test]
+async fn queued_echoes_batch_before_tunnel_shutdown() {
+    use crate::proxy::DatagramSlot;
+
+    let fixture = Fixture::new().await;
+    let generation = generation(&fixture.node);
+    let udp = source(&generation, &fixture.node, false).await;
+    let tunnel = generation
+        .get(&fixture.node.id)
+        .unwrap()
+        .wireguard()
+        .unwrap()
+        .cached()
+        .unwrap();
+    let peer = endpoint(PEER_IP, UDP_ECHO);
+    let before = tunnel.0.inner.lock().inner_rx;
+    for i in 0..6 {
+        udp.send_to(peer, None, &[i], false, None).await.unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while tunnel.0.inner.lock().inner_rx - before < 6 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all six authenticated replies reached the stack");
+    let mut one = [255];
+    assert_eq!(udp.recv_packet(&mut one).await.unwrap(), (1, peer));
+    assert_eq!(one, [0]);
+    assert!(
+        udp.receive_backlog(),
+        "single read left five WG replies queued"
+    );
+    let mut slots: [_; 4] = std::array::from_fn(|_| DatagramSlot::new(1));
+    assert_eq!(
+        udp.recv_packets(&mut slots).await.unwrap(),
+        4,
+        "WG must drain the queued batch"
+    );
+    for (slot, byte) in slots.iter_mut().zip(1..=4) {
+        assert_eq!(slot.take_packet().unwrap(), Some((&[byte][..], peer)));
+    }
+    assert!(udp.receive_backlog());
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 1);
+    assert_eq!(slots[0].take_packet().unwrap(), Some((&[5][..], peer)));
+    assert!(!udp.receive_backlog());
+    generation.shutdown_wireguard_tunnels().await;
+    assert_eq!(
+        udp.recv_packets(&mut slots).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+}
+
+#[tokio::test]
 async fn oversize_is_a_local_size_refusal_that_keeps_the_association() {
     let fixture = Fixture::new().await;
     let generation = generation(&fixture.node);

@@ -116,6 +116,10 @@ pub(super) struct UdpQueue {
 }
 
 impl UdpQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     fn push(&mut self, src: SocketAddr, payload: &[u8]) -> bool {
         if self.queue.len() >= UDP_QUEUE_CAP {
             return false;

@@ -103,6 +103,64 @@ mod tests {
     use honk_outbound::proxy::{PacketTransport, ProxyRegistry};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn queued_quic_replies_grow_actual_receive_slots() {
+        use crate::control::tests::support::{QuicUdpMode, QuicUdpPeer};
+        for mode in [QuicUdpMode::Hysteria2, QuicUdpMode::TuicDatagram] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut peer = QuicUdpPeer::start(mode, "127.0.0.1:0".parse().unwrap())
+                    .await
+                    .unwrap();
+                let target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = target.local_addr().unwrap();
+                let generation = Arc::new(
+                    OutboundRuntimeRegistry::build(std::slice::from_ref(&peer.node)).unwrap(),
+                );
+                let registry = ProxyRegistry::default_resolver().unwrap();
+                let dial = || {
+                    registry.dial_udp_transport_runtime(
+                        Arc::clone(&generation),
+                        peer.node.id,
+                        addr,
+                        None,
+                        Duration::from_secs(2),
+                    )
+                };
+                let udp = dial().await.unwrap();
+                let marker = dial().await.unwrap();
+                udp.send_packet(b"data").await.unwrap();
+                let data = peer.packets.recv().await.unwrap();
+                marker.send_packet(b"marker").await.unwrap();
+                let barrier = peer.packets.recv().await.unwrap();
+                assert_eq!(data.connection, barrier.connection);
+                assert_ne!(data.session, barrier.session);
+                let mut slots = ReceiveSlots::new();
+                let memory = MemoryBudget::new(4 << 20);
+                peer.reply(&data, addr, &[0]).await.unwrap();
+                turn(&*udp, &mut slots, &memory, &[0], addr, 1).await;
+                for i in 1..=6 {
+                    peer.reply(&data, addr, &[i]).await.unwrap();
+                }
+                // Receiving the later association's marker witnesses dispatch of the burst.
+                peer.reply(&barrier, addr, b"m").await.unwrap();
+                let mut proof = [0];
+                assert_eq!(marker.recv_packet(&mut proof).await.unwrap(), (1, addr));
+                assert_eq!(proof, *b"m");
+                turn(&*udp, &mut slots, &memory, &[1], addr, 4).await;
+                turn(&*udp, &mut slots, &memory, &[2, 3, 4, 5], addr, 16).await;
+                turn(&*udp, &mut slots, &memory, &[6], addr, 16).await;
+                assert!(!udp.receive_backlog());
+                peer.close().await.unwrap();
+                assert_eq!(
+                    udp.recv_packets(slots.buffers()).await.unwrap_err().kind(),
+                    io::ErrorKind::ConnectionAborted
+                );
+            })
+            .await
+            .expect("loopback QUIC batch and teardown");
+        }
+    }
+
     async fn turn(
         transport: &dyn PacketTransport,
         slots: &mut ReceiveSlots,

@@ -1,6 +1,11 @@
 use std::collections::HashMap;
+use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use crate::proxy::DatagramSlot;
+use tokio::sync::mpsc;
 
 #[cfg(test)]
 pub(crate) use super::testutil::ReceiveMutex;
@@ -27,6 +32,47 @@ pub(crate) struct Defragmenter {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ShortBuffer;
+
+/// Wait for the first complete datagram, then consume only fragments already queued.
+pub(crate) async fn receive<M>(
+    rx: &ReceiveMutex<(mpsc::Receiver<M>, Defragmenter)>,
+    backlog: &AtomicBool,
+    first: &mut [u8],
+    rest: &mut [DatagramSlot],
+    mut decode: impl FnMut(M, &mut Defragmenter, &mut [u8]) -> Option<io::Result<(usize, SocketAddr)>>,
+    closed: impl FnOnce() -> io::Error,
+) -> io::Result<((usize, SocketAddr), usize)> {
+    let mut rx = rx.lock().await;
+    let (queue, defrag) = &mut *rx;
+    let packet = loop {
+        let Some(msg) = queue.recv().await else {
+            break Err(closed());
+        };
+        if let Some(packet) = decode(msg, defrag, first) {
+            break packet;
+        }
+    };
+    let mut count = 1;
+    if packet.is_ok() {
+        'batch: for slot in rest {
+            loop {
+                let Ok(msg) = queue.try_recv() else {
+                    break 'batch;
+                };
+                if let Some(packet) = decode(msg, defrag, &mut slot.wire) {
+                    slot.packet = packet.map(|(len, peer)| Some((0..len, peer)));
+                    count += 1;
+                    if slot.packet.is_err() {
+                        break 'batch;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    backlog.store(!queue.is_empty(), Ordering::Release);
+    packet.map(|packet| (packet, count))
+}
 
 fn deliver(
     out: &mut [u8],
@@ -180,6 +226,59 @@ mod tests {
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53);
 
     thread_local! { pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+    #[tokio::test]
+    async fn queued_fragments_preserve_short_slot_and_disconnected_prefix() {
+        let (tx, rx) = mpsc::channel(8);
+        for (id, frag, total, data) in [
+            (0, 0, 1, b"a".as_slice()),
+            (1, 1, 2, b"c"),
+            (1, 0, 2, b"b"),
+            (2, 0, 1, b"d"),
+            (3, 0, 1, b""),
+        ] {
+            tx.try_send((id, frag, total, data.to_vec())).unwrap();
+        }
+        drop(tx);
+        let rx = ReceiveMutex::new((rx, Defragmenter::new(8)));
+        let decode = |(id, frag, total, data), defrag: &mut Defragmenter, buf: &mut [u8]| {
+            defrag
+                .feed(id, frag, total, Some(PEER), data, buf)
+                .map(|result| result.map_err(|_| io::Error::from(io::ErrorKind::InvalidData)))
+        };
+        let closed = || io::ErrorKind::ConnectionAborted.into();
+        let backlog = AtomicBool::new(false);
+        let mut first = [0];
+        let mut tail = [DatagramSlot::new(1), DatagramSlot::new(1)];
+        assert_eq!(
+            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
+                .await
+                .unwrap(),
+            ((1, PEER), 2)
+        );
+        assert_eq!(first, *b"a");
+        assert_eq!(
+            tail[0].take_packet().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(backlog.load(Ordering::Acquire));
+        assert_eq!(
+            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
+                .await
+                .unwrap(),
+            ((1, PEER), 2)
+        );
+        assert_eq!(first, *b"d");
+        assert_eq!(tail[0].take_packet().unwrap(), Some((&[][..], PEER)));
+        assert!(!backlog.load(Ordering::Acquire));
+        assert_eq!(
+            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
 
     impl Defragmenter {
         fn assembled(
