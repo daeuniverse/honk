@@ -216,9 +216,9 @@ XDP sizes each physical Port at startup. A device qualifies for single-frame TX 
 | Other single-frame | 256 / 32 / 480 | 512 | 3 MiB | 256 |
 | Above the MTU bound, even with a smaller logical realm | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-For a single-member, two-owner realm with a base of 256 bulk frames, startup first funds 128 bulk and 16 control frames per owner. Before admission opens, both windows may grow to 256 bulk and 32 control frames each if the shared budget can fund the extra frames, both ledgers and the peak array storage. Otherwise both keep the smaller windows. Neither path increases the Stack memory or flow limit.
+At the single-frame tier, a single physical member with one queue per local worker starts with 16 control and 128 bulk frames per owner for two workers, or 8 and 64 for three or four. Before admission opens, the secondary workers bind and retain their actual Direct UDP issuers. All owners can then grow to 32 control and 256 bulk frames each if the shared budget covers the replacement peak, including the larger TCP ownership directory when needed. Otherwise all keep their original windows. This does not raise the Stack memory or flow limit.
 
-Three- and four-owner physical realms do not widen. At the single-frame tier each owner gets 8 control and 64 bulk frames; smaller bulk budgets remain split. These limits do not establish four-queue hardware support or a scaling result.
+On the shared (nonlocal) path only a single-member pair may widen. Three or four shared owners keep at most 8 control and 64 bulk frames each; smaller bulk budgets remain split. The window sizes do not guarantee hardware throughput.
 
 The larger RX tier requires a `direct: endpoint` gateway with one physical member, one logical realm, 1–8 queues and ZeroCopy selected explicitly or by Auto. Auto on a Copy-only device keeps the smaller tier. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. Each Port reserves its actual UMEM, metadata and rings. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC hardware rings do not change. A single-frame scope's 256 bulk owners leave 224 Port bulk frames for other realms; no throughput or fairness guarantee follows.
 

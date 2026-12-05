@@ -392,6 +392,16 @@ impl Socket {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl PacketScope {
+    pub(crate) fn bound_native_udp_buffers(&self) -> Result<usize, Option<i32>> {
+        let queue = self.direct_udp_queue().ok_or(None)?;
+        (queue.backend == BackendKind::IoUring)
+            .then_some(usize::from(queue.rx_buffers))
+            .ok_or(queue.probe_errno)
+    }
+}
+
 impl DirectUdpReactor {
     pub(crate) fn new(
         scope: &PacketScope,

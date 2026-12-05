@@ -1405,21 +1405,22 @@ async fn local_window_pair_preserves_parked_source_work_and_funds_both_drivers()
         .scope
         .local_source_work("192.0.2.1:41000".parse().unwrap())
         .unwrap();
-    assert!(!PacketDriver::widen_local_pair(
-        &mut first,
-        &mut second,
+    assert!(!PacketDriver::widen_local_group(
+        &mut [&mut first, &mut second],
         256
     ));
     drop(held);
     let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
-    assert!(!PacketDriver::widen_local_pair(
-        &mut first,
-        &mut second,
+    assert!(!PacketDriver::widen_local_group(
+        &mut [&mut first, &mut second],
         256
     ));
     assert_eq!([layout(&first), layout(&second)], narrow);
     drop(pressure);
-    assert!(PacketDriver::widen_local_pair(&mut first, &mut second, 256));
+    assert!(PacketDriver::widen_local_group(
+        &mut [&mut first, &mut second],
+        256
+    ));
     for (driver, (control, bulk, frame)) in [&mut first, &mut second].into_iter().zip(narrow) {
         assert_eq!(layout(driver), (control * 2, bulk * 2, frame));
         let aliases = driver.local.as_ref().unwrap().inner.slots.len();
@@ -1448,6 +1449,223 @@ async fn local_window_pair_preserves_parked_source_work_and_funds_both_drivers()
     second_owner.run().await;
     drop(realm);
     assert_eq!(budget.used(), 0);
+}
+
+fn local_group(
+    workers: usize,
+    budget: &Arc<MemoryBudget>,
+) -> (PacketRealm, Vec<PacketOwner>, Vec<PacketDriver>) {
+    let (realm, owners) = capture_realm(1500, 1, 256, workers, 1, budget).unwrap();
+    realm
+        .install_admission_fence(Arc::new(false.into()))
+        .unwrap();
+    let drivers = owners
+        .iter()
+        .map(|owner| {
+            let mut driver = owner.hand_off();
+            driver.make_local(workers).unwrap();
+            driver
+        })
+        .collect();
+    (realm, owners, drivers)
+}
+
+fn widen(drivers: &mut [PacketDriver]) -> bool {
+    PacketDriver::widen_local_group(&mut drivers.iter_mut().collect::<Vec<_>>(), 256)
+}
+
+async fn finish_group(owners: Vec<PacketOwner>, mut drivers: Vec<PacketDriver>) {
+    for driver in &mut drivers {
+        driver.scope.shutdown(true);
+        driver.service(&mut context(), Instant::now());
+    }
+    for owner in &owners {
+        assert!(owner.reclaim().await);
+    }
+    drop(drivers);
+    for owner in owners {
+        owner.run().await;
+    }
+}
+
+#[tokio::test]
+async fn local_group_exact_replacement_peak_and_one_byte_short() {
+    for workers in 2..=4 {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners, mut drivers) = local_group(workers, &budget);
+        let before = budget.used();
+        let (old_dir, stride) = realm.local_directory_cost();
+        let wide_dir =
+            (1024 + 288 * workers + crate::xdp::worker::CELLS + workers).next_multiple_of(2);
+        assert_eq!(
+            old_dir,
+            if workers == 2 {
+                wide_dir
+            } else {
+                (1024 + 72 * workers + 64 + workers).next_multiple_of(2)
+            }
+        );
+        let mut peak = if workers == 2 { 0 } else { wide_dir * stride };
+        let mut steady = (wide_dir - old_dir) * stride;
+        let narrow = if workers == 2 { (16, 128) } else { (8, 64) };
+        let mut originals = Vec::new();
+        for d in &drivers {
+            let inner = &d.local.as_ref().unwrap().inner;
+            let wide = ScopeFrameLayout::new(
+                RuntimeLimits {
+                    max_slots: inner.half_open.len(),
+                    control_frames: 32,
+                    bulk_frames: 256,
+                    max_waiters: inner.waiters.len(),
+                },
+                inner.frame_size,
+                d.worker(),
+                workers,
+                true,
+            )
+            .unwrap();
+            let ledger = FrameLedger::<Option<FlowId>>::metadata_bytes(wide.config).unwrap();
+            let ancillary = inner.stack.as_ref().unwrap().pending_source_bound();
+            let old_local = local::window_bytes(
+                inner.slots.len(),
+                inner.frames.len(),
+                inner.peers.len(),
+                ancillary,
+            )
+            .unwrap();
+            let new_local =
+                local::window_bytes(wide.aliases, 288, wide.peer_capacity, ancillary).unwrap();
+            let new = wide.storage_bytes + wide.metadata_bytes + ledger + new_local;
+            peak += new - inner.frames.len() * inner.frame_size;
+            steady += new - inner._storage.bytes() - inner.ledger.charged_bytes() - old_local;
+            originals.push(
+                inner
+                    .frames
+                    .iter()
+                    .map(|f| f.as_ref().unwrap().as_ptr())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let layout = |d: &PacketDriver| {
+            let ledger = d.local.as_ref().unwrap().inner.ledger.drain_state();
+            (ledger.control_free, ledger.bulk_free)
+        };
+        assert!(!widen(&mut drivers[..workers - 1]));
+        drivers.swap(0, 1);
+        assert!(!widen(&mut drivers));
+        drivers.swap(0, 1);
+        let duplicate = drivers[0].scope.clone();
+        let original = std::mem::replace(&mut drivers[1].scope, duplicate);
+        assert!(!widen(&mut drivers));
+        drivers[1].scope = original;
+        let held = drivers[workers - 1]
+            .scope
+            .local_source_work("192.0.2.1:41000".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!widen(&mut drivers));
+        drop(held);
+        if workers > 2 {
+            let (_, claim) = realm
+                .tcp_dispatch(
+                    1,
+                    "192.0.2.1:41000".parse().unwrap(),
+                    "203.0.113.9:443".parse().unwrap(),
+                    true,
+                )
+                .unwrap();
+            assert!(!widen(&mut drivers), "live claim cannot be invalidated");
+            drop(claim);
+        }
+        assert_eq!(budget.used(), before);
+        let mut pressure = budget.reserve(budget.limit() - before - peak + 1).unwrap();
+        assert!(!widen(&mut drivers));
+        assert_eq!(budget.used(), before + pressure.bytes());
+        assert_eq!(realm.local_directory_cost().0, old_dir);
+        for (d, old) in drivers.iter().zip(&originals) {
+            assert_eq!(layout(d), narrow);
+            assert!(
+                d.local
+                    .as_ref()
+                    .unwrap()
+                    .inner
+                    .frames
+                    .iter()
+                    .zip(old)
+                    .all(|(f, p)| f.as_ref().unwrap().as_ptr() == *p)
+            );
+        }
+        pressure.shrink_to(pressure.bytes() - 1);
+        assert!(
+            widen(&mut drivers),
+            "whole local group must widen at its exact peak: {workers}"
+        );
+        assert_eq!(budget.used(), before + pressure.bytes() + steady);
+        assert_eq!(realm.local_directory_cost().0, wide_dir);
+        for (d, old) in drivers.iter().zip(originals) {
+            assert_eq!(layout(d), (32, 256));
+            assert!(
+                d.local
+                    .as_ref()
+                    .unwrap()
+                    .inner
+                    .frames
+                    .iter()
+                    .zip(old)
+                    .all(|(f, p)| f.as_ref().unwrap().as_ptr() == p)
+            );
+        }
+        assert!(!widen(&mut drivers));
+        assert_eq!(budget.used(), before + pressure.bytes() + steady);
+        drop(pressure);
+        finish_group(owners, drivers).await;
+        drop(realm);
+        assert_eq!(budget.used(), 0);
+        println!(
+            "WAVE2_GROUP_PEAK workers={workers} narrow={before} peak={peak} steady={steady} directory={old_dir}:{wide_dir}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wide_local_directory_accepts_claims_beyond_narrow_capacity() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, owners, mut drivers) = local_group(4, &budget);
+    assert_eq!(realm.local_directory_cost().0, 1380);
+    assert!(widen(&mut drivers));
+    assert!(drivers.iter().all(|d| {
+        d.local
+            .as_ref()
+            .unwrap()
+            .inner
+            .ledger
+            .drain_state()
+            .bulk_free
+            == 256
+    }));
+    let dst = "203.0.113.9:443".parse().unwrap();
+    let mut claims = Vec::new();
+    for i in 0..2244 {
+        let src = SocketAddr::from(([192, 0, 2, 1], 1000 + i as u16));
+        let (owner, claim) = realm
+            .tcp_dispatch(i % 4, src, dst, true)
+            .expect("wide TCP claim capacity");
+        claims.push(claim.unwrap());
+        assert_eq!(owner, i % 4);
+        assert_eq!(
+            realm.tcp_dispatch((i + 1) % 4, src, dst, false).unwrap().0,
+            owner
+        );
+    }
+    let extra = "192.0.2.1:50000".parse().unwrap();
+    assert!(realm.tcp_dispatch(3, extra, dst, true).is_err());
+    assert_eq!(realm.ownership_dir_full(), 1);
+    drop(claims);
+    assert_eq!(realm.tcp_dispatch(3, extra, dst, true).unwrap().0, 3);
+    finish_group(owners, drivers).await;
+    drop(realm);
+    assert_eq!(budget.used(), 0);
+    println!("WAVE2_DIRECTORY_EXECUTED narrow=1380 accepted=2244");
 }
 
 #[tokio::test]

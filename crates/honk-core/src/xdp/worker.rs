@@ -1695,6 +1695,98 @@ impl WorkerDevice {
     }
 }
 
+type ParkedRealms = [Vec<Realm>; MAX_XDP_WORKERS as usize - 1];
+
+pub(super) struct StartupGrant {
+    realms: Vec<Realm>,
+    window: Option<(WindowLoan, oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+// Only the issuer takes its drivers out, even if the coordinator cancels while
+// borrowing their window storage. In particular no other thread drops a UDP ring.
+struct WindowLoan {
+    groups: Arc<Mutex<ParkedRealms>>,
+    index: usize,
+}
+
+impl WindowLoan {
+    fn take(&self) -> Vec<Realm> {
+        std::mem::take(&mut self.groups.lock()[self.index])
+    }
+}
+
+impl Drop for WindowLoan {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+impl StartupGrant {
+    async fn bind(mut self, epoll: &WorkerEpoll) -> anyhow::Result<Vec<Realm>> {
+        for (index, realm) in self.realms.iter_mut().enumerate() {
+            realm
+                .driver
+                .bind_worker_epoll(Arc::clone(&epoll.fd), index)?;
+        }
+        if let Some((loan, bound, resume)) = self.window {
+            loan.groups.lock()[loan.index] = self.realms;
+            bound
+                .send(())
+                .map_err(|_| anyhow::anyhow!("XDP window coordinator stopped"))?;
+            resume.await.context("XDP window decision cancelled")?;
+            self.realms = loan.take();
+        }
+        Ok(self.realms)
+    }
+
+    pub(super) async fn dispatch(
+        grants: Vec<oneshot::Sender<Self>>,
+        secondary: &mut [Vec<Realm>],
+        widen: Option<impl FnOnce(&mut [Vec<Realm>])>,
+    ) -> anyhow::Result<()> {
+        assert_eq!(grants.len(), secondary.len());
+        let parked = widen
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(ParkedRealms::default())));
+        let mut votes = [const { None }; MAX_XDP_WORKERS as usize - 1];
+        for (index, (grant, realms)) in grants.into_iter().zip(secondary.iter_mut()).enumerate() {
+            let window = parked.as_ref().map(|groups| {
+                let (bound, wait) = oneshot::channel();
+                let (release, resume) = oneshot::channel();
+                votes[index] = Some((wait, release));
+                (
+                    WindowLoan {
+                        groups: Arc::clone(groups),
+                        index,
+                    },
+                    bound,
+                    resume,
+                )
+            });
+            grant
+                .send(Self {
+                    realms: std::mem::take(realms),
+                    window,
+                })
+                .map_err(|_| anyhow::anyhow!("XDP worker stopped before final registration"))?;
+        }
+        if let (Some(parked), Some(widen)) = (parked, widen) {
+            for (bound, _) in votes.iter_mut().flatten() {
+                bound
+                    .await
+                    .context("XDP worker stopped before binding its issuers")?;
+            }
+            widen(&mut parked.lock()[..secondary.len()]);
+            for (_, release) in votes.into_iter().flatten() {
+                release
+                    .send(())
+                    .map_err(|_| anyhow::anyhow!("XDP worker stopped before window commit"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Worker {
     owner_id: usize,
     shared: Arc<Shared>,
@@ -1734,7 +1826,7 @@ impl Worker {
         devices: &mut Vec<WorkerDevice>,
         endpoints: PacketEndpoints,
         receiver: mpsc::Receiver<Envelope>,
-        startup: oneshot::Receiver<Vec<Realm>>,
+        startup: oneshot::Receiver<StartupGrant>,
         polling: AdaptivePoll,
         polling_budget: Arc<MemoryBudget>,
         shutdown: Arc<crate::control::ShutdownIntent>,
@@ -1907,7 +1999,7 @@ impl Runtime {
         &mut self,
         receivers: impl ExactSizeIterator<Item = mpsc::Receiver<Envelope>>,
         shutdown: &Arc<crate::control::ShutdownIntent>,
-    ) -> io::Result<Vec<oneshot::Sender<Vec<Realm>>>> {
+    ) -> io::Result<Vec<oneshot::Sender<StartupGrant>>> {
         if self.workers.is_closing() {
             return Err(io::Error::other("XDP worker startup closed"));
         }

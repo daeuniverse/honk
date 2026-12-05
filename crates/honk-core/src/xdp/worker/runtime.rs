@@ -78,7 +78,7 @@ impl TurnWake {
 impl WorkerRuntime {
     pub(super) fn run(
         &mut self,
-        startup: oneshot::Receiver<Vec<Realm>>,
+        startup: oneshot::Receiver<StartupGrant>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
         let watches = self.devices.iter().map(|device| device.queues.len()).sum();
@@ -116,25 +116,21 @@ impl WorkerRuntime {
         futures::executor::block_on(async { while self.receiver.recv().await.is_some() {} });
     }
 
-    fn bind_realms(&mut self, epoll: &WorkerEpoll, cx: &mut Context<'_>) -> io::Result<()> {
-        let now = Instant::now();
-        for (index, realm) in self.realms.iter_mut().enumerate() {
-            realm
-                .driver
-                .bind_worker_epoll(Arc::clone(&epoll.fd), index)?;
-            realm.driver.poll_local_io_sync(cx, now)?;
-        }
-        Ok(())
-    }
-
     fn drive(
         &mut self,
         epoll: &WorkerEpoll,
         cx: &mut Context<'_>,
-        startup: oneshot::Receiver<Vec<Realm>>,
+        startup: oneshot::Receiver<StartupGrant>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
-        let mut setup = Some(startup);
+        let mut binding = std::pin::pin!(async {
+            startup
+                .await
+                .context("XDP worker startup grant cancelled")?
+                .bind(epoll)
+                .await
+        });
+        let mut setup = Some(binding.as_mut());
         self.shared.lifecycle.lock().owners[self.owner_id].queues_registered = true;
         self.shared.wake_worker(0);
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; BATCH];
@@ -165,11 +161,14 @@ impl WorkerRuntime {
             // before observing close, quiesce or stop, including when already closing.
             self.shared.slots[self.owner_id].wake.register(cx.waker());
             if let Some(permission) = &mut setup
-                && let Poll::Ready(permission) = Pin::new(permission).poll(cx)
+                && let Poll::Ready(permission) = permission.as_mut().poll(cx)
             {
                 setup = None;
-                self.realms = permission.context("XDP worker startup grant cancelled")?;
-                self.bind_realms(epoll, cx)?;
+                self.realms = permission?;
+                let now = Instant::now();
+                for realm in &mut self.realms {
+                    realm.driver.poll_local_io_sync(cx, now)?;
+                }
                 if !self.shared.is_closing() {
                     *relay_runtime = self.shared.start_relay(self.owner_id)?;
                     self.shared.ready(self.owner_id);

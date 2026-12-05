@@ -2045,7 +2045,12 @@ impl LocalWindowGrowth {
 
 // Hashbrown reserves control bytes, a load-factor margin and power-of-two buckets. Four
 // buckets per requested item also cover the allocation header and the old/new map peaks.
-fn window_bytes(slots: usize, frames: usize, peers: usize, ancillary: usize) -> Option<usize> {
+pub(super) fn window_bytes(
+    slots: usize,
+    frames: usize,
+    peers: usize,
+    ancillary: usize,
+) -> Option<usize> {
     let maps =
         4 * (size_of::<(FlowId, usize)>() + size_of::<((SocketAddr, SocketAddr), FlowId)>() + 2);
     let per_slot = maps

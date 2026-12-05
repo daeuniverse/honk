@@ -119,7 +119,14 @@ impl Capture {
             tokio::task::yield_now().await;
         }
         *primary = shared.prepare_relays(&budget).unwrap();
-        assert!(setup.send(Vec::new()).is_ok());
+        assert!(
+            setup
+                .send(StartupGrant {
+                    realms: vec![],
+                    window: None
+                })
+                .is_ok()
+        );
         poll_fn(|cx| shared.all_ready(cx)).await.unwrap();
         let owners = shared.relays.get().unwrap();
         let first = owners[0].handle.get().unwrap().id();

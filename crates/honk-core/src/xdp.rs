@@ -254,6 +254,24 @@ struct Realm {
     pending: [Option<(OutputLease, ReturnPath)>; 2],
 }
 
+impl Realm {
+    fn widen_local_output(&mut self, secondary: &mut [Vec<Realm>], base: usize) -> bool {
+        let mut others = secondary.iter_mut().filter_map(|realms| {
+            realms
+                .iter_mut()
+                .find(|r| r.realm_id == self.realm_id && r.driver.is_local())
+                .map(|r| &mut r.driver)
+        });
+        let p = &mut self.driver;
+        match (others.next(), others.next(), others.next()) {
+            (Some(a), Some(b), Some(c)) => PacketDriver::widen_local_group(&mut [p, a, b, c], base),
+            (Some(a), Some(b), None) => PacketDriver::widen_local_group(&mut [p, a, b], base),
+            (Some(a), None, None) => PacketDriver::widen_local_group(&mut [p, a], base),
+            _ => false,
+        }
+    }
+}
+
 fn fold_capture_result(failure: &mut Option<anyhow::Error>, result: anyhow::Result<()>) {
     if let Err(error) = result {
         *failure = Some(match failure.take() {
@@ -354,33 +372,30 @@ impl Runtime {
     }
 
     fn widen_local_workers(&mut self, secondary: &mut [Vec<Realm>]) {
-        // Wider output remains the funded pair optimization; other layouts stay narrow.
-        let [secondary] = secondary else {
-            return;
-        };
         for primary in self.realms.iter_mut().filter(|r| r.driver.is_local()) {
-            if let Some(other) = secondary
-                .iter_mut()
-                .find(|r| r.realm_id == primary.realm_id && r.driver.is_local())
-            {
-                let (_, frames) = device_sizing(self.devices[primary.device].info.mtu);
-                PacketDriver::widen_local_pair(&mut primary.driver, &mut other.driver, frames);
-            }
+            let (_, base) = device_sizing(self.devices[primary.device].info.mtu);
+            primary.widen_local_output(secondary, base);
         }
     }
 
     async fn grant_workers(
         &mut self,
-        grants: Vec<tokio::sync::oneshot::Sender<Vec<Realm>>>,
+        grants: Vec<tokio::sync::oneshot::Sender<worker::StartupGrant>>,
         secondary: &mut [Vec<Realm>],
     ) -> anyhow::Result<()> {
-        assert_eq!(grants.len(), secondary.len());
-        self.widen_local_workers(secondary);
-        for (grant, realms) in grants.into_iter().zip(secondary) {
-            grant
-                .send(std::mem::take(realms))
-                .map_err(|_| anyhow::anyhow!("XDP worker stopped before final registration"))?;
-        }
+        let eligible = !grants.is_empty()
+            && self.realms.iter().any(|r| {
+                r.driver.is_local()
+                    && device_sizing(self.devices[r.device].info.mtu).1 == CAPTURE_WIDE_BULK_FRAMES
+            });
+        worker::StartupGrant::dispatch(
+            grants,
+            secondary,
+            eligible.then_some(|bound: &mut [Vec<Realm>]| {
+                self.widen_local_workers(bound);
+            }),
+        )
+        .await?;
         poll_fn(|cx| self.workers.all_ready(cx)).await
     }
 

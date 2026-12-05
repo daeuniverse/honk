@@ -1094,7 +1094,14 @@ async fn quiesce_mailbox(close_before_start: bool) {
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
 
     let (grant, startup) = oneshot::channel();
-    assert!(grant.send(Vec::new()).is_ok());
+    assert!(
+        grant
+            .send(StartupGrant {
+                realms: vec![],
+                window: None
+            })
+            .is_ok()
+    );
     let mut worker = Worker::start(
         1,
         Arc::clone(&shared),
@@ -1292,7 +1299,14 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
             .is_pending()
     );
     let (grant, startup) = oneshot::channel();
-    assert!(grant.send(Vec::new()).is_ok());
+    assert!(
+        grant
+            .send(StartupGrant {
+                realms: vec![],
+                window: None
+            })
+            .is_ok()
+    );
     let mut worker = Worker::start(
         1,
         Arc::clone(&shared),

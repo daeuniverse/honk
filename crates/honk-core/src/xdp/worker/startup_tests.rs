@@ -7,6 +7,212 @@ fn shared(workers: u8, budget: &Arc<MemoryBudget>) -> Arc<Shared> {
         .0
 }
 
+async fn local_groups(
+    workers: usize,
+    budget: &Arc<MemoryBudget>,
+) -> (PacketEndpoints, PacketEndpointOwner, Vec<Vec<Realm>>) {
+    let (realm, owners) = capture_realm(1500, 1, 256, workers, 1, budget).unwrap();
+    realm
+        .install_admission_fence(Arc::new(false.into()))
+        .unwrap();
+    let plane = crate::control::tests::support::control_plane(Config::default());
+    let (endpoints, mut supervisor, drivers) =
+        PacketEndpoints::start_driven(plane, vec![(realm, owners)], 1, None, ScopeId::HOST)
+            .await
+            .unwrap();
+    let link = LogicalLink {
+        mtu: 1500,
+        mac: [2; 6],
+        path: LinkPath {
+            physical_ifindex: 1,
+            vlan_tci: [0; 2],
+            vlan_proto: [0; 2],
+            vlan_count: 0,
+        },
+    };
+    let mut sets: Vec<_> = drivers
+        .into_iter()
+        .map(|mut driver| {
+            driver.make_local(workers).unwrap();
+            driver.enable_generated_udp();
+            vec![Realm {
+                realm_id: 1,
+                members: vec![0],
+                device: 0,
+                link,
+                driver,
+                generated: generated_layout(link, false),
+                reply_header: None,
+                pending: [None, None],
+            }]
+        })
+        .collect();
+    poll_fn(|cx| {
+        for r in sets.iter_mut().flatten() {
+            r.driver.service(cx, Instant::now());
+        }
+        supervisor.poll_ready(cx)
+    })
+    .await
+    .unwrap();
+    (endpoints, supervisor, sets)
+}
+
+#[tokio::test]
+async fn secondary_issuers_keep_full_rings_before_optional_local_growth() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (endpoints, supervisor, mut sets) = local_groups(4, &budget).await;
+    let mut polls: Vec<_> = (0..4)
+        .map(|_| WorkerEpoll::new(&budget, 0).unwrap())
+        .collect();
+    let (primary, secondary) = sets.split_first_mut().unwrap();
+    let primary = &mut primary[0];
+    let primary_epoll = polls.pop().unwrap();
+    let before = budget.used();
+    primary
+        .driver
+        .bind_worker_epoll(primary_epoll.fd.clone(), 0)
+        .unwrap();
+    let primary_tier = primary.driver.owner_scope().bound_native_udp_buffers();
+    if let Err(Some(errno @ (libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP))) =
+        primary_tier
+    {
+        eprintln!(
+            "SKIPPED_HOST_UNAVAILABLE: {}",
+            io::Error::from_raw_os_error(errno)
+        );
+        endpoints.close();
+        for r in sets.iter_mut().flatten() {
+            r.driver.service_closing(
+                &mut Context::from_waker(std::task::Waker::noop()),
+                Instant::now(),
+            );
+        }
+        drop(sets);
+        supervisor.run().await.unwrap();
+        return;
+    }
+    assert_eq!(primary_tier, Ok(64));
+    let per_issuer = budget.used() - before;
+    // The epoll sets are already funded, as they are before real driver grants.
+    // Leave the other three issuers their actual charge, but not a window replacement.
+    let pressure = budget
+        .reserve(budget.limit() - budget.used() - 3 * per_issuer)
+        .unwrap();
+    let mut widened = false;
+    std::thread::scope(|threads| {
+        let mut grants = Vec::new();
+        let mut finishes = Vec::new();
+        let (report, tiers) = std::sync::mpsc::channel();
+        for poll in polls {
+            let (send, startup) = oneshot::channel::<StartupGrant>();
+            let (finish, released) = std::sync::mpsc::channel::<()>();
+            let report = report.clone();
+            grants.push(send);
+            finishes.push(finish);
+            threads.spawn(move || {
+                let mut bound = futures::executor::block_on(async {
+                    startup.await.unwrap().bind(&poll).await.unwrap()
+                });
+                report
+                    .send(bound[0].driver.owner_scope().bound_native_udp_buffers())
+                    .unwrap();
+                let _ = released.recv_timeout(Duration::from_secs(5));
+                for r in &mut bound {
+                    r.driver.owner_scope().shutdown(true);
+                    r.driver.service_closing(
+                        &mut Context::from_waker(std::task::Waker::noop()),
+                        Instant::now(),
+                    );
+                }
+            });
+        }
+        drop(report);
+        futures::executor::block_on(StartupGrant::dispatch(
+            grants,
+            secondary,
+            Some(|bound: &mut [Vec<Realm>]| {
+                widened = primary.widen_local_output(bound, 256);
+            }),
+        ))
+        .unwrap();
+        let actual: Vec<_> = (0..3)
+            .map(|_| tiers.recv_timeout(Duration::from_secs(4)).unwrap())
+            .collect();
+        drop(finishes);
+        assert_eq!(
+            actual,
+            [Ok(64); 3],
+            "secondary issuers must retain their full rings"
+        );
+        assert!(!widened, "the full rings have priority over the window");
+    });
+    endpoints.close();
+    primary.driver.owner_scope().shutdown(true);
+    primary.driver.service_closing(
+        &mut Context::from_waker(std::task::Waker::noop()),
+        Instant::now(),
+    );
+    drop(sets);
+    supervisor.run().await.unwrap();
+    drop((pressure, endpoints, primary_epoll));
+    assert_eq!(budget.used(), 0);
+    println!(
+        "WAVE2_ISSUERS_EXECUTED secondary=3 buffers=64 narrow=true measured_net_bytes={per_issuer}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_window_loan_returns_bound_drivers_on_the_issuer() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (endpoints, supervisor, mut groups) = local_groups(2, &budget).await;
+    let secondary = groups.pop().unwrap();
+    let scope = secondary[0].driver.owner_scope().clone();
+    let parked = Arc::new(Mutex::new(ParkedRealms::default()));
+    let (bound, wait) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let loan = WindowLoan {
+        groups: parked.clone(),
+        index: 0,
+    };
+    let grant = StartupGrant {
+        realms: secondary,
+        window: Some((loan, bound, resume)),
+    };
+    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    let worker = std::thread::spawn(move || {
+        futures::executor::block_on(grant.bind(&poll))
+            .err()
+            .unwrap()
+    });
+    wait.await.unwrap();
+    assert_eq!(parked.lock()[0].len(), 1);
+    if let Ok(tier) = scope.bound_native_udp_buffers() {
+        assert_eq!(tier, 64);
+    }
+    drop(release);
+    assert_eq!(
+        worker.join().unwrap().to_string(),
+        "XDP window decision cancelled"
+    );
+    assert!(parked.lock()[0].is_empty());
+    assert_eq!(scope.bound_native_udp_buffers(), Err(None));
+    endpoints.close();
+    for r in groups.iter_mut().flatten() {
+        r.driver.service_closing(
+            &mut Context::from_waker(std::task::Waker::noop()),
+            Instant::now(),
+        );
+    }
+    drop(groups);
+    assert_eq!(
+        supervisor.run().await.unwrap_err().to_string(),
+        "packet scope driver abandoned its scope before finish"
+    );
+    drop((scope, endpoints));
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn admission_needs_one_member_and_enough_inherited_cpus() {
     let admitted = |workers, queues: &[usize], cpus: u8| {
