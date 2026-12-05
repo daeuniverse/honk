@@ -1333,6 +1333,7 @@ impl super::MuxSession for AnyTlsSession {
                 session: self,
                 sid,
                 receive: tokio::sync::Mutex::new(UotReceiveState::new(rx)),
+                backlog: AtomicBool::new(false),
                 setup: tokio::sync::Mutex::new(Some(setup)),
                 target,
                 target_domain: target_domain.map(str::to_string),

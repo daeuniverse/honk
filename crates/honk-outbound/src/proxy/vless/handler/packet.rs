@@ -1,14 +1,18 @@
 use async_trait::async_trait;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 
 use super::*;
 use crate::proxy::chain::native_udp_writer_handoff;
 use crate::proxy::packet::frame_storage;
-use crate::proxy::uot::{AddrDecoder, AddrFraming, Decoder, MAX_PACKET_SIZE};
+use crate::proxy::uot::{
+    AddrDecoder, AddrFraming, Decoder, MAX_PACKET_SIZE, release_drained_jumbo,
+};
 use crate::proxy::vless::cool;
-use crate::proxy::{AsyncReadWrite, FramePoison, MultiTargetTransport, PacketTransport};
+use crate::proxy::{
+    AsyncReadWrite, DatagramSlot, FramePoison, MultiTargetTransport, PacketTransport,
+};
 
 type Reader = tokio::io::ReadHalf<Box<dyn AsyncReadWrite>>;
 
@@ -143,6 +147,7 @@ impl PacketTransport for VlessConnectedTransport {
 /// domain a reply source may project back to.
 pub(crate) struct VlessUotTransport {
     reader: tokio::sync::Mutex<(Reader, AddrDecoder)>,
+    backlog: AtomicBool,
     writer: tokio::sync::Mutex<VlessPacketWriter>,
     poison: FramePoison,
     target: SocketAddr,
@@ -161,6 +166,7 @@ impl VlessUotTransport {
         let (reader, writer) = tokio::io::split(stream);
         Self {
             reader: tokio::sync::Mutex::new((reader, AddrDecoder::new(AddrFraming::UOT_V1))),
+            backlog: AtomicBool::new(false),
             writer: tokio::sync::Mutex::new(VlessPacketWriter {
                 stream: writer,
                 setup: Some(request),
@@ -256,9 +262,45 @@ impl PacketTransport for VlessUotTransport {
     async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
         let mut reader = self.reader.lock().await;
         let (stream, decoder) = &mut *reader;
-        decoder
+        let result = decoder
             .read_packet(stream, output, self.target, self.target_domain.as_deref())
+            .await;
+        self.backlog
+            .store(!decoder.buffered.is_empty(), Ordering::Release);
+        result
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
+        let (first, rest) = slots
+            .split_first_mut()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut reader = self.reader.lock().await;
+        let (stream, decoder) = &mut *reader;
+        let domain = self.target_domain.as_deref();
+        let result = decoder
+            .read_packet(stream, &mut first.wire, self.target, domain)
             .await
+            .and_then(|(len, peer)| {
+                first.packet = Ok(Some((0..len, peer)));
+                let mut filled = 0;
+                AddrFraming::UOT_V1.drain_tail(
+                    &mut decoder.buffered,
+                    rest,
+                    &mut filled,
+                    self.target,
+                    domain,
+                    |_| Ok(()),
+                )?;
+                Ok(1 + filled)
+            });
+        release_drained_jumbo(&mut decoder.buffered);
+        self.backlog
+            .store(!decoder.buffered.is_empty(), Ordering::Release);
+        result
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
     }
 }
 
@@ -680,4 +722,31 @@ impl PacketOutbound for VLessHandler {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn addressed_uot_batch_preserves_short_tail_and_backlog() {
+    let (client, mut server) = tokio::io::duplex(1024);
+    let peer = "192.0.2.1:53".parse().unwrap();
+    let udp = VlessUotTransport::new(Box::new(client), peer, None, bytes::Bytes::new(), None);
+    for byte in 1..=4 {
+        server
+            .write_all(&[0, 192, 0, 2, 1, 0, 53, 0, 1, byte])
+            .await
+            .unwrap();
+    }
+    let mut slots = [DatagramSlot::new(1), DatagramSlot::new(0)];
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 1);
+    assert_eq!(slots[0].take_packet().unwrap(), Some((&[1][..], peer)));
+    assert!(udp.receive_backlog());
+    slots[1] = DatagramSlot::new(1);
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 2);
+    for (slot, byte) in slots.iter_mut().zip([2, 3]) {
+        assert_eq!(slot.take_packet().unwrap(), Some((&[byte][..], peer)));
+    }
+    let mut last = [0];
+    assert_eq!(udp.recv_packet(&mut last).await.unwrap(), (1, peer));
+    assert_eq!(last, [4]);
+    assert!(!udp.receive_backlog());
 }

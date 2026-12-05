@@ -96,3 +96,129 @@ pub(super) async fn deliver(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use honk_outbound::proxy::{PacketTransport, ProxyRegistry};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn turn(
+        transport: &dyn PacketTransport,
+        slots: &mut ReceiveSlots,
+        memory: &Arc<MemoryBudget>,
+        expected: &[u8],
+        peer: SocketAddr,
+        next_capacity: usize,
+    ) {
+        let count = transport.recv_packets(slots.buffers()).await.unwrap();
+        assert_eq!(count, expected.len(), "ordered batch length");
+        for (slot, byte) in slots.buffers()[..count].iter_mut().zip(expected) {
+            assert_eq!(
+                slot.take_packet().unwrap(),
+                Some((std::slice::from_ref(byte), peer))
+            );
+        }
+        slots.grow(count, || transport.receive_backlog(), Some(memory));
+        assert_eq!(
+            slots.buffers().len(),
+            next_capacity,
+            "backlog-driven slot capacity"
+        );
+    }
+
+    #[tokio::test]
+    async fn anytls_burst_grows_actual_receive_slots() {
+        use honk_config::node::{AnyTlsConfig, Node, OutboundConfig, TlsOptions};
+        use tokio_rustls::{TlsAcceptor, rustls};
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (burst, start_burst) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut wire = TlsAcceptor::from(Arc::new(tls))
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let mut digest = [0; 32];
+            wire.read_exact(&mut digest).await.unwrap();
+            let padding = wire.read_u16().await.unwrap();
+            wire.read_exact(&mut vec![0; usize::from(padding)])
+                .await
+                .unwrap();
+            let sid = loop {
+                let cmd = wire.read_u8().await.unwrap();
+                let sid = wire.read_u32().await.unwrap();
+                let len = wire.read_u16().await.unwrap();
+                wire.read_exact(&mut vec![0; usize::from(len)])
+                    .await
+                    .unwrap();
+                if cmd == 2 {
+                    break sid;
+                }
+            };
+            let mut start_burst = Some(start_burst);
+            for range in [0..1u8, 1..7] {
+                if range.start != 0 {
+                    start_burst.take().unwrap().await.unwrap();
+                }
+                let mut psh = vec![2];
+                psh.extend(sid.to_be_bytes());
+                psh.extend(((range.len() * 10) as u16).to_be_bytes());
+                for byte in range {
+                    psh.extend([0, 192, 0, 2, 1, 0, 53, 0, 1, byte]);
+                }
+                wire.write_all(&psh).await.unwrap();
+            }
+            wire.shutdown().await.unwrap();
+        });
+        let mut node = Node {
+            name: "anytls-burst".into(),
+            host: addr.ip().to_string(),
+            address: addr.to_string(),
+            port: addr.port(),
+            outbound: OutboundConfig::AnyTls(AnyTlsConfig {
+                password: Some("burst".into()),
+                tls: TlsOptions {
+                    sni: Some("localhost".into()),
+                    skip_cert_verify: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        let peer = "192.0.2.1:53".parse().unwrap();
+        let transport = ProxyRegistry::default_resolver()
+            .unwrap()
+            .dial_udp_transport(&node, peer, None, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut slots = ReceiveSlots::new();
+        let memory = MemoryBudget::new(4 << 20);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            turn(&*transport, &mut slots, &memory, &[0], peer, 1).await;
+            burst.send(()).unwrap();
+            turn(&*transport, &mut slots, &memory, &[1], peer, 4).await;
+            turn(&*transport, &mut slots, &memory, &[2, 3, 4, 5], peer, 16).await;
+            turn(&*transport, &mut slots, &memory, &[6], peer, 16).await;
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        drop(slots);
+        assert_eq!(memory.used(), 0);
+    }
+}

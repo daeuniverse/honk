@@ -210,6 +210,32 @@ impl AddrFraming {
             packet,
         }))
     }
+
+    /// Drain after the blocking first packet. `false` means another chunk is needed.
+    /// A bad header or short destination stays at the head for the next receive.
+    pub(super) fn drain_tail(
+        self,
+        buffered: &mut BytesMut,
+        slots: &mut [super::DatagramSlot],
+        filled: &mut usize,
+        target: SocketAddr,
+        domain: Option<&str>,
+        mut on_consumed: impl FnMut(usize) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        while let Some(slot) = slots.get_mut(*filled) {
+            let frame = match self.take_frame(buffered, &mut slot.wire, target, domain) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(false),
+                Err(_) => return Ok(true),
+            };
+            on_consumed(frame.wire_len)?;
+            if let Some((len, peer)) = frame.packet {
+                slot.packet = Ok(Some((0..len, peer)));
+                *filled += 1;
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// `connect` is the UoT v2 `isConnect` bit: a connected stream carries bare
@@ -316,8 +342,7 @@ async fn refill(
     Ok(())
 }
 
-#[cfg(feature = "rprx")]
-fn release_drained_jumbo(buf: &mut BytesMut) {
+pub(super) fn release_drained_jumbo(buf: &mut BytesMut) {
     // advance() can hide a large allocation behind a small visible capacity.
     if buf.is_empty() && buf.try_reclaim(super::packet::RETAINED_FRAME_BYTES + 1) {
         *buf = BytesMut::new();
@@ -378,7 +403,7 @@ pub(crate) struct AddrFrame {
 
 #[cfg(any(feature = "rprx", test))]
 pub(crate) struct AddrDecoder {
-    buffered: BytesMut,
+    pub(super) buffered: BytesMut,
     framing: AddrFraming,
 }
 

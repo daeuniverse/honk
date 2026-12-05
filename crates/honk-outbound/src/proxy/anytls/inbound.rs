@@ -455,7 +455,16 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                 Some(StreamSink::Uot(tx)) => {
                     let queue = match tx.try_reserve_owned() {
                         Ok(queue) => queue,
-                        Err(_) => {
+                        Err(error) => {
+                            if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                                warn!(
+                                    session_seq = session.seq,
+                                    sid,
+                                    payload_len,
+                                    reason = "queue_full",
+                                    "retiring saturated AnyTLS UoT stream"
+                                );
+                            }
                             session.end_uot_stream(sid, true);
                             if let Err(e) = drain_frame_body(&mut read, payload_len).await {
                                 fail_reason =
@@ -470,6 +479,13 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                         Ok(credit) => credit,
                         Err(_) => {
                             drop(queue);
+                            warn!(
+                                session_seq = session.seq,
+                                sid,
+                                payload_len,
+                                reason = "budget_exhausted",
+                                "retiring saturated AnyTLS UoT stream"
+                            );
                             session.end_uot_stream(sid, true);
                             if let Err(e) = drain_frame_body(&mut read, payload_len).await {
                                 fail_reason =

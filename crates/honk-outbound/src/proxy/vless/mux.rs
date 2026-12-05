@@ -9,13 +9,16 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
+use futures_util::FutureExt;
 use h2::client::{ResponseFuture, SendRequest};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 
-use crate::proxy::uot::{AddrDecoder, AddrFraming};
-use crate::proxy::{AsyncReadWrite, MultiTargetTransport, MuxSession, PacketTransport};
+use crate::proxy::uot::{AddrDecoder, AddrFraming, release_drained_jumbo};
+use crate::proxy::{
+    AsyncReadWrite, DatagramSlot, MultiTargetTransport, MuxSession, PacketTransport,
+};
 use crate::session::{
     IdleClock, ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig,
     SessionState,
@@ -687,6 +690,82 @@ struct MuxUdpWriter {
 struct MuxUdpReader {
     response: MuxResponse,
     decoder: AddrDecoder,
+    deferred: Option<io::Error>,
+}
+
+impl MuxUdpReader {
+    fn closed() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "VLESS H2MUX UDP stream closed",
+        )
+    }
+
+    async fn first(
+        &mut self,
+        output: &mut [u8],
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+    ) -> io::Result<(usize, std::net::SocketAddr)> {
+        if let Some(error) = self.deferred.take() {
+            return Err(error);
+        }
+        loop {
+            if let Some(frame) = self.decoder.next_packet(output, target, domain)? {
+                self.response.release(frame.wire_len)?;
+                if let Some(packet) = frame.packet {
+                    return Ok(packet);
+                }
+            } else {
+                let chunk = std::future::poll_fn(|cx| self.response.poll_take_chunk(cx))
+                    .await?
+                    .ok_or_else(Self::closed)?;
+                self.decoder.push(&chunk)?;
+            }
+        }
+    }
+
+    fn tail(
+        &mut self,
+        slots: &mut [DatagramSlot],
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+        filled: &mut usize,
+    ) -> io::Result<()> {
+        loop {
+            let done = AddrFraming::SOCKS5.drain_tail(
+                &mut self.decoder.buffered,
+                slots,
+                filled,
+                target,
+                domain,
+                |bytes| self.response.release(bytes),
+            )?;
+            if done && !self.decoder.buffered.is_empty() {
+                return Ok(());
+            }
+            // At an exact frame boundary keep the next ready chunk in `current` as backlog.
+            match std::future::poll_fn(|cx| self.response.poll_fill(cx))
+                .now_or_never()
+                .transpose()?
+            {
+                None => return Ok(()),
+                Some(false) => return Err(Self::closed()),
+                Some(true) if done => return Ok(()),
+                Some(true) => self
+                    .decoder
+                    .push(&std::mem::take(&mut self.response.current))?,
+            }
+        }
+    }
+
+    fn publish_backlog(&mut self, backlog: &AtomicBool) {
+        release_drained_jumbo(&mut self.decoder.buffered);
+        backlog.store(
+            !self.decoder.buffered.is_empty() || !self.response.current.is_empty(),
+            Ordering::Release,
+        );
+    }
 }
 
 /// sing-mux PacketAddr stream: the request names the first destination, then
@@ -698,6 +777,7 @@ pub(crate) struct VlessMuxUdpTransport {
     writer: tokio::sync::Mutex<MuxUdpWriter>,
     poison: crate::proxy::FramePoison,
     reader: tokio::sync::Mutex<MuxUdpReader>,
+    backlog: AtomicBool,
     target: std::net::SocketAddr,
     target_domain: Option<Box<str>>,
     _permit: SessionPermit<VlessMuxSession>,
@@ -788,29 +868,32 @@ impl PacketTransport for VlessMuxUdpTransport {
 
     async fn recv_packet(&self, output: &mut [u8]) -> io::Result<(usize, std::net::SocketAddr)> {
         let mut reader = self.reader.lock().await;
-        loop {
-            if let Some(frame) =
-                reader
-                    .decoder
-                    .next_packet(output, self.target, self.target_domain.as_deref())?
-            {
-                // Dropped frames return their credit too, or the window leaks.
-                reader.response.release(frame.wire_len)?;
-                if let Some(packet) = frame.packet {
-                    return Ok(packet);
-                }
-                continue;
-            }
-            let chunk = std::future::poll_fn(|cx| reader.response.poll_take_chunk(cx))
-                .await?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "VLESS H2MUX UDP stream closed",
-                    )
-                })?;
-            reader.decoder.push(&chunk)?;
-        }
+        let result = reader
+            .first(output, self.target, self.target_domain.as_deref())
+            .await;
+        reader.publish_backlog(&self.backlog);
+        result
+    }
+
+    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
+        let (first, rest) = slots.split_first_mut().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut reader = self.reader.lock().await;
+        let domain = self.target_domain.as_deref();
+        let result = reader
+            .first(&mut first.wire, self.target, domain)
+            .await
+            .map(|(len, peer)| {
+                first.packet = Ok(Some((0..len, peer)));
+                let mut filled = 0;
+                reader.deferred = reader.tail(rest, self.target, domain, &mut filled).err();
+                1 + filled
+            });
+        reader.publish_backlog(&self.backlog);
+        result
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
     }
 }
 
@@ -896,7 +979,9 @@ impl MuxSession for VlessMuxSession {
                 reader: tokio::sync::Mutex::new(MuxUdpReader {
                     response: MuxResponse::new(opened.response, opened.failure),
                     decoder: AddrDecoder::new(AddrFraming::SOCKS5),
+                    deferred: None,
                 }),
+                backlog: AtomicBool::new(false),
                 target,
                 target_domain: target_domain.map(Box::from),
                 _permit: opened.permit,
@@ -907,3 +992,75 @@ impl MuxSession for VlessMuxSession {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn packetaddr_batch_refunds_exact_h2_credit_before_eof() {
+    use tokio::io::AsyncReadExt;
+    let (client, mut wire) = tokio::io::duplex(4096);
+    let server = tokio::spawn(async move {
+        let mut preface = [0; 2];
+        wire.read_exact(&mut preface).await.unwrap();
+        let mut conn = h2::server::handshake(wire).await.unwrap();
+        let (_request, mut respond) = conn.accept().await.unwrap().unwrap();
+        let mut body = vec![0];
+        for byte in 1..=3 {
+            if byte == 2 {
+                body.extend([3, 1, b'x', 0, 53, 0, 1, 9]);
+            }
+            body.extend([1, 192, 0, 2, 1, 0, 53, 0, 1, byte]);
+        }
+        respond
+            .send_response(http::Response::new(()), false)
+            .unwrap()
+            .send_data(Bytes::from(body), true)
+            .unwrap();
+        while conn.accept().await.is_some() {}
+    });
+    let session = connect(Box::new(client), false).await.unwrap();
+    let peer = "192.0.2.1:53".parse().unwrap();
+    let udp = Arc::clone(&session)
+        .open_packet(session.try_reserve().unwrap(), peer, None)
+        .await
+        .unwrap_or_else(|_| panic!("UDP open"));
+    let mut slots = [DatagramSlot::new(1), DatagramSlot::new(1)];
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 2);
+    for (slot, byte) in slots.iter_mut().zip([1, 2]) {
+        assert_eq!(slot.take_packet().unwrap(), Some((&[byte][..], peer)));
+    }
+    assert!(udp.receive_backlog());
+    assert_eq!(
+        udp.reader
+            .lock()
+            .await
+            .response
+            .recv
+            .as_mut()
+            .unwrap()
+            .flow_control()
+            .used_capacity(),
+        10
+    );
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 1);
+    assert_eq!(slots[0].take_packet().unwrap(), Some((&[3][..], peer)));
+    assert!(!udp.receive_backlog());
+    assert_eq!(
+        udp.reader
+            .lock()
+            .await
+            .response
+            .recv
+            .as_mut()
+            .unwrap()
+            .flow_control()
+            .used_capacity(),
+        0
+    );
+    assert_eq!(
+        udp.recv_packet(&mut [0]).await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    drop(udp);
+    session.close();
+    server.await.unwrap();
+}
