@@ -13,9 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod arbitration;
 mod host;
+mod scan;
 pub use arbitration::{AuxReaderGrace, GatewayArbitration};
+pub use scan::HoldSweepOutcome;
 
-const GATEWAY_HOLD_ENTRIES: u32 = 65_536;
+pub const GATEWAY_HOLD_ENTRIES: u32 = 65_536;
 const GATEWAY_FRAGMENT_ENTRIES: u32 = 4096;
 const BPF_MAP_LOOKUP_BATCH: u32 = 24;
 
@@ -457,7 +459,7 @@ pub struct GatewayMaps {
     pub(super) mode_flags: OwnedFd,
     host: Option<Box<host::HostFlows>>,
     auxiliary: Option<Box<AuxRegistry>>,
-    cursor: Mutex<Option<GatewayKey>>,
+    hold_scan: Mutex<scan::Cursor<GatewayKey, GatewayHold>>,
     lookup_scratch: Mutex<Vec<u64>>,
     lookup_scratch_bytes: usize,
     memory: Option<honk_netstack::MemoryReservation>,
@@ -602,6 +604,10 @@ impl GatewayMaps {
         self.memory = Some(budget.reserve(bytes).ok_or_else(|| {
             io::Error::new(io::ErrorKind::OutOfMemory, "gateway map memory capacity")
         })?);
+        self.hold_scan
+            .get_mut()
+            .map_err(|_| invalid_data("gateway hold scan poisoned"))?
+            .prepare(budget)?;
         if let Some(host) = &mut self.host {
             host.prepare_scans(budget)?;
         }
@@ -769,7 +775,7 @@ impl GatewayMaps {
             stats: create::<u32, u64>(6, GATEWAY_REASON_COUNT, b"honk_gw_stats", -1)?,
             scratch: create::<u32, [u64; 64]>(6, 1, b"honk_gw_scratch", -1)?,
             mode_flags: create::<u32, u32>(2, 1, b"honk_gw_mode", -1)?,
-            cursor: Mutex::new(None),
+            hold_scan: Mutex::default(),
             lookup_scratch: Mutex::new(lookup_scratch),
             lookup_scratch_bytes,
         })
@@ -876,10 +882,10 @@ impl GatewayMaps {
         let _bindings = self.require_realm_binding(realm, false)?;
         {
             // The periodic userspace sweep can also remove holds and refund native credits.
-            let _collector = self
-                .cursor
+            let mut collector = self
+                .hold_scan
                 .lock()
-                .map_err(|_| invalid_data("gateway cursor poisoned"))?;
+                .map_err(|_| invalid_data("gateway hold scan poisoned"))?;
             scan_hash(
                 self.hold.as_fd(),
                 GATEWAY_HOLD_ENTRIES,
@@ -891,6 +897,7 @@ impl GatewayMaps {
                     Ok(())
                 },
             )?;
+            collector.reset_pass();
         }
         self.clear_fragments(realm, budget)
     }
@@ -958,44 +965,26 @@ impl GatewayMaps {
         now_ns: u64,
         idle: Duration,
         arbitration: Option<&GatewayArbitration>,
+        budget: &Arc<MemoryBudget>,
+        row_limit: usize,
         mut retained: impl FnMut(&GatewayKey) -> bool,
-    ) -> io::Result<usize> {
+    ) -> io::Result<HoldSweepOutcome> {
         let idle_ns = u64::try_from(idle.as_nanos())
             .map_err(|_| invalid_data("gateway idle duration overflow"))?;
         let mut cursor = self
-            .cursor
+            .hold_scan
             .lock()
-            .map_err(|_| io::Error::other("gateway cursor poisoned"))?;
-        let mut removed = 0;
-        for _ in 0..64 {
-            let previous = *cursor;
-            let mut next = GatewayKey::default();
-            let mut attr = MapElemAttr {
-                map_fd: self.hold.as_raw_fd() as u32,
-                reserved: 0,
-                key: cursor
-                    .as_ref()
-                    .map_or(0, |key| key as *const GatewayKey as u64),
-                value: &mut next as *mut GatewayKey as u64,
-                flags: 0,
-            };
-            match bpf(4, &mut attr) {
-                Ok(_) => *cursor = Some(next),
-                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
-                    *cursor = None;
-                    break;
-                }
-                Err(error) => return Err(error),
-            }
-            let Some(before) = self.lookup_hold(&next)? else {
-                continue;
-            };
-            if self.retire_observed(&next, before, now_ns, idle_ns, arbitration, &mut retained)? {
-                removed += 1;
-                *cursor = previous;
-            }
-        }
-        Ok(removed)
+            .map_err(|_| io::Error::other("gateway hold scan poisoned"))?;
+        cursor.turn_sweep(
+            self.hold.as_fd(),
+            GATEWAY_HOLD_ENTRIES,
+            budget,
+            row_limit,
+            None,
+            |key, before| {
+                self.retire_observed(key, before, now_ns, idle_ns, arbitration, &mut retained)
+            },
+        )
     }
 
     fn retire_observed(
@@ -1557,20 +1546,22 @@ pub(super) mod tests {
     #[ignore = "requires disposable VM root and private network namespace"]
     fn kernel_hold_sweep_retains_output_and_reread_changes() {
         require_vm();
+        let budget = MemoryBudget::new(1 << 20);
         let maps = maps();
         let key = key(1234);
         maps.insert_hold(&key, 1).unwrap();
         let idle = Duration::from_secs(30);
         for _owner in ["queued", "exported", "cq"] {
             assert_eq!(
-                maps.retire_if_unretained(31_000_000_001, idle, None, |_| true)
-                    .unwrap(),
+                maps.retire_if_unretained(31_000_000_001, idle, None, &budget, 2048, |_| true)
+                    .unwrap()
+                    .removed,
                 0
             );
             assert!(maps.lookup_hold(&key).unwrap().is_some());
         }
         assert_eq!(
-            maps.retire_if_unretained(31_000_000_001, idle, None, |_| {
+            maps.retire_if_unretained(31_000_000_001, idle, None, &budget, 2048, |_| {
                 update(
                     maps.hold.as_fd(),
                     &key,
@@ -1583,19 +1574,21 @@ pub(super) mod tests {
                 .unwrap();
                 false
             })
-            .unwrap(),
+            .unwrap()
+            .removed,
             0
         );
         assert!(maps.lookup_hold(&key).unwrap().is_some());
         assert_eq!(
-            maps.retire_if_unretained(62_000_000_002, idle, None, |_| false)
-                .unwrap(),
+            maps.retire_if_unretained(62_000_000_002, idle, None, &budget, 2048, |_| false)
+                .unwrap()
+                .removed,
             1
         );
         assert!(maps.lookup_hold(&key).unwrap().is_none());
         maps.insert_hold(&key, 1).unwrap();
         assert_eq!(
-            maps.retire_if_unretained(31_000_000_001, idle, None, |_| {
+            maps.retire_if_unretained(31_000_000_001, idle, None, &budget, 2048, |_| {
                 update(
                     maps.hold.as_fd(),
                     &key,
@@ -1608,7 +1601,8 @@ pub(super) mod tests {
                 .unwrap();
                 false
             })
-            .unwrap(),
+            .unwrap()
+            .removed,
             0
         );
         assert_eq!(maps.lookup_hold(&key).unwrap().unwrap().stamp, 2);
@@ -1653,10 +1647,17 @@ pub(super) mod tests {
         assert_eq!(maps.lookup_hold(&key).unwrap(), Some(reused));
         assert_eq!(arb.pending(), 1);
 
+        let budget = MemoryBudget::new(1 << 20);
         let sweep = |now| {
-            maps.retire_if_unretained(now, Duration::from_nanos(HOLD_IDLE_NS), Some(&arb), |_| {
-                panic!("native pending must ignore application retention")
-            })
+            maps.retire_if_unretained(
+                now,
+                Duration::from_nanos(HOLD_IDLE_NS),
+                Some(&arb),
+                &budget,
+                2048,
+                |_| panic!("native pending must ignore application retention"),
+            )
+            .map(|outcome| outcome.removed)
         };
         assert_eq!(sweep(now - 1).unwrap(), 0);
         update(arb.guards.as_fd(), &key, &7u32, 1).unwrap();
@@ -1686,13 +1687,15 @@ pub(super) mod tests {
         update(maps.hold.as_fd(), &key, &endpoint, 1).unwrap();
         let idle = Duration::from_nanos(HOLD_IDLE_NS);
         assert_eq!(
-            maps.retire_if_unretained(now, idle, Some(&arb), |_| true)
-                .unwrap(),
+            maps.retire_if_unretained(now, idle, Some(&arb), &budget, 2048, |_| true)
+                .unwrap()
+                .removed,
             0
         );
         assert_eq!(
-            maps.retire_if_unretained(now, idle, Some(&arb), |_| false)
-                .unwrap(),
+            maps.retire_if_unretained(now, idle, Some(&arb), &budget, 2048, |_| false)
+                .unwrap()
+                .removed,
             1
         );
         assert_eq!(arb.pending(), 0);
@@ -1749,11 +1752,14 @@ pub(super) mod tests {
         assert_eq!(lookup::<_, u32>(arb.guards.as_fd(), &key).unwrap(), None);
 
         // The row outlives the idle horizon with a deliberately inconsistent zero credit.
+        let budget = MemoryBudget::new(1 << 20);
         let error = maps
             .retire_if_unretained(
                 later,
                 Duration::from_nanos(HOLD_IDLE_NS),
                 Some(&arb),
+                &budget,
+                2048,
                 |_| true,
             )
             .unwrap_err();
@@ -1786,11 +1792,14 @@ pub(super) mod tests {
         }
         let idle_key = tuple(info.entries + 1);
         maps.insert_hold(&idle_key, 1).unwrap();
+        let budget = MemoryBudget::new(1 << 20);
         let error = maps
             .retire_if_unretained(
                 HOLD_IDLE_NS + 2,
                 Duration::from_nanos(HOLD_IDLE_NS),
                 Some(&arb),
+                &budget,
+                2048,
                 |_| false,
             )
             .unwrap_err();
@@ -1808,24 +1817,33 @@ pub(super) mod tests {
     #[ignore = "requires disposable VM root and private network namespace"]
     fn kernel_hold_sweep_bounds_turn_and_preserves_cursor() {
         require_vm();
+        let budget = MemoryBudget::new(1 << 20);
         let maps = maps();
         for port in 1..=75 {
             maps.insert_hold(&key(port), 1).unwrap();
         }
         let mut visited = std::collections::HashSet::new();
         let idle = Duration::from_secs(30);
-        maps.retire_if_unretained(31_000_000_001, idle, None, |key| {
-            assert!(visited.insert(*key));
-            true
-        })
-        .unwrap();
+        let first = maps
+            .retire_if_unretained(31_000_000_001, idle, None, &budget, 64, |key| {
+                assert!(visited.insert(*key));
+                true
+            })
+            .unwrap();
         assert_eq!(visited.len(), 64);
-        maps.retire_if_unretained(31_000_000_001, idle, None, |key| {
-            assert!(visited.insert(*key));
-            true
-        })
-        .unwrap();
+        assert_eq!(first.scanned, 64);
+        assert!(!first.complete);
+        assert_eq!(first.live_entries, None);
+        let second = maps
+            .retire_if_unretained(31_000_000_001, idle, None, &budget, 64, |key| {
+                assert!(visited.insert(*key));
+                true
+            })
+            .unwrap();
         assert_eq!(visited.len(), 75);
+        assert_eq!(second.scanned, 11);
+        assert!(second.complete);
+        assert_eq!(second.live_entries, Some(75));
     }
 
     #[test]
@@ -1856,13 +1874,15 @@ pub(super) mod tests {
             )
             .unwrap();
         }
+        let budget = MemoryBudget::new(1 << 20);
         let mut queried = std::collections::HashSet::new();
         assert_eq!(
-            maps.retire_if_unretained(now_ns, idle, None, |key| {
+            maps.retire_if_unretained(now_ns, idle, None, &budget, 2048, |key| {
                 queried.insert(*key);
                 *key == retained
             })
-            .unwrap(),
+            .unwrap()
+            .removed,
             1
         );
         assert_eq!(queried, [retained, unowned].into_iter().collect());
@@ -1871,8 +1891,9 @@ pub(super) mod tests {
         assert!(maps.lookup_hold(&retained).unwrap().is_some());
         assert_eq!(maps.lookup_hold(&unowned).unwrap(), None);
         assert_eq!(
-            maps.retire_if_unretained(now_ns + 1, idle, None, |_| false)
-                .unwrap(),
+            maps.retire_if_unretained(now_ns + 1, idle, None, &budget, 2048, |_| false)
+                .unwrap()
+                .removed,
             2
         );
         assert_eq!(maps.lookup_hold(&boundary).unwrap(), None);

@@ -12,8 +12,8 @@ mod port;
 pub mod topology;
 
 pub use bpf::gateway::{
-    AuxReaderGrace, GatewayArbitration, GatewayDnsMaps, GatewayLoad, GatewayMaps, HoldValue,
-    gateway_dns_load_failure,
+    AuxReaderGrace, GATEWAY_HOLD_ENTRIES, GatewayArbitration, GatewayDnsMaps, GatewayLoad,
+    GatewayMaps, HoldSweepOutcome, HoldValue, gateway_dns_load_failure,
 };
 pub use bpf::{
     Attachment, AuxDevicePair, AuxGatewayProgram, AuxReturnLink, AuxTcxLink, AuxTunGuard,

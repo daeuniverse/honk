@@ -86,7 +86,8 @@ fn kernel_host_flow_capacity_charge() {
             + maps.memory_bytes()
             + 2 * size_of::<usize>()
             + scan::INITIAL_BATCH
-                * (3 * size_of::<GatewayKey>()
+                * (4 * size_of::<GatewayKey>()
+                    + size_of::<GatewayHold>()
                     + 2 * size_of::<HostFlowOwner>()
                     + size_of::<HostFlowMeta>())
             + HOST_HOLD_ENTRIES as usize * (size_of::<GatewayKey>() + size_of::<HostFlowOwner>())

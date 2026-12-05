@@ -353,11 +353,20 @@ fn kernel_gateway_g17_tcp_non_syn_miss_and_monotonic_hold_refresh() {
         "VM paused across the refresh interval"
     );
     assert_eq!(fixture.maps.lookup_hold(&key).unwrap().unwrap(), refreshed);
+    let budget = honk_netstack::MemoryBudget::new(1 << 20);
     assert_eq!(
         fixture
             .maps
-            .retire_if_unretained(now(), std::time::Duration::from_secs(30), None, |_| false)
-            .unwrap(),
+            .retire_if_unretained(
+                now(),
+                std::time::Duration::from_secs(30),
+                None,
+                &budget,
+                2048,
+                |_| false,
+            )
+            .unwrap()
+            .removed,
         0
     );
     assert_eq!(fixture.maps.lookup_hold(&key).unwrap(), Some(refreshed));

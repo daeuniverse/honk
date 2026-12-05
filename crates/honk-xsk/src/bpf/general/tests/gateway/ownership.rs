@@ -113,13 +113,20 @@ fn kernel_gateway_tcp_dns_ownership() {
     assert_eq!(next.counters().unwrap().per_queue[0], 2);
 
     let expiry = hold(&other_key).last_seen_ns + HOLD_IDLE_NS;
+    let budget = honk_netstack::MemoryBudget::new(1 << 20);
     let collect = |at| {
         fixture
             .maps
-            .retire_if_unretained(at, Duration::from_nanos(HOLD_IDLE_NS), Some(&arb), |key| {
-                key == &endpoint_key
-            })
+            .retire_if_unretained(
+                at,
+                Duration::from_nanos(HOLD_IDLE_NS),
+                Some(&arb),
+                &budget,
+                2048,
+                |key| key == &endpoint_key,
+            )
             .unwrap()
+            .removed
     };
     assert_eq!(collect(expiry), 0);
     put(arb.guards.as_fd(), &other_key, &1u32);

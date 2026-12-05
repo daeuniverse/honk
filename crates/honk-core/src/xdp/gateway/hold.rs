@@ -27,8 +27,16 @@ impl HoldCollector {
         budget: &Arc<MemoryBudget>,
         retains: &mut dyn FnMut(&GatewayKey) -> bool,
     ) -> io::Result<usize> {
-        let mut removed =
-            maps.retire_if_unretained(now_ns, HOLD_IDLE, lan_arbitration, &mut *retains)?;
+        let mut removed = maps
+            .retire_if_unretained(
+                now_ns,
+                HOLD_IDLE,
+                lan_arbitration,
+                budget,
+                2048,
+                &mut *retains,
+            )?
+            .removed;
         if let Some(arbitration) = host_arbitration {
             removed += maps.retire_host_flows(now_ns, arbitration, budget, retains)?;
             maps.request_host_drain(arbitration, now_ns)?;
