@@ -9,11 +9,15 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
+use bytes::{Buf, Bytes};
 use honk_config::node::Node;
 use tokio::{io::AsyncWriteExt as _, sync::mpsc};
 use tracing::debug;
 
-use crate::quic::defrag::{Defragmenter, ReceiveMutex};
+use crate::quic::defrag::{
+    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
+    UDP_SESSION_QUEUE_CAP, compact_payload,
+};
 use crate::quic::{
     DatagramFrames, QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact,
 };
@@ -105,11 +109,11 @@ struct UdpInbound {
     frag_total: u8,
     frag_id: u8,
     addr: TuicAddr,
-    data: Vec<u8>,
+    data: Bytes,
 }
 
 /// Decode a PACKET frame body (everything after `[version, command]`).
-fn decode_udp_message(data: &[u8]) -> io::Result<UdpInbound> {
+fn decode_udp_message(data: Bytes) -> io::Result<UdpInbound> {
     if data.len() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -129,13 +133,14 @@ fn decode_udp_message(data: &[u8]) -> io::Result<UdpInbound> {
             "UDP message length mismatch",
         ));
     }
+    let payload_start = data.len() - size;
     Ok(UdpInbound {
         session_id,
         packet_id,
         frag_total,
         frag_id,
         addr,
-        data: cursor.to_vec(),
+        data: compact_payload(data, payload_start),
     })
 }
 
@@ -157,7 +162,7 @@ async fn read_udp_message_stream(recv: &mut crate::quic::QuicRecvStream) -> io::
         frag_total,
         frag_id,
         addr,
-        data,
+        data: Bytes::from(data),
     })
 }
 
@@ -229,10 +234,6 @@ fn fragment_udp_packets(
 }
 
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u16, mpsc::Sender<UdpInbound>>>>;
-
-/// Per-session inbound queue depth. UDP semantics: when the bridge falls
-/// behind, excess datagrams are dropped (never queue unboundedly).
-const UDP_SESSION_QUEUE_CAP: usize = 256;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, task set).
 struct TuicConnState {
@@ -322,31 +323,34 @@ impl TuicConnState {
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
-        loop {
-            let data = match conn.read_datagram().await {
-                Ok(data) => data,
-                Err(_) => break,
-            };
-            if data.len() < 2 || data[0] != TUIC_VERSION {
-                continue;
-            }
-            match data[1] {
-                CMD_PACKET => {
-                    if let Ok(msg) = decode_udp_message(&data[2..]) {
-                        let tx = sessions.lock().get(&msg.session_id).cloned();
-                        if let Some(tx) = tx
-                            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                                tx.try_send(msg)
+        let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
+        let mut dispatch = SessionDispatch::default();
+        while conn
+            .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
+            .await
+            .is_ok()
+        {
+            for mut data in batch.drain(..) {
+                if data.len() < 2 || data[0] != TUIC_VERSION {
+                    continue;
+                }
+                match data[1] {
+                    CMD_PACKET => {
+                        data.advance(2);
+                        if let Ok(msg) = decode_udp_message(data)
+                            && dispatch.dispatch(&sessions, msg.session_id, msg)
+                                == DispatchOutcome::DroppedFull
                         {
                             path_health.record_session_rx_drop();
                         }
                     }
+                    CMD_HEARTBEAT => {}
+                    other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
                 }
-                CMD_HEARTBEAT => {}
-                other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
             }
         }
         // Connection died: drop all session senders so bridges terminate.
+        dispatch.clear();
         sessions.lock().clear();
     }
 

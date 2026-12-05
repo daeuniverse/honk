@@ -572,7 +572,60 @@ fn queued_and_pending_payloads_release_the_receive_batch() {
     let wire = reply_frame(1, 7, 0, 2, Some("192.0.2.1:53".parse().unwrap()), b"x");
     testutil::check_compact_fragments(
         &wire,
-        |view| decode_udp_message(&view[2..]).unwrap(),
+        |mut view| {
+            view.advance(2);
+            decode_udp_message(view).unwrap()
+        },
         |msg| msg.data,
     );
+}
+
+#[test]
+fn unique_packet_decodes_in_place() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::tuic::tests::source_udp::unique_packet_decodes_in_place",
+    ) {
+        return;
+    }
+    let peer = "[2001:db8::1]:53".parse().unwrap();
+    let mut frame = Bytes::copy_from_slice(&reply_frame(1, 7, 0, 1, Some(peer), b"udp"));
+    assert!(frame.is_unique());
+    let payload = frame.as_ptr().wrapping_add(frame.len() - 3);
+    let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+    frame.advance(2);
+    let msg = decode_udp_message(frame).unwrap();
+    let delta = region.change();
+    assert_eq!(
+        (delta.allocations, delta.reallocations),
+        (0, 0),
+        "unique TUIC datagram allocated"
+    );
+    assert_eq!(msg.data.as_ptr(), payload);
+    assert_eq!(msg.data.as_ref(), b"udp");
+    assert_eq!(msg.addr, TuicAddr::new(peer, None).unwrap());
+}
+
+#[tokio::test]
+async fn paused_session_keeps_512_replies_without_drops() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::tuic::tests::source_udp::paused_session_keeps_512_replies_without_drops",
+    ) {
+        return;
+    }
+    let address = start_server(true, TEST_PASSWORD).await;
+    let handler = TuicHandler::new();
+    let client = handler
+        .build_client(&test_node(address.port(), TEST_PASSWORD), None)
+        .await
+        .unwrap();
+    let transport = handler
+        .udp_transport_via_client(
+            client,
+            "192.0.2.1:53".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }

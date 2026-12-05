@@ -579,7 +579,7 @@ fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
 fn test_udp_message_codec_roundtrip() {
     let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, "8.8.8.8:53", b"payload");
     assert_eq!(&pkt[..4], &[0xde, 0xad, 0xbe, 0xef]);
-    let msg = decode_udp_message(&pkt).unwrap();
+    let msg = decode_udp_message(pkt.into()).unwrap();
     assert_eq!(msg.session_id, 0xdead_beef);
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
@@ -588,7 +588,7 @@ fn test_udp_message_codec_roundtrip() {
         msg.addr,
         super::super::addr::SocksAddr::new("8.8.8.8:53".parse().unwrap(), None).unwrap()
     );
-    assert_eq!(msg.data, b"payload");
+    assert_eq!(msg.data.as_ref(), b"payload");
 }
 
 #[test]
@@ -602,8 +602,8 @@ fn test_fragmentation_and_defrag() {
     let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
     let mut buf = vec![0; data.len()];
     let mut out = None;
-    for pkt in frags.iter().rev() {
-        let msg = decode_udp_message(pkt).unwrap();
+    for pkt in frags.iter_mut().rev() {
+        let msg = decode_udp_message(std::mem::take(pkt)).unwrap();
         let peer = "8.8.8.8:53".parse().unwrap();
         assert_eq!(
             msg.addr,
@@ -675,13 +675,13 @@ fn native_frame_allocations_and_wire() {
 fn test_udp_message_rejects_invalid_fragments() {
     let mut zero_total = encode_udp_message(1, 2, 0, 1, "x:1", b"payload");
     zero_total[7] = 0;
-    assert!(decode_udp_message(&zero_total).is_none());
+    assert!(decode_udp_message(zero_total.into()).is_none());
 
     let out_of_range = encode_udp_message(1, 2, 1, 1, "x:1", b"payload");
-    assert!(decode_udp_message(&out_of_range).is_none());
+    assert!(decode_udp_message(out_of_range.into()).is_none());
 
     let empty = encode_udp_message(1, 2, 0, 1, "x:1", b"");
-    assert!(decode_udp_message(&empty).is_none());
+    assert!(decode_udp_message(empty.into()).is_none());
 }
 
 #[tokio::test]

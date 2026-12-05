@@ -65,7 +65,7 @@ mod observation_helpers {
     pub(crate) fn check_compact_fragments<T>(
         wire: &[u8],
         decode: impl Fn(bytes::Bytes) -> T,
-        payload: impl Fn(T) -> Vec<u8>,
+        payload: impl Fn(T) -> bytes::Bytes,
     ) {
         use crate::quic::defrag::Defragmenter;
 
@@ -106,6 +106,46 @@ mod observation_helpers {
             Some(Ok((2, peer)))
         );
         assert_eq!(&out, b"xx");
+    }
+
+    pub(crate) async fn check_paused_session<M>(
+        transport: &dyn crate::proxy::PacketTransport,
+        rx: &ReceiveMutex<(
+            tokio::sync::mpsc::Receiver<M>,
+            crate::quic::defrag::Defragmenter,
+        )>,
+        health: &crate::quic::QuicPathHealth,
+    ) {
+        health.enable_telemetry();
+        let drops = || crate::quic::quic_stats_snapshot().session_rx_drops;
+        let before = drops();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for id in 0..512u16 {
+                transport.send_packet(&id.to_be_bytes()).await.unwrap();
+                // Pace the wire, not the consumer: all replies remain in its session queue.
+                if id % 32 == 31 {
+                    while rx.lock().await.0.len() != usize::from(id) + 1 {
+                        assert_eq!(drops(), before, "paused session dropped a reply");
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            let mut seen = [false; 512];
+            for _ in 0..512 {
+                let mut data = [0; 2];
+                assert_eq!(
+                    transport.recv_packet(&mut data).await.unwrap(),
+                    (2, transport.relay_addr())
+                );
+                assert!(
+                    !std::mem::replace(&mut seen[usize::from(u16::from_be_bytes(data))], true),
+                    "duplicate reply"
+                );
+            }
+            assert_eq!(drops(), before);
+        })
+        .await
+        .expect("512 distinct replies must reach the paused receiver");
     }
 }
 

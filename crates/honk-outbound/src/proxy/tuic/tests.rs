@@ -426,13 +426,15 @@ fn test_udp_message_codec_roundtrip() {
     let pkt = encode_udp_packet(7, 42, 1, 0, &addr, b"payload");
     assert_eq!(pkt[0], TUIC_VERSION);
     assert_eq!(pkt[1], CMD_PACKET);
-    let msg = decode_udp_message(&pkt[2..]).unwrap();
+    let mut frame = Bytes::from(pkt);
+    frame.advance(2);
+    let msg = decode_udp_message(frame).unwrap();
     assert_eq!(msg.session_id, 7);
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.frag_id, 0);
     assert_eq!(msg.addr, addr);
-    assert_eq!(msg.data, b"payload");
+    assert_eq!(msg.data.as_ref(), b"payload");
 }
 
 #[test]
@@ -452,8 +454,9 @@ fn test_fragmentation_and_defrag() {
     let mut buf = vec![0; data.len()];
     let mut out = None;
     // Feed out of order; only the last missing fragment completes it.
-    for pkt in frags.iter().rev() {
-        let msg = decode_udp_message(&pkt[2..]).unwrap();
+    for pkt in frags.iter_mut().rev() {
+        pkt.advance(2);
+        let msg = decode_udp_message(std::mem::take(pkt)).unwrap();
         let peer = match msg.addr {
             TuicAddr::Addr(SocksAddr::V4(peer)) => Some(peer.into()),
             TuicAddr::None => None,
@@ -484,10 +487,11 @@ fn test_fragmentation_small_packet_not_fragmented() {
     let mut frames = fragment_udp_packets(1, 1, &addr, data, 1200).unwrap();
     let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 1);
-    let msg = decode_udp_message(&frags[0][2..]).unwrap();
+    frags[0].advance(2);
+    let msg = decode_udp_message(std::mem::take(&mut frags[0])).unwrap();
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.addr, addr);
-    assert_eq!(msg.data, data);
+    assert_eq!(msg.data.as_ref(), data);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::io;
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use rand::RngExt;
 
 use crate::proxy::addr::SocksAddr;
@@ -120,11 +121,40 @@ pub(super) struct UdpInbound {
     pub(super) frag_id: u8,
     pub(super) frag_total: u8,
     pub(super) addr: SocksAddr,
-    pub(super) data: Vec<u8>,
+    pub(super) data: Bytes,
+}
+
+#[derive(Default)]
+pub(super) struct AddrCache {
+    raw: Vec<u8>,
+    parsed: Option<SocksAddr>,
+}
+
+fn parse_udp_addr(raw: &[u8]) -> Option<SocksAddr> {
+    let addr = std::str::from_utf8(raw).ok()?;
+    Some(match addr.parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(addr)) => SocksAddr::V4(addr),
+        Ok(SocketAddr::V6(addr)) => SocksAddr::V6(addr),
+        Err(_) => {
+            let (host, port) = addr.rsplit_once(':')?;
+            if host.is_empty() || host.contains([':', '[', ']']) {
+                return None;
+            }
+            SocksAddr::Domain(host.to_owned(), port.parse().ok()?)
+        }
+    })
+}
+
+#[cfg(test)]
+pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
+    decode_udp_message_cached(data, None)
 }
 
 /// Decode a UDP message datagram (`protocol/proxy.go:195-221`).
-pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
+pub(super) fn decode_udp_message_cached(
+    data: Bytes,
+    cache: Option<&mut AddrCache>,
+) -> Option<UdpInbound> {
     if data.len() < 9 {
         return None;
     }
@@ -155,17 +185,21 @@ pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
     if data.len() <= end {
         return None;
     }
-    let addr = std::str::from_utf8(&data[start..end]).ok()?;
-    let addr = match addr.parse::<SocketAddr>() {
-        Ok(SocketAddr::V4(addr)) => SocksAddr::V4(addr),
-        Ok(SocketAddr::V6(addr)) => SocksAddr::V6(addr),
-        Err(_) => {
-            let (host, port) = addr.rsplit_once(':')?;
-            if host.is_empty() || host.contains([':', '[', ']']) {
-                return None;
-            }
-            SocksAddr::Domain(host.to_owned(), port.parse().ok()?)
+    let raw = &data[start..end];
+    let addr = if let Some(cache) = cache {
+        if cache.raw == raw
+            && let Some(parsed) = &cache.parsed
+        {
+            parsed.clone()
+        } else {
+            let parsed = parse_udp_addr(raw)?;
+            cache.raw.clear();
+            cache.raw.extend_from_slice(raw);
+            cache.parsed = Some(parsed.clone());
+            parsed
         }
+    } else {
+        parse_udp_addr(raw)?
     };
     Some(UdpInbound {
         session_id,
@@ -173,7 +207,7 @@ pub(super) fn decode_udp_message(data: &[u8]) -> Option<UdpInbound> {
         frag_id,
         frag_total,
         addr,
-        data: data[end..].to_vec(),
+        data: crate::quic::defrag::compact_payload(data, end),
     })
 }
 
@@ -234,4 +268,47 @@ pub(super) fn fragment_udp_message(
         out.push(frame.into());
     }
     Ok(DatagramFrames::Many(out))
+}
+
+#[cfg(test)]
+#[test]
+fn cached_addresses_keep_unique_payload_in_place() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::wire::cached_addresses_keep_unique_payload_in_place",
+    ) {
+        return;
+    }
+    let mut cache = AddrCache::default();
+    for (address, expected_allocs) in [
+        ("192.0.2.1:53", 0),
+        ("[2001:db8::1]:54", 0),
+        ("example.org:55", 1),
+    ] {
+        let wire = encode_udp_message(1, 2, 0, 1, address, b"udp");
+        let expected = parse_udp_addr(address.as_bytes()).unwrap();
+        assert_eq!(
+            decode_udp_message_cached(Bytes::copy_from_slice(&wire), Some(&mut cache))
+                .unwrap()
+                .addr,
+            expected
+        );
+        let bad = encode_udp_message(1, 2, 0, 1, "bad:addr:port", b"x");
+        assert!(decode_udp_message_cached(bad.into(), Some(&mut cache)).is_none());
+        assert_eq!(cache.raw, address.as_bytes());
+        assert_eq!(cache.parsed.as_ref(), Some(&expected));
+        let frame = Bytes::copy_from_slice(&wire);
+        assert!(frame.is_unique());
+        let payload = frame.as_ptr().wrapping_add(frame.len() - 3);
+        let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+        let msg = decode_udp_message_cached(frame, Some(&mut cache)).unwrap();
+        let delta = region.change();
+        assert_eq!(
+            (delta.allocations, delta.reallocations),
+            (expected_allocs, 0),
+            "cached decode allocations for {address}"
+        );
+        assert_eq!(msg.addr, expected);
+        assert_eq!(msg.data.as_ptr(), payload);
+        assert_eq!(msg.data.as_ref(), b"udp");
+    }
 }

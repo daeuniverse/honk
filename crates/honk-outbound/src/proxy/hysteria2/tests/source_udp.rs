@@ -103,7 +103,7 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
         let payload = vec![b'x'; before - header];
 
         transport.send_packet(&payload).await.unwrap();
-        let first = decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap();
+        let first = decode_udp_message(peer.read_datagram().await.unwrap()).unwrap();
         assert_eq!((first.frag_id, first.frag_total), (0, 1));
         assert_eq!(first.data, payload);
 
@@ -116,8 +116,8 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
 
         transport.send_packet(&payload).await.unwrap();
         let mut fragments = [
-            decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap(),
-            decode_udp_message(&peer.read_datagram().await.unwrap()).unwrap(),
+            decode_udp_message(peer.read_datagram().await.unwrap()).unwrap(),
+            decode_udp_message(peer.read_datagram().await.unwrap()).unwrap(),
         ];
         fragments.sort_unstable_by_key(|m| m.frag_id);
         let [head, tail] = fragments;
@@ -130,7 +130,7 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
         }
         assert!(!head.data.is_empty() && !tail.data.is_empty());
         assert_eq!(
-            (head.data.as_slice(), tail.data.as_slice()),
+            (head.data.as_ref(), tail.data.as_ref()),
             payload.split_at(head.data.len())
         );
     })
@@ -472,7 +472,32 @@ fn queued_and_pending_payloads_release_the_receive_batch() {
     let wire = reply_frame(1, 7, 0, 2, "192.0.2.1:53", b"x");
     testutil::check_compact_fragments(
         &wire,
-        |view| decode_udp_message(&view).unwrap(),
+        |view| decode_udp_message(view).unwrap(),
         |msg| msg.data,
     );
+}
+
+#[tokio::test]
+async fn paused_session_keeps_512_replies_without_drops() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::source_udp::paused_session_keeps_512_replies_without_drops",
+    ) {
+        return;
+    }
+    let address = start_server(TEST_PASSWORD).await;
+    let handler = Hysteria2Handler::new();
+    let client = handler
+        .build_client(&test_node(address.port(), TEST_PASSWORD), None)
+        .await
+        .unwrap();
+    let transport = handler
+        .udp_transport_via_client(
+            client,
+            "192.0.2.1:53".parse().unwrap(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    testutil::check_paused_session(&*transport, &transport.rx, &transport.state.path_health).await;
 }

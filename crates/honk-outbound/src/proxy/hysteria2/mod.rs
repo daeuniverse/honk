@@ -60,7 +60,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::{Defragmenter, ReceiveMutex};
+use crate::quic::defrag::{
+    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
+    UDP_SESSION_QUEUE_CAP,
+};
 use crate::quic::{QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
@@ -86,10 +89,10 @@ pub use udp::Hy2UdpTransport;
 use h3::*;
 use salamander::*;
 use wire::{
-    AUTH_PADDING_MAX, AUTH_PADDING_MIN, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
-    MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, MAX_UDP_SIZE, STATUS_AUTH_OK,
-    URL_HOST, URL_PATH, UdpInbound, decode_udp_message, encode_tcp_request, fragment_udp_message,
-    random_padding,
+    AUTH_PADDING_MAX, AUTH_PADDING_MIN, AddrCache, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING,
+    HEADER_UDP, MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, MAX_UDP_SIZE,
+    STATUS_AUTH_OK, URL_HOST, URL_PATH, UdpInbound, decode_udp_message_cached, encode_tcp_request,
+    fragment_udp_message, random_padding,
 };
 
 /// Auth request: HEADERS frame for `POST https://hysteria/auth`
@@ -111,10 +114,6 @@ fn auth_request_frame(password: &str, rx_bytes_per_second: u64) -> Vec<u8> {
 }
 
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, mpsc::Sender<UdpInbound>>>>;
-
-/// Per-session inbound queue depth. UDP semantics: a full queue drops the
-/// datagram rather than queueing without bound.
-const UDP_SESSION_QUEUE_CAP: usize = 256;
 
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
@@ -179,28 +178,32 @@ impl Hy2ConnState {
             let recv_sessions = Arc::clone(&sessions);
             let recv_health = Arc::clone(&path_health);
             let _ = crate::runtime::spawn_owned(async move {
-                loop {
-                    let Ok(data) = recv_conn.read_datagram().await else {
-                        break;
-                    };
-                    let Some(msg) = decode_udp_message(&data) else {
-                        continue;
-                    };
-                    let tx = recv_sessions.lock().get(&msg.session_id).cloned();
-                    if let Some(tx) = tx {
-                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                            tx.try_send(msg)
-                        {
-                            recv_health.record_session_rx_drop();
+                let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
+                let mut addr_cache = AddrCache::default();
+                let mut dispatch = SessionDispatch::default();
+                while recv_conn
+                    .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
+                    .await
+                    .is_ok()
+                {
+                    for data in batch.drain(..) {
+                        let Some(msg) = decode_udp_message_cached(data, Some(&mut addr_cache))
+                        else {
+                            continue;
+                        };
+                        let session_id = msg.session_id;
+                        match dispatch.dispatch(&recv_sessions, session_id, msg) {
+                            DispatchOutcome::Delivered => (),
+                            DispatchOutcome::DroppedFull => recv_health.record_session_rx_drop(),
+                            DispatchOutcome::UnknownSession => debug!(
+                                session_id,
+                                "Hysteria2 UDP: datagram for unknown session dropped"
+                            ),
                         }
-                    } else {
-                        debug!(
-                            session_id = msg.session_id,
-                            "Hysteria2 UDP: datagram for unknown session dropped"
-                        );
                     }
                 }
                 // Connection died: drop all session senders so bridges end.
+                dispatch.clear();
                 recv_sessions.lock().clear();
             });
         }

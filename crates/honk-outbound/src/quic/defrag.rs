@@ -5,19 +5,91 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::proxy::DatagramSlot;
+use bytes::{Buf, Bytes};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 #[cfg(test)]
 pub(crate) use super::testutil::ReceiveMutex;
 #[cfg(not(test))]
 pub(crate) use tokio::sync::Mutex as ReceiveMutex;
 
+pub(crate) const UDP_SESSION_QUEUE_CAP: usize = 1024;
+pub(crate) const DATAGRAM_BATCH_SIZE: usize = 64;
+
+/// Production receives own one frame. Detach shared views before a session or fragment keeps them.
+pub(crate) fn compact_payload(mut frame: Bytes, offset: usize) -> Bytes {
+    if offset >= frame.len() {
+        return Bytes::new();
+    }
+    if frame.is_unique() {
+        frame.advance(offset);
+        frame
+    } else {
+        Bytes::copy_from_slice(&frame[offset..])
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DispatchOutcome {
+    Delivered,
+    DroppedFull,
+    UnknownSession,
+}
+
+pub(crate) struct SessionDispatch<K, M> {
+    cached: Option<(K, mpsc::Sender<M>)>,
+}
+
+impl<K, M> Default for SessionDispatch<K, M> {
+    fn default() -> Self {
+        Self { cached: None }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, M> SessionDispatch<K, M> {
+    pub(crate) fn dispatch(
+        &mut self,
+        sessions: &Mutex<HashMap<K, mpsc::Sender<M>>>,
+        id: K,
+        mut msg: M,
+    ) -> DispatchOutcome {
+        if let Some((key, tx)) = &self.cached
+            && *key == id
+        {
+            match tx.try_send(msg) {
+                Ok(()) => return DispatchOutcome::Delivered,
+                Err(TrySendError::Full(_)) => return DispatchOutcome::DroppedFull,
+                Err(TrySendError::Closed(returned)) => {
+                    self.clear();
+                    msg = returned;
+                }
+            }
+        }
+        let Some(tx) = sessions.lock().get(&id).cloned() else {
+            return DispatchOutcome::UnknownSession;
+        };
+        let outcome = match tx.try_send(msg) {
+            Ok(()) => DispatchOutcome::Delivered,
+            Err(TrySendError::Full(_)) => DispatchOutcome::DroppedFull,
+            Err(TrySendError::Closed(_)) => return DispatchOutcome::UnknownSession,
+        };
+        self.cached = Some((id, tx));
+        outcome
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.cached = None;
+    }
+}
+
 const DEFRAG_MAX_PENDING: usize = 64;
 const DEFRAG_MAX_FRAGMENTS: usize = 64;
 const DEFRAG_MAX_AGE: Duration = Duration::from_secs(10);
 
 struct DefragBuffer {
-    frags: Vec<Option<Vec<u8>>>,
+    frags: Vec<Option<Bytes>>,
     peer: Option<SocketAddr>,
     count: usize,
     bytes: usize,
@@ -78,7 +150,7 @@ fn deliver(
     out: &mut [u8],
     len: usize,
     peer: SocketAddr,
-    fragments: impl IntoIterator<Item = Vec<u8>>,
+    fragments: impl IntoIterator<Item = Bytes>,
 ) -> Result<(usize, SocketAddr), ShortBuffer> {
     let mut dst = out.get_mut(..len).ok_or(ShortBuffer)?;
     for fragment in fragments {
@@ -130,7 +202,7 @@ impl Defragmenter {
         frag_id: u8,
         frag_total: u8,
         peer: Option<SocketAddr>,
-        data: Vec<u8>,
+        data: Bytes,
         out: &mut [u8],
     ) -> Option<Result<(usize, SocketAddr), ShortBuffer>> {
         if frag_total == 0
@@ -237,7 +309,8 @@ mod tests {
             (2, 0, 1, b"d"),
             (3, 0, 1, b""),
         ] {
-            tx.try_send((id, frag, total, data.to_vec())).unwrap();
+            tx.try_send((id, frag, total, Bytes::from_static(data)))
+                .unwrap();
         }
         drop(tx);
         let rx = ReceiveMutex::new((rx, Defragmenter::new(8)));
@@ -290,7 +363,9 @@ mod tests {
             data: Vec<u8>,
         ) -> Option<(Vec<u8>, SocketAddr)> {
             let mut out = [0; 8];
-            let (n, peer) = self.feed(id, frag, total, peer, data, &mut out)?.unwrap();
+            let (n, peer) = self
+                .feed(id, frag, total, peer, data.into(), &mut out)?
+                .unwrap();
             Some((out[..n].to_vec(), peer))
         }
     }
@@ -305,16 +380,11 @@ mod tests {
         let mut defrag = Defragmenter::new(8);
         let mut out = [0; 8];
         for total in [1, 2] {
-            let tail = if total == 1 {
-                b"abcd".as_slice()
-            } else {
-                b"cd".as_slice()
-            }
-            .to_vec();
+            let tail = Bytes::copy_from_slice(if total == 1 { b"abcd" } else { b"cd" });
             if total == 2 {
                 assert!(
                     defrag
-                        .feed(1, 0, 2, Some(PEER), b"ab".to_vec(), &mut out)
+                        .feed(1, 0, 2, Some(PEER), Bytes::from_static(b"ab"), &mut out)
                         .is_none()
                 );
             }
@@ -338,21 +408,21 @@ mod tests {
         let mut out = [0xa5; 3];
         assert!(
             defrag
-                .feed(1, 0, 2, Some(PEER), b"ab".to_vec(), &mut out)
+                .feed(1, 0, 2, Some(PEER), Bytes::from_static(b"ab"), &mut out)
                 .is_none()
         );
         assert_eq!(
-            defrag.feed(1, 1, 2, None, b"cd".to_vec(), &mut out),
+            defrag.feed(1, 1, 2, None, Bytes::from_static(b"cd"), &mut out),
             Some(Err(ShortBuffer))
         );
         assert_eq!(out, [0xa5; 3]);
         assert!(
             defrag
-                .feed(1, 1, 2, None, b"z".to_vec(), &mut out)
+                .feed(1, 1, 2, None, Bytes::from_static(b"z"), &mut out)
                 .is_none()
         );
         assert_eq!(
-            defrag.feed(1, 0, 2, Some(PEER), b"x".to_vec(), &mut out),
+            defrag.feed(1, 0, 2, Some(PEER), Bytes::from_static(b"x"), &mut out),
             Some(Ok((2, PEER)))
         );
         assert_eq!(&out, b"xz\xa5");
@@ -648,5 +718,60 @@ mod tests {
             defrag.assembled(0, 0, 2, Some(other), vec![2]),
             Some((vec![2, 3], other))
         );
+    }
+
+    #[test]
+    fn dispatch_reuses_live_sender_and_recovers_closed_session_id() {
+        use DispatchOutcome::*;
+        use std::hash::Hash;
+
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        struct Id(u16);
+        thread_local! { static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+        impl Hash for Id {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                HASHES.set(HASHES.get() + 1);
+                self.0.hash(state);
+            }
+        }
+        let (tx, mut old) = mpsc::channel(1);
+        tx.try_send(0).unwrap();
+        let sessions = Mutex::new(HashMap::from([(Id(7), tx)]));
+        let mut dispatch = SessionDispatch::default();
+        assert_eq!(dispatch.dispatch(&sessions, Id(7), 1), DroppedFull);
+        let lookups = HASHES.get();
+        assert_eq!(old.try_recv(), Ok(0));
+        assert_eq!(dispatch.dispatch(&sessions, Id(7), 2), Delivered);
+        assert_eq!(dispatch.dispatch(&sessions, Id(7), 3), DroppedFull);
+        assert_eq!(old.try_recv(), Ok(2));
+        assert_eq!(dispatch.dispatch(&sessions, Id(7), 4), Delivered);
+        assert_eq!(
+            HASHES.get(),
+            lookups,
+            "cache hits must not look up the session map"
+        );
+        drop(old);
+        let (tx, mut replacement) = mpsc::channel(1);
+        sessions.lock().insert(Id(7), tx);
+        assert_eq!(dispatch.dispatch(&sessions, Id(7), 5), Delivered);
+        assert_eq!(replacement.try_recv(), Ok(5));
+        assert_eq!(dispatch.dispatch(&sessions, Id(8), 6), UnknownSession);
+        sessions.lock().clear();
+        dispatch.clear();
+        assert_eq!(
+            replacement.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn empty_payload_releases_its_owner() {
+        for offset in [2, 3] {
+            let owner: std::sync::Arc<[u8]> = std::sync::Arc::from(*b"xx");
+            let witness = std::sync::Arc::downgrade(&owner);
+            let payload = compact_payload(Bytes::from_owner(owner), offset);
+            assert!(payload.is_empty());
+            assert!(witness.upgrade().is_none());
+        }
     }
 }
