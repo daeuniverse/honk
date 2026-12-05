@@ -228,7 +228,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 
-普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、WireGuard 和 `udp_send_from` 仍使用完整校验和。物理 XDP 仅在 realm 已协商 TX 校验和元数据且报文符合条件时请求补全。普通 TUN 在队列 epoll 上驱动符合条件的私有 Direct socket。能直接生成输出的原生 XDP Endpoint 工作线程为自己持有的每个域分片尝试一个 `io_uring`；各流共享 8–64 块接收缓冲区，每流最多占用 4 块。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重发已接受的数据报。
+普通 TUN 开启 `udp_csum4` 和 `udp_csum6`：未分片 UDP 回复的校验字段（偏移 6）携带伪首部和，不请求分段。分片、HostFacts 的两个 scope、WireGuard 和 `udp_send_from` 仍使用完整校验和。物理 XDP 仅在 realm 已协商 TX 校验和元数据且报文符合条件时请求补全。普通 TUN 在队列 epoll 上驱动符合条件的私有 Direct socket。能直接生成输出的原生 XDP Endpoint 工作线程为自己持有的每个域分片尝试一个 `io_uring`。当共享接收缓冲区数 `B` 为 8、16、32 或 64 时，每流最多持有 4、8、16 或 32 块，即 `(B / 2).clamp(4, 32)`。每轮最多接纳同样多的缓冲区，后续完成项留在环内供下一轮读取。所有流合计最多跨轮保留 `B - max(B / 4, 4)` 块；没有积压的流可在本轮借用预留区交付，超额未消费的缓冲区从队尾丢弃。注册被拒时，普通驱动接手同一个带标记的未连接 socket，不重发已接受的数据报。
 
 物理 XDP 的 UDP 端点池最多接纳 256 个端点，TUN 和嵌入式包端点的上限为 64，均受资源预算限制。这些数值不是接收缓冲区或物理回复槽的数量。
 

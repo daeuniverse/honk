@@ -27,10 +27,69 @@ fn client(port: u16) -> SocketAddr {
 
 impl Fixture {
     async fn new() -> Option<Self> {
+        Self::with_device(|dst| Device::new(0, client(41000), dst, false)).await
+    }
+
+    async fn wide() -> Option<Self> {
+        let mut f = Self::with_device(|dst| {
+            let src = client(41000);
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, owners) =
+                crate::control::netstack::capture_realm(1280, 64, 64, 1, 1, &budget).unwrap();
+            let scope = realm.owners()[0].clone();
+            let mut driver = owners[0].hand_off();
+            driver.make_local(1).unwrap();
+            let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &budget)
+                .unwrap()
+                .retain(
+                    scope.scope(),
+                    honk_netstack::ValidatedSource {
+                        src,
+                        dst,
+                        protocol: 17,
+                        tcp_flags: None,
+                    },
+                    crate::xdp::ReturnPath {
+                        realm: 1,
+                        device: 0,
+                        mac: [2, 0, 0, 0, 0, 1],
+                        vlan_tci: [0; 2],
+                        vlan_proto: [0; 2],
+                        vlan_count: 0,
+                    },
+                    Instant::now(),
+                    false,
+                )
+                .unwrap();
+            let sender = scope
+                .datagram_sender_for(dst, scope.hold_udp_source(src).unwrap().with_peer(peer))
+                .unwrap();
+            let epoll = WorkerEpoll::new(&budget, 0).unwrap();
+            driver.enable_generated_udp();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            (
+                Device {
+                    epoll: Some(epoll),
+                    index: 0,
+                    drivers: vec![driver],
+                    scopes: vec![scope],
+                    owners,
+                },
+                sender,
+            )
+        })
+        .await?;
+        assert_eq!(f.reactor().native.as_ref().unwrap().buffer_count(), 64);
+        Some(f)
+    }
+
+    async fn with_device(
+        setup: impl FnOnce(SocketAddr) -> (Device, DatagramSender),
+    ) -> Option<Self> {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let dst = peer.local_addr().unwrap();
-        let (device, sender) = Device::new(0, client(41000), dst, false);
+        let (device, sender) = setup(dst);
         let scope = device.scopes[0].clone();
         if !native_available(&scope) {
             drop((scope, sender));
@@ -91,7 +150,7 @@ impl Fixture {
         } else {
             let hold = self.scope.hold_udp_source(client).unwrap().with_peer(
                 self.published_peer
-                    .take()
+                    .clone()
                     .expect("first published physical peer"),
             );
             self.pool
@@ -143,6 +202,50 @@ impl Fixture {
 
     fn place(&mut self) -> ring::Place {
         self.reactor().native.as_ref().unwrap().0
+    }
+
+    fn cqes(&mut self) -> usize {
+        let fd = self.place().with(|n| n.ring_fd());
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        info.lines()
+            .find_map(|line| line.strip_prefix("CQEs:"))
+            .expect("io_uring CQ occupancy")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn burst(&mut self, to: SocketAddr, count: u8) {
+        assert_eq!(self.cqes(), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        for seq in 0..count {
+            self.peer.send_to(&[seq], to).unwrap();
+            // One real CQE per datagram, independent of loopback GRO and task-work timing.
+            while self.cqes() < usize::from(seq) + 1 {
+                assert!(Instant::now() < deadline, "missing RX completion {seq}");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn turn(&mut self) -> bool {
+        self.reactor()
+            .service(&mut Context::from_waker(Waker::noop()), Instant::now())
+    }
+
+    fn queued(&self) -> usize {
+        self.scope.with_udp_replies(usize::MAX, |q| q.queued())
+    }
+
+    fn rx_counts(&mut self, flow: &Flow) -> (usize, usize) {
+        let socket = &flow.socket;
+        let count = socket.watch.queue.table.lock().slots[socket.watch.signal.index]
+            .flow
+            .as_deref_mut()
+            .unwrap()
+            .borrow_mut()
+            .selected_count();
+        (count, self.place().with(|n| n.entry(socket).received))
     }
 
     // Split the issuer's normal turn at the harvest boundary so a real CQE can arrive
@@ -285,6 +388,118 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
     assert_eq!(resident(), 0);
     drop((scope, q));
     f.close(vec![a, b]).await;
+}
+
+#[tokio::test]
+async fn burst_keeps_visible_cq_tail_for_the_next_turn() {
+    let Some(mut f) = Fixture::wide().await else {
+        return;
+    };
+    let (a, addr) = f.active(41000).await;
+    f.burst(addr, 50);
+    let more = f.turn();
+    assert_eq!(f.queued(), 32, "first receive batch");
+    assert_eq!(f.cqes(), 18, "the unconsumed tail stays in the kernel CQ");
+    assert!(more, "visible CQ must schedule the next turn");
+    for seq in 0..32 {
+        assert_eq!(f.publish(), (41000, vec![seq]));
+    }
+    f.turn();
+    assert_eq!(f.queued(), 18);
+    for seq in 32..50 {
+        assert_eq!(f.publish(), (41000, vec![seq]));
+    }
+    f.turn();
+    assert_eq!(a.endpoint.byte_counters().1.load(Ordering::Relaxed), 50);
+    f.close(vec![a]).await;
+    println!("HOST_URING_VISIBLE_BURST_EXECUTED");
+}
+
+#[tokio::test]
+async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
+    let Some(mut f) = Fixture::wide().await else {
+        return;
+    };
+    let (a, aa) = f.active(41000).await;
+    f.burst(aa, 1);
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.turn();
+    let (b, ba) = f.active(41001).await;
+    let (c, ca) = f.active(41002).await;
+    let (d, da) = f.active(41003).await;
+    for addr in [aa, ba, ca] {
+        f.burst(addr, 1);
+        f.turn();
+    }
+    assert_eq!(f.queued(), 3);
+    f.burst(aa, 32);
+    f.turn();
+    assert_eq!(f.rx_counts(&a), (32, 32));
+    f.burst(ba, 20);
+    f.turn();
+    assert_eq!(f.rx_counts(&b), (16, 16), "carry only the oldest prefix");
+    f.burst(ba, 2);
+    f.place().with(|n| n.harvest(&b.socket.watch.queue));
+    assert_eq!(f.rx_counts(&b), (16, 16), "carried flow used the reserve");
+    f.burst(ca, 4);
+    f.turn();
+    assert_eq!(f.rx_counts(&c), (0, 0), "no unchecked tail after trim");
+
+    // Spend the turn on an earlier TX slot; even a borrower not serviced must settle.
+    for _ in 0..TURN {
+        assert!(matches!(
+            f.enqueue(d.client, b"u"),
+            EndpointReservation::Enqueued
+        ));
+    }
+    d.socket.wake();
+    f.burst(ca, 4);
+    assert!(f.turn());
+    assert_eq!(f.place().with(|n| n.entry(&d.socket).offered), TURN);
+    assert_eq!(f.rx_counts(&c), (0, 0));
+    for _ in 0..TURN {
+        let mut byte = [0];
+        assert_eq!(f.peer.recv_from(&mut byte).unwrap(), (1, da));
+        assert_eq!(byte, *b"u");
+    }
+    f.device
+        .until(|| {
+            d.endpoint.byte_counters().0.load(Ordering::Relaxed) == (FIRST.len() + TURN) as u64
+        })
+        .await;
+
+    f.burst(da, 4);
+    f.turn();
+    assert_eq!(f.queued(), 7, "healthy flow must not wait for A/B credit");
+    assert_eq!(f.rx_counts(&a), (32, 32));
+    assert_eq!(f.rx_counts(&b), (16, 16));
+    assert_eq!(f.rx_counts(&d), (0, 0));
+    for port in 41000..=41002 {
+        assert_eq!(f.publish(), (port, vec![0]));
+    }
+    for seq in 0..4 {
+        assert_eq!(f.publish(), (41003, vec![seq]));
+    }
+    let mut seen = [0u8; 2];
+    for _ in 0..48 {
+        f.turn();
+        let (port, data) = f.publish();
+        let next = &mut seen[usize::from(port - 41000)];
+        assert_eq!(data, [*next]);
+        *next += 1;
+    }
+    assert_eq!(seen, [32, 16]);
+    f.burst(ca, 2);
+    f.turn();
+    for seq in 0..2 {
+        assert_eq!(f.publish(), (41002, vec![seq]));
+    }
+    f.turn();
+    assert_eq!(c.endpoint.byte_counters().1.load(Ordering::Relaxed), 3);
+    assert_eq!(d.endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+    f.close(vec![a, b, c, d]).await;
+    println!("HOST_URING_RESIDENT_RESERVE_EXECUTED");
 }
 
 #[tokio::test]

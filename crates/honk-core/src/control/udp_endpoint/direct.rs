@@ -600,6 +600,13 @@ impl DirectUdpReactor {
                 native: native.as_deref_mut(),
             };
             let running = state.service(&mut drive, &mut turn);
+            if !running {
+                state.recycle(buffers);
+            }
+            #[cfg(target_os = "linux")]
+            if running && let Some(r) = native.as_deref_mut() {
+                r.settle_rx(i, state, buffers);
+            }
             #[cfg(target_os = "linux")]
             let retained = !running && native.as_deref_mut().is_some_and(|r| r.retain(i));
             #[cfg(not(target_os = "linux"))]
@@ -618,12 +625,15 @@ impl DirectUdpReactor {
                 table.slots[i].deadline = at;
                 table.slots[i].flow = Some(flow);
             } else {
-                state.recycle(buffers);
                 drop(flow);
                 table = q.table.lock();
             }
         }
         let more = !table.ready.is_empty();
+        #[cfg(target_os = "linux")]
+        if more && let Some(r) = native {
+            r.settle_unserviced(&mut table, buffers);
+        }
         if !more {
             // Publish the waiter under the same lock as the next empty-to-ready transition.
             q.wake.register(cx.waker());

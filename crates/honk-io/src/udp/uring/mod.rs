@@ -275,6 +275,12 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
         self.state().pool.recycle(b);
     }
 
+    /// Provided slabs not yet taken by `next_event`, or returned by `recycle`.
+    /// Includes slabs selected by CQEs not yet popped; this is not a datagram count.
+    pub fn available_buffers(&self) -> usize {
+        self.state.as_ref().unwrap().pool.available
+    }
+
     /// A visible CQE needs no syscall. Flush overflow or an empty-CQ ring notification.
     pub fn drive(&mut self, readable: bool) -> io::Result<bool> {
         let st = self.state();

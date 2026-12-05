@@ -117,6 +117,7 @@ pub(in crate::control::udp_endpoint) struct Entry {
     handle: Option<SocketHandle>,
     pub offered: usize,
     pub received: usize,
+    pub carrying_rx: bool,
     pub rx_error: Option<io::Error>,
     pub finished: bool,
     pub timed_out: bool,
@@ -244,6 +245,8 @@ impl Native {
     pub(super) fn retain(&mut self, i: usize) -> bool {
         let e = &mut self.entries[i];
         e.finished = true;
+        e.carrying_rx = false;
+        e.received = 0;
         if let Some(h) = e.handle {
             self.io.retire(h);
             if self.io.retained(h) {
@@ -303,7 +306,13 @@ impl Native {
     }
 
     pub(super) fn harvest(&mut self, q: &Queue) {
+        let cap = DirectUdpFlow::flow_rx_cap(self.buffers);
+        let reserve = DirectUdpFlow::resident_rx_reserve(self.buffers);
+        let mut accepted = 0;
         for _ in 0..self.buffers {
+            if accepted == cap {
+                break;
+            }
             let Some(event) = self.io.next_event() else {
                 break;
             };
@@ -320,12 +329,18 @@ impl Native {
             if let Some(flow) = slot.flow.as_deref_mut() {
                 match event {
                     RingEvent::Received(_, b, _) => {
-                        if let Err(cell) = flow.borrow_mut().try_queue_selected(b) {
+                        let limit = if e.carrying_rx && self.io.available_buffers() < reserve {
+                            0
+                        } else {
+                            cap
+                        };
+                        if let Err(cell) = flow.borrow_mut().try_queue_selected(b, limit) {
                             drop(table);
                             self.io.recycle(cell);
                             continue;
                         }
                         e.received += 1;
+                        accepted += 1;
                     }
                     RingEvent::ReceiveError(_, err) => e.rx_error = Some(err),
                     RingEvent::Ready(_) => {}
@@ -338,6 +353,37 @@ impl Native {
                 self.io.recycle(b);
             }
         }
+    }
+
+    pub(super) fn settle_rx(&mut self, i: usize, flow: &mut DirectUdpFlow, buffers: &mut Buffers) {
+        let entry = &mut self.entries[i];
+        if flow.selected_count() != 0 {
+            let available = self.io.available_buffers() + buffers.free.len();
+            let excess = DirectUdpFlow::resident_rx_reserve(self.buffers).saturating_sub(available);
+            let dropped = flow.trim_resident_rx(excess, buffers);
+            // A pending sink can leave the newest slabs unchecked by read_batch.
+            entry.received = entry.received.saturating_sub(dropped);
+        }
+        entry.carrying_rx = flow.selected_count() != 0;
+    }
+
+    pub(super) fn settle_unserviced(&mut self, table: &mut Table, buffers: &mut Buffers) {
+        if self.io.available_buffers() + buffers.free.len() == self.buffers {
+            return;
+        }
+        // An earlier slot may have spent the whole turn before a new borrower ran.
+        for &i in &table.ready {
+            let e = &self.entries[i];
+            if !e.carrying_rx && e.received != 0 {
+                let flow = table.slots[i].flow.as_deref_mut().expect("queued RX owner");
+                self.settle_rx(i, flow.borrow_mut(), buffers);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_fd(&self) -> std::os::fd::RawFd {
+        self.io.ring_fd()
     }
 
     pub(super) fn flush(

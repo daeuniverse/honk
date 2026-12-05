@@ -1,14 +1,21 @@
 use super::*;
 use crate::control::udp_endpoint::direct::Native;
 
-const MAX_FLOW_RX_BUFFERS: usize = 4;
-
 impl DirectUdpFlow {
+    pub(in crate::control::udp_endpoint) fn flow_rx_cap(buffers: usize) -> usize {
+        (buffers / 2).clamp(4, TURN)
+    }
+
+    pub(in crate::control::udp_endpoint) fn resident_rx_reserve(buffers: usize) -> usize {
+        (buffers / 4).max(4)
+    }
+
     pub(in crate::control::udp_endpoint) fn try_queue_selected(
         &mut self,
         cell: Buffer,
+        limit: usize,
     ) -> Result<(), Buffer> {
-        if self.rx.len() >= MAX_FLOW_RX_BUFFERS {
+        if self.rx.len() >= limit {
             self.context.endpoint.native.dropped("rx_queue_full", None);
             return Err(cell);
         }
@@ -16,7 +23,19 @@ impl DirectUdpFlow {
         Ok(())
     }
 
-    #[cfg(test)]
+    pub(in crate::control::udp_endpoint) fn trim_resident_rx(
+        &mut self,
+        excess: usize,
+        buffers: &mut Buffers,
+    ) -> usize {
+        let count = excess.min(self.rx.len());
+        for _ in 0..count {
+            self.context.endpoint.native.dropped("rx_queue_full", None);
+            buffers.recycle(self.rx.pop_back().unwrap());
+        }
+        count
+    }
+
     pub(in crate::control::udp_endpoint) fn selected_count(&self) -> usize {
         self.rx.len()
     }
