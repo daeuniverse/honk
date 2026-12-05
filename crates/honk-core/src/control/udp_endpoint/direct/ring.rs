@@ -357,7 +357,7 @@ impl Native {
 
     pub(super) fn settle_rx(&mut self, i: usize, flow: &mut DirectUdpFlow, buffers: &mut Buffers) {
         let entry = &mut self.entries[i];
-        if flow.selected_count() != 0 {
+        if !entry.carrying_rx && flow.selected_count() != 0 {
             let available = self.io.available_buffers() + buffers.free.len();
             let excess = DirectUdpFlow::resident_rx_reserve(self.buffers).saturating_sub(available);
             let dropped = flow.trim_resident_rx(excess, buffers);

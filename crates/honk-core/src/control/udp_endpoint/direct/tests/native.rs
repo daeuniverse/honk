@@ -32,55 +32,64 @@ impl Fixture {
 
     async fn wide() -> Option<Self> {
         let mut f = Self::with_device(|dst| {
-            let src = client(41000);
             let budget = MemoryBudget::new(CAPTURE_MEMORY);
-            let (realm, owners) =
+            let (_, owners) =
                 crate::control::netstack::capture_realm(1280, 64, 64, 1, 1, &budget).unwrap();
-            let scope = realm.owners()[0].clone();
             let mut driver = owners[0].hand_off();
             driver.make_local(1).unwrap();
-            let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &budget)
-                .unwrap()
-                .retain(
-                    scope.scope(),
-                    honk_netstack::ValidatedSource {
-                        src,
-                        dst,
-                        protocol: 17,
-                        tcp_flags: None,
-                    },
-                    crate::xdp::ReturnPath {
-                        realm: 1,
-                        device: 0,
-                        mac: [2, 0, 0, 0, 0, 1],
-                        vlan_tci: [0; 2],
-                        vlan_proto: [0; 2],
-                        vlan_count: 0,
-                    },
-                    Instant::now(),
-                    false,
-                )
-                .unwrap();
-            let sender = scope
-                .datagram_sender_for(dst, scope.hold_udp_source(src).unwrap().with_peer(peer))
-                .unwrap();
             let epoll = WorkerEpoll::new(&budget, 0).unwrap();
             driver.enable_generated_udp();
             driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
-            (
-                Device {
-                    epoll: Some(epoll),
-                    index: 0,
-                    drivers: vec![driver],
-                    scopes: vec![scope],
-                    owners,
-                },
-                sender,
-            )
+            Self::bound_device(driver, epoll, owners, dst)
         })
         .await?;
         assert_eq!(f.reactor().native.as_ref().unwrap().buffer_count(), 64);
         Some(f)
+    }
+
+    fn bound_device(
+        driver: PacketDriver,
+        epoll: WorkerEpoll,
+        owners: Vec<PacketOwner>,
+        dst: SocketAddr,
+    ) -> (Device, DatagramSender) {
+        let scope = driver.owner_scope().clone();
+        let src = client(41000);
+        let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &scope.budget())
+            .unwrap()
+            .retain(
+                scope.scope(),
+                honk_netstack::ValidatedSource {
+                    src,
+                    dst,
+                    protocol: 17,
+                    tcp_flags: None,
+                },
+                crate::xdp::ReturnPath {
+                    realm: 1,
+                    device: 0,
+                    mac: [2, 0, 0, 0, 0, 1],
+                    vlan_tci: [0; 2],
+                    vlan_proto: [0; 2],
+                    vlan_count: 0,
+                },
+                Instant::now(),
+                false,
+            )
+            .unwrap();
+        let sender = scope
+            .datagram_sender_for(dst, scope.hold_udp_source(src).unwrap().with_peer(peer))
+            .unwrap();
+        (
+            Device {
+                epoll: Some(epoll),
+                index: 0,
+                drivers: vec![driver],
+                scopes: vec![scope],
+                owners,
+            },
+            sender,
+        )
     }
 
     async fn with_device(
@@ -189,14 +198,18 @@ impl Fixture {
     }
 
     async fn active(&mut self, port: u16) -> (Flow, SocketAddr) {
-        let mut f = self.start(port).await;
+        self.active_with(port, FIRST).await
+    }
+
+    async fn active_with(&mut self, port: u16, first: &[u8]) -> (Flow, SocketAddr) {
+        let mut f = self.start_with(port, first).await;
         self.device
-            .until(|| f.endpoint.byte_counters().0.load(Ordering::Relaxed) == FIRST.len() as u64)
+            .until(|| f.endpoint.byte_counters().0.load(Ordering::Relaxed) == first.len() as u64)
             .await;
         f.handle.wait_first_ack().await.unwrap();
         let mut buf = [0; 32];
         let (n, addr) = self.peer.recv_from(&mut buf).unwrap();
-        assert_eq!(&buf[..n], FIRST);
+        assert_eq!(&buf[..n], first);
         (f, addr)
     }
 
@@ -298,6 +311,12 @@ impl Fixture {
     }
 
     async fn close(self, flows: Vec<Flow>) {
+        let budget = self.scope.budget();
+        self.retire(flows).await.stop().await;
+        assert_eq!(budget.used(), 0);
+    }
+
+    async fn retire(self, flows: Vec<Flow>) -> Device {
         let Self {
             mut device,
             pool,
@@ -307,7 +326,6 @@ impl Fixture {
             ..
         } = self;
         drop(published_peer);
-        let budget = scope.budget();
         let dst = peer.local_addr().unwrap();
         for f in &flows {
             pool.close_exact(scope.scope(), f.client, dst, f.token, f.generation, None);
@@ -321,8 +339,35 @@ impl Fixture {
         }
         assert!(pool.shutdown().await.joined);
         drop((pool, scope));
+        device
+    }
+}
+
+impl PacketDriver {
+    pub(crate) async fn check_bound_udp_exchange(
+        self,
+        epoll: WorkerEpoll,
+        endpoints: &crate::control::packet_endpoint::PacketEndpoints,
+    ) {
+        let mut f = Fixture::with_device(|dst| Fixture::bound_device(self, epoll, vec![], dst))
+            .await
+            .expect("the granted worker must retain its native reactor");
+        let seq = 0x0102_0304u32.to_be_bytes();
+        let (flow, addr) = f.active_with(41000, &seq).await;
+        let reply = 0x0102_0305u32.to_be_bytes();
+        f.peer.send_to(&reply, addr).unwrap();
+        let scope = f.scope.clone();
+        f.device
+            .until(|| scope.with_udp_replies(1, |q| q.queued()) == 1)
+            .await;
+        assert_eq!(f.publish(), (41000, reply.to_vec()));
+        f.device
+            .until(|| flow.endpoint.byte_counters().1.load(Ordering::Relaxed) == reply.len() as u64)
+            .await;
+        drop(scope);
+        let device = f.retire(vec![flow]).await;
+        endpoints.close();
         device.stop().await;
-        assert_eq!(budget.used(), 0);
     }
 }
 
@@ -388,6 +433,50 @@ async fn backpressured_flow_leaves_provided_buffers_for_another_flow() {
     assert_eq!(resident(), 0);
     drop((scope, q));
     f.close(vec![a, b]).await;
+}
+
+#[tokio::test]
+async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    assert_eq!(f.reactor().native.as_ref().unwrap().buffer_count(), 8);
+    let (a, aa) = f.active(41000).await;
+    f.burst(aa, 1);
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.turn();
+    let (b, ba) = f.active(41001).await;
+    f.burst(aa, 1);
+    f.turn();
+    f.burst(aa, 4);
+    f.turn();
+    assert_eq!(f.rx_counts(&a).0, 4);
+
+    assert!(matches!(
+        f.enqueue(a.client, b"tx"),
+        EndpointReservation::Enqueued
+    ));
+    a.socket.wake();
+    f.burst(ba, 1);
+    f.turn();
+    assert_eq!(f.queued(), 2, "B must deliver in the borrowing turn");
+    assert_eq!(f.rx_counts(&a).0, 4, "borrower trimmed A's carried tail");
+    let mut tx = [0; 2];
+    assert_eq!(f.peer.recv_from(&mut tx).unwrap(), (2, aa));
+    assert_eq!(&tx, b"tx");
+    assert_eq!(f.publish(), (41000, vec![0]));
+    assert_eq!(f.publish(), (41001, vec![0]));
+    let scope = f.scope.clone();
+    f.device
+        .until(|| scope.with_udp_replies(usize::MAX, |q| q.queued()) == 4)
+        .await;
+    for seq in 0..4 {
+        assert_eq!(f.publish(), (41000, vec![seq]));
+    }
+    drop(scope);
+    f.close(vec![a, b]).await;
+    println!("HOST_URING_CARRIED_TAIL_EXECUTED");
 }
 
 #[tokio::test]

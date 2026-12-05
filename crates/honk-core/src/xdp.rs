@@ -263,6 +263,7 @@ impl Realm {
                 .map(|r| &mut r.driver)
         });
         let p = &mut self.driver;
+        const _: () = assert!(MAX_XDP_WORKERS == 4);
         match (others.next(), others.next(), others.next()) {
             (Some(a), Some(b), Some(c)) => PacketDriver::widen_local_group(&mut [p, a, b, c], base),
             (Some(a), Some(b), None) => PacketDriver::widen_local_group(&mut [p, a, b], base),

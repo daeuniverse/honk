@@ -547,6 +547,12 @@ impl PacketRealm {
 
 #[cfg(target_os = "linux")]
 impl PacketDriver {
+    #[cfg(test)]
+    pub(crate) fn local_output_window(&self) -> (usize, usize) {
+        let credits = self.local.as_ref().unwrap().inner.ledger.drain_state();
+        (credits.control_free, credits.bulk_free)
+    }
+
     pub(crate) fn widen_local_group(drivers: &mut [&mut Self], base_bulk_frames: usize) -> bool {
         const MAX: usize = honk_config::datapath::MAX_XDP_WORKERS as usize;
         let workers = drivers.len();
@@ -566,6 +572,7 @@ impl PacketDriver {
                 && d.scope.worker() == i
                 && d.local
                     .as_ref()
+                    .filter(|o| o.udp_ready_for_growth())
                     .and_then(|o| o.inner.resources.as_ref())
                     .is_some_and(|r| Arc::ptr_eq(r, &resources))
         }) {
@@ -597,15 +604,15 @@ impl PacketDriver {
                 return false;
             };
             slots += layout.aliases;
-            let frames = layout.allocate(window.retained_frames);
-            *entry = Some((window, metadata, frames));
+            *entry = Some((window, metadata));
         }
         let install = || {
-            for ((scope, owner, parked), (window, metadata, frames)) in locked
+            for ((scope, owner, parked), (window, metadata)) in locked
                 .iter_mut()
                 .flatten()
                 .zip(growth.into_iter().flatten())
             {
+                let frames = window.layout.allocate(window.retained_frames);
                 std::mem::swap(&mut owner.inner.source_work, &mut parked.source_work);
                 window.install(&mut owner.inner, frames);
                 std::mem::swap(&mut owner.inner.source_work, &mut parked.source_work);

@@ -1974,6 +1974,10 @@ pub(super) struct LocalWindowGrowth {
     _overlap: MemoryReservation,
 }
 impl LocalOwner {
+    pub(super) fn udp_ready_for_growth(&self) -> bool {
+        !self.generated_udp || self.direct.has_udp()
+    }
+
     pub(super) fn prepare_wide(
         &self,
         scope: &PacketScope,

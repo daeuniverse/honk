@@ -216,7 +216,7 @@ XDP sizes each physical Port at startup. A device qualifies for single-frame TX 
 | Other single-frame | 256 / 32 / 480 | 512 | 3 MiB | 256 |
 | Above the MTU bound, even with a smaller logical realm | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-At the single-frame tier, a single physical member with one queue per local worker starts with 16 control and 128 bulk frames per owner for two workers, or 8 and 64 for three or four. Before admission opens, the secondary workers bind and retain their actual Direct UDP issuers. All owners can then grow to 32 control and 256 bulk frames each if the shared budget covers the replacement peak, including the larger TCP ownership directory when needed. Otherwise all keep their original windows. This does not raise the Stack memory or flow limit.
+At the single-frame tier, a single physical member with one queue per local worker starts with 16 control and 128 bulk frames per owner for two workers, or 8 and 64 for three or four. Before admission opens, each worker requesting generated UDP output must hold its Direct UDP reactor (`io_uring` or epoll) for the group to widen. A missing reactor keeps the whole group narrow without rejecting startup. All owners can grow to 32 control and 256 bulk frames each only if the shared budget also covers the replacement peak, including the larger TCP ownership directory when needed. This does not raise the Stack memory or flow limit.
 
 On the shared (nonlocal) path only a single-member pair may widen. Three or four shared owners keep at most 8 control and 64 bulk frames each; smaller bulk budgets remain split. The window sizes do not guarantee hardware throughput.
 

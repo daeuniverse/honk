@@ -23,7 +23,7 @@ struct Cell {
     entry: Option<Entry>,
 }
 
-// One bucket head per entry, as before. One vector header per stripe leaves room
+// One bucket head per entry. One vector header per stripe leaves room
 // for the growth receipt without raising the original narrow admission charge.
 struct Bucket {
     head: usize,
@@ -152,6 +152,9 @@ impl OwnershipDir {
         count: usize,
         install_windows: impl FnOnce(),
     ) -> bool {
+        if self.stripes != 2 || !count.is_multiple_of(self.stripes) {
+            return false;
+        }
         let mut shards = [self.shards[0].write(), self.shards[1].write()];
         let old = shards[0].buckets.len() * self.stripes;
         if self.growth.get().is_some()
@@ -541,5 +544,17 @@ impl PacketRealm {
         } else {
             Ok((dir.owner(tuple, false).unwrap_or(local), None))
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wide_directory_refuses_an_inactive_or_uneven_stripe() {
+    let budget = MemoryBudget::new(4096);
+    for (stripes, target) in [(1, 4), (2, 5)] {
+        let dir = OwnershipDir::new(2, stripes);
+        assert!(!dir.prepare_wide(&budget, target, || panic!("installed invalid directory")));
+        assert_eq!(dir.capacity(), 2);
+        assert_eq!(budget.used(), 0);
     }
 }
