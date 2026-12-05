@@ -14,7 +14,7 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{
-    config::{TransportOptions, Usage},
+    config::{DGRAM_SEND_QUEUE_LEN, TransportOptions, Usage},
     core::QuicConnCore,
     error::{ConnectionError, SendDatagramError},
     receipts::SendReceipts,
@@ -111,7 +111,7 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
         Poll::Ready(Err(SendDatagramError::TooLarge))
     ));
     assert_eq!(frame, oversized);
-    for _ in 0..512 {
+    for _ in 0..DGRAM_SEND_QUEUE_LEN {
         let mut small = Bytes::from_static(b"a");
         assert!(matches!(
             p.client.send_datagram(&mut small),
@@ -141,7 +141,6 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
     );
     p.deliver_to_server();
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    // Free peer RX slots before submitting frame 513; its DATAGRAM queue evicts on overflow.
     let mut seen = 0;
     while let Ok(buf) = p.server.dgram_recv_buf() {
         assert_eq!(buf, b"a");
@@ -155,7 +154,7 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
         p.turn();
         while let Ok(buf) = p.server.dgram_recv_buf() {
             if buf == b"last" {
-                assert_eq!(seen, 512);
+                assert_eq!(seen, DGRAM_SEND_QUEUE_LEN);
                 p.server.dgram_send(b"reply").unwrap();
                 p.deliver_to_client(1500);
                 assert!(matches!(p.client.recv_datagram(),Poll::Ready(Ok(b)) if b==b"reply"[..]));
@@ -166,6 +165,63 @@ fn datagram_credit_preserves_owned_frame_and_size_errors() {
         }
     }
     panic!("backpressured datagram never arrived");
+}
+
+#[test]
+fn recv_datagrams_drains_before_terminal_error() {
+    let mut pipe = Pipe::ready("batch-receive");
+    let mut out = vec![Bytes::from_static(b"already read")];
+    assert!(pipe.client.recv_datagrams(&mut out, 3).is_pending());
+    for byte in 0..5 {
+        pipe.server.dgram_send(&[byte]).unwrap();
+    }
+    pipe.deliver_to_client(1500);
+    pipe.client
+        .carrier_lost(std::io::ErrorKind::BrokenPipe.into())
+        .notify();
+    assert!(matches!(
+        pipe.client.recv_datagrams(&mut out, 0),
+        Poll::Ready(Ok(0))
+    ));
+    assert!(
+        matches!(pipe.client.recv_datagrams(&mut out, 3), Poll::Ready(Ok(3))),
+        "first read must return three queued datagrams"
+    );
+    assert!(matches!(
+        pipe.client.recv_datagrams(&mut out, 3),
+        Poll::Ready(Ok(2))
+    ));
+    assert_eq!(out[0].as_ref(), b"already read");
+    assert_eq!(out.len(), 6);
+    for (byte, frame) in (0..5).zip(&out[1..]) {
+        assert_eq!(frame.as_ref(), [byte]);
+    }
+    assert!(
+        matches!(pipe.client.recv_datagrams(&mut out, 1), Poll::Ready(Err(ConnectionError::CarrierLost(e))) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+}
+
+#[test]
+fn paused_receiver_preserves_1024_datagrams() {
+    let mut pipe = Pipe::ready("receive-burst");
+    for id in 0..1024u16 {
+        pipe.server.dgram_send(&id.to_be_bytes()).unwrap();
+    }
+    for _ in 0..1200 {
+        pipe.turn();
+        if pipe.server.dgram_send_queue_len() == 0 {
+            break;
+        }
+    }
+    assert_eq!(pipe.server.dgram_send_queue_len(), 0);
+    let mut out = Vec::new();
+    while let Poll::Ready(Ok(frame)) = pipe.client.recv_datagram() {
+        out.push(frame);
+    }
+    assert_eq!(out.len(), 1024, "paused receiver evicted datagrams");
+    for (id, frame) in (0..1024u16).zip(out) {
+        assert_eq!(frame.as_ref(), id.to_be_bytes());
+    }
 }
 
 #[test]

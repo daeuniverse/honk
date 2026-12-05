@@ -17,6 +17,9 @@ use crate::quic::{
     clamp_quic_payload_size, default_gso_enabled, flow_control::FLOW_CONTROL_MAX_WINDOW,
 };
 
+pub(super) const DGRAM_RECV_QUEUE_LEN: usize = 2048;
+pub(super) const DGRAM_SEND_QUEUE_LEN: usize = 1024;
+
 #[derive(Clone, Copy, Default)]
 pub enum QuicCongestion {
     #[default]
@@ -166,7 +169,7 @@ impl QuicClientConfig {
             Usage::Doq => 0,
         });
         let datagrams = matches!(options.usage, Usage::Proxy { datagrams: true });
-        wire.enable_dgram(datagrams, 512, 512);
+        wire.enable_dgram(datagrams, DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN);
         let mtu = clamp_quic_payload_size(options.max_udp_payload_size);
         wire.set_max_recv_udp_payload_size(mtu.into());
         wire.set_max_send_udp_payload_size(mtu.into());

@@ -14,7 +14,7 @@ use boring::{
 use bytes::Bytes;
 
 use super::{
-    config::{QuicClientConfig, TransportOptions},
+    config::{DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN, QuicClientConfig, TransportOptions},
     core::{QuicConnCore, Written},
     error::ConnectionError,
     tls::{PreparedTls, TlsOptions},
@@ -49,7 +49,7 @@ impl Peer {
         config.set_initial_max_stream_data_bidi_remote(1 << 20);
         config.set_initial_max_stream_data_uni(1 << 20);
         config.set_initial_max_data(8 << 20);
-        config.enable_dgram(true, 512, 512);
+        config.enable_dgram(true, DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN);
         Self { config, cert }
     }
 

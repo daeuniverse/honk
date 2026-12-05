@@ -491,6 +491,26 @@ impl QuicConnCore {
         }
     }
 
+    pub(crate) fn recv_datagrams(
+        &mut self,
+        out: &mut Vec<Bytes>,
+        limit: usize,
+    ) -> Poll<Result<usize, ConnectionError>> {
+        if limit == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        out.push(std::task::ready!(self.recv_datagram())?);
+        let mut count = 1;
+        while count < limit {
+            let Ok(frame) = self.conn.dgram_recv_buf() else {
+                break;
+            };
+            out.push(frame);
+            count += 1;
+        }
+        Poll::Ready(Ok(count))
+    }
+
     pub(crate) fn on_recv_batch<'a>(
         &mut self,
         now: Instant,

@@ -82,6 +82,36 @@ async fn loopback_streams_receipts_datagrams_and_drop_fin() {
     .await;
 }
 
+#[tokio::test]
+async fn loopback_read_datagrams_returns_queued_prefix() {
+    bounded(async {
+        let server = Server::new(|conn| {
+            if conn.dgram_recv_buf().is_ok() {
+                for i in 0..5 {
+                    conn.dgram_send(&[i]).unwrap();
+                }
+            }
+        })
+        .await;
+        let conn = connect(server.addr, settings("batch", Default::default())).await;
+        let mut out = Vec::new();
+        assert_eq!(conn.read_datagrams(&mut out, 0).await.unwrap(), 0);
+        conn.send_datagram(Bytes::from_static(b"start"))
+            .await
+            .unwrap();
+        while conn.shared().core.lock().conn.dgram_recv_queue_len() < 5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(conn.read_datagrams(&mut out, 3).await.unwrap(), 3);
+        assert_eq!(conn.read_datagrams(&mut out, 3).await.unwrap(), 2);
+        for (id, frame) in (0..5).zip(out) {
+            assert_eq!(frame.as_ref(), [id]);
+        }
+        assert!(conn.shutdown(Duration::from_secs(1)).await);
+    })
+    .await;
+}
+
 #[test]
 fn legacy_cc_batches_plain_udp_and_stops_gso_at_the_short_tail() {
     for congestion in [QuicCongestion::Cubic, QuicCongestion::NewReno] {

@@ -243,6 +243,19 @@ impl QuicConnection {
             .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagram())
             .await
     }
+    /// Append up to `limit` queued datagrams, waiting only for the first one.
+    pub async fn read_datagrams(
+        &self,
+        out: &mut Vec<Bytes>,
+        limit: usize,
+    ) -> Result<usize, ConnectionError> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        self.shared()
+            .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagrams(out, limit))
+            .await
+    }
     pub fn max_datagram_size(&self) -> Option<usize> {
         let c = self.shared().core.lock();
         if c.config.datagrams {
