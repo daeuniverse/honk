@@ -56,6 +56,8 @@ fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payl
         + size_of_val(inner.queue.as_ref())
         + size_of_val(inner.slots.as_ref())
         + Sources::bytes(inner.slots.len()).unwrap();
+    #[cfg(target_os = "linux")]
+    let arrays = arrays + size_of_val(inner.gateway_outputs.as_ref());
     assert_eq!(inner._storage.bytes(), payload + arrays);
     assert!(budget.used() >= inner._storage.bytes());
 }

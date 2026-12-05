@@ -7,73 +7,6 @@ pub(super) struct HostProcessBinding {
     binding_id: u64,
     lookup: Option<crate::xdp::gateway::HostProcessLookup>,
     pub(super) udp: HostUdpInputs,
-    pub(super) outputs: Box<[Option<HostOutput>]>,
-    _output_memory: MemoryReservation,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct HostOutput {
-    client: IpAddr,
-    destination: IpAddr,
-    protocol: u8,
-    ports: Option<(u16, u16)>,
-}
-
-impl HostOutput {
-    pub(super) fn from_packet(
-        packet: &[u8],
-        fragment: Option<honk_netstack::FragmentInfo>,
-    ) -> Option<Self> {
-        use honk_netstack::wire;
-        if let Some(reply) = wire::icmp::parse_quoted(packet) {
-            return Some(Self {
-                client: reply.dst,
-                destination: reply.src,
-                protocol: reply.proto,
-                ports: Some((reply.dst_port, reply.src_port)),
-            });
-        }
-        if let Ok(ip) = wire::parse_ip(packet) {
-            if matches!(ip.proto, wire::PROTO_ICMP | wire::PROTO_ICMPV6)
-                && let Some(quote) = packet[ip.payload]
-                    .get(8..)
-                    .and_then(wire::icmp::parse_quoted)
-            {
-                return Some(Self {
-                    client: quote.src,
-                    destination: quote.dst,
-                    protocol: quote.proto,
-                    ports: Some((quote.src_port, quote.dst_port)),
-                });
-            }
-            return fragment.map(|info| Self {
-                client: info.identity.src,
-                destination: info.identity.dst,
-                protocol: info.identity.proto,
-                ports: None,
-            });
-        }
-        // Stack only fragments generated UDP replies. Fragment zero may still expose its ports.
-        let (destination, client) = wire::packet_addresses(packet).ok()?;
-        let ports = wire::icmp::quote_metadata(packet)
-            .and_then(|quote| quote.ports)
-            .map(|(src, dst)| (dst, src));
-        Some(Self {
-            client,
-            destination,
-            protocol: wire::PROTO_UDP,
-            ports,
-        })
-    }
-
-    fn retains(&self, client: SocketAddr, destination: SocketAddr, protocol: u8) -> bool {
-        self.client == client.ip()
-            && self.destination == destination.ip()
-            && self.protocol == protocol
-            && self
-                .ports
-                .is_none_or(|ports| ports == (client.port(), destination.port()))
-    }
 }
 
 #[cfg(test)]
@@ -101,11 +34,11 @@ fn exported_udp_fragment_retains_only_its_address_and_protocol_domain() {
         let n = stack
             .udp_send_from(destination, client, &[0; 3000], &mut packet)
             .unwrap();
-        let first = HostOutput::from_packet(&packet[..n], None).unwrap();
+        let first = output_obligation(&packet[..n], None).unwrap();
         assert!(first.retains(client, destination, PROTO_UDP));
         assert!(!first.retains(client, SocketAddr::new(destination.ip(), 444), PROTO_UDP));
         let n = stack.poll_transmit(now, &mut packet).unwrap();
-        let tail = HostOutput::from_packet(&packet[..n], None).unwrap();
+        let tail = output_obligation(&packet[..n], None).unwrap();
         assert!(tail.retains(client, destination, PROTO_UDP));
         assert!(!tail.retains(client, other, PROTO_UDP));
         assert!(!tail.retains(client, destination, PROTO_TCP));
@@ -127,7 +60,7 @@ pub(super) struct HostUdpInputs {
 
 impl HostUdpInputs {
     // Only new initializers, controller queries and the collector walk live slots.
-    fn find(&self, client: SocketAddr, destination: SocketAddr) -> Option<usize> {
+    pub(super) fn find(&self, client: SocketAddr, destination: SocketAddr) -> Option<usize> {
         self.slots.iter().position(|slot| {
             slot.as_ref()
                 .is_some_and(|entry| entry.client == client && entry.destination == destination)
@@ -236,7 +169,6 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
     let other = SocketAddr::new(target.ip(), 444);
     {
         let mut inner = scope.0.inner.lock();
-        let count = inner.frames.len();
         let mut udp = HostUdpInputs::default();
         udp.insert(
             HostUdpInput {
@@ -254,12 +186,6 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
             binding_id: 5,
             lookup: None,
             udp,
-            outputs: vec![None; count].into_boxed_slice(),
-            _output_memory: scope
-                .0
-                .budget
-                .reserve(count * size_of::<Option<HostOutput>>())
-                .unwrap(),
         });
     }
     let mut physical = scope
@@ -283,9 +209,9 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
     let receiver = view.clone().into_shared_reply_source();
     assert_eq!(view.identity(), receiver.identity());
     assert!(receiver.packet_input().is_none());
-    assert!(scope.retains_host_work(client, target, PROTO_UDP));
+    assert!(scope.retains_gateway_work(client, target, PROTO_UDP));
     drop(view);
-    assert!(!scope.retains_host_work(client, target, PROTO_UDP));
+    assert!(!scope.retains_gateway_work(client, target, PROTO_UDP));
     let sender = scope.datagram_sender(other);
     sender.send_to(b"reply", client).await.unwrap();
     let mut outputs = [None];
@@ -294,10 +220,10 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
         driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut outputs),
         Poll::Ready(Some(1))
     ));
-    assert!(scope.retains_host_work(client, other, PROTO_UDP));
-    assert!(!scope.retains_host_work(client, target, PROTO_UDP));
+    assert!(scope.retains_gateway_work(client, other, PROTO_UDP));
+    assert!(!scope.retains_gateway_work(client, target, PROTO_UDP));
     drop(outputs);
-    assert!(!scope.retains_host_work(client, other, PROTO_UDP));
+    assert!(!scope.retains_gateway_work(client, other, PROTO_UDP));
     let last = scope.auxiliary_work().unwrap().unwrap();
     scope.shutdown(true);
     driver.service_closing(&mut cx, Instant::now());
@@ -315,7 +241,7 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
 
 impl HostProcessBinding {
     pub(super) fn release_lookup(&mut self) {
-        debug_assert!(self.udp.slots.is_empty() && self.outputs.iter().all(Option::is_none));
+        debug_assert!(self.udp.slots.is_empty());
         self.lookup.take();
         self.udp = Default::default();
     }
@@ -390,33 +316,6 @@ impl HostProcessBinding {
 }
 
 impl PacketScope {
-    pub(in crate::control) fn retains_host_work(
-        &self,
-        client: SocketAddr,
-        destination: SocketAddr,
-        protocol: u8,
-    ) -> bool {
-        let inner = self.0.inner.lock();
-        inner
-            .stack
-            .as_ref()
-            .is_some_and(|stack| stack.retains_packet_obligation(client, destination, protocol))
-            || (protocol == honk_netstack::wire::PROTO_TCP
-                && inner.retains_tcp_with_lineage(client, destination, None))
-            || (protocol == honk_netstack::wire::PROTO_UDP
-                && inner
-                    .host_process
-                    .as_ref()
-                    .is_some_and(|binding| binding.udp.find(client, destination).is_some()))
-            || inner.host_process.as_ref().is_some_and(|binding| {
-                binding
-                    .outputs
-                    .iter()
-                    .flatten()
-                    .any(|output| output.retains(client, destination, protocol))
-            })
-    }
-
     pub(crate) fn install_host_process_lookup(
         &self,
         realm: u32,
@@ -441,20 +340,12 @@ impl PacketScope {
         {
             return Err(invalid("invalid gateway Host process binding"));
         }
-        let count = inner.frames.len();
-        let output_memory = self
-            .0
-            .budget
-            .reserve(count * size_of::<Option<HostOutput>>())
-            .ok_or_else(capacity)?;
         inner.host_process = Some(HostProcessBinding {
             realm,
             stamp,
             binding_id,
             lookup: Some(lookup),
             udp: Default::default(),
-            outputs: vec![None; count].into_boxed_slice(),
-            _output_memory: output_memory,
         });
         Ok(())
     }

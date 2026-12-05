@@ -505,6 +505,7 @@ impl PacketRealm {
             .owner(canonical(source, destination), published)
     }
 
+    #[cfg(test)]
     pub(crate) fn tcp_directory_retains_source(&self, address: IpAddr) -> bool {
         self.0
             .affinity

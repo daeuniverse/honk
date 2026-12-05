@@ -154,6 +154,8 @@ struct Datagram {
     bytes: FundedDatagram,
     routing: Option<EndpointAdmission>,
     source_work: SourceWork,
+    #[cfg(target_os = "linux")]
+    query: super::netstack::GatewayDnsQuery,
     auxiliary: Option<AuxiliaryWork>,
 }
 
@@ -421,8 +423,8 @@ impl PacketEndpoints {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-    pub(crate) fn retains_host_flow(
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retains_gateway_flow(
         &self,
         scope: ScopeId,
         client: SocketAddr,
@@ -432,20 +434,30 @@ impl PacketEndpoints {
         let Some(realm) = self.realm(scope) else {
             return true;
         };
+        if protocol == honk_netstack::wire::PROTO_UDP
+            && destination.port() == 53
+            && realm
+                .owners()
+                .iter()
+                .any(|owner| owner.retains_gateway_dns(client, destination))
+        {
+            return true;
+        }
         // A live application may hand its last obligation to Stack or an exported frame.
         (protocol == honk_netstack::wire::PROTO_UDP
             && self
                 .shared
                 .udp_pool
-                .retains_host_udp(scope, client, destination))
+                .retains_udp_flow(scope, client, destination))
             || realm
                 .owners()
                 .iter()
-                .any(|owner| owner.retains_host_work(client, destination, protocol))
+                .any(|owner| owner.retains_gateway_work(client, destination, protocol))
     }
 
     /// Includes protocol, initializer/retirement, queued work and actual output owners.
     /// Call outside the receive callback, which already holds the scope mutex.
+    #[cfg(test)]
     pub(crate) fn retains_source(&self, scope: ScopeId, address: std::net::IpAddr) -> bool {
         self.realm(scope).is_some_and(|realm| {
             realm.tcp_directory_retains_source(address)
@@ -1355,6 +1367,8 @@ impl PacketEndpoints {
             routing,
             bytes,
             source_work,
+            #[cfg(target_os = "linux")]
+            query: scope.hold_gateway_dns(source, destination)?,
             auxiliary: auxiliary.cloned(),
         };
         permit.send(Work::Udp(datagram));
@@ -2165,6 +2179,8 @@ impl EndpointRuntime {
             bytes,
             routing,
             source_work,
+            #[cfg(target_os = "linux")]
+            query,
         } = datagram;
         let pool = &self.plane.udp_pool;
         let packet_source = Some(&source_work);
@@ -2294,6 +2310,8 @@ impl EndpointRuntime {
                                 let _guard = guard;
                                 let _response_memory = response_memory;
                                 let _source_work = source_work;
+                                #[cfg(target_os = "linux")]
+                                let _query = query;
                                 let operation = dns.handle_udp_dns_admitted(
                                     &admission,
                                     &bytes,
@@ -2333,6 +2351,8 @@ impl EndpointRuntime {
                                     let _guard = guard;
                                     let (_response_memory, _permit) = (response_memory, permit);
                                     let _source_work = source_work;
+                                    #[cfg(target_os = "linux")]
+                                    let _query = query;
                                     #[cfg(feature = "native-api")]
                                     let started = Instant::now();
                                     let response = crate::dns::response::build_dns_refused(&bytes);

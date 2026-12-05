@@ -106,6 +106,11 @@ fn fixture_parts_mtu(
         Instant::now(),
     )
     .unwrap();
+    let (plane, slots) = fixture_plane();
+    (scope, owner, budget, plane, slots)
+}
+
+fn fixture_plane() -> (ControlPlane, Arc<tokio::sync::Semaphore>) {
     let mut config = Config::default();
     config.ensure_builtin_nodes();
     config.global.dial_mode = "ip".into();
@@ -115,7 +120,7 @@ fn fixture_parts_mtu(
     config.global.udp_warm_node_count = 0;
     let plane = crate::control::tests::support::control_plane(config);
     let slots = crate::control::tests::support::tcp_slots(&plane);
-    (scope, owner, budget, plane, slots)
+    (plane, slots)
 }
 
 async fn fixture() -> (
@@ -2013,6 +2018,177 @@ async fn generated_empty_turns_do_not_create_protocol_deadlines() {
         realm.driver.finish_turn(&mut cx, now);
         assert!(realm.driver.deadline().is_none());
     }
+    join_driven(endpoints, owner, &mut realm.driver).await;
+}
+
+fn gateway_key(
+    client: SocketAddr,
+    dst: SocketAddr,
+    proto: u8,
+) -> honk_ebpf_common::xdp_gateway::GatewayKey {
+    use honk_ebpf_common::xdp_gateway::{GatewayKey, LocalAddressKey};
+    let src = LocalAddressKey::from(client.ip());
+    GatewayKey {
+        realm_id: 1,
+        family: src.family,
+        src: src.address,
+        dst: LocalAddressKey::from(dst.ip()).address,
+        sport: client.port().to_be(),
+        dport: dst.port().to_be(),
+        proto,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn gateway_hold_callback_distinguishes_tcp_and_udp_tuples() {
+    for (client, remote) in [
+        ("192.0.2.10:41000", "198.51.100.9:443"),
+        ("[2001:db8::10]:41000", "[2001:db8::20]:443"),
+    ] {
+        let (endpoints, owner, scope, _, _) = fixture().await;
+        let client: SocketAddr = client.parse().unwrap();
+        let remote: SocketAddr = remote.parse().unwrap();
+        let other = SocketAddr::new(remote.ip(), remote.port() + 1);
+        let kept = |dst, proto| {
+            retains_gateway_key(&endpoints, scope.scope(), &gateway_key(client, dst, proto))
+        };
+        scope
+            .datagram_sender(remote)
+            .send_to(b"reply", client)
+            .await
+            .unwrap();
+        assert!(kept(remote, 17));
+        assert!(!kept(other, 17), "idle UDP sibling must be reclaimable");
+        assert!(!kept(remote, 6));
+        let mut output = scope.next_output().await.unwrap().into_owner();
+        assert!(kept(remote, 17));
+        release_completed(&mut [Some(&mut output)]);
+        assert!(!kept(remote, 17));
+
+        scope.receive(&segment(client, remote, 100, 0, tcp::SYN), Instant::now());
+        let (_, mut flow) = scope.poll_accept().unwrap();
+        assert!(kept(remote, 6));
+        assert!(!kept(other, 6), "idle TCP sibling must be reclaimable");
+        assert!(!kept(remote, 17));
+        flow.abort();
+        drop(flow);
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gateway_local_udp_hold_survives_queue_claim_and_each_completion() {
+    use crate::control::netstack::{CAPTURE_MEMORY, capture_realm};
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
+    let (plane, _) = fixture_plane();
+    let (endpoints, mut owner, mut drivers) =
+        PacketEndpoints::start_driven(plane, vec![(realm, owners)], 2, None, ScopeId::HOST)
+            .await
+            .unwrap();
+    let mut driver = drivers.pop().unwrap();
+    driver.make_local(1).unwrap();
+    poll_fn(|cx| {
+        driver.service(cx, Instant::now());
+        owner.poll_ready(cx)
+    })
+    .await
+    .unwrap();
+    endpoints.capture_ready().unwrap();
+    let scope = driver.owner_scope().clone();
+    let client: SocketAddr = "192.0.2.1:40111".parse().unwrap();
+    let remote: SocketAddr = "198.51.100.1:9000".parse().unwrap();
+    let other = SocketAddr::new(remote.ip(), remote.port() + 1);
+    let kept = |dst| endpoints.retains_gateway_flow(scope.scope(), client, dst, 17);
+    let sender = scope.datagram_sender(remote);
+    let packets = [&b"first"[..], b"second"];
+    let mut send = std::pin::pin!(sender.send_batch(&packets, client));
+    assert!(futures::poll!(&mut send).is_pending());
+    assert!(kept(remote), "queued UDP reply owns its tuple");
+    assert!(!kept(other));
+    scope.with_udp_replies(2, |batch| {
+        assert!(kept(remote), "emitting UDP replies still own their tuple");
+        for _ in 0..2 {
+            assert!(
+                batch
+                    .emit(&mut driver, None, |_, _| unreachable!())
+                    .unwrap()
+            );
+        }
+    });
+    assert_eq!(send.await.accepted, 2);
+    assert!(
+        kept(remote),
+        "published UDP frames retain the tuple after reply slots drain"
+    );
+    let mut realm = output_realm(driver, path(), 1280);
+    let mut outputs = [None, None];
+    assert_eq!(
+        realm
+            .poll_outputs(
+                &mut Context::from_waker(std::task::Waker::noop()),
+                TxClass::Bulk,
+                2,
+                &mut outputs
+            )
+            .0,
+        Poll::Ready(Some(2))
+    );
+    let [mut a, mut b] = outputs.map(|out| out.unwrap().into_owner());
+    assert!(kept(remote));
+    assert!(!kept(other));
+    release_completed_on(std::slice::from_mut(&mut realm), &mut [Some(&mut a)]);
+    assert!(
+        kept(remote),
+        "one UDP completion cannot retire a second frame"
+    );
+    release_completed_on(std::slice::from_mut(&mut realm), &mut [Some(&mut b)]);
+    assert!(!kept(remote), "last UDP completion must release the tuple");
+
+    let mut cancelled = Box::pin(sender.send_to(b"cancelled", client));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    scope.with_udp_replies(1, |_| {
+        drop(cancelled);
+        assert!(kept(remote), "detached encoder still owns this tuple");
+        assert!(!kept(other));
+    });
+    assert!(!kept(remote));
+
+    let now = Instant::now();
+    let mut cfg = honk_netstack::Config::new([19; 32]);
+    cfg.mode = honk_netstack::Mode::Transparent {
+        exclude: Default::default(),
+    };
+    cfg.mtu = 1280;
+    let mut stack = honk_netstack::Stack::new(cfg, now);
+    let mut bytes = [0; 1280];
+    let len = stack
+        .udp_send_from(client, remote, &[0; 2000], &mut bytes)
+        .unwrap();
+    assert!(
+        realm
+            .driver
+            .reassemble_for_dispatch_with_peer(&bytes[..len], now, now, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        kept(remote) && kept(other),
+        "unfinished reassembly has no transport ports"
+    );
+    assert!(!kept("198.51.100.2:9000".parse().unwrap()));
+    assert!(!endpoints.retains_gateway_flow(scope.scope(), client, remote, 6));
+    let len = stack.poll_transmit(now, &mut bytes).unwrap();
+    assert!(
+        realm
+            .driver
+            .reassemble_for_dispatch_with_peer(&bytes[..len], now, now, None)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!kept(remote) && !kept(other));
     join_driven(endpoints, owner, &mut realm.driver).await;
 }
 

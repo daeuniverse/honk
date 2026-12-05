@@ -1316,12 +1316,23 @@ impl GatewayPublisher {
         #[cfg(not(feature = "packet-ebpf"))]
         let host = None;
         let lan = inner.current.arbitration.as_ref().map(|a| &a.kernel);
-        if lan.is_some() || host.is_some() {
-            self.shadow.diagnostics.sample_dns_decisions(&self.maps);
+        let failures = self.maps.reason_count(GatewayReason::HoldInsertFailed).ok();
+        let coordinated = lan.is_some() || host.is_some();
+        self.shadow
+            .diagnostics
+            .sample_hold_decisions(&self.maps, failures, coordinated);
+        if coordinated {
             self.check_hold_custody()?;
         }
         collector
-            .sweep(&self.maps, now_ns, lan, host, &self.budget, retains)
+            .sweep(
+                &self.maps,
+                now_ns,
+                (lan, host),
+                failures,
+                &self.budget,
+                retains,
+            )
             .map_err(|error| {
                 if lan.is_some() || host.is_some() {
                     self.fail_capture(error)

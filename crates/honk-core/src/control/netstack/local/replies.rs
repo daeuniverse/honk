@@ -77,6 +77,15 @@ impl Replies {
         }
     }
 
+    pub(super) fn retains(&self, client: SocketAddr, destination: SocketAddr) -> bool {
+        self.free.len() != self.slots.len()
+            && self.slots.iter().any(|slot| {
+                slot.route
+                    .as_ref()
+                    .is_some_and(|r| r.client == client && r.source == destination)
+            })
+    }
+
     fn wait_for_room(&mut self, index: usize, waker: &Waker) {
         if let Some((_, old)) = self.room.iter_mut().find(|(i, _)| *i == index) {
             old.clone_from(waker);
@@ -355,9 +364,15 @@ impl PacketScope {
             let id = replies.claim(shared).expect("counted reply");
             let slot = &mut replies.slots[usize::from(id.index)];
             slot.phase = Phase::Emitting;
+            let route = slot.route.as_mut().expect("queued route");
             *cell = Some(ClaimedReply {
                 id,
-                route: slot.route.take().expect("queued route"),
+                // The slot keeps the tuple visible until finish, including while detached.
+                route: ReplyRoute {
+                    source: route.source,
+                    client: route.client,
+                    peer: route.peer.take(),
+                },
                 payload: std::mem::take(&mut slot.payload),
                 follows: slot.follows,
                 result: None,
@@ -578,7 +593,12 @@ impl LocalOwner {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let queued = state.install(
             lease,
-            index,
+            Some(Quote {
+                source: route.client.ip(),
+                destination: route.source.ip(),
+                protocol: honk_netstack::wire::PROTO_UDP,
+                ports: Some((route.client.port(), route.source.port())),
+            }),
             tx,
             TxClass::Bulk,
             OutputTarget {

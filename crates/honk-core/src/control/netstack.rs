@@ -27,12 +27,16 @@ use honk_datapath::ScopeId;
 use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
 #[cfg(packet_datapath)]
 use honk_netstack::IovTransmit;
+#[cfg(target_os = "linux")]
+use honk_netstack::wire::icmp::Quote;
 use honk_netstack::{
     AcceptOpts, Config, DropReason, FlowId, MemoryBudget, MemoryReservation, Mode, Ready,
     ReceiveOptions, Rx, RxMeta, SourceContext, Stack, StackStats, SynInfo, Transmit, TxCaps,
     UdpError,
 };
 use parking_lot::{Mutex, MutexGuard};
+#[cfg(target_os = "linux")]
+pub(in crate::control) use source::GatewayDnsQuery;
 use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
@@ -342,6 +346,53 @@ struct OutputTarget {
     address: IpAddr,
 }
 
+#[cfg(target_os = "linux")]
+fn output_obligation(
+    packet: &[u8],
+    fragment: Option<honk_netstack::FragmentInfo>,
+) -> Option<Quote> {
+    use honk_netstack::wire;
+    if let Some(reply) = wire::icmp::parse_quoted(packet) {
+        return Some(Quote {
+            source: reply.dst,
+            destination: reply.src,
+            protocol: reply.proto,
+            ports: Some((reply.dst_port, reply.src_port)),
+        });
+    }
+    if let Ok(ip) = wire::parse_ip(packet) {
+        if matches!(ip.proto, wire::PROTO_ICMP | wire::PROTO_ICMPV6)
+            && let Some(quote) = packet[ip.payload]
+                .get(8..)
+                .and_then(wire::icmp::parse_quoted)
+        {
+            return Some(Quote {
+                source: quote.src,
+                destination: quote.dst,
+                protocol: quote.proto,
+                ports: Some((quote.src_port, quote.dst_port)),
+            });
+        }
+        return fragment.map(|f| Quote {
+            source: f.identity.src,
+            destination: f.identity.dst,
+            protocol: f.identity.proto,
+            ports: None,
+        });
+    }
+    // Only generated UDP replies fragment. Noninitial fragments have no ports.
+    let (destination, source) = wire::packet_addresses(packet).ok()?;
+    let ports = wire::icmp::quote_metadata(packet)
+        .and_then(|q| q.ports)
+        .map(|(s, d)| (d, s));
+    Some(Quote {
+        source,
+        destination,
+        protocol: wire::PROTO_UDP,
+        ports,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Queued {
     lease: FrameLease,
@@ -394,6 +445,8 @@ struct Inner {
     ledger: FrameLedger<Option<FlowId>>,
     frames: Box<[Option<Box<[u8]>>]>,
     output_peers: Box<[Option<IpAddr>]>,
+    #[cfg(target_os = "linux")]
+    gateway_outputs: Box<[Option<Quote>]>,
     #[cfg(target_os = "linux")]
     output_peer_holds: Box<[Option<crate::xdp::worker::PeerHold>]>,
     source_work: Sources,
@@ -508,6 +561,13 @@ impl ScopeFrameLayout {
             })
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<Box<[u8]>>>())?))
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<IpAddr>>())?))
+            .and_then(|n| {
+                n.checked_add(frames.checked_mul(if cfg!(target_os = "linux") {
+                    size_of::<Option<honk_netstack::wire::icmp::Quote>>()
+                } else {
+                    0
+                })?)
+            })
             .and_then(|n| n.checked_add(Sources::bytes(aliases)?))
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<Queued>>())?))
             .filter(|&n| n <= isize::MAX as usize)
@@ -537,6 +597,8 @@ impl ScopeFrameLayout {
                 .collect(),
             output_peers: (0..frame_count).map(|_| None).collect(),
             #[cfg(target_os = "linux")]
+            gateway_outputs: vec![None; frame_count].into_boxed_slice(),
+            #[cfg(target_os = "linux")]
             output_peer_holds: (0..self.output_peer_capacity).map(|_| None).collect(),
             source_work: Sources::new(self.aliases),
             queue: (0..frame_count).map(|_| None).collect(),
@@ -550,6 +612,8 @@ impl ScopeFrameLayout {
 struct ScopeFrames {
     frames: Box<[Option<Box<[u8]>>]>,
     output_peers: Box<[Option<IpAddr>]>,
+    #[cfg(target_os = "linux")]
+    gateway_outputs: Box<[Option<Quote>]>,
     #[cfg(target_os = "linux")]
     output_peer_holds: Box<[Option<crate::xdp::worker::PeerHold>]>,
     source_work: Sources,
@@ -566,6 +630,11 @@ impl ScopeFrames {
         self.frames[..inner.frames.len()].swap_with_slice(&mut inner.frames);
         std::mem::swap(&mut self.frames, &mut inner.frames);
         std::mem::swap(&mut self.output_peers, &mut inner.output_peers);
+        if let Some(local) = &inner.local_peers {
+            local.exchange_gateway_outputs(&mut self.gateway_outputs);
+        } else {
+            std::mem::swap(&mut self.gateway_outputs, &mut inner.gateway_outputs);
+        }
         std::mem::swap(&mut self.output_peer_holds, &mut inner.output_peer_holds);
         std::mem::swap(&mut self.source_work, &mut inner.source_work);
         std::mem::swap(&mut self.queue, &mut inner.queue);
@@ -713,6 +782,8 @@ impl PacketScope {
                 ledger,
                 frames: frames.frames,
                 output_peers: frames.output_peers,
+                #[cfg(target_os = "linux")]
+                gateway_outputs: frames.gateway_outputs,
                 #[cfg(target_os = "linux")]
                 output_peer_holds: frames.output_peer_holds,
                 source_work: frames.source_work,
@@ -997,6 +1068,40 @@ impl PacketScope {
 
     pub(crate) fn retains_tcp(&self, source: SocketAddr, destination: SocketAddr) -> bool {
         self.retains_tcp_with_lineage(source, destination, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retains_gateway_work(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+        protocol: u8,
+    ) -> bool {
+        use honk_netstack::wire::PROTO_TCP;
+        if let Some(local) = self.0.local.get() {
+            return (protocol == PROTO_TCP && self.retains_tcp(client, destination))
+                || local.retains_gateway_work(client, destination, protocol);
+        }
+        let inner = self.0.inner.lock();
+        #[cfg(feature = "packet-ebpf")]
+        if protocol == honk_netstack::wire::PROTO_UDP
+            && inner
+                .host_process
+                .as_ref()
+                .is_some_and(|host| host.udp.find(client, destination).is_some())
+        {
+            return true;
+        }
+        (protocol == PROTO_TCP && inner.retains_tcp_with_lineage(client, destination, None))
+            || inner
+                .stack
+                .as_ref()
+                .is_some_and(|s| s.retains_packet_obligation(client, destination, protocol))
+            || inner
+                .gateway_outputs
+                .iter()
+                .flatten()
+                .any(|q| q.retains(client, destination, protocol))
     }
 
     pub(crate) fn retains_source(&self, address: IpAddr) -> bool {
@@ -1816,7 +1921,7 @@ impl Inner {
     fn install(
         &mut self,
         lease: FrameLease,
-        index: usize,
+        #[cfg(target_os = "linux")] obligation: Option<Quote>,
         tx: Transmit,
         class: TxClass,
         target: OutputTarget,
@@ -1824,11 +1929,12 @@ impl Inner {
     ) -> io::Result<Queued> {
         #[cfg(not(target_os = "linux"))]
         let _ = fragment;
+        let index = self.index(lease);
         let queued = self.submit_output(lease, tx, class, target.slot)?;
         self.output_peers[index] = Some(target.address);
         #[cfg(target_os = "linux")]
         if target.slot.is_none() {
-            self.pin_local_output(target.address);
+            self.pin_gateway_output(index, target.address, obligation);
         }
         #[cfg(target_os = "linux")]
         let held = if fragment.is_none() && index < self.output_peer_holds.len() {
@@ -1862,23 +1968,28 @@ impl Inner {
         fragment: Option<honk_netstack::FragmentInfo>,
     ) {
         let index = self.index(lease);
+        let bytes = &self.frames[index]
+            .as_ref()
+            .expect("reserved output storage")[..tx.len];
         let target = self
-            .output_target(
-                tx.flow,
-                &self.frames[index]
-                    .as_ref()
-                    .expect("reserved output storage")[..tx.len],
-            )
+            .output_target(tx.flow, bytes)
             .expect("stack output has IP addresses");
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-        if tx.flow.is_none()
-            && let Some(binding) = &mut self.host_process
-        {
-            let bytes = &self.frames[index].as_ref().expect("reserved Host output")[..tx.len];
-            binding.outputs[index] = host::HostOutput::from_packet(bytes, fragment);
-        }
+        #[cfg(target_os = "linux")]
+        let obligation = if target.slot.is_none() {
+            output_obligation(bytes, fragment)
+        } else {
+            None
+        };
         let queued = self
-            .install(lease, index, tx, class, target, fragment)
+            .install(
+                lease,
+                #[cfg(target_os = "linux")]
+                obligation,
+                tx,
+                class,
+                target,
+                fragment,
+            )
             .expect("reserved complete output frame");
         self.push(queued);
         #[cfg(target_os = "linux")]
@@ -1904,13 +2015,9 @@ impl Inner {
         let index = self.index(queued.lease);
         let destination = self.output_peers[index].take();
         #[cfg(target_os = "linux")]
-        self.unpin_local_output(queued.flow, destination);
+        self.unpin_gateway_output(index, queued.flow, destination);
         #[cfg(not(target_os = "linux"))]
         let _ = destination;
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-        if let Some(binding) = &mut self.host_process {
-            binding.outputs[index] = None;
-        }
         #[cfg(target_os = "linux")]
         if let Some(peer) = self.output_peer_holds.get_mut(index) {
             peer.take();
@@ -2605,16 +2712,23 @@ impl PacketDriver {
             .inner
             .output_target(tx.flow, &packet[..tx.len])
             .map_err(io::Error::other)?;
+        #[cfg(target_os = "linux")]
         let index = reservation.inner.index(lease);
-        let queued = reservation
-            .inner
-            .install(lease, index, tx, class, target, fragment)?;
-        #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-        if tx.flow.is_none()
-            && let Some(binding) = &mut reservation.inner.host_process
-        {
-            binding.outputs[index] = host::HostOutput::from_packet(&packet[..tx.len], fragment);
-        }
+        #[cfg(target_os = "linux")]
+        let obligation = if target.slot.is_none() {
+            output_obligation(&packet[..tx.len], fragment)
+        } else {
+            None
+        };
+        let queued = reservation.inner.install(
+            lease,
+            #[cfg(target_os = "linux")]
+            obligation,
+            tx,
+            class,
+            target,
+            fragment,
+        )?;
         reservation.lease = None;
         #[cfg(target_os = "linux")]
         if target.slot.is_none() {

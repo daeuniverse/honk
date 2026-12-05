@@ -579,7 +579,7 @@ pub(crate) mod xdp {
         would_pass: Option<u64>,
     }
 
-    const DNS_DECISIONS: [(&str, GatewayReason); 12] = [
+    const DNS_DECISIONS: [(&str, GatewayReason); 13] = [
         ("pass_dns_d1", GatewayReason::PassDnsD1),
         (
             "pass_dns_d1_pending_retry",
@@ -600,6 +600,7 @@ pub(crate) mod xdp {
             GatewayReason::HoldGuardReleaseFailed,
         ),
         ("hold_retire_failed", GatewayReason::HoldRetireFailed),
+        ("hold_insert_failed", GatewayReason::HoldInsertFailed),
         (
             "host_meta_insert_failed",
             GatewayReason::HostMetaInsertFailed,
@@ -726,7 +727,24 @@ pub(crate) mod xdp {
         }
 
         pub(crate) fn sample_dns_decisions(&self, maps: &GatewayMaps) {
-            let counts = DNS_DECISIONS.map(|(_, reason)| maps.reason_count(reason).ok());
+            self.sample_hold_decisions(
+                maps,
+                maps.reason_count(GatewayReason::HoldInsertFailed).ok(),
+                true,
+            );
+        }
+
+        pub(crate) fn sample_hold_decisions(
+            &self,
+            maps: &GatewayMaps,
+            failures: Option<u64>,
+            coordinated: bool,
+        ) {
+            let counts = DNS_DECISIONS.map(|(_, reason)| match reason {
+                GatewayReason::HoldInsertFailed => failures,
+                _ if coordinated => maps.reason_count(reason).ok(),
+                _ => None,
+            });
             self.state.lock().dns_decisions = Some(counts);
         }
 

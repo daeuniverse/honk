@@ -53,6 +53,7 @@ pub(in crate::control) struct SourceScope {
 }
 
 impl SourceScope {
+    #[cfg(test)]
     pub(super) fn owns_client(&self, domain: ScopeId, address: std::net::IpAddr) -> bool {
         self.domain == domain && self.client.ip() == address
     }
@@ -160,7 +161,7 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn delivering_foreign_reply(
         &self,
         scope: ScopeId,

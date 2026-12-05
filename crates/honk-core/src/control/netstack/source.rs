@@ -75,6 +75,10 @@ enum SourceStorage {
 
 pub(super) struct Sources {
     storage: SourceStorage,
+    #[cfg(target_os = "linux")]
+    dns_queries: Vec<Option<(SocketAddr, IpAddr)>>,
+    #[cfg(target_os = "linux")]
+    dns_slots_memory: Option<MemoryReservation>,
 }
 
 impl Sources {
@@ -85,6 +89,10 @@ impl Sources {
     pub(super) fn new(count: usize) -> Self {
         Self {
             storage: SourceStorage::Plain((0..count).map(|_| None).collect()),
+            #[cfg(target_os = "linux")]
+            dns_queries: Vec::new(),
+            #[cfg(target_os = "linux")]
+            dns_slots_memory: None,
         }
     }
 
@@ -238,6 +246,10 @@ impl Sources {
     }
 
     pub(super) fn is_empty(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.dns_queries.is_empty() {
+            return false;
+        }
         match &self.storage {
             SourceStorage::Plain(cells) => cells.iter().all(Option::is_none),
             SourceStorage::Host { state, .. } => {
@@ -462,6 +474,57 @@ impl PacketScope {
         SourceWork::retained(self, &mut inner.source_work, context)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn hold_gateway_dns(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+    ) -> io::Result<GatewayDnsQuery> {
+        let mut inner = self.0.inner.lock();
+        let sources = &mut inner.source_work;
+        let key = Some((client, destination.ip()));
+        let slots = &mut sources.dns_queries;
+        let index = slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(slots.len());
+        if index == slots.len() {
+            if index == slots.capacity() {
+                let next = index.max(1).checked_mul(2).ok_or_else(capacity)?;
+                let memory = self
+                    .0
+                    .budget
+                    .reserve(
+                        next.checked_mul(size_of::<Option<(SocketAddr, IpAddr)>>())
+                            .ok_or_else(capacity)?,
+                    )
+                    .ok_or_else(capacity)?;
+                let mut new = Vec::with_capacity(next);
+                new.append(slots);
+                *slots = new;
+                sources.dns_slots_memory = Some(memory);
+            }
+            slots.push(key);
+        } else {
+            slots[index] = key;
+        }
+        Ok(GatewayDnsQuery(self.clone(), index))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) fn retains_gateway_dns(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+    ) -> bool {
+        self.0
+            .inner
+            .lock()
+            .source_work
+            .dns_queries
+            .contains(&Some((client, destination.ip())))
+    }
+
     pub(in crate::control) fn hold_udp_source(&self, client: SocketAddr) -> io::Result<SourceWork> {
         self.0.with(|inner| {
             let work = SourceWork::plain(self, inner, client)?;
@@ -581,6 +644,28 @@ enum SourceOrigin {
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         slot: Option<u16>,
     },
+}
+
+// Controller DNS has no UDP transport entry. Keep only the admitted query's tuple, not the client's other flows.
+#[cfg(target_os = "linux")]
+pub(in crate::control) struct GatewayDnsQuery(PacketScope, usize);
+
+#[cfg(target_os = "linux")]
+impl Drop for GatewayDnsQuery {
+    fn drop(&mut self) {
+        let shared = &self.0.0;
+        let mut inner = shared.inner.lock();
+        let slots = &mut inner.source_work.dns_queries;
+        slots[self.1] = None;
+        while slots.last() == Some(&None) {
+            slots.pop();
+        }
+        if slots.is_empty() {
+            let wake = inner.device_wake();
+            drop(inner);
+            shared.wake_owner(wake);
+        }
+    }
 }
 
 #[derive(Debug)]

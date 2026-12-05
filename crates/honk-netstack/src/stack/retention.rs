@@ -85,16 +85,32 @@ impl Stack {
         destination: SocketAddr,
         protocol: u8,
     ) -> bool {
-        self.reasm
-            .obligations()
-            .any(|key| key == (client.ip(), destination.ip(), protocol))
-            || match protocol {
-                wire::PROTO_TCP => self.controls.iter().any(|control| {
-                    control.tuple.remote == client && control.tuple.local == destination
-                }),
-                wire::PROTO_UDP => self.udp_tx.retains_tuple(destination, client),
-                _ => false,
-            }
+        self.pending_packet_obligations()
+            .any(|q| q.retains(client, destination, protocol))
+    }
+
+    /// Pending controls, outbound UDP fragments and unfinished reassembly, in ingress direction.
+    /// An address pair without ports retains only its protocol until reassembly retires.
+    pub fn pending_packet_obligations(&self) -> impl Iterator<Item = wire::icmp::Quote> + '_ {
+        self.controls
+            .iter()
+            .map(|c| wire::icmp::Quote {
+                source: c.tuple.remote.ip(),
+                destination: c.tuple.local.ip(),
+                protocol: wire::PROTO_TCP,
+                ports: Some((c.tuple.remote.port(), c.tuple.local.port())),
+            })
+            .chain(self.udp_tx.pending_replies())
+            .chain(
+                self.reasm
+                    .obligations()
+                    .map(|(source, destination, protocol)| wire::icmp::Quote {
+                        source,
+                        destination,
+                        protocol,
+                        ports: None,
+                    }),
+            )
     }
 
     /// Whether this peer still owns protocol state or an unpulled reply. Packets already
@@ -148,11 +164,7 @@ impl Stack {
     }
 
     fn pending_sources(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        self.controls
-            .iter()
-            .map(|control| control.tuple.remote.ip())
-            .chain(self.udp_tx.pending_destinations())
-            .chain(self.reasm.obligations().map(|(source, _, _)| source))
+        self.pending_packet_obligations().map(|q| q.source)
     }
 
     /// Reply materialization still pending inside the Stack, before adapter ownership.
@@ -181,5 +193,17 @@ impl Stack {
                 .is_some_and(|source| source.lineage == lineage)
         }) || self.udp_tx.retains_source_output_with_lineage(lineage)
             || self.reasm.retains_source_output_with_lineage(lineage)
+    }
+}
+
+impl wire::icmp::Quote {
+    /// Match the ingress tuple; an incomplete reassembly may not yet have ports.
+    pub fn retains(&self, client: SocketAddr, destination: SocketAddr, protocol: u8) -> bool {
+        self.source == client.ip()
+            && self.destination == destination.ip()
+            && self.protocol == protocol
+            && self
+                .ports
+                .is_none_or(|p| p == (client.port(), destination.port()))
     }
 }

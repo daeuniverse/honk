@@ -467,6 +467,13 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             &query
         ));
         let (length, sender) = dns.recv_from(&mut bytes).await.unwrap();
+        assert!(endpoints.retains_gateway_flow(scope.scope(), dns_client, dns_target, 17));
+        assert!(!endpoints.retains_gateway_flow(
+            scope.scope(),
+            dns_client,
+            "198.51.100.54:53".parse().unwrap(),
+            17
+        ));
         let question = crate::dns::forwarder::parse_dns_question(&query);
         assert_eq!(
             crate::dns::forwarder::parse_dns_question(&bytes[..length]),

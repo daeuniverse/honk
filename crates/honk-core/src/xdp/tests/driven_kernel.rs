@@ -392,7 +392,7 @@ async fn start_runtime(
         local_memory,
         _kernel_memory: kernel_memory,
         realm_scopes,
-        hold_collector: HoldCollector,
+        hold_collector: HoldCollector::default(),
         admission,
         pname_support,
         realms,

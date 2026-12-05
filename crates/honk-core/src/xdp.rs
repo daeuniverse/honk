@@ -297,6 +297,26 @@ fn joined_plane(joined: EndpointJoin, failure: &mut Option<anyhow::Error>) -> Op
     }
 }
 
+fn retains_gateway_key(
+    endpoints: &PacketEndpoints,
+    scope: ScopeId,
+    key: &honk_ebpf_common::xdp_gateway::GatewayKey,
+) -> bool {
+    let socket = |address: [u8; 16], port| {
+        (
+            IpAddr::V6(address.into()).to_canonical(),
+            u16::from_be(port),
+        )
+            .into()
+    };
+    endpoints.retains_gateway_flow(
+        scope,
+        socket(key.src, key.sport),
+        socket(key.dst, key.dport),
+        key.proto,
+    )
+}
+
 struct Runtime {
     devices: Vec<Device>,
     topology: CaptureIo<CaptureTopology>,
@@ -524,21 +544,7 @@ impl Runtime {
                 let Some(&scope) = scopes.get(&key.realm_id) else {
                     return true;
                 };
-                let source = IpAddr::V6(key.src.into()).to_canonical();
-                #[cfg(feature = "packet-ebpf")]
-                if self.gateway_maps.host_realms().contains(&key.realm_id) {
-                    return endpoints.retains_host_flow(
-                        scope,
-                        (source, u16::from_be(key.sport)).into(),
-                        (
-                            IpAddr::V6(key.dst.into()).to_canonical(),
-                            u16::from_be(key.dport),
-                        )
-                            .into(),
-                        key.proto,
-                    );
-                }
-                endpoints.retains_source(scope, source)
+                retains_gateway_key(endpoints, scope, key)
             })?;
         self.gateway_maintenance_checked = now;
         Ok(())
@@ -1264,7 +1270,7 @@ async fn run_capture(
         local_memory,
         _kernel_memory: kernel_memory,
         realm_scopes,
-        hold_collector: HoldCollector,
+        hold_collector: HoldCollector::default(),
         admission,
         pname_support,
         realms,

@@ -592,19 +592,20 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                 .sender
                 .try_send(Work::Tcp(flow, slot, None))
                 .unwrap();
+            let staged_source = "192.0.2.10:41003".parse().unwrap();
             for payload in [b"first".as_slice(), b"second".as_slice()] {
                 endpoints
                     .sender
                     .try_send(Work::Udp(Datagram {
                         scope: scope.scope(),
-                        source: "192.0.2.10:41003".parse().unwrap(),
+                        source: staged_source,
                         destination,
                         dscp: 0,
                         routing: None,
                         bytes: FundedDatagram::copy_from(payload, &budget).unwrap(),
-                        source_work: scope
-                            .hold_udp_source("192.0.2.10:41003".parse().unwrap())
-                            .unwrap(),
+                        source_work: scope.hold_udp_source(staged_source).unwrap(),
+                        #[cfg(target_os = "linux")]
+                        query: scope.hold_gateway_dns(staged_source, destination).unwrap(),
                         auxiliary: None,
                     }))
                     .unwrap();

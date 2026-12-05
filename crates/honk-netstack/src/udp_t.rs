@@ -155,16 +155,15 @@ impl UdpTx {
         !self.queue.is_empty()
     }
 
-    pub(crate) fn pending_destinations(&self) -> impl Iterator<Item = IpAddr> + '_ {
-        self.queue.iter().map(|pending| pending.dst)
-    }
-
-    pub(crate) fn retains_tuple(&self, source: SocketAddr, destination: SocketAddr) -> bool {
-        self.queue.iter().any(|pending| {
-            pending.src == source.ip()
-                && pending.dst == destination.ip()
-                && pending.datagram[..2] == source.port().to_be_bytes()
-                && pending.datagram[2..4] == destination.port().to_be_bytes()
+    pub(crate) fn pending_replies(&self) -> impl Iterator<Item = wire::icmp::Quote> + '_ {
+        self.queue.iter().map(|pending| wire::icmp::Quote {
+            source: pending.dst,
+            destination: pending.src,
+            protocol: wire::PROTO_UDP,
+            ports: Some((
+                u16::from_be_bytes([pending.datagram[2], pending.datagram[3]]),
+                u16::from_be_bytes([pending.datagram[0], pending.datagram[1]]),
+            )),
         })
     }
 

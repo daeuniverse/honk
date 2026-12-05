@@ -642,6 +642,7 @@ impl PacketDriver {
             ledger,
             frames: Box::default(),
             output_peers: Box::default(),
+            gateway_outputs: Box::default(),
             output_peer_holds: Box::default(),
             source_work: Sources::new(0),
             #[cfg(feature = "packet-ebpf")]
@@ -696,7 +697,11 @@ impl PacketDriver {
             pool,
             udp_queue_full: AtomicU64::new(0),
             snapshot: Mutex::new(snapshot),
-            retained: Arc::new(Mutex::new(SourceView::new(ancillary, frames))),
+            retained: Arc::new(Mutex::new(SourceView::new(
+                ancillary,
+                frames,
+                std::mem::take(&mut guard.gateway_outputs),
+            ))),
             window_growth: OnceLock::new(),
             _memory: memory,
         };
@@ -1023,6 +1028,30 @@ impl LocalShared {
         let view = self.retained.lock();
         view.publishing == Some(address.to_canonical()) || view.contains(address)
     }
+    pub(super) fn retains_gateway_work(
+        &self,
+        client: SocketAddr,
+        destination: SocketAddr,
+        protocol: u8,
+    ) -> bool {
+        // Publication installs the output before releasing the corresponding reply slot.
+        if protocol == honk_netstack::wire::PROTO_UDP
+            && self.replies.lock().retains(client, destination)
+        {
+            return true;
+        }
+        let view = self.retained.lock();
+        view.pending_flows
+            .iter()
+            .any(|q| q.retains(client, destination, protocol))
+            || (!view.outputs.is_empty()
+                && view
+                    .gateway_outputs
+                    .iter()
+                    .flatten()
+                    .any(|q| q.retains(client, destination, protocol)))
+    }
+
     pub(super) async fn finish_abandoned(&self, scope: &PacketScope) {
         if self.failed() {
             self.deliver_callbacks();
@@ -2070,6 +2099,7 @@ pub(super) fn window_bytes(
             peers.checked_mul(size_of::<usize>() + 4 * (size_of::<(IpAddr, usize)>() + 1))?,
         )?
         .checked_add(ancillary.checked_mul(8 * (size_of::<IpAddr>() + 1))?)?
+        .checked_add(ancillary.checked_mul(size_of::<Quote>())?)?
         .checked_add(512)
 }
 
@@ -2836,13 +2866,18 @@ struct SourceView {
     publishing: Option<IpAddr>,
     pending: HashSet<IpAddr>,
     outputs: HashMap<IpAddr, usize>,
+    pending_flows: Vec<Quote>,
+    // One counted reference per original scope frame, independent of NIC frame reuse.
+    gateway_outputs: Box<[Option<Quote>]>,
 }
 impl SourceView {
-    fn new(pending: usize, frames: usize) -> Self {
+    fn new(pending: usize, frames: usize, gateway_outputs: Box<[Option<Quote>]>) -> Self {
         Self {
             publishing: None,
             pending: HashSet::with_capacity(pending),
             outputs: HashMap::with_capacity(frames),
+            pending_flows: Vec::with_capacity(pending),
+            gateway_outputs,
         }
     }
     fn contains(&self, address: IpAddr) -> bool {
@@ -2864,6 +2899,10 @@ pub(super) struct LocalPeers {
     pending_visits: usize,
 }
 impl LocalPeers {
+    pub(super) fn exchange_gateway_outputs(&self, other: &mut Box<[Option<Quote>]>) {
+        std::mem::swap(&mut self.view.lock().gateway_outputs, other);
+    }
+
     fn new(peers: usize, slots: usize, ancillary: usize, view: Arc<Mutex<SourceView>>) -> Self {
         Self {
             index: HashMap::with_capacity(peers),
@@ -2953,23 +2992,38 @@ impl Inner {
                 .is_some_and(|slots| slots.get(&id).is_some())
         })
     }
-    pub(super) fn pin_local_output(&mut self, address: IpAddr) {
-        if let Some(local) = &mut self.local_peers {
-            *local
-                .view
-                .lock()
-                .outputs
-                .entry(address.to_canonical())
-                .or_default() += 1;
+    pub(super) fn pin_gateway_output(
+        &mut self,
+        index: usize,
+        address: IpAddr,
+        obligation: Option<Quote>,
+    ) {
+        if let Some(local) = &self.local_peers {
+            let mut view = local.view.lock();
+            *view.outputs.entry(address.to_canonical()).or_default() += 1;
+            view.gateway_outputs[index] = obligation;
+        } else {
+            self.gateway_outputs[index] = obligation;
         }
     }
-    pub(super) fn unpin_local_output(&mut self, flow: Option<FlowId>, address: Option<IpAddr>) {
-        if let Some(address) = address
-            && !self.local_flow_accounts_output(flow)
-            && let Some(local) = &mut self.local_peers
-        {
-            decrement(&mut local.view.lock().outputs, address.to_canonical());
-            self.release_unused_local_peer(address);
+    pub(super) fn unpin_gateway_output(
+        &mut self,
+        index: usize,
+        flow: Option<FlowId>,
+        address: Option<IpAddr>,
+    ) {
+        if let Some(local) = &self.local_peers {
+            if let Some(address) = address
+                && !self.local_flow_accounts_output(flow)
+            {
+                let mut view = local.view.lock();
+                decrement(&mut view.outputs, address.to_canonical());
+                view.gateway_outputs[index] = None;
+                drop(view);
+                self.release_unused_local_peer(address);
+            }
+        } else {
+            self.gateway_outputs[index] = None;
         }
     }
     fn release_unused_local_peer(&mut self, address: IpAddr) {
@@ -2987,17 +3041,19 @@ impl Inner {
             return;
         }
         local.pending_scratch.clear();
-        if let Some(stack) = &self.stack {
-            stack.visit_pending_sources(|address| {
-                local.pending_scratch.insert(address.to_canonical());
-                #[cfg(test)]
-                {
-                    local.pending_visits += 1;
-                }
-            });
-        }
         {
             let mut retained = local.view.lock();
+            retained.pending_flows.clear();
+            if let Some(stack) = &self.stack {
+                for q in stack.pending_packet_obligations() {
+                    local.pending_scratch.insert(q.source.to_canonical());
+                    retained.pending_flows.push(q);
+                    #[cfg(test)]
+                    {
+                        local.pending_visits += 1;
+                    }
+                }
+            }
             local.pending_published = !local.pending_scratch.is_empty();
             std::mem::swap(&mut retained.pending, &mut local.pending_scratch);
         }

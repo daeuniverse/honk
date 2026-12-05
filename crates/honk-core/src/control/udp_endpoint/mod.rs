@@ -1181,8 +1181,8 @@ impl UdpEndpointPool {
             .contains_key(&EndpointKey::new(scope, client, dst, packet_lineage))
     }
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-    pub(in crate::control) fn retains_host_udp(
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::control) fn retains_udp_flow(
         &self,
         scope: ScopeId,
         client: SocketAddr,
@@ -1195,6 +1195,7 @@ impl UdpEndpointPool {
                 .any(|owner| owner.delivering_foreign_reply(scope, client, destination))
     }
 
+    #[cfg(test)]
     pub(in crate::control) fn retains_source(
         &self,
         scope: ScopeId,

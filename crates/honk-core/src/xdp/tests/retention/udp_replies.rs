@@ -133,7 +133,9 @@ async fn close_during_generated_publication_preserves_only_the_real_prefix() {
     let sent = send.await;
     assert_eq!((sent.accepted, sent.bytes), (1, 5));
     assert_eq!(sent.error.unwrap().kind(), io::ErrorKind::ConnectionAborted);
+    assert!(scope.retains_gateway_work(client, remote, wire::PROTO_UDP));
     assert!(realm.driver.complete_local(&mut receipt.unwrap()));
+    assert!(!scope.retains_gateway_work(client, remote, wire::PROTO_UDP));
     drop(sender);
     close(scope, owner, realm).await;
 }
