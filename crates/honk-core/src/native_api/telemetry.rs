@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    io::Read,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -14,7 +15,6 @@ use axum::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, timestamp,
@@ -404,13 +404,10 @@ impl MemoryReading {
     }
 }
 
-async fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<String> {
-    let file = tokio::fs::File::open(path).await.ok()?;
+fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
-    file.take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .ok()?;
+    file.take((limit + 1) as u64).read_to_end(&mut bytes).ok()?;
     if bytes.len() > limit {
         return None;
     }
@@ -504,31 +501,28 @@ fn cgroup_events(contents: &str) -> [Option<u64>; 3] {
 }
 
 /// `service` only when honk is alone in a leaf cgroup, so the cgroup's memory is honk's own.
-async fn cgroup_scope(directory: &Path) -> &'static str {
-    let Ok(file) = tokio::fs::File::open(directory.join("cgroup.procs")).await else {
+fn cgroup_scope(directory: &Path) -> &'static str {
+    let Ok(file) = std::fs::File::open(directory.join("cgroup.procs")) else {
         return "unknown";
     };
     // A lone PID line fits in 16 bytes; a longer file already lists another process.
     let mut head = Vec::new();
-    if file.take(16).read_to_end(&mut head).await.is_err() || head.is_empty() {
+    if file.take(16).read_to_end(&mut head).is_err() || head.is_empty() {
         return "unknown";
     }
     if head != format!("{}\n", std::process::id()).into_bytes() {
         return "shared";
     }
-    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return "unknown";
     };
-    loop {
-        match entries.next_entry().await {
-            Ok(Some(entry)) if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) => {
-                return "shared";
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return "service",
-            Err(_) => return "unknown",
+    for entry in entries {
+        let Ok(entry) = entry else { return "unknown" };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return "shared";
         }
     }
+    "service"
 }
 
 /// The object an fdinfo describes, as (kind, kernel id), and the memlock it is charged.
@@ -571,19 +565,24 @@ fn ebpf_bytes(proc_self: &Path) -> Option<u64> {
 }
 
 async fn read_memory(proc_self: &Path) -> MemoryReading {
-    let fds = proc_self.to_path_buf();
-    let (status, membership, mounts, ebpf) = tokio::join!(
-        bounded_read(proc_self.join("status"), 64 * 1024),
-        bounded_read(proc_self.join("cgroup"), 64 * 1024),
-        bounded_read(proc_self.join("mountinfo"), 256 * 1024),
-        tokio::task::spawn_blocking(
-            move || ebpf_bytes(&fds).map(|bytes| (bytes, SystemTime::now()))
-        ),
-    );
+    let proc_self = proc_self.to_path_buf();
+    match tokio::task::spawn_blocking(move || read_memory_sync(&proc_self)).await {
+        Ok(reading) => reading,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => MemoryReading::default(),
+    }
+}
+
+fn read_memory_sync(proc_self: &Path) -> MemoryReading {
+    let rss = bounded_read(proc_self.join("status"), 64 * 1024)
+        .as_deref()
+        .and_then(rss);
+    let membership = bounded_read(proc_self.join("cgroup"), 64 * 1024);
+    let mounts = bounded_read(proc_self.join("mountinfo"), 256 * 1024);
     let mut reading = MemoryReading {
-        rss: status.as_deref().and_then(rss),
+        rss,
         cgroup: None,
-        ebpf: ebpf.ok().flatten(),
+        ebpf: ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now())),
     };
     let Some(directory) = membership
         .as_deref()
@@ -592,12 +591,10 @@ async fn read_memory(proc_self: &Path) -> MemoryReading {
     else {
         return reading;
     };
-    let (current, limit, events, scope) = tokio::join!(
-        bounded_read(directory.join("memory.current"), 128),
-        bounded_read(directory.join("memory.max"), 128),
-        bounded_read(directory.join("memory.events"), 16 * 1024),
-        cgroup_scope(&directory),
-    );
+    let current = bounded_read(directory.join("memory.current"), 128);
+    let limit = bounded_read(directory.join("memory.max"), 128);
+    let events = bounded_read(directory.join("memory.events"), 16 * 1024);
+    let scope = cgroup_scope(&directory);
     let current = current.as_deref().and_then(unsigned);
     let limit_value = limit.as_deref().and_then(unsigned);
     let limit_readable =

@@ -294,11 +294,9 @@ fn cgroup_resolution_obeys_mount_roots_and_escaped_paths() {
     );
 }
 
-#[tokio::test]
-async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
-    let fixture = tempfile::tempdir().unwrap();
-    let proc_self = fixture.path().join("proc");
-    let cgroup_root = fixture.path().join("cgroup mount");
+fn memory_fixture(root: &Path) -> (PathBuf, PathBuf) {
+    let proc_self = root.join("proc");
+    let cgroup_root = root.join("cgroup mount");
     let cgroup = cgroup_root.join("worker");
     std::fs::create_dir(&proc_self).unwrap();
     std::fs::create_dir_all(&cgroup).unwrap();
@@ -324,6 +322,65 @@ async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
         format!("{}\n", std::process::id()),
     )
     .unwrap();
+    (proc_self, cgroup)
+}
+
+#[test]
+fn one_blocking_job_per_memory_read() {
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let (proc_self, cgroup) = memory_fixture(fixture.path());
+    std::fs::write(cgroup.join("memory.max"), "17179869184\n").unwrap();
+    std::fs::create_dir(proc_self.join("fd")).unwrap();
+    std::fs::create_dir(proc_self.join("fdinfo")).unwrap();
+    std::os::unix::fs::symlink("anon_inode:bpf-map", proc_self.join("fd/3")).unwrap();
+    std::fs::write(
+        proc_self.join("fdinfo/3"),
+        "map_type: 1\nmap_id: 17\nmemlock: 4096\n",
+    )
+    .unwrap();
+
+    let workers = Arc::new(AtomicUsize::new(0));
+    let requested = Arc::clone(&workers);
+    let gate = Arc::new(Mutex::new(()));
+    let start_gate = Arc::clone(&gate);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .thread_name_fn(move || {
+            requested.fetch_add(1, Ordering::Relaxed);
+            "memory-test".into()
+        })
+        .on_thread_start(move || drop(start_gate.lock()))
+        .build()
+        .unwrap();
+    let reading = runtime.block_on(async {
+        let mut read = std::pin::pin!(read_memory(&proc_self));
+        let count = {
+            // No worker can finish and be reused during this poll.
+            let _hold = gate.lock();
+            assert!(read.as_mut().now_or_never().is_none());
+            workers.load(Ordering::Relaxed)
+        };
+        assert_eq!(count, 1, "blocking workers requested by one memory read");
+        read.await
+    });
+    assert_eq!(reading.rss, Some(4097 * 1024));
+    let group = reading.cgroup.unwrap();
+    assert_eq!(group.scope, "service");
+    assert_eq!(group.current, Some(8589934593));
+    assert_eq!(group.limit, Some(17179869184));
+    assert!(group.limit_readable);
+    assert_eq!(group.events, [Some(2), Some(3), Some(4)]);
+    assert_eq!(reading.ebpf.map(|(bytes, _)| bytes), Some(4096));
+}
+
+#[tokio::test]
+async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (proc_self, cgroup) = memory_fixture(fixture.path());
     let reading = read_memory(&proc_self).await;
     assert_eq!(reading.rss, Some(4097 * 1024));
     let group = reading.cgroup.as_ref().unwrap();
@@ -343,6 +400,11 @@ async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
             "cgroup.events.oom_kill"
         ]
     );
+    assert_eq!(
+        bounded_read(cgroup.join("memory.max"), 4).as_deref(),
+        Some("max\n")
+    );
+    assert!(bounded_read(cgroup.join("memory.max"), 3).is_none());
     std::fs::write(cgroup.join("memory.max"), "17179869184\n").unwrap();
     assert_eq!(
         read_memory(&proc_self).await.cgroup.unwrap().limit,
@@ -362,13 +424,9 @@ async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
     )
     .unwrap();
     assert_eq!(read_memory(&proc_self).await.rss, None);
-    assert!(bounded_read(proc_self.join("missing"), 128).await.is_none());
+    assert!(bounded_read(proc_self.join("missing"), 128).is_none());
     std::fs::write(cgroup.join("memory.current"), [0xff, 0xfe]).unwrap();
-    assert!(
-        bounded_read(cgroup.join("memory.current"), 128)
-            .await
-            .is_none()
-    );
+    assert!(bounded_read(cgroup.join("memory.current"), 128).is_none());
 }
 
 #[tokio::test]
@@ -383,28 +441,28 @@ async fn sampler_observes_linux_process_without_enabling_history() {
     assert!(samples.memory.is_none());
 }
 
-#[tokio::test]
-async fn cgroup_scope_distinguishes_service_shared_and_unreadable() {
+#[test]
+fn cgroup_scope_distinguishes_service_shared_and_unreadable() {
     let fixture = tempfile::tempdir().unwrap();
     let group = fixture.path();
     let own = format!("{}\n", std::process::id());
-    assert_eq!(cgroup_scope(group).await, "unknown");
+    assert_eq!(cgroup_scope(group), "unknown");
     std::fs::write(group.join("cgroup.procs"), "").unwrap();
-    assert_eq!(cgroup_scope(group).await, "unknown");
+    assert_eq!(cgroup_scope(group), "unknown");
     std::fs::write(group.join("cgroup.procs"), &own).unwrap();
     std::fs::write(group.join("memory.current"), "1\n").unwrap();
-    assert_eq!(cgroup_scope(group).await, "service");
+    assert_eq!(cgroup_scope(group), "service");
     std::fs::create_dir(group.join("child")).unwrap();
-    assert_eq!(cgroup_scope(group).await, "shared");
+    assert_eq!(cgroup_scope(group), "shared");
     std::fs::remove_dir(group.join("child")).unwrap();
     std::fs::write(group.join("cgroup.procs"), format!("1\n{own}")).unwrap();
-    assert_eq!(cgroup_scope(group).await, "shared");
+    assert_eq!(cgroup_scope(group), "shared");
     std::fs::write(
         group.join("cgroup.procs"),
         format!("{own}{}\n", "9".repeat(4096)),
     )
     .unwrap();
-    assert_eq!(cgroup_scope(group).await, "shared");
+    assert_eq!(cgroup_scope(group), "shared");
 }
 
 #[tokio::test]
@@ -463,6 +521,7 @@ async fn ebpf_bytes_sum_memlock_of_own_bpf_fds_only() {
     }
     assert_eq!(ebpf_bytes(proc_self), Some(4096 + 8192 + 16384));
     let reading = read_memory(proc_self).await;
+    assert!(reading.cgroup.is_none());
     assert_eq!(reading.ebpf.map(|(bytes, _)| bytes), Some(28672));
     assert!(
         reading
