@@ -3,10 +3,8 @@ use super::*;
 use honk_ebpf_common::xdp::CaptureAuthority;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 
 mod gateway;
-mod host;
 
 #[test]
 fn forward_jump_overflow_returns_error() {

@@ -1661,6 +1661,28 @@ jobs:
               signals.push({kind: "docs_language_mismatch", detail});
             }
 
+            const entryPath = /^crates\/honk-(?:config|netstack)\/tests\/[^/]+(?:\.rs|\/main\.rs)$/;
+            const isolated = new Set([
+              "crates/honk-config/tests/logging.rs", "crates/honk-config/tests/conformance.rs",
+              "crates/honk-config/tests/fuzz_replay.rs", "crates/honk-netstack/tests/alloc_free.rs",
+              "crates/honk-netstack/tests/idle_footprint.rs", "crates/honk-netstack/tests/fuzz_replay.rs",
+            ]);
+            const notePaths = (kind, label, matches) => {
+              if (!matches.length) return;
+              const shown = matches.slice(0, 5).map(path => {
+                const text = encodeURI(path);
+                return `\`${text.length > 240 ? text.slice(0, 239) + "…" : text}\``;
+              });
+              const detail = `${label} (${matches.length}): ${shown.join(", ")}${shown.length < matches.length ? ", …" : ""}.`;
+              notes.push(detail);
+              signals.push({kind, detail});
+            };
+            notePaths("integration_entry_path_added", "Integration test entry paths added",
+              files.filter(f => f.status === "added" && entryPath.test(f.filename)).map(f => f.filename));
+            notePaths("isolated_entry_path_removed", "Isolated test entry paths removed or renamed",
+              files.map(f => f.status === "removed" ? f.filename : f.status === "renamed" ? f.previous_filename : null)
+                .filter(path => isolated.has(path)));
+
             const additions = files.reduce((s, f) => s + f.additions, 0);
             const deletions = files.reduce((s, f) => s + f.deletions, 0);
             const lines = [

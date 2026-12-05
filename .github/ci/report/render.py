@@ -44,6 +44,8 @@ SIGNAL_KINDS = {
     "workflow_changed",
     "rules_not_updated",
     "docs_language_mismatch",
+    "integration_entry_path_added",
+    "isolated_entry_path_removed",
 }
 
 SELECTION_JOBS = {
@@ -680,6 +682,8 @@ def review_notes(reports: dict[str, Any]) -> list[str]:
         "workflow_changed": "workflow files changed",
         "rules_not_updated": "code changed without AGENTS.md or .agents/rules/",
         "docs_language_mismatch": "documentation language pair is incomplete",
+        "integration_entry_path_added": "integration test entry path added",
+        "isolated_entry_path_removed": "isolated test entry path removed",
     }
     lines: list[str] = []
     for report in reports.values():

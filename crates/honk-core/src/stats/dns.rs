@@ -40,8 +40,6 @@ struct DnsStats {
     cache_hit: AtomicU64,
     cache_miss: AtomicU64,
     cache_stale: AtomicU64,
-    singleflight_key_saturation: AtomicU64,
-    singleflight_waiter_saturation: AtomicU64,
     singleflight_cancel: AtomicU64,
     singleflight_retry: AtomicU64,
     singleflight_rejected: AtomicU64,
@@ -117,10 +115,6 @@ impl DnsStats {
             cache_hit: self.cache_hit.load(Ordering::Relaxed),
             cache_miss: self.cache_miss.load(Ordering::Relaxed),
             cache_stale: self.cache_stale.load(Ordering::Relaxed),
-            singleflight_key_saturation: self.singleflight_key_saturation.load(Ordering::Relaxed),
-            singleflight_waiter_saturation: self
-                .singleflight_waiter_saturation
-                .load(Ordering::Relaxed),
             singleflight_cancel: self.singleflight_cancel.load(Ordering::Relaxed),
             singleflight_retry: self.singleflight_retry.load(Ordering::Relaxed),
             singleflight_rejected: self.singleflight_rejected.load(Ordering::Relaxed),

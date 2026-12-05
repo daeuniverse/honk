@@ -10,8 +10,6 @@ pub(crate) struct DnsStatsSnapshot {
     pub(crate) cache_hit: u64,
     pub(crate) cache_miss: u64,
     pub(crate) cache_stale: u64,
-    pub(crate) singleflight_key_saturation: u64,
-    pub(crate) singleflight_waiter_saturation: u64,
     pub(crate) singleflight_cancel: u64,
     pub(crate) singleflight_retry: u64,
     pub(crate) singleflight_rejected: u64,
@@ -45,12 +43,6 @@ impl DnsStatsSnapshot {
             cache_hit: self.cache_hit.saturating_sub(earlier.cache_hit),
             cache_miss: self.cache_miss.saturating_sub(earlier.cache_miss),
             cache_stale: self.cache_stale.saturating_sub(earlier.cache_stale),
-            singleflight_key_saturation: self
-                .singleflight_key_saturation
-                .saturating_sub(earlier.singleflight_key_saturation),
-            singleflight_waiter_saturation: self
-                .singleflight_waiter_saturation
-                .saturating_sub(earlier.singleflight_waiter_saturation),
             singleflight_cancel: self
                 .singleflight_cancel
                 .saturating_sub(earlier.singleflight_cancel),
