@@ -2,14 +2,12 @@
 //! with and without loss: the TX and RX offload paths against each other (and the stack's own
 //! recovery against holes inside super-packets).
 
-mod offload_common;
-
 use std::time::{Duration, Instant};
 
+use crate::offload_common::*;
 use honk_netstack::{
     AcceptOpts, FlowId, ReceiveOptions, Rx, Stack, StreamError, TcpState, TxCaps, TxCsum,
 };
-use offload_common::*;
 
 struct Pair {
     server: Stack,

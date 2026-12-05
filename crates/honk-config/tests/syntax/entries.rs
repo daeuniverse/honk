@@ -25,7 +25,7 @@ mod subscription_syntax {
     #[test]
     fn quoted_subscription_tag_and_user_agent_keep_exact_bytes() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-sub-quoted-spaced-hash.dae"
+            "../fixtures/parser/subscriptions/ctl-sub-quoted-spaced-hash.dae"
         ));
         assert_eq!(config.subscriptions.len(), 1);
         let subscription = &config.subscriptions[0];
@@ -38,7 +38,7 @@ mod subscription_syntax {
     #[test]
     fn quoted_embedded_tag_is_split_with_one_compatibility_warning() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/cls-sub-quoted-tag-inside.dae"
+            "../fixtures/parser/subscriptions/cls-sub-quoted-tag-inside.dae"
         ));
         assert_eq!(config.subscriptions.len(), 1);
         assert_eq!(config.subscriptions[0].name, "paid");
@@ -92,7 +92,7 @@ mod subscription_syntax {
 
     #[test]
     fn glued_user_agent_hash_comments_retain_entries_and_warn_at_hash() {
-        let input = include_str!("fixtures/parser/subscriptions/cls-sub-ua-glued-hash.dae");
+        let input = include_str!("../fixtures/parser/subscriptions/cls-sub-ua-glued-hash.dae");
         let (config, diagnostics) = parse(input);
         assert_eq!(
             config
@@ -123,7 +123,7 @@ mod subscription_syntax {
 
     #[test]
     fn incomplete_user_agent_hash_head_skips_entry_with_a_precise_diagnostic() {
-        let input = include_str!("fixtures/parser/subscriptions/cls-sub-ua-with-hash.dae");
+        let input = include_str!("../fixtures/parser/subscriptions/cls-sub-ua-with-hash.dae");
         let (config, diagnostics) = parse(input);
         assert!(config.subscriptions.is_empty());
         assert_eq!(diagnostics.len(), 1);
@@ -142,7 +142,7 @@ mod subscription_syntax {
     fn spaced_entry_tags_are_documented_admitted_and_normalized_for_nodes_and_subscriptions() {
         // Whitespace around an entry tag colon is admitted and normalized.
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-node-spaced-tag.dae"
+            "../fixtures/parser/subscriptions/ctl-node-spaced-tag.dae"
         ));
         assert_eq!(
             config
@@ -155,7 +155,7 @@ mod subscription_syntax {
         assert_eq!(count_code(&diagnostics, "entry-tag-normalized"), 1);
 
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-sub-spaced-tag.dae"
+            "../fixtures/parser/subscriptions/ctl-sub-spaced-tag.dae"
         ));
         assert_eq!(
             config
@@ -171,7 +171,7 @@ mod subscription_syntax {
     #[test]
     fn subscription_blocks_preserve_values_and_duration_conversion() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/equiv-subscription-block-nested-close.dae"
+            "../fixtures/parser/subscriptions/equiv-subscription-block-nested-close.dae"
         ));
         assert_eq!(config.subscriptions.len(), 2);
         assert_eq!(config.subscriptions[0].name, "detailed");
@@ -194,14 +194,14 @@ mod subscription_syntax {
     #[test]
     fn nested_wrappers_traverse_entries_and_warn_once_per_wrapper() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-node-nested-wrapper.dae"
+            "../fixtures/parser/subscriptions/ctl-node-nested-wrapper.dae"
         ));
         assert_eq!(config.nodes.len(), 1);
         assert_eq!(config.nodes[0].name, "a");
         assert_eq!(count_code(&diagnostics, "legacy-wrapper"), 1);
 
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-subscription-nested-wrapper.dae"
+            "../fixtures/parser/subscriptions/ctl-subscription-nested-wrapper.dae"
         ));
         assert_eq!(config.subscriptions.len(), 1);
         assert_eq!(config.subscriptions[0].name, "a");
@@ -211,7 +211,7 @@ mod subscription_syntax {
     #[test]
     fn tagless_subscription_names_and_quoted_ua_are_derived_without_boundary_errors() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/cls-sub-tagless-ua.dae"
+            "../fixtures/parser/subscriptions/cls-sub-tagless-ua.dae"
         ));
         assert_eq!(config.subscriptions[0].name, "example.org");
         assert_eq!(config.subscriptions[0].url, "https://example.org/sub");
@@ -222,7 +222,7 @@ mod subscription_syntax {
         assert_eq!(count_code(&diagnostics, "legacy-ua-boundary"), 0);
 
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/cls-sub-tagless-quoted.dae"
+            "../fixtures/parser/subscriptions/cls-sub-tagless-quoted.dae"
         ));
         assert_eq!(config.subscriptions[0].name, "example.org");
         assert_eq!(config.subscriptions[0].url, "https://example.org/sub");
@@ -232,7 +232,7 @@ mod subscription_syntax {
     #[test]
     fn glued_hash_after_a_quoted_node_link_retains_both_nodes_and_warns_once() {
         let input =
-            include_str!("fixtures/parser/subscriptions/ctl-node-glued-hash-after-quote.dae");
+            include_str!("../fixtures/parser/subscriptions/ctl-node-glued-hash-after-quote.dae");
         let (config, diagnostics) = parse(input);
         assert_eq!(config.nodes.len(), 2);
         assert_eq!(config.nodes[0].name, "hk1");
@@ -264,7 +264,7 @@ mod subscription_syntax {
 
     #[test]
     fn k22_a_retains_commented_subscription_and_preserves_structural_order() {
-        let input = include_str!("fixtures/cursor/k22-a.dae");
+        let input = include_str!("../fixtures/cursor/k22-a.dae");
         let (config, diagnostics) = parse(input);
         assert_eq!(
             config
@@ -297,7 +297,7 @@ mod subscription_syntax {
 
     #[test]
     fn bare_subscription_uri_hash_tail_remains_data() {
-        let (config, diagnostics) = parse(include_str!("fixtures/cursor/k22-b.dae"));
+        let (config, diagnostics) = parse(include_str!("../fixtures/cursor/k22-b.dae"));
         assert_eq!(config.subscriptions.len(), 1);
         assert_eq!(
             config.subscriptions[0].url,
@@ -328,7 +328,7 @@ mod subscription_syntax {
     #[test]
     fn subscription_wrappers_retain_inline_header_entries_in_order() {
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/parser/subscriptions/ctl-subscription-double-colon-header.dae"
+            "../fixtures/parser/subscriptions/ctl-subscription-double-colon-header.dae"
         ));
         assert_eq!(
             config

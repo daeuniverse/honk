@@ -157,15 +157,15 @@ fn test_node_serialization_bytes_match_flat_wire_goldens() {
     let node = serialization_golden_node();
     assert_eq!(
         serde_json::to_string_pretty(&node).unwrap().as_bytes(),
-        include_bytes!("fixtures/node_flat.json")
+        include_bytes!("../fixtures/node_flat.json")
     );
     assert_eq!(
         serde_yaml::to_string(&node).unwrap().as_bytes(),
-        include_bytes!("fixtures/node_flat.yaml")
+        include_bytes!("../fixtures/node_flat.yaml")
     );
     assert_eq!(
         toml::to_string_pretty(&node).unwrap().as_bytes(),
-        include_bytes!("fixtures/node_flat.toml")
+        include_bytes!("../fixtures/node_flat.toml")
     );
 }
 

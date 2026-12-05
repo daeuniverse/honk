@@ -1,16 +1,14 @@
 //! TSO/USO transmit: segmentation correctness against an independent kernel model, window,
 //! pacing and descriptor bookkeeping, retransmission, and "caps off means the old behaviour".
 
-mod offload_common;
-
 use std::time::{Duration, Instant};
 
+use crate::offload_common::*;
 use honk_netstack::wire::tcp::{self, ACK, FIN, PSH};
 use honk_netstack::wire::{self, PROTO_TCP, PROTO_UDP};
 use honk_netstack::{
     Config, GsoKind, Rx, Stack, StreamError, TcpState, Transmit, TxCaps, TxCsum, UdpError,
 };
-use offload_common::*;
 
 struct Bulk {
     received: Vec<u8>,

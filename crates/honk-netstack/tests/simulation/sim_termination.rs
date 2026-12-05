@@ -7,7 +7,7 @@
 //! return to zero once handles are closed and TIME_WAIT expires. The existing pool may retain one
 //! uncommitted spare chunk until the stack is dropped (4 KiB transparent, 16 KiB endpoint).
 
-pub mod sim;
+use crate::sim;
 
 use honk_netstack::{DropReason, MemoryBudget, Stack};
 use sim::app::{Plan, Role};

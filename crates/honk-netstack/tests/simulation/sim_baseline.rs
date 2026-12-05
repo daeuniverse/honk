@@ -1,4 +1,4 @@
-pub mod sim;
+use crate::sim;
 
 use sim::app::{Plan, fill_pattern, jain};
 use sim::engine::{Host, Outcome, PullBudget, epoch};

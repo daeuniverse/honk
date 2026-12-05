@@ -1,16 +1,14 @@
 //! Offload metadata on receive: checksum provenance (accepted only in transparent mode), TCP
 //! super-packets (integrity, ACK cadence, OOO/SACK, PAWS) and UDP USO super-packets.
 
-mod offload_common;
-
 use std::time::Instant;
 
+use crate::offload_common::*;
 use honk_netstack::wire;
 use honk_netstack::wire::tcp::{self, ACK, PSH};
 use honk_netstack::{
     Config, Csum, DropReason, GsoKind, GsoRx, ReceiveOptions, Rx, RxMeta, Stack, StreamError,
 };
-use offload_common::*;
 
 const MSS: usize = 1368;
 

@@ -1,14 +1,12 @@
 //! The per-mode chunk size with the v2 memory model intact: funded floors, admission, window
 //! commitment, idle flows holding nothing.
 
-mod offload_common;
-
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use crate::offload_common::*;
 use honk_netstack::wire::tcp::{ACK, SYN};
 use honk_netstack::{AcceptOpts, Config, DropReason, FlowId, Rx, Stack, StreamError, TcpState};
-use offload_common::*;
 
 fn client_n(i: usize) -> SocketAddr {
     format!(

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use honk_netstack::wire::{self, tcp};
 use honk_netstack::{Config, FlowId, Rx, Stack, TcpState, TcpStats};
 
+use super::packet::pattern;
+
 const MSS: u32 = 1000;
 const MS: Duration = Duration::from_millis(1);
 
@@ -18,10 +20,6 @@ fn config() -> Config {
 
 fn remote() -> SocketAddr {
     "198.51.100.2:443".parse().unwrap()
-}
-
-fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
 }
 
 struct Packet {

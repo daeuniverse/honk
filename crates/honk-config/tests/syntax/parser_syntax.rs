@@ -5,7 +5,7 @@ mod scalar_syntax {
     fn glued_hash_is_scalar_data_with_legacy_notice() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k01-glued-hash.dae"),
+            include_str!("../fixtures/parser/scalars/k01-glued-hash.dae"),
             &mut diagnostics,
         )
         .unwrap();
@@ -20,7 +20,7 @@ mod scalar_syntax {
     fn lists_unquote_items_and_retain_check_target_aggregate_compatibility() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k14-lists.dae"),
+            include_str!("../fixtures/parser/scalars/k14-lists.dae"),
             &mut diagnostics,
         )
         .unwrap();
@@ -50,7 +50,7 @@ mod scalar_syntax {
     fn native_api_lists_have_no_legacy_reading_to_warn_about() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k14-native-lists.dae"),
+            include_str!("../fixtures/parser/scalars/k14-native-lists.dae"),
             &mut diagnostics,
         )
         .unwrap();
@@ -79,7 +79,7 @@ mod scalar_syntax {
     fn scalar_remainder_does_not_enter_subscription_ua_logic() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k22-c-scalar.dae"),
+            include_str!("../fixtures/parser/scalars/k22-c-scalar.dae"),
             &mut diagnostics,
         )
         .unwrap();
@@ -97,7 +97,7 @@ mod scalar_syntax {
     fn bare_apostrophe_remains_literal_scalar_data() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k05-bare-apostrophe.dae"),
+            include_str!("../fixtures/parser/scalars/k05-bare-apostrophe.dae"),
             &mut diagnostics,
         )
         .unwrap();
@@ -109,7 +109,7 @@ mod scalar_syntax {
     fn token_head_unterminated_quote_fails_with_lexical_error() {
         let mut diagnostics = Vec::new();
         let error = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/k05-unterminated.dae"),
+            include_str!("../fixtures/parser/scalars/k05-unterminated.dae"),
             &mut diagnostics,
         )
         .unwrap_err();
@@ -126,7 +126,7 @@ mod scalar_syntax {
     fn shorthand_booleans_keep_false_and_mark_the_migration() {
         let mut diagnostics = Vec::new();
         let config = parse_dae_config_with_detailed_diagnostics(
-            include_str!("fixtures/parser/scalars/scalar-controls.dae"),
+            include_str!("../fixtures/parser/scalars/scalar-controls.dae"),
             &mut diagnostics,
         )
         .unwrap();

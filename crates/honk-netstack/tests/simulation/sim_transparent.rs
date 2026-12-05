@@ -1,6 +1,6 @@
 //! honk and smoltcp clients against a honk transparent terminator, end to end in virtual time.
 
-pub mod sim;
+use crate::sim;
 
 use sim::app::Plan;
 use sim::smol::{Family, SmolConfig};

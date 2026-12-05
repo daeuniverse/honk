@@ -1,4 +1,4 @@
-pub mod sim;
+use crate::sim;
 #[path = "sim_honk/sink.rs"]
 mod sink;
 

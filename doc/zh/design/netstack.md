@@ -436,11 +436,11 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 
 ## 验证
 
-- 单元测试位于 `honk-netstack/src/` 各模块旁。`tests/tcp_receive.rs`、`tcp_send.rs`、`tcp_recovery.rs` 是确定性报文脚本：只通过公开 API 驱动脚本化对端，并精确比对输出段。
-- `tests/sim/` 是确定性链路模拟器（种子化的延迟、iid 与 Gilbert-Elliott 丢包、乱序、重复、限速和 drop-tail 队列），连接 honk↔honk 或 honk↔固定版本 smoltcp 0.14.0。`sim_honk.rs` 检查 1% 丢包、IPv6 与多流下字节恰好一次按序交付并完成，每次只拉 1 个包与不限量拉取交付相同的流，撤销由链路乱序引起的伪恢复，以及修复既无 SACK 也无重组的对端；`sim_baseline.rs` 刻画 smoltcp，并测试模拟器本身（包括拉取预算恢复）。debug 构建下计分板在每次修改后重算（计数、描述符顺序、游标和被记住的 SACK 区间），且每次调用后 `Tcb::check` 会把它与 `snd_una`/`snd_nxt` 对账。两个 `#[ignore]` 网格会打印对比表（`cargo test -p honk-netstack --test sim_honk -- --ignored --nocapture`）。
+- 单元测试位于 `honk-netstack/src/` 各模块旁。`tests/protocol/tcp_receive.rs`、`protocol/tcp_send.rs`、`protocol/tcp_recovery.rs` 是确定性报文脚本：只通过公开 API 驱动脚本化对端，并精确比对输出段。
+- `tests/sim/` 是确定性链路模拟器（种子化的延迟、iid 与 Gilbert-Elliott 丢包、乱序、重复、限速和 drop-tail 队列），连接 honk↔honk 或 honk↔固定版本 smoltcp 0.14.0。`simulation/sim_honk.rs` 检查 1% 丢包、IPv6 与多流下字节恰好一次按序交付并完成，每次只拉 1 个包与不限量拉取交付相同的流，撤销由链路乱序引起的伪恢复，以及修复既无 SACK 也无重组的对端；`simulation/sim_baseline.rs` 刻画 smoltcp，并测试模拟器本身（包括拉取预算恢复）。debug 构建下计分板在每次修改后重算（计数、描述符顺序、游标和被记住的 SACK 区间），且每次调用后 `Tcb::check` 会把它与 `snd_una`/`snd_nxt` 对账。两个 `#[ignore]` 网格会打印对比表（`cargo test -p honk-netstack --test simulation sim_honk:: -- --ignored --nocapture`）。
   Honk 适配器按 Stack 合并后的逐流就绪事件分派应用工作，并继续处理新入队的事件，包括共享内存释放后的写入唤醒。Smoltcp 与直接调用应用 driver 的检查保留全流轮询。
-- 透明模式：`tests/transparent_tcp.rs` 是报文脚本套件（接纳、延迟接纳及其 25 秒过期、重传 SYN、拒绝及其 ICMP code、半开与容量丢弃、MSS 限制、keepalive、主动对被动关闭、墓碑处的迟到 FIN、RFC 6191 重开、范围与排除、UDP 与分片）。`tests/sim_transparent.rs` 在虚拟时间里让 honk 和 smoltcp 客户端对接 honk 终结器（`tests/sim/honk_server.rs`），覆盖丢包、IPv6、多流以及延迟接纳期间的 SYN 重传。`tests/sim_termination.rs` 增加 honk 对 honk 的端到端用例：关闭顺序矩阵、墓碑处的迟到 FIN，以及在较小共享预算下的多流与 soak；透明模拟器测试断言所有流、墓碑、半开计数与内存计费最终归零。`benches/stack.rs` 的透明用例在 endpoint 用例旁报告逐包开销。
-- Offload：`tests/offload_rx.rs` 覆盖校验和来源、Endpoint 隔离、TCP GRO ACK 节奏/OOO/SACK/PAWS 与 UDP 分割；`offload_tx.rs` 对照独立内核模型检查 TSO/USO 分段与部分校验和、窗口/pacing/描述符边界、重传及普通输出等价性；`offload_memory.rs` 覆盖按模式的 chunk、保底、承诺与空闲释放；`offload_e2e.rs` 在有无丢包下连接 TX 与 RX 卸载路径。`benches/stack.rs` 有用于透明 TCP GRO/TSO 的 `OFFLOAD` 开关（默认 false）；吞吐单位仍统计被代表的线上段，而不是 super-packet。这些是进程内测试与微基准，不是设备或实验室证据。
+- 透明模式：`tests/protocol/transparent_tcp.rs` 是报文脚本套件（接纳、延迟接纳及其 25 秒过期、重传 SYN、拒绝及其 ICMP code、半开与容量丢弃、MSS 限制、keepalive、主动对被动关闭、墓碑处的迟到 FIN、RFC 6191 重开、范围与排除、UDP 与分片）。`tests/simulation/sim_transparent.rs` 在虚拟时间里让 honk 和 smoltcp 客户端对接 honk 终结器（`tests/sim/honk_server.rs`），覆盖丢包、IPv6、多流以及延迟接纳期间的 SYN 重传。`tests/simulation/sim_termination.rs` 增加 honk 对 honk 的端到端用例：关闭顺序矩阵、墓碑处的迟到 FIN，以及在较小共享预算下的多流与 soak；透明模拟器测试断言所有流、墓碑、半开计数与内存计费最终归零。`benches/stack.rs` 的透明用例在 endpoint 用例旁报告逐包开销。
+- Offload：`tests/offload/offload_rx.rs` 覆盖校验和来源、Endpoint 隔离、TCP GRO ACK 节奏/OOO/SACK/PAWS 与 UDP 分割；`offload/offload_tx.rs` 对照独立内核模型检查 TSO/USO 分段与部分校验和、窗口/pacing/描述符边界、重传及普通输出等价性；`offload/offload_memory.rs` 覆盖按模式的 chunk、保底、承诺与空闲释放；`offload/offload_e2e.rs` 在有无丢包下连接 TX 与 RX 卸载路径。`benches/stack.rs` 有用于透明 TCP GRO/TSO 的 `OFFLOAD` 开关（默认 false）；吞吐单位仍统计被代表的线上段，而不是 super-packet。这些是进程内测试与微基准，不是设备或实验室证据。
 - `honk-outbound/src/proxy/wireguard/tests/` 对独立的进程内 peer 运行 driver（回环 UDP 上的 boringtun `Tunn`，后面是 smoltcp 接口）。
 - `fuzz/` 有三个 libFuzzer 目标：`netstack_packet`（任意字节，可选修复长度和校验和，送入有七种状态流的栈的 `receive`）、`netstack_schedule`（按字节解码的操作序列：构造的对端段、应用调用、时间推进、拉取预算 0/1/N 和 ICMP）和 `netstack_transparent`（透明栈上的 SYN 与重传 SYN、立即与延迟接纳、拒绝、握手 ACK、数据、FIN/RST、keepalive、时间推进以及原始/UDP 包）。三者都来自 `honk-netstack` 的 `fuzz-checks` feature，也作为 `tests/fuzz_replay.rs` 在 stable 上回放已提交的种子和已保存的崩溃产物。断言：不 panic、输出有界且格式正确、每次操作后整栈重算（`Stack::check`）、定时器不会遗留已过期 deadline、全部关闭后归还所有池占用且所有流结束。`cargo bench -p honk-netstack --bench stack` 报告接收+ACK、批量发送、SACK 处理和透明用例的每包纳秒数。
 - 真实网络的实验室工具和结果只放在 `bench` 分支。截至目前 `main` 上没有 honk 臂的结果记录，所以本页没有任何吞吐、丢包恢复或 CPU 结论属于实测。
@@ -459,7 +459,7 @@ driver 位于 `honk-outbound/src/proxy/wireguard/`；规范在[出站设计](./o
 
 ## 设计验证（P1）
 
-`tests/sim_termination.rs` 有九个顶层用例：honk 对 honk 的关闭顺序矩阵（客户端先、服务端先、同时关闭，各含 IPv4/IPv6，共六种组合），smoltcp 客户端的同样六种组合，三条流各方向发送 2 MiB 并经过 1% 丢包 / 3% 乱序 / 0.5% 重复，两个半关闭方向，最终 ACK 丢失后经审计确认迟到 FIN 到达紧凑 TIME_WAIT 墓碑，400 条延迟接纳 1500 ms 的流，以及下列三个接纳/soak 用例。driver 逐字节比对，检查恰好一次按序交付，并核对回复是否来自已接受流的原始目的地址。
+`tests/simulation/sim_termination.rs` 有九个顶层用例：honk 对 honk 的关闭顺序矩阵（客户端先、服务端先、同时关闭，各含 IPv4/IPv6，共六种组合），smoltcp 客户端的同样六种组合，三条流各方向发送 2 MiB 并经过 1% 丢包 / 3% 乱序 / 0.5% 重复，两个半关闭方向，最终 ACK 丢失后经审计确认迟到 FIN 到达紧凑 TIME_WAIT 墓碑，400 条延迟接纳 1500 ms 的流，以及下列三个接纳/soak 用例。driver 逐字节比对，检查恰好一次按序交付，并核对回复是否来自已接受流的原始目的地址。
 
 下表是**当前透明默认 4 KiB** 在这些确定性模拟器配置中的已报告观察值（耗时是虚拟时间，不是真实网络性能或接纳保证）：
 

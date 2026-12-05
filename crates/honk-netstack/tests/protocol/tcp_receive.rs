@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 use honk_netstack::wire::tcp::{self, ACK, FIN, Header, Options, PSH, RST, SYN};
 use honk_netstack::{Config, FlowId, Ready, Rx, Stack, StreamError, TcpState};
 
+use super::packet::checksum;
+
 fn config(v6: bool) -> Config {
     let mut cfg = Config::new([0x57; 32]);
     if v6 {
@@ -33,18 +35,6 @@ fn u16_at(bytes: &[u8], at: usize) -> u16 {
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-
-// Independent of the production parser/checksummer: output must survive a real peer.
-fn checksum(bytes: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for pair in bytes.chunks(2) {
-        sum += u32::from(pair[0]) << 8 | u32::from(*pair.get(1).unwrap_or(&0));
-    }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[derive(Debug)]

@@ -199,14 +199,15 @@ mod routing_syntax {
 
     #[test]
     fn frozen_request_and_response_hash_suffixes_keep_projected_bytes() {
-        let (config, diagnostics) = parse(include_str!("fixtures/lexer/cls-dns-hash-in-quote.dae"));
+        let (config, diagnostics) =
+            parse(include_str!("../fixtures/lexer/cls-dns-hash-in-quote.dae"));
         assert!(diagnostics.is_empty());
         let rule = &config.dns.routing.request.rules[0];
         assert_suffix(&rule.conditions[0], "a # b");
         assert_eq!(rule.action, DnsRequestAction::AsIs);
 
         let (config, diagnostics) = parse(include_str!(
-            "fixtures/lexer/cls-dns-response-quoted-hash.dae"
+            "../fixtures/lexer/cls-dns-response-quoted-hash.dae"
         ));
         assert!(diagnostics.is_empty());
         let rule = &config.dns.routing.response.rules[0];
@@ -301,10 +302,10 @@ mod routing_syntax {
     #[test]
     fn dns_quote_shapes_match_lexical_recovery_contract() {
         for source in [
-            include_str!("fixtures/cursor/k05-c-argument-multiline.dae"),
-            include_str!("fixtures/cursor/k05-c-head-multiline.dae"),
-            include_str!("fixtures/cursor/k05-c-argument-multiline-response.dae"),
-            include_str!("fixtures/cursor/k05-c-head-multiline-response.dae"),
+            include_str!("../fixtures/cursor/k05-c-argument-multiline.dae"),
+            include_str!("../fixtures/cursor/k05-c-head-multiline.dae"),
+            include_str!("../fixtures/cursor/k05-c-argument-multiline-response.dae"),
+            include_str!("../fixtures/cursor/k05-c-head-multiline-response.dae"),
         ] {
             let (config, diagnostics) = parse(source);
             assert!(config.dns.routing.request.rules.is_empty());
@@ -337,10 +338,10 @@ mod routing_syntax {
         }
 
         for source in [
-            include_str!("fixtures/cursor/k05-c.dae"),
-            include_str!("fixtures/cursor/k05-c-head.dae"),
-            include_str!("fixtures/cursor/k05-c-response.dae"),
-            include_str!("fixtures/cursor/k05-c-head-response.dae"),
+            include_str!("../fixtures/cursor/k05-c.dae"),
+            include_str!("../fixtures/cursor/k05-c-head.dae"),
+            include_str!("../fixtures/cursor/k05-c-response.dae"),
+            include_str!("../fixtures/cursor/k05-c-head-response.dae"),
         ] {
             let mut diagnostics = Vec::new();
             let error =
