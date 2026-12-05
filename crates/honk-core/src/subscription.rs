@@ -1,17 +1,17 @@
 //! Subscription manager for fetching and parsing proxy subscription URLs.
 //!
 //! Downloaded bodies, persisted bodies and local tool inputs share format
-//! detection. Foreign JSON and client records normalize through the Clash node
-//! builder; URI lists use [`Node::from_share_link`] from honk-config.
+//! detection and indexed admission. Wire dialects decode directly into typed node drafts.
 
 use honk_config::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath, SettingSegment, Severity,
     finish_attempt, report_detailed_diagnostics,
 };
 use honk_config::error::{DetailedConfigError, ErrorCategory};
-use honk_config::node::Node;
+use honk_config::node::{DraftError, Node, NodeDraft, OutboundConfig};
+use honk_config::options::base64_decode_flexible;
 use honk_config::subscription::Subscription;
-use honk_config::types::SubscriptionType;
+use honk_config::types::{NodeProtocol, SubscriptionType};
 
 mod clash;
 mod json;
@@ -78,6 +78,111 @@ impl SubscriptionFormat {
 struct ParsedSubscription {
     nodes: Vec<Node>,
     format: SubscriptionFormat,
+}
+
+type FieldError = (Option<&'static str>, &'static str);
+
+fn physical_draft(name: String, server: String, port: u16, outbound: OutboundConfig) -> NodeDraft {
+    let address = format!("{server}:{port}");
+    let name = if name.trim().is_empty() {
+        format!("{}-{address}", outbound.protocol().as_str())
+    } else {
+        name
+    };
+    NodeDraft(Node {
+        name,
+        host: server,
+        address,
+        port,
+        outbound,
+        ..Node::default()
+    })
+}
+
+fn finish_import(
+    mut draft: NodeDraft,
+    subscription_id: Option<uuid::Uuid>,
+) -> Result<Node, FieldError> {
+    draft.0.subscription_id = subscription_id;
+    let wireguard = draft.0.wireguard().is_some();
+    draft.finish_with(
+        |node| {
+            if let Some(config) = node.wireguard() {
+                config.check().map_err(|(_, reason)| (None, reason))?;
+                return Ok(());
+            }
+            let (password, cipher) = match &node.outbound {
+                OutboundConfig::Shadowsocks(c) => (Some(&c.password), Some(&c.encryption)),
+                OutboundConfig::Trojan(c) => (Some(&c.password), None),
+                OutboundConfig::Juicity(c) => (Some(&c.password), None),
+                OutboundConfig::AnyTls(c) => (Some(&c.password), None),
+                _ => (None, None),
+            };
+            if [password, cipher]
+                .into_iter()
+                .flatten()
+                .any(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err((None, "required proxy credential is missing"));
+            }
+            Ok(())
+        },
+        |error| match error {
+            DraftError::Field(field, reason) => (Some(field), reason),
+            DraftError::Invalid(_) if wireguard => (None, "invalid WireGuard endpoint settings"),
+            DraftError::Invalid(_) => (None, "invalid imported node protocol settings"),
+        },
+    )
+}
+
+fn requires_tls(protocol: NodeProtocol) -> bool {
+    matches!(
+        protocol,
+        NodeProtocol::Trojan
+            | NodeProtocol::Hysteria2
+            | NodeProtocol::Tuic
+            | NodeProtocol::Juicity
+            | NodeProtocol::AnyTLS
+    )
+}
+
+// Decode every dialect claim before reporting admission failure. Multiple invalid settings
+// retain schema order, not whichever field happened to be consumed first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AdmissionField {
+    Plugin,
+    TlsSupport,
+    Udp,
+    MtuDiscovery,
+    Server,
+    Port,
+    MandatoryTls,
+    Credential,
+    Packet,
+    Network,
+    Reality,
+    Alpn,
+    Window,
+    Mtu,
+}
+
+#[derive(Default)]
+struct AdmissionError(Option<(AdmissionField, &'static str)>);
+
+impl AdmissionError {
+    fn reject(&mut self, field: AdmissionField, reason: &'static str) {
+        if self.0.is_none_or(|(first, _)| field < first) {
+            self.0 = Some((field, reason));
+        }
+    }
+
+    fn field<T>(&mut self, field: AdmissionField, parsed: Result<T, &'static str>) -> Option<T> {
+        parsed.map_err(|reason| self.reject(field, reason)).ok()
+    }
+
+    fn finish(self) -> Result<(), &'static str> {
+        self.0.map_or(Ok(()), |(_, reason)| Err(reason))
+    }
 }
 
 /// One source entry retained only until the common admission pass consumes it.
@@ -691,7 +796,7 @@ fn parse_subscription_content_attempt(
         sub.sub_type,
         SubscriptionType::Simple | SubscriptionType::Custom
     ) {
-        decode_base64_flexible(content).ok()
+        decode_subscription_body(content)
     } else {
         None
     };
@@ -924,8 +1029,7 @@ fn parse_uri_subscription(
     Ok(())
 }
 
-fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
-    use base64::Engine;
+fn decode_subscription_body(input: &str) -> Option<Vec<u8>> {
     use std::borrow::Cow;
 
     let input = input.trim();
@@ -934,7 +1038,7 @@ fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
             && !byte.is_ascii_whitespace()
             && !matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
     }) {
-        anyhow::bail!("invalid base64 subscription body");
+        return None;
     }
     let compact: Cow<'_, str> = if input.bytes().any(|byte| byte.is_ascii_whitespace()) {
         Cow::Owned(
@@ -946,17 +1050,7 @@ fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
     } else {
         Cow::Borrowed(input)
     };
-    for engine in [
-        &base64::engine::general_purpose::STANDARD,
-        &base64::engine::general_purpose::STANDARD_NO_PAD,
-        &base64::engine::general_purpose::URL_SAFE,
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-    ] {
-        if let Ok(data) = engine.decode(compact.as_bytes()) {
-            return Ok(data);
-        }
-    }
-    anyhow::bail!("invalid base64 subscription body")
+    base64_decode_flexible(&compact)
 }
 
 fn yaml_value<'a>(mapping: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Value> {
@@ -994,7 +1088,7 @@ fn emit_clash_proxies(
             Some(mapping) => IndexedOutcome::parsed(
                 ordinal,
                 "proxies",
-                clash::parse_clash_proxy(mapping, subscription_id, Some("h3")),
+                clash::parse_clash_proxy(mapping, subscription_id),
             ),
         };
         emit(outcome);

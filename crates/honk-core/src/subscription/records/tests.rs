@@ -647,8 +647,8 @@ fn record_vless_mode_is_rejected_before_disabled_value_cleanup() {
     )
     .unwrap();
     assert_eq!(
-        parse_record(&fields).unwrap_err(),
-        "VLESS vless_mode was removed"
+        parse_record(&fields).err(),
+        Some("VLESS vless_mode was removed")
     );
     let nodes = parse_records_subscription(
         r#"null=vless,null.example,443,00000000-0000-4000-8000-000000000061,vless_mode=

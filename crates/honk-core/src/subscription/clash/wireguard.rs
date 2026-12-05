@@ -1,5 +1,5 @@
 use honk_config::node::{
-    Node, OutboundConfig, WireGuardConfig, WireGuardKey, parse_wireguard_addresses,
+    NodeDraft, OutboundConfig, WireGuardConfig, WireGuardKey, parse_wireguard_addresses,
     parse_wireguard_allowed_ips, parse_wireguard_reserved,
 };
 use honk_config::options::vocab::{coalesce_equal, packet_network};
@@ -8,7 +8,7 @@ use serde_yaml::{Mapping, Value};
 use super::super::yaml_value;
 use super::fields;
 
-const ONE_PEER: &str =
+pub(in crate::subscription) const ONE_PEER: &str =
     "WireGuard supports exactly one peer; multi-peer configurations are unsupported";
 
 fn claim<T: PartialEq>(
@@ -26,7 +26,7 @@ fn claim<T: PartialEq>(
     )
 }
 
-fn key(value: &Value) -> Result<Option<WireGuardKey>, &'static str> {
+pub(in crate::subscription) fn key(value: &Value) -> Result<Option<WireGuardKey>, &'static str> {
     match value {
         Value::Null => Ok(None),
         Value::String(value) => value.parse().map(Some),
@@ -34,7 +34,7 @@ fn key(value: &Value) -> Result<Option<WireGuardKey>, &'static str> {
     }
 }
 
-fn list(value: &Value) -> Result<Option<String>, &'static str> {
+pub(in crate::subscription) fn list(value: &Value) -> Result<Option<String>, &'static str> {
     match value {
         Value::Null => Ok(None),
         Value::String(value) => Ok(Some(value.clone())),
@@ -51,7 +51,7 @@ fn list(value: &Value) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn reserved(value: &Value) -> Result<Option<[u8; 3]>, &'static str> {
+pub(in crate::subscription) fn reserved(value: &Value) -> Result<Option<[u8; 3]>, &'static str> {
     match value {
         Value::Null => Ok(None),
         Value::String(value) => parse_wireguard_reserved(value).map(Some),
@@ -71,10 +71,7 @@ fn reserved(value: &Value) -> Result<Option<[u8; 3]>, &'static str> {
     }
 }
 
-pub(super) fn parse(
-    mapping: &Mapping,
-    subscription_id: Option<uuid::Uuid>,
-) -> Result<Node, &'static str> {
+pub(super) fn parse(mapping: &Mapping) -> Result<NodeDraft, &'static str> {
     let peer = match yaml_value(mapping, "peers") {
         None | Some(Value::Null) => None,
         Some(Value::Sequence(peers)) if peers.len() == 1 => Some(
@@ -210,21 +207,18 @@ pub(super) fn parse(
         "WireGuard network conflicts with udp",
     )?;
     config.network = (udp == Some(false)).then(|| "tcp".into());
-    config.normalize();
-    config.check().map_err(|(_, message)| message)?;
-    let mut node = Node {
-        name: fields::optional_text_alias(mapping, &["name"])?
-            .unwrap_or_else(|| format!("wireguard-{server}:{port}")),
-        address: format!("{server}:{port}"),
-        host: server,
+    let name = fields::optional_text_alias(mapping, &["name"])
+        .or_else(|reason| {
+            // A bad display name must not hide a more specific peer configuration failure.
+            config.normalize();
+            config.check().map_err(|(_, why)| why)?;
+            Err(reason)
+        })?
+        .unwrap_or_default();
+    Ok(super::super::physical_draft(
+        name,
+        server,
         port,
-        outbound: OutboundConfig::WireGuard(config),
-        subscription_id,
-        ..Node::default()
-    };
-    node.normalize_wireguard();
-    node.validate()
-        .map_err(|_| "invalid WireGuard endpoint settings")?;
-    node.id = node.derive_id();
-    Ok(node)
+        OutboundConfig::WireGuard(config),
+    ))
 }

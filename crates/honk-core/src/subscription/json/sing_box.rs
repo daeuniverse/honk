@@ -1,19 +1,30 @@
-//! Normalize sing-box outbounds into the shared Clash-shaped vocabulary.
+//! Read sing-box source fields directly into the corresponding outbound variant.
 
-use honk_config::options::vocab::{optional_text, packet_network, stream_transport};
+use honk_config::node::{
+    NodeDraft, OutboundConfig, StreamTransportOptions, VlessMultiplex, VlessUdpEncoding,
+    WireGuardConfig, parse_wireguard_addresses, parse_wireguard_allowed_ips,
+};
+use honk_config::options::{
+    OptionReader,
+    vocab::{coalesce_equal, optional_flow, packet_network, stream_transport, vmess_cipher},
+};
 use honk_config::types::NodeProtocol;
 use serde_yaml::{Mapping, Value};
 
-use super::{
-    NodeResult, NormalizedEntry, move_credential_strings, move_strings, put, take_optional_string,
+use super::{EntryIssue, NodeResult, take_optional_credential, take_optional_string, take_text};
+use crate::subscription::clash::{
+    fields,
+    options::{h2_settings, vless_packet_options},
+    wireguard,
 };
+use crate::subscription::{AdmissionError, AdmissionField as At, physical_draft, requires_tls};
 
 pub(super) fn normalize(value: Value) -> NodeResult {
-    let Value::Mapping(mut source) = value else {
-        return Err("sing-box outbound must be an object");
+    let Value::Mapping(mut s) = value else {
+        return Err("sing-box outbound must be an object".into());
     };
-    let Some(Value::String(kind)) = source.remove("type") else {
-        return Err("sing-box outbound type is missing or invalid");
+    let Some(Value::String(kind)) = s.remove("type") else {
+        return Err("sing-box outbound type is missing or invalid".into());
     };
     let protocol = match kind.as_str() {
         "shadowsocks" | "ss" => NodeProtocol::SS,
@@ -27,63 +38,690 @@ pub(super) fn normalize(value: Value) -> NodeResult {
         "anytls" => NodeProtocol::AnyTLS,
         "wireguard" => NodeProtocol::WireGuard,
         "selector" | "urltest" | "direct" | "block" | "dns" => {
-            return Ok(NormalizedEntry::Profile(
-                "sing-box non-proxy profile outbound",
-            ));
+            return Err(EntryIssue::Profile("sing-box non-proxy profile outbound"));
         }
         _ => {
-            return Ok(NormalizedEntry::Unsupported(
+            return Err(EntryIssue::Unsupported(
                 "sing-box outbound type is unsupported",
             ));
         }
     };
-    if protocol == NodeProtocol::VLess && source.contains_key("vless_mode") {
-        return Err("VLESS vless_mode was removed");
+    if protocol == NodeProtocol::VLess && s.contains_key("vless_mode") {
+        return Err("VLESS vless_mode was removed".into());
     }
-    if source.remove("detour").is_some_and(|value| active(&value)) {
-        return Err("sing-box detour chaining is unsupported");
-    }
-
-    let mut proxy = Mapping::new();
-    put(&mut proxy, "type", Value::String(protocol.as_str().into()));
-    move_strings(
-        &mut source,
-        &mut proxy,
-        &[("tag", "name"), ("server", "server")],
-    )?;
-    let hopping_port = if protocol == NodeProtocol::Hysteria2 {
-        normalize_server_ports(&mut source, &mut proxy)?
+    reject_active_key(&mut s, "detour", "sing-box detour chaining is unsupported")?;
+    let name = take_text(&mut s, "tag")?.unwrap_or_default();
+    let server = take_text(&mut s, "server")?;
+    let ports = if protocol == NodeProtocol::Hysteria2 {
+        server_ports(&mut s)?
     } else {
         None
     };
-    match (source.remove("server_port"), hopping_port) {
-        (Some(port), _) if matches!(port.as_u64(), Some(1..=65535)) => {
-            put(&mut proxy, "port", port);
-        }
-        (Some(Value::Null) | None, Some(port)) => {
-            put(&mut proxy, "port", Value::Number(port.into()));
-        }
-        (Some(Value::Null) | None, None) => {}
-        _ => return Err("sing-box outbound port must be an integer"),
+    let port = match s.remove("server_port") {
+        None | Some(Value::Null) => ports.as_ref().map(|(p, _)| *p),
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0)
+                .ok_or("sing-box outbound port must be an integer")?,
+        ),
+    };
+    if protocol == NodeProtocol::WireGuard {
+        return wireguard_draft(s, name, server, port);
     }
-
-    match protocol {
-        NodeProtocol::SS => normalize_shadowsocks(source, proxy),
-        NodeProtocol::Socks5 => normalize_socks5(source, proxy),
-        NodeProtocol::VMess => normalize_vmess(source, proxy),
-        NodeProtocol::VLess => normalize_vless(source, proxy),
-        NodeProtocol::Trojan => normalize_trojan(source, proxy),
-        NodeProtocol::Hysteria2 => normalize_hysteria2(source, proxy),
-        NodeProtocol::Tuic => normalize_tuic(source, proxy),
-        NodeProtocol::Juicity => normalize_juicity(source, proxy),
-        NodeProtocol::AnyTLS => normalize_anytls(source, proxy),
-        NodeProtocol::WireGuard => normalize_wireguard(source, proxy),
-        NodeProtocol::Direct | NodeProtocol::Block | NodeProtocol::Chain => unreachable!(),
+    let mut errors = AdmissionError::default();
+    let mut out = OutboundConfig::from_protocol(protocol);
+    match &mut out {
+        OutboundConfig::Shadowsocks(c) => {
+            c.encryption = take_text(&mut s, "method")?;
+            let plugin = take_text(&mut s, "plugin")?;
+            let opts = take_text(&mut s, "plugin_opts")?;
+            c.password = take_optional_credential(&mut s, "password")?;
+            reject_packet_network(&mut s)?;
+            reject_enabled(
+                &mut s,
+                "udp_over_tcp",
+                "sing-box Shadowsocks UoT is unsupported",
+            )?;
+            reject_enabled(
+                &mut s,
+                "multiplex",
+                "sing-box Shadowsocks multiplex is unsupported",
+            )?;
+            if plugin.is_some() || opts.is_some() {
+                errors.reject(At::Plugin, "proxy plugins are unsupported");
+            }
+        }
+        OutboundConfig::Socks5(c) => {
+            if s.remove("version")
+                .is_some_and(|v| !matches!(&v,Value::String(s) if s=="5") && v.as_u64() != Some(5))
+            {
+                return Err("only SOCKS5 sing-box outbounds are supported".into());
+            }
+            c.username = take_optional_credential(&mut s, "username")?;
+            c.password = take_optional_credential(&mut s, "password")?;
+            reject_packet_network(&mut s)?;
+            reject_enabled(&mut s, "udp_over_tcp", "sing-box SOCKS UoT is unsupported")?;
+        }
+        OutboundConfig::Vmess(c) => {
+            c.uuid = take_optional_credential(&mut s, "uuid")?;
+            c.encryption = vmess_cipher(take_optional_string(&mut s, "security")?.as_deref())?
+                .map(str::to_owned);
+            if s.remove("alter_id")
+                .is_some_and(|v| !matches!(v, Value::Null) && v.as_u64() != Some(0))
+            {
+                return Err("legacy sing-box VMess alter IDs are unsupported".into());
+            }
+            for (key, why) in [
+                (
+                    "global_padding",
+                    "sing-box VMess global padding is unsupported",
+                ),
+                (
+                    "authenticated_length",
+                    "sing-box VMess authenticated length is unsupported",
+                ),
+                (
+                    "packet_encoding",
+                    "sing-box VMess packet encoding is unsupported",
+                ),
+            ] {
+                reject_active_key(&mut s, key, why)?;
+            }
+            c.network = (read_network(&mut s)? == Some(false)).then(|| "tcp".into());
+            reject_enabled(
+                &mut s,
+                "multiplex",
+                "sing-box VMess multiplex is unsupported",
+            )?;
+            reject_enabled(&mut s, "udp_over_tcp", "sing-box VMess UoT is unsupported")?;
+        }
+        OutboundConfig::Vless(c) => {
+            c.uuid = take_optional_credential(&mut s, "uuid")?;
+            let flow = take_text(&mut s, "flow")?;
+            c.flow = errors
+                .field(
+                    At::Credential,
+                    optional_flow(flow.as_deref()).map_err(|_| "VLESS flow is unsupported"),
+                )
+                .flatten()
+                .map(str::to_owned);
+            let udp = read_network(&mut s)?;
+            let encoding = s.remove("packet_encoding");
+            let mux = read_mux(&mut s)?;
+            let uot = read_uot(&mut s)?;
+            let encoding = match encoding {
+                None | Some(Value::Null) => Some(VlessUdpEncoding::Xudp),
+                Some(Value::String(v)) => Some(match v.as_str() {
+                    "" => VlessUdpEncoding::Native,
+                    "xudp" => VlessUdpEncoding::Xudp,
+                    _ => return Err("unsupported sing-box VLESS packet encoding".into()),
+                }),
+                Some(_) => return Err("sing-box VLESS packet encoding must be a string".into()),
+            };
+            let encoding = encoding.filter(|_| mux.is_none() && !uot);
+            let mux = mux.and_then(|setting| errors.field(At::Packet, setting));
+            if let Some((enc, mux, enabled)) = errors.field(
+                At::Packet,
+                vless_packet_options(udp, encoding, mux, None, uot),
+            ) {
+                c.udp_encoding = enc;
+                c.multiplex = mux;
+                c.network = (!enabled).then(|| "tcp".into());
+            }
+        }
+        OutboundConfig::Trojan(c) => {
+            c.password = take_optional_credential(&mut s, "password")?;
+            c.network = read_network(&mut s)?.map(|v| if v { "tcp,udp" } else { "tcp" }.into());
+            reject_enabled(
+                &mut s,
+                "multiplex",
+                "sing-box Trojan multiplex is unsupported",
+            )?;
+            reject_enabled(&mut s, "udp_over_tcp", "sing-box Trojan UoT is unsupported")?;
+        }
+        OutboundConfig::Hysteria2(c) => {
+            c.auth = take_optional_credential(&mut s, "password")?;
+            reject_packet_network(&mut s)?;
+            reject_active_key(
+                &mut s,
+                "realm",
+                "sing-box Hysteria2 realm routing is unsupported",
+            )?;
+            reject_active_key(
+                &mut s,
+                "hop_interval_max",
+                "sing-box randomized Hysteria2 hop intervals are unsupported",
+            )?;
+            c.up_mbps = s
+                .remove("up_mbps")
+                .filter(active)
+                .and_then(|v| errors.field(At::Window, fields::rate_mbps(&v)))
+                .flatten();
+            c.down_mbps = s
+                .remove("down_mbps")
+                .filter(active)
+                .and_then(|v| errors.field(At::Window, fields::rate_mbps(&v)))
+                .flatten();
+            c.port_hopping = ports
+                .and_then(|(_, list)| errors.field(At::Window, fields::checked_hopping_text(list)))
+                .flatten();
+            c.hop_interval = s
+                .remove("hop_interval")
+                .filter(|v| !matches!(v, Value::Null))
+                .and_then(|v| errors.field(At::Window, fields::duration_secs(&v)));
+            c.obfs = read_obfs(&mut s)?;
+        }
+        OutboundConfig::Tuic(c) => {
+            reject_active_key(&mut s, "token", "legacy TUIC tokens are unsupported")?;
+            c.uuid = take_optional_credential(&mut s, "uuid")?;
+            c.password = take_optional_credential(&mut s, "password")?;
+            if s.remove("udp_relay_mode")
+                .is_some_and(|v| !matches!(&v,Value::String(s) if matches!(s.as_str(),""|"native")))
+            {
+                return Err("unsupported sing-box TUIC UDP relay mode".into());
+            }
+            reject_active_key(
+                &mut s,
+                "udp_over_stream",
+                "forced sing-box TUIC UDP-over-stream is unsupported",
+            )?;
+            reject_packet_network(&mut s)?;
+            if let Some(cc) = take_optional_string(&mut s, "congestion_control")? {
+                if !matches!(cc.as_str(), "" | "cubic" | "new_reno" | "bbr") {
+                    return Err("unsupported sing-box TUIC congestion control".into());
+                }
+                c.congestion = (!cc.is_empty()).then_some(cc);
+            }
+        }
+        OutboundConfig::Juicity(c) => {
+            c.uuid = take_optional_credential(&mut s, "uuid")?;
+            c.password = take_optional_credential(&mut s, "password")?;
+            reject_packet_network(&mut s)?;
+        }
+        OutboundConfig::AnyTls(c) => {
+            c.password = take_optional_credential(&mut s, "password")?;
+            if let Some(v) = s.remove("network").filter(|v| !matches!(v, Value::Null)) {
+                let Value::String(v) = v else {
+                    return Err("sing-box packet network must be a string".into());
+                };
+                c.network = packet_network(&v)?.map(|_| v);
+            }
+            c.min_idle_session = s.remove("min_idle_session").filter(active).and_then(|v| {
+                errors.field(
+                    At::Credential,
+                    fields::u64_value(&v).and_then(|n| {
+                        usize::try_from(n).map_err(|_| "AnyTLS session count is too large")
+                    }),
+                )
+            });
+            c.idle_session_check_interval = s
+                .remove("idle_session_check_interval")
+                .filter(|v| !matches!(v, Value::Null))
+                .and_then(|v| errors.field(At::Credential, fields::duration_secs(&v)));
+            c.idle_session_timeout = s
+                .remove("idle_session_timeout")
+                .filter(|v| !matches!(v, Value::Null))
+                .and_then(|v| errors.field(At::Credential, fields::duration_secs(&v)));
+            reject_active_key(
+                &mut s,
+                "client_metadata",
+                "sing-box AnyTLS client metadata is unsupported",
+            )?;
+            reject_enabled(
+                &mut s,
+                "multiplex",
+                "sing-box AnyTLS multiplex settings are unsupported",
+            )?;
+        }
+        OutboundConfig::WireGuard(_)
+        | OutboundConfig::Direct
+        | OutboundConfig::Block
+        | OutboundConfig::Chain(_) => unreachable!(),
     }
-    .map(NormalizedEntry::Node)
+    if let Some(transport) = out.transport_mut() {
+        read_transport(&mut s, transport, &mut errors)?;
+    }
+    if protocol.capabilities().quic {
+        read_quic(&mut s, &mut out, &mut errors)?;
+    }
+    if protocol.capabilities().tls {
+        read_tls(&mut s, &mut out, &mut errors)?;
+    }
+    if server.is_none() {
+        errors.reject(At::Server, "proxy server is missing");
+    }
+    if port.is_none() {
+        errors.reject(At::Port, "proxy port is invalid");
+    }
+    errors.finish().map_err(EntryIssue::Admission)?;
+    Ok(physical_draft(
+        name,
+        server.expect("checked endpoint"),
+        port.expect("checked endpoint"),
+        out,
+    ))
 }
 
-fn normalize_wireguard(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
+fn read_network(s: &mut Mapping) -> Result<Option<bool>, &'static str> {
+    match s.remove("network") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(v)) => packet_network(&v),
+        Some(_) => Err("sing-box packet network must be a string"),
+    }
+}
+
+fn reject_packet_network(s: &mut Mapping) -> Result<(), &'static str> {
+    match s.remove("network") {
+        None => Ok(()),
+        Some(Value::String(v)) if v.is_empty() => Ok(()),
+        _ => Err("sing-box packet network restriction is unsupported for this protocol"),
+    }
+}
+
+fn read_mux(s: &mut Mapping) -> Result<Option<Result<VlessMultiplex, &'static str>>, &'static str> {
+    let Some(v) = s.remove("multiplex").filter(|v| !matches!(v, Value::Null)) else {
+        return Ok(None);
+    };
+    let Value::Mapping(mut opts) = v else {
+        return Err("sing-box VLESS multiplex settings must be an object");
+    };
+    if !take_bool(&mut opts, "enabled")?.unwrap_or(false) {
+        return Ok(None);
+    }
+    match opts.remove("protocol") {
+        None => {}
+        Some(Value::String(p)) if matches!(p.as_str(), "" | "h2mux") => {}
+        Some(Value::String(_)) => return Err("unsupported sing-box VLESS multiplex protocol"),
+        Some(_) => return Err("sing-box VLESS multiplex protocol must be a string"),
+    }
+    reject_unknown_active(
+        &opts,
+        &[
+            "padding",
+            "brutal",
+            "max_connections",
+            "min_streams",
+            "max_streams",
+        ],
+        "unsupported sing-box VLESS multiplex setting",
+    )?;
+    Ok(Some(h2_settings(&opts, Some("h2mux"))))
+}
+
+fn read_uot(s: &mut Mapping) -> Result<bool, &'static str> {
+    match s.remove("udp_over_tcp") {
+        None | Some(Value::Null | Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(Value::Mapping(mut opts)) => {
+            if !take_bool(&mut opts, "enabled")?.unwrap_or(false) {
+                return Ok(false);
+            }
+            if opts
+                .remove("version")
+                .is_some_and(|v| v.as_u64() != Some(2))
+            {
+                return Err("only sing-box UoT version 2 is supported");
+            }
+            reject_active_remainder(&opts, "unsupported sing-box VLESS UoT setting")?;
+            Ok(true)
+        }
+        Some(_) => Err("sing-box VLESS UoT settings must be boolean or an object"),
+    }
+}
+
+fn read_transport(
+    s: &mut Mapping,
+    stream: &mut StreamTransportOptions,
+    errors: &mut AdmissionError,
+) -> Result<(), &'static str> {
+    let Some(v) = s.remove("transport").filter(|v| !matches!(v, Value::Null)) else {
+        return Ok(());
+    };
+    let Value::Mapping(mut t) = v else {
+        return Err("sing-box transport settings must be an object");
+    };
+    let kind = match t.remove("type") {
+        Some(Value::String(v)) => v,
+        Some(_) => return Err("sing-box transport type must be a string"),
+        None if !t.values().any(active) => return Ok(()),
+        None => return Err("sing-box transport type is missing"),
+    };
+    match stream_transport(&kind)? {
+        "tcp" => {
+            reject_active_remainder(&t, "sing-box raw TCP transport has unsupported settings")?
+        }
+        "ws" => {
+            stream.ws_path = take_text(&mut t, "path")?;
+            if let Some(v) = t.remove("headers") {
+                let Value::Mapping(headers) = v else {
+                    return Err("sing-box WebSocket headers must be an object");
+                };
+                let mut saw_host = false;
+                for (key, value) in headers {
+                    let key =
+                        owned_text(key).ok_or("sing-box WebSocket header names must be strings")?;
+                    if key.eq_ignore_ascii_case("host") {
+                        if !value.is_string() {
+                            return Err("sing-box WebSocket Host header must be a string");
+                        }
+                        if saw_host {
+                            return Err("duplicate sing-box WebSocket Host headers");
+                        };
+                        saw_host = true;
+                        if let Value::String(host) = value {
+                            stream.ws_host = (!host.trim().is_empty()).then_some(host);
+                        }
+                    } else if !value.is_null() {
+                        if !value.is_string() {
+                            return Err("sing-box WebSocket header values must be strings");
+                        };
+                        if let Value::String(val) = value {
+                            stream.ws_headers.insert(key, val);
+                        } else {
+                            errors.reject(At::Network, "field must be a scalar");
+                        }
+                    }
+                }
+            }
+            reject_active_remainder(&t, "unsupported sing-box WebSocket settings")?;
+        }
+        "grpc" => {
+            stream.grpc_service =
+                Some(take_optional_string(&mut t, "service_name")?.unwrap_or_default());
+            reject_active_remainder(&t, "unsupported sing-box gRPC settings")?;
+        }
+        _ => unreachable!(),
+    }
+    if !kind.is_empty() {
+        stream.transport = kind;
+    }
+    Ok(())
+}
+
+fn owned_text(value: Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s),
+        v => v.as_str().map(str::to_owned),
+    }
+}
+
+fn read_tls(
+    s: &mut Mapping,
+    out: &mut OutboundConfig,
+    errors: &mut AdmissionError,
+) -> Result<(), &'static str> {
+    let proto = out.protocol();
+    let tls = out.tls_mut().expect("TLS-capable protocol");
+    let Some(raw) = s.remove("tls") else {
+        tls.enabled = false;
+        if requires_tls(proto) {
+            errors.reject(At::MandatoryTls, "this imported protocol requires TLS");
+        }
+        return Ok(());
+    };
+    let Value::Mapping(mut opts) = raw else {
+        return Err("sing-box TLS settings must be an object");
+    };
+    tls.enabled = take_bool(&mut opts, "enabled")?.unwrap_or(false);
+    tls.sni = take_text(&mut opts, "server_name")?;
+    tls.skip_cert_verify = take_bool(&mut opts, "insecure")?.unwrap_or(false);
+    let reality = opts.remove("reality");
+    let alpn = opts.remove("alpn");
+    if take_optional_string(&mut opts, "engine")?.is_some_and(|v| !matches!(v.as_str(), "" | "go"))
+    {
+        return Err("unsupported sing-box TLS engine");
+    }
+    // uTLS chooses a fingerprint, not peer authentication; honk chooses it process-wide.
+    opts.remove("utls");
+    if !tls.enabled
+        && (tls.sni.is_some()
+            || tls.skip_cert_verify
+            || reality.as_ref().is_some_and(active)
+            || alpn.as_ref().is_some_and(active))
+    {
+        return Err("disabled sing-box TLS has active TLS-only settings");
+    }
+    reject_active_remainder(&opts, "unsupported sing-box TLS settings")?;
+    if !tls.enabled && requires_tls(proto) {
+        errors.reject(At::MandatoryTls, "this imported protocol requires TLS");
+    }
+    if let Some(reality) = reality.filter(|v| !matches!(v, Value::Null)) {
+        let Value::Mapping(mut r) = reality else {
+            return Err("sing-box REALITY settings must be an object");
+        };
+        if take_bool(&mut r, "enabled")?.unwrap_or(false) {
+            tls.reality_public_key = Some(
+                take_text(&mut r, "public_key")?.ok_or("sing-box REALITY public key is missing")?,
+            );
+            tls.reality_short_id = take_optional_string(&mut r, "short_id")?;
+            reject_active_remainder(&r, "unsupported sing-box REALITY settings")?;
+            if !proto.capabilities().stream {
+                errors.reject(At::Reality, "REALITY is unsupported for this protocol");
+            }
+            if !tls.enabled {
+                errors.reject(At::Reality, "REALITY conflicts with tls=false");
+            }
+            tls.reality_spider_x = Some("/".into());
+            tls.enabled = true;
+        }
+    }
+    if let Some(alpn) = alpn.filter(|v| !v.is_null()) {
+        match &alpn {
+            Value::String(_) => {}
+            Value::Sequence(v) if v.iter().all(Value::is_string) => {}
+            _ => return Err("sing-box TLS ALPN must be a string or string array"),
+        }
+        if !proto.capabilities().quic {
+            tls.alpn = match alpn {
+                Value::String(s) => s.split(',').map(|v| v.trim().to_owned()).collect(),
+                Value::Sequence(v) => v
+                    .into_iter()
+                    .map(|v| owned_text(v).expect("validated string"))
+                    .collect(),
+                _ => unreachable!(),
+            };
+        } else if let OutboundConfig::Tuic(c) = out {
+            c.alpn = match alpn {
+                Value::String(v) => Some(v),
+                v => errors.field(At::Alpn, fields::list_text(&v)).flatten(),
+            };
+        } else if active(&alpn) {
+            let fixed = |raw: &str| raw.split(',').all(|v| v.trim() == "h3");
+            let ok = match alpn {
+                Value::String(v) => fixed(&v),
+                Value::Sequence(v) => {
+                    let mut ok = true;
+                    for item in v {
+                        if let Value::String(s) = item {
+                            ok &= fixed(&s);
+                        } else {
+                            errors.reject(At::Alpn, "field must be a scalar");
+                        }
+                    }
+                    ok
+                }
+                _ => unreachable!(),
+            };
+            if !ok {
+                errors.reject(At::Alpn, "unsupported fixed QUIC ALPN");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_obfs(s: &mut Mapping) -> Result<Option<String>, &'static str> {
+    let Some(v) = s.remove("obfs").filter(|v| !matches!(v, Value::Null)) else {
+        return Ok(None);
+    };
+    let Value::Mapping(mut opts) = v else {
+        return Err("sing-box Hysteria2 obfs settings must be an object");
+    };
+    let Some(kind) = take_text(&mut opts, "type")? else {
+        return if opts.values().any(active) {
+            Err("sing-box Hysteria2 obfs type is missing")
+        } else {
+            Ok(None)
+        };
+    };
+    if kind != "salamander" {
+        return Err("unsupported sing-box Hysteria2 obfs type");
+    }
+    let password =
+        take_text(&mut opts, "password")?.ok_or("sing-box Hysteria2 obfs password is missing")?;
+    reject_active_remainder(&opts, "unsupported sing-box Hysteria2 obfs settings")?;
+    Ok(Some(password))
+}
+
+fn server_ports(s: &mut Mapping) -> Result<Option<(u16, String)>, &'static str> {
+    let Some(raw) = s
+        .remove("server_ports")
+        .filter(|v| !matches!(v, Value::Null))
+    else {
+        return Ok(None);
+    };
+    let ports = match raw {
+        Value::String(v) if v.trim().is_empty() => return Ok(None),
+        Value::String(v) => v,
+        Value::Sequence(v) if v.is_empty() => return Ok(None),
+        Value::Sequence(v) => {
+            if !v.iter().all(|s| matches!(s, Value::String(_))) {
+                return Err("sing-box Hysteria2 server ports must be strings");
+            }
+            if v.len() == 1 && v[0].as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Ok(None);
+            }
+            let mut joined = String::new();
+            for entry in v {
+                let Value::String(part) = entry else {
+                    unreachable!()
+                };
+                if part.trim().is_empty() {
+                    return Err("sing-box Hysteria2 server ports must not contain empty entries");
+                }
+                if !joined.is_empty() {
+                    joined.push(',');
+                }
+                joined.push_str(&part);
+            }
+            joined
+        }
+        _ => return Err("sing-box Hysteria2 server ports must be a string array"),
+    };
+    let mut first = None;
+    let mut normalized = String::with_capacity(ports.len());
+    for raw in ports.split(',') {
+        let part = raw.trim();
+        let (a, b) = part.split_once(['-', ':']).unwrap_or((part, part));
+        let port = |s: &str| {
+            s.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or("sing-box Hysteria2 server ports are invalid")
+        };
+        let a = port(a)?;
+        if a > port(b)? {
+            return Err("sing-box Hysteria2 server ports are invalid");
+        }
+        first.get_or_insert(a);
+        if !normalized.is_empty() {
+            normalized.push(',');
+        }
+        normalized.extend(part.chars().map(|ch| if ch == ':' { '-' } else { ch }));
+    }
+    Ok(first.map(|port| (port, normalized)))
+}
+
+fn read_quic(
+    s: &mut Mapping,
+    out: &mut OutboundConfig,
+    errors: &mut AdmissionError,
+) -> Result<(), &'static str> {
+    let stream = take_alias(
+        s,
+        &[
+            "initial_stream_receive_window",
+            "init_stream_receive_window",
+        ],
+        "conflicting sing-box QUIC stream window fields",
+    )?
+    .filter(active);
+    let conn = take_alias(
+        s,
+        &[
+            "initial_connection_receive_window",
+            "initial_conn_receive_window",
+        ],
+        "conflicting sing-box QUIC connection window fields",
+    )?
+    .filter(active);
+    let mtu = s.remove("initial_packet_size").filter(active);
+    let disabled = take_alias(
+        s,
+        &["disable_path_mtu_discovery", "disable_mtu_discovery"],
+        "conflicting sing-box QUIC MTU discovery fields",
+    )?
+    .map(|v| match v {
+        Value::Bool(b) => Ok(b),
+        _ => Err("sing-box QUIC MTU discovery setting must be boolean"),
+    })
+    .transpose()?
+    .filter(|v| *v);
+    for key in [
+        "stream_receive_window",
+        "connection_receive_window",
+        "max_concurrent_streams",
+    ] {
+        reject_active_key(s, key, "unsupported sing-box QUIC flow-control setting")?;
+    }
+    if disabled.is_some() && !matches!(out, OutboundConfig::Hysteria2(_)) {
+        errors.reject(
+            At::MtuDiscovery,
+            "Hysteria2 MTU discovery options are unsupported",
+        );
+    }
+    let mut window =
+        |v: Option<Value>| v.and_then(|n| errors.field(At::Window, fields::u64_value(&n)));
+    let quic = match out {
+        OutboundConfig::Hysteria2(c) => {
+            c.init_stream_recv_window = window(stream);
+            c.init_conn_recv_window = window(conn);
+            c.disable_mtu_discovery = disabled;
+            &mut c.quic
+        }
+        OutboundConfig::Tuic(c) => {
+            c.init_stream_recv_window = window(stream);
+            c.init_conn_recv_window = window(conn);
+            &mut c.quic
+        }
+        OutboundConfig::Juicity(c) => {
+            for v in [stream, conn].into_iter().flatten() {
+                let result = fields::u64_value(&v).and_then(|n| {
+                    if matches!(n, 0 | 8_388_608) {
+                        Ok(())
+                    } else {
+                        Err("Juicity receive-window override is unsupported")
+                    }
+                });
+                errors.field(At::Window, result);
+            }
+            &mut c.quic
+        }
+        _ => unreachable!(),
+    };
+    quic.mtu =
+        mtu.and_then(|v| errors.field(At::Mtu, fields::u64_value(&v).and_then(fields::quic_mtu)));
+    Ok(())
+}
+
+fn wireguard_draft(
+    mut s: Mapping,
+    name: String,
+    server: Option<String>,
+    port: Option<u16>,
+) -> NodeResult {
     for key in [
         "system",
         "system_interface",
@@ -95,755 +733,152 @@ fn normalize_wireguard(mut source: Mapping, mut proxy: Mapping) -> Result<Mappin
         "amnezia",
     ] {
         reject_active_key(
-            &mut source,
+            &mut s,
             key,
             "sing-box WireGuard system interfaces, listening and wire extensions are unsupported",
         )?;
     }
-    for (source_key, target_key) in [
-        ("private_key", "private-key"),
-        ("peer_public_key", "public-key"),
-        ("public_key", "public_key"),
-        ("pre_shared_key", "pre-shared-key"),
-        ("local_address", "local-address"),
-        ("address", "address"),
-        ("mtu", "mtu"),
-        ("reserved", "reserved"),
-        ("allowed_ips", "allowed-ips"),
-        ("persistent_keepalive_interval", "persistent-keepalive"),
-    ] {
-        if let Some(value) = source.remove(source_key) {
-            put(&mut proxy, target_key, value);
+    let network = read_network(&mut s)?;
+    let peer = match s.remove("peers") {
+        None => None,
+        Some(Value::Null) => {
+            return Err("sing-box WireGuard peers must be a single-peer array".into());
         }
-    }
-    normalize_packet_network(&mut source, &mut proxy)?;
-    if let Some(peers) = source.remove("peers") {
-        let peers = match peers {
-            Value::Sequence(peers) => peers,
-            Value::Null => return Err("sing-box WireGuard peers must be a single-peer array"),
-            _ => return Err("sing-box WireGuard peers must be an array"),
-        };
-        if peers.len() != 1 {
-            return Err(
-                "WireGuard supports exactly one peer; multi-peer configurations are unsupported",
-            );
-        }
-        let mut normalized = Vec::with_capacity(1);
-        for peer in peers {
-            let Value::Mapping(mut peer) = peer else {
-                return Err("sing-box WireGuard peer must be an object");
+        Some(Value::Sequence(mut peers)) => {
+            if peers.len() != 1 {
+                return Err(wireguard::ONE_PEER.into());
+            }
+            let Some(Value::Mapping(mut p)) = peers.pop() else {
+                return Err("sing-box WireGuard peer must be an object".into());
             };
-            let mut target = Mapping::new();
-            let server = honk_config::options::vocab::coalesce_equal(
+            let host = coalesce_equal(
                 [
-                    take_optional_string(&mut peer, "address"),
-                    take_optional_string(&mut peer, "server"),
+                    take_optional_string(&mut p, "address"),
+                    take_optional_string(&mut p, "server"),
                 ],
                 "sing-box WireGuard endpoint aliases must agree",
-            )?;
-            if let Some(server) = server {
-                put(&mut target, "server", Value::String(server));
-            }
-            let port = honk_config::options::vocab::coalesce_equal(
-                ["port", "server_port"].into_iter().map(|key| {
-                    let number = match peer.remove(key) {
-                        None | Some(Value::Null) => return Ok(None),
-                        Some(Value::Number(number)) => number.as_u64(),
-                        Some(Value::String(number)) => number.trim().parse::<u64>().ok(),
+            )?
+            .filter(|v| !v.trim().is_empty());
+            let port = OptionReader(["port", "server_port"]).read(
+                |k| match p.remove(k) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(v) => match v {
+                        Value::Number(v) => v.as_u64(),
+                        Value::String(v) => v.trim().parse().ok(),
                         _ => None,
-                    };
-                    number
-                        .and_then(|port| u16::try_from(port).ok())
-                        .filter(|port| *port != 0)
-                        .map(Some)
-                        .ok_or("sing-box WireGuard peer port must be a nonzero 16-bit integer")
-                }),
+                    }
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|v| *v != 0)
+                    .map(Some)
+                    .ok_or("sing-box WireGuard peer port must be a nonzero 16-bit integer"),
+                },
                 "sing-box WireGuard endpoint port aliases must agree",
             )?;
-            if let Some(port) = port {
-                put(&mut target, "port", Value::Number(port.into()));
-            }
-            for (source_key, target_key) in [
-                ("public_key", "public-key"),
-                ("pre_shared_key", "pre-shared-key"),
-                ("allowed_ips", "allowed-ips"),
-                ("reserved", "reserved"),
-                ("persistent_keepalive_interval", "persistent-keepalive"),
-            ] {
-                if let Some(value) = peer.remove(source_key) {
-                    put(&mut target, target_key, value);
-                }
-            }
-            reject_active_remainder(
-                &peer,
+            reject_unknown_active(
+                &p,
+                &[
+                    "public_key",
+                    "pre_shared_key",
+                    "allowed_ips",
+                    "reserved",
+                    "persistent_keepalive_interval",
+                ],
                 "sing-box WireGuard peer wire extensions are unsupported",
             )?;
-            normalized.push(Value::Mapping(target));
+            Some((p, host, port))
         }
-        put(&mut proxy, "peers", Value::Sequence(normalized));
-    }
-    Ok(proxy)
-}
-
-fn normalize_shadowsocks(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_strings(
-        &mut source,
-        &mut proxy,
-        &[
-            ("method", "cipher"),
-            ("plugin", "plugin"),
-            ("plugin_opts", "plugin-opts"),
-        ],
-    )?;
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    reject_packet_network(&mut source)?;
-    reject_enabled(
-        &mut source,
-        "udp_over_tcp",
-        "sing-box Shadowsocks UoT is unsupported",
-    )?;
-    reject_enabled(
-        &mut source,
-        "multiplex",
-        "sing-box Shadowsocks multiplex is unsupported",
-    )?;
-    Ok(proxy)
-}
-
-fn normalize_socks5(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    if let Some(version) = source.remove("version") {
-        let is_v5 =
-            matches!(&version, Value::String(value) if value == "5") || version.as_u64() == Some(5);
-        if !is_v5 {
-            return Err("only SOCKS5 sing-box outbounds are supported");
-        }
-    }
-    move_credential_strings(
-        &mut source,
-        &mut proxy,
-        &[("username", "username"), ("password", "password")],
-    )?;
-    reject_packet_network(&mut source)?;
-    reject_enabled(
-        &mut source,
-        "udp_over_tcp",
-        "sing-box SOCKS UoT is unsupported",
-    )?;
-    Ok(proxy)
-}
-
-fn normalize_vmess(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(&mut source, &mut proxy, &[("uuid", "uuid")])?;
-    if let Some(value) = take_optional_string(&mut source, "security")?
-        && let Some(cipher) = honk_config::options::vocab::vmess_cipher([value.as_str()])?
-    {
-        put(&mut proxy, "cipher", Value::String(cipher.into()));
-    }
-    if source
-        .remove("alter_id")
-        .is_some_and(|value| !matches!(value, Value::Null) && value.as_u64() != Some(0))
-    {
-        return Err("legacy sing-box VMess alter IDs are unsupported");
-    }
-    for (key, error) in [
-        (
-            "global_padding",
-            "sing-box VMess global padding is unsupported",
-        ),
-        (
-            "authenticated_length",
-            "sing-box VMess authenticated length is unsupported",
-        ),
-    ] {
-        if source.remove(key).is_some_and(|value| active(&value)) {
-            return Err(error);
-        }
-    }
-    reject_active_key(
-        &mut source,
-        "packet_encoding",
-        "sing-box VMess packet encoding is unsupported",
-    )?;
-    normalize_packet_network(&mut source, &mut proxy)?;
-    reject_enabled(
-        &mut source,
-        "multiplex",
-        "sing-box VMess multiplex is unsupported",
-    )?;
-    reject_enabled(
-        &mut source,
-        "udp_over_tcp",
-        "sing-box VMess UoT is unsupported",
-    )?;
-    normalize_transport(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_vless(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(&mut source, &mut proxy, &[("uuid", "uuid")])?;
-    move_strings(&mut source, &mut proxy, &[("flow", "flow")])?;
-    normalize_packet_network(&mut source, &mut proxy)?;
-    let packet_encoding = source.remove("packet_encoding");
-    let multiplex = normalize_vless_multiplex(&mut source, &mut proxy)?;
-    let uot = normalize_vless_uot(&mut source, &mut proxy)?;
-    let packet_encoding = match packet_encoding {
-        None | Some(Value::Null) if !multiplex && !uot => Some("xudp"),
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => {
-            let encoding = match value.as_str() {
-                "" => "none",
-                "xudp" => "xudp",
-                _ => return Err("unsupported sing-box VLESS packet encoding"),
-            };
-            (!multiplex && !uot).then_some(encoding)
-        }
-        Some(_) => return Err("sing-box VLESS packet encoding must be a string"),
+        Some(_) => return Err("sing-box WireGuard peers must be an array".into()),
     };
-    if let Some(packet_encoding) = packet_encoding {
-        put(
-            &mut proxy,
-            "packet-encoding",
-            Value::String(packet_encoding.into()),
-        );
-    }
-    normalize_transport(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_trojan(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    normalize_packet_network(&mut source, &mut proxy)?;
-    reject_enabled(
-        &mut source,
-        "multiplex",
-        "sing-box Trojan multiplex is unsupported",
-    )?;
-    reject_enabled(
-        &mut source,
-        "udp_over_tcp",
-        "sing-box Trojan UoT is unsupported",
-    )?;
-    normalize_transport(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_hysteria2(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    reject_packet_network(&mut source)?;
-    if source.remove("realm").is_some_and(|value| active(&value)) {
-        return Err("sing-box Hysteria2 realm routing is unsupported");
-    }
-    if source
-        .remove("hop_interval_max")
-        .is_some_and(|value| active(&value))
-    {
-        return Err("sing-box randomized Hysteria2 hop intervals are unsupported");
-    }
-    for (source_key, target_key) in [("up_mbps", "up"), ("down_mbps", "down")] {
-        if let Some(value) = source.remove(source_key).filter(active) {
-            put(&mut proxy, target_key, value);
-        }
-    }
-    if let Some(value) = source.remove("hop_interval") {
-        put(&mut proxy, "hop-interval", value);
-    }
-    normalize_hysteria2_obfs(&mut source, &mut proxy)?;
-    normalize_quic_fields(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_tuic(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    if source.remove("token").is_some_and(|value| active(&value)) {
-        return Err("legacy TUIC tokens are unsupported");
-    }
-    move_credential_strings(
-        &mut source,
-        &mut proxy,
-        &[("uuid", "uuid"), ("password", "password")],
-    )?;
-    if let Some(mode) = source.remove("udp_relay_mode")
-        && !matches!(&mode, Value::String(value) if value.is_empty() || value == "native")
-    {
-        return Err("unsupported sing-box TUIC UDP relay mode");
-    }
-    if source
-        .remove("udp_over_stream")
-        .is_some_and(|value| active(&value))
-    {
-        return Err("forced sing-box TUIC UDP-over-stream is unsupported");
-    }
-    reject_packet_network(&mut source)?;
-    if let Some(congestion) = take_optional_string(&mut source, "congestion_control")? {
-        if !matches!(congestion.as_str(), "" | "cubic" | "new_reno" | "bbr") {
-            return Err("unsupported sing-box TUIC congestion control");
-        }
-        if !congestion.trim().is_empty() {
-            put(&mut proxy, "congestion-control", Value::String(congestion));
-        }
-    }
-    normalize_quic_fields(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_juicity(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(
-        &mut source,
-        &mut proxy,
-        &[("uuid", "uuid"), ("password", "password")],
-    )?;
-    reject_packet_network(&mut source)?;
-    normalize_quic_fields(&mut source, &mut proxy)?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_anytls(mut source: Mapping, mut proxy: Mapping) -> Result<Mapping, &'static str> {
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    if let Some(network) = source.remove("network") {
-        match network {
-            Value::Null => {}
-            Value::String(network) => {
-                if packet_network(&network)?.is_some() {
-                    put(&mut proxy, "anytls-network", Value::String(network));
-                }
-            }
-            _ => return Err("sing-box packet network must be a string"),
-        }
-    }
-    if let Some(value) = source.remove("min_idle_session").filter(active) {
-        put(&mut proxy, "min-idle-session", value);
-    }
-    for (source_key, target_key) in [
-        ("idle_session_check_interval", "idle-session-check-interval"),
-        ("idle_session_timeout", "idle-session-timeout"),
-    ] {
-        if let Some(value) = source.remove(source_key) {
-            put(&mut proxy, target_key, value);
-        }
-    }
-    if source
-        .remove("client_metadata")
-        .is_some_and(|value| active(&value))
-    {
-        return Err("sing-box AnyTLS client metadata is unsupported");
-    }
-    reject_enabled(
-        &mut source,
-        "multiplex",
-        "sing-box AnyTLS multiplex settings are unsupported",
-    )?;
-    normalize_tls(&mut source, &mut proxy)?;
-    Ok(proxy)
-}
-
-fn normalize_packet_network(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    let network = match source.remove("network") {
-        None | Some(Value::Null) => return Ok(()),
-        Some(network) => network,
-    };
-    let Value::String(network) = network else {
-        return Err("sing-box packet network must be a string");
-    };
-    if let Some(enabled) = packet_network(&network)? {
-        put(proxy, "udp", Value::Bool(enabled));
-    }
-    Ok(())
-}
-
-fn reject_packet_network(source: &mut Mapping) -> Result<(), &'static str> {
-    let Some(network) = source.remove("network") else {
-        return Ok(());
-    };
-    if matches!(&network, Value::String(value) if value.is_empty()) {
-        return Ok(());
-    }
-    Err("sing-box packet network restriction is unsupported for this protocol")
-}
-
-fn normalize_vless_multiplex(
-    source: &mut Mapping,
-    proxy: &mut Mapping,
-) -> Result<bool, &'static str> {
-    let Some(value) = source.remove("multiplex") else {
-        return Ok(false);
-    };
-    if matches!(value, Value::Null) {
-        return Ok(false);
-    }
-    let Value::Mapping(mut multiplex) = value else {
-        return Err("sing-box VLESS multiplex settings must be an object");
-    };
-    if !take_bool(&mut multiplex, "enabled")?.unwrap_or(false) {
-        return Ok(false);
-    }
-    match multiplex.remove("protocol") {
-        None => put(&mut multiplex, "protocol", Value::String("h2mux".into())),
-        Some(Value::String(protocol)) if protocol.is_empty() || protocol == "h2mux" => {
-            put(&mut multiplex, "protocol", Value::String("h2mux".into()))
-        }
-        Some(Value::String(_)) => return Err("unsupported sing-box VLESS multiplex protocol"),
-        Some(_) => return Err("sing-box VLESS multiplex protocol must be a string"),
-    }
-    reject_unknown_active(
-        &multiplex,
-        &[
-            "protocol",
-            "padding",
-            "brutal",
-            "max_connections",
-            "min_streams",
-            "max_streams",
-        ],
-        "unsupported sing-box VLESS multiplex setting",
-    )?;
-    put(&mut multiplex, "enabled", Value::Bool(true));
-    put(proxy, "multiplex", Value::Mapping(multiplex));
-    Ok(true)
-}
-
-fn normalize_vless_uot(source: &mut Mapping, proxy: &mut Mapping) -> Result<bool, &'static str> {
-    let Some(value) = source.remove("udp_over_tcp") else {
-        return Ok(false);
-    };
-    let mut options = match value {
-        Value::Bool(false) | Value::Null => return Ok(false),
-        Value::Bool(true) => Mapping::new(),
-        Value::Mapping(mut options) => {
-            if !take_bool(&mut options, "enabled")?.unwrap_or(false) {
-                return Ok(false);
-            }
-            options
-        }
-        _ => return Err("sing-box VLESS UoT settings must be boolean or an object"),
-    };
-    match options.remove("version") {
-        None => put(&mut options, "version", Value::Number(2.into())),
-        Some(version) if version.as_u64() == Some(2) => put(&mut options, "version", version),
-        Some(_) => return Err("only sing-box UoT version 2 is supported"),
-    }
-    reject_unknown_active(
-        &options,
-        &["version"],
-        "unsupported sing-box VLESS UoT setting",
-    )?;
-    put(&mut options, "enabled", Value::Bool(true));
-    put(proxy, "udp-over-tcp", Value::Mapping(options));
-    Ok(true)
-}
-fn normalize_transport(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    let Some(value) = source.remove("transport") else {
-        return Ok(());
-    };
-    if matches!(value, Value::Null) {
-        return Ok(());
-    }
-    let Value::Mapping(mut transport) = value else {
-        return Err("sing-box transport settings must be an object");
-    };
-    let kind = match transport.remove("type") {
-        Some(Value::String(kind)) => kind,
-        Some(_) => return Err("sing-box transport type must be a string"),
-        None if transport.values().all(|value| !active(value)) => return Ok(()),
-        None => return Err("sing-box transport type is missing"),
-    };
-    let normalized = stream_transport(&kind)?;
-    if kind.is_empty() {
-        return if transport.values().any(active) {
-            Err("sing-box raw TCP transport has unsupported settings")
-        } else {
-            Ok(())
+    let (p, peer_host, peer_port) = peer.map_or((None, None, None), |(p, h, n)| (Some(p), h, n));
+    let parse = || -> Result<NodeDraft, &'static str> {
+        let peer = p.as_ref();
+        let vals = |k: &'static str| {
+            s.get(k)
+                .into_iter()
+                .chain(peer.and_then(|p| p.get(k)))
+                .filter(|v| !matches!(v, Value::Null))
         };
-    }
-    match normalized {
-        "tcp" => {
-            reject_active_remainder(
-                &transport,
-                "sing-box raw TCP transport has unsupported settings",
-            )?;
-            put(proxy, "network", Value::String(kind));
-            Ok(())
-        }
-        "ws" => normalize_ws_transport(transport, proxy),
-        "grpc" => normalize_grpc_transport(transport, proxy),
-        _ => unreachable!("stream_transport returned an unknown transport"),
-    }
-}
-
-fn normalize_ws_transport(mut transport: Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    let mut options = Mapping::new();
-    move_strings(&mut transport, &mut options, &[("path", "path")])?;
-    if let Some(headers) = transport.remove("headers") {
-        let Value::Mapping(headers) = headers else {
-            return Err("sing-box WebSocket headers must be an object");
+        let agree = "WireGuard aliases and peer settings must agree";
+        let private_key = s
+            .get("private_key")
+            .map(wireguard::key)
+            .transpose()?
+            .flatten();
+        let public_key = OptionReader(
+            s.get("peer_public_key")
+                .into_iter()
+                .chain(vals("public_key")),
+        )
+        .read(wireguard::key, agree)?;
+        let preshared_key = OptionReader(vals("pre_shared_key")).read(wireguard::key, agree)?;
+        let (local_v4, local_v6) = OptionReader(
+            ["local_address", "address"]
+                .into_iter()
+                .filter_map(|k| s.get(k)),
+        )
+        .read(
+            |v| {
+                wireguard::list(v)?
+                    .map(|v| parse_wireguard_addresses([v.as_str()]))
+                    .transpose()
+            },
+            agree,
+        )?
+        .unwrap_or_default();
+        let server = coalesce_equal(
+            [Ok(server), Ok(peer_host)],
+            "WireGuard endpoint claims must agree",
+        )?
+        .ok_or("WireGuard endpoint server is missing")?;
+        let port = coalesce_equal(
+            [Ok(port), Ok(peer_port)],
+            "WireGuard endpoint port claims must agree",
+        )?
+        .ok_or("WireGuard endpoint port is invalid")?;
+        let keepalive = OptionReader(vals("persistent_keepalive_interval"))
+            .read(
+                |v| fields::duration_secs(v).map(Some),
+                "WireGuard keepalive claims must agree",
+            )?
+            .map(|n| u16::try_from(n).map_err(|_| "WireGuard keepalive must fit in 16-bit seconds"))
+            .transpose()?;
+        let mut c = WireGuardConfig {
+            private_key,
+            public_key,
+            preshared_key,
+            local_v4,
+            local_v6,
+            mtu: s
+                .get("mtu")
+                .filter(|v| !matches!(v, Value::Null))
+                .map(fields::u64_value)
+                .transpose()?
+                .map(|n| u16::try_from(n).map_err(|_| "WireGuard MTU must fit in 16 bits"))
+                .transpose()?
+                .unwrap_or(1420),
+            persistent_keepalive: keepalive,
+            reserved: OptionReader(vals("reserved")).read(wireguard::reserved, agree)?,
+            network: (network == Some(false)).then(|| "tcp".into()),
+            ..Default::default()
         };
-        let mut normalized = Mapping::new();
-        for (key, value) in headers {
-            let Some(key) = key.as_str() else {
-                return Err("sing-box WebSocket header names must be strings");
-            };
-            if key.eq_ignore_ascii_case("host") {
-                if !value.is_string() {
-                    return Err("sing-box WebSocket Host header must be a string");
-                }
-                if normalized
-                    .insert(Value::String("Host".into()), value)
-                    .is_some()
-                {
-                    return Err("duplicate sing-box WebSocket Host headers");
-                }
-            } else if !value.is_null() {
-                if !value.is_string() {
-                    return Err("sing-box WebSocket header values must be strings");
-                }
-                normalized.insert(Value::String(key.into()), value);
-            }
+        if let Some(allowed) = OptionReader(vals("allowed_ips")).read(
+            |v| {
+                wireguard::list(v)?
+                    .map(|s| parse_wireguard_allowed_ips(&s))
+                    .transpose()
+            },
+            agree,
+        )? {
+            c.allowed_ips = allowed;
         }
-        if !normalized.is_empty() {
-            put(&mut options, "headers", Value::Mapping(normalized));
-        }
-    }
-    reject_active_remainder(&transport, "unsupported sing-box WebSocket settings")?;
-    put(proxy, "network", Value::String("ws".into()));
-    if !options.is_empty() {
-        put(proxy, "ws-opts", Value::Mapping(options));
-    }
-    Ok(())
-}
-
-fn normalize_grpc_transport(
-    mut transport: Mapping,
-    proxy: &mut Mapping,
-) -> Result<(), &'static str> {
-    let mut options = Mapping::new();
-    let service = take_optional_string(&mut transport, "service_name")?.unwrap_or_default();
-    put(&mut options, "grpc-service-name", Value::String(service));
-    reject_active_remainder(&transport, "unsupported sing-box gRPC settings")?;
-    put(proxy, "network", Value::String("grpc".into()));
-    put(proxy, "grpc-opts", Value::Mapping(options));
-    Ok(())
-}
-
-fn normalize_tls(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    let Some(value) = source.remove("tls") else {
-        put(proxy, "tls", Value::Bool(false));
-        return Ok(());
+        Ok(physical_draft(
+            name,
+            server,
+            port,
+            OutboundConfig::WireGuard(c),
+        ))
     };
-    let Value::Mapping(mut tls) = value else {
-        return Err("sing-box TLS settings must be an object");
-    };
-    let enabled = take_bool(&mut tls, "enabled")?.unwrap_or(false);
-    let mut server_name = take_optional_string(&mut tls, "server_name")?;
-    if optional_text([server_name.as_deref()])?.is_none() {
-        server_name = None;
-    }
-    let insecure = take_bool(&mut tls, "insecure")?.unwrap_or(false);
-    let reality = tls.remove("reality");
-    let alpn = tls.remove("alpn");
-    if let Some(engine) = take_optional_string(&mut tls, "engine")?
-        && !matches!(engine.as_str(), "" | "go")
-    {
-        return Err("unsupported sing-box TLS engine");
-    }
-    // uTLS changes the ClientHello fingerprint, not endpoint authentication or
-    // the negotiated proxy protocol. honk selects fingerprints process-wide.
-    tls.remove("utls");
-    if !enabled
-        && (server_name.is_some()
-            || insecure
-            || reality.as_ref().is_some_and(active)
-            || alpn.as_ref().is_some_and(active))
-    {
-        return Err("disabled sing-box TLS has active TLS-only settings");
-    }
-    reject_active_remainder(&tls, "unsupported sing-box TLS settings")?;
-
-    put(proxy, "tls", Value::Bool(enabled));
-    if let Some(server_name) = server_name {
-        put(proxy, "servername", Value::String(server_name));
-    }
-    if insecure {
-        put(proxy, "skip-cert-verify", Value::Bool(true));
-    }
-    if let Some(reality) = reality {
-        normalize_reality(reality, proxy)?;
-    }
-    if let Some(alpn) = alpn.filter(|value| !value.is_null()) {
-        validate_alpn(&alpn)?;
-        put(proxy, "alpn", alpn);
-    }
-    Ok(())
-}
-
-fn normalize_reality(value: Value, proxy: &mut Mapping) -> Result<(), &'static str> {
-    if matches!(value, Value::Null) {
-        return Ok(());
-    }
-    let Value::Mapping(mut reality) = value else {
-        return Err("sing-box REALITY settings must be an object");
-    };
-    if !take_bool(&mut reality, "enabled")?.unwrap_or(false) {
-        return Ok(());
-    }
-    let Some(public_key) =
-        take_optional_string(&mut reality, "public_key")?.filter(|value| !value.trim().is_empty())
-    else {
-        return Err("sing-box REALITY public key is missing");
-    };
-    let short_id = take_optional_string(&mut reality, "short_id")?;
-    reject_active_remainder(&reality, "unsupported sing-box REALITY settings")?;
-    let mut options = Mapping::new();
-    put(&mut options, "public-key", Value::String(public_key));
-    if let Some(short_id) = short_id {
-        put(&mut options, "short-id", Value::String(short_id));
-    }
-    put(proxy, "reality-opts", Value::Mapping(options));
-    Ok(())
-}
-
-fn validate_alpn(value: &Value) -> Result<(), &'static str> {
-    match value {
-        Value::String(_) => Ok(()),
-        Value::Sequence(values) if values.iter().all(Value::is_string) => Ok(()),
-        _ => Err("sing-box TLS ALPN must be a string or string array"),
-    }
-}
-
-fn normalize_hysteria2_obfs(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    let Some(value) = source.remove("obfs") else {
-        return Ok(());
-    };
-    if matches!(value, Value::Null) {
-        return Ok(());
-    }
-    let Value::Mapping(mut obfs) = value else {
-        return Err("sing-box Hysteria2 obfs settings must be an object");
-    };
-    let Some(obfs_type) =
-        take_optional_string(&mut obfs, "type")?.filter(|value| !value.trim().is_empty())
-    else {
-        if obfs.values().any(active) {
-            return Err("sing-box Hysteria2 obfs type is missing");
-        }
-        return Ok(());
-    };
-    if obfs_type != "salamander" {
-        return Err("unsupported sing-box Hysteria2 obfs type");
-    }
-    let Some(password) =
-        take_optional_string(&mut obfs, "password")?.filter(|value| !value.trim().is_empty())
-    else {
-        return Err("sing-box Hysteria2 obfs password is missing");
-    };
-    reject_active_remainder(&obfs, "unsupported sing-box Hysteria2 obfs settings")?;
-    put(proxy, "obfs", Value::String("salamander".into()));
-    put(proxy, "obfs-password", Value::String(password));
-    Ok(())
-}
-
-fn normalize_server_ports(
-    source: &mut Mapping,
-    proxy: &mut Mapping,
-) -> Result<Option<u16>, &'static str> {
-    let Some(value) = source.remove("server_ports") else {
-        return Ok(None);
-    };
-    let values = match value {
-        Value::Null => return Ok(None),
-        Value::String(value) => vec![value],
-        Value::Sequence(values) => values
-            .into_iter()
-            .map(|value| match value {
-                Value::String(value) => Ok(value),
-                _ => Err("sing-box Hysteria2 server ports must be strings"),
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        _ => return Err("sing-box Hysteria2 server ports must be a string array"),
-    };
-    if values.is_empty() || (values.len() == 1 && values[0].trim().is_empty()) {
-        return Ok(None);
-    }
-    if values.iter().any(|value| value.trim().is_empty()) {
-        return Err("sing-box Hysteria2 server ports must not contain empty entries");
-    }
-    let ports = values
-        .into_iter()
-        .map(|value| value.replace(':', "-"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut first_port = None;
-    for range in ports.split(',') {
-        let (start, end) = range
-            .split_once('-')
-            .map_or((range, range), |(start, end)| (start, end));
-        let start = start.trim().parse::<u16>().ok().filter(|port| *port > 0);
-        let end = end.trim().parse::<u16>().ok().filter(|port| *port > 0);
-        let (Some(start), Some(end)) = (start, end) else {
-            return Err("sing-box Hysteria2 server ports are invalid");
-        };
-        if start > end {
-            return Err("sing-box Hysteria2 server ports are invalid");
-        }
-        first_port.get_or_insert(start);
-    }
-    put(proxy, "ports", Value::String(ports));
-    Ok(first_port)
-}
-
-fn normalize_quic_fields(source: &mut Mapping, proxy: &mut Mapping) -> Result<(), &'static str> {
-    for (keys, target_key, conflict) in [
-        (
-            [
-                "initial_stream_receive_window",
-                "init_stream_receive_window",
-            ],
-            "initial-stream-receive-window",
-            "conflicting sing-box QUIC stream window fields",
-        ),
-        (
-            [
-                "initial_connection_receive_window",
-                "initial_conn_receive_window",
-            ],
-            "initial-conn-receive-window",
-            "conflicting sing-box QUIC connection window fields",
-        ),
-    ] {
-        if let Some(value) = take_alias(source, &keys, conflict)?.filter(active) {
-            put(proxy, target_key, value);
-        }
-    }
-    if let Some(mtu) = source.remove("initial_packet_size").filter(active) {
-        put(proxy, "mtu", mtu);
-    }
-    if let Some(disable_mtu) = take_alias(
-        source,
-        &["disable_path_mtu_discovery", "disable_mtu_discovery"],
-        "conflicting sing-box QUIC MTU discovery fields",
-    )? {
-        let Value::Bool(disabled) = disable_mtu else {
-            return Err("sing-box QUIC MTU discovery setting must be boolean");
-        };
-        if disabled {
-            put(proxy, "disable-mtu-discovery", Value::Bool(true));
-        }
-    }
-    for key in [
-        "stream_receive_window",
-        "connection_receive_window",
-        "max_concurrent_streams",
-    ] {
-        reject_active_key(
-            source,
-            key,
-            "unsupported sing-box QUIC flow-control setting",
-        )?;
-    }
-    Ok(())
+    parse().map_err(EntryIssue::Admission)
 }
 
 fn reject_enabled(

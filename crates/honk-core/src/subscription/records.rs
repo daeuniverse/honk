@@ -1,16 +1,15 @@
 //! Adapters for the comma-separated records emitted by Surge-family clients.
 //!
-//! Surge, Surfboard and Loon put the display name before the protocol, while
-//! Quantumult X puts the protocol before an endpoint. Both normalize to the
-//! Clash key vocabulary so the common parser owns Node
-//! construction and validation.
-
-use honk_config::options::vocab::stream_transport;
-use serde_yaml::{Mapping, Value};
+//! Named and Quantumult X records have different credential and security precedence.
 
 use super::IndexedOutcome;
 #[cfg(test)]
 use super::Node;
+use super::clash::{fields as scalars, options::vless_packet_options};
+use super::{AdmissionError, AdmissionField as At, finish_import, physical_draft, requires_tls};
+use honk_config::node::{NodeDraft, OutboundConfig, StreamTransportOptions, VlessUdpEncoding};
+use honk_config::options::vocab::{packet_network, stream_transport, vmess_cipher};
+use honk_config::types::NodeProtocol;
 
 mod fields;
 use fields::{Field, split_fields};
@@ -53,9 +52,7 @@ pub(super) fn parse_record_subscription(
                 .ok_or("malformed subscription record")
                 .and_then(|fields| parse_record(&fields))
                 .map_err(|message| (None, message))
-                .and_then(|mapping| {
-                    super::clash::parse_clash_proxy(&mapping, subscription_id, None)
-                });
+                .and_then(|draft| finish_import(draft, subscription_id));
             IndexedOutcome::parsed(ordinal, "entries", result)
         };
         outcome.line = Some(ordinal);
@@ -96,7 +93,7 @@ enum Dialect {
     QuantumultX,
 }
 
-fn parse_record(fields: &[Field]) -> RecordResult<Mapping> {
+fn parse_record(fields: &[Field]) -> RecordResult<NodeDraft> {
     let (left, right) = record_header(fields.first().ok_or("record header is missing")?)
         .ok_or("record header is malformed")?;
     if let Some(protocol) = canonical_type(right) {
@@ -110,7 +107,7 @@ fn parse_record(fields: &[Field]) -> RecordResult<Mapping> {
     }
 }
 
-fn parse_named(fields: &[Field], protocol: &'static str) -> RecordResult<Mapping> {
+fn parse_named(fields: &[Field], protocol: NodeProtocol) -> RecordResult<NodeDraft> {
     let (name, _) = record_header(fields.first().ok_or("record header is missing")?)
         .ok_or("record header is malformed")?;
     let server = normalize_host(
@@ -125,7 +122,8 @@ fn parse_named(fields: &[Field], protocol: &'static str) -> RecordResult<Mapping
     }
     let port = parse_port(fields.get(2).ok_or("record port is missing")?.value.trim())
         .ok_or("record port is invalid")?;
-    let (positions, mut options) = positional_options(fields, 3, Dialect::Named, protocol)?;
+    let (positions, mut options) =
+        positional_options(fields, 3, Dialect::Named, protocol.as_str())?;
     options.remove("tag");
     normalize_protocol(
         Dialect::Named,
@@ -138,11 +136,12 @@ fn parse_named(fields: &[Field], protocol: &'static str) -> RecordResult<Mapping
     )
 }
 
-fn parse_qx(fields: &[Field], protocol: &'static str) -> RecordResult<Mapping> {
+fn parse_qx(fields: &[Field], protocol: NodeProtocol) -> RecordResult<NodeDraft> {
     let (_, endpoint) = record_header(fields.first().ok_or("record header is missing")?)
         .ok_or("record header is malformed")?;
     let (server, port) = parse_endpoint(endpoint).ok_or("record endpoint is invalid")?;
-    let (positions, mut options) = positional_options(fields, 1, Dialect::QuantumultX, protocol)?;
+    let (positions, mut options) =
+        positional_options(fields, 1, Dialect::QuantumultX, protocol.as_str())?;
     if !positions.is_empty() {
         return Err("Quantumult X record has a positional field");
     }
@@ -160,25 +159,286 @@ fn parse_qx(fields: &[Field], protocol: &'static str) -> RecordResult<Mapping> {
 
 fn normalize_protocol(
     dialect: Dialect,
-    protocol: &'static str,
+    protocol: NodeProtocol,
     name: String,
     server: String,
     port: u16,
-    positions: &[String],
+    positions: &[&str],
     mut options: RecordOptions,
-) -> RecordResult<Mapping> {
-    if protocol == "vless" && options.contains("vless_mode") {
+) -> RecordResult<NodeDraft> {
+    if protocol == NodeProtocol::VLess && options.contains("vless_mode") {
         return Err("VLESS vless_mode was removed");
     }
-    consume_record_controls(protocol, &mut options)?;
-    let mut map = base_mapping(protocol, name, server, port);
-    apply_security(&mut map, dialect, protocol, &mut options)?;
-    apply_protocol(&mut map, dialect, protocol, positions, &mut options)?;
-    apply_udp_options(&mut map, &mut options)?;
-    if options.values().any(|value| !is_disabled_wire_value(value)) {
+    consume_record_controls(protocol.as_str(), &mut options)?;
+    let mut outbound = OutboundConfig::from_protocol(protocol);
+    let mut errors = AdmissionError::default();
+    apply_security(&mut outbound, dialect, &mut options, &mut errors)?;
+    let positional = |at: usize| {
+        (dialect == Dialect::Named)
+            .then(|| positions.get(at).map(|v| (*v).to_owned()))
+            .flatten()
+    };
+    match &mut outbound {
+        OutboundConfig::Shadowsocks(c) => {
+            let keys = if dialect == Dialect::Named {
+                ["encrypt-method", "method", "cipher"]
+            } else {
+                ["method", "cipher", "encrypt-method"]
+            };
+            let cipher = take_credential_alias(&mut options, &keys)?.or_else(|| positional(0));
+            let password =
+                take_credential_alias(&mut options, &["password"])?.or_else(|| positional(1));
+            c.encryption = Some(required(cipher)?);
+            c.password = Some(required(password)?);
+            if take_any_active(&mut options, &["plugin", "plugin-opts", "plugin_opts"]) {
+                return Err("Shadowsocks plugins are unsupported");
+            }
+            if let Some(v) = take_raw(&mut options, &["obfs"])
+                && !v.trim().is_empty()
+                && (dialect == Dialect::Named || !v.eq_ignore_ascii_case("none"))
+            {
+                return Err("Shadowsocks obfuscation is unsupported");
+            }
+        }
+        OutboundConfig::Socks5(c) => {
+            c.username =
+                take_credential_alias(&mut options, &["username"])?.or_else(|| positional(0));
+            c.password =
+                take_credential_alias(&mut options, &["password"])?.or_else(|| positional(1));
+            if dialect == Dialect::QuantumultX
+                && take_raw(&mut options, &["obfs"]).is_some_and(|v| !v.trim().is_empty())
+            {
+                return Err("SOCKS5 obfuscation is unsupported");
+            }
+        }
+        OutboundConfig::Vmess(c) => {
+            let id = match dialect {
+                Dialect::Named => {
+                    take_credential_alias(&mut options, &["username", "uuid", "password"])?
+                        .or_else(|| {
+                            positions
+                                .iter()
+                                .find(|v| looks_like_uuid(v))
+                                .map(|v| (*v).to_owned())
+                        })
+                        .or_else(|| positional(1))
+                }
+                Dialect::QuantumultX => {
+                    take_credential_alias(&mut options, &["password", "uuid", "username"])?
+                }
+            };
+            c.uuid = Some(required(id)?);
+            let cipher = match dialect {
+                Dialect::Named => {
+                    take_vmess_cipher_alias(&mut options, &["method", "encryption", "cipher"])?
+                        .or_else(|| {
+                            positions
+                                .first()
+                                .filter(|v| !looks_like_uuid(v))
+                                .map(|v| (*v).to_owned())
+                        })
+                }
+                Dialect::QuantumultX => {
+                    take_vmess_cipher_alias(&mut options, &["method", "cipher"])?
+                }
+            };
+            c.encryption = errors
+                .field(At::Credential, vmess_cipher(cipher.as_deref()))
+                .flatten()
+                .map(str::to_owned);
+            if dialect == Dialect::Named {
+                apply_transport(&mut c.transport, &mut options, positions)?;
+            }
+        }
+        OutboundConfig::Trojan(c) => {
+            c.password = Some(required(
+                take_credential_alias(&mut options, &["password"])?.or_else(|| positional(0)),
+            )?);
+            if dialect == Dialect::Named {
+                apply_transport(&mut c.transport, &mut options, positions)?;
+            }
+        }
+        OutboundConfig::Vless(c) => {
+            let keys = if dialect == Dialect::Named {
+                ["uuid", "password"]
+            } else {
+                ["password", "uuid"]
+            };
+            c.uuid = Some(required(
+                take_credential_alias(&mut options, &keys)?.or_else(|| positional(0)),
+            )?);
+            if dialect == Dialect::QuantumultX {
+                c.encryption = nonblank(take_credential_alias(
+                    &mut options,
+                    &["method", "encryption"],
+                )?);
+            }
+            c.flow = take_optional_flow_alias(&mut options, dialect)?;
+            if dialect == Dialect::Named {
+                apply_transport(&mut c.transport, &mut options, positions)?;
+            }
+            for key in ["packet-addr", "packet_addr", "packetaddr"] {
+                if let Some(v) = options.remove(key)
+                    && parse_bool(&v).ok_or("record boolean option is invalid")?
+                {
+                    return Err("VLESS packet-addr is unsupported");
+                }
+            }
+            c.udp_encoding = match take_vless_packet_encoding_alias(&mut options)? {
+                Some("xudp") => VlessUdpEncoding::Xudp,
+                Some(_) => VlessUdpEncoding::Native,
+                None => VlessUdpEncoding::Auto,
+            };
+        }
+        OutboundConfig::Hysteria2(c) => {
+            c.auth = take_credential_alias(&mut options, &["password", "auth"])?
+                .or_else(|| positional(0));
+            c.up_mbps = nonblank(take_option(
+                &mut options,
+                &["upload-bandwidth", "up-mbps", "upmbps"],
+            ))
+            .and_then(|s| errors.field(At::Window, scalars::rate_text(&s)));
+            c.down_mbps = nonblank(take_option(
+                &mut options,
+                &["download-bandwidth", "down-mbps", "downmbps"],
+            ))
+            .and_then(|s| errors.field(At::Window, scalars::rate_text(&s)));
+            c.port_hopping = nonblank(take_option(
+                &mut options,
+                &["mport", "port-hopping", "port_hopping"],
+            ))
+            .and_then(|s| errors.field(At::Window, scalars::checked_hopping_text(s)))
+            .flatten();
+            c.hop_interval = take_duration_alias(&mut options)?;
+            if let Some(obfs) = take_option(&mut options, &["obfs"])
+                && !obfs.eq_ignore_ascii_case("none")
+            {
+                if !obfs.eq_ignore_ascii_case("salamander") {
+                    return Err("Hysteria obfuscation is unsupported");
+                }
+                c.obfs = nonblank(take_option(&mut options, &["obfs-password"]));
+                if c.obfs.is_none() {
+                    errors.reject(At::Credential, "Hysteria2 salamander password is missing");
+                }
+            }
+        }
+        OutboundConfig::Tuic(c) => {
+            let id = take_credential_alias(&mut options, &["uuid", "username"])?
+                .or_else(|| positional(0));
+            c.password =
+                take_credential_alias(&mut options, &["password"])?.or_else(|| positional(1));
+            c.uuid = Some(required(id)?);
+        }
+        OutboundConfig::Juicity(c) => {
+            let id = take_credential_alias(&mut options, &["uuid", "username"])?
+                .or_else(|| positional(0));
+            let pw = take_credential_alias(&mut options, &["password"])?.or_else(|| positional(1));
+            c.uuid = Some(required(id)?);
+            c.password = Some(required(pw)?);
+        }
+        OutboundConfig::AnyTls(c) => {
+            c.password = Some(required(
+                take_credential_alias(&mut options, &["password"])?.or_else(|| positional(0)),
+            )?);
+            c.network = take_packet_network(&mut options)?;
+        }
+        OutboundConfig::Direct
+        | OutboundConfig::Block
+        | OutboundConfig::Chain(_)
+        | OutboundConfig::WireGuard(_) => return Err("record protocol is unsupported"),
+    }
+    if protocol.capabilities().quic {
+        let congestion = nonblank(take_option(
+            &mut options,
+            &["congestion-control", "congestion"],
+        ));
+        if let OutboundConfig::Tuic(c) = &mut outbound {
+            c.congestion = congestion;
+        }
+        apply_alpn(
+            &mut outbound,
+            nonblank(take_option(&mut options, &["alpn"])),
+            &mut errors,
+        );
+        let mtu = nonblank(take_option(&mut options, &["mtu"])).and_then(|s| {
+            errors.field(
+                At::Mtu,
+                s.trim()
+                    .parse()
+                    .map_err(|_| "field must be a non-negative integer")
+                    .and_then(scalars::quic_mtu),
+            )
+        });
+        match &mut outbound {
+            OutboundConfig::Hysteria2(c) => c.quic.mtu = mtu,
+            OutboundConfig::Tuic(c) => c.quic.mtu = mtu,
+            OutboundConfig::Juicity(c) => c.quic.mtu = mtu,
+            _ => unreachable!(),
+        };
+    }
+    let udp = take_bool_alias(&mut options, &["udp", "udp-relay"])?;
+    if options.values().any(|v| !is_disabled_wire_value(v)) {
         return Err("record has an unsupported active option");
     }
-    Ok(map)
+    let network = |b| if b { "tcp,udp" } else { "tcp" }.to_owned();
+    match &mut outbound {
+        OutboundConfig::Trojan(c) => c.network = udp.map(network),
+        OutboundConfig::Vmess(c) => c.network = udp.filter(|v| !*v).map(network),
+        OutboundConfig::Vless(c) => {
+            let enc = (c.udp_encoding != VlessUdpEncoding::Auto).then_some(c.udp_encoding);
+            let (encoding, mux, allowed) = vless_packet_options(udp, enc, None, None, false)?;
+            c.udp_encoding = encoding;
+            c.multiplex = mux;
+            c.network = (!allowed).then(|| "tcp".into());
+        }
+        OutboundConfig::AnyTls(c) => {
+            let claim = c
+                .network
+                .as_deref()
+                .map(packet_network)
+                .transpose()?
+                .flatten();
+            if claim.zip(udp).is_some_and(|(a, b)| a != b) {
+                errors.reject(At::Network, "AnyTLS network conflicts with udp");
+            }
+            if c.network.is_none() {
+                c.network = udp.map(network);
+            }
+        }
+        _ if udp == Some(false) => {
+            errors.reject(At::Udp, "UDP restriction is unsupported for this protocol")
+        }
+        _ => {}
+    }
+    errors.finish()?;
+    Ok(physical_draft(name, server, port, outbound))
+}
+
+fn nonblank(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
+fn required(value: Option<String>) -> RecordResult<String> {
+    nonblank(value).ok_or("required record credential is missing")
+}
+
+fn apply_alpn(out: &mut OutboundConfig, value: Option<String>, errors: &mut AdmissionError) {
+    let Some(value) = value else { return };
+    match out {
+        OutboundConfig::Tuic(c) => c.alpn = Some(value),
+        OutboundConfig::Hysteria2(_) | OutboundConfig::Juicity(_) => {
+            if !value.split(',').all(|s| s.trim() == "h3") {
+                errors.reject(At::Alpn, "unsupported fixed QUIC ALPN");
+            }
+        }
+        _ => match out.tls_mut() {
+            Some(tls) => tls.alpn = value.split(',').map(|s| s.trim().to_owned()).collect(),
+            None => errors.reject(
+                At::TlsSupport,
+                "TLS settings are unsupported for this protocol",
+            ),
+        },
+    }
 }
 
 fn record_header(field: &Field) -> Option<(&str, &str)> {
@@ -232,13 +492,6 @@ fn consume_record_controls(protocol: &str, options: &mut RecordOptions) -> Recor
     Ok(())
 }
 
-fn apply_udp_options(map: &mut Mapping, options: &mut RecordOptions) -> RecordResult<()> {
-    if let Some(enabled) = take_bool_alias(options, &["udp", "udp-relay"])? {
-        put_bool(map, "udp", enabled);
-    }
-    Ok(())
-}
-
 fn is_disabled_wire_value(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -246,23 +499,12 @@ fn is_disabled_wire_value(value: &str) -> bool {
     )
 }
 
-fn base_mapping(protocol: &str, name: String, server: String, port: u16) -> Mapping {
-    let mut map = Mapping::new();
-    put_str(&mut map, "type", protocol);
-    if !name.trim().is_empty() {
-        put_str(&mut map, "name", name);
-    }
-    put_str(&mut map, "server", server);
-    put_u64(&mut map, "port", port.into());
-    map
-}
-
-fn positional_options(
-    fields: &[Field],
+fn positional_options<'a>(
+    fields: &'a [Field],
     start: usize,
     dialect: Dialect,
     protocol: &str,
-) -> RecordResult<(Vec<String>, RecordOptions)> {
+) -> RecordResult<(Vec<&'a str>, RecordOptions)> {
     let mut positions = Vec::new();
     let mut options = RecordOptions::default();
     for field in fields.iter().skip(start) {
@@ -276,14 +518,14 @@ fn positional_options(
                 && looks_like_base64_credential(&field.value))
         {
             positions.push(if field.quoted {
-                field.value.clone()
+                field.value.as_str()
             } else {
-                field.value.trim().to_string()
+                field.value.trim()
             });
             continue;
         }
         let Some((key, value)) = field.value.split_once('=') else {
-            positions.push(field.value.trim().to_string());
+            positions.push(field.value.trim());
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
@@ -333,293 +575,93 @@ fn is_harmless_metadata(key: &str) -> bool {
         || key.ends_with("_remark")
 }
 
-fn apply_protocol(
-    map: &mut Mapping,
-    dialect: Dialect,
-    protocol: &str,
-    positions: &[String],
-    options: &mut RecordOptions,
-) -> RecordResult<()> {
-    match protocol {
-        "ss" => {
-            let cipher = match dialect {
-                Dialect::Named => {
-                    take_credential_alias(options, &["encrypt-method", "method", "cipher"])?
-                        .or_else(|| positions.first().cloned())
-                }
-                Dialect::QuantumultX => {
-                    take_credential_alias(options, &["method", "cipher", "encrypt-method"])?
-                }
-            };
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.get(1).cloned())
-                    .flatten()
-            });
-            set_required(map, "cipher", cipher)?;
-            set_required(map, "password", password)?;
-            if take_any_active(options, &["plugin", "plugin-opts", "plugin_opts"]) {
-                return Err("Shadowsocks plugins are unsupported");
-            }
-            if let Some(obfs) = take_raw(options, &["obfs"])
-                && match dialect {
-                    Dialect::Named => !obfs.trim().is_empty(),
-                    Dialect::QuantumultX => {
-                        !obfs.trim().is_empty() && !obfs.eq_ignore_ascii_case("none")
-                    }
-                }
-            {
-                return Err("Shadowsocks obfuscation is unsupported");
-            }
-        }
-        "socks5" => {
-            let username = take_credential_alias(options, &["username"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.get(1).cloned())
-                    .flatten()
-            });
-            set_credential(map, "username", username);
-            set_credential(map, "password", password);
-            if dialect == Dialect::QuantumultX
-                && take_raw(options, &["obfs"]).is_some_and(|value| !value.trim().is_empty())
-            {
-                return Err("SOCKS5 obfuscation is unsupported");
-            }
-        }
-        "vmess" => {
-            let uuid = match dialect {
-                Dialect::Named => {
-                    take_credential_alias(options, &["username", "uuid", "password"])?
-                        .or_else(|| {
-                            positions
-                                .iter()
-                                .find(|value| looks_like_uuid(value))
-                                .cloned()
-                        })
-                        .or_else(|| positions.get(1).cloned())
-                }
-                Dialect::QuantumultX => {
-                    take_credential_alias(options, &["password", "uuid", "username"])?
-                }
-            };
-            set_required(map, "uuid", uuid)?;
-            let cipher = match dialect {
-                Dialect::Named => {
-                    take_vmess_cipher_alias(options, &["method", "encryption", "cipher"])?
-                        .or_else(|| positions.first().filter(|v| !looks_like_uuid(v)).cloned())
-                }
-                Dialect::QuantumultX => take_vmess_cipher_alias(options, &["method", "cipher"])?,
-            };
-            set_optional(map, "cipher", cipher);
-            if dialect == Dialect::Named {
-                apply_transport(map, options, positions)?;
-            }
-        }
-        "trojan" => {
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            set_required(map, "password", password)?;
-            if dialect == Dialect::Named {
-                apply_transport(map, options, positions)?;
-            }
-        }
-        "vless" => {
-            let uuid = match dialect {
-                Dialect::Named => take_credential_alias(options, &["uuid", "password"])?
-                    .or_else(|| positions.first().cloned()),
-                Dialect::QuantumultX => take_credential_alias(options, &["password", "uuid"])?,
-            };
-            set_required(map, "uuid", uuid)?;
-            if dialect == Dialect::QuantumultX {
-                set_optional(
-                    map,
-                    "encryption",
-                    take_credential_alias(options, &["method", "encryption"])?,
-                );
-            }
-            let flow = take_optional_flow_alias(options, dialect)?;
-            set_optional(map, "flow", flow);
-            if dialect == Dialect::Named {
-                apply_transport(map, options, positions)?;
-            }
-            apply_vless_packet_encoding(map, options)?;
-        }
-        "hysteria2" => {
-            let auth = take_credential_alias(options, &["password", "auth"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            set_credential(map, "auth", auth);
-            apply_hysteria(map, options)?;
-            apply_quic_common(map, options);
-        }
-        "tuic" => {
-            let uuid = take_credential_alias(options, &["uuid", "username"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.get(1).cloned())
-                    .flatten()
-            });
-            set_required(map, "uuid", uuid)?;
-            set_credential(map, "password", password);
-            apply_quic_common(map, options);
-        }
-        "juicity" => {
-            let uuid = take_credential_alias(options, &["uuid", "username"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.get(1).cloned())
-                    .flatten()
-            });
-            set_required(map, "uuid", uuid)?;
-            set_required(map, "password", password)?;
-            apply_quic_common(map, options);
-        }
-        "anytls" => {
-            let password = take_credential_alias(options, &["password"])?.or_else(|| {
-                (dialect == Dialect::Named)
-                    .then(|| positions.first().cloned())
-                    .flatten()
-            });
-            set_required(map, "password", password)?;
-            set_optional(map, "network", take_packet_network(options)?);
-        }
-        _ => return Err("record protocol is unsupported"),
-    }
-    Ok(())
-}
-
 fn apply_transport(
-    map: &mut Mapping,
+    stream: &mut StreamTransportOptions,
     options: &mut RecordOptions,
-    positions: &[String],
+    positions: &[&str],
 ) -> RecordResult<()> {
-    let mut transport: Option<&str> =
-        take_stream_transport_alias(options, &["transport", "network"])?
-            .filter(|value| !value.is_empty());
+    let declared =
+        take_stream_transport_alias(options, &["transport", "network"])?.filter(|v| !v.is_empty());
     let ws = take_bool(options, &["ws"])?;
-    if transport.is_none() && ws == Some(true) {
-        transport = Some("ws");
-    }
-    let transport = transport.or_else(|| {
-        positions
-            .iter()
-            .find(|value| {
-                honk_config::options::vocab::xhttp_stream_transport(value).is_ok()
-                    || matches!(value.as_str(), "h2" | "httpupgrade")
-            })
-            .map(String::as_str)
+    let transport = declared.or((ws == Some(true)).then_some("ws")).or_else(|| {
+        positions.iter().copied().find(|v| {
+            honk_config::options::vocab::xhttp_stream_transport(v).is_ok()
+                || matches!(*v, "h2" | "httpupgrade")
+        })
     });
-    let Some(transport) = transport else {
-        return Ok(());
-    };
-    let transport = stream_transport(transport)?;
-    put_str(map, "network", transport.to_string());
-    if transport == "ws" {
-        set_optional(
-            map,
-            "ws-path",
-            take_option(options, &["ws-path", "path", "obfs-uri"]),
-        );
-        set_optional(
-            map,
-            "ws-host",
-            take_option(options, &["ws-host", "host", "obfs-host"]),
-        );
-        if let Some(headers) = take_option(options, &["ws-headers"]) {
-            let host = headers
-                .split_once(':')
-                .filter(|(key, _)| key.trim().eq_ignore_ascii_case("host"))
-                .map(|(_, value)| value.trim().to_string())
-                .ok_or("record websocket headers are unsupported")?;
-            put_str(map, "ws-host", host);
+    let Some(kind) = transport else { return Ok(()) };
+    let normalized = stream_transport(kind)?;
+    if stream.transport != normalized {
+        normalized.clone_into(&mut stream.transport);
+    }
+    match normalized {
+        "ws" => {
+            stream.ws_path = nonblank(take_option(options, &["ws-path", "path", "obfs-uri"]));
+            stream.ws_host = nonblank(take_option(options, &["ws-host", "host", "obfs-host"]));
+            if let Some(headers) = take_option(options, &["ws-headers"]) {
+                let (_, v) = headers
+                    .split_once(':')
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
+                    .ok_or("record websocket headers are unsupported")?;
+                stream.ws_host = nonblank(Some(v.trim().to_owned()));
+            }
         }
-    } else if transport == "grpc" {
-        set_optional(
-            map,
-            "grpc-service",
-            take_option(
+        "grpc" => {
+            stream.grpc_service = nonblank(take_option(
                 options,
                 &["grpc-service-name", "grpc-service", "service-name"],
-            ),
-        );
+            ))
+        }
+        _ => {}
     }
     Ok(())
 }
 
 fn apply_security(
-    map: &mut Mapping,
+    out: &mut OutboundConfig,
     dialect: Dialect,
-    protocol: &str,
     options: &mut RecordOptions,
+    errors: &mut AdmissionError,
 ) -> RecordResult<()> {
+    let protocol = out.protocol();
+    let capable = protocol.capabilities().tls;
     let mut obfs_tls = None;
     let mut obfs_sni = None;
-    if matches!(protocol, "vmess" | "trojan" | "vless") {
-        match (dialect, take_option(options, &["obfs"])) {
-            (Dialect::Named, Some(obfs))
-                if !matches!(obfs.to_ascii_lowercase().as_str(), "none" | "tcp") =>
-            {
-                return Err("record obfuscation is unsupported");
-            }
-            (Dialect::Named, _) | (Dialect::QuantumultX, None) => {}
-            (Dialect::QuantumultX, Some(obfs)) => {
-                let obfs = obfs.to_ascii_lowercase();
-                match obfs.as_str() {
-                    "none" | "tcp" => {}
-                    "ws" | "wss" => {
-                        put_str(map, "network", "ws");
-                        obfs_tls = Some(obfs == "wss");
-                        set_optional(map, "ws-path", take_option(options, &["obfs-uri", "path"]));
-                        let host = take_option(options, &["obfs-host", "host"]);
-                        set_optional(map, "ws-host", host.clone());
-                        if obfs == "wss" {
-                            obfs_sni = host;
-                        }
-                    }
-                    "over-tls" => {
-                        put_str(map, "network", "tcp");
-                        obfs_tls = Some(true);
-                        obfs_sni = take_option(options, &["obfs-host", "host"]);
-                    }
-                    _ => return Err("Quantumult X obfuscation is unsupported"),
+    if let Some(stream) = out.transport_mut()
+        && let Some(obfs) = take_option(options, &["obfs"])
+    {
+        match (dialect, obfs.to_ascii_lowercase().as_str()) {
+            (_, "none" | "tcp") => {}
+            (Dialect::Named, _) => return Err("record obfuscation is unsupported"),
+            (Dialect::QuantumultX, kind @ ("ws" | "wss")) => {
+                "ws".clone_into(&mut stream.transport);
+                obfs_tls = Some(kind == "wss");
+                stream.ws_path = nonblank(take_option(options, &["obfs-uri", "path"]));
+                stream.ws_host = nonblank(take_option(options, &["obfs-host", "host"]));
+                if kind == "wss" {
+                    obfs_sni = stream.ws_host.clone();
                 }
             }
+            (Dialect::QuantumultX, "over-tls") => {
+                obfs_tls = Some(true);
+                obfs_sni = take_option(options, &["obfs-host", "host"]);
+            }
+            (Dialect::QuantumultX, _) => return Err("Quantumult X obfuscation is unsupported"),
         }
     }
-
     let tls = take_bool(options, &["tls"])?;
-    let over_tls = take_bool(options, &["over-tls"])?;
-    if tls.is_some() && over_tls.is_some() && tls != over_tls {
+    let over = take_bool(options, &["over-tls"])?;
+    if tls.zip(over).is_some_and(|(a, b)| a != b) {
         return Err("record TLS aliases conflict");
     }
-    let mut tls_setting = over_tls.or(tls).or(obfs_tls);
-    let security = take_option(options, &["security"]).map(|value| value.to_ascii_lowercase());
-    match security.as_deref() {
-        None => {}
-        Some("none") => tls_setting = Some(false),
-        Some("tls" | "reality") => tls_setting = Some(true),
+    let security = take_option(options, &["security"]).map(|v| v.to_ascii_lowercase());
+    let mut enabled = match security.as_deref() {
+        None => over.or(tls).or(obfs_tls),
+        Some("none") => Some(false),
+        Some("tls" | "reality") => Some(true),
         Some(_) => return Err("record security mode is unsupported"),
-    }
-
-    let (public_key, short_id, spider_x) = match dialect {
+    };
+    let (pk, sid, spider) = match dialect {
         Dialect::Named => (
             take_option(options, &["public-key", "reality-public-key"]),
             take_option(options, &["short-id", "reality-short-id"]),
@@ -631,72 +673,52 @@ fn apply_security(
             None,
         ),
     };
-    let reality_fields = public_key.is_some() || short_id.is_some() || spider_x.is_some();
-    let reality_requested = reality_fields || security.as_deref() == Some("reality");
-    if reality_requested && !matches!(protocol, "vless" | "trojan") {
+    let fields = pk.is_some() || sid.is_some() || spider.is_some();
+    let reality = fields || security.as_deref() == Some("reality");
+    if reality && !matches!(protocol, NodeProtocol::VLess | NodeProtocol::Trojan) {
         return Err("REALITY is unsupported for this record protocol");
     }
-    if reality_fields && security.as_deref() == Some("none") {
+    if fields && security.as_deref() == Some("none") {
         return Err("REALITY conflicts with security=none");
     }
-    if reality_requested
-        && (tls == Some(false) || over_tls == Some(false) || obfs_tls == Some(false))
-    {
+    if reality && [tls, over, obfs_tls].contains(&Some(false)) {
         return Err("REALITY conflicts with disabled TLS");
     }
-    if reality_requested {
-        let public_key = public_key.ok_or("REALITY public key is missing")?;
-        let mut reality = Mapping::new();
-        put_str(&mut reality, "public-key", public_key);
-        if let Some(value) = short_id {
-            put_str(&mut reality, "short-id", value);
+    if reality {
+        let pk = pk.ok_or("REALITY public key is missing")?;
+        let cfg = out.tls_mut().expect("REALITY protocol");
+        if pk.trim().is_empty() {
+            errors.reject(At::Reality, "REALITY public key is missing");
         }
-        if let Some(value) = spider_x {
-            put_str(&mut reality, "spider-x", value);
-        }
-        map.insert(
-            Value::String("reality-opts".to_string()),
-            Value::Mapping(reality),
-        );
-        tls_setting = Some(true);
+        cfg.reality_public_key = Some(pk);
+        cfg.reality_short_id = sid;
+        cfg.reality_spider_x = Some(nonblank(spider).unwrap_or_else(|| "/".into()));
+        enabled = Some(true);
     }
-    if let Some(enabled) = tls_setting {
-        put_bool(map, "tls", enabled);
-    }
-
     let explicit_skip =
         take_bool_alias(options, &["skip-cert-verify", "allow-insecure", "insecure"])?;
-    let verification = take_bool_alias(options, &["tls-verification"])?;
-    if verification == Some(true) && !tls_capable(protocol) {
+    let verify = take_bool_alias(options, &["tls-verification"])?;
+    if verify == Some(true) && !capable {
         return Err("TLS verification is unsupported for this protocol");
     }
-    let skip = if tls_capable(protocol) {
-        match (verification.map(|verify| !verify), explicit_skip) {
-            (Some(verification), Some(explicit)) if verification != explicit => {
-                return Err("record TLS verification aliases conflict");
-            }
-            (Some(verification), _) => Some(verification),
-            (None, explicit) => explicit,
+    let skip = if capable {
+        match (verify.map(|v| !v), explicit_skip) {
+            (Some(a), Some(b)) if a != b => return Err("record TLS verification aliases conflict"),
+            (a, b) => a.or(b),
         }
     } else {
         explicit_skip
     };
-    if let Some(skip) = skip {
-        put_bool(map, "skip-cert-verify", skip);
-    }
-
-    let qx_cert_pin = take_option(options, &["tls-cert-sha256"]);
-    let qx_public_pin = take_option(options, &["tls-pubkey-sha256"]);
-    if (qx_cert_pin.is_some() || qx_public_pin.is_some())
-        && !(dialect == Dialect::QuantumultX && verification == Some(false))
+    let qx_cert = take_option(options, &["tls-cert-sha256"]);
+    let qx_key = take_option(options, &["tls-pubkey-sha256"]);
+    if (qx_cert.is_some() || qx_key.is_some())
+        && !(dialect == Dialect::QuantumultX && verify == Some(false))
     {
         return Err("Quantumult X certificate pins are unsupported");
     }
-    if let Some(pin) = take_option(options, &["server-cert-fingerprint-sha256"]) {
-        if dialect != Dialect::Named {
-            return Err("certificate fingerprint is unsupported for this dialect");
-        }
-        put_str(map, "pin-sha256", pin);
+    let pin = take_option(options, &["server-cert-fingerprint-sha256"]);
+    if pin.is_some() && dialect != Dialect::Named {
+        return Err("certificate fingerprint is unsupported for this dialect");
     }
     if take_any_active(options, &["client-cert", "server-cert-verify-name"])
         || take_any_active(
@@ -710,30 +732,45 @@ fn apply_security(
     {
         return Err("record requires unsupported TLS behavior");
     }
-
-    let servername = take_optional_text_alias(
+    let sni = take_optional_text_alias(
         options,
         &["servername", "server-name", "sni", "tls-name", "tls-host"],
     )?
     .or(obfs_sni);
-    if servername
+    if sni
         .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("off"))
+        .is_some_and(|s| s.eq_ignore_ascii_case("off"))
     {
         return Err("disabling SNI is unsupported");
     }
-    set_optional(map, "servername", servername);
-
-    if dialect == Dialect::Named {
-        set_optional(map, "alpn", take_option(options, &["alpn"]));
+    if let Some(cfg) = out.tls_mut() {
+        cfg.enabled = enabled.unwrap_or_else(|| requires_tls(protocol));
+        cfg.sni = nonblank(sni);
+        cfg.skip_cert_verify = skip.unwrap_or(false);
+        cfg.pin_sha256 = pin;
+        if requires_tls(protocol) && !cfg.enabled {
+            errors.reject(At::MandatoryTls, "this imported protocol requires TLS");
+        }
+    } else if enabled == Some(true)
+        || skip == Some(true)
+        || pin.is_some()
+        || nonblank(sni).is_some()
+    {
+        errors.reject(
+            At::TlsSupport,
+            "TLS settings are unsupported for this protocol",
+        );
     }
-    let tls_alpn = take_option(options, &["tls-alpn"]);
-    if tls_alpn.is_some() && !(dialect == Dialect::QuantumultX && reality_requested) {
+    if dialect == Dialect::Named {
+        apply_alpn(out, nonblank(take_option(options, &["alpn"])), errors);
+    }
+    if take_option(options, &["tls-alpn"]).is_some()
+        && !(dialect == Dialect::QuantumultX && reality)
+    {
         return Err("custom TLS ALPN is unsupported");
     }
-    if let Some(disabled) = take_bool(options, &["tls-no-session-ticket"])?
-        && disabled
-        && !(dialect == Dialect::QuantumultX && reality_requested)
+    if take_bool(options, &["tls-no-session-ticket"])? == Some(true)
+        && !(dialect == Dialect::QuantumultX && reality)
     {
         return Err("disabling TLS session tickets is unsupported");
     }
@@ -743,83 +780,17 @@ fn apply_security(
     Ok(())
 }
 
-fn tls_capable(protocol: &str) -> bool {
-    matches!(
-        protocol,
-        "trojan" | "vmess" | "vless" | "hysteria2" | "tuic" | "juicity" | "anytls"
-    )
-}
-
-fn apply_vless_packet_encoding(map: &mut Mapping, options: &mut RecordOptions) -> RecordResult<()> {
-    for key in ["packet-addr", "packet_addr", "packetaddr"] {
-        if let Some(value) = options.remove(key)
-            && parse_bool(&value).ok_or("record boolean option is invalid")?
-        {
-            return Err("VLESS packet-addr is unsupported");
-        }
-    }
-    if let Some(encoding) = take_vless_packet_encoding_alias(options)? {
-        put_str(map, "packet-encoding", encoding);
-    }
-    Ok(())
-}
-
-fn apply_hysteria(map: &mut Mapping, options: &mut RecordOptions) -> RecordResult<()> {
-    set_optional(
-        map,
-        "upload-bandwidth",
-        take_option(options, &["upload-bandwidth", "up-mbps", "upmbps"]),
-    );
-    set_optional(
-        map,
-        "download-bandwidth",
-        take_option(options, &["download-bandwidth", "down-mbps", "downmbps"]),
-    );
-    set_optional(
-        map,
-        "mport",
-        take_option(options, &["mport", "port-hopping", "port_hopping"]),
-    );
-    if let Some(seconds) = take_duration_alias(options)? {
-        put_u64(map, "mhop", seconds);
-    }
-    if let Some(obfs) = take_option(options, &["obfs"]) {
-        if !matches!(obfs.to_ascii_lowercase().as_str(), "none" | "salamander") {
-            return Err("Hysteria obfuscation is unsupported");
-        }
-        if !obfs.eq_ignore_ascii_case("none") {
-            put_str(map, "obfs", obfs);
-            set_optional(
-                map,
-                "obfs-password",
-                take_option(options, &["obfs-password"]),
-            );
-        }
-    }
-    Ok(())
-}
-
-fn apply_quic_common(map: &mut Mapping, options: &mut RecordOptions) {
-    set_optional(
-        map,
-        "congestion-control",
-        take_option(options, &["congestion-control", "congestion"]),
-    );
-    set_optional(map, "alpn", take_option(options, &["alpn"]));
-    set_optional(map, "mtu", take_option(options, &["mtu"]));
-}
-
-fn canonical_type(value: &str) -> Option<&'static str> {
+fn canonical_type(value: &str) -> Option<NodeProtocol> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "ss" | "shadowsocks" => Some("ss"),
-        "socks5" | "socks" => Some("socks5"),
-        "trojan" => Some("trojan"),
-        "vmess" => Some("vmess"),
-        "vless" => Some("vless"),
-        "hysteria2" | "hy2" => Some("hysteria2"),
-        "tuic" => Some("tuic"),
-        "juicity" => Some("juicity"),
-        "anytls" => Some("anytls"),
+        "ss" | "shadowsocks" => Some(NodeProtocol::SS),
+        "socks5" | "socks" => Some(NodeProtocol::Socks5),
+        "trojan" => Some(NodeProtocol::Trojan),
+        "vmess" => Some(NodeProtocol::VMess),
+        "vless" => Some(NodeProtocol::VLess),
+        "hysteria2" | "hy2" => Some(NodeProtocol::Hysteria2),
+        "tuic" => Some(NodeProtocol::Tuic),
+        "juicity" => Some(NodeProtocol::Juicity),
+        "anytls" => Some(NodeProtocol::AnyTLS),
         _ => None,
     }
 }
@@ -849,38 +820,6 @@ fn normalize_host(value: &str) -> String {
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(value.trim())
         .to_string()
-}
-
-fn set_required(map: &mut Mapping, key: &str, value: Option<String>) -> RecordResult<()> {
-    let value = value
-        .filter(|value| !value.trim().is_empty())
-        .ok_or("required record credential is missing")?;
-    put_str(map, key, value);
-    Ok(())
-}
-
-fn set_optional(map: &mut Mapping, key: &str, value: Option<String>) {
-    if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-        put_str(map, key, value);
-    }
-}
-
-fn set_credential(map: &mut Mapping, key: &str, value: Option<String>) {
-    if let Some(value) = value {
-        put_str(map, key, value);
-    }
-}
-
-fn put_str(map: &mut Mapping, key: &str, value: impl Into<String>) {
-    map.insert(Value::String(key.to_string()), Value::String(value.into()));
-}
-
-fn put_bool(map: &mut Mapping, key: &str, value: bool) {
-    map.insert(Value::String(key.to_string()), Value::Bool(value));
-}
-
-fn put_u64(map: &mut Mapping, key: &str, value: u64) {
-    map.insert(Value::String(key.to_string()), Value::Number(value.into()));
 }
 
 fn parse_bool(value: &str) -> Option<bool> {

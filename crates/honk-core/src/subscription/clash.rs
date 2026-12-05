@@ -1,8 +1,8 @@
-//! Build typed nodes from the shared Clash-shaped import vocabulary.
+//! Read original Clash and Mihomo proxy entries.
 
-mod fields;
+pub(super) mod fields;
 pub(super) mod options;
-mod wireguard;
+pub(super) mod wireguard;
 mod xhttp;
 
 use honk_config::node::{Node, OutboundConfig};
@@ -10,14 +10,13 @@ use honk_config::options::vocab::{optional_flow, packet_network, xhttp_stream_tr
 use honk_config::types::NodeProtocol;
 use serde_yaml::Mapping;
 
-pub(super) use self::fields::duration_secs as parse_feed_duration_secs;
 use self::fields::{
     active as yaml_active, active_for_key as yaml_active_for_key, bool_alias as yaml_bool_alias,
     duration_alias as yaml_duration_alias, list_alias as yaml_list_alias, optional_text_alias,
     port_hopping_alias, rate_alias as yaml_rate_alias, text as yaml_text,
     text_alias as yaml_text_alias, u64_alias as yaml_u64_alias,
 };
-use super::yaml_value;
+use super::{FieldError, finish_import, physical_draft, requires_tls, yaml_value};
 
 const STREAM_WINDOW_KEYS: &[&str] = &[
     "initial-stream-receive-window",
@@ -43,33 +42,6 @@ struct ProxySource {
     udp: Option<bool>,
     tls_explicit: Option<bool>,
     tls_enabled: bool,
-}
-
-fn supports_tls(protocol: NodeProtocol) -> bool {
-    matches!(
-        protocol,
-        NodeProtocol::Trojan
-            | NodeProtocol::VMess
-            | NodeProtocol::VLess
-            | NodeProtocol::Hysteria2
-            | NodeProtocol::Tuic
-            | NodeProtocol::Juicity
-            | NodeProtocol::AnyTLS
-    )
-}
-
-fn supports_stream(protocol: NodeProtocol) -> bool {
-    matches!(
-        protocol,
-        NodeProtocol::Trojan | NodeProtocol::VMess | NodeProtocol::VLess
-    )
-}
-
-fn supports_quic(protocol: NodeProtocol) -> bool {
-    matches!(
-        protocol,
-        NodeProtocol::Hysteria2 | NodeProtocol::Tuic | NodeProtocol::Juicity
-    )
 }
 
 fn has_active(mapping: &Mapping, keys: &[&str]) -> bool {
@@ -129,7 +101,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
     if protocol == NodeProtocol::VLess && yaml_value(mapping, "vless_mode").is_some() {
         return Err("VLESS vless_mode was removed");
     }
-    if yaml_value(mapping, "xhttp-opts").is_some() && !supports_stream(protocol) {
+    if yaml_value(mapping, "xhttp-opts").is_some() && !protocol.capabilities().stream {
         return Err("XHTTP options require a stream protocol");
     }
 
@@ -139,7 +111,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
         false,
         "proxy plugins are unsupported",
     )?;
-    if !supports_tls(protocol)
+    if !protocol.capabilities().tls
         && has_active_for_key(
             mapping,
             &[
@@ -170,19 +142,19 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
             "grpc-opts",
             "grpc-service",
         ],
-        supports_stream(protocol),
+        protocol.capabilities().stream,
         "stream transport settings are unsupported for this protocol",
     )?;
     reject_active_unless(
         mapping,
         &["network"],
-        supports_stream(protocol) || protocol == NodeProtocol::AnyTLS,
+        protocol.capabilities().stream || protocol == NodeProtocol::AnyTLS,
         "network settings are unsupported for this protocol",
     )?;
     reject_active_unless(
         mapping,
         &["flow"],
-        supports_stream(protocol),
+        protocol.capabilities().stream,
         "VLESS flow is unsupported for this protocol",
     )?;
     reject_active_unless(
@@ -260,7 +232,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
         protocol == NodeProtocol::Hysteria2,
         "Hysteria2 MTU discovery options are unsupported",
     )?;
-    if !supports_quic(protocol)
+    if !protocol.capabilities().quic
         && (has_active(mapping, QUIC_MTU_KEYS)
             || has_active(mapping, STREAM_WINDOW_KEYS)
             || has_active(mapping, CONN_WINDOW_KEYS))
@@ -278,14 +250,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{proxy_type}-{server}:{port}"));
     let tls_explicit = yaml_bool_alias(mapping, &["tls"])?;
-    let mandatory_tls = matches!(
-        protocol,
-        NodeProtocol::Trojan
-            | NodeProtocol::Hysteria2
-            | NodeProtocol::Tuic
-            | NodeProtocol::Juicity
-            | NodeProtocol::AnyTLS
-    );
+    let mandatory_tls = requires_tls(protocol);
     let tls_enabled = tls_explicit.unwrap_or(mandatory_tls);
     if mandatory_tls && !tls_enabled {
         return Err("this imported protocol requires TLS");
@@ -524,7 +489,7 @@ fn apply_reality(
     if !yaml_active(value) {
         return Ok(());
     }
-    if !supports_stream(protocol) {
+    if !protocol.capabilities().stream {
         return Err("REALITY is unsupported for this protocol");
     }
     if tls_explicit == Some(false) {
@@ -565,7 +530,7 @@ fn apply_tls(
         )?
         .unwrap_or(false);
         tls.pin_sha256 = yaml_text_alias(mapping, &["pin-sha256", "pin_sha256", "fingerprint"])?;
-        if !supports_quic(protocol)
+        if !protocol.capabilities().quic
             && let Some(alpn) = yaml_value(mapping, "alpn")
         {
             tls.alpn = fields::alpn_list(alpn)?;
@@ -574,11 +539,7 @@ fn apply_tls(
     apply_reality(mapping, node, protocol, tls_explicit)
 }
 
-fn apply_quic(
-    mapping: &Mapping,
-    node: &mut Node,
-    tuic_default_alpn: Option<&str>,
-) -> Result<(), &'static str> {
+fn apply_quic(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
     let protocol = node.protocol();
     if matches!(protocol, NodeProtocol::Hysteria2 | NodeProtocol::Juicity)
         && yaml_value(mapping, "alpn").is_some_and(yaml_active)
@@ -634,8 +595,7 @@ fn apply_quic(
                     "congestion",
                 ],
             )?;
-            config.alpn = yaml_list_alias(mapping, &["alpn"])?
-                .or_else(|| tuic_default_alpn.map(str::to_owned));
+            config.alpn = Some(yaml_list_alias(mapping, &["alpn"])?.unwrap_or_else(|| "h3".into()));
             config.init_stream_recv_window = yaml_u64_alias(mapping, STREAM_WINDOW_KEYS)?;
             config.init_conn_recv_window = yaml_u64_alias(mapping, CONN_WINDOW_KEYS)?;
         }
@@ -643,10 +603,7 @@ fn apply_quic(
     }
 
     if let Some(mtu) = yaml_u64_alias(mapping, QUIC_MTU_KEYS)? {
-        let mtu = u16::try_from(mtu).map_err(|_| "QUIC MTU is invalid")?;
-        if !(1200..=65527).contains(&mtu) {
-            return Err("QUIC MTU is invalid");
-        }
+        let mtu = fields::quic_mtu(mtu)?;
         match &mut node.outbound {
             OutboundConfig::Hysteria2(config) => config.quic.mtu = Some(mtu),
             OutboundConfig::Tuic(config) => config.quic.mtu = Some(mtu),
@@ -657,43 +614,19 @@ fn apply_quic(
     Ok(())
 }
 
-fn validate_imported_node(node: &Node) -> Result<(), &'static str> {
-    fn nonempty(value: Option<&String>) -> Result<&String, &'static str> {
-        value
-            .filter(|value| !value.trim().is_empty())
-            .ok_or("required proxy credential is missing")
-    }
-
-    match &node.outbound {
-        OutboundConfig::Shadowsocks(config) => {
-            nonempty(config.password.as_ref())?;
-            nonempty(config.encryption.as_ref())?;
-        }
-        OutboundConfig::Trojan(config) => {
-            nonempty(config.password.as_ref())?;
-        }
-        OutboundConfig::Juicity(config) => {
-            nonempty(config.password.as_ref())?;
-        }
-        OutboundConfig::AnyTls(config) => {
-            nonempty(config.password.as_ref())?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 pub(super) fn parse_clash_proxy(
     mapping: &Mapping,
     subscription_id: Option<uuid::Uuid>,
-    tuic_default_alpn: Option<&str>,
-) -> Result<Node, (Option<&'static str>, &'static str)> {
+) -> Result<Node, FieldError> {
     let entry_error = |message| (None, message);
     if yaml_value(mapping, "type")
         .and_then(serde_yaml::Value::as_str)
         .is_some_and(|protocol| protocol.eq_ignore_ascii_case("wireguard"))
     {
-        return wireguard::parse(mapping, subscription_id).map_err(entry_error);
+        return finish_import(
+            wireguard::parse(mapping).map_err(entry_error)?,
+            subscription_id,
+        );
     }
     let ProxySource {
         protocol,
@@ -704,30 +637,13 @@ pub(super) fn parse_clash_proxy(
         tls_explicit,
         tls_enabled,
     } = validate_source(mapping).map_err(entry_error)?;
-    let mut node = Node {
-        name,
-        address: format!("{server}:{port}"),
-        host: server,
-        port,
-        outbound: OutboundConfig::from_protocol(protocol),
-        subscription_id,
-        ..Default::default()
-    };
-
-    apply_protocol(mapping, &mut node).map_err(entry_error)?;
-    apply_stream(mapping, &mut node, udp).map_err(entry_error)?;
-    apply_tls(mapping, &mut node, protocol, tls_explicit, tls_enabled).map_err(entry_error)?;
-    apply_quic(mapping, &mut node, tuic_default_alpn).map_err(entry_error)?;
-    node.normalize_stream_transport()
-        .map_err(|(field, message)| (Some(field), message))?;
-    if let Some(config) = node.vless_mut() {
-        config.normalize();
-    }
-    validate_imported_node(&node).map_err(entry_error)?;
-    node.validate()
-        .map_err(|_| (None, "invalid imported node protocol settings"))?;
-    node.id = node.derive_id();
-    Ok(node)
+    let mut draft = physical_draft(name, server, port, OutboundConfig::from_protocol(protocol));
+    let node = &mut draft.0;
+    apply_protocol(mapping, node).map_err(entry_error)?;
+    apply_stream(mapping, node, udp).map_err(entry_error)?;
+    apply_tls(mapping, node, protocol, tls_explicit, tls_enabled).map_err(entry_error)?;
+    apply_quic(mapping, node).map_err(entry_error)?;
+    finish_import(draft, subscription_id)
 }
 
 #[cfg(test)]

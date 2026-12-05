@@ -1,22 +1,30 @@
-//! SIP008 and sing-box node imports normalized through the common Clash builder.
+//! SIP008 and sing-box preserve their input dialects through typed node admission.
 
 #[cfg(test)]
 use honk_config::node::Node;
+use honk_config::node::{NodeDraft, OutboundConfig, ShadowsocksConfig};
 use serde_yaml::{Mapping, Value};
 
 #[cfg(test)]
 use super::IndexedOutcomeKind;
-use super::{IndexedOutcome, SubscriptionFormat};
+use super::{IndexedOutcome, SubscriptionFormat, finish_import, physical_draft};
 
 mod sing_box;
 
-enum NormalizedEntry {
-    Node(Mapping),
+enum EntryIssue {
+    Malformed(&'static str),
+    Admission(&'static str),
     Profile(&'static str),
     Unsupported(&'static str),
 }
 
-type NodeResult = Result<NormalizedEntry, &'static str>;
+impl From<&'static str> for EntryIssue {
+    fn from(reason: &'static str) -> Self {
+        Self::Malformed(reason)
+    }
+}
+
+type NodeResult = Result<NodeDraft, EntryIssue>;
 
 #[cfg(test)]
 pub(super) fn parse_json_subscription(
@@ -110,16 +118,17 @@ fn parse_entries(
     for (index, entry) in entries.into_iter().enumerate() {
         let ordinal = index + 1;
         let outcome = match normalize(entry) {
-            Ok(NormalizedEntry::Node(proxy)) => IndexedOutcome::parsed(
-                ordinal,
-                path,
-                super::clash::parse_clash_proxy(&proxy, subscription_id, None),
-            ),
-            Ok(NormalizedEntry::Profile(reason)) => IndexedOutcome::profile(ordinal, path, reason),
-            Ok(NormalizedEntry::Unsupported(reason)) => {
+            Ok(draft) => {
+                IndexedOutcome::parsed(ordinal, path, finish_import(draft, subscription_id))
+            }
+            Err(EntryIssue::Profile(reason)) => IndexedOutcome::profile(ordinal, path, reason),
+            Err(EntryIssue::Unsupported(reason)) => {
                 IndexedOutcome::unsupported(ordinal, path, reason)
             }
-            Err(reason) => IndexedOutcome::malformed(ordinal, path, reason),
+            Err(EntryIssue::Malformed(reason)) => IndexedOutcome::malformed(ordinal, path, reason),
+            Err(EntryIssue::Admission(reason)) => {
+                IndexedOutcome::parsed(ordinal, path, Err((None, reason)))
+            }
         };
         emit(outcome);
     }
@@ -128,34 +137,40 @@ fn parse_entries(
 
 fn normalize_sip008(value: Value) -> NodeResult {
     let Value::Mapping(mut source) = value else {
-        return Err("SIP008 server must be an object");
+        return Err("SIP008 server must be an object".into());
     };
-    let mut proxy = Mapping::new();
-    put(&mut proxy, "type", Value::String("ss".into()));
-    move_strings(
-        &mut source,
-        &mut proxy,
-        &[
-            ("server", "server"),
-            ("method", "cipher"),
-            ("remarks", "name"),
-            ("plugin", "plugin"),
-            ("plugin_opts", "plugin-opts"),
-        ],
-    )?;
-    move_credential_strings(&mut source, &mut proxy, &[("password", "password")])?;
-    match source.remove("server_port") {
-        None | Some(Value::Null) => {}
-        Some(port) if matches!(port.as_u64(), Some(1..=65535)) => {
-            put(&mut proxy, "port", port);
-        }
-        Some(_) => return Err("SIP008 server port must be an integer"),
+    let server = take_text(&mut source, "server")?;
+    let encryption = take_text(&mut source, "method")?;
+    let name = take_text(&mut source, "remarks")?;
+    let plugin = take_text(&mut source, "plugin")?;
+    let opts = take_text(&mut source, "plugin_opts")?;
+    let password = take_optional_credential(&mut source, "password")?;
+    let port = match source.remove("server_port") {
+        None | Some(Value::Null) => None,
+        Some(port) => Some(
+            port.as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p != 0)
+                .ok_or("SIP008 server port must be an integer")?,
+        ),
+    };
+    if plugin.is_some() || opts.is_some() {
+        return Err(EntryIssue::Admission("proxy plugins are unsupported"));
     }
-    Ok(NormalizedEntry::Node(proxy))
+    Ok(physical_draft(
+        name.unwrap_or_default(),
+        server.ok_or(EntryIssue::Admission("proxy server is missing"))?,
+        port.ok_or(EntryIssue::Admission("proxy port is invalid"))?,
+        OutboundConfig::Shadowsocks(ShadowsocksConfig {
+            password,
+            encryption,
+            ..Default::default()
+        }),
+    ))
 }
 
-fn put(mapping: &mut Mapping, key: &str, value: Value) {
-    mapping.insert(Value::String(key.into()), value);
+fn take_text(source: &mut Mapping, key: &str) -> Result<Option<String>, &'static str> {
+    take_optional_string(source, key).map(|v| v.filter(|s| !s.trim().is_empty()))
 }
 
 fn take_optional_string(mapping: &mut Mapping, key: &str) -> Result<Option<String>, &'static str> {
@@ -178,34 +193,6 @@ fn take_optional_credential(
         Some(Value::Null) | None => Ok(None),
         Some(_) => Err("JSON credential setting has an invalid type"),
     }
-}
-
-fn move_strings(
-    source: &mut Mapping,
-    target: &mut Mapping,
-    fields: &[(&str, &str)],
-) -> Result<(), &'static str> {
-    for &(source_key, target_key) in fields {
-        if let Some(value) =
-            take_optional_string(source, source_key)?.filter(|value| !value.trim().is_empty())
-        {
-            put(target, target_key, Value::String(value));
-        }
-    }
-    Ok(())
-}
-
-fn move_credential_strings(
-    source: &mut Mapping,
-    target: &mut Mapping,
-    fields: &[(&str, &str)],
-) -> Result<(), &'static str> {
-    for &(source_key, target_key) in fields {
-        if let Some(value) = take_optional_credential(source, source_key)? {
-            put(target, target_key, Value::String(value));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -468,7 +455,7 @@ mod tests {
     fn sing_box_rejects_removed_vless_mode_before_projection() {
         assert!(matches!(
             sing_box::normalize(json(r#"{"type":"vless","vless_mode":null}"#)),
-            Err("VLESS vless_mode was removed")
+            Err(EntryIssue::Malformed("VLESS vless_mode was removed"))
         ));
         let nodes = parse_json_subscription(
             json(
