@@ -711,6 +711,159 @@ async fn nonfinal_raw_udp53_keeps_sniffing_but_cannot_alias_a_must_route() {
     .expect("fallback identity must preserve sniffing and must finality");
 }
 
+#[cfg(feature = "native-api")]
+#[tokio::test(flavor = "current_thread")]
+async fn dns_reply_credit_precedes_optional_flow_evidence() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+    let destination = "198.51.100.53:53".parse().unwrap();
+    let query = dns_query_payload();
+    let exchange = async |record: bool, rules: usize, headroom: Option<usize>| {
+        let (mut plane, _health) = local_plane_with(|config| {
+            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+                name: "loopback".into(),
+                address: upstream.local_addr().unwrap().to_string(),
+                protocol: honk_config::types::DnsProtocol::Udp,
+                tls_server_name: None,
+                outbound: None,
+            }];
+            config.dns.routing.fallback = "loopback".into();
+            config.routing.default_outbound = "direct".into();
+            config.routing.rules = (0..rules)
+                .map(|i| RoutingRule {
+                    name: format!("non-dns-{i}"),
+                    condition: RoutingCondition {
+                        port: vec!["54".into()],
+                        ..Default::default()
+                    },
+                    outbound: RoutingOutbound::Simple("block".into()),
+                    priority: i as u32,
+                    must: false,
+                    mark: None,
+                })
+                .collect();
+        })
+        .await;
+        let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+        native.core.flows.set_recording(record);
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 2)
+            .await
+            .unwrap();
+        assert!(
+            endpoints
+                .receive_with_source(
+                    scope.scope(),
+                    &packet(client, destination, 0, &query),
+                    Instant::now(),
+                    false,
+                    |_, _| true
+                )
+                .unwrap()
+                .taken_over
+        );
+        assert!(scope.retains_source(client.ip()));
+        // No yield since enqueue: the payload is already funded and the dispatcher has not run.
+        let available = budget.limit() - budget.used();
+        let hold = headroom.map(|bytes| budget.reserve(available - bytes).unwrap());
+        let initial = budget.used();
+        let mut response = [0; 512];
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                msg = upstream.recv_from(&mut response) => Some(msg.unwrap()),
+                () = async { while scope.retains_source(client.ip()) { tokio::task::yield_now().await; } } => None,
+            }
+        }).await.expect("query must reach the upstream or release its actual source owner");
+        let work = budget.used().saturating_sub(initial);
+        let answer = if let Some((n, peer)) = result {
+            assert_eq!(
+                crate::dns::forwarder::parse_dns_question(&response[..n]),
+                Some(("a.com".into(), 1))
+            );
+            response[2..4].copy_from_slice(&[0x81, 0x80]);
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            let rr = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99];
+            response[n..n + rr.len()].copy_from_slice(&rr);
+            upstream
+                .send_to(&response[..n + rr.len()], peer)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                reply_payload(&scope, client, destination),
+            )
+            .await
+            .expect("client must receive the complete answer under pressure");
+            assert_eq!(&reply[..2], &query[..2]);
+            assert_ne!(reply[2] & 0x80, 0);
+            assert_eq!(reply[3] & 15, 0);
+            assert_eq!(
+                crate::dns::forwarder::extract_answer_ips(&reply),
+                vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
+            );
+            if record {
+                let flows = &native.core.flows;
+                let page = flows
+                    .page(
+                        crate::observe::flows::Filters::new(
+                            "udp".into(),
+                            "all".into(),
+                            None,
+                            false,
+                            1,
+                        ),
+                        None,
+                    )
+                    .unwrap();
+                let detail = flows.test_detail(page["flows"][0]["id"].as_str().unwrap());
+                let steps = detail["trace"]["steps"].as_array().unwrap();
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["stage"] == "route" && s["data"]["outbound"] == "direct")
+                );
+                assert!(steps.iter().any(|s| s["stage"] == "dns"));
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["data"]["reason"] == "dns_query_completed")
+                );
+            }
+            Some(reply)
+        } else {
+            None
+        };
+        eprintln!(
+            "DNS53 record={record} rules={rules} headroom={headroom:?} held={} resident_work={work} slow_accepted={} answered={}",
+            hold.as_ref().map_or(0, MemoryReservation::bytes),
+            endpoints.shared.stats.udp_snapshot().slow_permit_accepted,
+            answer.is_some()
+        );
+        drop(hold);
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        drop((endpoints, scope, native));
+        assert_eq!(budget.used(), 0);
+        (work, answer)
+    };
+    let mut paired = Vec::new();
+    for rules in [0, 48] {
+        let (necessary, reference) = exchange(false, rules, None).await;
+        assert!(necessary >= 65536 && reference.is_some());
+        for record in [false, true] {
+            assert!(exchange(record, rules, Some(65535)).await.1.is_none());
+            let answer = exchange(record, rules, Some(necessary)).await.1;
+            paired.push((record, rules, answer == reference));
+        }
+    }
+    assert!(
+        paired.iter().all(|p| p.2),
+        "recording displaced a real DNS answer: {paired:?}"
+    );
+}
+
 #[tokio::test]
 async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -762,6 +915,16 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 ).unwrap().routing;
             }
             let (plane, _health) = plane(config).await;
+            #[cfg(feature = "native-api")]
+            let (plane, recorded) = {
+                let mut plane = plane;
+                let handle = if disposition == "controller" {
+                    let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+                    native.core.flows.set_recording(true);
+                    Some(plane.spawn_handle())
+                } else { None };
+                (plane, handle)
+            };
             let backend = Arc::clone(&plane.ebpf);
             let stats = Arc::clone(&plane.stats);
             let drain = Arc::clone(&plane.drain_tracker);
@@ -806,9 +969,21 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 ).unwrap();
                 assert_eq!(received, (false, true));
             } else {
-                let received = endpoints.receive_with_source(scope.scope(),
-                    &packet(source, destination, 0, &query), Instant::now(), false, |_, _| true,
-                ).unwrap();
+                let packet = packet(source, destination, 0, &query);
+                #[cfg(feature = "native-api")]
+                let admission = if let Some(handle) = &recorded {
+                    let held = budget.reserve(budget.limit() - budget.used() - 64).unwrap();
+                    let snapshot = handle.prepare_packet_routing_snapshot(scope.scope(), source, destination, "udp", 0, None, None, (true, Some(&budget))).await.unwrap();
+                    assert!(snapshot.decision.trace_overflow);
+                    drop(held);
+                    Some(EndpointAdmission::new(snapshot, &budget).unwrap())
+                } else { None };
+                #[cfg(not(feature = "native-api"))]
+                let admission = None;
+                let received = match admission {
+                    Some(admission) => endpoints.receive_admitted_with_source(scope.scope(), &packet, Instant::now(), admission, false, |_, _| true),
+                    None => endpoints.receive_with_source(scope.scope(), &packet, Instant::now(), false, |_, _| true),
+                }.unwrap();
                 assert!(received.taken_over, "actual DNS queue owns {disposition} work");
                 assert!(!received.qualified_rx, "DNS policy is unresolved at queue takeover");
             }
@@ -1337,6 +1512,13 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
             "Rule", "block",
         )));
         plane.set_mode_state(Arc::clone(&mode));
+        #[cfg(feature = "native-api")]
+        let hold = {
+            let native =
+                crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+            native.core.flows.set_recording(true);
+            budget.reserve(budget.limit() - budget.used() - 64).unwrap()
+        };
         let handle = plane.spawn_handle();
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let source = "192.0.2.10:41000".parse().unwrap();
@@ -1351,10 +1533,15 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
                 None,
                 None,
                 #[cfg(feature = "native-api")]
-                (false, None),
+                (true, Some(&budget)),
             )
             .await
             .unwrap();
+        #[cfg(feature = "native-api")]
+        {
+            assert!(snapshot.decision.trace_overflow);
+            drop(hold);
+        }
         snapshot.admission_final = true;
         let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
         let mut next = (**handle.config.read().await).clone();

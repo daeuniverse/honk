@@ -523,9 +523,10 @@ impl UdpInitLease {
             .filter(|_| self.packet_source().is_some());
         let terminal = self.initializer.native_terminal.get_or_init(
             &flow,
+            &self.pool,
             #[cfg(packet_datapath)]
             packet_budget,
-        );
+        )?;
         if !packet_binding_active(self.packet_source()) {
             terminal.outcome(UdpTerminal::IntentionalRetirement);
         }

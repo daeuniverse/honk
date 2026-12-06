@@ -1,7 +1,6 @@
 //! Flow evidence one UDP endpoint reports, and the terminal outcome it shares
 //! with its initializer.
 
-use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 #[cfg(packet_datapath)]
@@ -16,14 +15,17 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 
 use super::{UdpEndpointPool, UdpTerminal};
-use crate::control::task_registry::capacity_error;
 use crate::observe::flows::FlowGuard;
 
 pub(in crate::control) struct NativeUdpTerminal {
     flow: Arc<FlowGuard>,
     state: Mutex<NativeUdpState>,
+    pool: Weak<UdpEndpointPool>,
+    observer: OnceLock<FlowObserver>,
+    received_reply: AtomicBool,
     #[cfg(packet_datapath)]
     packet_drops: PacketDropSink,
+    _memory: Option<MemoryReservation>,
 }
 
 struct NativeUdpState {
@@ -148,7 +150,7 @@ pub(super) async fn observe_packet_drops<T>(
 /// The terminal outcome an endpoint shares with its initializer.
 pub(in crate::control) type SharedTerminal = Arc<NativeUdpTerminal>;
 
-pub(super) struct InitializerTerminalSlot(OnceLock<SharedTerminal>);
+pub(super) struct InitializerTerminalSlot(OnceLock<Option<SharedTerminal>>);
 
 impl InitializerTerminalSlot {
     pub(super) fn new() -> Self {
@@ -156,7 +158,7 @@ impl InitializerTerminalSlot {
     }
 
     pub(super) fn get(&self) -> Option<&SharedTerminal> {
-        self.0.get()
+        self.0.get()?.as_ref()
     }
 
     pub(super) fn get_if(&self, condition: impl FnOnce() -> bool) -> Option<&SharedTerminal> {
@@ -166,16 +168,20 @@ impl InitializerTerminalSlot {
     pub(super) fn get_or_init(
         &self,
         flow: &Arc<FlowGuard>,
+        pool: &Arc<UdpEndpointPool>,
         #[cfg(packet_datapath)] packet_budget: Option<&Arc<MemoryBudget>>,
-    ) -> SharedTerminal {
-        Arc::clone(self.0.get_or_init(|| {
-            NativeUdpTerminal::new(
-                Arc::clone(flow),
-                false,
-                #[cfg(packet_datapath)]
-                packet_budget,
-            )
-        }))
+    ) -> Option<SharedTerminal> {
+        self.0
+            .get_or_init(|| {
+                NativeUdpTerminal::new(
+                    pool,
+                    Arc::clone(flow),
+                    false,
+                    #[cfg(packet_datapath)]
+                    packet_budget,
+                )
+            })
+            .clone()
     }
 }
 
@@ -219,12 +225,31 @@ impl Drop for NativeInitializerGuard {
 }
 
 impl NativeUdpTerminal {
+    pub(super) const BYTES: usize = size_of::<Self>() + 2 * size_of::<usize>();
+
     fn new(
+        pool: &Arc<UdpEndpointPool>,
         flow: Arc<FlowGuard>,
         initializer_done: bool,
         #[cfg(packet_datapath)] packet_budget: Option<&Arc<MemoryBudget>>,
-    ) -> SharedTerminal {
-        Arc::new(Self {
+    ) -> Option<SharedTerminal> {
+        let memory = pool
+            .memory_budget
+            .as_ref()
+            .and_then(|b| b.reserve(Self::BYTES));
+        if pool.memory_budget.is_some() && memory.is_none() {
+            flow.mark_overflow();
+            flow.finish(
+                crate::observe::vocab::ConnectionState::Unknown,
+                "observation_capacity",
+            );
+            return None;
+        }
+        Some(Arc::new(Self {
+            pool: Arc::downgrade(pool),
+            observer: OnceLock::new(),
+            received_reply: AtomicBool::new(false),
+            _memory: memory,
             flow,
             #[cfg(packet_datapath)]
             packet_drops: PacketDropSink::new(packet_budget),
@@ -233,7 +258,7 @@ impl NativeUdpTerminal {
                 cleaned: None,
                 initializer_done,
             }),
-        })
+        }))
     }
 
     pub(in crate::control) fn initializer(self: &Arc<Self>) -> NativeInitializerGuard {
@@ -292,116 +317,39 @@ impl NativeUdpTerminal {
 }
 
 #[derive(Default)]
-pub(in crate::control) struct EndpointObservation {
-    inner: Option<Box<ActiveEndpointObservation>>,
-}
-
+pub(in crate::control) struct EndpointObservation(Option<SharedTerminal>);
 const _: () = assert!(size_of::<EndpointObservation>() == size_of::<usize>());
 
-#[derive(Default)]
-struct ActiveEndpointObservation {
-    flow: Option<Arc<FlowGuard>>,
-    pool: Weak<UdpEndpointPool>,
-    observer: Option<FlowObserver>,
-    terminal: TerminalSlot,
-    received_reply: AtomicBool,
-    memory: Option<MemoryReservation>,
-}
-
-pub(super) const ACTIVE_OBSERVATION_BYTES: usize = size_of::<ActiveEndpointObservation>();
-
-impl Drop for EndpointObservation {
-    fn drop(&mut self) {
-        if let Some(mut active) = self.inner.take() {
-            let memory = active.memory.take();
-            drop(active);
-            drop(memory);
-        }
-    }
-}
-
 impl EndpointObservation {
-    pub(in crate::control) fn reserve(pool: &UdpEndpointPool, active: bool) -> io::Result<Self> {
-        let mut observation = Self::default();
-        if active {
-            observation.activate(pool)?;
-        }
-        Ok(observation)
-    }
-
-    fn activate(&mut self, pool: &UdpEndpointPool) -> io::Result<&mut ActiveEndpointObservation> {
-        if self.inner.is_none() {
-            let memory = match &pool.memory_budget {
-                Some(budget) => Some(
-                    budget
-                        .reserve(ACTIVE_OBSERVATION_BYTES)
-                        .ok_or_else(capacity_error)?,
-                ),
-                None => None,
-            };
-            self.inner = Some(Box::new(ActiveEndpointObservation {
-                memory,
-                ..ActiveEndpointObservation::default()
-            }));
-        }
-        Ok(self
-            .inner
-            .as_deref_mut()
-            .expect("active endpoint observation"))
-    }
-
-    pub(in crate::control) fn set_flow(
-        &mut self,
-        flow: Option<Arc<FlowGuard>>,
-        pool: &Arc<UdpEndpointPool>,
+    pub(in crate::control) fn new(
         terminal: Option<SharedTerminal>,
-    ) -> io::Result<()> {
-        if self.inner.is_none() && flow.is_none() && terminal.is_none() {
-            return Ok(());
-        }
-        let active = self.activate(pool)?;
-        active.terminal = TerminalSlot::new(terminal.or_else(|| {
-            flow.clone().map(|flow| {
-                NativeUdpTerminal::new(
-                    flow,
-                    true,
-                    #[cfg(packet_datapath)]
-                    None,
-                )
-            })
-        }));
-        active.flow = flow;
-        active.pool = Arc::downgrade(pool);
-        Ok(())
-    }
-
-    pub(in crate::control) fn set_observer(
-        &mut self,
         observer: Option<FlowObserver>,
-        pool: &UdpEndpointPool,
-    ) -> io::Result<()> {
-        if self.inner.is_some() || observer.is_some() {
-            self.activate(pool)?.observer = observer;
+    ) -> Self {
+        if let (Some(terminal), Some(observer)) = (&terminal, observer) {
+            terminal
+                .observer
+                .set(observer)
+                .unwrap_or_else(|_| unreachable!("one endpoint per initializer"));
         }
-        Ok(())
+        Self(terminal)
     }
 
     pub(in crate::control) fn flow(&self) -> Option<&Arc<FlowGuard>> {
-        self.inner.as_deref()?.flow.as_ref()
+        self.0.as_ref().map(|terminal| &terminal.flow)
     }
 
     pub(super) fn observer(&self) -> Option<&FlowObserver> {
-        self.inner.as_deref()?.observer.as_ref()
+        self.0.as_ref()?.observer.get()
     }
 
     pub(super) fn terminal(&self) -> Option<&SharedTerminal> {
-        self.inner.as_deref()?.terminal.get()
+        self.0.as_ref()
     }
 
     pub(super) fn received_reply(&self) -> bool {
-        self.inner
-            .as_deref()
-            .is_some_and(|active| active.received_reply.load(Ordering::Relaxed))
+        self.0
+            .as_ref()
+            .is_some_and(|terminal| terminal.received_reply.load(Ordering::Relaxed))
     }
 
     pub(super) fn dropped(&self, reason: &'static str, error: Option<&'static str>) {
@@ -416,10 +364,9 @@ impl EndpointObservation {
     }
 
     pub(super) fn reply_received(&self) {
-        if let Some(active) = self.inner.as_deref()
-            && let Some(flow) = &active.flow
-        {
-            active.received_reply.store(true, Ordering::Relaxed);
+        if let Some(terminal) = &self.0 {
+            let flow = &terminal.flow;
+            terminal.received_reply.store(true, Ordering::Relaxed);
             if flow.first_reply() {
                 flow.transition(
                     crate::observe::vocab::ConnectionState::Active,
@@ -432,10 +379,8 @@ impl EndpointObservation {
     }
 
     pub(super) fn finish(&self, outcome: UdpTerminal) {
-        if let Some(active) = self.inner.as_deref()
-            && let Some(terminal) = active.terminal.get()
-        {
-            let shutdown = active
+        if let Some(terminal) = &self.0 {
+            let shutdown = terminal
                 .pool
                 .upgrade()
                 .is_some_and(|pool| pool.terminal.load(Ordering::Acquire));
@@ -487,11 +432,9 @@ mod tests {
         );
         let hold = budget.reserve(budget.limit() - budget.used()).unwrap();
         let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
-        let mut native = EndpointObservation::reserve(&pool, false).unwrap();
-        native.set_flow(None, &pool, None).unwrap();
-        native.set_observer(None, &pool).unwrap();
+        let native = EndpointObservation::new(None, None);
         assert_eq!(region.change().allocations, 0);
-        assert!(native.inner.is_none());
+        assert!(native.terminal().is_none());
         assert_eq!(budget.used(), budget.limit());
         drop(hold);
         drop(pool);
@@ -512,7 +455,9 @@ mod tests {
         let flow = Arc::new(store.begin(Network::Udp, client, destination).unwrap());
         let same_tuple = store.begin(Network::Udp, client, destination).unwrap();
         let budget = MemoryBudget::new(size_of::<PacketDropBuffer>());
-        let terminal = NativeUdpTerminal::new(Arc::clone(&flow), true, Some(&budget));
+        let pool = Arc::new(UdpEndpointPool::new());
+        let terminal =
+            NativeUdpTerminal::new(&pool, Arc::clone(&flow), true, Some(&budget)).unwrap();
         assert_eq!(budget.used(), budget.limit());
 
         for _ in 0..=PACKET_DROP_CAPACITY {
@@ -569,7 +514,8 @@ mod tests {
                 .iter()
                 .all(|step| step["stage"] != "datapath")
         );
-        let unfunded = NativeUdpTerminal::new(Arc::new(same_tuple), true, Some(&budget));
+        let unfunded =
+            NativeUdpTerminal::new(&pool, Arc::new(same_tuple), true, Some(&budget)).unwrap();
         let PacketDropSink::Unfunded(lost) = &unfunded.packet_drops else {
             panic!("a second receipt buffer would exceed the shared budget");
         };

@@ -4,6 +4,73 @@ use honk_netstack::MemoryBudget;
 use honk_outbound::alive::HealthSignal::TrafficFailure;
 
 #[tokio::test]
+async fn unfunded_terminal_preserves_udp_payload_and_marks_only_its_flow() {
+    let budget = MemoryBudget::new(4 << 20);
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(
+            1,
+            Arc::new(SystemUdpReplySocketFactory),
+            budget.clone(),
+        )
+        .unwrap(),
+    );
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = peer.local_addr().unwrap();
+    let client = make_addr("127.0.0.1", 41000);
+    let api = NativeFlowApi::new().await;
+    let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue(
+        ScopeId::HOST,
+        client,
+        dst,
+        b"forwarded",
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        &StatsManager::new(),
+    ) else {
+        panic!("data admission")
+    };
+    let flow = Arc::new(
+        api.flows
+            .begin(crate::observe::vocab::Network::Udp, client, dst)
+            .unwrap(),
+    );
+    let hold = budget
+        .reserve(budget.limit() - budget.used() - (observation::NativeUdpTerminal::BYTES - 1))
+        .unwrap();
+    assert!(lease.set_native_flow(Some(flow.clone())).is_none());
+    drop(hold);
+    assert!(
+        lease.set_native_flow(Some(flow.clone())).is_none(),
+        "a refused initializer cannot re-mint its observation"
+    );
+    let endpoint = Arc::new(UdpEndpoint::new(
+        transport(test_reply_socket().await, dst),
+        dst,
+        TEST_NODE_ID,
+    ));
+    assert!(lease.commit_ready(endpoint.clone()));
+    let first = lease.take_first().unwrap();
+    endpoint.send_packet(first.payload(), false).await.unwrap();
+    let mut bytes = [0; 32];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"forwarded");
+    let detail = api.flows.test_detail(flow.id());
+    assert_eq!(detail["state"], "unknown");
+    assert_eq!(detail["trace_status"], "partial");
+    assert!(
+        detail["trace"]["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("buffer_overflow"))
+    );
+    drop((first, lease, endpoint, pool));
+    assert_eq!(budget.used(), 0);
+    api.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
     let budget = MemoryBudget::new(4 << 20);
     let pool = Arc::new(
@@ -35,65 +102,21 @@ async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
     );
     let id = flow.id().to_owned();
     let observer = flow.observer(7, None, "dial_target").unwrap();
+    let bytes = observation::NativeUdpTerminal::BYTES;
+    let before = budget.used();
+    let hold = budget.reserve(budget.limit() - before - bytes).unwrap();
     let terminal = lease.set_native_flow(Some(Arc::clone(&flow))).unwrap();
+    assert_eq!(budget.used(), budget.limit());
     let mut initializer = terminal.initializer();
     let mut endpoint =
         UdpEndpoint::new(transport(test_reply_socket().await, dst), dst, TEST_NODE_ID);
 
-    let bytes = observation::ACTIVE_OBSERVATION_BYTES;
-    let before = budget.used();
-    let hold = budget.reserve(budget.limit() - before - bytes + 1).unwrap();
-    assert!(matches!(
-        EndpointObservation::reserve(&pool, true),
-        Err(error) if error.kind() == io::ErrorKind::OutOfMemory
-    ));
-    assert_eq!(
-        endpoint
-            .native
-            .set_flow(None, &pool, Some(Arc::clone(&terminal)))
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::OutOfMemory
-    );
-    assert_eq!(
-        endpoint
-            .native
-            .set_observer(Some(observer.clone()), &pool)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::OutOfMemory
-    );
-    assert!(endpoint.native.flow().is_none());
-    assert!(endpoint.native.terminal().is_none());
-    assert!(endpoint.native.observer().is_none());
-    assert_eq!(budget.used(), before + hold.bytes());
-    drop(hold);
-
-    let hold = budget.reserve(budget.limit() - before - bytes).unwrap();
-    endpoint.native.set_observer(Some(observer), &pool).unwrap();
-    assert_eq!(budget.used(), budget.limit());
-    assert!(endpoint.native.flow().is_none());
-    assert!(endpoint.native.terminal().is_none());
-    endpoint
-        .native
-        .set_flow(None, &pool, Some(Arc::clone(&terminal)))
-        .unwrap();
-    assert!(endpoint.native.observer().is_some());
-    endpoint.native.reply_received();
-    assert!(!endpoint.native.received_reply());
-    endpoint
-        .native
-        .set_flow(Some(flow), &pool, Some(Arc::clone(&terminal)))
-        .unwrap();
-    endpoint.native.set_observer(None, &pool).unwrap();
+    endpoint.native = EndpointObservation::new(Some(Arc::clone(&terminal)), Some(observer));
     assert!(endpoint.native.flow().is_some());
     assert!(Arc::ptr_eq(endpoint.native.terminal().unwrap(), &terminal));
+    assert!(endpoint.native.observer().is_some());
+    assert!(!endpoint.native.received_reply());
     endpoint.native.reply_received();
-    endpoint
-        .native
-        .set_flow(None, &pool, Some(Arc::clone(&terminal)))
-        .unwrap();
-    assert!(endpoint.native.flow().is_none());
     assert!(endpoint.native.received_reply());
     assert_eq!(budget.used(), budget.limit());
     drop(hold);
@@ -123,6 +146,7 @@ async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
         .collect();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0]["data"]["reason"], "shutdown");
+    drop(terminal);
 
     drop(endpoint);
     drop(pool);
@@ -190,7 +214,9 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
             },
         ));
         let mut endpoint = UdpEndpoint::new(transport, dst, TEST_NODE_ID);
-        endpoint.native.set_flow(Some(flow), &pool, None).unwrap();
+        let terminal = lease.set_native_flow(Some(flow)).unwrap();
+        terminal.initializer().complete();
+        endpoint.native = EndpointObservation::new(Some(terminal), None);
         let endpoint = Arc::new(endpoint);
         let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
         let death_called = Arc::new(AtomicBool::new(false));
@@ -679,7 +705,9 @@ async fn native_udp_received_reply_survives_client_send_failure_until_cleanup() 
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mut endpoint =
             UdpEndpoint::new(transport(socket, destination), destination, TEST_NODE_ID);
-        endpoint.native.set_flow(Some(flow), &pool, None).unwrap();
+        let terminal = lease.set_native_flow(Some(flow)).unwrap();
+        terminal.initializer().complete();
+        endpoint.native = EndpointObservation::new(Some(terminal), None);
         let endpoint = Arc::new(endpoint);
         let mut driver = pool.spawn_driver(
             honk_datapath::ScopeId::HOST,

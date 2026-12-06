@@ -1,12 +1,11 @@
 //! Inert twin of endpoint observation for builds without `native-api`: the
 //! bundle is zero-sized, terminals are uninhabited, and every hook folds away.
 
-use std::io;
 use std::sync::Arc;
 
 use honk_outbound::runtime::flow_observation::FlowObserver;
 
-use super::{UdpEndpointPool, UdpTerminal};
+use super::UdpTerminal;
 use crate::observe::flows::FlowGuard;
 
 #[derive(Clone)]
@@ -85,16 +84,6 @@ const _: () = assert!(size_of::<TerminalSlot>() == 0);
 const _: () = assert!(size_of::<InitializerTerminalSlot>() == 0);
 
 impl EndpointObservation {
-    #[inline]
-    pub(in crate::control) fn set_flow(
-        &mut self,
-        _flow: Option<Arc<FlowGuard>>,
-        _pool: &Arc<UdpEndpointPool>,
-        _terminal: Option<SharedTerminal>,
-    ) -> io::Result<()> {
-        Ok(())
-    }
-
     #[inline]
     pub(in crate::control) fn flow(&self) -> Option<&Arc<FlowGuard>> {
         None

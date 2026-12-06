@@ -1031,6 +1031,15 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
             "Rule", "block",
         )));
         plane.set_mode_state(Arc::clone(&mode));
+        #[cfg(feature = "native-api")]
+        let hold = {
+            let native =
+                crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+            native.core.flows.set_recording(true);
+            wire.budget
+                .reserve(wire.budget.limit() - wire.budget.used() - 64)
+                .unwrap()
+        };
         let handle = plane.spawn_handle();
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
@@ -1042,9 +1051,14 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
                 flow.packet_source(),
                 flow.process(),
                 #[cfg(feature = "native-api")]
-                (false, None),
+                (true, Some(&wire.budget)),
             )
             .await?;
+        #[cfg(feature = "native-api")]
+        {
+            assert!(snapshot.decision.trace_overflow);
+            drop(hold);
+        }
         snapshot.admission_final = true;
         flow.set_routing(Some(
             crate::control::packet_endpoint::EndpointAdmission::new(snapshot, &wire.budget)?,

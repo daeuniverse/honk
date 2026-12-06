@@ -510,9 +510,8 @@ async fn run_udp_supervisor(
                     let audit = controller.dns_audit().begin_udp(query, client_addr);
                     #[cfg(feature = "native-api")]
                     let started = std::time::Instant::now();
-                    let observation = crate::control::connection::observation::ConnectionObservation::begin(
-                        native.as_deref(), crate::observe::vocab::Network::Udp, client_addr, SocketAddr::new(response_source.0, local_addr.port()),
-                    );
+                    let observation = crate::control::connection::observation::ConnectionObservation::begin_in(
+                        native.as_deref(), crate::observe::vocab::Network::Udp, client_addr, SocketAddr::new(response_source.0, local_addr.port()), None);
                     let observer = observation.observer(|| diagnostics.read().generation, "client_dns");
 
                     if drain.should_reject() {
@@ -783,9 +782,8 @@ async fn run_tcp_supervisor(
                 let child_controller = Arc::clone(&controller);
                 #[cfg(feature = "native-api")]
                 let observation = stream.local_addr().ok().map(|destination| {
-                    crate::control::connection::observation::ConnectionObservation::begin(
-                        native.as_deref(), crate::observe::vocab::Network::Tcp, client_addr, destination,
-                    )
+                    crate::control::connection::observation::ConnectionObservation::begin_in(
+                        native.as_deref(), crate::observe::vocab::Network::Tcp, client_addr, destination, None)
                 });
                 #[cfg(feature = "native-api")]
                 let observer = observation.as_ref().and_then(|observation|

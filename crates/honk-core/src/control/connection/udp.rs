@@ -73,13 +73,19 @@ impl ControlPlaneHandle {
                     .packet_source()
                     .map(|source| source.memory_budget())
                     .or(self.udp_pool.packet_memory_budget()),
+                #[cfg(not(feature = "native-api"))]
+                None,
             )
         };
         #[cfg(feature = "native-api")]
-        let mut observation = captured.map_or_else(begin, Ok)?;
+        let mut observation = captured.unwrap_or_else(begin);
         #[cfg(not(feature = "native-api"))]
-        let observation = begin()?;
+        let observation = begin();
         let native_terminal = lease.set_native_flow(observation.flow().cloned());
+        #[cfg(feature = "native-api")]
+        if native_terminal.is_none() {
+            observation = ConnectionObservation::default();
+        }
         let mut initializer = native_terminal
             .as_ref()
             .map(|terminal| terminal.initializer());
@@ -780,8 +786,6 @@ impl ControlPlaneHandle {
             #[cfg(feature = "native-api")]
             mut attempt,
         } = prepared;
-        #[cfg(feature = "native-api")]
-        let target_observer = attempt.as_ref().and_then(|attempt| attempt.observer());
         observation.udp_dial_mode(
             dial_mode,
             quic_domain.as_deref(),
@@ -835,17 +839,11 @@ impl ControlPlaneHandle {
             ));
         }
         let node = &target.node;
-        // A fresh shared source can publish during promotion, before the endpoint exists.
-        #[cfg(feature = "native-api")]
-        let endpoint_observation = EndpointObservation::reserve(
-            &self.udp_pool,
-            observation.flow().is_some() || native_terminal.is_some() || target_observer.is_some(),
-        )?;
         // Final promotion remains pre-publication and inside the unchanged
         // absolute preparation deadline.
         let source_pool = Arc::clone(&self.udp_pool);
         #[cfg(feature = "native-api")]
-        let commit_observer = target_observer.clone();
+        let commit_observer = attempt.as_ref().and_then(|attempt| attempt.observer());
         let transport = tokio::select! {
             biased;
             _ = tokio::time::sleep_until(transport_deadline) => {
@@ -889,7 +887,7 @@ impl ControlPlaneHandle {
                         .map(CommittedEndpointTransport::Source),
                 }};
                 #[cfg(feature = "native-api")]
-                if let Some(observer) = commit_observer {
+                if let Some(observer) = &commit_observer {
                     return observer.scope(operation).await;
                 }
                 operation.await
@@ -993,17 +991,8 @@ impl ControlPlaneHandle {
         endpoint.set_traffic_evidence(evidence.clone());
         #[cfg(feature = "native-api")]
         {
-            endpoint.native = endpoint_observation;
+            endpoint.native = EndpointObservation::new(native_terminal.clone(), commit_observer);
         }
-        endpoint.native.set_flow(
-            observation.take_flow(),
-            &self.udp_pool,
-            native_terminal.clone(),
-        )?;
-        #[cfg(feature = "native-api")]
-        endpoint
-            .native
-            .set_observer(target_observer, &self.udp_pool)?;
         let endpoint = Arc::new(endpoint);
 
         let queue_rx = match follower_rx {

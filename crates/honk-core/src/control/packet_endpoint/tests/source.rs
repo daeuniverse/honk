@@ -125,6 +125,100 @@ async fn source_receipts_preserve_udp_queue_pressure_and_reject_unowned_scopes()
 
 #[cfg(feature = "native-api")]
 #[tokio::test]
+async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
+    use honk_config::types::DialMode;
+    let (mut plane, _health) = local_plane_with(|config| {
+        config.routing.default_outbound = "direct".into();
+        config.routing.default_mark = Some(42);
+    })
+    .await;
+    let _native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+    let handle = plane.spawn_handle();
+    let scope = ScopeId::allocate().unwrap();
+    let source = "192.0.2.10:41000".parse().unwrap();
+    let dst = "198.51.100.9:443".parse().unwrap();
+    let prepare = |budget| {
+        handle.prepare_packet_routing_snapshot(
+            scope,
+            source,
+            dst,
+            "tcp",
+            0,
+            None,
+            None,
+            (true, Some(budget)),
+        )
+    };
+    let budget = MemoryBudget::new(1 << 20);
+    let mut first = prepare(&budget).await.unwrap();
+    let initial = budget.used();
+    let short = MemoryBudget::new(initial - 1);
+    let degraded = prepare(&short).await.unwrap();
+    assert!(degraded.decision.trace_overflow);
+    assert_eq!(
+        (
+            degraded.decision.outbound.as_str(),
+            degraded.decision.mark,
+            degraded.decision.must
+        ),
+        ("direct", Some(42), false)
+    );
+    let input = crate::routing::ConnectionInfo {
+        domain: Some("sniffed.example".into()),
+        dst_ip: dst.ip(),
+        dst_port: dst.port(),
+        src_ip: source.ip(),
+        src_port: source.port(),
+        protocol: "tcp",
+        process_name: None,
+        mac: None,
+        dscp: Some(0),
+    };
+    let hold = budget.reserve(budget.limit() - initial).unwrap();
+    handle
+        .route_packet_with_sniffed(
+            &mut first,
+            DialMode::DomainPlusPlus,
+            &input,
+            true,
+            (true, Some(&budget)),
+        )
+        .await
+        .unwrap();
+    assert!(first.decision.trace_overflow);
+    assert_eq!(first.generation, degraded.generation);
+    assert_eq!(
+        (
+            first.mode.name.as_str(),
+            first.decision.mark,
+            first.decision.must
+        ),
+        ("direct", Some(42), false)
+    );
+    assert_eq!(short.used(), 0);
+    let exhausted = MemoryBudget::new(0);
+    assert!(prepare(&exhausted).await.unwrap().decision.trace_overflow);
+    let plain = handle
+        .prepare_packet_routing_snapshot(
+            scope,
+            source,
+            dst,
+            "tcp",
+            0,
+            None,
+            None,
+            (false, Some(&exhausted)),
+        )
+        .await
+        .unwrap();
+    assert!(plain.memory.is_none());
+    drop(plain);
+    drop((hold, first, degraded));
+    assert_eq!((budget.used(), short.used()), (0, 0));
+}
+
+#[cfg(feature = "native-api")]
+#[tokio::test]
 async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charge() {
     let (mut plane, _health) = local_plane().await;
     let _native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
@@ -154,13 +248,42 @@ async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charg
     assert!(charged > plain_bytes);
     drop(observed);
     assert_eq!(budget.used(), 0);
+    let short = MemoryBudget::new(plain_bytes - 1);
+    for record in [false, true] {
+        assert!(
+            matches!(EndpointAdmission::new(prepare(record).await.unwrap(), &short), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "insufficient base credit must refuse admission"
+        );
+    }
+    assert_eq!(short.used(), 0);
     let short = MemoryBudget::new(charged - 1);
-    assert_eq!(
-        EndpointAdmission::new(prepare(true).await.unwrap(), &short)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
+    let mut degraded = EndpointAdmission::new(prepare(true).await.unwrap(), &short)
+        .unwrap()
+        .into_snapshot();
+    assert_eq!(short.used(), plain_bytes);
+    assert_eq!(degraded.decision.outbound, degraded.mode.name);
+    assert!(degraded.decision.trace_overflow);
+    _native.core.flows.set_recording(true);
+    let mut evidence = crate::control::connection::observation::ConnectionObservation::begin_in(
+        Some(&_native.core),
+        crate::observe::vocab::Network::Tcp,
+        source,
+        destination,
+        None,
     );
+    evidence.routed(&mut degraded.decision);
+    let detail = _native
+        .core
+        .flows
+        .test_detail(evidence.flow().unwrap().id());
+    assert_eq!(detail["trace_status"], "partial");
+    assert!(
+        detail["trace"]["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("buffer_overflow"))
+    );
+    drop(degraded);
     assert_eq!(short.used(), 0);
     let exact = MemoryBudget::new(charged);
     let prepaid = handle

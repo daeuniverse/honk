@@ -619,11 +619,12 @@ impl UdpLoopState {
                 let guard = ConnectionGuard::new(Arc::clone(&self.drain));
                 let dns_controller = Arc::clone(&self.dns_controller);
                 #[cfg(feature = "native-api")]
-                let mut observation = ConnectionObservation::begin(
+                let mut observation = ConnectionObservation::begin_in(
                     self.handle.native.as_deref(),
                     crate::observe::vocab::Network::Udp,
                     src_addr,
                     original_dst,
+                    None,
                 );
                 #[cfg(not(feature = "native-api"))]
                 let mut observation = ConnectionObservation;
@@ -675,11 +676,12 @@ impl UdpLoopState {
                 #[cfg(feature = "native-api")]
                 let dns_controller = Arc::clone(&self.dns_controller);
                 #[cfg(feature = "native-api")]
-                let mut observation = ConnectionObservation::begin(
+                let mut observation = ConnectionObservation::begin_in(
                     self.handle.native.as_deref(),
                     crate::observe::vocab::Network::Udp,
                     src_addr,
                     original_dst,
+                    None,
                 );
                 #[cfg(not(feature = "native-api"))]
                 let mut observation = ConnectionObservation;

@@ -893,7 +893,7 @@ fn handoff_capture_follows_admission_without_changing_authority() {
         let native =
             crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
         native.core.flows.set_recording(admitted);
-        let observation = ConnectionObservation::begin(
+        let observation = ConnectionObservation::begin_in(
             Some(&native.core),
             if l4proto == 17 {
                 crate::observe::vocab::Network::Udp
@@ -902,6 +902,7 @@ fn handoff_capture_follows_admission_without_changing_authority() {
             },
             "127.0.0.1:31000".parse().unwrap(),
             "127.0.0.1:443".parse().unwrap(),
+            None,
         );
         native.core.flows.set_recording(!admitted);
         let key = TuplesKey {

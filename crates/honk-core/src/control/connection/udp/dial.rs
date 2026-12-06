@@ -127,7 +127,7 @@ impl ControlPlaneHandle {
                     .as_ref()
                     .map(|source| source.memory_budget())
                     .or(udp_pool.packet_memory_budget()),
-            )?;
+            );
             Arc::new(move |_, (index, target)| {
                 let registry = registry.clone();
                 let stats = stats.clone();

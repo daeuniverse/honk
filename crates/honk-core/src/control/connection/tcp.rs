@@ -389,7 +389,9 @@ impl ControlPlaneHandle {
                 TcpInput::Packet(stream) => Some(stream.memory_budget()),
                 TcpInput::Kernel(_) => None,
             },
-        )?;
+            #[cfg(not(feature = "native-api"))]
+            None,
+        );
         #[cfg(feature = "native-api")]
         let native_observer = observation.flow().and_then(|flow| {
             flow.observer(self.diagnostics.read().generation, None, "dial_target")

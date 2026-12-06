@@ -71,11 +71,10 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
             honk_outbound::alive::IpVersion::V4,
             None,
         );
-        endpoint
-            .native
-            .set_observer(flow.observer(7, None, "dial_target"), &pool)
-            .unwrap();
-        endpoint.native.set_flow(Some(flow), &pool, None).unwrap();
+        let observer = flow.observer(7, None, "dial_target");
+        let terminal = lease.set_native_flow(Some(flow)).unwrap();
+        terminal.initializer().complete();
+        endpoint.native = EndpointObservation::new(Some(terminal), observer);
         let endpoint = Arc::new(endpoint);
         assert!(lease.commit_ready(Arc::clone(&endpoint)));
         owner_ids.push(endpoint.source_owner_id().unwrap());

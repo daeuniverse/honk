@@ -588,12 +588,11 @@ mod tests {
                     observer,
                     close: None,
                     score: None,
-                    observation: ConnectionObservation::begin(
+                    observation: ConnectionObservation::begin_in(
                         None,
                         crate::observe::vocab::Network::Tcp,
                         endpoints.0,
-                        endpoints.1,
-                    ),
+                        endpoints.1, None),
                     #[cfg(feature = "native-api")]
                     relay_observer: None,
                     stats: Arc::new(StatsManager::new()),

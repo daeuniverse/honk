@@ -170,10 +170,9 @@ async fn native_follower_size_refusal_preserves_view_with_or_without_burst_credi
             );
             let id = flow.id().to_owned();
             let mut endpoint = endpoint;
-            endpoint
-                .native
-                .set_flow(Some(flow), &w.f.pool, None)
-                .unwrap();
+            let terminal = lease.set_native_flow(Some(flow)).unwrap();
+            terminal.initializer().complete();
+            endpoint.native = EndpointObservation::new(Some(terminal), None);
             (endpoint, observation, id)
         };
         let endpoint = Arc::new(endpoint);

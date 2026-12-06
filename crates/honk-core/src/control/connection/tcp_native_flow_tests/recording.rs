@@ -714,11 +714,12 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             .find(|node| node.name == "peer")
             .unwrap();
         let target = fixture.listener.local_addr()?;
-        let mut observation = ConnectionObservation::begin(
+        let mut observation = ConnectionObservation::begin_in(
             Some(native),
             crate::observe::vocab::Network::Tcp,
             fixture.client.local_addr()?,
             target,
+            None,
         );
         observation.pin_selection(
             fixture.handle.diagnostics.read().generation,
@@ -819,11 +820,12 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
             collapse: crate::group::ExitCollapse::None,
         };
         let target = fixture.listener.local_addr()?;
-        let mut observation = ConnectionObservation::begin(
+        let mut observation = ConnectionObservation::begin_in(
             Some(native),
             crate::observe::vocab::Network::Tcp,
             fixture.client.local_addr()?,
             target,
+            None,
         );
         observation.pin_selection(
             fixture.handle.diagnostics.read().generation,

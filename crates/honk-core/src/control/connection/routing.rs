@@ -38,6 +38,8 @@ pub(in crate::control) struct RoutingDecision {
     pub(in crate::control) matched_rule: Option<(String, String)>,
     #[cfg(feature = "native-api")]
     pub(super) matched_rule_index: u32,
+    #[cfg(feature = "native-api")]
+    pub(in crate::control) trace_overflow: bool,
     pub(in crate::control) reroute_by_sniffed_domain: bool,
     pub(super) native_route: RouteTraceSlot,
 }
@@ -95,6 +97,7 @@ impl Default for RoutingDecision {
             mark: None,
             matched_rule: None,
             matched_rule_index: UNATTRIBUTED_RULE,
+            trace_overflow: false,
             reroute_by_sniffed_domain: false,
             native_route: Default::default(),
         }
@@ -148,6 +151,8 @@ impl RoutingDecision {
             must: action.must,
             mark: action.mark,
             #[cfg(feature = "native-api")]
+            trace_overflow: false,
+            #[cfg(feature = "native-api")]
             matched_rule_index: matched
                 .as_ref()
                 .map_or_else(|| router.route_count() as u32, |hit| hit.rule_id),
@@ -165,27 +170,60 @@ impl RoutingDecision {
     }
 
     #[cfg(any(test, feature = "native-api"))]
-    pub(in crate::control) fn retained_bytes(&self) -> usize {
+    fn action_bytes(&self) -> usize {
         self.outbound.capacity()
             + self
                 .matched_rule
                 .as_ref()
                 .map_or(0, |(kind, payload)| kind.capacity() + payload.capacity())
-            + self.native_route.retained_bytes()
     }
 
-    #[cfg(feature = "native-api")]
-    fn reserve_packet_trace(
-        &self,
+    #[cfg(any(test, feature = "native-api"))]
+    pub(in crate::control) fn fund_packet(
+        &mut self,
         budget: Option<&Arc<honk_netstack::MemoryBudget>>,
-    ) -> anyhow::Result<Option<honk_netstack::MemoryReservation>> {
-        let Some(budget) = budget.filter(|_| !self.native_route.is_empty()) else {
-            return Ok(None);
+        memory: &mut Option<honk_netstack::MemoryReservation>,
+        fixed: usize,
+    ) -> std::io::Result<()> {
+        let trace = self.native_route.retained_bytes();
+        // Inline decisions run on an admitted task. Only a separately retained snapshot owns a second base charge.
+        let required = if fixed == 0 {
+            0
+        } else {
+            fixed + self.action_bytes()
         };
-        budget
-            .reserve(self.retained_bytes())
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("packet routing observation memory capacity"))
+        let mut fund = |bytes: usize| {
+            if bytes == 0 {
+                *memory = None;
+                true
+            } else if let Some(m) = memory {
+                if !m.try_grow(bytes.saturating_sub(m.bytes())) {
+                    return false;
+                }
+                m.shrink_to(bytes);
+                true
+            } else {
+                budget.is_none_or(|budget| {
+                    *memory = budget.reserve(bytes);
+                    memory.is_some()
+                })
+            }
+        };
+        if fund(required + trace) {
+            return Ok(());
+        }
+        #[cfg(feature = "native-api")]
+        if trace != 0 {
+            self.native_route = RouteTraceSlot::default();
+            self.trace_overflow = true;
+            if fund(required) {
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "packet routing admission memory capacity",
+        ))
     }
 
     /// Installs a mode override's replacement outbound, if any. A rule mark
@@ -424,7 +462,14 @@ impl ControlPlaneHandle {
             (decision, facts, generation)
         };
         #[cfg(feature = "native-api")]
-        let memory = decision.reserve_packet_trace(budget)?;
+        let (decision, memory) = {
+            let mut decision = decision;
+            let mut memory = None;
+            if budget.is_some() {
+                decision.fund_packet(budget, &mut memory, 0)?;
+            }
+            (decision, memory)
+        };
         self.dns_controller.hot_fill_packet_domain(facts);
         let current = self.config.read().await;
         anyhow::ensure!(
@@ -495,7 +540,7 @@ impl ControlPlaneHandle {
                 domain_verified,
                 None,
                 None,
-                record_route,
+                record_route && !snapshot.decision.trace_overflow,
             )
             .await;
         #[cfg(feature = "native-api")]
@@ -507,20 +552,26 @@ impl ControlPlaneHandle {
             .prepare_routing(dial_mode, &conn_info, domain_verified, None, None)
             .await;
         #[cfg(feature = "native-api")]
-        if let Some(memory) = &mut snapshot.memory {
-            if !decision.native_route.is_empty() {
-                let growth = decision
-                    .retained_bytes()
-                    .saturating_sub(snapshot.decision.retained_bytes());
-                anyhow::ensure!(
-                    memory.try_grow(growth),
-                    "packet routing observation memory capacity"
-                );
+        {
+            let fixed = snapshot.memory.as_ref().map_or(0, |m| {
+                m.bytes().saturating_sub(
+                    snapshot.decision.action_bytes()
+                        + snapshot.decision.native_route.retained_bytes(),
+                )
+            });
+            let overflow = snapshot.decision.trace_overflow;
+            snapshot.decision = decision;
+            snapshot.decision.trace_overflow = overflow;
+            if budget.is_some() || snapshot.memory.is_some() {
+                snapshot
+                    .decision
+                    .fund_packet(budget, &mut snapshot.memory, fixed)?;
             }
-        } else {
-            snapshot.memory = decision.reserve_packet_trace(budget)?;
         }
-        snapshot.decision = decision;
+        #[cfg(not(feature = "native-api"))]
+        {
+            snapshot.decision = decision;
+        }
         anyhow::ensure!(
             Arc::ptr_eq(&snapshot.config, &*self.config.read().await),
             "packet routing generation changed during sniffing"

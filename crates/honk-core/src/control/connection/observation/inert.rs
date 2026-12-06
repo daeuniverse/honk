@@ -43,23 +43,14 @@ const _: () = assert!(size_of::<ConnectionObservation>() == 0);
 
 impl ConnectionObservation {
     #[inline]
-    pub(in crate::control) fn begin(
-        _native: Option<&Observation>,
-        _network: crate::observe::vocab::Network,
-        _source: SocketAddr,
-        _destination: SocketAddr,
-    ) -> Self {
-        Self
-    }
-
-    #[inline]
     pub(in crate::control) fn begin_in(
         _native: Option<&Observation>,
         _network: crate::observe::vocab::Network,
         _source: SocketAddr,
         _destination: SocketAddr,
-    ) -> std::io::Result<Self> {
-        Ok(Self)
+        _budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    ) -> Self {
+        Self
     }
 
     #[inline]
@@ -92,11 +83,6 @@ impl ConnectionObservation {
 
     #[inline]
     pub(super) fn routing_started(&self) {}
-
-    #[inline]
-    pub(super) fn take_flow(&mut self) -> Option<Arc<FlowGuard>> {
-        None
-    }
 
     #[inline]
     pub(in crate::control) fn packet_facts(

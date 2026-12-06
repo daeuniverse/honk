@@ -222,13 +222,12 @@ impl Fixture {
         #[cfg(feature = "native-api")]
         let mut endpoint = endpoint;
         #[cfg(feature = "native-api")]
-        endpoint
-            .native
-            .set_observer(
+        {
+            endpoint.native = EndpointObservation::new(
+                lease.native_terminal(),
                 honk_outbound::runtime::flow_observation::current(),
-                &self.pool,
-            )
-            .unwrap();
+            );
+        }
         let endpoint = Arc::new(endpoint);
         let queue = lease.take_queue_receiver().unwrap();
         let mut driver = self.pool.spawn_driver(
@@ -670,6 +669,8 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
                 target,
                 b"observed",
             );
+            let terminal = lease.set_native_flow(Some(Arc::clone(flow))).unwrap();
+            let mut initializer = terminal.initializer();
             let mut driver = {
                 let operation = std::pin::pin!(async {
                     let attachment = prepared.commit(&f.pool).await.unwrap();
@@ -679,6 +680,7 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
                 });
                 observer.scope(operation).await
             };
+            initializer.complete();
             driver.wait_first_ack().await.unwrap();
             let packet = f.packet().await;
             let identity = (packet.connection, packet.session, packet.mapping);

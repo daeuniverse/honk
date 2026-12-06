@@ -147,10 +147,6 @@ impl RouteTraceSlot {
         })))
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_none()
-    }
-
     pub(super) fn retained_bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |route| {
             size_of::<RouteObservation>() + route.retained_bytes()
@@ -202,30 +198,24 @@ struct SelectionGeneration {
 }
 
 impl ConnectionObservation {
-    pub(in crate::control) fn begin(
-        native: Option<&Observation>,
-        network: Network,
-        source: SocketAddr,
-        destination: SocketAddr,
-    ) -> Self {
-        Self::begin_in(native, network, source, destination, None).expect("unaccounted observation")
-    }
-
     pub(in crate::control) fn begin_in(
         native: Option<&Observation>,
         network: Network,
         source: SocketAddr,
         destination: SocketAddr,
         budget: Option<&Arc<honk_netstack::MemoryBudget>>,
-    ) -> std::io::Result<Self> {
-        let Some(flow) = native.and_then(|native| native.flows.begin(network, source, destination))
-        else {
-            return Ok(Self::default());
+    ) -> Self {
+        let Some(native) = native.filter(|native| native.flows.recording()) else {
+            return Self::default();
         };
-        let memory = reserve_record(budget, size_of::<RecordedConnection>()).inspect_err(|_| {
-            flow.finish(ConnectionState::Failed, "packet_memory_capacity");
-        })?;
-        Ok(Self {
+        let memory = budget.and_then(|b| b.reserve(size_of::<RecordedConnection>()));
+        if budget.is_some() && memory.is_none() {
+            return Self::default();
+        }
+        let Some(flow) = native.flows.begin(network, source, destination) else {
+            return Self::default();
+        };
+        Self {
             recorded: Some(Box::new(RecordedConnection {
                 facts: ConnectionFacts {
                     flow: Arc::new(flow),
@@ -244,7 +234,7 @@ impl ConnectionObservation {
                 },
                 _memory: memory,
             })),
-        })
+        }
     }
 
     fn record(&self) -> Option<&ConnectionFacts> {
@@ -330,24 +320,22 @@ impl ConnectionObservation {
         selection.decisions = decisions.into();
     }
 
-    pub(super) fn take_flow(&mut self) -> Option<Arc<FlowGuard>> {
-        self.recorded.take().map(|record| record.facts.flow)
-    }
-
     pub(super) fn shared(
         &self,
         budget: Option<&Arc<honk_netstack::MemoryBudget>>,
-    ) -> std::io::Result<Option<Arc<RecordedConnection>>> {
-        self.record()
-            .map(|facts| {
-                let bytes = size_of::<RecordedConnection>() + 2 * size_of::<usize>();
-                let memory = reserve_record(budget, bytes)?;
-                Ok(Arc::new(RecordedConnection {
-                    facts: facts.clone(),
-                    _memory: memory,
-                }))
-            })
-            .transpose()
+    ) -> Option<Arc<RecordedConnection>> {
+        let facts = self.record()?;
+        let memory = budget.and_then(|budget| {
+            budget.reserve(size_of::<RecordedConnection>() + 2 * size_of::<usize>())
+        });
+        if budget.is_some() && memory.is_none() {
+            facts.flow.mark_overflow();
+            return None;
+        }
+        Some(Arc::new(RecordedConnection {
+            facts: facts.clone(),
+            _memory: memory,
+        }))
     }
 
     pub(in crate::control) fn packet_facts(
@@ -549,6 +537,9 @@ impl ConnectionObservation {
         let Some(record) = self.record_mut() else {
             return;
         };
+        if decision.trace_overflow {
+            record.flow.mark_overflow();
+        }
         let mut route = decision.native_route.take();
         if route
             .as_ref()
@@ -608,6 +599,14 @@ impl ConnectionObservation {
             },
         );
         record.route = route;
+    }
+
+    pub(in crate::control) fn into_routed_flow(
+        mut self,
+        decision: &mut RoutingDecision,
+    ) -> Option<Arc<FlowGuard>> {
+        self.routed(decision);
+        self.recorded.map(|record| record.facts.flow)
     }
 
     pub(super) fn mode_applied(&mut self, outbound: &str) {
@@ -877,19 +876,6 @@ fn tcp_first_response(flow: &FlowGuard) {
             Some(true),
         );
     }
-}
-
-fn reserve_record(
-    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
-    bytes: usize,
-) -> std::io::Result<Option<honk_netstack::MemoryReservation>> {
-    budget
-        .map(|budget| {
-            budget
-                .reserve(bytes)
-                .ok_or_else(crate::control::task_registry::capacity_error)
-        })
-        .transpose()
 }
 
 impl RecordedConnection {
@@ -1215,11 +1201,12 @@ mod tests {
             (PacketRouteSlot::ABSENT, serde_json::json!([])),
             (failure, serde_json::json!(["not_instrumented"])),
         ] {
-            let mut observation = ConnectionObservation::begin(
+            let mut observation = ConnectionObservation::begin_in(
                 Some(&native.core),
                 Network::Udp,
                 "192.0.2.1:53000".parse().unwrap(),
                 "198.51.100.1:53".parse().unwrap(),
+                None,
             );
             observation.packet_route(slot);
             let detail = native
@@ -1247,8 +1234,13 @@ mod tests {
             super::super::routing::build_connection_info(None, destination, source, "udp", None);
         let gap = Some("kernel_trace_conn_incarnation_mismatch");
         for from_handoff in [false, true] {
-            let mut observation =
-                ConnectionObservation::begin(Some(&native.core), Network::Udp, source, destination);
+            let mut observation = ConnectionObservation::begin_in(
+                Some(&native.core),
+                Network::Udp,
+                source,
+                destination,
+                None,
+            );
             let capture = CapturedKernelRoute {
                 generation: 9,
                 evaluation_id: "kernel-evaluation".into(),
@@ -1307,11 +1299,12 @@ mod tests {
     #[test]
     fn detached_connection_begin_has_no_recorded_guard() {
         let native = crate::native_api::observation::NativeObservation::new(&Config::default());
-        let observation = ConnectionObservation::begin(
+        let observation = ConnectionObservation::begin_in(
             Some(&native.core),
             Network::Tcp,
             "127.0.0.1:31000".parse().unwrap(),
             "127.0.0.2:443".parse().unwrap(),
+            None,
         );
         assert!(!observation.is_recording());
         assert!(observation.flow().is_none());
@@ -1331,20 +1324,27 @@ mod tests {
         };
         let bytes = size_of::<RecordedConnection>();
         let short = honk_netstack::MemoryBudget::new(bytes - 1);
-        let unrecorded = begin(&short).unwrap();
+        let unrecorded = begin(&short);
         assert!(!unrecorded.is_recording());
-        assert!(unrecorded.shared(Some(&short)).unwrap().is_none());
+        assert!(unrecorded.shared(Some(&short)).is_none());
         assert_eq!(short.used(), 0);
         native.core.flows.set_recording(true);
-        assert!(begin(&short).is_err());
+        assert!(!begin(&short).is_recording());
         assert_eq!(short.used(), 0);
         let budget = honk_netstack::MemoryBudget::new(bytes);
-        let record = begin(&budget).unwrap();
+        let record = begin(&budget);
         assert_eq!(budget.used(), bytes);
-        assert!(record.shared(Some(&budget)).is_err());
+        assert!(record.shared(Some(&budget)).is_none());
+        let detail = native.core.flows.test_detail(record.flow().unwrap().id());
+        assert_eq!(detail["trace_status"], "partial");
+        assert!(detail["ended_at"].is_null());
+        assert_eq!(
+            detail["trace"]["missing"],
+            serde_json::json!(["buffer_overflow"])
+        );
         let shared_bytes = bytes + 2 * size_of::<usize>();
         let shared_budget = honk_netstack::MemoryBudget::new(shared_bytes);
-        let shared = record.shared(Some(&shared_budget)).unwrap().unwrap();
+        let shared = record.shared(Some(&shared_budget)).unwrap();
         drop(record);
         assert_eq!(budget.used(), 0);
         assert_eq!(shared_budget.used(), shared_bytes);
@@ -1367,11 +1367,12 @@ mod tests {
             (Network::Tcp, DomainSource::HttpHost, "abcdefghijkl�猫"),
             (Network::Udp, DomainSource::QuicSni, ""),
         ] {
-            let mut observation = ConnectionObservation::begin(
+            let mut observation = ConnectionObservation::begin_in(
                 Some(&native.core),
                 network,
                 "192.0.2.1:41000".parse().unwrap(),
                 "198.51.100.7:53".parse().unwrap(),
+                None,
             );
             observation.packet_facts(ProcessMeta::test_gateway(417, name), 12, None);
             observation.sniffed(Some("example.test"), Some(domain_source), None);
@@ -1395,8 +1396,13 @@ mod tests {
         let input =
             super::super::routing::build_connection_info(None, destination, source, "tcp", None);
         for mark in [None, Some(0), Some(u32::MAX)] {
-            let mut observation =
-                ConnectionObservation::begin(Some(&native.core), Network::Tcp, source, destination);
+            let mut observation = ConnectionObservation::begin_in(
+                Some(&native.core),
+                Network::Tcp,
+                source,
+                destination,
+                None,
+            );
             let flow = Arc::clone(observation.flow().unwrap());
             let mut routing = honk_config::routing::RoutingConfig::default();
             routing.default_outbound = "direct".into();
