@@ -27,6 +27,7 @@ use super::vocab::{ConnectionState, DomainSource, Network, Plane, RuleSource};
 pub(crate) const MAX_RECORDS: usize = 1024;
 pub(crate) const MAX_STEPS: usize = 64;
 pub(crate) const MAX_RULE_VALUES: usize = 256;
+const _: () = assert!(MAX_STEPS <= u64::BITS as usize);
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Listings keep this much of the budget for their snapshots, so a ring that
 /// has grown to its own limit still leaves room to page through it.
@@ -70,6 +71,7 @@ struct Record {
     input: Input,
     steps: Vec<Step>,
     step_bytes: usize,
+    open_operations: u64,
     started: Instant,
     ended: Option<Instant>,
     redacted: bool,
@@ -273,6 +275,7 @@ impl FlowStore {
             },
             steps: Vec::new(),
             step_bytes: 0,
+            open_operations: 0,
             started: now,
             ended: None,
             redacted: false,
@@ -753,6 +756,34 @@ impl Record {
         };
         self.step_bytes += step.heap_bytes();
         self.steps.push(step);
+        let index = self.steps.len() - 1;
+        let end = &self.steps[index].data;
+        match end {
+            StepData::Outbound {
+                status: TransportStatus::Started,
+                ..
+            } => self.open_operations |= 1 << index,
+            StepData::Dns(d) if d.status == "started" => self.open_operations |= 1 << index,
+            StepData::Dns(d) if d.status == "joined" => (),
+            StepData::Outbound { .. } | StepData::Dns(_) => {
+                let mut open = self.open_operations;
+                while open != 0 {
+                    let i = open.trailing_zeros();
+                    open &= open - 1;
+                    if match (&self.steps[i as usize].data, end) {
+                        (
+                            StepData::Outbound { attempt_id: a, .. },
+                            StepData::Outbound { attempt_id: b, .. },
+                        ) => a == b,
+                        (StepData::Dns(a), StepData::Dns(b)) => a.lookup_id == b.lookup_id,
+                        _ => false,
+                    } {
+                        self.open_operations &= !(1 << i);
+                    }
+                }
+            }
+            _ => (),
+        }
         true
     }
 
@@ -831,22 +862,6 @@ impl Record {
             }
             _ => true,
         }
-    }
-
-    fn has_open_operations(&self) -> bool {
-        self.steps.iter().enumerate().any(|(index, step)| match &step.data {
-            StepData::Outbound { attempt_id, status: TransportStatus::Started, .. } => {
-                !self.steps[index + 1..].iter().any(|later| {
-                    matches!(&later.data, StepData::Outbound { attempt_id: id, status, .. } if id == attempt_id && *status != TransportStatus::Started)
-                })
-            }
-            StepData::Dns(data) if data.status == "started" => {
-                !self.steps[index + 1..].iter().any(|later| {
-                    matches!(&later.data, StepData::Dns(later) if later.lookup_id == data.lookup_id && !matches!(later.status, "started" | "joined"))
-                })
-            }
-            _ => false,
-        })
     }
 
     fn project(&self) -> Value {

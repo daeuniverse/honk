@@ -2,6 +2,36 @@ use super::*;
 use axum::{body::Body, response::IntoResponse};
 use futures::{FutureExt, StreamExt};
 
+thread_local! { pub(super) static ENCODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[tokio::test]
+async fn unread_updates_freeze_time_and_encode_once_across_filter_bindings() {
+    let hub = hub();
+    let mut checkpoint = subscribe(&hub, all(), None);
+    let ready = next(&mut checkpoint).await;
+    drop(checkpoint);
+    let narrow = Filter::new(Kind::FlowUpdated.bit(), Some("flow-a".into()));
+    let mut checkpoint = subscribe(&hub, narrow.clone(), None);
+    let narrow_ready = next(&mut checkpoint).await;
+    drop(checkpoint);
+    let count = ENCODES.get();
+    hub.publish_update("flow-a", 17, || {
+        SystemTime::UNIX_EPOCH + Duration::from_millis(123)
+    });
+    assert_eq!(ENCODES.get(), count);
+    let mut broad = subscribe(&hub, all(), Some(cursor(&ready)));
+    next(&mut broad).await;
+    let first = next(&mut broad).await;
+    assert_eq!(data(&first)["observed_at"], "1970-01-01T00:00:00.123Z");
+    assert_eq!(ENCODES.get(), count + 1);
+    let mut other = subscribe(&hub, narrow, Some(cursor(&narrow_ready)));
+    next(&mut other).await;
+    let second = next(&mut other).await;
+    assert_eq!(data(&first), data(&second));
+    assert_ne!(cursor(&first), cursor(&second));
+    assert_eq!(ENCODES.get(), count + 1);
+}
+
 fn hub() -> Arc<EventHub> {
     Arc::new(EventHub::new("instance-a".into()))
 }
@@ -15,7 +45,7 @@ fn subscribe(hub: &Arc<EventHub>, filter: Filter, cursor: Option<&str>) -> Subsc
 }
 
 fn publish_flow(hub: &EventHub, id: &str, revision: u64) {
-    hub.flow_updated(id, revision);
+    crate::observe::Events::flow_updated(hub, id, revision);
 }
 
 async fn next(stream: &mut Subscription) -> String {

@@ -168,9 +168,10 @@ mod tests {
             name: "rule".into(),
             rule_type: "Match".into(),
             rule_payload: String::new(),
-            expression: String::new(),
             #[cfg(feature = "native-api")]
-            condition_expressions: Vec::new(),
+            source_index: 0,
+            #[cfg(feature = "native-api")]
+            source: Box::default(),
             priority: 0,
             conditions: vec![CompiledCondition {
                 not: false,

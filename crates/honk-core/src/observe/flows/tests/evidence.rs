@@ -203,6 +203,51 @@ fn observer_identity_cannot_be_rebound_to_another_retained_flow() {
 }
 
 #[test]
+fn only_a_matching_accepted_terminal_closes_a_dns_lookup() {
+    use honk_outbound::runtime::flow_observation::DnsLookup;
+    let store = store();
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    for (last, expected) in [("joined", "partial"), ("cancelled", "complete")] {
+        let flow = begin(&store, Network::Udp);
+        for (lookup_id, status) in [
+            (a, "started"),
+            (b, "cancelled"),
+            (b, "started"),
+            (b, "cancelled"),
+            (b, "cancelled"),
+            (a, last),
+        ] {
+            assert!(store.record_step(
+                &flow.key,
+                Some(7),
+                StepData::Dns(DnsLookup {
+                    lookup_id,
+                    status,
+                    parent_lookup_id: None,
+                    attempt_id: None,
+                    purpose: "client_dns",
+                    name: "a.test".into(),
+                    qtype: "A".into(),
+                    source: "resolver",
+                    upstream_transport: None,
+                    carrier_transport: None,
+                    cache: "unknown",
+                    cache_entry_id: None,
+                    upstream: None,
+                    route_evaluation_ids: Vec::new(),
+                    addresses: Vec::new(),
+                    selected_ip: None,
+                    error: None
+                })
+            ));
+        }
+        flow.finish(ConnectionState::Closed, "finished");
+        assert_eq!(store.test_detail(flow.id())["trace_status"], expected);
+    }
+}
+
+#[test]
 fn physical_dns_attempt_without_its_lookup_cannot_claim_complete_evidence() {
     use honk_outbound::runtime::flow_observation::FlowEvent;
     let store = store();

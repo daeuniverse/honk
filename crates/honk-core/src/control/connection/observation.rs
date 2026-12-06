@@ -130,15 +130,16 @@ impl RouteTraceSlot {
                 generation,
                 matched.map(|route| route.rule_id),
             )),
-            rule_expression: Some(match matched {
-                Some(route) => router
-                    .compiled_routes()
-                    .iter()
-                    .find(|compiled| compiled.id == route.rule_id)
-                    .map(|compiled| compiled.expression.clone())
-                    .expect("matched compiled rule"),
-                None => "fallback".to_owned(),
-            }),
+            rule_expression: Some(matched.map_or_else(
+                || "fallback".into(),
+                |route| {
+                    let i = route.rule_id as usize;
+                    rules.get(i).map_or_else(
+                        || router.compiled_routes()[i].expression(),
+                        |r| r.expression.clone(),
+                    )
+                },
+            )),
             evaluation_id: uuid::Uuid::new_v4().to_string(),
             plane: Plane::Userspace,
             input: Some(RouteInput::from(input)),

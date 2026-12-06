@@ -61,6 +61,7 @@ impl KernelTraceDictionary {
     ) -> Option<Self> {
         let layout = plan.trace_layout()?;
         let mut rules = Vec::new();
+        let mut rule_bytes = 0;
         for slot in &layout.slots {
             if rules.iter().any(|(id, _)| *id == slot.rule_id) {
                 continue;
@@ -68,7 +69,7 @@ impl KernelTraceDictionary {
             let id = rule_id(instance, generation, slot.rule_id);
             let compiled = slot
                 .rule_id
-                .and_then(|id| router.compiled_routes().iter().find(|rule| rule.id == id));
+                .and_then(|id| router.compiled_routes().get(id as usize));
             let conditions = compiled
                 .map(|rule| {
                     rule.conditions
@@ -82,7 +83,7 @@ impl KernelTraceDictionary {
                         })
                         .map(|(ordinal, _)| RuleCondition {
                             id: format!("{id}/condition:{ordinal}"),
-                            expression: rule.condition_expressions[ordinal].clone(),
+                            expression: rule.condition_expression::<true>(ordinal),
                             result: "indeterminate",
                             missing_inputs: Vec::new(),
                         })
@@ -90,24 +91,18 @@ impl KernelTraceDictionary {
                 })
                 .unwrap_or_default();
             let expression = compiled
-                .map(|rule| rule.expression.clone())
+                .map(crate::routing::CompiledRoute::expression)
                 .unwrap_or_else(|| "fallback".into());
-            rules.push((
-                slot.rule_id,
-                RuleEvaluation {
-                    rule_id: id,
-                    expression,
-                    result: "indeterminate",
-                    missing_inputs: Vec::new(),
-                    conditions,
-                },
-            ));
-            if rules
-                .iter()
-                .map(|(_, row)| row.heap_bytes() + size_of::<RuleEvaluation>())
-                .sum::<usize>()
-                > MAX_DICTIONARY_BYTES
-            {
+            let row = RuleEvaluation {
+                rule_id: id,
+                expression,
+                result: "indeterminate",
+                missing_inputs: Vec::new(),
+                conditions,
+            };
+            rule_bytes += row.heap_bytes();
+            rules.push((slot.rule_id, row));
+            if rule_bytes + rules.len() * size_of::<RuleEvaluation>() > MAX_DICTIONARY_BYTES {
                 return None;
             }
         }
@@ -129,7 +124,7 @@ impl KernelTraceDictionary {
             + layout.slots.capacity()
                 * size_of::<crate::control::routing_matcher::KernelTraceSlot>()
             + rules.capacity() * size_of::<(Option<u32>, RuleEvaluation)>()
-            + rules.iter().map(|(_, row)| row.heap_bytes()).sum::<usize>()
+            + rule_bytes
             + outbounds.capacity() * size_of::<(u8, String)>()
             + outbounds
                 .iter()

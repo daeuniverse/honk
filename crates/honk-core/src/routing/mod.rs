@@ -62,12 +62,10 @@ pub struct CompiledRoute {
     pub priority: u32,
     pub conditions: Vec<CompiledCondition>,
     pub action: RouteAction,
-    /// The configured conditions as dae text, bounded; rendered once here so
-    /// every API projection shows the same spelling without touching matchers.
-    pub expression: String,
-    /// Source-spelled conditions in compiled order; never expanded GeoIP networks.
     #[cfg(feature = "native-api")]
-    pub condition_expressions: Vec<String>,
+    pub(crate) source_index: usize,
+    #[cfg(feature = "native-api")]
+    source: Box<[native::SourceCondition]>,
 }
 
 // The untimed production specialization has no clock reads or per-alternative budget branch.
@@ -267,6 +265,13 @@ impl Router {
                 rule_type,
                 rule_payload,
                 priority: rule.priority,
+                #[cfg(feature = "native-api")]
+                source_index,
+                #[cfg(feature = "native-api")]
+                source: conditions
+                    .iter()
+                    .map(|c| native::SourceCondition::new(c, &rule.condition))
+                    .collect(),
                 conditions,
                 action: RouteAction {
                     outbound,
@@ -274,24 +279,7 @@ impl Router {
                     mark: rule.mark,
                     direct_mark_index: None,
                 },
-                expression: String::new(),
-                #[cfg(feature = "native-api")]
-                condition_expressions: Vec::new(),
             });
-        }
-        #[cfg(feature = "native-api")]
-        for route in &mut compiled {
-            route.condition_expressions = route
-                .conditions
-                .iter()
-                .map(|condition| {
-                    native::bounded_expression(native::condition_display(
-                        condition,
-                        &rules[route.id as usize].condition,
-                    ))
-                })
-                .collect();
-            route.expression = native::join_expressions(route.condition_expressions.iter());
         }
 
         // `sort_by_key` is stable, so equal priorities retain source order.

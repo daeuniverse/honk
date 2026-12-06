@@ -64,11 +64,13 @@ pub(crate) fn observed_rule_evaluations(
     evaluated
         .iter()
         .enumerate()
-        .map(|(index, evaluated)| rule_evaluation(instance, generation, router, index, evaluated))
+        .map(|(index, evaluated)| {
+            rule_evaluation::<true>(instance, generation, router, index, evaluated)
+        })
         .collect()
 }
 
-pub(crate) fn rule_evaluation(
+pub(crate) fn rule_evaluation<const BOUNDED: bool>(
     instance: &str,
     generation: u64,
     router: &Router,
@@ -96,7 +98,7 @@ pub(crate) fn rule_evaluation(
                     };
                     RuleCondition {
                         id: format!("{rule_id}/condition:{index}"),
-                        expression: rule.condition_expressions[index].clone(),
+                        expression: rule.condition_expression::<BOUNDED>(index),
                         result: result_name(result),
                         missing_inputs: condition_missing,
                     }
@@ -110,7 +112,7 @@ pub(crate) fn rule_evaluation(
     RuleEvaluation {
         rule_id,
         expression: compiled
-            .map(|rule| rule.expression.clone())
+            .map(crate::routing::CompiledRoute::expression)
             .unwrap_or_else(|| fallback_expression(router)),
         result: result_name(evaluated.result),
         missing_inputs: missing,

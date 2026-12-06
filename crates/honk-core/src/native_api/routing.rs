@@ -206,31 +206,19 @@ async fn evaluate_current(
 ) -> Result<(RoutingEvaluation, u64), ApiError> {
     tokio::time::timeout_at(deadline.into(), async {
         let router = state.traffic_router.read().await;
-        let config = state.config.read().await;
+        let _publication = state.config.read().await;
         let generation = state.diagnostics.read().generation;
         let mut evaluation =
             evaluate(&router, &state.instance_id, generation, input, deadline, id)?;
-        let mut order: Vec<_> = config.routing.rules.iter().enumerate().collect();
-        order.sort_by_key(|(_, rule)| rule.priority);
-        for ((evaluated, compiled), (source_index, configured)) in evaluation
-            .rules
-            .iter_mut()
-            .zip(router.compiled_routes())
-            .zip(order)
-        {
+        for (evaluated, compiled) in evaluation.rules.iter_mut().zip(router.compiled_routes()) {
             check_deadline(deadline, id)?;
-            evaluated.expression = state
+            if let Some((_, _, source)) = state
                 .observation
                 .configuration
-                .rule_source(Some(source_index))
-                .map(|(_, _, source)| source.expression)
-                .filter(|expression| !expression.is_empty())
-                .unwrap_or_else(|| {
-                    router.configured_rule_expression(&compiled.conditions, &configured.condition)
-                });
-            for (condition, compiled) in evaluated.conditions.iter_mut().zip(&compiled.conditions) {
-                check_deadline(deadline, id)?;
-                condition.expression = router.condition_display(compiled, &configured.condition);
+                .rule_source(Some(compiled.source_index))
+                && !source.expression.is_empty()
+            {
+                evaluated.expression = source.expression;
             }
         }
         check_deadline(deadline, id)?;
@@ -290,45 +278,23 @@ pub(super) async fn rules(
     let deadline = Instant::now() + TIMEOUT;
     let (mut result, generation, slot_count) = tokio::time::timeout_at(deadline.into(), async {
         let router = state.traffic_router.read().await;
-        let config = state.config.read().await;
+        let _publication = state.config.read().await;
         let generation = state.diagnostics.read().generation;
         let slot_count = router.route_count() + 1;
-        let mut result = dictionary(&router, &state.instance_id, generation, deadline, id)?;
-        let source = |index| {
-            state
-                .observation
-                .configuration
-                .rule_source(index)
-                .map(located)
-        };
-        let mut order: Vec<_> = config.routing.rules.iter().enumerate().collect();
-        order.sort_by_key(|(_, rule)| rule.priority);
-        for (rule, (source_index, configured)) in result
-            .rules
-            .iter_mut()
-            .filter(|rule| rule.kind == "rule")
-            .zip(order)
-        {
-            if let Some(compiled) = router.compiled_routes().get(rule.index) {
-                rule.expression =
-                    router.configured_rule_expression(&compiled.conditions, &configured.condition);
-            }
-            if let Some((source, expression)) = source(Some(source_index)) {
-                rule.source = Some(source);
-                if !expression.is_empty() {
-                    rule.expression = expression;
-                }
-            }
-        }
-        if let (Some(fallback), Some((source, expression))) =
-            (result.rules.last_mut(), source(None))
-        {
-            fallback.source = Some(source);
-            if !expression.is_empty() {
-                fallback.expression = expression;
-            }
-        }
-        result.fallback.source = result.rules.last().and_then(|rule| rule.source.clone());
+        let result = dictionary(
+            &router,
+            &state.instance_id,
+            generation,
+            deadline,
+            id,
+            |index| {
+                state
+                    .observation
+                    .configuration
+                    .rule_source(index)
+                    .map(located)
+            },
+        )?;
         Ok::<_, ApiError>((result, generation, slot_count))
     })
     .await
@@ -361,41 +327,48 @@ fn dictionary(
     generation: u64,
     deadline: Instant,
     id: &RequestId,
+    source: impl Fn(Option<usize>) -> Option<(RuleSource, String)>,
 ) -> Result<RuleList, ApiError> {
     let mut rules = Vec::with_capacity(router.route_count() + 1);
-    for (index, rule) in router.compiled_routes().iter().enumerate() {
+    for (index, compiled) in router
+        .compiled_routes()
+        .iter()
+        .map(Some)
+        .chain([None])
+        .enumerate()
+    {
         check_deadline(deadline, id)?;
+        let (source, expression) = source(compiled.map(|r| r.source_index)).unzip();
+        let action = compiled.map_or(router.fallback(), |r| &r.action);
         rules.push(RoutingRule {
-            rule_id: rule_id(instance, generation, Some(rule.id)),
+            rule_id: rule_id(instance, generation, compiled.map(|r| r.id)),
             index,
-            expression: rule.expression.clone(),
-            outbound: rule.action.outbound.clone(),
-            must: rule.action.must,
+            expression: expression.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                compiled.map_or_else(
+                    || crate::observe::rules::fallback_expression(router),
+                    crate::routing::CompiledRoute::expression,
+                )
+            }),
+            outbound: action.outbound.clone(),
+            must: action.must,
             upload_bytes: 0,
             download_bytes: 0,
-            source: None,
-            kind: "rule",
+            source,
+            kind: if compiled.is_some() {
+                "rule"
+            } else {
+                "fallback"
+            },
         });
     }
-    rules.push(RoutingRule {
-        rule_id: rule_id(instance, generation, None),
-        index: rules.len(),
-        expression: crate::observe::rules::fallback_expression(router),
-        outbound: router.fallback().outbound.clone(),
-        must: router.fallback().must,
-        upload_bytes: 0,
-        download_bytes: 0,
-        source: None,
-        kind: "fallback",
-    });
     check_deadline(deadline, id)?;
     Ok(RuleList {
         generation_id: format!("{instance}:{generation}"),
-        rules,
         fallback: RuleFallback {
             outbound: router.fallback().outbound.clone(),
-            source: None,
+            source: rules.last().and_then(|r| r.source.clone()),
         },
+        rules,
     })
 }
 
@@ -417,7 +390,7 @@ fn evaluate(
     let mut rules = Vec::with_capacity(evaluation.rules.len());
     for (index, evaluated) in evaluation.rules.iter().enumerate() {
         check_deadline(deadline, id)?;
-        let rule = rule_evaluation(instance, generation, router, index, evaluated);
+        let rule = rule_evaluation::<false>(instance, generation, router, index, evaluated);
         for name in &rule.missing_inputs {
             if !missing_inputs.contains(name) {
                 missing_inputs.push(*name);

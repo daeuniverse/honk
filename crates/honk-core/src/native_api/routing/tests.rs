@@ -39,6 +39,7 @@ fn rules(router: &Router) -> RuleList {
         7,
         Instant::now() + TIMEOUT,
         &RequestId("test".into()),
+        |_| None,
     )
     .unwrap()
 }
@@ -53,6 +54,24 @@ fn ip() -> RoutingCondition {
         ip: vec!["198.51.100.0/24".into()],
         ..Default::default()
     }
+}
+
+#[test]
+fn recorded_condition_truncates_at_source_utf8_but_simulation_keeps_the_full_value() {
+    let prefix = "a".repeat(505);
+    let value = format!("{prefix}猫tail");
+    let router = Router::new(&[rule(process(&value), "direct", 1)], "block").unwrap();
+    let observed = router.route_full_observed(&connection(), None, 4);
+    let capture = observed_rule_evaluations("instance", 1, &router, &observed.rules);
+    assert_eq!(
+        capture[0].conditions[0].expression,
+        format!("pname({prefix}猫…")
+    );
+    assert_eq!(capture[0].expression, capture[0].conditions[0].expression);
+    assert_eq!(
+        trace(&router, &destination()).rules[0].conditions[0].expression,
+        format!("pname({value})")
+    );
 }
 
 #[test]

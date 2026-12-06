@@ -1,6 +1,6 @@
 //! Inspection and bounded source-time capture of the accepted compiled routing policy.
 
-use std::{fmt::Write, time::Instant};
+use std::time::Instant;
 
 use super::{
     CompiledCondition, CompiledPredicate, ConnectionInfo, DomainRouting, PredicateInput,
@@ -107,32 +107,20 @@ impl Router {
             truncated,
         }
     }
+}
 
-    pub(crate) fn condition_display(
-        &self,
+#[derive(Debug, Clone)]
+pub(super) struct SourceCondition {
+    not: bool,
+    kind: &'static str,
+    values: Box<[(&'static str, Box<str>)]>,
+}
+
+impl SourceCondition {
+    pub(super) fn new(
         compiled: &CompiledCondition,
         configured: &honk_config::routing::RoutingCondition,
-    ) -> String {
-        condition_display(compiled, configured)
-    }
-}
-
-pub(super) fn configured_rule_expression(
-    conditions: &[CompiledCondition],
-    configured: &honk_config::routing::RoutingCondition,
-) -> String {
-    join_expressions(
-        conditions
-            .iter()
-            .map(|condition| condition_display(condition, configured)),
-    )
-}
-
-pub(super) fn condition_display(
-    compiled: &CompiledCondition,
-    configured: &honk_config::routing::RoutingCondition,
-) -> String {
-    {
+    ) -> Self {
         macro_rules! field {
             ($name:ident) => {
                 if compiled.not {
@@ -165,33 +153,48 @@ pub(super) fn condition_display(
             CompiledPredicate::ProcessName(_) => ("pname", &[("", field!(process_name))]),
             CompiledPredicate::Mac(_) => ("mac", &[("", field!(mac))]),
         };
-        let mut display = String::new();
-        if compiled.not {
-            display.push('!');
+        Self {
+            not: compiled.not,
+            kind,
+            values: fields
+                .iter()
+                .flat_map(|(prefix, values)| {
+                    values.iter().map(move |v| (*prefix, v.as_str().into()))
+                })
+                .collect(),
         }
-        display.push_str(kind);
-        display.push('(');
-        let mut separator = "";
-        for (prefix, values) in fields {
-            for value in *values {
-                write!(display, "{separator}{prefix}{value}").unwrap();
-                separator = ", ";
-            }
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &str> + Clone {
+        [if self.not { "!" } else { "" }, self.kind, "("]
+            .into_iter()
+            .chain(
+                self.values.iter().enumerate().flat_map(|(i, (prefix, v))| {
+                    [if i == 0 { "" } else { ", " }, *prefix, v.as_ref()]
+                }),
+            )
+            .chain([")"])
+    }
+}
+
+impl super::CompiledRoute {
+    pub(crate) fn condition_expression<const BOUNDED: bool>(&self, i: usize) -> String {
+        render::<BOUNDED>(self.source[i].parts())
+    }
+
+    pub(crate) fn expression(&self) -> String {
+        if self.source.is_empty() {
+            return "empty rule (never matches)".into();
         }
-        display.push(')');
-        display
+        render::<true>(
+            self.source.iter().enumerate().flat_map(|(i, c)| {
+                std::iter::once(if i == 0 { "" } else { " && " }).chain(c.parts())
+            }),
+        )
     }
 }
 
 impl Router {
-    pub(crate) fn configured_rule_expression(
-        &self,
-        conditions: &[CompiledCondition],
-        configured: &honk_config::routing::RoutingCondition,
-    ) -> String {
-        configured_rule_expression(conditions, configured)
-    }
-
     /// Steps `simulate` charges for the whole policy: the fallback plus every route and its conditions.
     pub(crate) fn trace_steps(&self) -> usize {
         1 + self
@@ -309,33 +312,23 @@ pub(crate) fn missing_input(predicate: &CompiledPredicate) -> &'static str {
     }
 }
 
-pub(super) fn bounded_expression(mut expression: String) -> String {
-    if expression.len() > 512 {
-        let mut end = 512;
-        // Truncated displays must stay above the recorder's byte cap, including UTF-8 cuts.
-        while !expression.is_char_boundary(end) {
-            end += 1;
+fn render<'a, const BOUNDED: bool>(parts: impl Iterator<Item = &'a str> + Clone) -> String {
+    // Dictionaries charge capacity, so size the frozen string without formatting it twice.
+    let size = parts.clone().try_fold(0, |len, s| {
+        if BOUNDED && s.len() > 512 - len {
+            Err(len + s.ceil_char_boundary(512 - len) + '…'.len_utf8())
+        } else {
+            Ok(len + s.len())
         }
-        expression.truncate(end);
-        expression.push('…');
-    }
-    expression
-}
-
-pub(super) fn join_expressions(expressions: impl Iterator<Item = impl AsRef<str>>) -> String {
-    let mut joined = String::new();
-    for expression in expressions {
-        if !joined.is_empty() {
-            joined.push_str(" && ");
+    });
+    let mut text = String::with_capacity(size.unwrap_or_else(|len| len));
+    for part in parts {
+        if BOUNDED && part.len() > 512 - text.len() {
+            text.push_str(&part[..part.ceil_char_boundary(512 - text.len())]);
+            text.push('…');
+            break;
         }
-        joined.push_str(expression.as_ref());
-        if joined.len() > 512 {
-            return bounded_expression(joined);
-        }
+        text.push_str(part);
     }
-    if joined.is_empty() {
-        "empty rule (never matches)".into()
-    } else {
-        joined
-    }
+    text
 }

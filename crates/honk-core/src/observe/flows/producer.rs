@@ -525,7 +525,7 @@ impl FlowGuard {
             record.redacted |= redacted;
             record.summary.state = state;
             if milestone == ConnectionMilestone::Terminal || state.is_terminal() {
-                if state == ConnectionState::Unknown || record.has_open_operations() {
+                if state == ConnectionState::Unknown || record.open_operations != 0 {
                     record.mark_gap(GapReason::NotInstrumented);
                 }
                 record.ended = Some(Instant::now());
