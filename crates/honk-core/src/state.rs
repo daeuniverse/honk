@@ -6,6 +6,8 @@
 //! `NORMAL`. Both share one `max_page_count` ceiling.
 
 pub mod cache;
+#[cfg(target_os = "linux")]
+pub(crate) mod custody;
 pub(crate) mod import;
 pub(crate) mod startup;
 

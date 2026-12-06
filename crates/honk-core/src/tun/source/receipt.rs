@@ -1,40 +1,56 @@
 //! Create-new custody journal. Ambiguous intents survive errors and process death.
 use anyhow::{Context as _, ensure};
-use nix::fcntl::{AtFlags, OFlag, openat, renameat};
-use nix::sys::stat::{Mode, fstat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
-use serde_json::{Value, json};
-use std::fs::File;
-use std::io::Write as _;
+use serde::Serialize;
+use serde_json::Value;
+use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::state::custody::{self, CustodyError, CustodyJournal, FailurePolicy};
+
+struct HostHeader {
+    pid: u32,
+    starttime: u64,
+    source_netns_cookie: u64,
+    attachment: u64,
+    pin_root: PathBuf,
+    phase: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostState {
+    Intent,
+    Acknowledged,
+    Removing,
+    Removed,
+}
+
+// Field order matches serde_json::Value's alphabetical map serialization.
+#[derive(Serialize)]
+struct HostEntry {
+    identity: Value,
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed: Option<Value>,
+    state: HostState,
+}
+
+// Field order matches serde_json::Value's alphabetical map serialization.
+#[derive(Serialize)]
+struct HostWire<'a> {
+    attachment: u64,
+    format: u32,
+    phase: &'a str,
+    pid: u32,
+    pin_root: &'a Path,
+    resources: &'a [HostEntry],
+    source_netns_cookie: u64,
+    source_sha: &'static str,
+    starttime: u64,
+}
+
 pub(super) struct Receipt {
-    directory: File,
-    file: File,
-    name: String,
-    value: Value,
-}
-
-fn create(directory: &File, name: &str) -> anyhow::Result<File> {
-    Ok(openat(
-        directory,
-        name,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )?
-    .into())
-}
-
-fn owned(directory: &File, name: &str, file: &File) -> anyhow::Result<()> {
-    let actual = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    let expected = fstat(file)?;
-    ensure!(
-        actual.st_mode & libc::S_IFMT == libc::S_IFREG
-            && actual.st_dev == expected.st_dev
-            && actual.st_ino == expected.st_ino,
-        "Host custody receipt replaced; retaining all resources"
-    );
-    Ok(())
+    journal: CustodyJournal<HostHeader, HostEntry>,
 }
 
 impl Receipt {
@@ -50,150 +66,161 @@ impl Receipt {
         );
         let directory = crate::state::state_directory(data_dir, true, crate::state::private)?;
         let name = format!("host-{namespace}.json");
-        let file =
-            create(&directory, &name).context("stale Host receipt refuses startup; no adoption")?;
-        let stat = std::fs::read_to_string("/proc/self/stat")?;
-        let starttime: u64 = stat
-            .rsplit_once(')')
-            .context("process stat")?
-            .1
-            .split_whitespace()
-            .nth(19)
-            .context("process starttime")?
-            .parse()?;
-        let receipt = Self {
-            directory,
-            file,
-            name,
-            value: json!({
-                "format": 1, "source_sha": env!("HONK_SOURCE_SHA"),
-                "pid": std::process::id(), "starttime": starttime,
-                "source_netns_cookie": namespace, "attachment": attachment,
-                "pin_root": pin_root, "phase": "preparing", "resources": [],
-            }),
+        let starttime = custody::process_starttime()?;
+        let header = HostHeader {
+            pid: std::process::id(),
+            starttime,
+            source_netns_cookie: namespace,
+            attachment,
+            pin_root: pin_root.to_path_buf(),
+            phase: "preparing".to_owned(),
         };
-        receipt.write(&receipt.file)?;
-        receipt.directory.sync_all()?;
-        Ok(receipt)
+        let journal = CustodyJournal::create(
+            directory,
+            name,
+            FailurePolicy::RetainResidual,
+            header,
+            Self::encode,
+        )
+        .map_err(Self::map_error)?;
+        Ok(Self { journal })
     }
 
-    fn write(&self, mut file: &File) -> anyhow::Result<()> {
-        serde_json::to_writer_pretty(&mut file, &self.value)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
+    fn map_error(error: CustodyError) -> anyhow::Error {
+        match error {
+            CustodyError::Create(err) => {
+                anyhow::Error::new(err).context("stale Host receipt refuses startup; no adoption")
+            }
+            CustodyError::Replaced => {
+                anyhow::anyhow!("Host custody receipt replaced; retaining all resources")
+            }
+            CustodyError::Io(err) => anyhow::Error::new(err),
+        }
+    }
+
+    fn encode(header: &HostHeader, entries: &[HostEntry], out: &mut Vec<u8>) -> io::Result<()> {
+        let wire = HostWire {
+            attachment: header.attachment,
+            format: 1,
+            phase: &header.phase,
+            pid: header.pid,
+            pin_root: &header.pin_root,
+            resources: entries,
+            source_netns_cookie: header.source_netns_cookie,
+            source_sha: env!("HONK_SOURCE_SHA"),
+            starttime: header.starttime,
+        };
+        serde_json::to_writer_pretty(&mut *out, &wire)?;
+        out.push(b'\n');
         Ok(())
     }
 
     fn persist(&mut self) -> anyhow::Result<()> {
-        owned(&self.directory, &self.name, &self.file)?;
-        let temporary = format!("{}.tmp", self.name);
-        let file = create(&self.directory, &temporary)?;
-        self.write(&file)?;
-        owned(&self.directory, &self.name, &self.file)?;
-        renameat(
-            &self.directory,
-            temporary.as_str(),
-            &self.directory,
-            self.name.as_str(),
-        )?;
-        self.file = file;
-        self.directory.sync_all()?;
-        Ok(())
+        self.journal.persist(Self::encode).map_err(Self::map_error)
     }
 
     pub fn intent(&mut self, kind: &str, identity: Value) -> anyhow::Result<usize> {
-        let resources = self.value["resources"]
-            .as_array_mut()
-            .expect("owned receipt array");
-        let index = resources.len();
-        resources.push(json!({"kind": kind, "state": "intent", "identity": identity}));
+        let index = self.journal.entries.len();
+        self.journal.entries.push(HostEntry {
+            kind: kind.to_owned(),
+            state: HostState::Intent,
+            identity,
+            observed: None,
+        });
         self.persist()?;
         Ok(index)
     }
 
     pub fn acknowledge(&mut self, index: usize, observed: Value) -> anyhow::Result<()> {
-        let entry = self.value["resources"]
+        let entry = self
+            .journal
+            .entries
             .get_mut(index)
             .context("unknown Host receipt intent")?;
         ensure!(
-            entry["state"] == "intent",
+            entry.state == HostState::Intent,
             "Host receipt ACK without intent"
         );
-        entry["state"] = json!("acknowledged");
-        entry["observed"] = observed;
+        entry.state = HostState::Acknowledged;
+        entry.observed = Some(observed);
         self.persist()
     }
 
     pub fn phase(&mut self, phase: &str) -> anyhow::Result<()> {
-        self.value["phase"] = json!(phase);
+        self.journal.header.phase = phase.to_owned();
         self.persist()
     }
 
     pub fn begin_removal(&mut self, index: usize) -> anyhow::Result<()> {
-        let entry = self.value["resources"]
+        let entry = self
+            .journal
+            .entries
             .get_mut(index)
             .context("unknown Host receipt resource")?;
         ensure!(
-            entry["state"] == "acknowledged",
+            entry.state == HostState::Acknowledged,
             "Host resource is not acknowledged"
         );
-        entry["state"] = json!("removing");
+        entry.state = HostState::Removing;
         self.persist()
     }
 
     pub fn removed(&mut self, index: usize) -> anyhow::Result<()> {
-        let entry = self.value["resources"]
+        let entry = self
+            .journal
+            .entries
             .get_mut(index)
             .context("unknown Host receipt removal")?;
         ensure!(
-            entry["state"] == "removing",
+            entry.state == HostState::Removing,
             "Host removal ACK without intent"
         );
-        entry["state"] = json!("removed");
+        entry.state = HostState::Removed;
         self.persist()
     }
 
     pub fn retire_pins(&mut self, root: &Path) -> anyhow::Result<()> {
         use std::os::fd::AsFd as _;
-        let entries = self.value["resources"]
-            .as_array()
-            .expect("owned receipt array");
         use std::os::unix::fs::MetadataExt as _;
+        let entries = &self.journal.entries;
         let directory = entries
             .iter()
-            .find(|entry| entry["kind"] == "pin_directory")
+            .find(|entry| entry.kind == "pin_directory")
             .context("Host pin directory receipt absent")?;
         let metadata = std::fs::symlink_metadata(root)?;
+        let observed_dir = directory.observed.as_ref();
         ensure!(
             metadata.is_dir()
                 && !metadata.file_type().is_symlink()
-                && directory["observed"]["dev"].as_u64() == Some(metadata.dev())
-                && directory["observed"]["inode"].as_u64() == Some(metadata.ino()),
+                && observed_dir.and_then(|value| value["dev"].as_u64()) == Some(metadata.dev())
+                && observed_dir.and_then(|value| value["inode"].as_u64()) == Some(metadata.ino()),
             "Host pin directory replaced"
         );
         let mut pins = Vec::new();
         for entry in entries {
-            if entry["state"] == "removed" {
-                continue;
+            match entry.state {
+                HostState::Removed => continue,
+                HostState::Acknowledged => {}
+                HostState::Intent | HostState::Removing => {
+                    anyhow::bail!("ambiguous Host mutation retains custody")
+                }
             }
-            ensure!(
-                entry["state"] == "acknowledged",
-                "ambiguous Host mutation retains custody"
-            );
-            let kind = entry["kind"].as_str().context("Host receipt kind")?;
-            let identity = &entry["identity"];
-            let observed = &entry["observed"];
-            if let Some(path) = identity["pin_path"].as_str() {
+            if let Some(path) = entry.identity["pin_path"].as_str() {
                 let path = PathBuf::from(path);
-                let (id, link) = match kind {
+                let (id, link) = match entry.kind.as_str() {
                     "map" => ("id", false),
                     "raw_program" => ("program_id", false),
                     "tracing_link" | "lsm_link" => ("link_id", false),
                     "selector" | "cgroup_link" => ("link_id", true),
                     _ => anyhow::bail!("unknown Host pinned resource"),
                 };
-                let expected =
-                    u32::try_from(observed[id].as_u64().context("unobserved Host pin ID")?)?;
+                let expected = u32::try_from(
+                    entry
+                        .observed
+                        .as_ref()
+                        .and_then(|value| value[id].as_u64())
+                        .context("unobserved Host pin ID")?,
+                )?;
                 ensure!(
                     path.starts_with(root) && expected != 0,
                     "Host pin outside custody"
@@ -203,7 +230,7 @@ impl Receipt {
             }
         }
         let indices: Vec<_> = (0..entries.len())
-            .filter(|&index| entries[index]["state"] == "acknowledged")
+            .filter(|&index| entries[index].state == HostState::Acknowledged)
             .collect();
         for &index in &indices {
             self.begin_removal(index)?;
@@ -233,27 +260,20 @@ impl Receipt {
 
     pub fn finish(&self) -> anyhow::Result<()> {
         ensure!(
-            self.value["resources"]
-                .as_array()
-                .expect("owned receipt array")
+            self.journal
+                .entries
                 .iter()
-                .all(|entry| entry["state"] == "removed"),
+                .all(|entry| entry.state == HostState::Removed),
             "unretired Host resources; retaining receipt"
         );
-        owned(&self.directory, &self.name, &self.file)?;
-        unlinkat(
-            &self.directory,
-            self.name.as_str(),
-            UnlinkatFlags::NoRemoveDir,
-        )?;
-        self.directory.sync_all()?;
-        Ok(())
+        self.journal.remove().map_err(Self::map_error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn receipt_requires_ack_and_observed_removal_before_release() {
@@ -278,5 +298,58 @@ mod tests {
         receipt.removed(index).unwrap();
         receipt.finish().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn receipt_wire_bytes_match_v1_layout_with_trailing_newline() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut receipt =
+            Receipt::create(directory.path(), 41, 7, Path::new("/sys/fs/bpf/test-host")).unwrap();
+        let path = directory
+            .path()
+            .join(crate::state::STATE_DIR)
+            .join("host-41.json");
+        let index = receipt
+            .intent("tun_filter", json!({"ifindex":17,"attachment":7}))
+            .unwrap();
+        let mut expected = serde_json::to_vec_pretty(&json!({
+            "format": 1,
+            "source_sha": env!("HONK_SOURCE_SHA"),
+            "pid": receipt.journal.header.pid,
+            "starttime": receipt.journal.header.starttime,
+            "source_netns_cookie": 41,
+            "attachment": 7,
+            "pin_root": "/sys/fs/bpf/test-host",
+            "phase": "preparing",
+            "resources": [
+                {"kind": "tun_filter", "state": "intent", "identity": {"ifindex":17,"attachment":7}}
+            ],
+        }))
+        .unwrap();
+        expected.push(b'\n');
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        receipt.acknowledge(index, json!({"ifindex":17})).unwrap();
+        let mut expected_ack = serde_json::to_vec_pretty(&json!({
+            "format": 1,
+            "source_sha": env!("HONK_SOURCE_SHA"),
+            "pid": receipt.journal.header.pid,
+            "starttime": receipt.journal.header.starttime,
+            "source_netns_cookie": 41,
+            "attachment": 7,
+            "pin_root": "/sys/fs/bpf/test-host",
+            "phase": "preparing",
+            "resources": [
+                {
+                    "kind": "tun_filter",
+                    "state": "acknowledged",
+                    "identity": {"ifindex":17,"attachment":7},
+                    "observed": {"ifindex":17},
+                }
+            ],
+        }))
+        .unwrap();
+        expected_ack.push(b'\n');
+        assert_eq!(std::fs::read(&path).unwrap(), expected_ack);
     }
 }

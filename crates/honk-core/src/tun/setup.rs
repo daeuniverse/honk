@@ -19,13 +19,12 @@ use honk_xsk::topology::{
     TunSpec, TunStage, tun_readback,
 };
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
-use nix::sys::stat::{FileStat, Mode, fstat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 use serde_json::{Value, json};
 
 use crate::netlink::{MutationError, NlSock};
-use crate::state;
+use crate::state::{self, custody};
 
 const SOURCE_SHA: &str = env!("HONK_SOURCE_SHA");
 const RECEIPT_FORMAT: u32 = 1;
@@ -325,15 +324,6 @@ fn admit_all_rp_filter(
     }
 }
 
-fn process_starttime() -> io::Result<u64> {
-    let stat = std::fs::read_to_string("/proc/self/stat")?;
-    // Field 22; the command name before it may contain spaces and parentheses.
-    stat.rsplit_once(')')
-        .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
-        .and_then(|field| field.parse().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unparseable /proc/self/stat"))
-}
-
 struct Plan {
     name: String,
     mtu: u32,
@@ -490,15 +480,7 @@ impl State {
     }
 }
 
-/// The receipt `tun-<netns_cookie>-<nonce>.json`. Every update writes a
-/// private sibling, syncs it and renames it over the receipt only while the
-/// receipt is still the inode this journal last wrote.
-struct Journal {
-    directory: File,
-    location: PathBuf,
-    file_name: String,
-    // A saved dev/ino pair alone can be recycled after another writer unlinks it.
-    file: File,
+struct SetupHeader {
     pid: u32,
     starttime: u64,
     netns_cookie: u64,
@@ -509,30 +491,14 @@ struct Journal {
     queues: u8,
     offloads: Option<libc::c_ulong>,
     observed_counts: Option<(Option<u32>, Option<u32>)>,
-    entries: Vec<(Resource, State)>,
 }
 
-fn create_private(directory: &File, name: &str) -> io::Result<File> {
-    openat(
-        directory,
-        name,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
-}
-
-fn identity(stat: &FileStat) -> (libc::dev_t, libc::ino_t) {
-    (stat.st_dev, stat.st_ino)
-}
-
-fn file_owned(directory: &File, name: &str, file: &File) -> io::Result<bool> {
-    let named = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    Ok(
-        named.st_mode & libc::S_IFMT == libc::S_IFREG
-            && identity(&named) == identity(&fstat(file)?),
-    )
+/// The receipt `tun-<netns_cookie>-<nonce>.json`. Every update writes a
+/// private sibling, syncs it and renames it over the receipt only while the
+/// receipt is still the inode this journal last wrote.
+struct Journal {
+    inner: custody::CustodyJournal<SetupHeader, (Resource, State)>,
+    location: PathBuf,
 }
 
 impl Journal {
@@ -546,14 +512,10 @@ impl Journal {
         queues: u8,
     ) -> io::Result<Self> {
         let nonce = format!("{nonce:032x}");
-        let starttime = process_starttime()?;
+        let starttime = custody::process_starttime()?;
         let file_name = format!("tun-{netns_cookie}-{nonce}.json");
-        let file = create_private(&directory, &file_name)?;
-        let journal = Self {
-            directory,
-            location,
-            file_name,
-            file,
+        let path = location.join(&file_name);
+        let header = SetupHeader {
             pid: std::process::id(),
             starttime,
             netns_cookie,
@@ -564,148 +526,124 @@ impl Journal {
             queues,
             offloads: None,
             observed_counts: None,
-            entries: Vec::new(),
         };
-        let written = journal
-            .write_synced(&journal.file)
-            .and_then(|()| journal.directory.sync_all());
-        if let Err(error) = written {
-            if journal.check_owned().is_ok() {
-                let _ = unlinkat(
-                    &journal.directory,
-                    journal.file_name.as_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
-            }
-            return Err(error);
-        }
-        Ok(journal)
+        let inner = custody::CustodyJournal::create(
+            directory,
+            file_name,
+            custody::FailurePolicy::CleanupOwned,
+            header,
+            Self::encode,
+        )
+        .map_err(|error| Self::map_error(&path, error))?;
+        Ok(Self { inner, location })
     }
 
     fn path(&self) -> PathBuf {
-        self.location.join(&self.file_name)
+        self.location.join(self.inner.file_name())
     }
 
     fn persist(&mut self) -> io::Result<()> {
-        let temporary = format!("{}.tmp", self.file_name);
-        let file = create_private(&self.directory, &temporary)?;
-        let replaced = self
-            .write_synced(&file)
-            .and_then(|()| self.check_owned())
-            .and_then(|()| {
-                renameat(
-                    &self.directory,
-                    temporary.as_str(),
-                    &self.directory,
-                    self.file_name.as_str(),
-                )
-                .map_err(io::Error::from)
-            });
-        if let Err(error) = replaced {
-            if file_owned(&self.directory, &temporary, &file).unwrap_or(false) {
-                let _ = unlinkat(
-                    &self.directory,
-                    temporary.as_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
-            }
-            return Err(error);
-        }
-        self.file = file;
-        self.directory.sync_all()
-    }
-
-    fn check_owned(&self) -> io::Result<()> {
-        if !file_owned(&self.directory, &self.file_name, &self.file)? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "TUN setup receipt {} was replaced by another writer",
-                    self.path().display()
-                ),
-            ));
-        }
-        Ok(())
+        let path = self.path();
+        self.inner
+            .persist(Self::encode)
+            .map_err(|error| Self::map_error(&path, error))
     }
 
     fn remove(&self) -> io::Result<()> {
-        self.check_owned()?;
-        unlinkat(
-            &self.directory,
-            self.file_name.as_str(),
-            UnlinkatFlags::NoRemoveDir,
-        )?;
-        self.directory.sync_all()
+        let path = self.path();
+        self.inner
+            .remove()
+            .map_err(|error| Self::map_error(&path, error))
     }
 
-    fn write_synced(&self, mut file: &File) -> io::Result<()> {
-        file.write_all(&serde_json::to_vec_pretty(&self.json())?)?;
-        file.sync_all()
+    fn map_error(path: &Path, error: custody::CustodyError) -> io::Error {
+        match error {
+            custody::CustodyError::Create(err) | custody::CustodyError::Io(err) => err,
+            custody::CustodyError::Replaced => io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "TUN setup receipt {} was replaced by another writer",
+                    path.display()
+                ),
+            ),
+        }
+    }
+
+    fn encode(
+        header: &SetupHeader,
+        entries: &[(Resource, State)],
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        serde_json::to_writer_pretty(out, &Self::json(header, entries))?;
+        Ok(())
     }
 
     fn ambiguous(&self) -> bool {
-        self.entries
+        Self::entries_ambiguous(&self.inner.entries)
+    }
+
+    fn entries_ambiguous(entries: &[(Resource, State)]) -> bool {
+        entries
             .iter()
             .any(|(_, state)| matches!(state, State::Intent | State::Removing))
     }
 
-    fn json(&self) -> Value {
+    fn json(header: &SetupHeader, entries: &[(Resource, State)]) -> Value {
         json!({
             "format": RECEIPT_FORMAT,
             "source_sha": SOURCE_SHA,
-            "pid": self.pid,
-            "starttime": self.starttime,
-            "netns_cookie": self.netns_cookie,
-            "nonce": self.nonce,
-            "incarnation": self.incarnation,
-            "name": self.name,
-            "ifindex": self.ifindex,
-            "ambiguous": self.ambiguous(),
-            "resources": self
-                .entries
+            "pid": header.pid,
+            "starttime": header.starttime,
+            "netns_cookie": header.netns_cookie,
+            "nonce": header.nonce,
+            "incarnation": header.incarnation,
+            "name": header.name,
+            "ifindex": header.ifindex,
+            "ambiguous": Self::entries_ambiguous(entries),
+            "resources": entries
                 .iter()
-                .map(|(resource, state)| self.entry(resource, *state))
+                .map(|(resource, state)| Self::entry(header, resource, *state))
                 .collect::<Vec<_>>(),
         })
     }
 
-    fn entry(&self, resource: &Resource, state: State) -> Value {
+    fn entry(header: &SetupHeader, resource: &Resource, state: State) -> Value {
         let family = |ipv6: bool| if ipv6 { "inet6" } else { "inet" };
         let mut entry = match resource {
             Resource::Link => {
-                let flags: &[_] = if self.queues > 1 {
+                let flags: &[_] = if header.queues > 1 {
                     &["tun", "no_pi", "vnet_hdr", "exclusive", "multi_queue"]
                 } else {
                     &["tun", "no_pi", "vnet_hdr", "exclusive"]
                 };
                 json!({
-                    "kind": "link", "queue": 0, "name": self.name, "ifindex": self.ifindex,
-                    "flags": flags, "offloads": self.offloads, "vnet_header_bytes": super::pump::VNET_BYTES,
-                    "vnet_endian": "little", "persistent": false, "expected_queues": self.queues,
+                    "kind": "link", "queue": 0, "name": header.name, "ifindex": header.ifindex,
+                    "flags": flags, "offloads": header.offloads, "vnet_header_bytes": super::pump::VNET_BYTES,
+                    "vnet_endian": "little", "persistent": false, "expected_queues": header.queues,
                     "expected_disabled_queues": 0,
-                    "observed_counts": self.observed_counts.map(|(active, disabled)| json!({
+                    "observed_counts": header.observed_counts.map(|(active, disabled)| json!({
                         "num_queues": active, "num_disabled_queues": disabled,
                     })),
                 })
             }
             Resource::QueueAttach(queue) => json!({
-                "kind": "queue_attach", "queue": queue, "name": self.name, "ifindex": self.ifindex,
+                "kind": "queue_attach", "queue": queue, "name": header.name, "ifindex": header.ifindex,
                 "flags": ["tun", "no_pi", "vnet_hdr", "multi_queue"],
             }),
             Resource::Sysctl { key, value } => {
                 json!({"kind": "sysctl", "key": key, "value": value})
             }
-            Resource::Mtu(mtu) => json!({"kind": "mtu", "ifindex": self.ifindex, "mtu": mtu}),
+            Resource::Mtu(mtu) => json!({"kind": "mtu", "ifindex": header.ifindex, "mtu": mtu}),
             Resource::Address(address) => {
                 let prefix_len = if address.is_ipv4() { 32 } else { 128 };
                 json!({
                     "kind": "address",
-                    "ifindex": self.ifindex,
+                    "ifindex": header.ifindex,
                     "address": format!("{address}/{prefix_len}"),
                     "flags": if address.is_ipv6() { vec!["nodad", "noprefixroute"] } else { vec!["noprefixroute"] },
                 })
             }
-            Resource::LinkUp => json!({"kind": "link_up", "ifindex": self.ifindex}),
+            Resource::LinkUp => json!({"kind": "link_up", "ifindex": header.ifindex}),
             Resource::Route(route) => {
                 let (kind, oif) = match route.kind {
                     TunRouteKind::Blackhole => ("blackhole", None),
@@ -726,7 +664,7 @@ impl Journal {
             Resource::Rule(rule) => {
                 let (fwmark, fwmask, iif) = match rule.selector {
                     TunRuleSelector::Fwmark(mark) => (Some(mark), Some(u32::MAX), None),
-                    TunRuleSelector::Iif => (None, None, Some(self.name.as_str())),
+                    TunRuleSelector::Iif => (None, None, Some(header.name.as_str())),
                     TunRuleSelector::All => (None, None, None),
                 };
                 let (action, table) = match rule.action {
@@ -750,8 +688,8 @@ impl Journal {
     }
 
     fn describe(&self, index: usize) -> String {
-        let (resource, state) = &self.entries[index];
-        self.entry(resource, *state).to_string()
+        let (resource, state) = &self.inner.entries[index];
+        Self::entry(&self.inner.header, resource, *state).to_string()
     }
 }
 
@@ -832,7 +770,7 @@ pub(super) struct TunSetup {
 
 impl TunSetup {
     pub(super) fn uso(&self) -> bool {
-        self.journal.offloads == Some(USO_OFFLOADS)
+        self.journal.inner.header.offloads == Some(USO_OFFLOADS)
     }
 
     /// Creates the device and its containment: guards and all five rules per
@@ -920,7 +858,7 @@ impl TunSetup {
         #[cfg(feature = "packet-ebpf")] source: Option<&mut super::source::Source>,
     ) -> anyhow::Result<Topology> {
         let device = &devices[0];
-        self.journal.offloads = Some(
+        self.journal.inner.header.offloads = Some(
             configure_vnet(device.as_raw_fd(), self.plan.try_uso)
                 .context("configure TUN vnet framing and offloads")?,
         );
@@ -1028,12 +966,19 @@ impl TunSetup {
             }
         };
         let identity = attachment(&fd, &self.plan.name, multi_queue).and_then(|ifindex| {
-            if ifindex == 0 || self.journal.ifindex.is_some_and(|owned| owned != ifindex) {
+            if ifindex == 0
+                || self
+                    .journal
+                    .inner
+                    .header
+                    .ifindex
+                    .is_some_and(|owned| owned != ifindex)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "TUN queue ifindex {ifindex} differs from the owned ifindex {:?}",
-                        self.journal.ifindex
+                        self.journal.inner.header.ifindex
                     ),
                 ));
             }
@@ -1052,13 +997,13 @@ impl TunSetup {
             }
         };
         if queue == 0 {
-            self.journal.ifindex = Some(ifindex);
+            self.journal.inner.header.ifindex = Some(ifindex);
         }
         self.settle(entry, State::Acknowledged)?;
         Ok(TunDevice {
             fd,
             ifindex,
-            incarnation: self.journal.incarnation,
+            incarnation: self.journal.inner.header.incarnation,
             queue,
         })
     }
@@ -1072,7 +1017,7 @@ impl TunSetup {
         self.check_sysctls()?;
         let mut devices = devices.peekable();
         let first = devices.peek().copied();
-        let before = self.journal.entries.len();
+        let before = self.journal.inner.entries.len();
         let result = self
             .publish_capture(
                 devices,
@@ -1089,7 +1034,7 @@ impl TunSetup {
                     .context("TUN capture admission")
             });
         result.map_err(|mut error| {
-            if self.journal.entries.len() > before
+            if self.journal.inner.entries.len() > before
                 && let Some(first) = first
                 && let Err(cleanup) = self.close_capture(first)
             {
@@ -1106,7 +1051,12 @@ impl TunSetup {
         readback: impl FnOnce(&Self) -> anyhow::Result<TunReadback>,
         mut add_route: impl FnMut(&mut NlSock, &TunRoute) -> Result<(), MutationError>,
     ) -> anyhow::Result<u32> {
-        let ifindex = self.journal.ifindex.context("TUN link is not prepared")?;
+        let ifindex = self
+            .journal
+            .inner
+            .header
+            .ifindex
+            .context("TUN link is not prepared")?;
         self.check_capture(devices, attachment, readback)?;
         for route in self.plan.spec().capture_routes(ifindex) {
             self.mutate(Resource::Route(route), |netlink| add_route(netlink, &route))?;
@@ -1127,10 +1077,10 @@ impl TunSetup {
         readback: impl FnOnce(&Self) -> anyhow::Result<TunReadback>,
         mut del_route: impl FnMut(&mut NlSock, &TunRoute) -> Result<(), MutationError>,
     ) -> anyhow::Result<()> {
-        let active: Vec<usize> = (0..self.journal.entries.len())
+        let active: Vec<usize> = (0..self.journal.inner.entries.len())
             .filter(|&index| {
                 matches!(
-                    self.journal.entries[index],
+                    self.journal.inner.entries[index],
                     (
                         Resource::Route(TunRoute {
                             kind: TunRouteKind::Unicast { .. },
@@ -1147,13 +1097,13 @@ impl TunSetup {
         let readback = readback(self)?;
         for &index in &active {
             ensure!(
-                slot(&readback, &self.journal.entries[index].0) == Slot::Exact,
+                slot(&readback, &self.journal.inner.entries[index].0) == Slot::Exact,
                 "TUN capture route {} no longer holds exactly this instance's route; it leaves only with the descriptor",
                 self.journal.describe(index)
             );
         }
         for index in active {
-            if let Resource::Route(route) = self.journal.entries[index].0 {
+            if let Resource::Route(route) = self.journal.inner.entries[index].0 {
                 self.remove(index, |netlink| del_route(netlink, &route))?;
             }
         }
@@ -1204,7 +1154,7 @@ impl TunSetup {
 
     fn capture_admitted(&self) -> bool {
         let capture_priority = self.plan.capture_priority();
-        self.journal.entries.iter().any(|(resource, state)| {
+        self.journal.inner.entries.iter().any(|(resource, state)| {
             *state != State::Refused
                 && matches!(resource, Resource::Rule(rule) if rule.priority == capture_priority)
         })
@@ -1228,7 +1178,8 @@ impl TunSetup {
     }
 
     fn record_queue_counts(&mut self, facts: &TunReadback) -> anyhow::Result<()> {
-        self.journal.observed_counts = Some((facts.num_queues, facts.num_disabled_queues));
+        self.journal.inner.header.observed_counts =
+            Some((facts.num_queues, facts.num_disabled_queues));
         self.journal
             .persist()
             .context("persist the TUN queue readback")?;
@@ -1250,8 +1201,8 @@ impl TunSetup {
         attachment: impl FnOnce(&OwnedFd, &str, bool) -> io::Result<u32>,
     ) -> anyhow::Result<()> {
         ensure!(
-            Some(device.ifindex) == self.journal.ifindex
-                && device.incarnation == self.journal.incarnation
+            Some(device.ifindex) == self.journal.inner.header.ifindex
+                && device.incarnation == self.journal.inner.header.incarnation
                 && usize::from(device.queue) == queue,
             "TUN queue {queue} descriptor does not belong to this setup"
         );
@@ -1277,8 +1228,11 @@ impl TunSetup {
 
     fn readback(&self) -> anyhow::Result<TunReadback> {
         // Index 0 never names a link: without one, only the tables are read.
-        tun_readback(&self.plan.spec(), self.journal.ifindex.unwrap_or(0))
-            .context("read back TUN kernel resources")
+        tun_readback(
+            &self.plan.spec(),
+            self.journal.inner.header.ifindex.unwrap_or(0),
+        )
+        .context("read back TUN kernel resources")
     }
 
     /// Confirms the kernel released the link and its scoped objects.
@@ -1286,11 +1240,11 @@ impl TunSetup {
         &mut self,
         readback: impl FnOnce(&Self) -> anyhow::Result<TunReadback>,
     ) -> anyhow::Result<()> {
-        let Some(ifindex) = self.journal.ifindex else {
+        let Some(ifindex) = self.journal.inner.header.ifindex else {
             return Ok(());
         };
         let readback = readback(self)?;
-        let capture_left = self.journal.entries.iter().any(|(resource, state)| {
+        let capture_left = self.journal.inner.entries.iter().any(|(resource, state)| {
             *state != State::Refused
                 && matches!(
                     resource,
@@ -1307,7 +1261,7 @@ impl TunSetup {
             self.plan.name,
             self.journal.path().display()
         );
-        for (resource, state) in &mut self.journal.entries {
+        for (resource, state) in &mut self.journal.inner.entries {
             if resource.link_scoped() && *state != State::Refused {
                 *state = State::Removed;
             }
@@ -1324,12 +1278,12 @@ impl TunSetup {
             "unconfirmed TUN setup changes; containment and receipt {} retained for inspection",
             receipt.display()
         );
-        let order = removal_order(&self.journal.entries, self.plan.capture_priority());
+        let order = removal_order(&self.journal.inner.entries, self.plan.capture_priority());
         if !order.is_empty() {
             let readback = self.readback()?;
             for &index in &order {
                 ensure!(
-                    slot(&readback, &self.journal.entries[index].0) == Slot::Exact,
+                    slot(&readback, &self.journal.inner.entries[index].0) == Slot::Exact,
                     "TUN {} no longer holds exactly this instance's object; containment and receipt {} retained",
                     self.journal.describe(index),
                     receipt.display()
@@ -1337,7 +1291,7 @@ impl TunSetup {
             }
             let name = self.plan.name.clone();
             for &index in &order {
-                match self.journal.entries[index].0.clone() {
+                match self.journal.inner.entries[index].0.clone() {
                     Resource::Route(route) => {
                         self.remove(index, |netlink| netlink.del_tun_route(&route))?
                     }
@@ -1350,7 +1304,7 @@ impl TunSetup {
             let readback = self.readback()?;
             for &index in &order {
                 ensure!(
-                    slot(&readback, &self.journal.entries[index].0) == Slot::Empty,
+                    slot(&readback, &self.journal.inner.entries[index].0) == Slot::Empty,
                     "TUN {} is still present after its removal; receipt {} retained",
                     self.journal.describe(index),
                     receipt.display()
@@ -1371,18 +1325,18 @@ impl TunSetup {
 
     /// Persists `resource` as intended before the caller changes the kernel.
     fn write_ahead(&mut self, resource: Resource) -> anyhow::Result<usize> {
-        self.journal.entries.push((resource, State::Intent));
-        let index = self.journal.entries.len() - 1;
+        self.journal.inner.entries.push((resource, State::Intent));
+        let index = self.journal.inner.entries.len() - 1;
         if let Err(error) = self.journal.persist() {
             // Never attempted, whatever reached the disk.
-            self.journal.entries[index].1 = State::Refused;
+            self.journal.inner.entries[index].1 = State::Refused;
             return Err(error).context("persist the TUN setup intent");
         }
         Ok(index)
     }
 
     fn settle(&mut self, index: usize, state: State) -> anyhow::Result<()> {
-        self.journal.entries[index].1 = state;
+        self.journal.inner.entries[index].1 = state;
         self.journal
             .persist()
             .context("persist the TUN setup receipt")
@@ -1419,10 +1373,10 @@ impl TunSetup {
         index: usize,
         apply: impl FnOnce(&mut NlSock) -> Result<(), MutationError>,
     ) -> anyhow::Result<()> {
-        let previous = self.journal.entries[index].1;
-        self.journal.entries[index].1 = State::Removing;
+        let previous = self.journal.inner.entries[index].1;
+        self.journal.inner.entries[index].1 = State::Removing;
         if let Err(error) = self.journal.persist() {
-            self.journal.entries[index].1 = previous;
+            self.journal.inner.entries[index].1 = previous;
             return Err(error).context("persist the TUN removal intent");
         }
         match apply(&mut self.netlink) {

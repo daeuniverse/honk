@@ -168,11 +168,11 @@ fn receipt_is_private_exclusive_and_preserves_exact_durable_states() {
     assert_eq!(initial["netns_cookie"], 17);
     assert_eq!(initial["incarnation"], 1);
     assert!(initial["starttime"].as_u64().unwrap() > 0);
-    assert!(create_private(&journal.directory, &journal.file_name).is_err());
+    assert!(custody::create_private(journal.inner.directory(), journal.inner.file_name()).is_err());
     let foreign = root.path().join("foreign");
     std::fs::write(&foreign, b"untouched").unwrap();
     symlink(&foreign, root.path().join("state/symlink")).unwrap();
-    assert!(create_private(&journal.directory, "symlink").is_err());
+    assert!(custody::create_private(journal.inner.directory(), "symlink").is_err());
     assert_eq!(std::fs::read(&foreign).unwrap(), b"untouched");
     let route = TunRoute {
         table: 202,
@@ -182,6 +182,7 @@ fn receipt_is_private_exclusive_and_preserves_exact_durable_states() {
         metric: 32760,
     };
     journal
+        .inner
         .entries
         .push((Resource::Route(route), State::Intent));
     journal.persist().unwrap();
@@ -190,8 +191,10 @@ fn receipt_is_private_exclusive_and_preserves_exact_durable_states() {
     assert_eq!(intent["resources"][0]["state"], "intent");
     assert_eq!(intent["resources"][0]["table"], 202);
     assert_eq!(intent["resources"][0]["metric"], 32760);
-    journal.entries[0].1 = State::Acknowledged;
+    journal.inner.entries[0].1 = State::Acknowledged;
     journal.persist().unwrap();
+    let raw = std::fs::read(journal.path()).unwrap();
+    assert!(!raw.ends_with(b"\n"));
     assert_eq!(stored(&journal)["ambiguous"], false);
     assert_eq!(stored(&journal)["resources"][0]["state"], "acknowledged");
     journal.remove().unwrap();
@@ -204,7 +207,7 @@ fn replaced_receipt_cannot_be_overwritten_or_unlinked() {
     let original = journal.path().with_extension("retained");
     std::fs::rename(journal.path(), &original).unwrap();
     std::fs::write(journal.path(), b"foreign-owner").unwrap();
-    journal.entries.push((Resource::Link, State::Intent));
+    journal.inner.entries.push((Resource::Link, State::Intent));
     assert!(journal.persist().is_err());
     assert!(journal.remove().is_err());
     assert_eq!(std::fs::read(journal.path()).unwrap(), b"foreign-owner");
@@ -409,7 +412,7 @@ fn failed_queue_attach_releases_every_descriptor_before_link_readback() {
             if fail_open { "refused" } else { "removed" }
         );
         let error = setup.abandon(error, |setup| {
-            assert_eq!(setup.journal.ifindex, Some(IFINDEX));
+            assert_eq!(setup.journal.inner.header.ifindex, Some(IFINDEX));
             assert_closed(&mut peers);
             Ok(released_readback())
         });
@@ -432,7 +435,7 @@ fn final_queue_readback_precedes_every_capture_route() {
         let (_root, mut setup) = setup(queues);
         let mut peers = Vec::new();
         let devices = prepared_fixture_queues(&mut setup, &mut peers);
-        let first_route = setup.journal.entries.len();
+        let first_route = setup.journal.inner.entries.len();
         let checked = Cell::new(0);
         let mut writes = Vec::new();
         let result = setup.publish_capture(
@@ -467,7 +470,10 @@ fn final_queue_readback_precedes_every_capture_route() {
             "route mutation preceded final readback with {active:?} active, {disabled:?} disabled"
         );
         assert_eq!(result.is_ok(), ok);
-        assert_eq!(setup.journal.entries.len(), first_route + writes.len());
+        assert_eq!(
+            setup.journal.inner.entries.len(),
+            first_route + writes.len()
+        );
         let recorded = stored(&setup.journal);
         let counts = &recorded["resources"][0]["observed_counts"];
         assert_eq!(counts["num_queues"], json!(active));
@@ -480,7 +486,7 @@ fn final_descriptor_identity_requires_every_original_queue() {
     let (_root, mut setup) = setup(3);
     let mut peers = Vec::new();
     let devices = prepared_fixture_queues(&mut setup, &mut peers);
-    let first_route = setup.journal.entries.len();
+    let first_route = setup.journal.inner.entries.len();
     let original = [&devices[0], &devices[1], &devices[2]];
     let repeated = [&devices[0], &devices[1], &devices[1]];
     let reordered = [&devices[0], &devices[2], &devices[1]];
@@ -500,7 +506,7 @@ fn final_descriptor_identity_requires_every_original_queue() {
             |_, _| panic!("capture route publication followed invalid FD identity"),
         );
         assert!(result.is_err());
-        assert_eq!(setup.journal.entries.len(), first_route);
+        assert_eq!(setup.journal.inner.entries.len(), first_route);
     }
 }
 
@@ -516,7 +522,7 @@ fn mid_teardown_error_keeps_containment_until_all_queues_close() {
     setup
         .mutate(Resource::Rule(capture_rule), |_| Ok(()))
         .unwrap();
-    let first_route = setup.journal.entries.len();
+    let first_route = setup.journal.inner.entries.len();
     setup
         .publish_capture(
             devices.iter(),
