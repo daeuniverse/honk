@@ -42,6 +42,10 @@ const MAX_QUERY_TYPES: usize = 8;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPES: &[u16] = &[1, 2, 5, 6, 12, 15, 16, 28, 33, 64, 65, 257];
 
+fn elapsed_ms(elapsed: Duration) -> u64 {
+    elapsed.as_millis().min(u128::from(super::MAX_SAFE_UINT)) as u64
+}
+
 pub(crate) struct DnsApi {
     rate: super::security::RequestRate,
     snapshots: tokio::sync::Mutex<VecDeque<cache::Snapshot>>,
@@ -227,7 +231,7 @@ pub(super) async fn query(
     for result in results {
         let question =
             records::question(&result.query, IngressProfile::Api).map_err(|_| unavailable(id))?;
-        let mut row = json!({"type": question.rtype, "question": question, "elapsed_ms": result.elapsed.as_millis().min(u128::from(crate::observe::MAX_SAFE_UINT)) as u64});
+        let mut row = json!({"type": question.rtype, "question": question, "elapsed_ms": elapsed_ms(result.elapsed)});
         match result.outcome {
             Ok(outcome) => {
                 let cached = outcome.is_cached();

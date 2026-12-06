@@ -22,15 +22,15 @@ static LAST_BANK_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct GatewayDnsCounters {
     pub(crate) bank_id: u64,
-    pub(crate) memory_bytes: usize,
     pub(crate) inserted: u64,
-    pub(crate) skipped: u64,
-    pub(crate) saturated: u64,
+    pub(crate) memory_bytes: usize,
+    pub(crate) reclaim_errors: u64,
+    pub(crate) reclaimed: u64,
     pub(crate) renewals: u64,
     pub(crate) revocations: u64,
+    pub(crate) saturated: u64,
     pub(crate) scanned: u64,
-    pub(crate) reclaimed: u64,
-    pub(crate) reclaim_errors: u64,
+    pub(crate) skipped: u64,
 }
 
 #[derive(Clone, Default)]
@@ -449,6 +449,7 @@ impl GatewayDnsBank {
         self.state.lock().counters.skipped += count as u64;
     }
 
+    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
     pub(crate) fn realm_revocations(&self, output: &mut [(u32, u64); 64]) -> usize {
         let state = self.state.lock();
         for (row, &(_, realm)) in output.iter_mut().zip(&self.bindings) {

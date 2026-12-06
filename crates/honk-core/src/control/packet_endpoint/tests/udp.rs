@@ -817,7 +817,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
                         None,
                     )
                     .unwrap();
-                let detail = flows.test_detail(page["flows"][0]["id"].as_str().unwrap());
+                let detail = flows.test_detail(&page.flows[0].summary.id);
                 let steps = detail["trace"]["steps"].as_array().unwrap();
                 assert!(
                     steps

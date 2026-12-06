@@ -31,6 +31,11 @@ pub mod ebpf;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub mod embed;
 pub(crate) mod fs_guard;
+#[cfg(any(
+    feature = "native-api",
+    all(target_os = "linux", any(feature = "clash-api", test))
+))]
+mod json;
 mod logging;
 mod marked_http;
 pub mod mode;

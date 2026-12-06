@@ -9,10 +9,9 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Events, MAX_SAFE_UINT, TraceMask, timestamp};
+use super::{CoreEvent, Events, TraceMask, timestamp};
 
 pub(crate) mod dns;
 pub(crate) mod kernel;
@@ -25,6 +24,7 @@ use record::{Input, InputValues, SnapshotRow, Step, StepData, Summary};
 use super::vocab::{ConnectionState, DomainSource, Network, Plane, RuleSource};
 
 pub(crate) const MAX_RECORDS: usize = 1024;
+const MAX_REVISION: u64 = (1 << 53) - 1;
 pub(crate) const MAX_STEPS: usize = 64;
 pub(crate) const MAX_RULE_VALUES: usize = 256;
 const _: () = assert!(MAX_STEPS <= u64::BITS as usize);
@@ -90,17 +90,6 @@ enum Missing {
     StartedLate = 2,
 }
 
-impl Missing {
-    const ALL: [Self; 2] = [Self::NotInstrumented, Self::StartedLate];
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::NotInstrumented => "not_instrumented",
-            Self::StartedLate => "started_late",
-        }
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Filters {
     network: String,
@@ -118,6 +107,22 @@ struct Snapshot {
     dropped: String,
     created: Instant,
     bytes: usize,
+}
+
+pub(crate) struct FlowPage {
+    pub instance_id: String,
+    pub observed_at: String,
+    pub recording: bool,
+    pub dropped_records: String,
+    pub flows: Vec<SnapshotRow>,
+    pub next_cursor: Option<String>,
+}
+
+pub(crate) struct FlowDetail {
+    pub summary: Summary,
+    pub input: Input,
+    pub missing: Vec<&'static str>,
+    pub steps: Vec<Step>,
 }
 
 pub(crate) struct FlowGuard {
@@ -348,7 +353,7 @@ impl FlowStore {
             return false;
         }
         let revision = record.summary.revision;
-        if revision == MAX_SAFE_UINT {
+        if revision == MAX_REVISION {
             let index = store.records.position(id).expect("retained record");
             self.evict(&mut store, index, now, "buffer_overflow");
             return false;
@@ -440,20 +445,18 @@ impl FlowStore {
 
     fn updated(&self, record: &Record) {
         self.events
-            .flow_updated(record.id(), record.summary.revision);
+            .emit(CoreEvent::FlowUpdated(record.id(), record.summary.revision));
     }
 
     /// Gaps are unscoped: they report lost continuity or records the store no
     /// longer holds. A record that truncated its own steps shows that through
     /// its `overflow` flag and `flow.updated` instead.
     fn gap(&self, store: &Store, reason: &'static str) {
-        self.events.publish(
-            "flow.gap",
-            json!({
-                "resource_id": null, "reason": reason, "dropped_records": store.dropped.to_string()
-            }),
-            None,
-        );
+        self.events.emit(CoreEvent::FlowGap {
+            flow_id: None,
+            reason,
+            dropped_records: store.dropped,
+        });
     }
 
     fn evict(&self, store: &mut Store, index: usize, now: Instant, reason: &'static str) {
@@ -538,15 +541,16 @@ impl FlowStore {
         &self,
         filters: Filters,
         cursor: Option<&str>,
-    ) -> Result<Value, PageRefusal> {
+    ) -> Result<FlowPage, PageRefusal> {
         let mut store = self.inner.lock();
         self.prune(&mut store, Instant::now());
+        let recording = store.recording;
         if let Some(cursor) = cursor {
             let (token, offset) = cursor.rsplit_once('.').ok_or(PageRefusal::Expired)?;
             let offset = offset.parse::<usize>().map_err(|_| PageRefusal::Expired)?;
             let snapshot = store
                 .snapshots
-                .iter()
+                .iter_mut()
                 .find(|snapshot| snapshot.token == token)
                 .ok_or(PageRefusal::Expired)?;
             if offset == 0 || offset >= snapshot.rows.len() || offset % snapshot.filters.limit != 0
@@ -556,7 +560,7 @@ impl FlowStore {
             if snapshot.filters != filters {
                 return Err(PageRefusal::Mismatch);
             }
-            return Ok(self.snapshot_page(snapshot, offset, store.recording));
+            return Ok(self.snapshot_page(snapshot, offset, recording));
         }
         let count = store
             .records
@@ -599,18 +603,10 @@ impl FlowStore {
                 && (store.snapshots.len() == MAX_SNAPSHOTS
                     || store.snapshot_bytes + snapshot.bytes > SNAPSHOT_BYTES)
             {
-                let oldest = store
-                    .snapshots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, snapshot)| snapshot.created)
-                    .map(|(index, _)| index)
-                    .expect("a non-empty snapshot table has an oldest entry");
-                let stale = store.snapshots.remove(oldest);
-                store.snapshot_bytes -= stale.bytes;
+                store.snapshot_bytes -= store.snapshots.remove(0).bytes;
             }
         }
-        let page = self.snapshot_page(&snapshot, 0, store.recording);
+        let page = self.snapshot_page(&mut snapshot, 0, recording);
         if retained {
             store.snapshot_bytes += snapshot.bytes;
             store.snapshots.push(snapshot);
@@ -618,36 +614,34 @@ impl FlowStore {
         Ok(page)
     }
 
-    fn snapshot_page(&self, snapshot: &Snapshot, offset: usize, recording: bool) -> Value {
+    fn snapshot_page(&self, snapshot: &mut Snapshot, offset: usize, recording: bool) -> FlowPage {
         let end = (offset + snapshot.filters.limit).min(snapshot.rows.len());
-        json!({
-            "instance_id": self.instance_id, "observed_at": snapshot.observed_at,
-            "coverage": coverage(recording), "dropped_records": snapshot.dropped,
-            "flows": &snapshot.rows[offset..end],
-            "next_cursor": (end < snapshot.rows.len()).then(|| format!("{}.{}", snapshot.token, end))
-        })
+        FlowPage {
+            instance_id: self.instance_id.clone(),
+            observed_at: snapshot.observed_at.clone(),
+            recording,
+            dropped_records: snapshot.dropped.clone(),
+            next_cursor: (end < snapshot.rows.len()).then(|| format!("{}.{}", snapshot.token, end)),
+            flows: if snapshot.rows.len() <= snapshot.filters.limit {
+                std::mem::take(&mut snapshot.rows)
+            } else {
+                snapshot.rows[offset..end].to_vec()
+            },
+        }
     }
 
-    pub(crate) fn get(&self, flow_id: &str) -> Result<Value, FlowMissing> {
+    pub(crate) fn get(&self, flow_id: &str) -> Result<FlowDetail, FlowMissing> {
         let mut store = self.inner.lock();
         self.prune(&mut store, Instant::now());
         if let Some(record) = store.records.lookup(flow_id) {
-            return Ok(record.project());
+            return Ok(record.into());
         }
-        if store
-            .tombstones
-            .iter()
-            .any(|(expired, _)| expired == flow_id)
-        {
-            Err(FlowMissing::Expired)
+        let expired = store.tombstones.iter().any(|(id, _)| id == flow_id);
+        Err(if expired {
+            FlowMissing::Expired
         } else {
-            Err(FlowMissing::NotFound)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_detail(&self, flow_id: &str) -> Value {
-        self.get(flow_id).unwrap()
+            FlowMissing::NotFound
+        })
     }
 }
 
@@ -743,13 +737,11 @@ impl Record {
             self.mode_recorded = false;
         }
         let (monotonic, observed_at) = at.unwrap_or_else(|| (Instant::now(), SystemTime::now()));
-        let elapsed = monotonic
-            .saturating_duration_since(self.started)
-            .as_micros();
+        let elapsed = monotonic.saturating_duration_since(self.started);
         let step = Step {
             seq: self.steps.len() + 1,
             observed_at,
-            elapsed_us: (elapsed <= u128::from(MAX_SAFE_UINT)).then_some(elapsed as u64),
+            elapsed,
             generation_id,
             evidence: "observed",
             data,
@@ -863,24 +855,27 @@ impl Record {
             _ => true,
         }
     }
+}
 
-    fn project(&self) -> Value {
-        let mut row = json!(self.summary);
-        row["input"] = json!(self.input);
-        let mut missing: Vec<_> = Missing::ALL
+impl From<&Record> for FlowDetail {
+    fn from(r: &Record) -> Self {
+        Self {
+            summary: r.summary.clone(),
+            input: r.input.clone(),
+            steps: r.steps.clone(),
+            missing: [
+                (
+                    r.missing & Missing::NotInstrumented as u8 != 0,
+                    "not_instrumented",
+                ),
+                (r.missing & Missing::StartedLate as u8 != 0, "started_late"),
+                (r.overflow, "buffer_overflow"),
+                (r.redacted, "redacted"),
+            ]
             .into_iter()
-            .filter(|flag| self.missing & *flag as u8 != 0)
-            .map(Missing::as_str)
-            .collect();
-        if self.overflow {
-            missing.push("buffer_overflow");
+            .filter_map(|(present, why)| present.then_some(why))
+            .collect(),
         }
-        if self.redacted {
-            missing.push("redacted");
-        }
-        row["trace"] =
-            json!({"status": self.summary.trace_status, "missing": missing, "steps": self.steps});
-        row
     }
 }
 
@@ -947,12 +942,6 @@ impl Filters {
                 .as_ref()
                 .is_none_or(|id| record.summary.connection_id.as_ref() == Some(id))
     }
-}
-
-fn coverage(recording: bool) -> Value {
-    let userspace = if recording { "partial" } else { "none" };
-    json!({"userspace_tcp": userspace, "userspace_udp": userspace, "kernel_direct": "none",
-        "kernel_block": "none", "dns_intercept": userspace, "kernel_bypass": "none"})
 }
 
 fn display_text(value: &str) -> bool {

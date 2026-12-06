@@ -5,10 +5,10 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     let store = store();
     let first = begin(&store, crate::observe::vocab::Network::Tcp);
     first.attach_connection("connection-old");
-    let before = store.get(first.id()).unwrap();
+    let before = store.test_detail(first.id());
     assert_eq!(before["input"].get("uid"), Some(&Value::Null));
     store.set_uid(&first.key, 142);
-    let filled = store.get(first.id()).unwrap();
+    let filled = store.test_detail(first.id());
     assert_eq!(filled["input"]["uid"], 142);
     assert_eq!(
         filled["revision"].as_u64(),
@@ -23,7 +23,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         None,
         None,
     );
-    let after_sniff = store.get(first.id()).unwrap();
+    let after_sniff = store.test_detail(first.id());
     assert_eq!(after_sniff["input"]["uid"], 142);
     let steps = after_sniff["trace"]["steps"].as_array().unwrap();
     assert_eq!(steps[0]["data"]["values"].get("uid"), Some(&Value::Null));
@@ -56,16 +56,16 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         "replacement-node-id".to_owned(),
     ]);
     assert_ne!(first.id(), second.id());
-    let closed = store.get(first.id()).unwrap();
+    let closed = store.test_detail(first.id());
     store.set_uid(&first.key, 999);
-    assert_eq!(store.get(first.id()).unwrap(), closed);
+    assert_eq!(store.test_detail(first.id()), closed);
     assert_eq!(
-        store.get(second.id()).unwrap()["input"].get("uid"),
+        store.test_detail(second.id())["input"].get("uid"),
         Some(&Value::Null)
     );
     let evidence = store.connection_evidence(first.id()).unwrap();
     assert_eq!(evidence.chain, ["original-group-id", "original-node-id"]);
-    let detail = store.get(first.id()).unwrap();
+    let detail = store.test_detail(first.id());
     assert_eq!(detail["outbound"], "original-group");
     assert_eq!(
         detail["trace"]["steps"]
@@ -78,7 +78,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     );
     let mut query = filters("all", "all", true, 100);
     query.connection_id = Some("connection-old".to_owned());
-    let page = store.page(query, None).unwrap();
+    let page = store.test_page(query, None);
     assert_eq!(page["flows"].as_array().unwrap().len(), 1);
     assert_eq!(page["flows"][0]["id"], first.id());
     assert_eq!(page["flows"][0]["input"]["src"], "127.0.0.1:31000");
@@ -96,7 +96,7 @@ fn guards_finalize_once_and_do_not_fabricate_kernel_connection_close() {
         "idle_after_reply",
     );
     let id = flow.id().to_owned();
-    let terminal = store.get(&id).unwrap();
+    let terminal = store.test_detail(&id);
     flow.finish(crate::observe::vocab::ConnectionState::Failed, "late_error");
     flow.routed(
         "late-outbound",
@@ -105,7 +105,7 @@ fn guards_finalize_once_and_do_not_fabricate_kernel_connection_close() {
         crate::observe::vocab::RoutingSource::Unknown,
     );
     drop(flow);
-    assert_eq!(store.get(&id).unwrap(), terminal);
+    assert_eq!(store.test_detail(&id), terminal);
     assert_eq!(
         terminal["trace"]["steps"][1]["data"]["reply_received"],
         true
@@ -114,7 +114,7 @@ fn guards_finalize_once_and_do_not_fabricate_kernel_connection_close() {
     let cancelled = begin(&store, crate::observe::vocab::Network::Tcp);
     let id = cancelled.id().to_owned();
     drop(cancelled);
-    let detail = store.get(&id).unwrap();
+    let detail = store.test_detail(&id);
     assert_eq!(detail["state"], "failed");
     assert_eq!(detail["trace"]["steps"][1]["data"]["reason"], "cancelled");
 
@@ -123,7 +123,7 @@ fn guards_finalize_once_and_do_not_fabricate_kernel_connection_close() {
         crate::observe::vocab::ConnectionState::Unknown,
         "kernel_handoff",
     );
-    let detail = store.get(handoff.id()).unwrap();
+    let detail = store.test_detail(handoff.id());
     assert_eq!(detail["state"], "unknown");
     assert!(detail["ended_at"].is_string());
 }
@@ -138,7 +138,7 @@ fn snapshot_capacity_is_explicit_and_recording_disable_releases_every_owner() {
     let mut cursor = String::new();
     let mut oldest = String::new();
     for round in 0..MAX_SNAPSHOTS {
-        let page = store.page(query.clone(), None).unwrap();
+        let page = store.test_page(query.clone(), None);
         cursor = page["next_cursor"].as_str().unwrap().to_owned();
         if round == 0 {
             oldest = cursor.clone();
@@ -146,14 +146,14 @@ fn snapshot_capacity_is_explicit_and_recording_disable_releases_every_owner() {
     }
     // A full table makes room by dropping its oldest snapshot; only that
     // reader starts over, the newest cursors stay valid.
-    let page = store.page(query.clone(), None).unwrap();
+    let page = store.test_page(query.clone(), None);
     assert!(page["next_cursor"].is_string());
     assert_eq!(store.inner.lock().snapshots.len(), MAX_SNAPSHOTS);
     assert_eq!(
-        store.page(query.clone(), Some(&oldest)).unwrap_err(),
+        store.page(query.clone(), Some(&oldest)).err().unwrap(),
         PageRefusal::Expired
     );
-    store.page(query.clone(), Some(&cursor)).unwrap();
+    store.test_page(query.clone(), Some(&cursor));
     store.set_recording(false);
     assert!(try_begin(&store, crate::observe::vocab::Network::Tcp).is_none());
     first.finish(
@@ -161,10 +161,10 @@ fn snapshot_capacity_is_explicit_and_recording_disable_releases_every_owner() {
         "late_finish",
     );
     assert_eq!(
-        store.page(query.clone(), Some(&cursor)).unwrap_err(),
+        store.page(query.clone(), Some(&cursor)).err().unwrap(),
         PageRefusal::Expired
     );
-    let page = store.page(query, None).unwrap();
+    let page = store.test_page(query, None);
     assert_eq!(page["flows"], json!([]));
     assert_eq!(page["coverage"]["userspace_tcp"], "none");
     let inner = store.inner.lock();
@@ -272,7 +272,7 @@ fn revision_exhaustion_joins_the_interval_notice() {
             .get_mut(&flow.key)
             .unwrap()
             .summary
-            .revision = MAX_SAFE_UINT;
+            .revision = 9_007_199_254_740_991;
         flow.step(Some(1), dial_mode());
     }
     let inner = store.inner.lock();
@@ -294,14 +294,20 @@ fn retention_distinguishes_expired_unknown_and_active_records() {
     store.set_limits(MAX_RECORDS, 1);
     let reduced_deadline = Instant::now() + Duration::from_secs(1);
     store.prune(&mut store.inner.lock(), reduced_deadline);
-    assert_eq!(store.get(terminal.id()).unwrap_err(), FlowMissing::Expired);
-    store.set_uid(&terminal.key, 999);
-    assert_eq!(store.get(terminal.id()).unwrap_err(), FlowMissing::Expired);
     assert_eq!(
-        store.get("not-a-recorded-id").unwrap_err(),
+        store.get(terminal.id()).err().unwrap(),
+        FlowMissing::Expired
+    );
+    store.set_uid(&terminal.key, 999);
+    assert_eq!(
+        store.get(terminal.id()).err().unwrap(),
+        FlowMissing::Expired
+    );
+    assert_eq!(
+        store.get("not-a-recorded-id").err().unwrap(),
         FlowMissing::NotFound
     );
-    assert_eq!(store.get(active.id()).unwrap()["state"], "observed");
+    assert_eq!(store.test_detail(active.id())["state"], "observed");
 
     let extended = begin(&store, crate::observe::vocab::Network::Tcp);
     extended.finish(
@@ -316,10 +322,16 @@ fn retention_distinguishes_expired_unknown_and_active_records() {
     assert!(store.get(extended.id()).is_ok());
     let extended_deadline = Instant::now() + TERMINAL_TTL;
     store.prune(&mut store.inner.lock(), extended_deadline);
-    assert_eq!(store.get(extended.id()).unwrap_err(), FlowMissing::Expired);
+    assert_eq!(
+        store.get(extended.id()).err().unwrap(),
+        FlowMissing::Expired
+    );
 
     store.prune(&mut store.inner.lock(), extended_deadline + TERMINAL_TTL);
-    assert_eq!(store.get(terminal.id()).unwrap_err(), FlowMissing::NotFound);
+    assert_eq!(
+        store.get(terminal.id()).err().unwrap(),
+        FlowMissing::NotFound
+    );
 }
 
 #[test]
@@ -349,7 +361,7 @@ fn recorder_and_snapshots_share_the_byte_budget_and_tombstones_are_bounded() {
     drop(inner);
     // The ring at its own limit still leaves the listing its reserved share:
     // a walk over every record starts, and the whole store stays in budget.
-    let page = store.page(filters("all", "all", true, 1), None).unwrap();
+    let page = store.test_page(filters("all", "all", true, 1), None);
     assert!(page["next_cursor"].is_string());
     let inner = store.inner.lock();
     assert!(inner.snapshot_bytes > 0);
@@ -357,9 +369,7 @@ fn recorder_and_snapshots_share_the_byte_budget_and_tombstones_are_bounded() {
     drop(inner);
     // A result that fits in one page keeps nothing.
     let before = store.inner.lock().snapshot_bytes;
-    store
-        .page(filters("all", "all", true, MAX_RECORDS), None)
-        .unwrap();
+    store.test_page(filters("all", "all", true, MAX_RECORDS), None);
     assert_eq!(store.inner.lock().snapshot_bytes, before);
 }
 
@@ -382,7 +392,7 @@ fn step_capacity_not_only_string_length_counts_toward_retention() {
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace"]["steps"].as_array().unwrap().len(), 2);
     assert_eq!(detail["trace"]["missing"], json!(["buffer_overflow"]));
     assert_eq!(detail["state"], "closed");
@@ -405,7 +415,7 @@ fn step_capacity_not_only_string_length_counts_toward_retention() {
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    let detail = store.get(display_flow.id()).unwrap();
+    let detail = store.test_detail(display_flow.id());
     assert_eq!(detail["trace"]["steps"].as_array().unwrap().len(), 3);
     assert_eq!(
         detail["trace"]["steps"][1]["data"]["domain"],
@@ -497,9 +507,9 @@ fn index_storage_can_evict_a_live_record_at_the_shared_byte_limit() {
             },
         );
     }
-    assert_eq!(store.get(flows[0].id()), Err(FlowMissing::Expired));
+    assert_eq!(store.get(flows[0].id()).err(), Some(FlowMissing::Expired));
     assert!(store.get(flows.last().unwrap().id()).is_ok());
-    let page = store.page(filters("all", "all", true, 1), None).unwrap();
+    let page = store.test_page(filters("all", "all", true, 1), None);
     assert!(page["next_cursor"].is_string());
     assert!(store.inner.lock().bytes() <= MAX_BYTES);
 }
@@ -515,10 +525,10 @@ fn reused_middle_slot_preserves_live_ids_page_order_and_accounted_storage() {
     let fourth = begin(&store, Network::Udp);
     first.finish(ConnectionState::Closed, "relay_finished");
     let fifth = begin(&store, Network::Udp);
-    assert_eq!(store.get(middle.id()), Err(FlowMissing::Expired));
+    assert_eq!(store.get(middle.id()).err(), Some(FlowMissing::Expired));
     assert!(!store.record_step(&middle.key, Some(1), dial_mode()));
     assert!(store.record_step(&last.key, Some(1), dial_mode()));
-    let page = store.page(filters("all", "all", true, 10), None).unwrap();
+    let page = store.test_page(filters("all", "all", true, 10), None);
     let ids: Vec<_> = page["flows"]
         .as_array()
         .unwrap()

@@ -9,7 +9,6 @@ use honk_config::{
 use honk_outbound::group::{GroupManager, GroupMember, SelectionNetwork};
 use parking_lot::RwLock;
 use serde::{Serialize, Serializer};
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -181,19 +180,38 @@ pub(crate) fn member_id(member: GroupMember<'_>, identity: &CatalogIdentity) -> 
     }
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectionSource {
+    Override,
+    Runtime,
+    Health,
+    Policy,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MemberSelection {
+    pub(crate) member_id: String,
+    resolved_leaf_node_id: Option<String>,
+    source: SelectionSource,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RuntimeSelection {
+    tcp: Option<MemberSelection>,
+    udp: Option<MemberSelection>,
+}
+
 /// A group's current `{tcp, udp}` selections, `null` where none is formed.
 pub(crate) fn runtime_selection(
     manager: &GroupManager,
     identity: &CatalogIdentity,
     group_name: &str,
-) -> Value {
+) -> RuntimeSelection {
     let group = manager.group(group_name);
-    let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp].map(|network| {
-        group.map_or(Value::Null, |group| {
-            selection(manager, group, network, identity)
-        })
-    });
-    json!({ "tcp": tcp, "udp": udp })
+    let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp]
+        .map(|n| group.and_then(|g| selection(manager, g, n, identity)));
+    RuntimeSelection { tcp, udp }
 }
 
 pub(crate) fn selection(
@@ -201,22 +219,17 @@ pub(crate) fn selection(
     group: &Group,
     network: SelectionNetwork,
     identity: &CatalogIdentity,
-) -> Value {
-    let Some(selection) = manager.peek_selection(&group.name, network) else {
-        return Value::Null;
-    };
-    let Some(member_id) = member_id(selection.member, identity) else {
-        return Value::Null;
-    };
-    json!({
-        "member_id": member_id,
-        "resolved_leaf_node_id": selection.leaf.map(|node| node.id.to_string()),
-        "source": match group.policy {
-            _ if manager.has_override(&group.name, network) => "override",
-            GroupPolicy::Selector => "runtime",
-            GroupPolicy::URLTest => "health",
-            _ => "policy",
-        }
+) -> Option<MemberSelection> {
+    let choice = manager.peek_selection(&group.name, network)?;
+    Some(MemberSelection {
+        member_id: member_id(choice.member, identity)?,
+        resolved_leaf_node_id: choice.leaf.map(|node| node.id.to_string()),
+        source: match group.policy {
+            _ if manager.has_override(&group.name, network) => SelectionSource::Override,
+            GroupPolicy::Selector => SelectionSource::Runtime,
+            GroupPolicy::URLTest => SelectionSource::Health,
+            _ => SelectionSource::Policy,
+        },
     })
 }
 

@@ -728,9 +728,7 @@ impl DbStore {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if json_len(&stored) > MAX_RETAINED_BYTES {
-            return Err(StoreError::TooLarge);
-        }
+        crate::json::encoded_len(&stored, MAX_RETAINED_BYTES).map_err(|_| StoreError::TooLarge)?;
         Ok(stored)
     }
 }
@@ -988,11 +986,6 @@ fn prune(connection: &Connection, active: i64) -> rusqlite::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The length `insert` will store, without building the text.
-fn json_len(sources: &[StoredSource]) -> usize {
-    crate::native_api::body::json_size(sources).unwrap_or(usize::MAX)
 }
 
 fn valid_name(name: &Path) -> Result<(), StoreError> {

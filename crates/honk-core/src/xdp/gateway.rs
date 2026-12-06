@@ -1531,7 +1531,7 @@ mod tests {
         shadow.latch_notrack();
         assert!(shadow.lock_activation().is_none());
         shadow.report_status(DnsProjectionState::Staged);
-        let status = shadow.diagnostics.json(false);
+        let status = serde_json::json!(crate::stats::XdpWire(shadow.diagnostics.clone(), false));
         assert_eq!(status["dns_projection_state"], "degraded_fallback");
         assert_eq!(status["dns_projection_reason"], "notrack");
     }

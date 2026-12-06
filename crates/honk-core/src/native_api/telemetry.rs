@@ -16,11 +16,11 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
 
+use super::MAX_SAFE_UINT;
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, timestamp,
     types::{RequestId, TrafficSummary},
 };
-use crate::observe::MAX_SAFE_UINT;
 
 pub(super) const TRAFFIC_RETENTION: Duration = Duration::from_secs(3600);
 pub(super) const MEMORY_RETENTION: Duration = Duration::from_secs(600);

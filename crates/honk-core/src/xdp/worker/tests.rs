@@ -257,7 +257,10 @@ fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
         let dest = usize::from(workers - 1);
         let diagnostics = Diagnostics::new(&budget, workers, 0, std::iter::empty()).unwrap();
         shared.diagnostics.set(Arc::clone(&diagnostics)).unwrap();
-        assert_eq!(diagnostics.json(false)["cross_worker_handoffs"], "0");
+        assert_eq!(
+            serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), false))["cross_worker_handoffs"],
+            "0"
+        );
         let scope = ScopeId::allocate().unwrap();
         let at = Instant::now();
         for number in 0..64 {
@@ -308,7 +311,7 @@ fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
             "a full destination returns the actual owned envelope"
         );
         drop(refused);
-        let full = diagnostics.json(true);
+        let full = serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), true));
         assert_eq!(full["cross_worker_handoffs"], "96");
         assert_eq!(
             full["handoffs"][0][0],

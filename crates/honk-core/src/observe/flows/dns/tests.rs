@@ -105,7 +105,7 @@ fn observer(store: &Arc<FlowStore>) -> (Arc<FlowGuard>, FlowObserver) {
 }
 
 fn detail(store: &FlowStore, flow: &FlowGuard) -> serde_json::Value {
-    store.get(flow.id()).unwrap()
+    store.test_detail(flow.id())
 }
 fn dns_rows(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
     detail["trace"]["steps"]

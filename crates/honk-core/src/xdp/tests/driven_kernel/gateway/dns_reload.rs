@@ -668,7 +668,10 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
                 assert_eq!(outcome, ReloadOutcome::CommittedDegraded { generation });
                 assert_eq!(bank.epoch(lan)?, 0);
                 assert_eq!(
-                    fixture.runtime.diagnostics.json(false)["dns_projection_reason"],
+                    serde_json::json!(crate::stats::XdpWire(
+                        fixture.runtime.diagnostics.clone(),
+                        false
+                    ))["dns_projection_reason"],
                     "committed_degraded"
                 );
             } else {
@@ -740,7 +743,10 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
             "startup replaced working static links"
         );
         assert_eq!(
-            fixture.runtime.diagnostics.json(false)["dns_projection_reason"],
+            serde_json::json!(crate::stats::XdpWire(
+                fixture.runtime.diagnostics.clone(),
+                false
+            ))["dns_projection_reason"],
             "policy_prepare"
         );
 
@@ -754,7 +760,10 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         assert_ne!(reloaded.programs, early.programs);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
         assert_eq!(
-            fixture.runtime.diagnostics.json(false)["dns_projection_reason"],
+            serde_json::json!(crate::stats::XdpWire(
+                fixture.runtime.diagnostics.clone(),
+                false
+            ))["dns_projection_reason"],
             "policy_prepare"
         );
 

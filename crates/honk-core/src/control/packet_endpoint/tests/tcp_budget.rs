@@ -483,7 +483,7 @@ async fn terminal_shutdown_retires_active_auxiliary_tcp_neutrally() {
                 None,
             )
             .unwrap();
-        let detail = flows.test_detail(page["flows"][0]["id"].as_str().unwrap());
+        let detail = flows.test_detail(&page.flows[0].summary.id);
         assert_eq!(detail["state"], "closed");
         let terminal = detail["trace"]["steps"]
             .as_array()

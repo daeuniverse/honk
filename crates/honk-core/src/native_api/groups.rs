@@ -265,14 +265,12 @@ fn field(
 fn integer(value: &Value) -> Option<u64> {
     value
         .as_u64()
-        .filter(|value| *value <= crate::observe::MAX_SAFE_UINT)
+        .filter(|value| *value <= super::MAX_SAFE_UINT)
         .or_else(|| {
             value
                 .as_f64()
                 .filter(|value| {
-                    *value >= 0.0
-                        && *value <= crate::observe::MAX_SAFE_UINT as f64
-                        && value.fract() == 0.0
+                    *value >= 0.0 && *value <= super::MAX_SAFE_UINT as f64 && value.fract() == 0.0
                 })
                 .map(|value| value as u64)
         })

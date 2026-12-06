@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use honk_config::Config;
-use serde_json::json;
 
 use super::{catalog::NodePages, events::EventHub};
 use crate::control::ControlPlane;
-use crate::observe::{Observation, Owner, catalog::Catalog, flows::FlowStore};
+use crate::observe::{CoreEvent, Events, Observation, Owner, catalog::Catalog, flows::FlowStore};
 
 pub(crate) struct NativeObservation {
     pub(crate) core: Arc<Observation>,
@@ -94,7 +93,7 @@ impl NativeObservation {
         let hub = Arc::downgrade(&events);
         degradations.set_notify(Box::new(move || {
             if let Some(hub) = hub.upgrade() {
-                hub.publish("runtime.updated", json!({}), None);
+                hub.emit(CoreEvent::RuntimeUpdated);
             }
         }));
         let core = Arc::new(Observation::new(

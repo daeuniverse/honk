@@ -15,13 +15,9 @@ use std::time::SystemTime;
 
 use futures::future::BoxFuture;
 use honk_config::Config;
-use serde_json::{Value, json};
 
 use catalog::{Catalog, CatalogIdentity};
 use flows::FlowStore;
-
-/// Largest integer a JSON reader can hold exactly (2^53 - 1).
-pub(crate) const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 
 #[derive(Default)]
 pub(crate) struct TraceMask(std::sync::atomic::AtomicU8);
@@ -41,10 +37,23 @@ impl TraceMask {
     }
 }
 
+pub(crate) enum CoreEvent<'a> {
+    GenerationChanged {
+        previous: u64,
+        generation: u64,
+    },
+    RuntimeUpdated,
+    FlowGap {
+        flow_id: Option<&'a str>,
+        reason: &'static str,
+        dropped_records: u64,
+    },
+    FlowUpdated(&'a str, u64),
+}
+
 /// Where recorded evidence announces itself to readers.
 pub(crate) trait Events: Send + Sync {
-    fn publish(&self, kind: &'static str, data: Value, flow_id: Option<&str>);
-    fn flow_updated(&self, flow_id: &str, revision: u64);
+    fn emit(&self, event: CoreEvent<'_>);
 }
 
 /// The observation surface that owns the recorders' runtime settings.
@@ -129,18 +138,14 @@ impl Observation {
         if previous != generation {
             *self.activated.lock() = Some((generation, SystemTime::now()));
             if self.trace.active(TraceMask::EVENTS) {
-                self.events.publish(
-                    "generation.changed",
-                    json!({
-                        "previous_generation_id": format!("{}:{previous}", self.instance_id),
-                        "generation_id": format!("{}:{generation}", self.instance_id),
-                    }),
-                    None,
-                );
+                self.events.emit(CoreEvent::GenerationChanged {
+                    previous,
+                    generation,
+                });
             }
         }
         if self.trace.active(TraceMask::EVENTS) {
-            self.events.publish("runtime.updated", json!({}), None);
+            self.events.emit(CoreEvent::RuntimeUpdated);
         }
     }
 }

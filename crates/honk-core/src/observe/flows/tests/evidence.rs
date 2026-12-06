@@ -10,8 +10,8 @@ fn completeness_tracks_captured_frontier_and_sticky_loss_not_lifecycle_or_popula
         crate::observe::vocab::ConnectionMilestone::TransportReady,
         None,
     );
-    let page = store.page(filters("tcp", "all", true, 100), None).unwrap();
-    let detail = store.get(flow.id()).unwrap();
+    let page = store.test_page(filters("tcp", "all", true, 100), None);
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace_status"], "complete");
     assert_eq!(detail["trace"]["status"], "complete");
     assert_eq!(detail["trace"]["missing"], json!([]));
@@ -25,8 +25,8 @@ fn completeness_tracks_captured_frontier_and_sticky_loss_not_lifecycle_or_popula
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    let changed = store.get(flow.id()).unwrap();
-    let next = store.page(filters("tcp", "all", false, 100), None).unwrap();
+    let changed = store.test_detail(flow.id());
+    let next = store.test_page(filters("tcp", "all", false, 100), None);
     assert_eq!(changed["state"], "closed");
     assert_eq!(changed["trace"]["status"], "partial");
     assert_eq!(changed["trace_status"], "partial");
@@ -50,7 +50,7 @@ fn rejected_source_writes_never_authorize_causal_references() {
         "capture_lost",
     );
     assert!(!store.record_step(&flow.key, Some(1), dial_mode()));
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert!(
         detail["trace"]["missing"]
             .as_array()
@@ -152,7 +152,7 @@ fn geoip_source_conditions_do_not_expand_into_false_trace_overflow() {
             dns_action: None,
         },
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace_status"], "complete");
     assert_eq!(detail["trace"]["missing"], json!([]));
 }
@@ -178,7 +178,7 @@ fn reply_evidence_survives_later_send_bookkeeping_and_terminal_publication() {
         crate::observe::vocab::ConnectionState::Closed,
         "idle_after_reply",
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     for step in detail["trace"]["steps"].as_array().unwrap().iter().skip(1) {
         assert_eq!(step["data"]["reply_received"], true);
     }
@@ -190,16 +190,16 @@ fn observer_identity_cannot_be_rebound_to_another_retained_flow() {
     let store = store();
     let first = Arc::new(begin(&store, crate::observe::vocab::Network::Tcp));
     let second = begin(&store, crate::observe::vocab::Network::Tcp);
-    let before_first = store.get(first.id()).unwrap();
-    let before_second = store.get(second.id()).unwrap();
+    let before_first = store.test_detail(first.id());
+    let before_second = store.test_detail(second.id());
     let observer = first.observer(1, None, "dial_target").unwrap();
     let mut context = observer.context();
     context.flow_id = second.id().parse().unwrap();
     observer.with_context(context).publish(FlowEvent::Gap(
         honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
     ));
-    assert_eq!(store.get(first.id()).unwrap(), before_first);
-    assert_eq!(store.get(second.id()).unwrap(), before_second);
+    assert_eq!(store.test_detail(first.id()), before_first);
+    assert_eq!(store.test_detail(second.id()), before_second);
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn physical_dns_attempt_without_its_lookup_cannot_claim_complete_evidence() {
                 honk_outbound::runtime::flow_observation::ResolutionLocation::Unknown,
             error: None,
         });
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace"]["status"], "partial");
     assert_eq!(detail["trace"]["missing"], json!(["not_instrumented"]));
 }
@@ -280,7 +280,7 @@ fn a_userspace_evaluation_is_recomputed_evidence_on_the_wire() {
         Some("dip(<redacted>)"),
         crate::observe::vocab::RoutingSource::Evaluation,
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["rule_id"], "gen:0:rule:0");
     assert_eq!(detail["rule_source"], "recomputed");
     // No traffic-route step carries this rule, so its generation is unknown.
@@ -291,7 +291,7 @@ fn a_userspace_evaluation_is_recomputed_evidence_on_the_wire() {
         None,
         crate::observe::vocab::RoutingSource::Forced,
     );
-    assert_eq!(store.get(flow.id()).unwrap()["rule_source"], "unknown");
+    assert_eq!(store.test_detail(flow.id())["rule_source"], "unknown");
 }
 
 #[test]
@@ -310,7 +310,7 @@ fn trace_bounds_keep_terminal_state_and_explicit_loss_without_private_errors() {
         crate::observe::vocab::ConnectionState::Failed,
         "dial_failed",
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["state"], "failed");
     assert!(detail["ended_at"].is_string());
     assert_eq!(
@@ -347,7 +347,7 @@ fn unsafe_causal_identity_drops_step_without_losing_the_terminal_outcome() {
         crate::observe::vocab::ConnectionState::Failed,
         "transport_failed",
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace"]["steps"].as_array().unwrap().len(), 2);
     assert_eq!(detail["state"], "failed");
     assert_eq!(
@@ -369,7 +369,7 @@ fn fixed_error_codes_and_safe_addresses_do_not_invent_input_provenance() {
         )
         .unwrap();
     flow.update_input(None, None, Some("client"), Some(42), None, Some(0), Some(0));
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace"]["steps"].as_array().unwrap().len(), 1);
     assert_eq!(detail["input"]["pid"], 42);
     flow.update_input(
@@ -395,7 +395,7 @@ fn fixed_error_codes_and_safe_addresses_do_not_invent_input_provenance() {
             server_addr: None,
         },
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["input"]["domain"], "secret.example.test");
     assert_eq!(detail["trace"]["steps"][1]["data"]["source"], "sniffer");
     assert_eq!(
@@ -458,7 +458,7 @@ fn optional_display_redaction_preserves_attempt_transitions_and_selection_ids() 
             },
         );
     }
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace"]["steps"].as_array().unwrap().len(), 3);
     for (index, status) in [(1, "started"), (2, "succeeded")] {
         let data = &detail["trace"]["steps"][index]["data"];
@@ -530,7 +530,7 @@ fn captured_url_rule_values_survive_summary_updates_and_new_router_generations()
         Some("domain(<redacted>)"),
         crate::observe::vocab::RoutingSource::Evaluation,
     );
-    let before = store.get(flow.id()).unwrap();
+    let before = store.test_detail(flow.id());
     assert_eq!(before["rule_expression"], expression);
     assert_eq!(
         before["rule_generation_id"],
@@ -543,7 +543,7 @@ fn captured_url_rule_values_survive_summary_updates_and_new_router_generations()
         Some("pname(\"new\")"),
         crate::observe::vocab::RoutingSource::Evaluation,
     );
-    assert_eq!(store.get(flow.id()).unwrap(), before);
+    assert_eq!(store.test_detail(flow.id()), before);
     assert_eq!(
         before["trace"]["steps"][1]["generation_id"],
         format!("{}:7", store.instance_id)
@@ -565,7 +565,7 @@ fn oversized_utf8_display_is_explicit_capture_loss() {
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    let detail = store.get(flow.id()).unwrap();
+    let detail = store.test_detail(flow.id());
     assert_eq!(detail["trace_status"], "partial");
     assert!(
         detail["trace"]["missing"]
@@ -588,5 +588,5 @@ fn rendered_rule_text_is_not_interpreted_as_an_internal_placeholder() {
         Some(expression),
         crate::observe::vocab::RoutingSource::Evaluation,
     );
-    assert_eq!(store.get(flow.id()).unwrap()["rule_expression"], expression);
+    assert_eq!(store.test_detail(flow.id())["rule_expression"], expression);
 }

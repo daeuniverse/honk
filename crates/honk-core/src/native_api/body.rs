@@ -134,26 +134,6 @@ pub(super) fn serialize_bounded<T: Serialize + ?Sized>(
     Ok(writer.bytes)
 }
 
-/// Counts the compact JSON byte length of `value` with saturation and no output buffer.
-pub(super) fn json_size<T: Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
-    struct Counter(usize);
-
-    impl io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut counter = Counter(0);
-    serde_json::to_writer(&mut counter, value)?;
-    Ok(counter.0)
-}
-
 fn invalid_json() -> Value {
     json!({"field":"body","kind":"invalid_json"})
 }
@@ -397,6 +377,9 @@ mod tests {
     fn json_size_matches_serialized_byte_length() {
         let value = json!({"items": [1, 2, "abc"]});
         let expected = serde_json::to_vec(&value).unwrap().len();
-        assert_eq!(json_size(&value).unwrap(), expected);
+        assert_eq!(
+            crate::json::encoded_len(&value, usize::MAX).unwrap(),
+            expected
+        );
     }
 }

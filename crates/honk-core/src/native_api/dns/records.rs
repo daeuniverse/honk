@@ -25,5 +25,3 @@ pub(super) fn page_row(
         Err(error) => Err(error),
     }
 }
-
-pub(super) use super::super::body::json_size;

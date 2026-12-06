@@ -406,7 +406,7 @@ impl ControlPlane {
         if let Some(native) = &self.native {
             native
                 .events
-                .publish("runtime.updated", serde_json::json!({}), None);
+                .emit(crate::observe::CoreEvent::RuntimeUpdated);
         }
     }
 

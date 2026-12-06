@@ -632,8 +632,8 @@ fn group_value(
             "exit": group.exit,
             "member_count": manager.group_members(&group.name).count(),
             "selection": {
-                "tcp_member_id": selected(SelectionNetwork::Tcp)["member_id"],
-                "udp_member_id": selected(SelectionNetwork::Udp)["member_id"]
+                "tcp_member_id": selected(SelectionNetwork::Tcp).map(|s| s.member_id),
+                "udp_member_id": selected(SelectionNetwork::Udp).map(|s| s.member_id)
             }
         }),
         GroupView::Config => json!({

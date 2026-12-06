@@ -111,9 +111,10 @@ fn cold_nested_selection_keeps_member_without_inventing_leaf() {
         manager.group("parent").unwrap(),
         SelectionNetwork::Tcp,
         &identity,
-    );
-    assert_eq!(value["member_id"], identity.groups["child"]);
-    assert_eq!(value["resolved_leaf_node_id"], Value::Null);
+    )
+    .unwrap();
+    assert_eq!(value.member_id, identity.groups["child"]);
+    assert!(value.resolved_leaf_node_id.is_none());
 }
 
 #[test]
@@ -214,7 +215,8 @@ fn manual_selector_reports_runtime_selection_source() {
         manager.group("child").unwrap(),
         SelectionNetwork::Tcp,
         &identity,
-    );
-    assert_eq!(value["member_id"], config.nodes[1].id.to_string());
-    assert_eq!(value["source"], "runtime");
+    )
+    .unwrap();
+    assert_eq!(value.member_id, config.nodes[1].id.to_string());
+    assert_eq!(value.source, SelectionSource::Runtime);
 }

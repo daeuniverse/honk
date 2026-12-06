@@ -44,7 +44,7 @@ struct DnsLookupWire {
 }
 
 #[derive(Clone, Serialize)]
-pub(super) struct Summary {
+pub(crate) struct Summary {
     pub id: String,
     pub instance_id: String,
     pub revision: u64,
@@ -331,7 +331,7 @@ pub(crate) enum FlowError {
     Code(&'static str),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "stage", content = "data", rename_all = "snake_case")]
 pub(crate) enum StepData {
     Input {
@@ -396,20 +396,24 @@ pub(crate) enum StepData {
     },
 }
 
-#[derive(Serialize)]
-pub(super) struct Step {
+#[derive(Clone, Serialize)]
+pub(crate) struct Step {
     pub seq: usize,
     #[serde(serialize_with = "rfc3339")]
     pub observed_at: SystemTime,
-    pub elapsed_us: Option<u64>,
+    #[serde(
+        rename = "elapsed_us",
+        serialize_with = "crate::native_api::flows::elapsed_us"
+    )]
+    pub elapsed: std::time::Duration,
     pub generation_id: Option<String>,
     pub evidence: &'static str,
     #[serde(flatten)]
     pub data: StepData,
 }
 
-#[derive(Serialize)]
-pub(super) struct SnapshotRow {
+#[derive(Clone, Serialize)]
+pub(crate) struct SnapshotRow {
     #[serde(flatten)]
     pub summary: Summary,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -49,7 +49,7 @@ pub(crate) struct Entry {
     pub(crate) cached: bool,
     pub(crate) upstream: Option<Box<str>>,
     pub(crate) route: RequestRoute,
-    pub(crate) elapsed_ms: u64,
+    pub(crate) elapsed: Duration,
     bytes: usize,
 }
 
@@ -187,9 +187,7 @@ impl DnsRecorder {
             cached,
             upstream: upstream.map(Into::into),
             route: route.cloned().unwrap_or_default(),
-            elapsed_ms: elapsed
-                .as_millis()
-                .min(u128::from(crate::observe::MAX_SAFE_UINT)) as u64,
+            elapsed,
             bytes,
         });
     }

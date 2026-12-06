@@ -1,4 +1,5 @@
 use super::*;
+use crate::observe::{CoreEvent, Events};
 
 #[test]
 fn invalid_cross_recorder_patch_is_atomic_and_activation_restores_config() {
@@ -242,7 +243,7 @@ async fn attachment_gate_and_grace_expiry_control_requested_recorders() {
     };
     active(false);
     assert!(owner.events.buffered_kinds().is_empty());
-    owner.events.publish("runtime.updated", json!({}), None);
+    owner.events.emit(CoreEvent::RuntimeUpdated);
     assert!(owner.events.buffered_kinds().is_empty());
     let mut first = stream(&owner, Demand::FLOWS);
     let ready = first.next().await.unwrap().unwrap();
@@ -311,7 +312,7 @@ async fn unpolled_and_overflowed_subscriptions_release_attachment_once() {
     }
     let overflow = stream(&owner, demand);
     for _ in 0..65 {
-        owner.events.publish("runtime.updated", json!({}), None);
+        owner.events.emit(CoreEvent::RuntimeUpdated);
     }
     assert_eq!(
         owner.settings.snapshot()["recording"]["grace_remaining_seconds"],
@@ -339,7 +340,7 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
     let owner = NativeObservation::new(&Config::default());
     let mut activity = stream(&owner, Demand::NONE);
     activity.next().await.unwrap().unwrap();
-    owner.events.publish("runtime.updated", json!({}), None);
+    owner.events.emit(CoreEvent::RuntimeUpdated);
     let update = activity.next().await.unwrap().unwrap();
     assert!(
         std::str::from_utf8(&update)

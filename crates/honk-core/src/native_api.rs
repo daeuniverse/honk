@@ -39,6 +39,8 @@ pub use server::NativeServer;
 pub(crate) use startup::NativeRuntime;
 pub use types::{ApiError, ErrorCode};
 
+pub(crate) const MAX_SAFE_UINT: u64 = (1 << 53) - 1;
+
 use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

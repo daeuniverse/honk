@@ -447,12 +447,12 @@ mod tests {
                     None
                 );
                 assert_eq!(
-                    store.get(flow.id()).unwrap()["input"].get("uid"),
+                    store.test_detail(flow.id())["input"].get("uid"),
                     Some(&Value::Null)
                 );
             }
             assert_eq!(
-                store.get(old.id()).unwrap()["input"].get("uid"),
+                store.test_detail(old.id())["input"].get("uid"),
                 Some(&Value::Null)
             );
             assert_eq!(
@@ -462,7 +462,7 @@ mod tests {
                     .owner_uid,
                 Some(7)
             );
-            assert_eq!(store.get(good.id()).unwrap()["input"]["uid"], 0);
+            assert_eq!(store.test_detail(good.id())["input"]["uid"], 0);
             for _ in 0..CAPACITY {
                 port.submit(Some(good_id), None, 6, src, dst);
             }

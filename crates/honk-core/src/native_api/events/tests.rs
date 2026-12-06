@@ -45,7 +45,7 @@ fn subscribe(hub: &Arc<EventHub>, filter: Filter, cursor: Option<&str>) -> Subsc
 }
 
 fn publish_flow(hub: &EventHub, id: &str, revision: u64) {
-    crate::observe::Events::flow_updated(hub, id, revision);
+    hub.emit(CoreEvent::FlowUpdated(id, revision));
 }
 
 async fn next(stream: &mut Subscription) -> String {
@@ -122,12 +122,12 @@ async fn live_flow_updates_coalesce_at_the_tail_without_rewriting_replay() {
     let ready = next(&mut live).await;
     publish_flow(&hub, "flow-a", 1);
     publish_flow(&hub, "flow-b", 1);
-    hub.publish(
-        "flow.gap",
-        json!({"resource_id":"flow-a","reason":"buffer_overflow","dropped_records":"1"}),
-        Some("flow-a"),
-    );
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::FlowGap {
+        flow_id: Some("flow-a"),
+        reason: "buffer_overflow",
+        dropped_records: 1,
+    });
+    hub.emit(CoreEvent::RuntimeUpdated);
     publish_flow(&hub, "flow-a", 2);
 
     assert_eq!(data(&next(&mut live).await)["resource_id"], "flow-b");
@@ -361,7 +361,7 @@ async fn replay_eviction_terminates_instead_of_skipping_to_ready() {
     publish_flow(&hub, "flow-a", 1);
     let mut resumed = subscribe(&hub, filter, Some(cursor(&ready)));
     for _ in 0..MAX_EVENTS {
-        hub.publish("runtime.updated", json!({}), None);
+        hub.emit(CoreEvent::RuntimeUpdated);
     }
     assert!(resumed.next().await.unwrap().is_err());
     assert!(resumed.next().await.is_none());
@@ -420,9 +420,11 @@ async fn payloads_enforce_identifier_and_integer_contracts() {
     let event = data(&next(&mut stream).await);
     assert_eq!(event["revision"], MAX_SAFE_UINT);
     assert_eq!(event["href"], "/api/v1/flows/flow-a");
-    hub.publish("flow.gap", json!({
-        "resource_id": null, "reason": "buffer_overflow", "dropped_records": u64::MAX.to_string(),
-    }), None);
+    hub.emit(CoreEvent::FlowGap {
+        flow_id: None,
+        reason: "buffer_overflow",
+        dropped_records: u64::MAX,
+    });
     assert_eq!(
         data(&next(&mut stream).await)["dropped_records"],
         u64::MAX.to_string()
@@ -433,9 +435,11 @@ async fn payloads_enforce_identifier_and_integer_contracts() {
 
     let mut stream = subscribe(&hub, all(), None);
     next(&mut stream).await;
-    hub.publish("flow.gap", json!({
-        "resource_id": null, "reason": "buffer_overflow", "dropped_records": "18446744073709551616",
-    }), None);
+    hub.emit(CoreEvent::FlowGap {
+        flow_id: None,
+        reason: "unrecognized",
+        dropped_records: 1,
+    });
     assert!(stream.next().await.unwrap().is_err());
 
     for (flow_id, revision) in [
@@ -458,23 +462,23 @@ async fn flow_filter_keeps_global_events_but_excludes_other_flows() {
     let mut stream = subscribe(&hub, filter.clone(), None);
     let ready = next(&mut stream).await;
     publish_flow(&hub, "flow-b", 1);
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::RuntimeUpdated);
     assert!(
         next(&mut stream)
             .await
             .starts_with("event: runtime.updated\n")
     );
     assert!(stream.next().now_or_never().is_none());
-    hub.publish(
-        "flow.gap",
-        json!({"resource_id":"flow-b","reason":"buffer_overflow","dropped_records":"1"}),
-        Some("flow-b"),
-    );
-    hub.publish(
-        "flow.gap",
-        json!({"resource_id":null,"reason":"buffer_overflow","dropped_records":"2"}),
-        None,
-    );
+    hub.emit(CoreEvent::FlowGap {
+        flow_id: Some("flow-b"),
+        reason: "buffer_overflow",
+        dropped_records: 1,
+    });
+    hub.emit(CoreEvent::FlowGap {
+        flow_id: None,
+        reason: "buffer_overflow",
+        dropped_records: 2,
+    });
     let live = tokio::time::timeout(Duration::from_secs(1), next(&mut stream))
         .await
         .unwrap();
@@ -500,7 +504,7 @@ async fn notification_live_queue_survives_unrelated_history_eviction() {
     next(&mut stream).await;
     publish_flow(&hub, "flow-a", 1);
     for _ in 0..MAX_EVENTS {
-        hub.publish("runtime.updated", json!({}), None);
+        hub.emit(CoreEvent::RuntimeUpdated);
     }
     assert_eq!(data(&next(&mut stream).await)["revision"], 1);
 }
@@ -601,7 +605,7 @@ async fn idle_admission_and_old_capture_epochs_preserve_boundaries() {
     let ready = next(&mut old).await;
     let mut consumer = subscribe(&hub, all(), None);
     next(&mut consumer).await;
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::RuntimeUpdated);
     let recorded = next(&mut consumer).await;
     let epoch = hub.capture_epoch();
     hub.set_recording(false);
@@ -610,17 +614,20 @@ async fn idle_admission_and_old_capture_epochs_preserve_boundaries() {
     assert_expired(&hub, all(), cursor(&ready));
     assert_expired(&hub, all(), cursor(&recorded));
     let _idle = subscribe(&hub, all(), None);
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::RuntimeUpdated);
     assert!(hub.buffered_kinds().is_empty());
     hub.set_recording(true);
-    let payload = hub.payload("runtime.updated", &json!({}), None);
+    let payload = Some((
+        Kind::RuntimeUpdated,
+        Payload::Encoded(Bytes::from_static(b"{}")),
+    ));
     hub.publish_record(payload, None, None, epoch);
     assert!(hub.buffered_kinds().is_empty());
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::RuntimeUpdated);
     assert_eq!(hub.buffered_kinds(), vec!["runtime.updated"]);
     let mut fresh = subscribe(&hub, all(), None);
     next(&mut fresh).await;
-    hub.publish("runtime.updated", json!({}), None);
+    hub.emit(CoreEvent::RuntimeUpdated);
     let new_record = next(&mut fresh).await;
     assert_ne!(cursor(&new_record), cursor(&recorded));
     let mut resumed = subscribe(&hub, all(), Some(cursor(&new_record)));
@@ -647,14 +654,10 @@ async fn provider_urls_share_links_and_passwords_never_enter_sse_payloads() {
         })
         .unwrap();
     assert_eq!(provider["url_redacted"], subscription.url);
-    hub.publish(
-        "operation.updated",
-        json!({
+    hub.operation_updated(json!({
             "resource_id":"operation-a", "status":"succeeded", "result":provider,
             "link":"socks5://user:password-sentinel@127.0.0.1:1080", "password":"password-sentinel"
-        }),
-        None,
-    );
+    }));
     let frame = next(&mut stream).await;
     assert_eq!(data(&frame)["status"], "succeeded");
     for withheld in [

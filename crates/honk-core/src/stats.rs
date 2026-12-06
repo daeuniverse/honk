@@ -447,29 +447,23 @@ pub(crate) mod xdp {
     use honk_netstack::{MemoryBudget, MemoryReservation};
     use honk_xsk::{GatewayMaps, RingSnapshot, SocketStats};
     use parking_lot::Mutex;
-    use serde_json::{Value, json};
+    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
+    pub(crate) mod wire;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::{io, sync::Arc, time::SystemTime};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(
+        any(feature = "native-api", feature = "clash-api", test),
+        derive(serde::Serialize),
+        serde(rename_all = "snake_case")
+    )]
     pub(crate) enum Lifecycle {
         Starting,
         Active,
         Closing,
         Closed,
         FailedRetained,
-    }
-
-    impl Lifecycle {
-        fn as_str(self) -> &'static str {
-            match self {
-                Self::Starting => "starting",
-                Self::Active => "active",
-                Self::Closing => "closing",
-                Self::Closed => "closed",
-                Self::FailedRetained => "failed_retained",
-            }
-        }
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -510,42 +504,6 @@ pub(crate) mod xdp {
                 }
             }
         }
-
-        fn json(self) -> Value {
-            let millis = |at: Option<SystemTime>| {
-                at.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
-                    .map(|elapsed| elapsed.as_millis().to_string())
-            };
-            json!({
-                "namespace_cookie": self.namespace.to_string(),
-                "attachment_generation": self.attachment.to_string(),
-                "ifindex": self.ifindex, "queue_id": self.queue,
-                "mode": if self.zero_copy { "zerocopy" } else { "copy" },
-                "ring_capacity": self.ring_capacity,
-                "frames": {"rx": self.rx_frames, "control": self.control_frames, "bulk": self.bulk_frames},
-                "sequence": self.sequence.to_string(),
-                "attempted_at_unix_ms": millis(self.attempted_at),
-                "last_success_at_unix_ms": millis(self.succeeded_at),
-                "socket_available": self.socket.is_some(),
-                "socket_error": (self.attempted_at.is_some() && self.socket.is_none()).then_some("statistics_unavailable"),
-                "socket_errno": self.errno,
-                "socket_read_errors": self.read_errors.to_string(),
-                "socket": self.socket.map(|socket| json!({
-                    "rx_dropped": socket.rx_dropped.to_string(),
-                    "rx_invalid_descs": socket.rx_invalid_descs.to_string(),
-                    "tx_invalid_descs": socket.tx_invalid_descs.to_string(),
-                    "rx_ring_full": socket.rx_ring_full.to_string(),
-                    "rx_fill_ring_empty_descs": socket.rx_fill_ring_empty_descs.to_string(),
-                    "tx_ring_empty_descs": socket.tx_ring_empty_descs.to_string(),
-                })),
-                "rings": self.rings.map(|rings| json!({
-                    "rx": {"producer": rings.rx_producer, "consumer": rings.rx_consumer},
-                    "tx": {"producer": rings.tx_producer, "consumer": rings.tx_consumer},
-                    "fill": {"producer": rings.fill_producer, "consumer": rings.fill_consumer},
-                    "cq": {"producer": rings.cq_producer, "consumer": rings.cq_consumer},
-                })),
-            })
-        }
     }
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -579,42 +537,24 @@ pub(crate) mod xdp {
         would_pass: Option<u64>,
     }
 
-    const DNS_DECISIONS: [(&str, GatewayReason); 13] = [
-        ("pass_dns_d1", GatewayReason::PassDnsD1),
-        (
-            "pass_dns_d1_pending_retry",
-            GatewayReason::PassDnsD1PendingRetry,
-        ),
-        (
-            "drop_native_pending_conflict",
-            GatewayReason::DropNativePendingConflict,
-        ),
-        (
-            "dns_native_pending_capped",
-            GatewayReason::DnsNativePendingCapped,
-        ),
-        ("drop_hold_contention", GatewayReason::DropHoldContention),
-        ("drop_hold_unavailable", GatewayReason::DropHoldUnavailable),
-        (
-            "hold_guard_release_failed",
-            GatewayReason::HoldGuardReleaseFailed,
-        ),
-        ("hold_retire_failed", GatewayReason::HoldRetireFailed),
-        ("hold_insert_failed", GatewayReason::HoldInsertFailed),
-        (
-            "host_meta_insert_failed",
-            GatewayReason::HostMetaInsertFailed,
-        ),
-        (
-            "host_direct_unrecorded",
-            GatewayReason::HostDirectUnrecorded,
-        ),
-        ("host_late_packet", GatewayReason::HostLatePacket),
-        (
-            "host_direct_tcp_insert_failed",
-            GatewayReason::HostDirectTcpInsertFailed,
-        ),
-    ];
+    const DNS_DECISIONS: [(&str, GatewayReason); 13] = {
+        use GatewayReason::*;
+        [
+            ("dns_native_pending_capped", DnsNativePendingCapped),
+            ("drop_hold_contention", DropHoldContention),
+            ("drop_hold_unavailable", DropHoldUnavailable),
+            ("drop_native_pending_conflict", DropNativePendingConflict),
+            ("hold_guard_release_failed", HoldGuardReleaseFailed),
+            ("hold_insert_failed", HoldInsertFailed),
+            ("hold_retire_failed", HoldRetireFailed),
+            ("host_direct_tcp_insert_failed", HostDirectTcpInsertFailed),
+            ("host_direct_unrecorded", HostDirectUnrecorded),
+            ("host_late_packet", HostLatePacket),
+            ("host_meta_insert_failed", HostMetaInsertFailed),
+            ("pass_dns_d1", PassDnsD1),
+            ("pass_dns_d1_pending_retry", PassDnsD1PendingRetry),
+        ]
+    };
 
     #[derive(Debug)]
     struct State {
@@ -637,7 +577,6 @@ pub(crate) mod xdp {
     #[derive(Debug)]
     pub(crate) struct Diagnostics {
         state: Mutex<State>,
-        count: usize,
         handoffs: Box<[[HandoffCounts; 2]]>,
         worker_pressure: [AtomicU64; 3],
         pub(super) direct_attach_fallback: AtomicU64,
@@ -684,7 +623,6 @@ pub(crate) mod xdp {
                     dns_decisions: None,
                     dns_bank: std::sync::Weak::new(),
                 }),
-                count,
                 handoffs: (0..workers).map(|_| Default::default()).collect(),
                 worker_pressure: Default::default(),
                 direct_attach_fallback: AtomicU64::new(0),
@@ -793,91 +731,13 @@ pub(crate) mod xdp {
                 state.changed_at = SystemTime::now();
             }
         }
-
-        pub(crate) fn json(&self, full: bool) -> Value {
-            let (lifecycle, changed_at, dns, decisions, bank) = {
-                let state = self.state.lock();
-                (
-                    state.lifecycle,
-                    state.changed_at,
-                    state.dns,
-                    state.dns_decisions,
-                    full.then(|| state.dns_bank.upgrade()).flatten(),
-                )
-            };
-            let mut rows = Vec::new();
-            let mut remaining = 64 * 1024
-                - if bank.is_some() || decisions.is_some() {
-                    5120
-                } else {
-                    2048
-                };
-            if full {
-                let mut encoded = Vec::new();
-                for index in 0..self.count {
-                    let queue = self.state.lock().queues[index];
-                    let row = queue.json();
-                    encoded.clear();
-                    serde_json::to_writer(&mut encoded, &row)
-                        .expect("XDP numeric observation JSON");
-                    let bytes = encoded.len() + 1;
-                    if bytes > remaining {
-                        break;
-                    }
-                    remaining -= bytes;
-                    rows.push(row);
-                }
-            }
-            let mut total = 0u64;
-            // The original wire format always included destination 1, even on a singleton.
-            let empty = Default::default();
-            let handoffs: Vec<Value> = self.handoffs.iter().chain((self.handoffs.len() == 1).then_some(&empty)).map(|kinds| {
-                Value::Array(kinds.iter().map(|counts| {
-                    let packets = counts.packets.load(Ordering::Relaxed);
-                    total = total.saturating_add(packets);
-                    json!({
-                        "packets": packets.to_string(),
-                        "l3_bytes": counts.bytes.load(Ordering::Relaxed).to_string(),
-                        "refused": counts.refused.load(Ordering::Relaxed).to_string(),
-                        "refused_l3_bytes": counts.refused_bytes.load(Ordering::Relaxed).to_string(),
-                    })
-                }).collect())
-            }).collect();
-            let mut value = json!({
-                "state": lifecycle.as_str(), "queue_count": self.count,
-                "cross_worker_handoffs": total.to_string(),
-                "ownership_dir_full": self.worker_pressure[0].load(Ordering::Relaxed).to_string(),
-                "udp_reply_queue_full": self.worker_pressure[1].load(Ordering::Relaxed).to_string(),
-                "remote_backpressure": self.worker_pressure[2].load(Ordering::Relaxed).to_string(),
-                "direct_attach_fallback": self.direct_attach_fallback.load(Ordering::Relaxed).to_string(),
-                "direct_attach_fallback_failed": self.direct_attach_fallback_failed.load(Ordering::Relaxed).to_string(),
-                "dns_projection_state": dns.state.label(),
-                "dns_projection_reason": if let DnsProjectionState::Fallback(reason) = dns.state { Some(reason) } else { None },
-                "dns_projection_counters": dns.counters,
-                "would_pass_dns": dns.would_pass.map(|v| v.to_string()),
-                "dns_decisions": decisions.map(|counts| DNS_DECISIONS.into_iter().zip(counts).map(|((name, _), n)| {
-                    (name.to_owned(), n.map_or(Value::Null, |n| Value::String(n.to_string())))
-                }).collect::<serde_json::Map<_, _>>()),
-                "state_changed_at_unix_ms": changed_at.duration_since(SystemTime::UNIX_EPOCH).ok().map(|at| at.as_millis().to_string()),
-            });
-            value["handoffs"] = Value::Array(handoffs);
-            if full {
-                if let Some(bank) = bank {
-                    let mut realms = [(0u32, 0u64); 64];
-                    let count = bank.realm_revocations(&mut realms);
-                    value["dns_realm_revocations"] = json!(&realms[..count]);
-                }
-                value["truncated"] = json!(rows.len() != self.count);
-                value["queues"] = json!(rows);
-            }
-            value
-        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::stats::StatsManager;
+        use serde_json::json;
 
         fn queue() -> QueueObservation {
             QueueObservation {
@@ -905,9 +765,12 @@ pub(crate) mod xdp {
             let budget = MemoryBudget::new(1 << 20);
             let diagnostics = Diagnostics::new(&budget, 1, 1, std::iter::once(queue())).unwrap();
             let stats = StatsManager::new();
-            assert!(stats.xdp_json(true).is_null());
+            assert!(stats.xdp_json(true).is_none());
             stats.install_xdp(Arc::clone(&diagnostics));
-            assert_eq!(stats.xdp_json(false)["state"], "starting");
+            assert_eq!(
+                serde_json::json!(stats.xdp_json(false))["state"],
+                "starting"
+            );
             let first = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
             let second = first + std::time::Duration::from_secs(1);
             let socket = SocketStats {
@@ -921,7 +784,7 @@ pub(crate) mod xdp {
             };
             diagnostics.lifecycle(Lifecycle::Active);
             diagnostics.sample(0, first, Ok(socket), rings);
-            let good = stats.xdp_json(true);
+            let good = serde_json::json!(stats.xdp_json(true));
             assert_eq!(
                 good["queues"][0]["socket"]["rx_dropped"],
                 u64::MAX.to_string()
@@ -929,7 +792,7 @@ pub(crate) mod xdp {
             assert_eq!(good["queues"][0]["namespace_cookie"], u64::MAX.to_string());
             assert_eq!(good["queues"][0]["rings"]["rx"]["consumer"], u32::MAX);
             diagnostics.sample(0, second, Err(io::Error::other("private failure")), rings);
-            let failed = stats.xdp_json(true);
+            let failed = serde_json::json!(stats.xdp_json(true));
             let row = &failed["queues"][0];
             assert_eq!(row["socket_available"], false);
             assert!(row["socket"].is_null());
@@ -938,20 +801,23 @@ pub(crate) mod xdp {
             assert_eq!(row["socket_read_errors"], "1");
             assert_eq!(row["last_success_at_unix_ms"], "1000");
             assert_eq!(row["attempted_at_unix_ms"], "2000");
-            assert_eq!(failed, stats.xdp_json(true));
+            assert_eq!(failed, serde_json::json!(stats.xdp_json(true)));
             assert!(!failed.to_string().contains("private failure"));
             diagnostics.sample(0, second, Ok(socket), rings);
-            let recovered = stats.xdp_json(true);
+            let recovered = serde_json::json!(stats.xdp_json(true));
             assert_eq!(recovered["queues"][0]["socket_available"], true);
             assert!(recovered["queues"][0]["socket_error"].is_null());
             assert_eq!(recovered["queues"][0]["socket_read_errors"], "1");
             assert_eq!(recovered["queues"][0]["sequence"], "3");
             diagnostics.lifecycle(Lifecycle::Closing);
-            assert_eq!(stats.xdp_json(false)["state"], "closing");
+            assert_eq!(serde_json::json!(stats.xdp_json(false))["state"], "closing");
             diagnostics.lifecycle(Lifecycle::FailedRetained);
             diagnostics.lifecycle(Lifecycle::Active);
             diagnostics.lifecycle(Lifecycle::Closed);
-            assert_eq!(stats.xdp_json(false)["state"], "failed_retained");
+            assert_eq!(
+                serde_json::json!(stats.xdp_json(false))["state"],
+                "failed_retained"
+            );
             drop(stats);
             assert!(budget.used() > 0, "the reader still funds the observation");
             drop(diagnostics);
@@ -968,7 +834,7 @@ pub(crate) mod xdp {
                     stats.record_worker_handoff(dest, false, 1 + dest, true);
                     stats.record_worker_handoff(dest, true, 64 - dest, false);
                 }
-                let observation = stats.json(true);
+                let observation = serde_json::json!(crate::stats::XdpWire(stats.clone(), true));
                 let rows = observation["handoffs"].as_array().unwrap();
                 assert_eq!(rows.len(), usize::from(workers.max(2)));
                 assert_eq!(
@@ -1020,7 +886,7 @@ pub(crate) mod xdp {
                 Err(io::Error::from_raw_os_error(libc::EIO)),
                 RingSnapshot::default(),
             );
-            let full = diagnostics.json(true);
+            let full = serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), true));
             assert_eq!(full["queues"][0]["sequence"], u64::MAX.to_string());
             assert_eq!(
                 full["queues"][0]["socket_read_errors"],
@@ -1030,13 +896,31 @@ pub(crate) mod xdp {
             assert_eq!(full["truncated"], true);
             assert_eq!(full["queue_count"], 4096);
             assert!(serde_json::to_vec(&full).unwrap().len() <= 64 * 1024);
-            assert!(diagnostics.json(false).get("queues").is_none());
+            assert!(
+                serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), false))
+                    .get("queues")
+                    .is_none()
+            );
             diagnostics.lifecycle(Lifecycle::Closed);
             diagnostics.lifecycle(Lifecycle::FailedRetained);
-            assert_eq!(diagnostics.json(false)["state"], "closed");
+            assert_eq!(
+                serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), false))["state"],
+                "closed"
+            );
         }
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(feature = "native-api", feature = "clash-api", test)
+))]
+pub(crate) use xdp::wire::XdpWire;
+#[cfg(all(
+    not(target_os = "linux"),
+    any(feature = "native-api", feature = "clash-api", test)
+))]
+pub(crate) type XdpWire = ();
 
 /// Statistics manager that tracks per-outbound metrics.
 #[derive(Debug)]
@@ -1153,18 +1037,18 @@ impl StatsManager {
     }
 
     #[cfg(any(feature = "native-api", feature = "clash-api", test))]
-    pub(crate) fn xdp_json(&self, full: bool) -> serde_json::Value {
+    pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
         #[cfg(target_os = "linux")]
         {
-            let diagnostics = self.xdp.read().clone();
-            diagnostics.map_or(serde_json::Value::Null, |diagnostics| {
-                diagnostics.json(full)
-            })
+            self.xdp
+                .read()
+                .as_ref()
+                .map(|d| XdpWire(Arc::clone(d), full))
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = full;
-            serde_json::Value::Null
+            None
         }
     }
 

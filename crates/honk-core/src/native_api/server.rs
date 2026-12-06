@@ -19,6 +19,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
 use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
+use crate::observe::{CoreEvent, Events};
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -64,7 +65,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                 previous_cpu = cpu;
                 let sample = state.sample.read().clone().expect("sample published above");
                 state.observation.telemetry.sample(&sample).await;
-                state.observation.events.publish("runtime.updated", serde_json::json!({}), None);
+                state.observation.events.emit(CoreEvent::RuntimeUpdated);
             }
         }
     }

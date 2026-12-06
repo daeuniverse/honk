@@ -10,7 +10,37 @@ use super::{
     NativeState, error, full_detail, invalid_query, parse_query,
     types::{ApiError, ErrorCode, RequestId},
 };
-use crate::observe::flows::{Filters, FlowMissing, PageRefusal};
+use crate::observe::flows::{Filters, FlowDetail, FlowMissing, FlowPage, PageRefusal};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+impl From<FlowPage> for Value {
+    fn from(p: FlowPage) -> Self {
+        let userspace = if p.recording { "partial" } else { "none" };
+        json!({"instance_id":p.instance_id,"observed_at":p.observed_at,"dropped_records":p.dropped_records,
+            "coverage":{"userspace_tcp":userspace,"userspace_udp":userspace,"kernel_direct":"none","kernel_block":"none","dns_intercept":userspace,"kernel_bypass":"none"},
+            "flows":p.flows,"next_cursor":p.next_cursor})
+    }
+}
+
+impl From<FlowDetail> for Value {
+    fn from(d: FlowDetail) -> Self {
+        let mut row = json!(d.summary);
+        row["input"] = json!(d.input);
+        row["trace"] = json!({"status":d.summary.trace_status,"missing":d.missing,"steps":d.steps});
+        row
+    }
+}
+
+pub(crate) fn elapsed_us<S: serde::Serializer>(
+    elapsed: &std::time::Duration,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    let us = elapsed.as_micros();
+    (us <= u128::from(super::MAX_SAFE_UINT))
+        .then_some(us as u64)
+        .serialize(s)
+}
 
 pub(super) fn list(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Response, ApiError> {
     let query = parse_query(
@@ -53,9 +83,7 @@ pub(super) fn list(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Res
         .flows
         .page(filters, query.get("cursor").map(String::as_str))
     {
-        Ok(page) => {
-            Ok(Json(super::config::administrative_projection(state, page)?).into_response())
-        }
+        Ok(page) => projected(state, page.into()),
         Err(refusal) => Ok(page_error(refusal, id).into_response()),
     }
 }
@@ -73,7 +101,11 @@ pub(super) fn detail(
         .flows
         .get(flow_id)
         .map_err(|missing| missing_error(missing, id))?;
-    Ok(Json(super::config::administrative_projection(state, flow)?).into_response())
+    projected(state, flow.into())
+}
+
+fn projected(state: &NativeState, value: Value) -> Result<Response, ApiError> {
+    Ok(Json(super::config::administrative_projection(state, value)?).into_response())
 }
 
 fn page_error(refusal: PageRefusal, id: &RequestId) -> ApiError {
@@ -95,20 +127,12 @@ fn page_error(refusal: PageRefusal, id: &RequestId) -> ApiError {
 }
 
 fn missing_error(missing: FlowMissing, id: &RequestId) -> ApiError {
-    match missing {
-        FlowMissing::Expired => error(
-            StatusCode::GONE,
-            ErrorCode::FlowExpired,
-            "Flow retention expired",
-            id,
-        ),
-        FlowMissing::NotFound => error(
-            StatusCode::NOT_FOUND,
-            ErrorCode::ResourceNotFound,
-            "Flow not found",
-            id,
-        ),
-    }
+    use ErrorCode::{FlowExpired, ResourceNotFound};
+    let (status, code, message) = match missing {
+        FlowMissing::Expired => (StatusCode::GONE, FlowExpired, "Flow retention expired"),
+        FlowMissing::NotFound => (StatusCode::NOT_FOUND, ResourceNotFound, "Flow not found"),
+    };
+    error(status, code, message, id)
 }
 
 #[cfg(test)]

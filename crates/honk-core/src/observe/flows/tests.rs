@@ -2,6 +2,16 @@ use super::record::{FlowError, OutboundAttempt, Selection};
 use super::*;
 use crate::native_api::events::EventHub;
 use honk_config::types::DialMode;
+use serde_json::{Value, json};
+
+impl FlowStore {
+    pub(crate) fn test_detail(&self, id: &str) -> Value {
+        self.get(id).unwrap().into()
+    }
+    pub(crate) fn test_page(&self, filters: Filters, cursor: Option<&str>) -> Value {
+        self.page(filters, cursor).unwrap().into()
+    }
+}
 
 mod evidence;
 mod retention;
@@ -79,11 +89,11 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
         None,
     );
     let query = filters("tcp", "active", true, 1);
-    let first = store.page(query.clone(), None).unwrap();
+    let first = store.test_page(query.clone(), None);
     assert_eq!(first["flows"][0]["id"], recent.id());
     let cursor = first["next_cursor"].as_str().unwrap();
     store.set_uid(&old.key, 42);
-    assert_eq!(store.get(old.id()).unwrap()["input"]["uid"], 42);
+    assert_eq!(store.test_detail(old.id())["input"]["uid"], 42);
     old.finish(
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
@@ -95,7 +105,7 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
         crate::observe::vocab::ConnectionMilestone::TransportReady,
         None,
     );
-    let second = store.page(query.clone(), Some(cursor)).unwrap();
+    let second = store.test_page(query.clone(), Some(cursor));
     assert_eq!(second["observed_at"], first["observed_at"]);
     assert_eq!(second["flows"][0]["id"], old.id());
     assert_eq!(second["flows"][0]["state"], "active");
@@ -108,7 +118,7 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
         filters("tcp", "active", true, 2),
     ] {
         assert_eq!(
-            store.page(changed, Some(cursor)).unwrap_err(),
+            store.page(changed, Some(cursor)).err().unwrap(),
             PageRefusal::Mismatch
         );
     }
@@ -116,12 +126,13 @@ fn pinned_pages_survive_mutation_and_bind_all_filters() {
     assert_eq!(
         other_instance
             .page(query.clone(), Some(cursor))
-            .unwrap_err(),
+            .err()
+            .unwrap(),
         PageRefusal::Expired
     );
     store.inner.lock().snapshots[0].created = Instant::now() - SNAPSHOT_TTL;
     assert_eq!(
-        store.page(query, Some(cursor)).unwrap_err(),
+        store.page(query, Some(cursor)).err().unwrap(),
         PageRefusal::Expired
     );
 }

@@ -66,7 +66,7 @@ pub(crate) struct SelectionResult {
     /// A cleared group's selections, read under the same reload lock as the
     /// clear so they match `revision`.
     #[cfg(feature = "native-api")]
-    pub(crate) selection: Option<serde_json::Value>,
+    pub(crate) selection: Option<crate::observe::catalog::RuntimeSelection>,
 }
 
 #[cfg(any(feature = "native-api", feature = "clash-api"))]

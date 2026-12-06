@@ -58,8 +58,15 @@ struct Datapath {
     visibility: &'static str,
     ebpf: Option<EbpfDetail>,
     errors: Vec<SafeError>,
-    #[serde(rename = "x-honk", skip_serializing_if = "serde_json::Map::is_empty")]
-    extension: serde_json::Map<String, Value>,
+    #[serde(rename = "x-honk")]
+    extension: Extension,
+}
+
+#[derive(Serialize)]
+struct Extension {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<Value>,
+    xdp: Option<crate::stats::XdpWire>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the
@@ -239,14 +246,10 @@ pub(super) fn summary(
 
 fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full: bool) -> Datapath {
     let summary = summary(&observation, instance, healthy);
-    let mut extension = serde_json::Map::new();
-    if observation.kind == DatapathKind::PacketUserspace {
+    let routing = (observation.kind == DatapathKind::PacketUserspace).then(|| {
         let routing = RoutingSummary::observed(&observation, instance);
-        extension.insert(
-            "routing".into(),
-            json!({"state": routing.state, "generation_id": routing.generation_id}),
-        );
-    }
+        json!({"state": routing.state, "generation_id": routing.generation_id})
+    });
     Datapath {
         observed_at: timestamp(SystemTime::now()),
         kind: summary.kind,
@@ -294,7 +297,7 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
             }),
         }),
         errors: observation.errors.into_iter().map(safe_error).collect(),
-        extension,
+        extension: Extension { routing, xdp: None },
     }
 }
 
@@ -313,9 +316,7 @@ pub(super) async fn get(
         )
     };
     let mut datapath = detail(observation, &state.instance_id, healthy, full);
-    datapath
-        .extension
-        .insert("xdp".into(), state.stats.xdp_json(full));
+    datapath.extension.xdp = state.stats.xdp_json(full);
     Ok(Json(datapath).into_response())
 }
 
