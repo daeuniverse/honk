@@ -8,13 +8,16 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::RequestRoute;
 use super::records::{self, DnsAnswer, DnsQuestion, MAX_JSON_BYTES};
-use crate::dns::outcome::RequestRoute;
 use crate::native_api::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, secrets::ListenerSecrets,
     timestamp, types::RequestId,
 };
-use crate::observe::dns::history::{DnsRecorder, Entry, MAX_RECORDS};
+use crate::observe::dns::history::{
+    DnsRecorder,
+    management::{Entry, MAX_RECORDS},
+};
 
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 
@@ -101,10 +104,13 @@ fn page(
             status: records::status(&entry.response),
             cached: entry.cached,
             upstream: entry.upstream.as_deref(),
-            route: &entry.route,
+            route: RequestRoute {
+                source: &entry.route,
+                rule: (),
+            },
             elapsed_ms: super::elapsed_ms(entry.elapsed),
         };
-        let charge = crate::json::encoded_len(&meta, usize::MAX)
+        let charge = crate::api::encoded_len(&meta, usize::MAX)
             .map_err(|_| unavailable(id))?
             .saturating_add(size_of::<Row<'_>>() + 16);
         let first = rows.is_empty();
@@ -145,14 +151,14 @@ fn page(
     secrets.mask_value(&mut page);
     // A single record is served whole; see `records::page_row`.
     let limit = if multiple { MAX_JSON_BYTES } else { usize::MAX };
-    let bytes = crate::json::encoded_len(&page, limit).map_err(|_| unavailable(id))?;
+    let bytes = crate::api::encoded_len(&page, limit).map_err(|_| unavailable(id))?;
     let mut body = Vec::with_capacity(bytes);
     serde_json::to_writer(&mut body, &page).map_err(|_| unavailable(id))?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-pub(in crate::native_api) fn capability(history: &DnsRecorder) -> serde_json::Value {
-    serde_json::json!({"available": history.allowed, "min_records": crate::native_api::settings::MIN_RECORDS, "max_records": MAX_RECORDS, "max_page_size": MAX_PAGE_SIZE})
+pub(in crate::native_api) fn capability(api: &super::DnsApi) -> serde_json::Value {
+    serde_json::json!({"available": api.log_allowed, "min_records": crate::native_api::settings::MIN_RECORDS, "max_records": MAX_RECORDS, "max_page_size": MAX_PAGE_SIZE})
 }
 
 #[derive(Default)]
@@ -190,7 +196,7 @@ struct Metadata<'a> {
     status: String,
     cached: bool,
     upstream: Option<&'a str>,
-    route: &'a RequestRoute,
+    route: RequestRoute<'a>,
     elapsed_ms: u64,
 }
 
@@ -225,7 +231,7 @@ pub(super) async fn serve(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     let history = &state.observation.dns.recorder;
-    if !history.allowed {
+    if !state.observation.dns.log_allowed {
         return Err(error(
             StatusCode::NOT_FOUND,
             ErrorCode::CapabilityNotSupported,

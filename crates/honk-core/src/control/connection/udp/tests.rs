@@ -378,7 +378,6 @@ async fn prepare_plan(
             tokio::time::Instant::now() + Duration::from_secs(5),
             generation,
             manager,
-            #[cfg(feature = "native-api")]
             &super::super::observation::ConnectionObservation::default(),
         )
         .await
@@ -469,7 +468,6 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 },
                 ..Default::default()
             });
-            #[cfg(feature = "native-api")]
             let (mut route, _) = handle
                 .prepare_routing(
                     DialMode::Ip,
@@ -478,16 +476,6 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                     Some(&handoff),
                     Some(name.as_str()),
                     false,
-                )
-                .await;
-            #[cfg(not(feature = "native-api"))]
-            let mut route = handle
-                .prepare_routing(
-                    DialMode::Ip,
-                    &info,
-                    false,
-                    Some(&handoff),
-                    Some(name.as_str()),
                 )
                 .await;
             let decision = handle
@@ -941,16 +929,13 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
         test_dns_forwarder(),
     )?;
     let handle = cp.spawn_handle();
-    #[cfg(feature = "native-api")]
     let observation = ConnectionObservation::default();
     let lookup = async |port, incarnation| {
         handle
             .lookup_udp_handoff(
                 &key(port),
                 UdpFlowOwner::new(0, incarnation).unwrap(),
-                #[cfg(feature = "native-api")]
                 &observation,
-                #[cfg(feature = "native-api")]
                 None,
             )
             .await

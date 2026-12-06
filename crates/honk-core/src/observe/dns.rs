@@ -86,13 +86,13 @@ mod tests {
 
     #[test]
     fn rebinding_keeps_each_planes_history_and_flow_demand_independent() {
-        use crate::native_api::observation::NativeObservation;
-        let a = NativeObservation::new(&Config::default());
-        let b = NativeObservation::new(&Config::default());
+        use crate::observe::test_support::observation;
+        let a = observation(&Config::default());
+        let b = observation(&Config::default());
         let service = DnsObserver::default();
-        service.attach(&a.core.dns);
-        a.core.dns.set_recording(true);
-        b.core.dns.set_recording(false);
+        service.attach(&a.dns);
+        a.dns.set_recording(true);
+        b.dns.set_recording(false);
         assert!(service.recording());
         let query = build_dns_query("plane.test", 1);
         let mut response = query.clone();
@@ -110,20 +110,49 @@ mod tests {
             )
         };
         record();
-        assert_eq!(a.core.dns.view().len(), 1);
-        service.attach(&b.core.dns);
-        a.core.dns.set_recording(false);
-        b.core.dns.set_recording(true);
-        a.core.dns.set_recording(true);
-        a.core.dns.set_recording(false);
+        assert_eq!(a.dns.view().len(), 1);
+        service.attach(&b.dns);
+        a.dns.set_recording(false);
+        b.dns.set_limit(1);
+        b.dns.set_recording(true);
+        a.dns.set_recording(true);
+        a.dns.set_recording(false);
         assert!(service.recording());
+        let started = std::time::SystemTime::now();
         record();
-        assert_eq!(b.core.dns.view().len(), 1);
-        assert!(a.core.dns.view().is_empty());
-        b.core.flows.set_recording(true);
-        b.core.dns.set_recording(false);
+        record();
+        {
+            let view = b.dns.view();
+            assert_eq!(view.len(), 1);
+            let row = &view[0];
+            assert_eq!(
+                row.sequence, 2,
+                "the evicted row must not become the new owner’s cursor"
+            );
+            assert!(row.observed_at >= started && row.observed_at <= std::time::SystemTime::now());
+            assert_eq!(
+                (&*row.query, &*row.response),
+                (query.as_slice(), response.as_slice())
+            );
+            assert_eq!(row.question.name, "plane.test.");
+            assert_eq!(row.qtype, 1);
+            assert_eq!(
+                row.ingress,
+                IngressProfile::Udp {
+                    advertised_size: 512
+                }
+            );
+            assert_eq!(row.elapsed, Duration::ZERO);
+            assert_eq!(row.source, None);
+            assert!(!row.cached);
+            assert_eq!(row.upstream, None);
+            assert_eq!(row.route, crate::dns::outcome::RouteSource::Default);
+        }
+        assert!(a.dns.view().is_empty());
+        b.flows.set_recording(true);
+        b.dns.set_recording(false);
         assert!(!service.recording());
         let addr = "127.0.0.1:53".parse().unwrap();
-        assert!(b.core.flows.begin(Network::Udp, addr, addr).is_some());
+        assert!(b.flows.begin(Network::Udp, addr, addr).is_some());
     }
 }

@@ -45,7 +45,7 @@ fn resume(
 async fn pages_freeze_rows_and_bind_instance_and_direct_group_filter() {
     let mut config = fixture();
     config.nodes[1].name = config.nodes[0].name.clone();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let pages = NodePages::default();
     let identity = catalog.snapshot();
     let request = RequestId("request".into());
@@ -100,7 +100,7 @@ async fn pages_freeze_rows_and_bind_instance_and_direct_group_filter() {
 #[tokio::test]
 async fn snapshot_count_and_byte_caps_evict_old_cursors_and_reject_oversized_rows() {
     let mut config = fixture();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let pages = NodePages::default();
     let request = RequestId("request".into());
     let first = body(
@@ -184,7 +184,7 @@ fn projections_keep_duplicate_names_and_nested_member_identity_separate() {
     config.groups[0].nodes.push(config.nodes[1].id);
     config.groups[0].default = Some("child".into());
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let value = group_value(
         &manager,
         manager.group("parent").unwrap(),
@@ -259,7 +259,7 @@ fn native_reads_do_not_rotate_load_balance_wake_urltest_or_train_score() {
         &config.nodes,
         Some(Arc::new(AliveDialerSet::new())),
     );
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let counters = manager.score_reason_snapshot();
     let cache = manager.score_cache_snapshot();
     let accounting = || {
@@ -363,7 +363,7 @@ fn group_health_falls_back_by_member_and_full_measurement_key() {
         });
     }
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let alive = AliveDialerSet::new();
     alive.enable_health_history();
     alive.register_node(node.id, node.name.clone(), Some("127.0.0.1:1".into()));

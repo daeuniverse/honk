@@ -20,13 +20,19 @@ use super::{
     timestamp, types::RequestId,
 };
 use crate::dns::{
-    DiagnosticError, DiagnosticFailure,
     forwarder::{CacheAccess, ResolveOptions},
-    outcome::RequestRoute,
+    outcome::RouteSource,
     planner::UpstreamTag,
     query::IngressProfile,
+    service::name_resolution::diagnostic::{DiagnosticError, DiagnosticFailure},
 };
 use crate::observe::{DnsRecorder, flows::FlowStore};
+
+#[derive(Serialize)]
+struct RequestRoute<'a> {
+    source: &'a RouteSource,
+    rule: (),
+}
 
 mod cache;
 pub(super) mod log;
@@ -49,12 +55,14 @@ fn elapsed_ms(elapsed: Duration) -> u64 {
 pub(crate) struct DnsApi {
     rate: super::security::RequestRate,
     snapshots: tokio::sync::Mutex<VecDeque<cache::Snapshot>>,
+    log_allowed: bool,
     pub(crate) recorder: Arc<DnsRecorder>,
 }
 
 impl DnsApi {
     pub(crate) fn new(instance_id: String, recording: bool, flows: Weak<FlowStore>) -> Self {
         Self {
+            log_allowed: recording,
             recorder: Arc::new(DnsRecorder::new(instance_id, flows, recording)),
             rate: super::security::RequestRate::new(),
             snapshots: tokio::sync::Mutex::new(VecDeque::new()),
@@ -68,10 +76,6 @@ impl DnsApi {
     }
     pub(crate) fn cache_capability(&self) -> Value {
         json!({"available":true,"read":true,"delete_entry":true,"delete_name":true,"flush":true,"entry_kinds":["positive","negative"]})
-    }
-    #[cfg(test)]
-    pub(crate) fn log_page_for_test(&self) -> Response {
-        log::page_for_test(&self.recorder)
     }
 }
 
@@ -242,7 +246,10 @@ pub(super) async fn query(
                 } else {
                     outcome.final_upstream()
                 });
-                row["route"] = json!(outcome.request_route());
+                row["route"] = json!(RequestRoute {
+                    source: &outcome.request_source,
+                    rule: ()
+                });
                 row["status"] = json!(records::status(outcome.rendered()));
                 if full {
                     row["answers"] = json!(
@@ -261,8 +268,8 @@ pub(super) async fn query(
                 row["cache_entry_id"] = Value::Null;
                 row["upstream"] = Value::Null;
                 row["route"] = json!(RequestRoute {
-                    source: result.route,
-                    rule: None
+                    source: &result.route,
+                    rule: (),
                 });
                 row["status"] = json!(match failure {
                     DiagnosticFailure::Timeout => "TIMEOUT",
@@ -364,7 +371,7 @@ pub(super) async fn delete_name(
     empty_body(request, false, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::Name { name, types })
+        .invalidate_cache((name, types).into())
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(
@@ -384,9 +391,7 @@ pub(super) async fn delete_entry(
     empty_body(request, false, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::Id(
-            entry_id.to_owned(),
-        ))
+        .invalidate_cache(entry_id.into())
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(state, &json!({"deleted":result.deleted}), id)

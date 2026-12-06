@@ -132,7 +132,7 @@ impl Fixture {
         let policy = crate::dns::policy::PolicyId::from_config_with_artifacts(
             &config.dns,
             &hosts.fingerprint(),
-            &dns_router.geo_fingerprint(),
+            &dns_router.geo().fingerprint,
         )?;
         let forwarder = Arc::new(
             crate::dns::forwarder::DnsForwarder::new(
@@ -354,7 +354,7 @@ async fn ordinary_shutdown_preserves_live_tcp_until_graceful_completion() -> any
     Ok(())
 }
 
-#[cfg(all(feature = "native-api", feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 #[tokio::test]
 async fn a_socket_without_any_receive_trace_is_untraced() {
     use std::os::fd::{FromRawFd, IntoRawFd};
@@ -374,7 +374,7 @@ async fn a_socket_without_any_receive_trace_is_untraced() {
     );
 }
 
-#[cfg(all(feature = "native-api", feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 #[test]
 fn udp_trace_is_reported_until_a_listener_generation_traces() {
     let degradations = crate::degradations::Degradations::default();

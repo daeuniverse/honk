@@ -17,7 +17,8 @@ mod validation;
 use super::ConfigService;
 use super::coordinator::ConfigCoordinator;
 use crate::configuration::SourceUpdate;
-use crate::control::{ControlCommand, ControlPlane, ReloadBehavior, StartupDowngrades};
+use crate::control::native_tests::source_administration::reload_harness::ReloadBehavior;
+use crate::control::{ControlCommand, ControlPlane, StartupDowngrades};
 use crate::dns::DnsResolver;
 use crate::dns::cache::DnsCache;
 use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
@@ -253,8 +254,11 @@ impl Fixture {
             proxy_registry: control_plane.proxy_registry(),
             runtime_registry: control_plane.runtime_registry(),
         });
-        subscriptions.start(commands.clone());
-        state.observation.providers.attach(subscriptions.handle());
+        let caches = subscriptions.start(commands.clone());
+        state
+            .observation
+            .providers
+            .attach(subscriptions.handle(), caches);
         control_plane.attach_subscriptions(subscriptions.handle());
         let coordinator = service
             .start(

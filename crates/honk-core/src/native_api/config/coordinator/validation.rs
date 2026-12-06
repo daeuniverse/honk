@@ -265,20 +265,25 @@ pub(super) fn restart_diagnostics(
 ) -> Vec<DetailedDiagnostic> {
     use honk_config::diagnostic::{SafeValue, SettingPath, SettingSegment};
 
-    crate::control::restart_required_fields(active, candidate, log_files, startup_downgrades)
-        .into_iter()
-        .map(|field| {
-            let mut diagnostic = DetailedDiagnostic::warning(
-                "restart-required",
-                source.clone(),
-                SettingPath(field.path.split('.').map(SettingSegment::Field).collect()),
-                SafeValue::Empty,
-                field.message,
-            );
-            diagnostic.severity = severity;
-            diagnostic
-        })
-        .collect()
+    crate::control::reload::restart_required_fields(
+        active,
+        candidate,
+        log_files,
+        startup_downgrades,
+    )
+    .into_iter()
+    .map(|field| {
+        let mut diagnostic = DetailedDiagnostic::warning(
+            "restart-required",
+            source.clone(),
+            SettingPath(field.path.split('.').map(SettingSegment::Field).collect()),
+            SafeValue::Empty,
+            field.message,
+        );
+        diagnostic.severity = severity;
+        diagnostic
+    })
+    .collect()
 }
 
 fn is_limit(error: &honk_config::error::DetailedConfigError) -> bool {

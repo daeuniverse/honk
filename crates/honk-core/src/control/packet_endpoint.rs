@@ -267,7 +267,6 @@ impl EndpointAdmission {
         self.snapshot.source
     }
 
-    #[cfg(test)]
     pub(in crate::control) fn new(
         mut snapshot: super::connection::routing::PacketRoutingSnapshot,
         budget: &Arc<MemoryBudget>,
@@ -278,7 +277,6 @@ impl EndpointAdmission {
             + snapshot.mode_state.as_ref().map_or(0, |state| {
                 state.mode.capacity() + state.global_selection().len()
             });
-        #[cfg(feature = "native-api")]
         let bytes = bytes + snapshot.mode.group_id.as_ref().map_or(0, String::capacity);
         snapshot
             .decision
@@ -290,8 +288,8 @@ impl EndpointAdmission {
 
     pub(in crate::control) fn into_snapshot(
         self,
-    ) -> super::connection::routing::PacketRoutingSnapshot {
-        *self.snapshot
+    ) -> Box<super::connection::routing::PacketRoutingSnapshot> {
+        self.snapshot
     }
 }
 
@@ -1800,7 +1798,7 @@ impl EndpointRuntime {
         } else {
             Default::default()
         };
-        #[cfg(all(test, feature = "native-api"))]
+        #[cfg(test)]
         for scope in self.shared.scopes.iter() {
             scope.startup_checkpoint().await;
         }
@@ -1841,7 +1839,6 @@ impl EndpointRuntime {
                 .compare_exchange(STARTING, READY, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            #[cfg(feature = "native-api")]
             if !configured_packet {
                 self.plane.publish_phase(super::EnginePhase::Running);
                 running_published = true;
@@ -1859,7 +1856,6 @@ impl EndpointRuntime {
                 let backend = self.plane.ebpf.read().await;
                 crate::ebpf::record_pname_routing(&router, &**backend, &self.plane.degradations);
                 drop((backend, router));
-                #[cfg(feature = "native-api")]
                 self.plane.publish_phase(super::EnginePhase::Running);
                 running_published = true;
             }
@@ -1991,7 +1987,6 @@ impl EndpointRuntime {
         if let Some(listener) = &dns_listener {
             listener.stop_accepting();
         }
-        #[cfg(feature = "native-api")]
         self.plane.publish_phase(if failure.is_some() {
             super::EnginePhase::Failed
         } else {
@@ -2177,10 +2172,9 @@ impl EndpointRuntime {
         let epoch = pool.initialization_epoch();
         let mut raw_route = None;
         let mut packet_routing = routing.map(EndpointAdmission::into_snapshot);
-        #[cfg(feature = "native-api")]
+        let mut prepared = None;
         let mut packet_observation = None;
         if destination.port() == 53 {
-            #[cfg(feature = "native-api")]
             {
                 let mut observation =
                     super::connection::observation::ConnectionObservation::begin_in(
@@ -2196,8 +2190,7 @@ impl EndpointRuntime {
                 observation.routing_started();
                 packet_observation = Some(observation);
             }
-            #[cfg_attr(not(feature = "native-api"), allow(unused_mut))]
-            let mut snapshot = match packet_routing.take() {
+            let snapshot = match packet_routing.as_deref_mut() {
                 Some(snapshot) => snapshot,
                 None => {
                     let prepare = handle.prepare_packet_routing_snapshot(
@@ -2208,20 +2201,18 @@ impl EndpointRuntime {
                         dscp,
                         packet_source,
                         None,
-                        #[cfg(feature = "native-api")]
                         (
                             packet_observation.as_ref().unwrap().is_recording(),
                             Some(&self.shared.budget),
                         ),
                     );
                     match run_until_auxiliary_pause(auxiliary.as_ref(), prepare).await {
-                        Some(Ok(snapshot)) => snapshot,
+                        Some(Ok(snapshot)) => prepared.insert(snapshot),
                         Some(Err(error)) => {
                             tracing::debug!(%error, "packet DNS policy admission failed");
                             return;
                         }
                         None => {
-                            #[cfg(feature = "native-api")]
                             finish_packet_dns(packet_observation.as_ref().unwrap().flow(), None);
                             return;
                         }
@@ -2232,12 +2223,10 @@ impl EndpointRuntime {
                 .as_ref()
                 .is_some_and(|binding| !binding.is_active())
             {
-                #[cfg(feature = "native-api")]
                 finish_packet_dns(packet_observation.as_ref().unwrap().flow(), None);
                 return;
             }
             if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block) {
-                #[cfg(feature = "native-api")]
                 if let Some(mut observation) = packet_observation.take() {
                     observation.routed(&mut snapshot.decision);
                     observation.finish(
@@ -2250,13 +2239,12 @@ impl EndpointRuntime {
             if !snapshot.decision.must
                 && let Some(validated) = crate::dns::query::validate_exact_dns_query(&bytes)
             {
-                #[cfg(feature = "native-api")]
                 let flow = packet_observation
                     .take()
                     .unwrap()
                     .into_routed_flow(&mut snapshot.decision);
                 // The route is consumed. Its capture credit must not displace the reply or its task.
-                drop(snapshot);
+                drop((packet_routing, prepared));
                 let sender = match source_work
                     .owner()
                     .datagram_sender_for(destination, source_work.clone())
@@ -2269,7 +2257,6 @@ impl EndpointRuntime {
                 };
                 let dns = Arc::clone(&self.plane.dns_controller);
                 let Some(response_memory) = self.shared.budget.reserve(65_536) else {
-                    #[cfg(feature = "native-api")]
                     if let Some(flow) = &flow {
                         flow.finish(
                             crate::observe::vocab::ConnectionState::Failed,
@@ -2282,11 +2269,9 @@ impl EndpointRuntime {
                 if auxiliary.as_ref().is_some_and(|binding| {
                     !binding.is_active() || (admission.is_err() && dns.query_scope(scope).is_none())
                 }) {
-                    #[cfg(feature = "native-api")]
                     finish_packet_dns(flow.as_ref(), None);
                     return;
                 }
-                #[cfg(feature = "native-api")]
                 let observer = flow.as_ref().and_then(|f| {
                     f.observer(handle.diagnostics.read().generation, None, "client_dns")
                 });
@@ -2310,25 +2295,19 @@ impl EndpointRuntime {
                                     DnsUdpReply::Packet(&sender),
                                     audit,
                                 );
-                                #[cfg(feature = "native-api")]
                                 match observer {
                                     Some(observer) => observer.scope(operation).await,
                                     None => operation.await,
                                 }
-                                #[cfg(not(feature = "native-api"))]
-                                operation.await;
                             };
                             let completed =
                                 run_until_auxiliary_pause(auxiliary.as_ref(), operation)
                                     .await
                                     .is_some();
-                            #[cfg(feature = "native-api")]
                             finish_packet_dns(
                                 flow.as_ref(),
                                 completed.then_some("dns_query_completed"),
                             );
-                            #[cfg(not(feature = "native-api"))]
-                            let _ = completed;
                         });
                     }
                     Err(error) => {
@@ -2343,7 +2322,6 @@ impl EndpointRuntime {
                                     let _source_work = source_work;
                                     #[cfg(target_os = "linux")]
                                     let _query = query;
-                                    #[cfg(feature = "native-api")]
                                     let started = Instant::now();
                                     let response = crate::dns::response::build_dns_refused(&bytes);
                                     if let Some(audit) = audit {
@@ -2370,7 +2348,6 @@ impl EndpointRuntime {
                                             );
                                         }
                                     };
-                                    #[cfg(feature = "native-api")]
                                     {
                                         let reply = std::pin::pin!(reply);
                                         let reply = crate::observe::flows::dns::client_scope(
@@ -2397,26 +2374,20 @@ impl EndpointRuntime {
                                             );
                                         }
                                     }
-                                    #[cfg(not(feature = "native-api"))]
-                                    reply.await;
                                 };
                                 let completed = run_until_auxiliary_pause(binding, operation)
                                     .await
                                     .is_some();
-                                #[cfg(feature = "native-api")]
                                 finish_packet_dns(
                                     flow.as_ref(),
                                     completed.then_some("dns_query_refused"),
                                 );
-                                #[cfg(not(feature = "native-api"))]
-                                let _ = completed;
                             });
                         } else {
                             if let Some(audit) = audit {
                                 audit.discard();
                             }
                             self.plane.stats.record_udp_slow_permit_rejected();
-                            #[cfg(feature = "native-api")]
                             if let Some(flow) = &flow {
                                 flow.finish(
                                     crate::observe::vocab::ConnectionState::Failed,
@@ -2443,7 +2414,6 @@ impl EndpointRuntime {
                     RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
                 },
             );
-            packet_routing = Some(snapshot);
         }
         let lineage = packet_source
             .and_then(SourceWork::optional_context)
@@ -2459,9 +2429,14 @@ impl EndpointRuntime {
                 auxiliary.as_ref(),
             ) {
             Ok(_) => {
-                #[cfg(feature = "native-api")]
                 if let Some(mut observation) = packet_observation.take() {
-                    observation.routed(&mut packet_routing.as_mut().unwrap().decision);
+                    observation.routed(
+                        &mut packet_routing
+                            .as_deref_mut()
+                            .or(prepared.as_mut())
+                            .unwrap()
+                            .decision,
+                    );
                     if let Some(flow) = observation.flow() {
                         flow.mark_gap(
                             honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
@@ -2496,15 +2471,22 @@ impl EndpointRuntime {
             &self.plane.stats,
             Some(source_work),
         ) {
-            lease.packet_routing = packet_routing;
+            lease.packet_routing = match prepared {
+                Some(snapshot) => match EndpointAdmission::new(snapshot, &self.shared.budget) {
+                    Ok(admission) => Some(admission.into_snapshot()),
+                    Err(error) => {
+                        tracing::debug!(%error, "packet UDP routing snapshot admission refused");
+                        return;
+                    }
+                },
+                None => packet_routing,
+            };
             lease.packet_dscp = Some(dscp);
-            #[cfg(feature = "native-api")]
             {
                 lease.packet_observation = packet_observation.take();
             }
             self.dispatch_lease(handle, QueuedInitializer { lease, auxiliary });
         } else {
-            #[cfg(feature = "native-api")]
             if auxiliary
                 .as_ref()
                 .is_some_and(|binding| !binding.is_active())
@@ -2521,7 +2503,6 @@ impl EndpointRuntime {
             .as_ref()
             .is_some_and(|binding| !binding.is_active())
         {
-            #[cfg(feature = "native-api")]
             if let Some(observation) = &initializer.lease.packet_observation {
                 finish_packet_dns(observation.flow(), None);
             }
@@ -2540,7 +2521,6 @@ impl EndpointRuntime {
     }
 }
 
-#[cfg(feature = "native-api")]
 fn finish_packet_dns(
     flow: Option<&Arc<crate::observe::flows::FlowGuard>>,
     completed: Option<&'static str>,
@@ -2561,4 +2541,4 @@ mod realm;
 pub(super) mod worker_copy_tests;
 
 #[cfg(test)]
-mod tests;
+pub(in crate::control) mod tests;

@@ -204,7 +204,6 @@ fn evidence_budget_stops_only_evidence_and_disabled_invocations_do_not_leak() {
     let mut backend =
         RealEbpfBackend::load_routing_test_fixture(&object(), DaeParam::default()).unwrap();
     backend.publish_routing_plan(&plan, &[]).unwrap();
-    #[cfg(feature = "native-api")]
     let dictionaries = {
         use crate::observe::flows::kernel::{KernelTraceDictionaries, KernelTraceDictionary};
         let mut config = honk_config::parser::parse_dae_config(&source).unwrap();
@@ -265,7 +264,6 @@ fn evidence_budget_stops_only_evidence_and_disabled_invocations_do_not_leak() {
                     "port {port}, slot {slot}"
                 );
             }
-            #[cfg(feature = "native-api")]
             {
                 use crate::observe::flows::kernel::KernelRouteReference;
                 let addr = |ip: std::net::IpAddr| match ip {
@@ -306,7 +304,7 @@ fn evidence_budget_stops_only_evidence_and_disabled_invocations_do_not_leak() {
                         },
                     )
                     .unwrap_err();
-                assert_eq!(gap, "kernel_trace_dictionary_missing");
+                assert_eq!(gap.as_str(), "kernel_trace_dictionary_missing");
             }
         }
     }

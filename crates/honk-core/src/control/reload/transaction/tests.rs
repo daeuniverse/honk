@@ -107,12 +107,11 @@ fn rebase_treats_changed_headers_as_a_new_subscription() {
     assert!(candidate.nodes.is_empty());
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     use crate::configuration::SourceUpdate;
     use crate::dns::routing::DnsRequestDecision;
-    use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet};
+    use crate::routing::{GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot};
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
     cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
@@ -204,10 +203,13 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Committed { .. },
     ));
-    let live_assets = cp.router.read().await.geo_assets().to_vec();
+    let live_assets = cp.router.read().await.geo().as_ref().to_vec();
     assert_eq!(live_assets[0].sha256, crate::configuration::digest(new));
     let service = crate::dns::DnsService::with_provider(cp.dns_controller.runtime_provider());
-    assert_eq!(service.geo_assets(), live_assets);
+    assert_eq!(
+        service.forwarder().routing_snapshot().geo().as_ref(),
+        live_assets
+    );
     let dns_router = service.forwarder().routing_snapshot();
     assert_eq!(
         dns_router.select_request("new.test", 1),
@@ -232,21 +234,26 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Rejected,
     );
-    assert_eq!(cp.router.read().await.geo_assets(), live_assets);
-    assert_eq!(service.geo_assets(), live_assets);
+    assert_eq!(cp.router.read().await.geo().as_ref(), live_assets);
+    assert_eq!(
+        service.forwarder().routing_snapshot().geo().as_ref(),
+        live_assets
+    );
     let provider = cp.dns_controller.runtime_provider();
     provider.begin_pause();
     provider.finish_pause().await.unwrap();
-    assert_eq!(service.geo_assets(), live_assets);
+    assert_eq!(
+        service.forwarder().routing_snapshot().geo().as_ref(),
+        live_assets
+    );
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn shared_geoip_matchers_follow_reload_ownership() {
     use crate::configuration::SourceUpdate;
     use crate::dns::routing::{DnsResponseDecision, DnsRouter};
     use crate::routing::{
-        BinaryLpmTrie, CompiledPredicate, GeoAssetSnapshot, GeoRequirements, GeoSourceSet,
+        BinaryLpmTrie, CompiledPredicate, GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot,
     };
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
@@ -396,12 +403,11 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
     assert!(!rejects(&dns, "198.51.100.1"));
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn shared_geosite_matchers_follow_reload_ownership() {
     use crate::configuration::SourceUpdate;
     use crate::dns::routing::{DnsResponseDecision, DnsRouter};
-    use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet, GeositeMatcher};
+    use crate::routing::{GeoRequirements, GeoSourceSet, GeositeMatcher, geo::GeoAssetSnapshot};
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
     cp.set_mode_state(Arc::new(parking_lot::RwLock::new(

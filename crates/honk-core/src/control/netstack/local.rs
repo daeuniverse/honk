@@ -891,7 +891,7 @@ impl PacketDriver {
             .as_ref()
             .is_some_and(|owner| owner.turn != LocalTurn::Idle)
     }
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     pub(crate) fn has_submitted_direct(&self) -> bool {
         self.local.as_ref().is_some_and(|owner| {
             owner.bindings.iter().flatten().any(|binding| {
@@ -902,7 +902,7 @@ impl PacketDriver {
             })
         })
     }
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     pub(crate) fn close_local_direct(&mut self) {
         self.local.as_mut().expect("local driver").close_direct();
     }

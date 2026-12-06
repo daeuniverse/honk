@@ -1,17 +1,19 @@
 use super::*;
 use crate::connection_tracker::{ConnectionEntry, NO_UID};
 use crate::control::ControlPlane;
-use crate::native_api::{NativeServer, NativeState};
-use serde_json::Value;
 use std::time::SystemTime;
 
+pub(in crate::control) mod http;
+pub(in crate::control) type HttpSetup =
+    for<'a> fn(
+        &'a mut honk_config::Config,
+        SocketAddr,
+    ) -> futures::future::BoxFuture<'a, (ControlPlane, http::Http)>;
+
 pub(super) struct Meter {
+    http: Option<http::Http>,
     plane: ControlPlane,
     config: honk_config::Config,
-    server: NativeServer,
-    http: reqwest::Client,
-    api: SocketAddr,
-    client: SocketAddr,
     id: uuid::Uuid,
     _state: tempfile::TempDir,
 }
@@ -23,10 +25,9 @@ impl Meter {
         client: SocketAddr,
         dst: SocketAddr,
         generation: u64,
+        http_setup: Option<HttpSetup>,
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = listener.local_addr().unwrap();
         let mut config = honk_config::Config::default();
         config.ensure_builtin_nodes();
         config.global.data_dir = temp.path().display().to_string();
@@ -34,17 +35,15 @@ impl Meter {
         config.global.store_subscribe = false;
         config.global.udp_check_dns = Some(vec![]);
         config.global.tcp_check_url.clear();
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.listen = api.to_string();
-        config.experimental.native_api.allow_anonymous_loopback = true;
-        let mut plane = crate::control::tests::support::control_plane(config.clone());
-        let state = Arc::new(
-            NativeState::new(&mut plane, api, SystemTime::now(), Instant::now())
-                .await
-                .unwrap(),
-        );
-        state.observation.attach_for_test();
-        let server = NativeServer::start(listener, state);
+        let (plane, http) = if let Some(start) = http_setup {
+            let (plane, http) = start(&mut config, client).await;
+            (plane, Some(http))
+        } else {
+            let mut plane = crate::control::tests::support::control_plane(config.clone());
+            crate::observe::test_support::attach(&mut plane).await;
+            plane.connection_tracker().enable_native();
+            (plane, None)
+        };
         let rule_gen = plane.diagnostics_handle().read().generation;
         let id = pool
             .register_ready_tracker(
@@ -84,66 +83,58 @@ impl Meter {
             .unwrap()
             .unwrap();
         Self {
+            http,
             plane,
             config,
-            server,
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
-            api,
-            client,
             id,
             _state: temp,
         }
     }
-    async fn get(&self, path: &str) -> Value {
-        self.http
-            .get(format!("http://{}/api/v1/{path}", self.api))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
-    }
     pub(super) async fn check(&self, live: Option<(u64, u64)>, rule: (u64, u64)) {
-        let bytes = |v: &Value| {
-            (
-                v["upload_bytes"].as_str().unwrap().parse::<u64>().unwrap(),
-                v["download_bytes"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap(),
-            )
-        };
-        let rules = self.get("rules").await;
-        let rows = rules["rules"].as_array().unwrap();
-        assert_eq!(bytes(rows.last().unwrap()), rule);
-        let conns = self
-            .get(&format!("connections?src={}&detail=full", self.client.ip()))
-            .await;
-        let rows = conns["udp"].as_array().unwrap();
+        if let Some(http) = &self.http {
+            http.check(self.id, live, rule).await;
+        }
+        let tracker = self.plane.connection_tracker();
+        let generation = self.plane.diagnostics_handle().read().generation;
+        let slots = self.plane.traffic_router().read().await.route_count() + 1;
+        let rules = tracker
+            .rule_traffic_snapshot(generation, slots, Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(rules.last(), Some(&rule));
         let id = self.id.to_string();
-        assert_eq!(rows.iter().find(|v| v["id"] == id).map(bytes), live);
+        assert_eq!(
+            tracker
+                .snapshot()
+                .into_iter()
+                .find(|row| row.id == id)
+                .map(|row| (row.upload, row.download)),
+            live
+        );
     }
     pub(super) async fn reload(&mut self) {
-        let before = self.get("rules").await;
+        let api_before = match &self.http {
+            Some(http) => Some(http.generation().await),
+            None => None,
+        };
+        let before = self.plane.diagnostics_handle().read().generation;
         self.config.routing.default_outbound = "block".into();
         assert!(
             self.plane
                 .reload_runtime_config(self.config.clone(), Default::default())
                 .await
         );
-        assert_ne!(
-            self.get("rules").await["generation_id"],
-            before["generation_id"]
-        );
+        assert_ne!(self.plane.diagnostics_handle().read().generation, before);
+        if let (Some(http), Some(before)) = (&self.http, api_before) {
+            assert_ne!(http.generation().await, before);
+        }
     }
     pub(super) async fn finish(self, removed: Option<uuid::Uuid>, rule: (u64, u64)) {
         assert_eq!(removed, Some(self.id));
         self.plane.connection_tracker().remove(&self.id);
         self.check(None, rule).await;
-        self.server.shutdown().await;
+        self.plane.connection_tracker().disable_native();
+        if let Some(http) = self.http {
+            http.shutdown.await;
+        }
     }
 }

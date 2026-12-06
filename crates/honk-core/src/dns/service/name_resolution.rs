@@ -70,192 +70,11 @@ impl<T> FamilyResponses<T> {
     }
 }
 
-#[cfg(feature = "native-api")]
-pub(crate) struct PinnedNameResolver {
-    service: DnsService,
-    runtime: Option<crate::dns::runtime::RuntimeLease>,
-    forwarder: Arc<DnsForwarder>,
-    bootstrap: Option<BootstrapResolver>,
-}
-
-#[cfg(feature = "native-api")]
-impl PinnedNameResolver {
-    async fn resolve_pinned_alias(&self, alias: NodeHostAlias) -> anyhow::Result<Vec<IpAddr>> {
-        resolve_alias(
-            &self.forwarder,
-            alias,
-            || self.bootstrap,
-            async |target, upstream| {
-                resolve_claimed(&self.service, &self.forwarder, target, upstream).await
-            },
-        )
-        .await
-    }
-
-    fn select_fallback_families(
-        &self,
-        domain: &str,
-        mut addresses: Vec<IpAddr>,
-    ) -> anyhow::Result<Vec<IpAddr>> {
-        addresses.retain(|ip| match self.forwarder.strategy {
-            DnsStrategy::Ipv4Only => ip.is_ipv4(),
-            DnsStrategy::Ipv6Only => ip.is_ipv6(),
-            _ => true,
-        });
-        if addresses.is_empty() {
-            return Err(NameResolutionError::NoAddresses {
-                domain: domain.to_owned(),
-            }
-            .into());
-        }
-        Ok(addresses)
-    }
-
-    async fn resolve_unclaimed(&self, domain: &str) -> anyhow::Result<Vec<IpAddr>> {
-        let mut responses = FamilyResponses {
-            ipv4_eligible: self.forwarder.strategy != DnsStrategy::Ipv6Only,
-            ipv6_eligible: self.forwarder.strategy != DnsStrategy::Ipv4Only,
-            ipv4: None,
-            ipv6: None,
-        };
-        if responses.ipv4_eligible {
-            responses.ipv4 = Some(self.resolve_family(domain, 1).await);
-        }
-        if responses.ipv6_eligible {
-            responses.ipv6 = Some(self.resolve_family(domain, 28).await);
-        }
-        let responses = responses.fail_on_packet_rejection()?;
-        let answered = responses
-            .ipv4
-            .iter()
-            .chain(&responses.ipv6)
-            .any(Result::is_ok);
-        let mut addresses = Vec::new();
-        for outcome in responses.ipv4.into_iter().chain(responses.ipv6).flatten() {
-            addresses.extend_from_slice(outcome.answer_ips());
-        }
-        if !answered {
-            let addresses = match self.forwarder.node_host_alias(domain)? {
-                Some(alias) => self.resolve_pinned_alias(alias).await?,
-                None => resolve_bootstrap(self.bootstrap, domain).await?,
-            };
-            return self.select_fallback_families(domain, addresses);
-        }
-        Ok(addresses)
-    }
-
-    /// One captured generation owns the lookup through any bootstrap fallback.
-    pub(crate) async fn resolve_node_server(&self, host: &str) -> anyhow::Result<Vec<IpAddr>> {
-        let domain = normalize_domain(host)?;
-        if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        self.resolve_domain(&domain, false).await
-    }
-
-    pub(crate) async fn resolve_physical_server(
-        &self,
-        host: &str,
-        destination_ip: Option<IpAddr>,
-    ) -> anyhow::Result<Option<IpAddr>> {
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            return Ok(Some(ip.to_canonical()));
-        }
-        // Only a hosts alias can give a shared hostname different DNS authority
-        // from its lookup as a destination.
-        if let Some(ip) = destination_ip
-            && !self.forwarder.has_hosts_aliases()
-        {
-            return Ok(Some(ip));
-        }
-        let domain = normalize_domain(host)?;
-        if let Ok(ip) = domain.parse::<IpAddr>() {
-            return Ok(Some(ip.to_canonical()));
-        }
-        if let Some(ip) = destination_ip
-            && !self.forwarder.is_hosts_alias(&domain)
-        {
-            return Ok(Some(ip));
-        }
-        let addresses = self.resolve_domain(&domain, true).await?;
-        Ok(addresses.first().map(IpAddr::to_canonical))
-    }
-
-    async fn resolve_domain(&self, domain: &str, alias_first: bool) -> anyhow::Result<Vec<IpAddr>> {
-        let mut operation = self.service.operation();
-        let claim = || claimed_upstream(&self.forwarder, domain);
-        // Destinations select before admission; a physical alias selects its own target instead.
-        let destination_claim = (!alias_first).then(claim);
-        let lookup = std::pin::pin!(async {
-            if alias_first && let Some(alias) = self.forwarder.node_host_alias(domain)? {
-                let addresses = self.resolve_pinned_alias(alias).await?;
-                return self.select_fallback_families(domain, addresses);
-            }
-            match destination_claim.unwrap_or_else(claim) {
-                Some(upstream) => {
-                    resolve_claimed(&self.service, &self.forwarder, domain, upstream).await
-                }
-                None => self.resolve_unclaimed(domain).await,
-            }
-        });
-        let resolve = std::pin::pin!(operation.run(lookup));
-        match &self.runtime {
-            Some(runtime) => {
-                use honk_outbound::proxy::PacketRejection;
-                use tokio::sync::TryAcquireError;
-                let _permit =
-                    runtime
-                        .runtime()
-                        .try_acquire_query()
-                        .map_err(|error| match error {
-                            TryAcquireError::NoPermits => PacketRejection::Capacity,
-                            TryAcquireError::Closed => PacketRejection::Cancelled,
-                        })?;
-                runtime.run(resolve).await??
-            }
-            None => resolve.await?,
-        }
-    }
-
-    async fn resolve_family(
-        &self,
-        domain: &str,
-        qtype: u16,
-    ) -> anyhow::Result<crate::dns::outcome::DnsOutcome> {
-        let query = build_dns_query(domain, qtype);
-        self.forwarder
-            .resolve_outcome_with_context_and_profile(
-                &query,
-                DnsRequestMeta::EMPTY,
-                IngressProfile::Api,
-            )
-            .await
-            .map_err(Into::into)
-    }
-}
+#[cfg(any(test, feature = "native-api"))]
+#[path = "diagnostic.rs"]
+pub(crate) mod diagnostic;
 
 impl DnsService {
-    #[cfg(feature = "native-api")]
-    pub(crate) fn pin_name_resolution(
-        &self,
-        bootstrap: Option<BootstrapResolver>,
-    ) -> anyhow::Result<PinnedNameResolver> {
-        let runtime = self
-            .provider()
-            .map(|provider| provider.try_acquire())
-            .transpose()?;
-        let forwarder = runtime.as_ref().map_or_else(
-            || self.forwarder(),
-            |runtime| Arc::clone(runtime.runtime().forwarder()),
-        );
-        Ok(PinnedNameResolver {
-            service: self.clone(),
-            runtime,
-            forwarder,
-            bootstrap,
-        })
-    }
-
     pub(crate) async fn resolve_name(&self, domain: &str) -> anyhow::Result<ResolvedAddr> {
         self.resolve_name_with_fallback(domain, |name| async move {
             honk_outbound::bootstrap::resolve(&name)
@@ -573,7 +392,7 @@ async fn resolve_claimed(
     Ok(addresses)
 }
 
-fn normalize_domain(domain: &str) -> anyhow::Result<String> {
+pub(crate) fn normalize_domain(domain: &str) -> anyhow::Result<String> {
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty() {
         return Err(NameResolutionError::EmptyDomain.into());
@@ -652,14 +471,9 @@ fn resolve_family<'a>(
     Box::pin(async move {
         match metadata {
             Some((metadata, _source)) => {
-                #[cfg(feature = "native-api")]
                 let started = std::time::Instant::now();
-                #[cfg(feature = "native-api")]
                 let mut route = crate::dns::outcome::RouteSource::Default;
-                #[cfg(feature = "native-api")]
                 let evidence = _service.observer.recording().then_some(&mut route);
-                #[cfg(not(feature = "native-api"))]
-                let evidence = None;
                 let result = forwarder
                     .resolve_inner(
                         query,
@@ -670,7 +484,6 @@ fn resolve_family<'a>(
                         evidence,
                     )
                     .await;
-                #[cfg(feature = "native-api")]
                 if _service.observer.recording() {
                     let failed;
                     let outcome = match &result {

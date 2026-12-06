@@ -1,7 +1,6 @@
 use super::super::{FetchFailure, direct_stage, failure_code, failure_stage};
 use super::*;
 use crate::download_route::Via;
-#[cfg(feature = "native-api")]
 use crate::subscription::SubscriptionSupervisor;
 
 /// A download that fails names the node and group it went through, so the log
@@ -204,7 +203,6 @@ async fn an_unusable_body_is_a_parse_failure_not_a_download_failure() {
 
 /// A failure the supervisor observes carries the stage and node to the
 /// provider status.
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn the_supervisor_records_where_a_fetch_failed() {
     let (address, _) = server().await;
@@ -223,7 +221,7 @@ async fn the_supervisor_records_where_a_fetch_failed() {
     let handle = supervisor.handle();
     let load = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let load = handle.observation(&sub);
+            let load = crate::subscription::supervisor::ProviderLoad::from((handle.as_ref(), &sub));
             if load.error.is_some() {
                 return load;
             }

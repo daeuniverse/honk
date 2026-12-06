@@ -1339,11 +1339,8 @@ async fn test_connections_snapshot_and_delete() {
         source: "10.0.0.2:12345".parse().unwrap(),
         destination: "142.250.72.14:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
         native_flow_id: None,
-        #[cfg(feature = "native-api")]
         rule_traffic: None,
         rule: "suffix".into(),
         rule_payload: "example.com".into(),
@@ -1364,11 +1361,8 @@ async fn test_connections_snapshot_and_delete() {
         source: "[2001:db8::10]:4321".parse().unwrap(),
         destination: "[2001:db8::20]:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
         native_flow_id: None,
-        #[cfg(feature = "native-api")]
         rule_traffic: None,
         rule: "Match".into(),
         rule_payload: String::new(),
@@ -2070,11 +2064,8 @@ async fn test_connections_ws_stream() {
         source: "10.0.0.3:5555".parse().unwrap(),
         destination: "1.1.1.1:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
         native_flow_id: None,
-        #[cfg(feature = "native-api")]
         rule_traffic: None,
         rule: "Match".into(),
         rule_payload: String::new(),

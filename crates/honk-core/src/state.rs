@@ -301,86 +301,6 @@ impl StateDb {
     }
 }
 
-/// Closed set of single-row (`id = 1, record TEXT`) strict state tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SingletonTable {
-    #[cfg(feature = "native-api")]
-    GeodataSettings,
-    #[cfg(feature = "native-api")]
-    GeodataStatus,
-    SubscriptionSettings,
-}
-
-impl SingletonTable {
-    const fn select_sql(self) -> &'static str {
-        match self {
-            #[cfg(feature = "native-api")]
-            Self::GeodataSettings => "SELECT record FROM geodata_settings WHERE id = 1",
-            #[cfg(feature = "native-api")]
-            Self::GeodataStatus => "SELECT record FROM geodata_status WHERE id = 1",
-            Self::SubscriptionSettings => "SELECT record FROM subscription_settings WHERE id = 1",
-        }
-    }
-
-    #[cfg(feature = "native-api")]
-    const fn upsert_sql(self) -> &'static str {
-        match self {
-            Self::GeodataSettings => {
-                "INSERT INTO geodata_settings (id, record) VALUES (1, ?1) \
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
-            }
-            Self::GeodataStatus => {
-                "INSERT INTO geodata_status (id, record) VALUES (1, ?1) \
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
-            }
-            Self::SubscriptionSettings => {
-                "INSERT INTO subscription_settings (id, record) VALUES (1, ?1) \
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
-            }
-        }
-    }
-
-    #[cfg(feature = "native-api")]
-    const fn delete_sql(self) -> &'static str {
-        match self {
-            Self::GeodataSettings => "DELETE FROM geodata_settings WHERE id = 1",
-            Self::GeodataStatus => "DELETE FROM geodata_status WHERE id = 1",
-            Self::SubscriptionSettings => "DELETE FROM subscription_settings WHERE id = 1",
-        }
-    }
-}
-
-/// Reads the raw JSON text from a singleton table without masking SQL errors.
-pub(crate) fn load_singleton(
-    connection: &Connection,
-    table: SingletonTable,
-) -> rusqlite::Result<Option<String>> {
-    connection
-        .query_row(table.select_sql(), [], |row| row.get(0))
-        .optional()
-}
-
-/// Upserts the single row (`id = 1`) of `table` on a caller-held connection or transaction.
-#[cfg(feature = "native-api")]
-pub(crate) fn save_singleton(
-    connection: &Connection,
-    table: SingletonTable,
-    record: &str,
-) -> rusqlite::Result<()> {
-    connection.execute(table.upsert_sql(), [record])?;
-    Ok(())
-}
-
-/// Deletes the single row (`id = 1`) of `table` on a caller-held connection or transaction.
-#[cfg(feature = "native-api")]
-pub(crate) fn delete_singleton(
-    connection: &Connection,
-    table: SingletonTable,
-) -> rusqlite::Result<()> {
-    connection.execute(table.delete_sql(), [])?;
-    Ok(())
-}
-
 /// Deletes the administrator record, for `honk-core admin reset`; `Ok(false)`
 /// when there was none. Refused while any process has the db open through
 /// `StateDb`, because each holds a shared lock on `state/`.
@@ -539,42 +459,8 @@ pub fn reset_corrupt(data_dir: &Path) -> Result<Option<StateDb>, StateError> {
     StateDb::open(data_dir).map(Some)
 }
 
-/// A `query_only` connection for readers such as `config export`, whether or
-/// not a daemon holds the file open. It sets no pragma that writes and does not
-/// checkpoint when it closes; besides the `-shm` index SQLite may create, the
-/// only write it can cause is rolling back a rollback journal left by a crash.
-/// Only `application_id` and `user_version` are checked, so it can read a file
-/// that fails `quick_check`.
-#[cfg(feature = "native-api")]
-pub(crate) fn open_read_only(data_dir: &Path) -> Result<(File, Connection), StateError> {
-    let directory = state_dir(data_dir, false, private)?;
-    let file = existing(directory.as_ref())?;
-    private(&file, Target::Database)?;
-    let metadata = file.metadata().map_err(|_| StateError::Unavailable)?;
-    drop(file);
-    let path = resolved(directory.as_ref())?.join(DB_FILE);
-    // Read-write without CREATE, so a rollback journal left by a crash can be
-    // rolled back; `query_only` refuses every other write.
-    let connection = open_checked(
-        &path,
-        (metadata.dev(), metadata.ino()),
-        OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
-    run_pragma(&connection, "PRAGMA query_only = ON")?;
-    // Closing as the last connection must not checkpoint and delete the `-wal`.
-    connection
-        .set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )
-        .map_err(sql)?;
-    if pragma(&connection, "application_id")? != APPLICATION_ID
-        || !(1..=SCHEMA_VERSION).contains(&pragma(&connection, "user_version")?)
-    {
-        return Err(StateError::Unsupported);
-    }
-    Ok((directory.into_file(), connection))
-}
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) mod reader;
 
 pub(crate) fn state_directory(
     data_dir: &Path,
@@ -888,4 +774,4 @@ fn is_symlink_refusal(error: &rusqlite::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -19,7 +19,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::types::{TrafficBytes, TrafficConnections, TrafficRates, TrafficSummary};
 use super::{ConnectionTrackingGuard, NativeState, Peer, router, timestamp};
-use crate::observe::{CoreEvent, Events};
+use crate::observe::Events;
 
 pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -34,7 +34,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
             _ = interval.tick() => {
                 state.observation.settings.maintain(&state.observation);
                 reconcile_kernel_trace(&state, &mut trace_failing).await;
-                state.observation.core.flows.maintain();
+                state.observation.core.flows.maintain(std::time::Instant::now());
                 let now = Instant::now();
                 let totals = state.stats.traffic_totals();
                 if let Some(usage) = &state.usage
@@ -55,7 +55,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                 let (mut tcp, mut udp) = (0u64, 0u64);
                 state.tracker.visit(|entry| match entry.network { "tcp" => tcp += 1, "udp" => udp += 1, _ => {} });
                 *state.sample.write() = Some(TrafficSummary {
-                    scope: "visible", observed_by: "userspace", counter_since: Some(timestamp(state.stats.counter_since())), sampled_at: Some(timestamp(SystemTime::now())),
+                    scope: "visible", observed_by: "userspace", counter_since: Some(timestamp(*state.stats.counters.as_ref())), sampled_at: Some(timestamp(SystemTime::now())),
                     connections: TrafficConnections { tcp: Some(tcp), udp: Some(udp), total: Some(tcp + udp) },
                     bytes: TrafficBytes { upload: totals.map(|bytes| bytes.0.to_string()), download: totals.map(|bytes| bytes.1.to_string()) }, rates,
                 });
@@ -65,7 +65,7 @@ pub(super) async fn sample_traffic(state: Arc<NativeState>, mut stop: watch::Rec
                 previous_cpu = cpu;
                 let sample = state.sample.read().clone().expect("sample published above");
                 state.observation.telemetry.sample(&sample).await;
-                state.observation.events.emit(CoreEvent::RuntimeUpdated);
+                state.observation.events.runtime_updated();
             }
         }
     }

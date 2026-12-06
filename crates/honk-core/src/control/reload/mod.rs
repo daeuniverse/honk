@@ -6,7 +6,7 @@ mod dns;
 mod fingerprint;
 mod policy;
 mod subscription;
-mod transaction;
+pub(crate) mod transaction;
 mod warm;
 pub(in crate::control) use warm::WarmTask;
 
@@ -17,8 +17,6 @@ pub(in crate::control) use fingerprint::{
 pub(crate) use policy::{LogFiles, StartupDowngrades, restart_required_fields};
 #[cfg(test)]
 pub(in crate::control) use policy::{RestartField, restart_required_changes};
-#[cfg(feature = "native-api")]
-pub(crate) use transaction::rebase_subscription_nodes;
 
 #[cfg(test)]
 pub(in crate::control) use warm::{
@@ -44,9 +42,7 @@ pub(in crate::control) enum OutboundConstraint {
     #[default]
     Any,
     Group,
-    #[cfg(feature = "native-api")]
     Node(uuid::Uuid),
-    #[cfg(feature = "native-api")]
     Unavailable,
 }
 
@@ -59,7 +55,6 @@ pub(super) struct ResolvedScorePlan {
     pub(super) feedback: Vec<Option<honk_outbound::group::ScoreAttempt>>,
     pub(super) selection_chains: Vec<Vec<String>>,
     pub(super) final_owners: Vec<Vec<String>>,
-    #[cfg(feature = "native-api")]
     pub(super) observation: Option<Arc<honk_outbound::group::observation::SelectionObservation>>,
 }
 
@@ -95,7 +90,6 @@ fn own_score_plan(
         feedback,
         selection_chains,
         final_owners,
-        #[cfg(feature = "native-api")]
         observation: plan.observation,
     }
 }
@@ -142,7 +136,6 @@ pub(super) fn resolve_outbound_plan_for_target(
     if matches!(constraint, OutboundConstraint::Group) {
         return resolve_group_outbound_plan_for_target(group_manager, outbound_name, context);
     }
-    #[cfg(feature = "native-api")]
     if match constraint {
         OutboundConstraint::Unavailable => true,
         OutboundConstraint::Node(id) => !config.nodes.iter().any(|node| node.id == id),
@@ -156,7 +149,6 @@ pub(super) fn resolve_outbound_plan_for_target(
             feedback: Vec::new(),
             selection_chains: Vec::new(),
             final_owners: Vec::new(),
-            #[cfg(feature = "native-api")]
             observation: None,
         };
     }
@@ -171,16 +163,13 @@ pub(super) fn resolve_outbound_plan_for_target(
             feedback: vec![None],
             selection_chains: vec![vec![outbound_name.to_owned()]],
             final_owners: vec![Vec::new()],
-            #[cfg(feature = "native-api")]
             observation: None,
         };
     }
     if let Some(node) = config.nodes.iter().find(|node| match constraint {
         OutboundConstraint::Any => node.name == outbound_name,
         OutboundConstraint::Group => false,
-        #[cfg(feature = "native-api")]
         OutboundConstraint::Node(id) => node.id == id,
-        #[cfg(feature = "native-api")]
         OutboundConstraint::Unavailable => false,
     }) {
         let health_family = if group_manager.is_node_selectable_for_domain(
@@ -221,7 +210,6 @@ pub(super) fn resolve_outbound_plan_for_target(
                 .into_iter()
                 .collect(),
             final_owners: health_family.map(|_| Vec::new()).into_iter().collect(),
-            #[cfg(feature = "native-api")]
             observation: None,
         };
     }
@@ -238,7 +226,6 @@ pub(super) fn resolve_outbound_plan_for_target(
             feedback: vec![None],
             selection_chains: vec![vec![Config::BUILTIN_DIRECT_NODE.to_owned()]],
             final_owners: vec![Vec::new()],
-            #[cfg(feature = "native-api")]
             observation: None,
         };
     }

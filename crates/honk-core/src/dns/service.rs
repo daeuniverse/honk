@@ -10,13 +10,7 @@ use super::query::{DnsRequestMeta, IngressProfile};
 use super::runtime::{DnsServiceProvider, RuntimeLease};
 
 mod cache_control;
-#[cfg(feature = "native-api")]
-mod diagnostic;
-mod name_resolution;
-#[cfg(feature = "native-api")]
-pub(crate) use diagnostic::{DiagnosticError, DiagnosticFailure};
-#[cfg(feature = "native-api")]
-pub(crate) use name_resolution::PinnedNameResolver;
+pub(crate) mod name_resolution;
 
 #[derive(Clone)]
 pub struct DnsService {
@@ -203,11 +197,6 @@ impl DnsService {
             DnsServiceBackend::Runtime(provider) => Arc::clone(provider.current().forwarder()),
             DnsServiceBackend::Standalone(forwarder) => Arc::clone(forwarder),
         }
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn geo_assets(&self) -> Vec<crate::routing::GeoAssetSnapshot> {
-        self.forwarder().routing_snapshot().geo_assets().to_vec()
     }
 
     fn operation(&self) -> OperationToken {

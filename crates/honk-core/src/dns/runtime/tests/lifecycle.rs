@@ -94,7 +94,6 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
     let (old, _) = wire_runtime(1, address, DnsProtocol::Tcp, Arc::clone(&cache));
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&old)));
     let service = DnsService::with_provider(Arc::clone(&provider));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let lease = provider.try_acquire().unwrap();
     let release = Arc::new(Notify::new());
@@ -154,7 +153,6 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
             .await
             .is_err()
     );
-    #[cfg(feature = "native-api")]
     assert!(matches!(
         service
             .diagnostic(
@@ -164,7 +162,7 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
                 tokio::time::Instant::now() + Duration::from_secs(1)
             )
             .await,
-        Err(crate::dns::service::DiagnosticError::Unavailable)
+        Err(crate::dns::service::name_resolution::diagnostic::DiagnosticError::Unavailable)
     ));
     release.notify_one();
     query.await.unwrap();
@@ -183,7 +181,6 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
 async fn pause_cancels_bootstrap_fallback_under_the_original_query_lease() {
     let (current, _) = runtime(1, 0);
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
     let entered = Arc::new(Notify::new());
@@ -264,7 +261,6 @@ async fn paused_and_stopped_dns_refuse_literal_and_bootstrap_aliases() {
     for stopped in [false, true] {
         let (_file, current) = node_host_runtime(1);
         let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-        #[cfg(feature = "native-api")]
         provider.enable_lifecycle();
         let service = DnsService::with_provider(Arc::clone(&provider));
         honk_outbound::bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
@@ -314,7 +310,6 @@ async fn paused_and_stopped_dns_refuse_literal_and_bootstrap_aliases() {
     honk_outbound::bootstrap::set_global(None);
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn pinned_probe_fallback_ends_when_its_dns_lease_is_cancelled() {
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -414,7 +409,6 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
     });
     let (_file, current) = node_host_runtime(1);
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
     honk_outbound::bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
@@ -462,7 +456,6 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
 async fn paused_dns_fails_claimed_node_hosts_and_reload_releases_them() {
     let (_file, current) = node_host_runtime(1);
     let provider = Arc::new(DnsServiceProvider::new(current));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
     let hook = crate::dns::node_host::resolver(&service);
@@ -555,7 +548,6 @@ async fn cleanup_task_failure_does_not_acknowledge_pause() {
     assert!(provider.try_acquire().is_err());
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn pause_joins_started_blocking_lookup_work_after_waiter_cancellation() {
     let (current, _) = runtime(1, 0);

@@ -30,13 +30,15 @@ pub(crate) struct Catalog {
     identity: RwLock<Arc<CatalogIdentity>>,
 }
 
-impl Catalog {
-    pub(crate) fn new(config: &Config) -> Self {
+impl From<&Config> for Catalog {
+    fn from(config: &Config) -> Self {
         Self {
             identity: RwLock::new(Self::prepare_identity(config, None)),
         }
     }
+}
 
+impl Catalog {
     #[cfg(test)]
     pub(crate) fn install(&self, config: &Config) {
         self.install_prepared(self.prepare(config));
@@ -86,14 +88,7 @@ pub(crate) fn check_url(group: &Group) -> Option<String> {
         .map(|target| probed_url(&target))
 }
 
-/// A single check URL in the form GET reports and PATCH writes.
-pub(crate) fn normalized_check_url(value: &str) -> Option<String> {
-    honk_config::check::decode_http_check_target(value, false)
-        .ok()
-        .map(|target| probed_url(&target))
-}
-
-fn probed_url(target: &honk_config::check::HttpCheckTarget) -> String {
+pub(crate) fn probed_url(target: &honk_config::check::HttpCheckTarget) -> String {
     format!(
         "{}://{}{}",
         if target.is_https() { "https" } else { "http" },
@@ -117,11 +112,7 @@ pub(crate) fn interrupt_connections(group: &Group) -> Option<bool> {
         .then_some(group.interrupt_connections)
 }
 
-pub(crate) fn revision_for(config: &Config) -> String {
-    config_revision(config, &GroupManager::effective_groups(&config.groups))
-}
-
-fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
+pub(crate) fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
     let nodes: HashMap<_, _> = config.nodes.iter().map(|node| (node.id, node)).collect();
     let mut ordered: Vec<_> = groups.values().collect();
     ordered.sort_unstable_by(|a, b| a.name.cmp(&b.name));

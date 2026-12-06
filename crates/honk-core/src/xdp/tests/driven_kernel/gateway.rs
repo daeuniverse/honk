@@ -319,9 +319,7 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
             request_id: 8,
             config: Box::new(next),
             diagnostics: Vec::new(),
-            #[cfg(feature = "native-api")]
             sources: None,
-            #[cfg(feature = "native-api")]
             expected_group_revision: None,
             result: send,
         }).await?;
@@ -722,9 +720,7 @@ async fn kernel_gateway_auxiliary_mixed_rollback() -> anyhow::Result<()> {
             request_id: 9,
             config: Box::new(next),
             diagnostics: Vec::new(),
-            #[cfg(feature = "native-api")]
             sources: None,
-            #[cfg(feature = "native-api")]
             expected_group_revision: None,
             result,
         })

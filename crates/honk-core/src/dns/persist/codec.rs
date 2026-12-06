@@ -141,12 +141,10 @@ pub(super) fn encode(key: &CacheKey, response: &[u8], expire_at_unix: u64) -> En
     EncodedEntry { suffix, bytes }
 }
 
-#[cfg(any(feature = "native-api", test))]
 pub(super) fn key_suffix(key: &CacheKey) -> String {
     crate::configuration::digest(&encode_key(key))
 }
 
-#[cfg(any(feature = "native-api", test))]
 pub(super) fn question_matches(bytes: &[u8], name: &str, types: &[u16]) -> bool {
     fn query_wire(bytes: &[u8]) -> Result<&[u8], DecodeError> {
         let mut reader = Reader::new(bytes);

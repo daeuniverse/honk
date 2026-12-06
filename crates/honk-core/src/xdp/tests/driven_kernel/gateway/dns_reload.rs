@@ -239,9 +239,7 @@ async fn begin_reload(
             request_id,
             config: Box::new(config),
             diagnostics: Vec::new(),
-            #[cfg(feature = "native-api")]
             sources: None,
-            #[cfg(feature = "native-api")]
             expected_group_revision: None,
             result,
         })
@@ -668,7 +666,7 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
                 assert_eq!(outcome, ReloadOutcome::CommittedDegraded { generation });
                 assert_eq!(bank.epoch(lan)?, 0);
                 assert_eq!(
-                    serde_json::json!(crate::stats::XdpWire(
+                    serde_json::json!(crate::stats::read::XdpWire(
                         fixture.runtime.diagnostics.clone(),
                         false
                     ))["dns_projection_reason"],
@@ -743,7 +741,7 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
             "startup replaced working static links"
         );
         assert_eq!(
-            serde_json::json!(crate::stats::XdpWire(
+            serde_json::json!(crate::stats::read::XdpWire(
                 fixture.runtime.diagnostics.clone(),
                 false
             ))["dns_projection_reason"],
@@ -760,7 +758,7 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         assert_ne!(reloaded.programs, early.programs);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
         assert_eq!(
-            serde_json::json!(crate::stats::XdpWire(
+            serde_json::json!(crate::stats::read::XdpWire(
                 fixture.runtime.diagnostics.clone(),
                 false
             ))["dns_projection_reason"],

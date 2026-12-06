@@ -204,7 +204,6 @@ pub(super) struct WorkerDirect {
     pub(super) close: Option<Arc<CloseSignal>>,
     pub(super) score: Option<ScoreReporter>,
     pub(super) observation: ConnectionObservation,
-    #[cfg(feature = "native-api")]
     pub(super) relay_observer: Option<honk_outbound::runtime::flow_observation::FlowObserver>,
     pub(super) stats: Arc<StatsManager>,
     pub(super) outbound: (String, OutboundKind),
@@ -295,7 +294,6 @@ impl WorkerDirect {
         if matches!(completion, RelayCompletion::LocalError(_)) {
             retirement.abort();
         }
-        #[cfg(feature = "native-api")]
         let terminal = completion.terminal();
         let relay_succeeded = !closing && matches!(completion, RelayCompletion::Relayed(Ok(_)));
         let outcome = match completion {
@@ -326,7 +324,6 @@ impl WorkerDirect {
                 None,
             )
             .await;
-        #[cfg(feature = "native-api")]
         {
             let (state, reason) = if retired {
                 terminal
@@ -382,7 +379,6 @@ impl WorkerDirect {
             target_domain: None,
         };
         let relay = self.flow.relay(proxy, client, destination, progress);
-        #[cfg(feature = "native-api")]
         let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
         RelayCompletion::Relayed(relay.await)
     }
@@ -410,7 +406,6 @@ impl WorkerDirect {
         progress.on_transfer = super::accepted_transfer(score, &self.observation);
         let flow = &mut self.flow;
         let endpoints = self.endpoints;
-        #[cfg(feature = "native-api")]
         let observer = self.relay_observer.as_ref();
         let copy = async move {
             let mut accounting = None;
@@ -422,7 +417,6 @@ impl WorkerDirect {
             };
             let relay =
                 flow.relay_worker_remote(Box::new(socket), endpoints, progress, close, remote);
-            #[cfg(feature = "native-api")]
             let relay = input::observe_relay(observer, relay);
             match std::panic::AssertUnwindSafe(relay).catch_unwind().await {
                 Ok(completion) => completion,
@@ -470,7 +464,6 @@ impl WorkerDirect {
                 score.transfer_at(1, 0, at);
             }
             upload -= 1;
-            #[cfg(feature = "native-api")]
             if let Some(flow) = self.observation.flow() {
                 flow.accepted_send();
             }
@@ -593,7 +586,6 @@ mod tests {
                         crate::observe::vocab::Network::Tcp,
                         endpoints.0,
                         endpoints.1, None),
-                    #[cfg(feature = "native-api")]
                     relay_observer: None,
                     stats: Arc::new(StatsManager::new()),
                     outbound: ("direct".into(), OutboundKind::Builtin),

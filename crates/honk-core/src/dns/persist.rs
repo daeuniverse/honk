@@ -102,7 +102,6 @@ enum Command {
         epoch: u64,
         ack: oneshot::Sender<Result<(), PersistControlError>>,
     },
-    #[cfg(any(feature = "native-api", test))]
     Invalidate {
         epoch: u64,
         selection: PersistInvalidation,
@@ -133,13 +132,8 @@ pub enum PersistControlError {
 
 pub(crate) enum PersistInvalidation {
     All,
-    #[cfg(any(feature = "native-api", test))]
     Keys(Vec<CacheKey>),
-    #[cfg(any(feature = "native-api", test))]
-    Name {
-        name: String,
-        types: Vec<u16>,
-    },
+    Name { name: String, types: Vec<u16> },
 }
 
 pub(crate) struct ReservedInvalidation<'a> {
@@ -166,7 +160,6 @@ impl ReservedInvalidation<'_> {
         let (ack, receive) = oneshot::channel();
         let command = match selection {
             PersistInvalidation::All => Command::Flush { epoch, ack },
-            #[cfg(any(feature = "native-api", test))]
             selection => Command::Invalidate {
                 epoch,
                 selection,

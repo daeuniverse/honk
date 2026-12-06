@@ -185,12 +185,7 @@ impl ControlPlane {
         );
         let outbound_runtime = runtime_registry.read().clone();
         dns_upstream_pool.set_runtime_generation(Arc::clone(&outbound_runtime))?;
-        install_url_member_resolver(
-            &alive_set,
-            group_manager.clone(),
-            #[cfg(feature = "native-api")]
-            None,
-        );
+        install_url_member_resolver(&alive_set, group_manager.clone(), None);
 
         let (dns_audit, dns_audit_worker) = crate::audit::DnsAuditWorker::start(&config.global)?;
         let pinned_router = Arc::new(router.clone());
@@ -207,8 +202,6 @@ impl ControlPlane {
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
         let diagnostics = crate::config_diagnostics::ActiveDiagnostics::default();
         let connection_tracker = host.tracker();
-        #[cfg(feature = "native-api")]
-        connection_tracker.reset_rule_traffic(diagnostics.generation, router.route_count() + 1);
         let router_arc = Arc::new(RwLock::new(router));
         let interrupt_groups = config.groups.clone();
         #[cfg(target_os = "linux")]
@@ -352,14 +345,10 @@ impl ControlPlane {
             #[cfg(feature = "legacy-tc")]
             pending_udp_verdicts: None,
             datapath_healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            #[cfg(feature = "native-api")]
             phase: None,
-            #[cfg(feature = "native-api")]
             configuration: None,
             native: None,
-            #[cfg(feature = "native-api")]
             native_owner: None,
-            #[cfg(feature = "native-api")]
             subscriptions: None,
             shutdown_requested: Arc::new(super::ShutdownIntent::default()),
             #[cfg(feature = "clash-api")]
@@ -383,7 +372,6 @@ impl ControlPlane {
             &control_plane.connection_tracker,
             &control_plane.diagnostics,
             0,
-            #[cfg(feature = "native-api")]
             None,
         );
         install_selector_warm_callback(
@@ -519,64 +507,15 @@ impl ControlPlane {
             },
         )));
     }
-
-    /// Makes the engine record into `native`; runs before the engine serves traffic.
-    #[cfg(feature = "native-api")]
-    pub(crate) async fn attach_observation(
-        &mut self,
-        native: Arc<crate::observe::Observation>,
-        owner: Arc<dyn crate::observe::Owner>,
-    ) {
-        self.alive_set.enable_health_history();
-        install_url_member_resolver(
-            &self.alive_set,
-            self.group_manager.clone(),
-            Some(Arc::clone(&native)),
-        );
-        let config = Arc::clone(&*self.config.read().await);
-        let provider = self.dns_controller.runtime_provider();
-        let dictionary = crate::observe::flows::kernel::KernelTraceDictionary::prepare(
-            &native.instance_id,
-            provider.current_generation().get(),
-            &*self.router.read().await,
-            &config,
-            &self.active_routing_plan.read().plan,
-        );
-        if let Some(dictionary) = dictionary
-            && let Ok(tc) = self.ebpf.write().await.tc_mut()
-        {
-            tc.bind_kernel_trace_dictionary(dictionary);
-        }
-        provider
-            .current()
-            .bind_flow_catalog(native.catalog.snapshot());
-        provider.enable_lifecycle();
-        self.dns_controller
-            .dns_service()
-            .observer
-            .attach(&native.dns);
-        install_interrupt_callback(
-            &self.group_manager.read(),
-            &config.groups,
-            &self.connection_tracker,
-            &self.diagnostics,
-            self.diagnostics.read().generation,
-            Some(&native),
-        );
-        self.configuration = Some(Arc::clone(&native.sources));
-        self.native = Some(native);
-        self.native_owner = Some(owner);
-    }
 }
 
-fn install_url_member_resolver(
+pub(super) fn install_url_member_resolver(
     alive_set: &crate::outbound::AliveDialerSet,
     group_manager: SharedGroupManager,
-    #[cfg(feature = "native-api")] native: Option<Arc<crate::observe::Observation>>,
+    native: Option<Arc<crate::observe::Observation>>,
 ) {
     alive_set.set_url_member_resolver(Some(Arc::new(move |group: &str| {
         let manager = group_manager.read();
-        #[cfg(feature = "native-api")]
         if let Some(native) = &native {
             let identity = native.catalog.snapshot();
             let group_id = identity

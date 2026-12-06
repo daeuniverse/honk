@@ -14,15 +14,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod simulation;
+use simulation::TraceError;
+
 use crate::{
     observe::{
         rules::{RuleEvaluation, rule_evaluation, rule_id},
         timestamp,
     },
-    routing::{
-        PredicateInput, Router,
-        native::{self, TraceError},
-    },
+    routing::{PredicateInput, Router},
 };
 
 use super::{
@@ -413,7 +413,7 @@ fn evaluate(
 }
 
 fn check_deadline(deadline: Instant, id: &RequestId) -> Result<(), ApiError> {
-    native::check_deadline(deadline).map_err(|_| unavailable(id))
+    simulation::check_deadline(deadline).map_err(|_| unavailable(id))
 }
 fn invalid(id: &RequestId) -> ApiError {
     error(

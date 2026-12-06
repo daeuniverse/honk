@@ -510,9 +510,7 @@ impl Owner {
             request_id: 1,
             config: Box::new(config.clone()),
             diagnostics: Vec::new(),
-            #[cfg(feature = "native-api")]
             sources: None,
-            #[cfg(feature = "native-api")]
             expected_group_revision: None,
             result,
         };

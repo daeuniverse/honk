@@ -103,7 +103,8 @@ fn old_witness_keeps_accepted_generation_across_fences_and_failed_publication() 
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
     assert_eq!(
@@ -119,7 +120,8 @@ fn old_witness_keeps_accepted_generation_across_fences_and_failed_publication() 
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
 }
@@ -152,7 +154,7 @@ fn witness_preserves_mark_operation_and_rejects_invalid_encodings() {
             },
         );
         if kind > ROUTING_MARK_SET || (kind == ROUTING_MARK_KEEP && mark != 0) {
-            assert_eq!(result.unwrap_err(), "kernel_trace_input_mismatch");
+            assert_eq!(result.unwrap_err().as_str(), "kernel_trace_input_mismatch");
         } else {
             let capture = result.unwrap();
             assert_eq!((capture.mark_kind, capture.mark), (kind, mark));
@@ -208,7 +210,8 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_identity_mismatch"
     );
     assert_eq!(
@@ -224,7 +227,8 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_action_mismatch"
     );
     backend.route_witnesses.get_mut(&id).unwrap().output.flags |= ROUTE_TRACE_AMBIGUOUS;
@@ -242,7 +246,10 @@ fn exact_token_witness_rejects_rebound_handoff_and_preserves_tcp_ambiguity() {
         )
         .unwrap();
     assert!(result.ambiguous);
-    assert_eq!(result.gap, Some("kernel_tcp_history_ambiguous"));
+    assert_eq!(
+        result.gap.map(|gap| gap.as_str()),
+        Some("kernel_tcp_history_ambiguous")
+    );
 }
 
 #[test]
@@ -266,7 +273,8 @@ fn witness_and_dictionary_pressure_never_relabel_or_reuse_evicted_identity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_sidecar_missing"
     );
     let (_, retained_id, retained_generation) = captured(&mut backend, 0);
@@ -290,7 +298,8 @@ fn witness_and_dictionary_pressure_never_relabel_or_reuse_evicted_identity() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_dictionary_missing"
     );
     let mut store = KernelTraceDictionaries::default();
@@ -352,7 +361,8 @@ fn dns_rewrite_is_validated_without_replacing_original_output() {
                     must: None
                 }
             )
-            .unwrap_err(),
+            .unwrap_err()
+            .as_str(),
         "kernel_trace_action_mismatch"
     );
 }
@@ -419,7 +429,10 @@ fn oversized_dictionary_reports_only_executed_evidence_loss() {
     witness.output.outcomes.fill(0x0a0a_0a0a);
     let late = dictionary.decode(&witness, 0);
     assert!(late.truncated);
-    assert_eq!(late.gap, Some("kernel_trace_truncated"));
+    assert_eq!(
+        late.gap.map(|gap| gap.as_str()),
+        Some("kernel_trace_truncated")
+    );
     assert_eq!(late.rule_id.as_deref(), Some("instance:17:rule:64"));
     assert_eq!(late.outbound.as_deref(), Some("direct"));
     assert!(late.rules.iter().all(|rule| {
@@ -433,11 +446,11 @@ fn oversized_dictionary_reports_only_executed_evidence_loss() {
 
 #[test]
 fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
-    use crate::native_api::events::EventHub;
     use crate::observe::flows::{
         FlowStore,
         record::{EvaluationInput, StepData},
     };
+    use crate::observe::test_support::EventCounts;
     use std::sync::Arc;
 
     let name = format!("{}\u{1f600}", "x".repeat(503));
@@ -467,7 +480,7 @@ fn cached_unicode_source_truncation_remains_a_visible_flow_gap() {
     assert_eq!(capture.gap, None);
     let store = Arc::new(FlowStore::new(
         "instance".into(),
-        Arc::new(EventHub::new("instance".into())),
+        Arc::new(EventCounts::default()),
     ));
     let flow = store
         .begin(

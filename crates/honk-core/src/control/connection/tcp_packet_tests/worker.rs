@@ -142,7 +142,6 @@ impl WorkerWire {
 enum WorkerRoute<'a> {
     Direct,
     Chain(&'a Socks5Relay, &'a Socks5Relay),
-    #[cfg(feature = "native-api")]
     DirectRefused,
 }
 
@@ -161,7 +160,6 @@ async fn local_worker_direct_leaf_relays_through_both_socks5_exits() -> anyhow::
     .await?
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn local_worker_refused_direct_relays_the_original_socket() -> anyhow::Result<()> {
     tokio::time::timeout(
@@ -192,7 +190,6 @@ async fn plain_tun_stock_direct_attaches_and_joins() -> anyhow::Result<()> {
     tokio::time::timeout(RELAY_WAIT, worker_route(WorkerRoute::Direct, true, b"")).await?
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn plain_tun_refusal_relays_once_with_one_first_reply() -> anyhow::Result<()> {
     tokio::time::timeout(
@@ -228,23 +225,20 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         });
         config.nodes.extend([front_node, land_node]);
     }
-    #[cfg(feature = "native-api")]
     {
         config.experimental.native_api.enabled = true;
         config.experimental.native_api.allow_anonymous_loopback = true;
         config.experimental.native_api.record_flows = true;
     }
     let plane = plane(config)?;
-    #[cfg(feature = "native-api")]
     let (plane, native) = {
         let mut plane = plane;
-        let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
-        native.attach_for_test();
+        let native = crate::observe::test_support::attach(&mut plane).await;
+        native.flows.set_recording(true);
         (plane, native)
     };
     let handle = plane.spawn_handle();
     handle.connection_tracker.enable();
-    #[cfg(feature = "native-api")]
     handle.connection_tracker.enable_native();
     let plan = crate::control::reload::resolve_group_outbound_plan_for_target(
         &handle.group_manager.read(),
@@ -272,7 +266,6 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         .client
         .tcp_connect(Instant::now(), destination)
         .map_err(|error| anyhow::anyhow!("packet client connect: {error:?}"))?;
-    #[cfg(feature = "native-api")]
     if matches!(route, WorkerRoute::DirectRefused) {
         if plain {
             wire.driver.refuse_tun_direct_for_test();
@@ -344,7 +337,6 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         futures::poll!(std::pin::pin!(application.accept())).is_pending(),
         "redialed the upstream"
     );
-    #[cfg(feature = "native-api")]
     let flow_id = {
         let mut id = None;
         handle
@@ -355,9 +347,8 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
     wire.endpoints.close();
     wire.driving(owner.run()).await??;
     assert!(handle.connection_tracker.snapshot().is_empty());
-    #[cfg(feature = "native-api")]
     {
-        let detail = native.core.flows.test_detail(&flow_id);
+        let detail = native.flows.test_detail(&flow_id);
         assert_eq!(
             detail["trace"]["steps"]
                 .as_array()
@@ -371,7 +362,6 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         );
     }
     drop((wire, handle));
-    #[cfg(feature = "native-api")]
     drop(native);
     assert_eq!(budget.used(), 0);
     Ok(())

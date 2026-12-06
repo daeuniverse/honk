@@ -34,7 +34,6 @@ pub(super) struct RoutingGeneration {
     _mac: RoutingLpm,
     descriptor: RoutingDescriptor,
     pub(super) trace_policy: u32,
-    #[cfg(feature = "native-api")]
     pub(super) fingerprint: [u8; 32],
     _btf: OwnedFd,
     program: OwnedFd,
@@ -657,7 +656,6 @@ impl RealEbpfBackend {
             _mac: maps.mac,
             descriptor,
             trace_policy,
-            #[cfg(feature = "native-api")]
             fingerprint: plan.fingerprint,
             _btf: btf,
             program,
@@ -718,12 +716,7 @@ impl RealEbpfBackend {
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
         let bindings = bindings::InterfaceBindings::preload(&mut bpf, programs)?;
         let routing_test_targets = prepare_test_target(&mut bpf)?;
-        let (programs, maps) = programs::ProgramLoader::new(
-            bpf,
-            retained_maps,
-            #[cfg(feature = "native-api")]
-            false,
-        )?;
+        let (programs, maps) = programs::ProgramLoader::new(bpf, retained_maps, false)?;
         Ok(Self {
             maps: Some(maps),
             programs: Some(programs),
@@ -754,7 +747,6 @@ impl RealEbpfBackend {
             routing_generation_counter: 0,
             routing_generation_sequence: AyaArray::create(1, 0)?,
             next_trace_policy: 0,
-            #[cfg(feature = "native-api")]
             trace_dictionaries: Default::default(),
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),

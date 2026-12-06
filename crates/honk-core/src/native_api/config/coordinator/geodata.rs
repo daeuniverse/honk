@@ -1,12 +1,13 @@
 use super::validation::unchanged;
 use super::*;
-use crate::configuration::{DependencyReader, DependencySnapshot, digest};
+use crate::configuration::{DependencySnapshot, digest};
 use crate::download_route::Outbounds;
+use crate::management::sources::DependencyReader;
 use crate::native_api::config_write::{SourceFile, StagedFile};
 use crate::native_api::geodata::{self, GeoUpdatePlan};
 use crate::native_api::operations::OperationResult;
 use crate::native_api::store::Pin;
-use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet};
+use crate::routing::{GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot};
 
 #[derive(Clone, Copy, serde::Serialize)]
 struct AssetWrite {

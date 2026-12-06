@@ -48,13 +48,7 @@ fn canonical_route_marks_reach_the_legacy_socket_boundary_losslessly() {
         config.default_outbound = "direct".into();
         config.default_mark = mark;
         let router = crate::routing::Router::from_config(&config).unwrap();
-        let mut decision = RoutingDecision::from_router(
-            &router,
-            &input,
-            None,
-            #[cfg(feature = "native-api")]
-            None,
-        );
+        let mut decision = RoutingDecision::from_router(&router, &input, None, None);
         decision.apply_final_outbound(None);
         assert_eq!(decision.mark, mark);
         if mark == Some(0) {
@@ -198,13 +192,7 @@ fn packet_process_facts_preserve_routing_before_and_after_sniff() {
             );
             input.process_name = packet_process_name(&facts);
             input.dscp = Some(12);
-            let decision = RoutingDecision::from_router(
-                &router,
-                &input,
-                None,
-                #[cfg(feature = "native-api")]
-                None,
-            );
+            let decision = RoutingDecision::from_router(&router, &input, None, None);
             assert_eq!(decision.outbound, "direct");
             assert!(
                 decision.mark.is_none(),

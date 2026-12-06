@@ -3,6 +3,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use super::*;
+use crate::state::reader::StoredBodies;
 
 const MIB: usize = 1024 * 1024;
 
@@ -57,7 +58,6 @@ async fn a_subscription_with_cache_off_is_neither_stored_nor_restored_nor_kept()
     );
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn the_offline_lookup_skips_a_subscription_with_cache_off() {
     let temp = tempfile::tempdir().unwrap();
@@ -67,7 +67,17 @@ async fn the_offline_lookup_skips_a_subscription_with_cache_off() {
         .await
         .unwrap();
     let bodies = StoredBodies::open(temp.path()).unwrap().unwrap();
-    assert!(bodies.find(&sub).unwrap().is_some());
+    let body = bodies.find(&sub).unwrap().unwrap();
+    let expected = b"socks5://127.0.0.1:1080#stored";
+    assert_eq!(body.length, expected.len());
+    assert_eq!(
+        body.label,
+        temp.path().join(format!(
+            "state/honk.db#subscription/{}",
+            SubscriptionStore::key(&sub)
+        ))
+    );
+    assert_eq!(body.read().unwrap().as_ref(), expected);
     sub.cache = false;
     assert!(bodies.find(&sub).unwrap().is_none());
 }

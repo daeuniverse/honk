@@ -3,7 +3,10 @@
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, types::RequestId,
 };
-use crate::state::cache::{CacheDb, CacheDbError, UsageFlushMode, UsageHours};
+use crate::state::{
+    cache::{CacheDb, CacheDbError, UsageHours},
+    reader::usage::UsageFlushMode,
+};
 use axum::{
     Json,
     http::{StatusCode, Uri},

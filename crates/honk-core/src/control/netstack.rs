@@ -278,7 +278,7 @@ struct Shared {
     direct_relay_runtime: OnceLock<DirectRelayOwner>,
     #[cfg(packet_datapath)]
     udp_queue: Mutex<std::sync::Weak<super::udp_endpoint::direct::Queue>>,
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     startup_pause: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<()>,
@@ -837,7 +837,7 @@ impl PacketScope {
             direct_relay_runtime: OnceLock::new(),
             #[cfg(packet_datapath)]
             udp_queue: Mutex::default(),
-            #[cfg(all(test, feature = "native-api"))]
+            #[cfg(test)]
             startup_pause: Mutex::new(None),
             _metadata: metadata,
         });
@@ -881,7 +881,7 @@ impl PacketScope {
         })
     }
 
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     pub(in crate::control) fn pause_startup(
         &self,
         entered: tokio::sync::oneshot::Sender<()>,
@@ -890,7 +890,7 @@ impl PacketScope {
         *self.0.startup_pause.lock() = Some((entered, release));
     }
 
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     pub(in crate::control) async fn startup_checkpoint(&self) {
         let pause = self.0.startup_pause.lock().take();
         if let Some((entered, release)) = pause {

@@ -18,8 +18,134 @@ use super::observation::NativeObservation;
 use super::store::{DatabaseStartup, SourceStore};
 use super::{NativeServer, NativeState};
 use crate::configuration::SourceUpdate;
-use crate::control::{ControlCommand, ControlPlane, EnginePhase};
+use crate::control::{ControlCommand, ControlPlane};
 use crate::subscription::SubscriptionSupervisorHandle;
+
+pub(crate) struct DaemonSurface {
+    source: super::store::startup::DaemonSource,
+    binding: LogBinding,
+    engine: EngineLevel,
+    observation: Option<Arc<NativeObservation>>,
+    runtime: Option<NativeRuntime>,
+}
+
+impl DaemonSurface {
+    pub(crate) fn install<S, C: 'static, F: 'static>(
+        source: super::store::startup::DaemonSource,
+        registry: S,
+        console: tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, C>,
+        file: Option<tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, F>>,
+        filter: tracing_subscriber::EnvFilter,
+    ) -> Self
+    where
+        S: tracing::Subscriber
+            + for<'a> tracing_subscriber::registry::LookupSpan<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tracing_subscriber::prelude::*;
+        let (layer, binding) = super::logs::tracing_layer();
+        let mut engine = EngineLevel::default();
+        engine.push(console, filter.clone());
+        if let Some(file) = file {
+            engine.push(file, filter);
+        }
+        registry.with(layer).init();
+        Self {
+            source,
+            binding,
+            engine,
+            observation: None,
+            runtime: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::DaemonManagement for DaemonSurface {
+    fn database(&self) -> Option<(Arc<crate::state::StateDb>, &Path)> {
+        self.source
+            .database
+            .as_ref()
+            .map(|db| (db.store.state(), db.store.entry()))
+    }
+    fn record_database(&mut self) -> anyhow::Result<()> {
+        if let Some(db) = &mut self.source.database {
+            db.record()?;
+        }
+        Ok(())
+    }
+    async fn observation(
+        &mut self,
+        plane: &ControlPlane,
+    ) -> (
+        Arc<crate::observe::Observation>,
+        Arc<dyn crate::observe::Owner>,
+    ) {
+        let observation =
+            NativeObservation::for_plane(plane, super::AdmissionProfile::Daemon).await;
+        self.observation = Some(observation.clone());
+        (observation.core.clone(), observation)
+    }
+    fn attach_provider(&self, auto_update: Arc<std::sync::atomic::AtomicBool>) {
+        *self
+            .observation
+            .as_ref()
+            .expect("source recorders attached")
+            .providers
+            .auto_update
+            .write() = Some(auto_update);
+    }
+    async fn start(&mut self, plane: &mut ControlPlane) -> anyhow::Result<()> {
+        let observation = self
+            .observation
+            .take()
+            .expect("native observation attached before binding");
+        self.runtime = Some(
+            NativeRuntime::start(
+                plane,
+                observation,
+                self.source.started_at,
+                self.source.started,
+                std::mem::take(&mut self.engine),
+                &self.binding,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+    async fn configuration(
+        &mut self,
+        plane: &mut ControlPlane,
+        entry: &Path,
+        commands: mpsc::Sender<ControlCommand>,
+        subscriptions: SubscriptionSupervisorHandle,
+        caches: bool,
+    ) -> Box<dyn Fn() -> bool + Send> {
+        let service = self
+            .runtime
+            .as_mut()
+            .expect("native listener bound before configuration")
+            .start_configuration(
+                plane,
+                self.source.database.take(),
+                self.source.sources.take(),
+                entry,
+                commands,
+                (subscriptions, caches),
+            )
+            .await;
+        Box::new(move || service.request_sighup().is_ok())
+    }
+    async fn shutdown(&mut self, failed: Option<&ControlPlane>) {
+        self.runtime
+            .take()
+            .expect("native listener bound before shutdown")
+            .shutdown(failed)
+            .await;
+    }
+}
 
 /// The native listener and, once started, the configuration coordinator.
 pub(crate) struct NativeRuntime {
@@ -77,10 +203,10 @@ impl NativeRuntime {
         sources: Option<SourceUpdate>,
         config_path: &Path,
         commands: mpsc::Sender<ControlCommand>,
-        subscriptions: SubscriptionSupervisorHandle,
+        (subscriptions, caches): (SubscriptionSupervisorHandle, bool),
     ) -> Arc<ConfigService> {
         let observation = &self.observation;
-        observation.providers.attach(subscriptions.clone());
+        observation.providers.attach(subscriptions.clone(), caches);
         let service = observation.configuration.clone();
         remove_stale_temporaries(sources.as_ref(), config_path);
         let store = match database {
@@ -111,24 +237,12 @@ impl NativeRuntime {
     }
 
     /// Stops the coordinator, publishes a failed run, then stops the listener.
-    pub(crate) async fn shutdown(
-        native: Option<Self>,
-        control_plane: Option<&ControlPlane>,
-        failed: bool,
-    ) {
-        let (server, stop_configuration) = match native {
-            Some(native) => (Some(native.server), native.stop_configuration),
-            None => (None, None),
-        };
-        if let Some(stop) = stop_configuration {
+    pub(crate) async fn shutdown(self, failed: Option<&ControlPlane>) {
+        if let Some(stop) = self.stop_configuration {
             stop.await;
         }
-        if failed && let Some(control_plane) = control_plane {
-            control_plane.publish_phase(EnginePhase::Failed);
-        }
-        if let Some(server) = server {
-            server.shutdown().await;
-        }
+        crate::publish_failure(failed).await;
+        self.server.shutdown().await;
     }
 }
 

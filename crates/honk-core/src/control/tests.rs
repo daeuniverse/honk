@@ -4,8 +4,6 @@ use crate::control::retirement_worker::RetirementPort;
 use crate::control::udp_endpoint::UdpEndpoint;
 use crate::dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
 use honk_outbound::alive::HealthSignal::{ForceDown, ProbeFailure, ProbeSuccess};
-#[cfg(feature = "native-api")]
-pub(super) mod reload_harness;
 pub(crate) mod support;
 #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 use support::KernelUdpReplySocketFactory;
@@ -1867,7 +1865,7 @@ async fn tcp_flow_over_a_chain_crosses_every_hop() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
+async fn tcp_accounting_updates_before_close_without_a_listener() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1883,11 +1881,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         nodes: config.nodes.iter().map(|node| node.id).collect(),
         ..Default::default()
     });
-    #[cfg(feature = "native-api")]
-    {
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.allow_anonymous_loopback = true;
-    }
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
     let plane = ControlPlane::new(
         config,
@@ -1902,39 +1895,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         .read()
         .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
-    #[cfg(feature = "native-api")]
-    let mut plane = plane;
-    #[cfg(feature = "native-api")]
-    let (native, api_url, http) = {
-        plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
-            4,
-            Arc::new(support::UdpTestReplySocketFactory),
-        ));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let state = crate::native_api::NativeState::new(
-            &mut plane,
-            address,
-            std::time::SystemTime::now(),
-            std::time::Instant::now(),
-        )
-        .await?;
-        let server = crate::native_api::NativeServer::start(listener, Arc::new(state));
-        let url = format!("http://{address}/api/v1/runtime");
-        let http = reqwest::Client::builder().no_proxy().build()?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let body: serde_json::Value =
-                    http.get(&url).send().await.unwrap().json().await.unwrap();
-                if body["traffic"]["sampled_at"].is_string() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        (server, url, http)
-    };
     let handle = plane.spawn_handle();
     let retirement = support::TestRetirement::start(&handle);
     handle.connection_tracker.disable_api();
@@ -1955,44 +1915,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
     assert!(!task.is_finished());
     let totals = handle.stats.snapshot();
     assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (6, 8));
-    #[cfg(feature = "native-api")]
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let body: serde_json::Value = http
-                .get(&api_url)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if body["traffic"]["rates"]["upload_bytes_per_second"]
-                .as_str()
-                .is_some_and(|rate| rate.parse::<u64>().unwrap() > 0)
-            {
-                assert_eq!(body["traffic"]["bytes"]["upload"], "6");
-                assert_eq!(body["traffic"]["bytes"]["download"], "8");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    #[cfg(feature = "native-api")]
-    {
-        let url = api_url.replace("runtime", "connections");
-        let before: serde_json::Value = http.get(&url).send().await?.json().await?;
-        assert_eq!(before["tcp"][0]["outbound"], "G");
-        handle
-            .group_manager
-            .read()
-            .set_selector_choice("G", "block", honk_outbound::group::SelectorNetworks::Both)
-            .unwrap();
-        let after: serde_json::Value = http.get(&url).send().await?.json().await?;
-        assert_eq!(after["tcp"][0]["id"], before["tcp"][0]["id"]);
-        assert_eq!(after["tcp"][0]["outbound"], "G");
-    }
-
     client.shutdown().await?;
     upstream.shutdown().await?;
     drop(client);
@@ -2000,48 +1922,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), task).await???;
     let totals = handle.stats.snapshot();
     assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (6, 8));
-    #[cfg(feature = "native-api")]
-    {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let body: serde_json::Value = http.get(&api_url).send().await?.json().await?;
-        assert_eq!(body["traffic"]["rates"]["upload_bytes_per_second"], "0");
-        assert_eq!(body["traffic"]["rates"]["download_bytes_per_second"], "0");
-        assert_eq!(body["traffic"]["bytes"]["upload"], "6");
-        handle
-            .group_manager
-            .read()
-            .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
-            .unwrap();
-        let echo = UdpSocket::bind("127.0.0.1:0").await?;
-        let udp_client = UdpSocket::bind("127.0.0.1:0").await?;
-        let source = udp_client.local_addr()?;
-        let target = echo.local_addr()?;
-        serve_test_udp_to(&handle, source, target, b"packet").await?;
-        let mut packet = [0; 16];
-        let (size, sender) =
-            tokio::time::timeout(Duration::from_secs(3), echo.recv_from(&mut packet)).await??;
-        assert_eq!(&packet[..size], b"packet");
-        echo.send_to(&packet[..size], sender).await?;
-        let (size, _) =
-            tokio::time::timeout(Duration::from_secs(3), udp_client.recv_from(&mut packet))
-                .await??;
-        assert_eq!(&packet[..size], b"packet");
-        let body: serde_json::Value = http
-            .get(api_url.replace("runtime", "connections?type=udp"))
-            .send()
-            .await?
-            .json()
-            .await?;
-        assert_eq!(body["udp"][0]["outbound"], "G");
-        assert_eq!(body["udp"][0]["upload_bytes"], "6");
-        assert_eq!(body["udp"][0]["download_bytes"], "6");
-        let totals = handle.stats.snapshot();
-        assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (12, 14));
-        handle
-            .udp_pool
-            .remove(honk_datapath::ScopeId::HOST, source, target);
-        native.shutdown().await;
-    }
     retirement.join(&handle).await?;
     Ok(())
 }
@@ -5141,7 +5021,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
         let client_netns = fresh_test_netns();
         let server_netns = fresh_test_netns();
         let mut netlink = crate::netlink::NlSock::new()?;
-        #[cfg(feature = "native-api")]
         {
             let (loopback, _) = netlink.get_link("lo")?;
             netlink.set_link_up(loopback, true)?;
@@ -5229,7 +5108,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             config.global.dial_mode = "domain++".into();
             config.global.wan_interface = vec!["honk-wan0".into()];
             config.global.nfqueue_enable = true;
-            #[cfg(feature = "native-api")]
             {
                 config.experimental.native_api.enabled = true;
                 config.experimental.native_api.allow_anonymous_loopback = true;
@@ -5275,7 +5153,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
-            #[cfg(feature = "native-api")]
             let (api_address, api_server) = {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let address = listener.local_addr()?;
@@ -5329,7 +5206,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             let server_direct = UdpSocket::from_std(server_direct)?;
             let server_proxy = UdpSocket::from_std(server_proxy)?;
             let exercise = async {
-                #[cfg(feature = "native-api")]
                 reqwest::Client::builder()
                     .no_proxy()
                     .build()?
@@ -5429,7 +5305,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 anyhow::ensure!(proxy_stats.proxy_copied == 1);
                 anyhow::ensure!(proxy_stats.proxy_dropped == 1);
                 anyhow::ensure!(removal_fatal_rx.try_recv().is_err());
-                #[cfg(feature = "native-api")]
                 {
                     let http = reqwest::Client::builder().no_proxy().build()?;
                     let root = format!("http://{api_address}/api/v1");
@@ -5475,7 +5350,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 Ok::<_, anyhow::Error>(())
             }
             .await;
-            #[cfg(feature = "native-api")]
             api_server.shutdown().await;
 
             if let Some(flags) = control.datapath_flags.get() {

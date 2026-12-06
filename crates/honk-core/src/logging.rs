@@ -25,7 +25,7 @@ pub(crate) const QUIET_LOG_TARGETS: &str = "boringtun=off";
 
 /// The targets [`QUIET_LOG_TARGETS`] silences; Clash and native log capture
 /// always exclude them.
-#[cfg(any(feature = "clash-api", feature = "native-api"))]
+#[cfg(any(feature = "native-api", feature = "clash-api"))]
 pub(crate) fn is_quiet_target(target: &str) -> bool {
     target == "boringtun" || target.starts_with("boringtun::")
 }

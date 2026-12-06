@@ -6,7 +6,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 mod realm;
 mod source;
-mod startup;
+pub(in crate::control) mod startup;
 #[cfg(target_os = "linux")]
 mod tcp_budget;
 mod udp;
@@ -26,7 +26,7 @@ fn udp_client_on(realm: &PacketRealm, ip: std::net::IpAddr, worker: usize) -> So
         .expect("client port hashing to the requested worker")
 }
 
-fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, PacketOwner) {
+pub(in crate::control) fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, PacketOwner) {
     let mut config = StackConfig::new([73; 32]);
     config.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),
@@ -121,7 +121,22 @@ fn pending_tcp(scope: &PacketScope, destination: SocketAddr) -> FlowIo {
     scope.poll_accept().unwrap().1
 }
 
-async fn established_tcp(scope: &PacketScope, destination: SocketAddr) -> (FlowIo, u32) {
+pub(in crate::control) async fn admit_established_tcp(endpoints: &PacketEndpoints, flow: FlowIo) {
+    let permit = Arc::clone(&endpoints.shared.tcp_slots)
+        .acquire_owned()
+        .await
+        .unwrap();
+    endpoints
+        .sender
+        .send(Work::Tcp(flow, permit, None))
+        .await
+        .unwrap();
+}
+
+pub(in crate::control) async fn established_tcp(
+    scope: &PacketScope,
+    destination: SocketAddr,
+) -> (FlowIo, u32) {
     let flow = pending_tcp(scope, destination);
     let synack = scope.next_output().await.unwrap();
     let ip = wire::parse_ip(synack.packet()).unwrap();
@@ -196,7 +211,6 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
             0,
             None,
             None,
-            #[cfg(feature = "native-api")]
             (false, None),
         )
         .await
@@ -229,7 +243,6 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
             0,
             None,
             None,
-            #[cfg(feature = "native-api")]
             (false, None),
         )
         .await
@@ -749,7 +762,7 @@ fn already_funded_followers_remain_admissible_at_the_memory_ceiling() {
     pool.finish_removal(&removals.try_recv().unwrap(), true);
 }
 
-#[cfg(all(feature = "native-api", feature = "clash-api"))]
+#[cfg(feature = "clash-api")]
 #[tokio::test]
 async fn startup_publishes_running_before_servicing_native_selector_requests() {
     tokio::time::timeout(Duration::from_secs(10), async {

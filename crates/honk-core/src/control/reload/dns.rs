@@ -37,7 +37,7 @@ pub(super) fn reuse_or_build_dns_router(
     shared: &mut crate::routing::SharedMatchers,
 ) -> Option<Arc<DnsRouter>> {
     let reuse_dns_router = dns_routing_state_reusable(current_config, new_config)
-        && current.geo_fingerprint() == dns_geo_fingerprint;
+        && current.geo().fingerprint == dns_geo_fingerprint;
     if reuse_dns_router {
         Some(current)
     } else {
@@ -205,7 +205,7 @@ mod tests {
         let dns_policy = crate::dns::policy::PolicyId::from_config_with_artifacts(
             &config.dns,
             &hosts_snapshot.fingerprint(),
-            &dns_router.geo_fingerprint(),
+            &dns_router.geo().fingerprint,
         )
         .unwrap();
 
@@ -292,7 +292,7 @@ mod tests {
         let policy = PolicyId::from_config_with_artifacts(
             &config.dns,
             &hosts.fingerprint(),
-            &dns_router.geo_fingerprint(),
+            &dns_router.geo().fingerprint,
         )
         .unwrap();
         let (_forwarder, rebuilt) = control

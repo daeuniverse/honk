@@ -303,7 +303,6 @@ impl ControlPlane {
         disable_nfqueue_for_startup(Arc::make_mut(&mut config), enabled);
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) async fn apply_runtime_mode(
         &self,
         request: client::ModeRequest,
@@ -336,11 +335,9 @@ impl ControlPlane {
         subscription_authorizations: &mut crate::subscription::SubscriptionAuthorizations,
     ) -> bool {
         match command {
-            #[cfg(feature = "native-api")]
             ControlCommand::SetRuntimeMode { request, reply } => {
                 let _ = reply.send(self.apply_runtime_mode(request).await);
             }
-            #[cfg(any(feature = "native-api", feature = "clash-api"))]
             ControlCommand::SetSelector { request, reply } => {
                 let result = self.apply_selector_request(request).await;
                 let _ = reply.send(result);
@@ -349,9 +346,7 @@ impl ControlPlane {
                 request_id,
                 config,
                 diagnostics,
-                #[cfg(feature = "native-api")]
                 sources,
-                #[cfg(feature = "native-api")]
                 expected_group_revision,
                 result,
             } => {
@@ -362,9 +357,7 @@ impl ControlPlane {
                         diagnostics,
                         drain,
                         subscription_authorizations,
-                        #[cfg(feature = "native-api")]
                         sources.as_deref(),
-                        #[cfg(feature = "native-api")]
                         expected_group_revision.as_deref(),
                     )
                     .await
@@ -471,7 +464,6 @@ impl ControlPlane {
                                 drain,
                                 crate::config_diagnostics::DiagnosticUpdate::Preserve,
                                 None,
-                                #[cfg(feature = "native-api")]
                                 None,
                             )
                             .await

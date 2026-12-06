@@ -75,15 +75,21 @@ async fn diagnostic_force_precedes_reject_and_bypass_preserves_cached_answer() {
         ..Default::default()
     };
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(2);
+    let before = std::time::Instant::now();
     let first = service
         .diagnostic("example.com.", &[1], &normal, deadline())
         .await
         .unwrap()
         .pop()
-        .unwrap()
-        .outcome
         .unwrap();
-    assert_eq!(first.request_route().source, RouteSource::Forced);
+    assert_eq!(
+        parse_dns_question(&first.query).unwrap(),
+        ("example.com".into(), 1)
+    );
+    assert_eq!(first.route, RouteSource::Forced);
+    assert!(first.elapsed <= before.elapsed());
+    let first = first.outcome.unwrap();
+    assert_eq!(first.request_source, RouteSource::Forced);
     let identity = first.cache_entry_id().unwrap().to_owned();
     let bypass = ResolveOptions {
         cache: CacheAccess::Bypass,
@@ -125,7 +131,7 @@ async fn diagnostic_force_precedes_reject_and_bypass_preserves_cached_answer() {
         service
             .diagnostic("example.com.", &[1], &bad, deadline())
             .await,
-        Err(crate::dns::service::DiagnosticError::UnknownUpstream)
+        Err(crate::dns::service::name_resolution::diagnostic::DiagnosticError::UnknownUpstream)
     ));
     worker.abort();
     let _ = worker.await;
@@ -193,12 +199,12 @@ async fn source_resolution_logs_real_ipv6_client_but_diagnostic_does_not() {
             .with_configured_upstreams(&config),
     );
     let service = crate::dns::DnsService::with_forwarder(forwarder.clone());
-    let api = Arc::new(crate::native_api::dns::DnsApi::new(
+    let api = Arc::new(crate::observe::DnsRecorder::new(
         "client-resolution".into(),
-        true,
         std::sync::Weak::new(),
+        true,
     ));
-    service.observer.attach(&api.recorder);
+    service.observer.attach(&api);
     let source: SocketAddr = "[2001:db8::1]:53123".parse().unwrap();
     let resolved = service
         .resolve_name_for_source("example.com", source)
@@ -214,14 +220,16 @@ async fn source_resolution_logs_real_ipv6_client_but_diagnostic_does_not() {
         )
         .await
         .unwrap();
-    let page = api.log_page_for_test();
-    let body = axum::body::to_bytes(page.into_body(), 262_144)
-        .await
-        .unwrap();
-    let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(page["total"], 1);
-    assert_eq!(page["records"][0]["src"], "[2001:db8::1]:53123");
-    assert_eq!(page["records"][0]["answers"][0]["data"], "192.0.2.1");
+    let page = api.view();
+    assert_eq!(page.len(), 1);
+    assert_eq!(
+        page[page.len() - 1].source.unwrap().to_string(),
+        "[2001:db8::1]:53123"
+    );
+    assert_eq!(
+        crate::dns::forwarder::extract_answer_ips(&page[page.len() - 1].response)[0].to_string(),
+        "192.0.2.1"
+    );
     worker.abort();
     let _ = worker.await;
     forwarder.shutdown_background_tasks().await;

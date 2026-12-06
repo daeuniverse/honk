@@ -8,7 +8,7 @@ use super::{
     ApiError, ListenerSecrets, MAX_RESPONSE_BYTES, NativeState, RequestId, canonical_name,
     full_detail, invalid_query, json_response, parameters, records, timestamp, unavailable,
 };
-use crate::dns::cache::{CacheUsage, ExactCacheEntry};
+use crate::dns::cache::inspection::{CacheUsage, ExactCacheEntry};
 
 const SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
@@ -266,4 +266,22 @@ fn page(
         id,
     )?;
     Ok((response, more))
+}
+
+impl crate::dns::DnsService {
+    pub(crate) async fn inspect_cache(
+        &self,
+        max_bytes: usize,
+        now: std::time::Instant,
+        select: impl FnMut(&crate::dns::cache::CacheKey, std::time::Instant) -> bool,
+    ) -> Result<
+        crate::dns::cache::inspection::CacheInspection,
+        crate::dns::cache::inspection::CacheInspectionError,
+    > {
+        self.cache()
+            .lock()
+            .await
+            .service()
+            .inspect_exact(max_bytes, now, select)
+    }
 }

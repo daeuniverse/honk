@@ -1,5 +1,6 @@
 use super::*;
 use crate::ebpf;
+use crate::observe::flows::kernel::KernelRouteGap;
 
 impl DomainProjectionSink for MockEbpfBackend {
     fn set_domain_ip_bitmap(
@@ -146,7 +147,6 @@ impl PolicyBackend for MockEbpfBackend {
         self.quiesce_udp_staging().map(|()| true)
     }
 
-    #[cfg(feature = "native-api")]
     fn supports_kernel_trace(&self) -> bool {
         true
     }
@@ -228,7 +228,6 @@ impl PolicyBackend for MockEbpfBackend {
         self.policy.next_generation
     }
 
-    #[cfg(feature = "native-api")]
     fn bind_kernel_trace_dictionary(
         &mut self,
         dictionary: crate::observe::flows::kernel::KernelTraceDictionary,
@@ -719,22 +718,21 @@ impl EbpfBackend for MockEbpfBackend {
         Ok(())
     }
 
-    #[cfg(feature = "native-api")]
     fn capture_kernel_route(
         &self,
         key: &TuplesKey,
         reference: crate::observe::flows::kernel::KernelRouteReference,
-    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str> {
+    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, KernelRouteGap> {
         if reference.trace_id == 0 {
-            return Err("kernel_trace_not_captured");
+            return Err(KernelRouteGap::NotCaptured);
         }
         if reference.trace_id == ROUTE_TRACE_LOST {
-            return Err("kernel_trace_lost");
+            return Err(KernelRouteGap::Lost);
         }
         let witness = self
             .route_witnesses
             .get(&reference.trace_id)
-            .ok_or("kernel_trace_sidecar_missing")?;
+            .ok_or(KernelRouteGap::SidecarMissing)?;
         self.trace_dictionaries.capture(witness, key, reference)
     }
 

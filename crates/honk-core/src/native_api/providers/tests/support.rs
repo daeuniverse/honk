@@ -135,8 +135,11 @@ impl Fixture {
         );
         let commands = control.command_sender();
         let (merge_tx, merges) = mpsc::channel(16);
-        subscriptions.start(merge_tx);
-        state.observation.providers.attach(subscriptions.handle());
+        let caches = subscriptions.start(merge_tx);
+        state
+            .observation
+            .providers
+            .attach(subscriptions.handle(), caches);
         let control = tokio::spawn(async move {
             control
                 .run_native_config_test_commands(

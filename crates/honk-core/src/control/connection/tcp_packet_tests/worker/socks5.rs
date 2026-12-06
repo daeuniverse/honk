@@ -57,8 +57,7 @@ struct Fixture {
     path: Path,
     node: uuid::Uuid,
     budget: Arc<MemoryBudget>,
-    #[cfg(feature = "native-api")]
-    native: Arc<crate::native_api::observation::NativeObservation>,
+    native: Arc<crate::observe::Observation>,
 }
 
 struct Open {
@@ -101,7 +100,6 @@ impl Fixture {
             config.groups[0].policy = honk_config::group::GroupPolicy::Score;
         }
         config.nodes.push(node);
-        #[cfg(feature = "native-api")]
         {
             config.experimental.native_api.enabled = true;
             config.experimental.native_api.allow_anonymous_loopback = true;
@@ -120,17 +118,14 @@ impl Fixture {
         let plane = plane_with_registry(config, registry)?;
         // A connection to the peer is evidence of a business or pool dial, never a health probe.
         plane.alive_set.shutdown_health_checks().await?;
-        #[cfg(feature = "native-api")]
         let (plane, native) = {
             let mut plane = plane;
-            let native =
-                crate::native_api::observation::NativeObservation::attach(&mut plane).await;
-            native.attach_for_test();
+            let native = crate::observe::test_support::attach(&mut plane).await;
+            native.flows.set_recording(true);
             (plane, native)
         };
         let handle = plane.spawn_handle();
         handle.connection_tracker.enable();
-        #[cfg(feature = "native-api")]
         handle.connection_tracker.enable_native();
         let plan = crate::control::reload::resolve_group_outbound_plan_for_target(
             &handle.group_manager.read(),
@@ -155,7 +150,6 @@ impl Fixture {
             path,
             node: id,
             budget,
-            #[cfg(feature = "native-api")]
             native,
         })
     }
@@ -238,7 +232,6 @@ impl Fixture {
         self.wire.driving(self.owner.run()).await??;
         assert!(self.handle.connection_tracker.snapshot().is_empty());
         drop((self.wire, self.handle));
-        #[cfg(feature = "native-api")]
         drop(self.native);
         assert_eq!(self.budget.used(), 0);
         Ok(())
@@ -317,7 +310,6 @@ async fn authenticated_socks5_transfers_the_winning_socket() -> anyhow::Result<(
             );
             let entry = f.handle.connection_tracker.snapshot().pop().unwrap();
             assert_eq!((entry.upload, entry.download), (tx, BANNER.len() as u64));
-            #[cfg(feature = "native-api")]
             if path == Path::Single {
                 let mut flow_id = None;
                 f.handle
@@ -325,14 +317,14 @@ async fn authenticated_socks5_transfers_the_winning_socket() -> anyhow::Result<(
                     .visit(|e| flow_id = e.native_flow_id.clone());
                 let flow_id = flow_id.unwrap();
                 f.until(|f| {
-                    f.native.core.flows.test_detail(&flow_id)["trace"]["steps"]
+                    f.native.flows.test_detail(&flow_id)["trace"]["steps"]
                         .as_array()
                         .unwrap()
                         .iter()
                         .any(|s| s["data"]["reason"] == "application_send_accepted")
                 })
                 .await?;
-                let detail = f.native.core.flows.test_detail(&flow_id);
+                let detail = f.native.flows.test_detail(&flow_id);
                 let steps = detail["trace"]["steps"].as_array().unwrap();
                 let step = |reason: &str| {
                     let mut hits = steps
@@ -512,11 +504,9 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
         f.until(|f| f.wire.driver.tun_direct_attached()).await?;
         let [entry]: [_; 1] = f.handle.connection_tracker.snapshot().try_into().unwrap();
         assert_eq!((entry.upload, entry.download), (0, 0));
-        #[cfg(feature = "native-api")]
         f.handle.connection_tracker.visit(|entry| {
             let detail = f
                 .native
-                .core
                 .flows
                 .test_detail(entry.native_flow_id.as_ref().unwrap());
             let steps = detail["trace"]["steps"].as_array().unwrap();
@@ -598,9 +588,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                             request_id: 1,
                             config: Box::new(candidate),
                             diagnostics: vec![],
-                            #[cfg(feature = "native-api")]
                             sources: None,
-                            #[cfg(feature = "native-api")]
                             expected_group_revision: None,
                             result,
                         })

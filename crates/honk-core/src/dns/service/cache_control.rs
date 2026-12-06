@@ -1,26 +1,10 @@
 use super::DnsService;
-#[cfg(feature = "native-api")]
-use crate::dns::cache::{CacheInspection, CacheInspectionError, CacheKey};
 use crate::dns::cache::{CacheInvalidation, CacheMutation};
 
 impl DnsService {
-    #[cfg(feature = "native-api")]
-    pub(crate) async fn inspect_cache(
-        &self,
-        max_bytes: usize,
-        now: std::time::Instant,
-        select: impl FnMut(&CacheKey, std::time::Instant) -> bool,
-    ) -> Result<CacheInspection, CacheInspectionError> {
-        self.cache()
-            .lock()
-            .await
-            .service()
-            .inspect_exact(max_bytes, now, select)
-    }
-
     pub(crate) async fn invalidate_cache(
         &self,
-        selection: CacheInvalidation,
+        selection: CacheInvalidation<'_>,
     ) -> anyhow::Result<CacheMutation> {
         let cache = self.cache().lock().await.service();
         self.flush_generation

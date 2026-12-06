@@ -165,6 +165,13 @@ enum Work {
     Sighup,
 }
 
+impl Accepted {
+    fn group_source(&self, name: &str) -> Option<usize> {
+        let (groups, _) = self.indexed.0.as_ref();
+        groups.get(name).copied()
+    }
+}
+
 impl ConfigService {
     pub(crate) fn new(
         profile: super::AdmissionProfile,
@@ -446,9 +453,8 @@ impl ConfigService {
                 .as_ref()
                 .is_some_and(|accepted| {
                     accepted
-                        .group_sources
-                        .get(name)
-                        .is_some_and(|index| self.source_writable(accepted, *index))
+                        .group_source(name)
+                        .is_some_and(|index| self.source_writable(accepted, index))
                 })
     }
 
@@ -499,7 +505,8 @@ impl ConfigService {
     ) -> Option<LocatedRule> {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
-        let location = pick(&accepted.rule_sources)?;
+        let (_, rules) = accepted.indexed.0.as_ref();
+        let location = pick(rules)?;
         let source = &accepted.update.sources[location.source_index];
         let secrets = self.secrets(Some(accepted));
         let mut location = location.clone();
@@ -527,7 +534,7 @@ impl ConfigService {
             "id":accepted.ids[&source.path], "path":path,
             "kind":if index==0 {"main"} else {"include"},
             "content_sha256":accepted.hashes[index], "bytes":source.content.len(),
-            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.accepted_at),
+            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.indexed.1),
             "line_count":source.content.lines().count(), "content":content,
         });
         if let Some(reason) = read_only_reason {

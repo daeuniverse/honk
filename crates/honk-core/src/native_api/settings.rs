@@ -2,6 +2,14 @@
 
 use std::sync::Arc;
 
+impl SubscriptionSettings {
+    fn store(self, db: &crate::state::StateDb) -> rusqlite::Result<()> {
+        let record = serde_json::to_string(&self).expect("boolean settings serialize");
+        db.strict().execute("INSERT INTO subscription_settings (id, record) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET record = excluded.record", [record])?;
+        Ok(())
+    }
+}
+
 use crate::subscription::SubscriptionSettings;
 use tokio::time::{Duration, Instant};
 
@@ -117,7 +125,7 @@ impl Values {
             level: Level::configured(&config.global.log_level),
             level_overridden: false,
             logs: super::logs::MAX_RECORDS,
-            dns: crate::observe::dns::history::MAX_RECORDS,
+            dns: crate::observe::dns::history::management::MAX_RECORDS,
             flows: crate::observe::flows::MAX_RECORDS,
             retention: crate::observe::flows::TERMINAL_TTL.as_secs(),
             overridden: false,
@@ -415,7 +423,9 @@ impl Settings {
             let Some(count) = dns.max_records else {
                 return Err(invalid(id));
             };
-            if !(MIN_RECORDS..=crate::observe::dns::history::MAX_RECORDS).contains(&count) {
+            if !(MIN_RECORDS..=crate::observe::dns::history::management::MAX_RECORDS)
+                .contains(&count)
+            {
                 return Err(invalid(id));
             }
             unadvertised |= !settings.record_dns_log;

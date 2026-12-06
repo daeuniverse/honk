@@ -317,16 +317,8 @@ async fn adopt(
         matches!(ownership, TcpSocketOwnership::Kernel(_)),
         "real FD has no kernel proof"
     );
-    #[cfg(feature = "native-api")]
     let observation = crate::control::connection::observation::ConnectionObservation::default();
-    let (flow, handoff) = handle
-        .adopt_tcp_flow(
-            stream,
-            key,
-            #[cfg(feature = "native-api")]
-            &observation,
-        )
-        .await?;
+    let (flow, handoff) = handle.adopt_tcp_flow(stream, key, &observation).await?;
     ensure!(handoff.is_some(), "real adoption lost immutable handoff");
     Ok(flow)
 }

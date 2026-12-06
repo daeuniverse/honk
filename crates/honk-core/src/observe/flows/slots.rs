@@ -3,12 +3,12 @@ use std::collections::{HashMap, VecDeque};
 
 #[derive(Default)]
 pub(super) struct RecordSlots {
-    slots: Vec<Option<Record>>,
-    free: Vec<usize>,
-    order: VecDeque<usize>,
-    by_id: HashMap<Uuid, usize>,
+    pub(super) slots: Vec<Option<Record>>,
+    pub(super) free: Vec<usize>,
+    pub(super) order: VecDeque<usize>,
+    pub(super) by_id: HashMap<Uuid, usize>,
     // Deletion can reduce HashMap::capacity without returning its bucket allocation.
-    peak_capacity: usize,
+    pub(super) peak_capacity: usize,
 }
 
 impl RecordSlots {
@@ -44,11 +44,6 @@ impl RecordSlots {
         self.order.iter().position(|s| s == slot)
     }
 
-    pub(super) fn lookup(&self, id: &str) -> Option<&Record> {
-        self.get(&Uuid::parse_str(id).ok()?)
-            .filter(|record| record.id() == id)
-    }
-
     pub(super) fn remove(&mut self, position: usize) -> Record {
         let slot = self.order.remove(position).expect("known record position");
         let record = self.slots[slot].take().expect("ordered live slot");
@@ -82,23 +77,5 @@ impl RecordSlots {
         self.slots.capacity() * size_of::<Option<Record>>() - self.len() * size_of::<Record>()
             + (self.free.capacity() + self.order.capacity()) * size_of::<usize>()
             + index
-    }
-
-    pub(super) fn shrink_to_fit(&mut self) {
-        while self.slots.last().is_some_and(Option::is_none) {
-            self.slots.pop();
-        }
-        self.free.retain(|&slot| slot < self.slots.len());
-        self.free.shrink_to_fit();
-        self.order.shrink_to_fit();
-        self.slots.shrink_to_fit();
-        if self.by_id.len() < self.peak_capacity / 2 {
-            let before = self.by_id.capacity();
-            self.by_id.shrink_to_fit();
-            let after = self.by_id.capacity();
-            if after != before || self.by_id.is_empty() {
-                self.peak_capacity = after;
-            }
-        }
     }
 }

@@ -6,8 +6,6 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
 
-#[cfg(feature = "native-api")]
-mod native_dns;
 #[cfg(feature = "dns-syslog")]
 mod syslog;
 
@@ -69,7 +67,7 @@ fn forwarder_with_config(
 fn forwarder(address: [u8; 4]) -> (Arc<DnsForwarder>, Arc<AtomicUsize>) {
     forwarder_with_config(address, &honk_config::dns::DnsConfig::default())
 }
-fn controller_with_config(
+pub(in crate::control) fn controller_with_config(
     address: [u8; 4],
     config: &honk_config::dns::DnsConfig,
     udp_query_limit: usize,
@@ -88,10 +86,10 @@ fn controller_with_config(
     (controller, calls)
 }
 
-fn controller(address: [u8; 4]) -> (Arc<DnsController>, Arc<AtomicUsize>) {
+pub(in crate::control) fn controller(address: [u8; 4]) -> (Arc<DnsController>, Arc<AtomicUsize>) {
     controller_with_config(address, &honk_config::dns::DnsConfig::default(), 256)
 }
-fn start_listener(
+pub(in crate::control) fn start_listener(
     bind: &str,
     controller: Arc<DnsController>,
 ) -> (DnsListener, SocketAddr, Arc<DrainTracker>) {
@@ -121,7 +119,7 @@ fn start_listener_with_connection_limit(
     (listener, address, drain)
 }
 
-async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
+pub(in crate::control) async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
     listener.stop_accepting();
     drain.drain().await.expect("drain standalone DNS");
     listener
@@ -135,7 +133,7 @@ async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
     );
 }
 
-fn query(domain: &str, txid: u16) -> Vec<u8> {
+pub(in crate::control) fn query(domain: &str, txid: u16) -> Vec<u8> {
     let mut query = crate::dns::forwarder::build_dns_query(domain, 1);
     query[..2].copy_from_slice(&txid.to_be_bytes());
     query
@@ -149,7 +147,7 @@ fn multi_query(first: &str, second: &str, txid: u16) -> Vec<u8> {
     wire
 }
 
-async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
+pub(in crate::control) async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind UDP client");
@@ -165,7 +163,7 @@ async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
     response[..length].to_vec()
 }
 
-async fn read_tcp_frame(stream: &mut TcpStream) -> Vec<u8> {
+pub(in crate::control) async fn read_tcp_frame(stream: &mut TcpStream) -> Vec<u8> {
     let mut response = Vec::new();
     crate::dns::transport::read_length_prefixed_into(
         stream,
@@ -299,51 +297,60 @@ fn wildcard_ipv6_sockets_explicitly_enable_dual_stack() {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
-async fn native_log_feed_admits_the_listener_start() {
-    use futures::StreamExt;
-    if crate::native_api::logs::tests::run_isolated(
-        "control::dns_listener::tests::native_log_feed_admits_the_listener_start",
-    ) {
-        return;
-    }
-    use tracing_subscriber::prelude::*;
-    let store = Arc::new(crate::native_api::logs::LogStore::new(
-        "listener-start".into(),
-        true,
-        "info",
-    ));
-    let (layer, binding) = crate::native_api::logs::tracing_layer();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
-    binding.bind(Arc::downgrade(&store));
-    let mut stream = store.stream_for_test().into_body().into_data_stream();
-    let mut next = async || {
-        let frame = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        String::from_utf8(frame.to_vec()).unwrap()
-    };
-    assert!(next().await.starts_with("event: stream.ready\n"));
+async fn native_log_records_bound_udp_success_and_header_only_refusal() {
     let (controller, _) = controller([192, 0, 2, 10]);
-    let (mut listener, _, drain) = tracing::dispatcher::with_default(&dispatch, || {
-        start_listener("udp://127.0.0.1:0", controller)
-    });
-    let frame = next().await;
-    let record: serde_json::Value = serde_json::from_str(
-        frame
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(record["message"], "Standalone DNS listener started");
-    assert_eq!(record["fields"]["tcp"], false);
-    assert_eq!(record["fields"]["udp"], true);
+    let api = Arc::new(crate::observe::DnsRecorder::new(
+        "bound-log".into(),
+        std::sync::Weak::new(),
+        true,
+    ));
+    controller.dns_service().observer.attach(&api);
+    let (mut listener, address, drain) =
+        start_listener("udp://127.0.0.1:0", Arc::clone(&controller));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let mut bytes = [0; 512];
+    client
+        .send_to(&query("accepted.example", 1), address)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes[3] & 15, 0);
     stop_listener(&mut listener, &drain).await;
-    store.shutdown();
+    let (saturated, _) =
+        controller_with_config([192, 0, 2, 10], &honk_config::dns::DnsConfig::default(), 0);
+    saturated.dns_service().observer.attach(&api);
+    let (mut listener, address, drain) = start_listener("udp://127.0.0.1:0", saturated);
+    client
+        .send_to(&query("refused.example", 2), address)
+        .await
+        .unwrap();
+    let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(length, 12);
+    assert_eq!(bytes[3] & 15, 5);
+    stop_listener(&mut listener, &drain).await;
+    let log = api.view();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        "REFUSED"
+    );
+    assert_eq!(log[log.len() - 1].question.name, "refused.example.");
+    assert_eq!(
+        log[log.len() - 1].source.unwrap().to_string(),
+        source.to_string()
+    );
+    assert_eq!(
+        crate::dns::forwarder::extract_answer_ips(&log[log.len() - 2].response)[0].to_string(),
+        "192.0.2.10"
+    );
 }
 
 #[tokio::test]

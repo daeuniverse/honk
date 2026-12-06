@@ -10,7 +10,7 @@ impl Wake for DeviceWakes {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Check {
+pub(in crate::control) enum Check {
     Gro,
     Idle,
     Followup,

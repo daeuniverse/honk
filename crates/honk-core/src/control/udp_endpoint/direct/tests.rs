@@ -7,8 +7,7 @@ use honk_datapath::buffer::TxClass;
 use honk_netstack::{TxCaps, TxCsum, wire};
 use tokio::net::UdpSocket;
 
-#[cfg(feature = "native-api")]
-mod meter;
+pub(in crate::control) mod meter;
 
 #[test]
 fn a_tight_queue_funds_fewer_complete_receive_buffers() {
@@ -279,7 +278,7 @@ impl Device {
 }
 
 mod native;
-mod turns;
+pub(in crate::control) mod turns;
 
 async fn direct_endpoint(
     scope: &PacketScope,
@@ -319,10 +318,16 @@ async fn direct_endpoint(
 }
 
 async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
-    run_exchange(queues, uso, check, false).await;
+    run_exchange(queues, uso, check, false, None).await;
 }
 
-async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, same_turn: bool) {
+pub(in crate::control) async fn run_exchange(
+    queues: usize,
+    uso: bool,
+    check: Option<turns::Check>,
+    same_turn: bool,
+    http: Option<meter::HttpSetup>,
+) {
     let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = peer.local_addr().unwrap();
@@ -382,7 +387,6 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
     device.tick();
     handle.wait_ready().await.unwrap();
     assert!(lease.commit_ready(endpoint.clone()));
-    #[cfg(feature = "native-api")]
     let mut meter = if queues <= 1 && check.is_none() {
         Some(
             meter::Meter::start(
@@ -392,13 +396,13 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
                 client,
                 dst,
                 lease.generation(),
+                http,
             )
             .await,
         )
     } else {
         None
     };
-    #[cfg(feature = "native-api")]
     if let Some(meter) = &meter {
         meter.check(Some((0, 0)), (0, 0)).await;
     }
@@ -540,7 +544,6 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
             device.until(|| endpoint.has_reply()).await;
         }
         assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
-        #[cfg(feature = "native-api")]
         if let Some(meter) = &mut meter {
             meter.check(Some((13, 4)), (13, 4)).await;
             meter.reload().await;
@@ -569,7 +572,6 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
         device
             .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == 9)
             .await;
-        #[cfg(feature = "native-api")]
         if let Some(meter) = &meter {
             meter.check(Some((13, 9)), (0, 0)).await;
         }
@@ -686,7 +688,6 @@ async fn run_exchange(queues: usize, uso: bool, check: Option<turns::Check>, sam
     drop((socket, endpoint));
     let removal = removed.recv().await.unwrap();
     assert!(pool.wait_removal_io(&removal).await);
-    #[cfg(feature = "native-api")]
     if let Some(meter) = meter {
         meter
             .finish(
@@ -786,7 +787,7 @@ async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
 
 #[tokio::test]
 async fn io_uring_readable_turn_delivers_reply_without_extra_spin() {
-    run_exchange(0, false, None, true).await;
+    run_exchange(0, false, None, true, None).await;
 }
 
 #[test]

@@ -202,7 +202,7 @@ pub(in crate::control) fn install_interrupt_callback(
     tracker: &Arc<ConnectionTracker>,
     diagnostics: &crate::config_diagnostics::SharedDiagnostics,
     generation: u64,
-    #[cfg(feature = "native-api")] native: Option<&Arc<crate::observe::Observation>>,
+    native: Option<&Arc<crate::observe::Observation>>,
 ) {
     if group_manager.has_interrupt_connections() {
         tracker.enable_for_interrupts();
@@ -213,14 +213,12 @@ pub(in crate::control) fn install_interrupt_callback(
         .collect();
     let tracker = Arc::clone(tracker);
     let diagnostics = Arc::clone(diagnostics);
-    #[cfg(feature = "native-api")]
     let native = native.cloned();
     group_manager.set_interrupt_callback(Some(Arc::new(move |name, network| {
         if diagnostics.read().generation != generation {
             return;
         }
         let identity = identities.get(name).cloned();
-        #[cfg(feature = "native-api")]
         let identity = if let Some(native) = &native {
             native.catalog.snapshot().groups.get(name).cloned()
         } else {
@@ -448,7 +446,6 @@ impl ControlPlane {
             &self.connection_tracker,
             &self.diagnostics,
             self.diagnostics.read().generation,
-            #[cfg(feature = "native-api")]
             self.native.as_ref(),
         );
         let owns_udp_routes = new_gm.has_udp_route_health();

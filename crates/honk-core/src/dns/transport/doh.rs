@@ -440,13 +440,12 @@ mod tests {
         .expect("both H2 streams must retain the same carrier cause");
     }
 
-    #[cfg(feature = "native-api")]
     #[tokio::test]
     async fn native_h2_reuse_and_stale_readiness_keep_inner_retry_evidence() {
         use super::*;
         use crate::dns::{endpoint::DnsEndpoint, forwarder::build_dns_query};
-        use crate::native_api::events::EventHub;
         use crate::observe::flows::FlowStore;
+        use crate::observe::test_support::EventCounts;
         use honk_config::types::DnsProtocol;
         use uuid::Uuid;
 
@@ -509,7 +508,7 @@ mod tests {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance)),
+            Arc::new(EventCounts::default()),
         ));
         for (index, name) in ["cold.example", "warm.example", "recovered.example"]
             .into_iter()

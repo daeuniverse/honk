@@ -104,16 +104,20 @@ impl Admission {
     }
 }
 
-struct Entry {
+struct Request {
     started: SystemTime,
-    completed: SystemTime,
-    duration: Duration,
-    upstream: Option<Box<str>>,
     source: SocketAddr,
     ingress: IngressProfile,
     query: Box<[u8]>,
-    response: Option<Box<[u8]>>,
     _query_memory: Option<OwnedSemaphorePermit>,
+}
+
+struct Entry {
+    request: Request,
+    completed: SystemTime,
+    duration: Duration,
+    upstream: Option<Box<str>>,
+    response: Option<Box<[u8]>>,
     _response_memory: Option<OwnedSemaphorePermit>,
 }
 
@@ -121,7 +125,7 @@ pub(crate) struct DnsAuditQuery {
     started: tokio::time::Instant,
     admission: Arc<Admission>,
     permit: Option<mpsc::OwnedPermit<Entry>>,
-    entry: Option<Entry>,
+    request: Option<Request>,
 }
 
 impl DnsAudit {
@@ -181,17 +185,12 @@ impl DnsAudit {
             started: tokio::time::Instant::now(),
             admission: Arc::clone(&self.admission),
             permit: Some(permit),
-            entry: Some(Entry {
+            request: Some(Request {
                 started,
-                completed: started,
-                duration: Duration::ZERO,
-                upstream: None,
                 source,
                 ingress,
                 query: query.into(),
-                response: None,
                 _query_memory: Some(query_memory),
-                _response_memory: None,
             }),
         })
     }
@@ -199,7 +198,7 @@ impl DnsAudit {
 
 impl DnsAuditQuery {
     pub(crate) fn discard(mut self) {
-        self.entry.take();
+        self.request.take();
         self.permit.take();
     }
 
@@ -224,20 +223,25 @@ impl DnsAuditQuery {
             });
         let Some(memory) = memory else {
             self.admission.saturated("bytes");
-            self.entry.take();
-            self.permit.take();
+            self.discard();
             return;
         };
-        if let Some(entry) = self.entry.as_mut() {
-            entry.response = Some(response.into());
-            entry.upstream = upstream.map(Into::into);
-            entry._response_memory = Some(memory);
-        }
-        self.publish(completed);
+        self.publish(
+            completed,
+            Some(response.into()),
+            upstream.map(Into::into),
+            Some(memory),
+        );
     }
 
-    fn publish(&mut self, completed: (SystemTime, Duration)) {
-        if let (Some(permit), Some(mut entry)) = (self.permit.take(), self.entry.take()) {
+    fn publish(
+        &mut self,
+        completed: (SystemTime, Duration),
+        response: Option<Box<[u8]>>,
+        upstream: Option<Box<str>>,
+        memory: Option<OwnedSemaphorePermit>,
+    ) {
+        if let (Some(permit), Some(request)) = (self.permit.take(), self.request.take()) {
             if self.admission.stopped.load(Ordering::Acquire) {
                 self.admission
                     .counters
@@ -245,17 +249,27 @@ impl DnsAuditQuery {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            entry.completed = completed.0;
-            entry.duration = completed.1;
-            permit.send(entry);
+            permit.send(Entry {
+                request,
+                completed: completed.0,
+                duration: completed.1,
+                upstream,
+                response,
+                _response_memory: memory,
+            });
         }
     }
 }
 
 impl Drop for DnsAuditQuery {
     fn drop(&mut self) {
-        if self.entry.is_some() {
-            self.publish((SystemTime::now(), self.started.elapsed()));
+        if self.request.is_some() {
+            self.publish(
+                (SystemTime::now(), self.started.elapsed()),
+                None,
+                None,
+                None,
+            );
         }
     }
 }
@@ -265,23 +279,23 @@ fn timestamp(time: SystemTime) -> String {
 }
 
 fn encode(entry: &Entry, id: &str) -> Result<serde_json::Value, presentation::ProjectionError> {
-    let question = presentation::question(&entry.query, entry.ingress)?;
+    let request = &entry.request;
+    let question = presentation::question(&request.query, request.ingress)?;
     let mut budget = MAX_EVENT_BYTES;
     // Strict response admission validates record boundaries, not every RDATA, so a
     // delivered response may still be unrenderable; the query is audited regardless.
-    let (answers, omitted) =
-        match entry.response.as_deref().map(|response| {
-            presentation::project(&entry.query, response, entry.ingress, &mut budget)
-        }) {
-            None => (Some(Vec::new()), None),
-            Some(Ok(answers)) => (Some(answers), None),
-            Some(Err(presentation::ProjectionError::Invalid)) => (None, Some("invalid")),
-            Some(Err(presentation::ProjectionError::Budget)) => (None, Some("budget")),
-        };
+    let (answers, omitted) = match entry.response.as_deref().map(|response| {
+        presentation::answers::project(&request.query, response, request.ingress, &mut budget)
+    }) {
+        None => (Some(Vec::new()), None),
+        Some(Ok(answers)) => (Some(answers), None),
+        Some(Err(presentation::ProjectionError::Invalid)) => (None, Some("invalid")),
+        Some(Err(presentation::ProjectionError::Budget)) => (None, Some("budget")),
+    };
     let (answer_ips, answer_cnames, answer_types) =
         answer_indexes(answers.as_deref().unwrap_or_default());
-    let client_ip = entry.source.ip().to_canonical();
-    let rcode = entry.response.as_deref().map(presentation::status);
+    let client_ip = request.source.ip().to_canonical();
+    let rcode = entry.response.as_deref().map(presentation::answers::status);
     let message = format!(
         "DNS {} {} {} {}: {} answers={}",
         client_ip,
@@ -297,11 +311,11 @@ fn encode(entry: &Entry, id: &str) -> Result<serde_json::Value, presentation::Pr
     Ok(json!({
         "schema_version": 1, "event": "dns.query", "event_id": id,
         "message": message,
-        "query_time": timestamp(entry.started), "completed_at": timestamp(entry.completed),
+        "query_time": timestamp(request.started), "completed_at": timestamp(entry.completed),
         "duration_ms": entry.duration.as_micros() as f64 / 1000.0,
         "upstream": entry.upstream,
-        "client_ip": client_ip, "client_port": entry.source.port(),
-        "transport": match entry.ingress { IngressProfile::Tcp => "tcp", _ => "udp" },
+        "client_ip": client_ip, "client_port": request.source.port(),
+        "transport": match request.ingress { IngressProfile::Tcp => "tcp", _ => "udp" },
         "domain": question.name, "qtype": question.rtype, "qclass": question.class,
         "result": if entry.response.is_some() { "response" } else { "cancelled" },
         "rcode": rcode,

@@ -49,3 +49,35 @@ fn fixed_zero_expiry_is_explicitly_not_cacheable() {
     assert!(!cacheable);
     assert_eq!(expiry.ttl(), Duration::ZERO);
 }
+
+#[test]
+fn unrecorded_route_keeps_its_source_without_allocating() {
+    use super::RouteSource;
+    if crate::test_support::run_exact_in_child(
+        "HONK_DNS_OUTCOME_ALLOCATION_CHILD",
+        "dns::outcome::tests::unrecorded_route_keeps_its_source_without_allocating",
+    ) {
+        return;
+    }
+    let outcome = DnsOutcome::metadata_for_test(
+        OutcomeStatus::Accepted,
+        ResponseClass::Positive,
+        Provenance::Cache,
+        EffectiveExpiry::do_not_cache(),
+        "primary",
+        "primary",
+        &[],
+        Vec::new(),
+        Vec::new(),
+    );
+    let count = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+    let outcome = std::hint::black_box(
+        outcome
+            .with_route(RouteSource::Routing)
+            .with_cache_entry_id(None),
+    );
+    let delta = count.change();
+    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+    assert_eq!(outcome.request_source, RouteSource::Routing);
+    assert_eq!(outcome.cache_entry_id(), None);
+}

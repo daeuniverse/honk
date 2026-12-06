@@ -459,20 +459,15 @@ pub(in crate::control) struct UdpInitLease {
     _initializer_guard: UdpInitializerGuard,
     connection_guard: Option<ActiveConnectionGuard>,
     pub(in crate::control) packet_routing:
-        Option<crate::control::connection::routing::PacketRoutingSnapshot>,
+        Option<Box<crate::control::connection::routing::PacketRoutingSnapshot>>,
     pub(in crate::control) packet_dscp: Option<u8>,
-    #[cfg(feature = "native-api")]
     pub(in crate::control) packet_observation:
         Option<crate::control::connection::observation::ConnectionObservation>,
     committed: bool,
     packet_route: PacketRouteSlot,
-    #[cfg(feature = "native-api")]
     packet_trace_id: Option<u32>,
 }
 
-#[cfg(feature = "native-api")]
-const _: () = assert!(size_of::<UdpInitLease>() <= 672);
-#[cfg(not(feature = "native-api"))]
 const _: () = assert!(size_of::<UdpInitLease>() <= 544);
 
 impl UdpInitLease {
@@ -484,18 +479,15 @@ impl UdpInitLease {
         self.key.packet_lineage
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn set_packet_trace_id(&mut self, trace_id: Option<u32>) {
         self.packet_trace_id =
             trace_id.filter(|id| *id != 0 && *id != honk_ebpf_common::ROUTE_TRACE_LOST);
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn packet_trace_id(&self) -> Option<u32> {
         self.packet_trace_id
     }
 
-    #[cfg(any(feature = "native-api", feature = "legacy-tc"))]
     pub(in crate::control) fn set_packet_route(&mut self, capture: PacketRouteSlot) {
         self.packet_route = capture;
     }
@@ -504,7 +496,6 @@ impl UdpInitLease {
         std::mem::replace(&mut self.packet_route, PacketRouteSlot::ABSENT)
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn set_native_flow(
         &self,
         flow: Option<Arc<crate::observe::flows::FlowGuard>>,
@@ -546,15 +537,6 @@ impl UdpInitLease {
             flow.mark_gap(honk_outbound::runtime::flow_observation::GapReason::RetirementOwnerLost);
         }
         Some(terminal)
-    }
-
-    #[cfg(not(feature = "native-api"))]
-    #[inline]
-    pub(in crate::control) fn set_native_flow(
-        &self,
-        _flow: Option<Arc<crate::observe::flows::FlowGuard>>,
-    ) -> Option<observation::SharedTerminal> {
-        None
     }
 
     pub(in crate::control) fn native_terminal(&self) -> Option<observation::SharedTerminal> {
@@ -1217,10 +1199,8 @@ impl UdpEndpointPool {
             connection_guard: None,
             packet_routing: None,
             packet_dscp: None,
-            #[cfg(feature = "native-api")]
             packet_observation: None,
             packet_route: PacketRouteSlot::ABSENT,
-            #[cfg(feature = "native-api")]
             packet_trace_id: None,
             committed: false,
         })

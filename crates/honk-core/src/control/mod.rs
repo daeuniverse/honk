@@ -26,6 +26,9 @@ use nfqueue_runtime::{
 #[cfg(feature = "legacy-tc")]
 use nfqueue_runtime::{NfqueueRuntime, NfqueueRuntimeEvent, wait_nfqueue_event};
 mod lifecycle;
+mod management;
+#[cfg(all(test, feature = "native-api"))]
+pub(crate) mod native_tests;
 pub mod packet_sniffer;
 #[cfg(target_os = "linux")]
 pub(crate) mod poll_budget;
@@ -34,7 +37,7 @@ mod probers;
 pub mod quic;
 pub(crate) mod reload;
 #[cfg(test)]
-mod reload_tests;
+pub(crate) mod reload_tests;
 mod resource_budget;
 #[cfg(target_os = "linux")]
 pub use poll_budget::{PollBudgetBinding, PollBudgetPublisher, ProcessPollBudget};
@@ -112,16 +115,12 @@ pub use client::ControlClient;
 pub(crate) use commands::{ControlCommand, ReloadOutcome, ReloadReply};
 use connection::*;
 use probers::*;
-#[cfg(feature = "native-api")]
-pub(crate) use reload::restart_required_fields;
 use reload::*;
 pub(crate) use reload::{LogFiles, StartupDowngrades};
 pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
 #[cfg(target_os = "linux")]
 pub(crate) use sockets::probe_socket_marks;
 use sockets::*;
-#[cfg(all(test, feature = "native-api"))]
-pub(crate) use tests::reload_harness::ReloadBehavior;
 
 /// Re-send `NetworkChanged` with bounded backoff after a rejected refresh.
 /// Duplicate deliveries after the interface-dependent state converges are
@@ -159,9 +158,9 @@ impl Drop for ClashPublicationPause {
     }
 }
 
-#[cfg(feature = "native-api")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum EnginePhase {
+    #[default]
     Starting,
     #[cfg(all(feature = "embedded", packet_datapath))]
     Standby,
@@ -170,7 +169,6 @@ pub(crate) enum EnginePhase {
     Failed,
 }
 
-#[cfg(feature = "native-api")]
 impl EnginePhase {
     pub(crate) fn serves_management(self) -> bool {
         match self {
@@ -280,7 +278,7 @@ pub struct ControlPlane {
     diagnostics: crate::config_diagnostics::SharedDiagnostics,
     /// Reuse decisions must observe the generation they eventually replace.
     reload_lock: tokio::sync::Mutex<()>,
-    log_files: LogFiles,
+    pub(crate) log_files: LogFiles,
     startup_downgrades: StartupDowngrades,
     ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     tc_kernel: Option<Arc<TcKernelController>>,
@@ -316,10 +314,10 @@ pub struct ControlPlane {
     /// `cache_db` when `experimental.cache_file` also keeps the Clash mode.
     mode_db: Option<Arc<crate::state::cache::CacheDb>>,
     /// The state database handed to `init_cache_db`.
-    state_db: Option<Arc<crate::state::StateDb>>,
+    pub(crate) state_db: Option<Arc<crate::state::StateDb>>,
     state_tick: cache::StateTick,
     /// Features running reduced; shared with startup and the native API.
-    degradations: Arc<crate::degradations::Degradations>,
+    pub(crate) degradations: Arc<crate::degradations::Degradations>,
     /// Built by `configure_health_loop`; a reload updates whether it is needed.
     quic_score_target: Option<Arc<probers::QuicScoreProbeTarget>>,
     /// First group slot for raw health callbacks, extended with routed dependencies.
@@ -358,14 +356,10 @@ pub struct ControlPlane {
     #[cfg(feature = "legacy-tc")]
     pending_udp_verdicts: Option<Arc<nfqueue::PendingUdpVerdicts>>,
     datapath_healthy: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(feature = "native-api")]
-    phase: Option<tokio::sync::watch::Sender<EnginePhase>>,
-    #[cfg(feature = "native-api")]
+    pub(crate) phase: Option<tokio::sync::watch::Sender<EnginePhase>>,
     configuration: Option<Arc<crate::configuration::AcceptedSources>>,
     native: Option<Arc<crate::observe::Observation>>,
-    #[cfg(feature = "native-api")]
     native_owner: Option<Arc<dyn crate::observe::Owner>>,
-    #[cfg(feature = "native-api")]
     subscriptions: Option<crate::subscription::SubscriptionSupervisorHandle>,
     shutdown_requested: Arc<ShutdownIntent>,
     #[cfg(feature = "clash-api")]
@@ -386,14 +380,6 @@ pub struct ControlPlane {
 pub(in crate::control) use retirement_worker::spawn_retirement_worker;
 
 impl ControlPlane {
-    #[cfg(feature = "native-api")]
-    pub(crate) fn observe_phase(&mut self) -> tokio::sync::watch::Receiver<EnginePhase> {
-        self.phase
-            .get_or_insert_with(|| tokio::sync::watch::channel(EnginePhase::Starting).0)
-            .subscribe()
-    }
-
-    #[cfg(feature = "native-api")]
     pub(crate) fn publish_phase(&self, phase: EnginePhase) {
         if let Some(native) = &self.native
             && phase == EnginePhase::Running
@@ -404,18 +390,10 @@ impl ControlPlane {
             sender.send_replace(phase);
         }
         if let Some(native) = &self.native {
-            native
-                .events
-                .emit(crate::observe::CoreEvent::RuntimeUpdated);
+            native.events.runtime_updated();
         }
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn degradations_handle(&self) -> Arc<crate::degradations::Degradations> {
-        Arc::clone(&self.degradations)
-    }
-
-    #[cfg(any(packet_datapath, feature = "native-api"))]
     pub(crate) fn datapath_health_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.datapath_healthy)
     }
@@ -458,10 +436,11 @@ impl ControlPlane {
             return Ok(handle.clone());
         }
         if self.mode_state.is_none() {
-            #[cfg(feature = "native-api")]
-            let mode = crate::mode::ModeState::native();
-            #[cfg(not(feature = "native-api"))]
-            let mode = crate::mode::ModeState::new("Rule", "Proxy");
+            let mode = if self.native.is_some() {
+                crate::mode::ModeState::native()
+            } else {
+                crate::mode::ModeState::new("Rule", "Proxy")
+            };
             self.set_mode_state(Arc::new(parking_lot::RwLock::new(mode)));
         }
         self.start_flags_inner()
@@ -510,10 +489,6 @@ impl ControlPlane {
         self.resource_budget.udp_endpoints.min(256)
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn log_files(&self) -> LogFiles {
-        self.log_files.clone()
-    }
     pub(crate) fn startup_downgrades(&self) -> StartupDowngrades {
         self.startup_downgrades.clone()
     }
@@ -636,7 +611,6 @@ impl ControlPlane {
         Arc::clone(&self.ui_download)
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn attach_subscriptions(
         &mut self,
         subscriptions: crate::subscription::SubscriptionSupervisorHandle,
@@ -704,12 +678,9 @@ impl ControlPlane {
             })
             .collect();
         plan.enable_trace(
-            cfg!(feature = "native-api")
-                && config.experimental.native_api.enabled
-                && config.experimental.native_api.record_flows,
+            config.experimental.native_api.enabled && config.experimental.native_api.record_flows,
         );
         // Witnesses of a policy without a dictionary could not be decoded.
-        #[cfg(feature = "native-api")]
         if plan.trace_enabled()
             && !crate::observe::flows::kernel::KernelTraceDictionary::fits(router, config, &plan)
         {

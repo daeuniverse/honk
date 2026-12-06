@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use super::MAX_SAFE_UINT;
 use super::{ApiError, ErrorCode, error, timestamp, types::RequestId};
-use crate::observe::{CoreEvent, Events};
+use crate::observe::Events;
 
 pub(super) mod http;
 
@@ -803,20 +803,26 @@ fn expired(id: &RequestId) -> ApiError {
 }
 
 impl Events for EventHub {
-    fn emit(&self, event: CoreEvent<'_>) {
-        match event {
-            CoreEvent::FlowUpdated(flow_id, revision) => self.publish_update(flow_id, revision, SystemTime::now),
-            CoreEvent::RuntimeUpdated => self.publish(Kind::RuntimeUpdated, None, || Some(self.encoded(json!({"href":"/api/v1/runtime"})))),
-            CoreEvent::GenerationChanged { previous, generation } => self.publish(Kind::GenerationChanged, None, || {
-                let previous = format!("{}:{previous}", self.instance_id);
-                let current = format!("{}:{generation}", self.instance_id);
-                Some(self.encoded(json!({"previous_generation_id": identifier(&previous)?, "generation_id": identifier(&current)?})))
-            }),
-            CoreEvent::FlowGap { flow_id, reason, dropped_records } => self.publish(Kind::FlowGap, flow_id, || {
-                (matches!(reason, "evicted" | "recording_changed" | "buffer_overflow") && flow_id.is_none_or(|id| identifier(id).is_some()))
-                    .then(|| self.encoded(json!({"resource_id":flow_id,"reason":reason,"dropped_records":dropped_records.to_string()})))
-            }),
-        }
+    fn flow_updated(&self, flow_id: &str, revision: u64) {
+        self.publish_update(flow_id, revision, SystemTime::now);
+    }
+    fn runtime_updated(&self) {
+        self.publish(Kind::RuntimeUpdated, None, || {
+            Some(self.encoded(json!({"href":"/api/v1/runtime"})))
+        });
+    }
+    fn generation_changed(&self, previous: u64, generation: u64) {
+        self.publish(Kind::GenerationChanged, None, || {
+            let previous = format!("{}:{previous}", self.instance_id);
+            let current = format!("{}:{generation}", self.instance_id);
+            Some(self.encoded(json!({"previous_generation_id":identifier(&previous)?,"generation_id":identifier(&current)?})))
+        });
+    }
+    fn flow_gap(&self, flow_id: Option<&str>, reason: &'static str, dropped_records: u64) {
+        self.publish(Kind::FlowGap, flow_id, || {
+            (matches!(reason, "evicted" | "recording_changed" | "buffer_overflow") && flow_id.is_none_or(|id| identifier(id).is_some()))
+                .then(|| self.encoded(json!({"resource_id":flow_id,"reason":reason,"dropped_records":dropped_records.to_string()})))
+        });
     }
 }
 

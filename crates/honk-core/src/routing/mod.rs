@@ -7,18 +7,15 @@ use std::{net::IpAddr, sync::Arc};
 
 mod domain;
 mod fingerprint;
-mod geo;
+pub(crate) mod geo;
 mod ir;
 #[cfg(any(feature = "legacy-tc", test))]
 mod lan_protection;
 mod lpm;
 
-#[cfg(feature = "native-api")]
 pub(crate) mod native;
 pub(crate) use domain::GeositeMatcher;
 use domain::{DomainMatcher, DomainRegistry};
-#[cfg(feature = "native-api")]
-pub(crate) use geo::GeoAssetSnapshot;
 pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
 pub(crate) use ir::SharedMatchers;
 pub use ir::{CompiledCondition, CompiledPredicate, IpMatcher, PortRange};
@@ -62,9 +59,7 @@ pub struct CompiledRoute {
     pub priority: u32,
     pub conditions: Vec<CompiledCondition>,
     pub action: RouteAction,
-    #[cfg(feature = "native-api")]
     pub(crate) source_index: usize,
-    #[cfg(feature = "native-api")]
     source: Box<[native::SourceCondition]>,
 }
 
@@ -124,40 +119,17 @@ fn conn_log_id(conn: &ConnectionInfo) -> String {
 #[derive(Debug, Clone)]
 struct CompiledRoutes {
     routes: Arc<[CompiledRoute]>,
-    geo_fingerprint: [u8; 32],
-    geo_requirements: GeoRequirements,
-    #[cfg(feature = "native-api")]
-    geo_assets: Arc<[GeoAssetSnapshot]>,
-}
-
-impl CompiledRoutes {
-    fn new(
-        routes: Vec<CompiledRoute>,
-        geo_fingerprint: [u8; 32],
-        #[cfg(feature = "native-api")] geo_assets: Vec<GeoAssetSnapshot>,
-        geo_requirements: GeoRequirements,
-    ) -> Self {
-        Self {
-            routes: routes.into(),
-            geo_fingerprint,
-            geo_requirements,
-            #[cfg(feature = "native-api")]
-            geo_assets: geo_assets.into(),
-        }
-    }
+    geo: geo::GeoSnapshot,
 }
 
 impl From<Vec<CompiledRoute>> for CompiledRoutes {
     fn from(routes: Vec<CompiledRoute>) -> Self {
         let requirements = GeoRequirements::default();
         let sources = GeoSourceSet::load(&requirements);
-        Self::new(
-            routes,
-            sources.fingerprint(),
-            #[cfg(feature = "native-api")]
-            Vec::new(),
-            requirements,
-        )
+        Self {
+            routes: routes.into(),
+            geo: sources.freeze(requirements, sources.fingerprint()),
+        }
     }
 }
 
@@ -265,9 +237,7 @@ impl Router {
                 rule_type,
                 rule_payload,
                 priority: rule.priority,
-                #[cfg(feature = "native-api")]
                 source_index,
-                #[cfg(feature = "native-api")]
                 source: conditions
                     .iter()
                     .map(|c| native::SourceCondition::new(c, &rule.condition))
@@ -282,8 +252,7 @@ impl Router {
             });
         }
 
-        // `sort_by_key` is stable, so equal priorities retain source order.
-        compiled.sort_by_key(|route| route.priority);
+        compiled.sort_unstable_by_key(|route| (route.priority, route.source_index));
         for (id, route) in compiled.iter_mut().enumerate() {
             route.id = id as u32;
         }
@@ -315,13 +284,10 @@ impl Router {
         let policy_fingerprint =
             fingerprint::policy(&compiled, &registry.keys, &fallback, geo_fingerprint);
         Ok(Self {
-            routes: CompiledRoutes::new(
-                compiled,
-                geo_fingerprint,
-                #[cfg(feature = "native-api")]
-                geo_sources.snapshots(&requirements),
-                requirements,
-            ),
+            routes: CompiledRoutes {
+                routes: compiled.into(),
+                geo: geo_sources.freeze(requirements, geo_fingerprint),
+            },
             fallback,
             domain_matchers: registry.matchers.into(),
             direct_marks: direct_marks.into(),
@@ -355,17 +321,8 @@ impl Router {
         })
     }
 
-    pub(crate) fn geo_fingerprint(&self) -> [u8; 32] {
-        self.routes.geo_fingerprint
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn geo_assets(&self) -> &[GeoAssetSnapshot] {
-        &self.routes.geo_assets
-    }
-
-    pub(crate) fn geo_requirements(&self) -> &GeoRequirements {
-        &self.routes.geo_requirements
+    pub(crate) fn geo(&self) -> &geo::GeoSnapshot {
+        &self.routes.geo
     }
 
     pub fn policy_fingerprint(&self) -> [u8; 32] {
@@ -504,7 +461,7 @@ impl Router {
                 })
     }
 
-    fn evaluate_predicate<const BOUNDED: bool>(
+    pub(crate) fn evaluate_predicate<const BOUNDED: bool>(
         &self,
         predicate: &CompiledPredicate,
         input: PredicateInput<'_>,
@@ -760,7 +717,6 @@ fn protocol_value(protocol: &str) -> u8 {
     }
 }
 
-#[cfg(any(feature = "native-api", test))]
 pub(crate) fn mac_string(mac: [u8; 6]) -> String {
     let mut text = String::with_capacity(17);
     for byte in mac_text(mac) {
@@ -769,7 +725,6 @@ pub(crate) fn mac_string(mac: [u8; 6]) -> String {
     text
 }
 
-#[cfg(any(feature = "native-api", test))]
 fn mac_text(mac: [u8; 6]) -> [u8; 17] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [b':'; 17];

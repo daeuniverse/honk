@@ -85,21 +85,18 @@ fn tcp_health_applies_to_fresh_admission_not_cached_packets_while_udp_stays_gate
     });
 }
 
-#[cfg(feature = "native-api")]
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
 fn accepted_prefix_failure_updates_real_tc_admission() {
     in_routed_health_vm(check_routed_tcp_health);
 }
 
-#[cfg(feature = "native-api")]
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
 fn accepted_udp_prefix_failure_updates_real_tc_admission() {
     in_routed_health_vm(check_routed_udp_health);
 }
 
-#[cfg(feature = "native-api")]
 fn in_routed_health_vm<F: Future<Output = ()> + 'static>(test: fn() -> F) {
     let kernel = std::env::var("HONK_CI_EXPECTED_KERNEL").unwrap_or_default();
     assert!(
@@ -123,7 +120,6 @@ fn in_routed_health_vm<F: Future<Output = ()> + 'static>(test: fn() -> F) {
     });
 }
 
-#[cfg(feature = "native-api")]
 async fn refuse_socks_connects(listener: tokio::net::TcpListener, port: u16, attempts: usize) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -144,7 +140,6 @@ async fn refuse_socks_connects(listener: tokio::net::TcpListener, port: u16, att
     }
 }
 
-#[cfg(feature = "native-api")]
 async fn check_routed_tcp_health() {
     use crate::control::ControlPlane;
     use crate::test_support::socks5_relay;
@@ -423,7 +418,6 @@ async fn check_routed_tcp_health() {
     stop_updates.await.unwrap();
 }
 
-#[cfg(feature = "native-api")]
 async fn check_routed_udp_health() {
     use crate::control::ControlPlane;
     use crate::test_support::routed_udp::{PASSWORD, Peer, dns_reply, front, trojan_peer};

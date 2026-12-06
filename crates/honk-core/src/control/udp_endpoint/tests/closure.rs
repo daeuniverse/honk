@@ -18,11 +18,8 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
         source: client,
         destination: dst,
         proxy: "direct".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
         native_flow_id: None,
-        #[cfg(feature = "native-api")]
         rule_traffic: None,
         rule: String::new(),
         rule_payload: String::new(),

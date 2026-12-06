@@ -711,7 +711,6 @@ async fn nonfinal_raw_udp53_keeps_sniffing_but_cannot_alias_a_must_route() {
     .expect("fallback identity must preserve sniffing and must finality");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test(flavor = "current_thread")]
 async fn dns_reply_credit_precedes_optional_flow_evidence() {
     let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -744,8 +743,8 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
                 .collect();
         })
         .await;
-        let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
-        native.core.flows.set_recording(record);
+        let native = crate::observe::test_support::attach(&mut plane).await;
+        native.flows.set_recording(record);
         let budget = MemoryBudget::new(32 << 20);
         let (scope, scope_owner) = scope(&budget);
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 2)
@@ -804,10 +803,10 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
                 vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
             );
             if record {
-                let flows = &native.core.flows;
+                let flows = &native.flows;
                 let page = flows
                     .page(
-                        crate::observe::flows::Filters::new(
+                        crate::observe::flows::read::Filters::new(
                             "udp".into(),
                             "all".into(),
                             None,
@@ -915,12 +914,11 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 ).unwrap().routing;
             }
             let (plane, _health) = plane(config).await;
-            #[cfg(feature = "native-api")]
             let (plane, recorded) = {
                 let mut plane = plane;
                 let handle = if disposition == "controller" {
-                    let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
-                    native.core.flows.set_recording(true);
+                    let native = crate::observe::test_support::attach(&mut plane).await;
+                    native.flows.set_recording(true);
                     Some(plane.spawn_handle())
                 } else { None };
                 (plane, handle)
@@ -928,17 +926,12 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
             let backend = Arc::clone(&plane.ebpf);
             let stats = Arc::clone(&plane.stats);
             let drain = Arc::clone(&plane.drain_tracker);
-            #[cfg(feature = "native-api")]
             let dns_api = {
-                let api = Arc::new(crate::native_api::dns::DnsApi::new(
-                    "packet-dns".into(),
-                    true,
-                    std::sync::Weak::new(),
-                ));
+                let api = Arc::new(crate::observe::DnsRecorder::new("packet-dns".into(), std::sync::Weak::new(), true));
                 plane
                     .dns_controller
                     .dns_service()
-                    .observer.attach(&api.recorder);
+                    .observer.attach(&api);
                 api
             };
             let held_queries: Vec<_> = match disposition {
@@ -970,7 +963,6 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(received, (false, true));
             } else {
                 let packet = packet(source, destination, 0, &query);
-                #[cfg(feature = "native-api")]
                 let admission = if let Some(handle) = &recorded {
                     let held = budget.reserve(budget.limit() - budget.used() - 64).unwrap();
                     let snapshot = handle.prepare_packet_routing_snapshot(scope.scope(), source, destination, "udp", 0, None, None, (true, Some(&budget))).await.unwrap();
@@ -978,8 +970,6 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                     drop(held);
                     Some(EndpointAdmission::new(snapshot, &budget).unwrap())
                 } else { None };
-                #[cfg(not(feature = "native-api"))]
-                let admission = None;
                 let received = match admission {
                     Some(admission) => endpoints.receive_admitted_with_source(scope.scope(), &packet, Instant::now(), admission, false, |_, _| true),
                     None => endpoints.receive_with_source(scope.scope(), &packet, Instant::now(), false, |_, _| true),
@@ -1053,17 +1043,12 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
             drop(held_queries);
             endpoints.shutdown().await.unwrap();
             owner.run().await.unwrap();
-            #[cfg(feature = "native-api")]
             if matches!(disposition, "controller" | "runtime_capacity") {
-                let response = dns_api.log_page_for_test();
-                let bytes = axum::body::to_bytes(response.into_body(), 262144)
-                    .await
-                    .unwrap();
-                let log: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(log["total"], 1);
-                assert_eq!(log["records"][0]["src"], source.to_string());
+                let log = dns_api.view();
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[log.len()-1].source.unwrap().to_string(), source.to_string());
                 assert_eq!(
-                    log["records"][0]["status"],
+                    crate::dns::response::presentation::answers::status(&log[log.len()-1].response),
                     if disposition == "controller" {
                         "NOERROR"
                     } else {
@@ -1512,11 +1497,9 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
             "Rule", "block",
         )));
         plane.set_mode_state(Arc::clone(&mode));
-        #[cfg(feature = "native-api")]
         let hold = {
-            let native =
-                crate::native_api::observation::NativeObservation::attach(&mut plane).await;
-            native.core.flows.set_recording(true);
+            let native = crate::observe::test_support::attach(&mut plane).await;
+            native.flows.set_recording(true);
             budget.reserve(budget.limit() - budget.used() - 64).unwrap()
         };
         let handle = plane.spawn_handle();
@@ -1532,12 +1515,10 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
                 0,
                 None,
                 None,
-                #[cfg(feature = "native-api")]
                 (true, Some(&budget)),
             )
             .await
             .unwrap();
-        #[cfg(feature = "native-api")]
         {
             assert!(snapshot.decision.trace_overflow);
             drop(hold);
@@ -1689,7 +1670,6 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
                 0,
                 None,
                 None,
-                #[cfg(feature = "native-api")]
                 (false, None),
             )
             .await
@@ -1714,7 +1694,6 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
                 0,
                 None,
                 None,
-                #[cfg(feature = "native-api")]
                 (false, None),
             )
             .await

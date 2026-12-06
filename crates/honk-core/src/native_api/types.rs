@@ -553,7 +553,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "logs": state.observation.logs.capability(),
             "dns_query": state.observation.dns.query_capability(),
             "dns_cache": state.observation.dns.cache_capability(),
-            "dns_log": super::dns::log::capability(&state.observation.core.dns),
+            "dns_log": super::dns::log::capability(&state.observation.dns),
             "dns_rules": dns_rules,
             "runtime_settings": super::settings::capability(state),
             "operations": {"available":true,"retention_seconds":super::operations::RETENTION.as_secs(),"max_replay_keys":super::operations::MAX_TOMBSTONES},
@@ -566,3 +566,17 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
 
 #[cfg(test)]
 mod tests;
+
+impl crate::degradations::Component {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Persistence => "persistence",
+            Self::StateCache => "state_cache",
+            Self::IfaceWatch => "iface_watch",
+            Self::PnameRouting => "pname_routing",
+            Self::UdpTrace => "udp_trace",
+            Self::QuicProbe => "quic_probe",
+            Self::InterfaceBinding => "interface_binding",
+        }
+    }
+}

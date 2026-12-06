@@ -3,6 +3,9 @@
 //! Uses [`DashMap`] for concurrent-safe access from multiple tokio tasks
 //! (accept loop, relay workers, and HTTP API handlers).
 
+#[cfg(any(test, feature = "native-api"))]
+mod observers;
+
 use dashmap::DashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -212,12 +215,9 @@ pub struct ConnectionEntry {
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub proxy: String,
-    #[cfg(feature = "native-api")]
     pub routed_outbound: Option<String>,
-    #[cfg(feature = "native-api")]
     pub native_flow_id: Option<String>,
     /// Generation and evaluation-order slot of the userspace rule that actually ran.
-    #[cfg(feature = "native-api")]
     pub rule_traffic: Option<(u64, u32)>,
     pub rule: String,
     pub rule_payload: String,
@@ -239,7 +239,6 @@ pub struct ConnectionEntry {
 }
 
 impl ConnectionEntry {
-    #[cfg(feature = "native-api")]
     fn rule_slot(&self, generation: u64) -> Option<usize> {
         self.rule_traffic
             .and_then(|(owner, index)| (owner == generation).then_some(index as usize))
@@ -272,14 +271,12 @@ impl ConnectionEntry {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Default)]
 struct RuleTrafficTable {
     generation: Option<u64>,
     closed: Vec<(AtomicU64, AtomicU64)>,
 }
 
-#[cfg(feature = "native-api")]
 impl RuleTrafficTable {
     fn flush(&self, entry: &ConnectionEntry) {
         let Some(generation) = self.generation else {
@@ -308,20 +305,25 @@ impl RuleTrafficTable {
 pub struct ConnectionTracker {
     entries: DashMap<uuid::Uuid, TrackedConnection>,
     consumers: AtomicU8,
-    #[cfg(feature = "native-api")]
     consumer_transition: parking_lot::Mutex<usize>,
-    #[cfg(not(feature = "native-api"))]
-    consumer_transition: parking_lot::Mutex<()>,
-    #[cfg(feature = "native-api")]
     rule_accounting: parking_lot::RwLock<RuleTrafficTable>,
-    #[cfg(feature = "native-api")]
     has_rule_accounting: std::sync::atomic::AtomicBool,
 }
 
 const API_CONSUMER: u8 = 1;
 const INTERRUPT_CONSUMER: u8 = 2;
-#[cfg(feature = "native-api")]
 const NATIVE_CONSUMER: u8 = 4;
+
+impl TryFrom<(&ConnectionTracker, uuid::Uuid)> for SelectedConnection {
+    type Error = CloseOutcome;
+    fn try_from((tracker, id): (&ConnectionTracker, uuid::Uuid)) -> Result<Self, Self::Error> {
+        let tracked = tracker.entries.get(&id).ok_or(CloseOutcome::Gone)?;
+        Ok(Self {
+            id,
+            owner: tracked.owner.clone(),
+        })
+    }
+}
 
 impl ConnectionTracker {
     /// Create an empty tracker.
@@ -329,28 +331,36 @@ impl ConnectionTracker {
         Self::default()
     }
 
+    fn set_consumer(&self, bit: u8, enabled: bool) {
+        if enabled {
+            self.consumers.fetch_or(bit, Ordering::AcqRel);
+        } else if self.consumers.fetch_and(!bit, Ordering::AcqRel) & !bit == 0 {
+            let table = self.rule_accounting.write();
+            self.entries.retain(|_, tracked| {
+                table.flush(&tracked.entry);
+                false
+            });
+        }
+    }
+
     /// Enable tracking for the Clash API.
     #[cfg(any(feature = "clash-api", test))]
     pub(crate) fn enable(&self) {
         let _transition = self.consumer_transition.lock();
-        self.consumers.fetch_or(API_CONSUMER, Ordering::AcqRel);
+        self.set_consumer(API_CONSUMER, true);
     }
 
     /// Enable tracking for interrupting group selections.
     pub(crate) fn enable_for_interrupts(&self) {
         let _transition = self.consumer_transition.lock();
-        self.consumers
-            .fetch_or(INTERRUPT_CONSUMER, Ordering::AcqRel);
+        self.set_consumer(INTERRUPT_CONSUMER, true);
     }
 
     /// Stop API-only tracking after its server terminates.
     #[cfg(any(feature = "clash-api", test))]
     pub(crate) fn disable_api(&self) {
         let _transition = self.consumer_transition.lock();
-        let previous = self.consumers.fetch_and(!API_CONSUMER, Ordering::AcqRel);
-        if previous & !API_CONSUMER == 0 {
-            self.clear_entries();
-        }
+        self.set_consumer(API_CONSUMER, false);
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -361,42 +371,8 @@ impl ConnectionTracker {
         self.consumers.load(Ordering::Acquire) & (API_CONSUMER | INTERRUPT_CONSUMER) != 0
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn enable_native(&self) {
-        let mut count = self.consumer_transition.lock();
-        *count += 1;
-        if *count == 1 {
-            self.consumers.fetch_or(NATIVE_CONSUMER, Ordering::AcqRel);
-        }
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn disable_native(&self) {
-        let mut count = self.consumer_transition.lock();
-        if *count == 0 {
-            return;
-        }
-        *count -= 1;
-        if *count != 0 {
-            return;
-        }
-        let previous = self.consumers.fetch_and(!NATIVE_CONSUMER, Ordering::AcqRel);
-        if previous & !NATIVE_CONSUMER == 0 {
-            self.clear_entries();
-        }
-    }
-
-    #[cfg(feature = "native-api")]
     pub(crate) fn native_enabled(&self) -> bool {
         self.consumers.load(Ordering::Acquire) & NATIVE_CONSUMER != 0
-    }
-
-    /// The visitor must not re-enter the tracker or acquire control-plane locks.
-    #[cfg(feature = "native-api")]
-    pub(crate) fn visit(&self, mut visitor: impl FnMut(&ConnectionEntry)) {
-        for entry in &self.entries {
-            visitor(&entry.value().entry);
-        }
     }
 
     /// Register a new connection and return its unique ID (UUID v4).
@@ -415,7 +391,6 @@ impl ConnectionTracker {
     fn insert(&self, entry: ConnectionEntry, owner: Option<Arc<ConnectionOwner>>) -> uuid::Uuid {
         let id = entry.id;
         let _previous = self.entries.insert(id, TrackedConnection { entry, owner });
-        #[cfg(feature = "native-api")]
         if let Some(previous) = _previous {
             self.rule_accounting.read().flush(&previous.entry);
         }
@@ -491,33 +466,6 @@ impl ConnectionTracker {
                 })
             })
             .collect()
-    }
-
-    #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
-    pub(crate) async fn close_id(&self, id: &str) -> CloseOutcome {
-        let Ok(key) = uuid::Uuid::parse_str(id) else {
-            return CloseOutcome::Gone;
-        };
-        if key
-            .as_hyphenated()
-            .encode_lower(&mut uuid::Uuid::encode_buffer())
-            != id
-        {
-            return CloseOutcome::Gone;
-        }
-        let selected = self.entries.get(&key).map(|tracked| SelectedConnection {
-            id: key,
-            owner: tracked.owner.clone(),
-        });
-        match selected {
-            Some(selected) => self.close_selected(selected).await,
-            None => CloseOutcome::Gone,
-        }
-    }
-
-    #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
-    pub(crate) async fn close_selected(&self, selected: SelectedConnection) -> CloseOutcome {
-        self.start_close(selected).wait().await
     }
 
     pub(crate) fn start_close(&self, selected: SelectedConnection) -> CloseRequest {
@@ -601,7 +549,6 @@ impl ConnectionTracker {
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn reset_rule_traffic(&self, generation: u64, slot_count: usize) {
         let closed = (0..slot_count).map(|_| Default::default()).collect();
         let mut table = self.rule_accounting.write();
@@ -612,65 +559,8 @@ impl ConnectionTracker {
         };
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn rule_traffic_snapshot(
-        &self,
-        generation: u64,
-        slot_count: usize,
-        deadline: Instant,
-    ) -> Option<Vec<(u64, u64)>> {
-        // A connection is either live or flushed, never both. Live counters are sampled independently.
-        let table = self.rule_accounting.try_write_until(deadline)?;
-        if Instant::now() >= deadline {
-            return None;
-        }
-        let mut totals = vec![(0u64, 0u64); slot_count];
-        match table.generation {
-            None => {}
-            Some(current) if current != generation => return None,
-            Some(_) => {
-                let length = slot_count.min(table.closed.len());
-                let slots = &mut totals[..length];
-                for (index, (slot, (up, down))) in slots.iter_mut().zip(&table.closed).enumerate() {
-                    if index.is_multiple_of(256) && Instant::now() >= deadline {
-                        return None;
-                    }
-                    *slot = (up.load(Ordering::Relaxed), down.load(Ordering::Relaxed));
-                }
-                for (index, tracked) in self.entries.iter().enumerate() {
-                    if index.is_multiple_of(256) && Instant::now() >= deadline {
-                        return None;
-                    }
-                    let entry = &tracked.entry;
-                    if let Some((up, down)) =
-                        entry.rule_slot(generation).and_then(|i| slots.get_mut(i))
-                    {
-                        *up = up.saturating_add(entry.upload.load(Ordering::Relaxed));
-                        *down = down.saturating_add(entry.download.load(Ordering::Relaxed));
-                    }
-                }
-            }
-        }
-        (Instant::now() < deadline).then_some(totals)
-    }
-
-    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
-    fn clear_entries(&self) {
-        #[cfg(feature = "native-api")]
-        {
-            let table = self.rule_accounting.write();
-            self.entries.retain(|_, tracked| {
-                table.flush(&tracked.entry);
-                false
-            });
-        }
-        #[cfg(not(feature = "native-api"))]
-        self.entries.clear();
-    }
-
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &uuid::Uuid) {
-        #[cfg(feature = "native-api")]
         {
             let active = || self.has_rule_accounting.load(Ordering::Acquire);
             if !active() && (self.entries.remove_if(id, |_, _| !active()).is_some() || !active()) {
@@ -681,8 +571,6 @@ impl ConnectionTracker {
                 table.flush(&removed.entry);
             }
         }
-        #[cfg(not(feature = "native-api"))]
-        self.entries.remove(id);
     }
 
     /// Return a point-in-time snapshot of all active connections.
@@ -707,7 +595,6 @@ mod tests {
         assert!(tracker.is_enabled());
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_consumer_preserves_other_observers() {
         let tracker = ConnectionTracker::new();
@@ -726,7 +613,6 @@ mod tests {
         assert!(tracker.needs_rule_details());
     }
 
-    #[cfg(feature = "native-api")]
     fn entry(id: &str) -> ConnectionEntry {
         ConnectionEntry {
             id: id.parse().unwrap(),
@@ -751,7 +637,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn concurrent_rule_closes_preserve_each_slot_and_saturate() {
         let tracker = ConnectionTracker::new();
@@ -826,7 +711,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_enable_cannot_overtake_last_consumer_clear() {
         let tracker = Arc::new(ConnectionTracker::new());

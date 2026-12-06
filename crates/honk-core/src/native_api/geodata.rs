@@ -14,7 +14,7 @@ use super::operations::{OperationKind, Reservation};
 use super::{ApiError, ErrorCode, NativeState, config, parse_query, timestamp, types::RequestId};
 use crate::download_route::{self, Detour, Failed, Outbounds};
 use crate::marked_http::Deadline;
-use crate::routing::{GeoAssetSnapshot, GeoRequirements};
+use crate::routing::{GeoRequirements, geo::GeoAssetSnapshot};
 
 mod sources;
 #[cfg(test)]
@@ -113,8 +113,15 @@ pub(crate) async fn capture_assets(
     // Reload publishes under the same router-before-config lock order.
     let router = traffic_router.read().await;
     let config = config.read().await;
-    let mut assets = router.geo_assets().to_vec();
-    for asset in dns.geo_assets() {
+    let mut assets = router.geo().as_ref().to_vec();
+    for asset in dns
+        .forwarder()
+        .routing_snapshot()
+        .geo()
+        .as_ref()
+        .iter()
+        .cloned()
+    {
         if let Some(previous) = assets
             .iter_mut()
             .find(|previous| previous.kind == asset.kind)

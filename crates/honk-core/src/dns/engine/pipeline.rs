@@ -147,6 +147,7 @@ pub(super) struct ExecutionContext<'a> {
     pub(super) cache_key: CacheKey,
     pub(super) logical_upstream: UpstreamTag,
     pub(super) request_scope: RequestScope,
+    pub(super) capture_cache_id: bool,
     pub(super) reuse_eligible: bool,
     pub(super) options: &'a ResolveOptions,
     pub(super) mode: ResolveMode,
@@ -244,6 +245,7 @@ pub(crate) async fn resolve_with_owner(
         crate::observe::flows::dns::source("hosts", Some("bypass"));
         return Ok(outcome);
     }
+    let capture_cache_id = evidence.is_some() || crate::observe::flows::dns::cache_entry_demanded();
     let prepared = engine.prepare_parsed(
         parsed,
         metadata,
@@ -288,6 +290,7 @@ pub(crate) async fn resolve_with_owner(
         cache_key: resolve_key,
         logical_upstream,
         request_scope: request_scope.clone(),
+        capture_cache_id,
         reuse_eligible,
         options,
         mode,

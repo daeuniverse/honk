@@ -1,6 +1,5 @@
 use super::overall_dial_timeout;
 use super::routing::{RoutingDecision, build_connection_info, connection_chains};
-#[cfg(feature = "native-api")]
 use crate::control::udp_endpoint::EndpointObservation;
 use crate::control::udp_endpoint::{
     RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal, UdpTrafficEvidence,
@@ -10,7 +9,7 @@ use crate::group::SelectionNetwork;
 
 use super::observation::ConnectionObservation;
 
-#[cfg(all(feature = "native-api", feature = "legacy-tc"))]
+#[cfg(feature = "legacy-tc")]
 fn kernel_enforcement(
     observation: &ConnectionObservation,
     action: &'static str,
@@ -41,9 +40,7 @@ impl ControlPlaneHandle {
         &self,
         lease: UdpInitLease,
     ) -> anyhow::Result<()> {
-        #[cfg(feature = "native-api")]
         let mut lease = lease;
-        #[cfg(feature = "native-api")]
         let captured = lease.packet_observation.take();
         #[cfg(feature = "legacy-tc")]
         let pending_cleanup = if lease.decision_token() == 0 {
@@ -68,21 +65,14 @@ impl ControlPlaneHandle {
                 crate::observe::vocab::Network::Udp,
                 lease.client_addr(),
                 lease.original_dst(),
-                #[cfg(feature = "native-api")]
                 lease
                     .packet_source()
                     .map(|source| source.memory_budget())
                     .or(self.udp_pool.packet_memory_budget()),
-                #[cfg(not(feature = "native-api"))]
-                None,
             )
         };
-        #[cfg(feature = "native-api")]
         let mut observation = captured.unwrap_or_else(begin);
-        #[cfg(not(feature = "native-api"))]
-        let observation = begin();
         let native_terminal = lease.set_native_flow(observation.flow().cloned());
-        #[cfg(feature = "native-api")]
         if native_terminal.is_none() {
             observation = ConnectionObservation::default();
         }
@@ -106,7 +96,6 @@ impl ControlPlaneHandle {
                 }
                 result = self.initialize_udp_connection(
                     lease,
-                    #[cfg(feature = "native-api")]
                     &mut observation,
                 ) => {
                     let Err(error) = result else {
@@ -145,11 +134,9 @@ impl ControlPlaneHandle {
     async fn initialize_udp_connection(
         &self,
         mut lease: UdpInitLease,
-        #[cfg(feature = "native-api")] observation: &mut ConnectionObservation,
+        observation: &mut ConnectionObservation,
     ) -> anyhow::Result<()> {
         // Inert observation is a zero-sized value, so no borrow joins this future's state.
-        #[cfg(not(feature = "native-api"))]
-        let mut observation = ConnectionObservation;
         let native_terminal = lease.native_terminal();
         observation.packet_route(lease.take_packet_route());
         let client_addr = lease.client_addr();
@@ -168,7 +155,6 @@ impl ControlPlaneHandle {
         }
         let data = lease.first_payload();
         let raw_dns_route = lease.raw_dns_route();
-        #[cfg(feature = "native-api")]
         let packet_route_budget = (observation.is_recording()
             && !lease.owner().has_kernel_capture())
         .then(|| {
@@ -182,7 +168,7 @@ impl ControlPlaneHandle {
             None
         } else {
             Some(match lease.packet_routing.take() {
-                Some(snapshot) => snapshot,
+                Some(snapshot) => *snapshot,
                 None => {
                     self.prepare_packet_routing_snapshot(
                         lease.scope(),
@@ -194,7 +180,6 @@ impl ControlPlaneHandle {
                             .ok_or_else(|| anyhow::anyhow!("packet UDP has no admitted DSCP"))?,
                         lease.packet_source(),
                         None,
-                        #[cfg(feature = "native-api")]
                         (observation.is_recording(), packet_route_budget.as_ref()),
                     )
                     .await?
@@ -292,27 +277,21 @@ impl ControlPlaneHandle {
             return Ok(());
         }
 
-        let (mut handoff, original_group) =
-            if raw_dns_route.is_some() || !lease.owner().has_kernel_capture() {
-                (None, None)
-            } else {
-                let tuples = build_tuples_key(
-                    original_dst.ip(),
-                    original_dst.port(),
-                    client_addr.ip(),
-                    client_addr.port(),
-                    17, // UDP
-                );
-                self.lookup_udp_handoff(
-                    &tuples,
-                    lease.owner(),
-                    #[cfg(feature = "native-api")]
-                    observation,
-                    #[cfg(feature = "native-api")]
-                    lease.packet_trace_id(),
-                )
+        let (mut handoff, original_group) = if raw_dns_route.is_some()
+            || !lease.owner().has_kernel_capture()
+        {
+            (None, None)
+        } else {
+            let tuples = build_tuples_key(
+                original_dst.ip(),
+                original_dst.port(),
+                client_addr.ip(),
+                client_addr.port(),
+                17, // UDP
+            );
+            self.lookup_udp_handoff(&tuples, lease.owner(), observation, lease.packet_trace_id())
                 .await?
-            };
+        };
         observation.handoff(
             handoff.as_mut(),
             raw_dns_route.is_none() && lease.owner().has_kernel_capture(),
@@ -381,7 +360,6 @@ impl ControlPlaneHandle {
             .map(|owner| owner.name());
         let group_owner =
             handoff_group.is_some() || matches!(&raw_dns_route, Some(RawDnsRoute::Group(_)));
-        #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
         let (mut route, rule_generation) = if let Some(snapshot) = &mut packet_routing {
             let mut input =
                 build_connection_info(quic_domain.clone(), original_dst, client_addr, "udp", None);
@@ -391,14 +369,10 @@ impl ControlPlaneHandle {
                 dial_mode,
                 &input,
                 domain_verified,
-                #[cfg(feature = "native-api")]
                 (observation.is_recording(), packet_route_budget.as_ref()),
             )
             .await?;
-            #[cfg(feature = "native-api")]
             let rule_generation = snapshot.generation;
-            #[cfg(not(feature = "native-api"))]
-            let rule_generation = 0u64;
             (std::mem::take(&mut snapshot.decision), rule_generation)
         } else if let Some(raw_dns_route) = &raw_dns_route {
             let (outbound, mark) = match raw_dns_route {
@@ -425,7 +399,6 @@ impl ControlPlaneHandle {
                 "udp",
                 handoff.as_ref(),
             );
-            #[cfg(feature = "native-api")]
             {
                 self.prepare_routing(
                     dial_mode,
@@ -437,22 +410,7 @@ impl ControlPlaneHandle {
                 )
                 .await
             }
-            #[cfg(not(feature = "native-api"))]
-            {
-                (
-                    self.prepare_routing(
-                        dial_mode,
-                        &conn_info,
-                        domain_verified,
-                        handoff.as_ref(),
-                        handoff_group,
-                    )
-                    .await,
-                    0u64,
-                )
-            }
         };
-        #[cfg(feature = "native-api")]
         let rule_traffic = route.rule_traffic(rule_generation);
         observation.routed(&mut route);
         #[cfg(feature = "legacy-tc")]
@@ -510,14 +468,12 @@ impl ControlPlaneHandle {
                         )
                         .await
                         .inspect_err(|_| {
-                            #[cfg(feature = "native-api")]
                             kernel_enforcement(
                                 observation,
                                 "activate_direct",
                                 Some("direct_activation_failed"),
                             );
                         })?;
-                    #[cfg(feature = "native-api")]
                     kernel_enforcement(observation, "activate_direct", None);
                     if let Some(domain) = &quic_domain
                         && Self::should_write_sniffed_domain_bitmap(
@@ -546,10 +502,8 @@ impl ControlPlaneHandle {
                 }
                 Some(honk_ebpf_common::OutboundIndex::Block) => {
                     verdicts.block(*identity, lease).await.inspect_err(|_| {
-                        #[cfg(feature = "native-api")]
                         kernel_enforcement(observation, "drop", Some("block_failed"));
                     })?;
-                    #[cfg(feature = "native-api")]
                     kernel_enforcement(observation, "drop", None);
                     if let Some(terminal) = &native_terminal {
                         terminal.outcome(UdpTerminal::PolicyBlock);
@@ -585,7 +539,6 @@ impl ControlPlaneHandle {
                 &*current_config
             };
             let tracking = self.connection_tracker.is_enabled();
-            #[cfg(feature = "native-api")]
             let pinned_native =
                 if observation.is_recording() || mode_decision.group_id.is_some() || tracking {
                     match &packet_routing {
@@ -595,7 +548,6 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
-            #[cfg(feature = "native-api")]
             let mode_constraint = if let Some(expected) = &mode_decision.group_id {
                 if pinned_native
                     .as_ref()
@@ -609,7 +561,6 @@ impl ControlPlaneHandle {
             } else {
                 mode_constraint
             };
-            #[cfg(feature = "native-api")]
             if observation.is_recording()
                 && let Some((generation, catalog)) = &pinned_native
             {
@@ -660,11 +611,9 @@ impl ControlPlaneHandle {
                     Some(observer) => observer.sync_scope(select),
                     None => select(),
                 };
-            #[cfg(feature = "native-api")]
             observation.selection_observed(plan.observation.as_ref(), plan.health_family);
             let close_group_id = tracking.then_some({
                 move |name: &str, manager: &crate::group::GroupManager| {
-                    #[cfg(feature = "native-api")]
                     if let Some((_, catalog)) = &pinned_native {
                         return catalog.groups.get(name).cloned();
                     }
@@ -710,14 +659,12 @@ impl ControlPlaneHandle {
                 .activate_proxy(*identity, &lease, final_outbound, mark.unwrap_or(0))
                 .await
                 .inspect_err(|_| {
-                    #[cfg(feature = "native-api")]
                     kernel_enforcement(
                         observation,
                         "activate_proxy",
                         Some("proxy_activation_failed"),
                     );
                 })?;
-            #[cfg(feature = "native-api")]
             kernel_enforcement(observation, "activate_proxy", None);
         }
 
@@ -754,7 +701,6 @@ impl ControlPlaneHandle {
                 transport_deadline,
                 &runtime_generation,
                 &selection_manager,
-                #[cfg(feature = "native-api")]
                 observation,
             )
             .await?
@@ -783,7 +729,6 @@ impl ControlPlaneHandle {
             reporter: score_reporter,
             chain: selection_chain,
             evidence,
-            #[cfg(feature = "native-api")]
             mut attempt,
         } = prepared;
         observation.udp_dial_mode(
@@ -842,12 +787,10 @@ impl ControlPlaneHandle {
         // Final promotion remains pre-publication and inside the unchanged
         // absolute preparation deadline.
         let source_pool = Arc::clone(&self.udp_pool);
-        #[cfg(feature = "native-api")]
         let commit_observer = attempt.as_ref().and_then(|attempt| attempt.observer());
         let transport = tokio::select! {
             biased;
             _ = tokio::time::sleep_until(transport_deadline) => {
-                #[cfg(feature = "native-api")]
                 if let Some(attempt) = &mut attempt {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_timeout")));
                     if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::UdpCommitTimeout); }
@@ -886,7 +829,6 @@ impl ControlPlaneHandle {
                         .await
                         .map(CommittedEndpointTransport::Source),
                 }};
-                #[cfg(feature = "native-api")]
                 if let Some(observer) = &commit_observer {
                     return observer.scope(operation).await;
                 }
@@ -894,7 +836,6 @@ impl ControlPlaneHandle {
             } => match result {
                 Ok(transport) => transport,
                 Err(error) => {
-                    #[cfg(feature = "native-api")]
                     if let Some(attempt) = &mut attempt {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_failed")));
                     if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::UdpCommitFailed); }
@@ -913,7 +854,6 @@ impl ControlPlaneHandle {
                 }
             }
         };
-        #[cfg(feature = "native-api")]
         {
             if let Some(attempt) = &mut attempt {
                 attempt.udp_finished(true);
@@ -989,7 +929,6 @@ impl ControlPlaneHandle {
         };
         endpoint.bind_packet_source(lease.packet_source().cloned())?;
         endpoint.set_traffic_evidence(evidence.clone());
-        #[cfg(feature = "native-api")]
         {
             endpoint.native = EndpointObservation::new(native_terminal.clone(), commit_observer);
         }
@@ -1082,14 +1021,11 @@ impl ControlPlaneHandle {
                         source: client_addr,
                         destination: original_dst,
                         proxy: node.name.clone(),
-                        #[cfg(feature = "native-api")]
                         routed_outbound: self
                             .connection_tracker
                             .native_enabled()
                             .then(|| outbound_name.clone()),
-                        #[cfg(feature = "native-api")]
                         rule_traffic,
-                        #[cfg(feature = "native-api")]
                         native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
                         rule,
                         rule_payload,

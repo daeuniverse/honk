@@ -84,9 +84,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
                 Default::default(),
                 &HashMap::new(),
                 true,
-                #[cfg(feature = "native-api")]
                 &HashMap::new(),
-                #[cfg(feature = "native-api")]
                 &ConnectionObservation::default(),
             )
             .await;
@@ -172,9 +170,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             Default::default(),
             &HashMap::new(),
             false,
-            #[cfg(feature = "native-api")]
             &HashMap::new(),
-            #[cfg(feature = "native-api")]
             &ConnectionObservation::default(),
         )
         .await;

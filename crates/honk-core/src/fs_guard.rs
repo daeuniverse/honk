@@ -15,10 +15,8 @@ use std::path::PathBuf;
 
 use nix::NixPath;
 use nix::errno::Errno;
-#[cfg(any(target_os = "linux", feature = "native-api"))]
 use nix::fcntl::renameat;
 use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, open, openat};
-#[cfg(any(test, target_os = "linux", feature = "native-api"))]
 use nix::sys::stat::fstat;
 use nix::sys::stat::{FileStat, Mode, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
@@ -38,6 +36,13 @@ pub(crate) struct LockedDir(Flock<File>);
 #[derive(Clone, Copy)]
 pub(crate) struct PinnedDirRef<'a>(BorrowedFd<'a>);
 
+impl TryFrom<&PinnedDir> for PinnedDir {
+    type Error = io::Error;
+    fn try_from(directory: &PinnedDir) -> Result<Self, Self::Error> {
+        directory.0.try_clone().map(Self)
+    }
+}
+
 impl PinnedDir {
     /// Opens `path` as a directory without following a symlink at the final
     /// component.
@@ -45,25 +50,6 @@ impl PinnedDir {
         open(path, DIR_FLAGS, Mode::empty())
             .map(File::from)
             .map(Self)
-    }
-
-    /// Walks `path` from `/` one component at a time with `O_DIRECTORY | O_NOFOLLOW`.
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn open_walk(path: &Path) -> nix::Result<Self> {
-        use std::ffi::OsStr;
-        use std::path::Component;
-
-        let mut directory = Self::open_final(Path::new("/"))?;
-        for component in path.components() {
-            let name = match component {
-                Component::RootDir | Component::CurDir => continue,
-                Component::Normal(name) => name,
-                Component::ParentDir => OsStr::new(".."),
-                Component::Prefix(_) => return Err(Errno::EINVAL),
-            };
-            directory = directory.open_dir(name)?;
-        }
-        Ok(directory)
     }
 
     #[cfg(target_os = "linux")]
@@ -81,11 +67,6 @@ impl PinnedDir {
 
     pub(crate) fn as_ref(&self) -> PinnedDirRef<'_> {
         PinnedDirRef(self.0.as_fd())
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn try_clone(&self) -> io::Result<Self> {
-        self.0.try_clone().map(Self)
     }
 
     pub(crate) fn metadata(&self) -> io::Result<Metadata> {
@@ -132,25 +113,12 @@ impl PinnedDir {
         self.as_ref().is_same_regular_file(name, file)
     }
 
-    #[cfg(any(target_os = "linux", feature = "native-api"))]
     pub(crate) fn rename_replace<P1, P2>(&self, from: &P1, to: &P2) -> nix::Result<()>
     where
         P1: ?Sized + NixPath,
         P2: ?Sized + NixPath,
     {
         self.as_ref().rename_replace(from, to)
-    }
-
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(test, feature = "native-api")
-    ))]
-    pub(crate) fn rename_noreplace<P1, P2>(&self, from: &P1, to: &P2) -> nix::Result<()>
-    where
-        P1: ?Sized + NixPath,
-        P2: ?Sized + NixPath,
-    {
-        self.as_ref().rename_noreplace(from, to)
     }
 
     pub(crate) fn unlink_file<P: ?Sized + NixPath>(&self, name: &P) -> nix::Result<()> {
@@ -161,16 +129,18 @@ impl PinnedDir {
     pub(crate) fn read_dir(&self) -> io::Result<std::fs::ReadDir> {
         self.as_ref().read_dir()
     }
-
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn matches_walked_path(&self, path: &Path) -> nix::Result<bool> {
-        self.as_ref().matches_walked_path(path)
-    }
 }
 
 impl LockedDir {
     pub(crate) fn as_ref(&self) -> PinnedDirRef<'_> {
         PinnedDirRef(self.0.as_fd())
+    }
+}
+
+impl TryFrom<PinnedDirRef<'_>> for FileStat {
+    type Error = Errno;
+    fn try_from(directory: PinnedDirRef<'_>) -> Result<Self, Self::Error> {
+        fstat(directory.0)
     }
 }
 
@@ -234,7 +204,6 @@ impl PinnedDirRef<'_> {
             && (named.st_dev, named.st_ino) == (expected.st_dev, expected.st_ino))
     }
 
-    #[cfg(any(target_os = "linux", feature = "native-api"))]
     pub(crate) fn rename_replace<P1, P2>(self, from: &P1, to: &P2) -> nix::Result<()>
     where
         P1: ?Sized + NixPath,
@@ -289,14 +258,6 @@ impl PinnedDirRef<'_> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn read_dir(self) -> io::Result<std::fs::ReadDir> {
         std::fs::read_dir(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
-    }
-
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn matches_walked_path(self, path: &Path) -> nix::Result<bool> {
-        let current = PinnedDir::open_walk(path)?;
-        let expected = fstat(self.0)?;
-        let actual = fstat(&current.0)?;
-        Ok((expected.st_dev, expected.st_ino) == (actual.st_dev, actual.st_ino))
     }
 }
 

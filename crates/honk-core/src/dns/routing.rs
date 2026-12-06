@@ -16,7 +16,6 @@ mod compiler {
     pub(super) struct CompiledRequestRule {
         pub(super) conditions: Vec<CompiledCond>,
         pub(super) action: DnsRequestAction,
-        #[cfg(feature = "native-api")]
         pub(super) source_conditions: Vec<honk_config::dns::DnsCond>,
     }
 
@@ -24,7 +23,6 @@ mod compiler {
     pub(super) struct CompiledResponseRule {
         pub(super) conditions: Vec<CompiledCond>,
         pub(super) action: DnsResponseAction,
-        #[cfg(feature = "native-api")]
         pub(super) source_conditions: Vec<honk_config::dns::DnsCond>,
     }
 
@@ -62,7 +60,6 @@ mod compiler {
                 Ok(CompiledRequestRule {
                     conditions: compile_conditions(&rule.conditions, assets, shared, true)?,
                     action: rule.action.clone(),
-                    #[cfg(feature = "native-api")]
                     source_conditions: rule.conditions.clone(),
                 })
             })
@@ -74,7 +71,6 @@ mod compiler {
                 Ok(CompiledResponseRule {
                     conditions: compile_conditions(&rule.conditions, assets, shared, false)?,
                     action: rule.action.clone(),
-                    #[cfg(feature = "native-api")]
                     source_conditions: rule.conditions.clone(),
                 })
             })
@@ -428,10 +424,7 @@ pub struct DnsRouter {
     response_fallback: DnsResponseAction,
     fixed_domain_ttl: HashMap<String, u32>,
     rule_count: usize,
-    geo_fingerprint: [u8; 32],
-    geo_requirements: GeoRequirements,
-    #[cfg(feature = "native-api")]
-    geo_assets: std::sync::Arc<[crate::routing::GeoAssetSnapshot]>,
+    geo: crate::routing::geo::GeoSnapshot,
 }
 
 impl DnsRouter {
@@ -517,10 +510,10 @@ impl DnsRouter {
             response_rules: compiled.response_rules,
             response_fallback: response.fallback.clone(),
             fixed_domain_ttl: fixed_domain_ttl.clone(),
-            geo_fingerprint: geo_sources.fingerprint_for(requirements),
-            geo_requirements: requirements.clone(),
-            #[cfg(feature = "native-api")]
-            geo_assets: geo_sources.snapshots(requirements).into(),
+            geo: geo_sources.freeze(
+                requirements.clone(),
+                geo_sources.fingerprint_for(requirements),
+            ),
         })
     }
 
@@ -535,7 +528,6 @@ impl DnsRouter {
         self.select_request_with_source(domain, qtype, source_ip).0
     }
 
-    #[cfg_attr(not(feature = "native-api"), allow(clippy::unused_enumerate_index))]
     pub(crate) fn select_request_with_source(
         &self,
         domain: &str,
@@ -546,7 +538,6 @@ impl DnsRouter {
         let mut capture =
             crate::observe::flows::dns::RuleCapture::request(domain, qtype, source_ip);
         for (_index, rule) in self.request_rules.iter().enumerate() {
-            #[cfg(feature = "native-api")]
             if let Some(capture) = &mut capture {
                 capture.begin_rule(Some(_index), &rule.source_conditions);
             }
@@ -593,7 +584,6 @@ impl DnsRouter {
 
     /// Select a response route for a domain that has already been normalized
     /// to ASCII lowercase by the DNS query parser.
-    #[cfg_attr(not(feature = "native-api"), allow(clippy::unused_enumerate_index))]
     pub(crate) fn select_response_normalized(
         &self,
         domain: &str,
@@ -616,7 +606,6 @@ impl DnsRouter {
             from_upstream,
         );
         for (_index, rule) in self.response_rules.iter().enumerate() {
-            #[cfg(feature = "native-api")]
             if let Some(capture) = &mut capture {
                 capture.begin_rule(Some(_index), &rule.source_conditions);
             }
@@ -692,17 +681,8 @@ impl DnsRouter {
         self.rule_count
     }
 
-    pub(crate) fn geo_fingerprint(&self) -> [u8; 32] {
-        self.geo_fingerprint
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn geo_assets(&self) -> &[crate::routing::GeoAssetSnapshot] {
-        &self.geo_assets
-    }
-
-    pub(crate) fn geo_requirements_snapshot(&self) -> &GeoRequirements {
-        &self.geo_requirements
+    pub(crate) fn geo(&self) -> &crate::routing::geo::GeoSnapshot {
+        &self.geo
     }
     #[cfg(test)]
     pub(crate) fn geosite_matchers(&self) -> Vec<&std::sync::Arc<crate::routing::GeositeMatcher>> {

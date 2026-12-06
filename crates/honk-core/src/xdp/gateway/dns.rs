@@ -449,25 +449,32 @@ impl GatewayDnsBank {
         self.state.lock().counters.skipped += count as u64;
     }
 
-    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
-    pub(crate) fn realm_revocations(&self, output: &mut [(u32, u64); 64]) -> usize {
-        let state = self.state.lock();
-        for (row, &(_, realm)) in output.iter_mut().zip(&self.bindings) {
-            *row = (realm, state.epochs[realm as usize].revocations);
-        }
-        self.bindings.len().min(output.len())
+    pub(crate) fn stats(&self) -> GatewayDnsCounters {
+        self.sample_stats(&mut []).0
     }
 
-    pub(crate) fn stats(&self) -> GatewayDnsCounters {
+    pub(crate) fn sample_stats(&self, per_realm: &mut [(u32, u64)]) -> (GatewayDnsCounters, usize) {
         let state = self.state.lock();
-        GatewayDnsCounters {
-            revocations: self
-                .bindings
-                .iter()
-                .map(|&(_, realm)| state.epochs[realm as usize].revocations)
-                .fold(0, u64::saturating_add),
-            ..state.counters
-        }
+        let written = self.bindings.len().min(per_realm.len());
+        let mut rows = per_realm.iter_mut();
+        let revocations = self
+            .bindings
+            .iter()
+            .map(|&(_, realm)| {
+                let count = state.epochs[realm as usize].revocations;
+                if let Some(row) = rows.next() {
+                    *row = (realm, count);
+                }
+                count
+            })
+            .fold(0, u64::saturating_add);
+        (
+            GatewayDnsCounters {
+                revocations,
+                ..state.counters
+            },
+            written,
+        )
     }
 }
 

@@ -1,16 +1,15 @@
 use super::*;
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn native_log_records_one_client_completion_not_internal_resolution() {
     let (controller, _) =
         test_controller(response_with_txid("example.com", 0x1234), Duration::ZERO);
-    let api = Arc::new(crate::native_api::dns::DnsApi::new(
+    let api = Arc::new(crate::observe::DnsRecorder::new(
         "tcp-log".into(),
-        true,
         std::sync::Weak::new(),
+        true,
     ));
-    controller.dns_service().observer.attach(&api.recorder);
+    controller.dns_service().observer.attach(&api);
     let query = query_with_txid("example.com", 0x1234);
     controller
         .dns_service()
@@ -30,18 +29,19 @@ async fn native_log_records_one_client_completion_not_internal_resolution() {
     assert_eq!(response[3] & 15, 0);
     drop(client);
     task.await.unwrap();
-    let response = api.log_page_for_test();
-    let body = axum::body::to_bytes(response.into_body(), 262144)
-        .await
-        .unwrap();
-    let log: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(log["total"], 1);
-    assert_eq!(log["records"][0]["src"], source.to_string());
-    assert_eq!(log["records"][0]["status"], "NOERROR");
-    assert_eq!(log["records"][0]["question"]["name"], "example.com.");
+    let log = api.view();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[log.len() - 1].source.unwrap().to_string(),
+        source.to_string()
+    );
+    assert_eq!(
+        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        "NOERROR"
+    );
+    assert_eq!(log[log.len() - 1].question.name, "example.com.");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn native_log_keeps_admission_refusal_and_forward_failure() {
     let upstream = Arc::new(SlowUpstream {
@@ -58,12 +58,12 @@ async fn native_log_keeps_admission_refusal_and_forward_failure() {
         action: honk_config::dns::DnsRequestAction::Upstream("default".into()),
     }];
     let controller = controller_with_dns_config(upstream, &config);
-    let api = Arc::new(crate::native_api::dns::DnsApi::new(
+    let api = Arc::new(crate::observe::DnsRecorder::new(
         "tcp-errors".into(),
-        true,
         std::sync::Weak::new(),
+        true,
     ));
-    controller.dns_service().observer.attach(&api.recorder);
+    controller.dns_service().observer.attach(&api);
     let held: Vec<_> = (0..2048)
         .map(|_| controller.try_admit_query(false).unwrap())
         .collect();
@@ -86,16 +86,24 @@ async fn native_log_keeps_admission_refusal_and_forward_failure() {
     assert_eq!(read_tcp_response(&mut client).await[3] & 15, 2);
     drop(client);
     task.await.unwrap();
-    let response = api.log_page_for_test();
-    let body = axum::body::to_bytes(response.into_body(), 262144)
-        .await
-        .unwrap();
-    let log: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(log["total"], 2);
-    assert_eq!(log["records"][0]["status"], "SERVFAIL");
-    assert_eq!(log["records"][1]["status"], "REFUSED");
-    assert_eq!(log["records"][0]["route"]["source"], "dns.routing");
-    assert_eq!(log["records"][1]["route"]["source"], "default");
+    let log = api.view();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        "SERVFAIL"
+    );
+    assert_eq!(
+        crate::dns::response::presentation::answers::status(&log[log.len() - 2].response),
+        "REFUSED"
+    );
+    assert_eq!(
+        log[log.len() - 1].route,
+        crate::dns::outcome::RouteSource::Routing
+    );
+    assert_eq!(
+        log[log.len() - 2].route,
+        crate::dns::outcome::RouteSource::Default
+    );
 }
 
 #[tokio::test]
@@ -371,7 +379,6 @@ async fn bound_tcp_connection_closes_after_idle_timeout() {
         .expect("idle timeout closes cleanly");
 }
 
-#[cfg(feature = "native-api")]
 fn dns_flow_observer() -> (
     honk_outbound::runtime::flow_observation::FlowObserver,
     Arc<parking_lot::Mutex<Vec<honk_outbound::runtime::flow_observation::DnsLookup>>>,
@@ -396,7 +403,6 @@ fn dns_flow_observer() -> (
     (observer, rows)
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn dns_flow_tracks_each_persistent_frame_and_actual_delivery() {
     let (controller, _) = test_controller(response_with_txid("example.com", 0), Duration::ZERO);
@@ -438,7 +444,6 @@ async fn dns_flow_tracks_each_persistent_frame_and_actual_delivery() {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn dns_flow_does_not_promote_answer_to_failed_client_delivery() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -495,10 +500,8 @@ async fn dns_flow_does_not_promote_answer_to_failed_client_delivery() {
 }
 
 /// `TCP_CLOSE` from the kernel's `tcp_states.h`; libc does not export it for Linux.
-#[cfg(feature = "native-api")]
 const TCP_CLOSE: u8 = 7;
 
-#[cfg(feature = "native-api")]
 fn tcp_state(socket: &socket2::Socket) -> u8 {
     use std::os::fd::AsRawFd as _;
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };

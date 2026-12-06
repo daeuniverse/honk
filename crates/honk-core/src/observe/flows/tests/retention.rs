@@ -63,8 +63,10 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         store.test_detail(second.id())["input"].get("uid"),
         Some(&Value::Null)
     );
-    let evidence = store.connection_evidence(first.id()).unwrap();
-    assert_eq!(evidence.chain, ["original-group-id", "original-node-id"]);
+    let chain = store
+        .with_summary(first.id(), |summary| summary.chain.clone())
+        .unwrap();
+    assert_eq!(chain, ["original-group-id", "original-node-id"]);
     let detail = store.test_detail(first.id());
     assert_eq!(detail["outbound"], "original-group");
     assert_eq!(
@@ -76,8 +78,13 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
             .unwrap()["generation_id"],
         format!("{}:7", store.instance_id)
     );
-    let mut query = filters("all", "all", true, 100);
-    query.connection_id = Some("connection-old".to_owned());
+    let query = Filters::new(
+        "all".into(),
+        "all".into(),
+        Some("connection-old".into()),
+        true,
+        100,
+    );
     let page = store.test_page(query, None);
     assert_eq!(page["flows"].as_array().unwrap().len(), 1);
     assert_eq!(page["flows"][0]["id"], first.id());
@@ -189,12 +196,7 @@ fn snapshot_capacity_is_explicit_and_recording_disable_releases_every_owner() {
 #[test]
 fn aged_out_records_report_one_gap_per_interval_with_the_running_count() {
     let (store, hub) = store_with_hub();
-    let gaps = || {
-        hub.buffered_kinds()
-            .into_iter()
-            .filter(|kind| *kind == "flow.gap")
-            .count()
-    };
+    let gaps = || hub.gaps();
     for _ in 0..5 {
         begin(&store, crate::observe::vocab::Network::Tcp).finish(
             crate::observe::vocab::ConnectionState::Closed,
@@ -203,7 +205,7 @@ fn aged_out_records_report_one_gap_per_interval_with_the_running_count() {
     }
     assert_eq!(gaps(), 0);
     let later = Instant::now() + TERMINAL_TTL;
-    store.prune(&mut store.inner.lock(), later);
+    store.maintain(later);
     assert_eq!(gaps(), 1);
     let inner = store.inner.lock();
     assert_eq!(inner.dropped, 5);
@@ -215,13 +217,13 @@ fn aged_out_records_report_one_gap_per_interval_with_the_running_count() {
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    store.prune(&mut store.inner.lock(), later + Duration::from_secs(1));
+    store.maintain(later + Duration::from_secs(1));
     assert_eq!((gaps(), store.inner.lock().dropped), (1, 6));
     begin(&store, crate::observe::vocab::Network::Tcp).finish(
         crate::observe::vocab::ConnectionState::Closed,
         "relay_finished",
     );
-    store.prune(&mut store.inner.lock(), later + EVICTED_GAP_INTERVAL);
+    store.maintain(later + EVICTED_GAP_INTERVAL);
     assert_eq!((gaps(), store.inner.lock().dropped), (2, 7));
 }
 
@@ -235,7 +237,7 @@ fn room_making_eviction_is_reported_once_per_interval() {
             "relay_finished",
         );
     }
-    assert_eq!(count(&hub, "flow.gap"), 1);
+    assert_eq!(hub.gaps(), 1);
 }
 
 #[test]
@@ -245,19 +247,19 @@ fn step_overflow_updates_the_record_without_a_gap() {
     while store.inner.lock().records.at(0).steps.len() < MAX_STEPS {
         flow.step(Some(1), dial_mode());
     }
-    let updates = count(&hub, "flow.updated");
+    let updates = hub.updates();
     let revision = store.inner.lock().records.at(0).summary.revision;
     flow.step(Some(1), dial_mode());
     let inner = store.inner.lock();
     assert!(inner.records.at(0).overflow);
     assert_eq!(inner.records.at(0).summary.revision, revision + 1);
     drop(inner);
-    assert_eq!(count(&hub, "flow.updated"), updates + 1);
-    assert_eq!(count(&hub, "flow.gap"), 0);
+    assert_eq!(hub.updates(), updates + 1);
+    assert_eq!(hub.gaps(), 0);
     // Later steps find the record already truncated and publish nothing.
     flow.step(Some(1), dial_mode());
-    assert_eq!(count(&hub, "flow.updated"), updates + 1);
-    assert_eq!(count(&hub, "flow.gap"), 0);
+    assert_eq!(hub.updates(), updates + 1);
+    assert_eq!(hub.gaps(), 0);
 }
 
 #[test]
@@ -279,7 +281,7 @@ fn revision_exhaustion_joins_the_interval_notice() {
     assert!(inner.records.is_empty());
     assert_eq!(inner.dropped, 2);
     drop(inner);
-    assert_eq!(count(&hub, "flow.gap"), 1);
+    assert_eq!(hub.gaps(), 1);
 }
 
 #[test]
@@ -556,11 +558,10 @@ fn reused_middle_slot_preserves_live_ids_page_order_and_accounted_storage() {
 
 #[test]
 fn detached_begin_records_nothing_without_locking() {
-    let owner =
-        crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-    assert!(!owner.core.flows.recording());
-    let inner = owner.core.flows.inner.lock();
-    assert!(try_begin(&owner.core.flows, Network::Tcp).is_none());
+    let owner = crate::observe::test_support::observation(&honk_config::Config::default());
+    assert!(!owner.flows.recording());
+    let inner = owner.flows.inner.lock();
+    assert!(try_begin(&owner.flows, Network::Tcp).is_none());
     assert!(inner.records.is_empty());
     assert_eq!(inner.records.overhead(), 0);
     assert_eq!(inner.record_bytes, 0);

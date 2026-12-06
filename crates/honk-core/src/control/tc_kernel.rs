@@ -1,12 +1,12 @@
 //! TC ownership operations share the policy publication lock across reloads.
 
 use super::connection::handoff::{HandoffResult, TcpFlowGuard, UdpGroupProof};
-#[cfg(feature = "native-api")]
 use super::connection::observation::ConnectionObservation;
 use crate::ebpf::{
     EbpfBackend, FlowExpiryHint, PolicyBackend, RetireCounts, RetireError, RetireOutcome,
     RetireRequest, TcpPin, TcpPinErrorSink, UdpFlowOwner,
 };
+use crate::observe::flows::kernel::KernelRouteGap;
 use honk_ebpf_common::{OutboundIndex, TuplesKey};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -101,7 +101,7 @@ impl TcKernelController {
         self.with_write(|tc| tc.detach_hooks()).await
     }
 
-    #[cfg(all(feature = "native-api", feature = "legacy-tc", target_os = "linux"))]
+    #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
     pub(super) async fn prepare_receive_trace(
         &self,
     ) -> anyhow::Result<Option<crate::ebpf::real::programs::ReceiveTracePreparation>> {
@@ -125,8 +125,8 @@ impl TcKernelController {
         tuples: &TuplesKey,
         owner: UdpFlowOwner,
         capture_group: impl FnOnce(u8, u64, u64) -> anyhow::Result<UdpGroupProof>,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
-        #[cfg(feature = "native-api")] packet_trace_id: Option<u32>,
+        observation: &ConnectionObservation,
+        packet_trace_id: Option<u32>,
     ) -> anyhow::Result<(Option<HandoffResult>, Option<UdpGroupProof>)> {
         let backend = self.read().await?;
         let tc = &*backend;
@@ -155,10 +155,7 @@ impl TcKernelController {
         } else {
             None
         };
-        #[cfg(feature = "native-api")]
         let handoff = HandoffResult::captured(tc, tuples, entry, observation, packet_trace_id);
-        #[cfg(not(feature = "native-api"))]
-        let handoff = HandoffResult::from(entry);
         Ok((Some(handoff), group))
     }
 
@@ -173,7 +170,7 @@ impl TcKernelController {
         tuples: TuplesKey,
         pin_errors: &TcpPinErrorSink,
         install_pin: impl FnOnce(TcpStream, u64, TcpPin) -> TcpFlowGuard,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
+        observation: &ConnectionObservation,
     ) -> anyhow::Result<(TcpFlowGuard, Option<HandoffResult>)> {
         use std::os::fd::AsFd;
         let mut retries = Self::CHILD_PROOF_RETRIES;
@@ -190,12 +187,9 @@ impl TcKernelController {
         };
         // The local pin joins the native pin before releasing backendR.
         let flow = install_pin(stream, adoption.incarnation, adoption.pin);
-        #[cfg(feature = "native-api")]
         let handoff = adoption
             .handoff
             .map(|entry| HandoffResult::captured(&*backend, &tuples, entry, observation, None));
-        #[cfg(not(feature = "native-api"))]
-        let handoff = adoption.handoff.map(HandoffResult::from);
         drop(backend);
         Ok((flow, handoff))
     }
@@ -213,12 +207,11 @@ impl UdpAdmission<'_> {
         self.0.udp_flow_owner(0, self.0.conn_state_lookup(key)?)
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn capture_route(
         &self,
         key: &TuplesKey,
         reference: crate::observe::flows::kernel::KernelRouteReference,
-    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str> {
+    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, KernelRouteGap> {
         self.0.capture_kernel_route(key, reference)
     }
 }

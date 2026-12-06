@@ -32,7 +32,7 @@ mod resolver;
 pub mod response;
 pub mod routing;
 pub(crate) mod runtime;
-mod service;
+pub(crate) mod service;
 mod singleflight;
 pub mod transport;
 pub mod upstream_pool;
@@ -40,5 +40,3 @@ pub(crate) mod wire;
 
 pub use resolver::{DnsResolver, ResolvedAddr};
 pub use service::DnsService;
-#[cfg(feature = "native-api")]
-pub(crate) use service::{DiagnosticError, DiagnosticFailure, PinnedNameResolver};

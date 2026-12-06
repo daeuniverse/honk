@@ -1288,7 +1288,7 @@ fn geosite_policy_fingerprint_covers_the_exact_expansion() {
             &router.routes.routes,
             std::slice::from_ref(&exact),
             &router.fallback,
-            router.routes.geo_fingerprint,
+            router.routes.geo.fingerprint,
         )
     );
 }

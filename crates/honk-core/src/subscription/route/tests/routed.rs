@@ -1,6 +1,5 @@
 use super::super::failure_code;
 use super::*;
-#[cfg(feature = "native-api")]
 use crate::subscription::{SubscriptionStore, SubscriptionSupervisor};
 
 #[tokio::test]
@@ -501,7 +500,6 @@ async fn a_route_with_no_usable_node_fails_specifically_and_never_goes_direct() 
 /// Routing starts after the first fetch grace period, so a routed
 /// subscription restores its cache there and fetches once routing is handed
 /// over. A failure then is recorded for the provider and the cache stays.
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn cached_content_keeps_working_while_the_route_cannot_carry_the_fetch() {
     let (address, requests) = server().await;
@@ -536,7 +534,7 @@ async fn cached_content_keeps_working_while_the_route_cannot_carry_the_fetch() {
     let handle = supervisor.handle();
     let load = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let load = handle.observation(&sub);
+            let load = crate::subscription::supervisor::ProviderLoad::from((handle.as_ref(), &sub));
             if load.error.is_some() {
                 return load;
             }

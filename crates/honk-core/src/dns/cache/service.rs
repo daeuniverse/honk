@@ -21,7 +21,6 @@ pub struct DnsCacheService {
     pub(super) persister: Mutex<Option<crate::dns::persist::DnsCachePersister>>,
     pub(super) publication: Mutex<PublicationState>,
     pub(super) mutation: tokio::sync::Mutex<()>,
-    #[cfg(any(feature = "native-api", test))]
     pub(super) identity_nonce: uuid::Uuid,
 }
 
@@ -61,14 +60,12 @@ impl CacheShard {
     }
 
     fn budget(&self) -> usize {
-        self.entries
-            .cap()
+        self.cap()
             .get()
             .saturating_mul(CACHE_BYTES_PER_ENTRY)
             .max(MAX_ANSWER_BYTES)
     }
 
-    #[cfg(any(feature = "native-api", test))]
     pub(super) fn cap(&self) -> NonZeroUsize {
         self.entries.cap()
     }
@@ -216,7 +213,6 @@ impl DnsCache {
                     accepting: true,
                 }),
                 mutation: tokio::sync::Mutex::new(()),
-                #[cfg(any(feature = "native-api", test))]
                 identity_nonce: uuid::Uuid::new_v4(),
             }),
         }

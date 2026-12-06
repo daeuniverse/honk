@@ -87,13 +87,11 @@ pub(crate) struct PreparedPublication<'a> {
 
 impl PreparedPublication<'_> {
     pub(crate) fn commit(mut self) {
-        #[cfg(feature = "native-api")]
-        self.replacement.lifecycle_enabled.store(
+        self.replacement.set_lifecycle_enabled(
             self.state
                 .current
                 .lifecycle_enabled
                 .load(std::sync::atomic::Ordering::Acquire),
-            std::sync::atomic::Ordering::Release,
         );
         while let Some(result) = self.supervisors.try_join_next() {
             if !matches!(result, Ok(Ok(()))) {
@@ -180,7 +178,7 @@ impl DnsServiceProvider {
     }
 
     pub(crate) fn current(&self) -> Arc<DnsRuntime> {
-        Arc::clone(&self.state.read().current)
+        self.with_current(Arc::clone)
     }
 
     #[cfg(test)]
@@ -200,8 +198,12 @@ impl DnsServiceProvider {
         }
     }
 
+    pub(crate) fn with_current<T>(&self, read: impl FnOnce(&Arc<DnsRuntime>) -> T) -> T {
+        read(&self.state.read().current)
+    }
+
     pub(crate) fn current_generation(&self) -> RuntimeGeneration {
-        self.state.read().current.generation()
+        self.with_current(|runtime| runtime.generation())
     }
 
     #[cfg(test)]
@@ -212,14 +214,6 @@ impl DnsServiceProvider {
     #[cfg(test)]
     pub(crate) fn supervisor_count(&self) -> usize {
         self.supervisors.lock().len()
-    }
-    #[cfg(feature = "native-api")]
-    pub(crate) fn enable_lifecycle(&self) {
-        self.state
-            .write()
-            .current
-            .lifecycle_enabled
-            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn begin_pause(&self) {
@@ -298,5 +292,11 @@ impl DnsServiceProvider {
         if let Err(error) = self.finish_pause().await {
             tracing::error!(%error, "DNS runtime provider cleanup failed");
         }
+    }
+}
+
+impl crate::dns::runtime::DnsServiceProvider {
+    pub(crate) fn enable_lifecycle(&self) {
+        self.with_current(|runtime| runtime.set_lifecycle_enabled(true));
     }
 }

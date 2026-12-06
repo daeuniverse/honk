@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::PinnedNameResolver;
+use crate::dns::service::name_resolution::diagnostic::PinnedNameResolver;
 use crate::observe::catalog::member_id;
 use honk_config::group::GroupPolicy;
 use honk_outbound::runtime::PinnedServers;
@@ -614,5 +614,35 @@ fn resolution_result<T: Default>(
             tracing::warn!(host, error = %format_args!("{error:#}"), "probe target resolution failed");
             Ok(T::default())
         }
+    }
+}
+
+impl PinnedNameResolver {
+    pub(crate) async fn resolve_physical_server(
+        &self,
+        host: &str,
+        destination_ip: Option<IpAddr>,
+    ) -> anyhow::Result<Option<IpAddr>> {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            return Ok(Some(ip.to_canonical()));
+        }
+        // Only a hosts alias can give a shared hostname different DNS authority
+        // from its lookup as a destination.
+        if let Some(ip) = destination_ip
+            && !self.forwarder.has_hosts_aliases()
+        {
+            return Ok(Some(ip));
+        }
+        let domain = crate::dns::service::name_resolution::normalize_domain(host)?;
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Ok(Some(ip.to_canonical()));
+        }
+        if let Some(ip) = destination_ip
+            && !self.forwarder.is_hosts_alias(&domain)
+        {
+            return Ok(Some(ip));
+        }
+        let addresses = self.resolve_domain(&domain, true).await?;
+        Ok(addresses.first().map(IpAddr::to_canonical))
     }
 }

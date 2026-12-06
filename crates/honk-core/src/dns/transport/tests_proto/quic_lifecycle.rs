@@ -53,7 +53,6 @@ fn quic_runtime_with_fault(
         transport: pool.clone(),
     });
     let provider = Arc::new(DnsServiceProvider::new(runtime));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     (provider, pool)
 }

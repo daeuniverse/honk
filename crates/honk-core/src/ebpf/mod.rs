@@ -1,5 +1,6 @@
 //! eBPF backend abstraction.
 
+use crate::observe::flows::kernel::KernelRouteGap;
 #[cfg(feature = "packet-ebpf")]
 pub(crate) mod common;
 #[cfg(feature = "packet-ebpf")]
@@ -603,7 +604,6 @@ pub trait PolicyBackend: DomainProjectionSink {
         Ok(false)
     }
 
-    #[cfg(feature = "native-api")]
     fn supports_kernel_trace(&self) -> bool {
         false
     }
@@ -639,7 +639,6 @@ pub trait PolicyBackend: DomainProjectionSink {
     fn routing_policy_generation(&self) -> u64;
 
     /// Bind a dictionary to the current routing owner. Packet backends have no kernel witnesses.
-    #[cfg(feature = "native-api")]
     fn bind_kernel_trace_dictionary(
         &mut self,
         _dictionary: crate::observe::flows::kernel::KernelTraceDictionary,
@@ -909,16 +908,15 @@ pub trait EbpfBackend: PolicyBackend {
         anyhow::bail!("raw redirect-track fixture writes are unsupported")
     }
 
-    #[cfg(feature = "native-api")]
     fn capture_kernel_route(
         &self,
         _key: &TuplesKey,
         _reference: crate::observe::flows::kernel::KernelRouteReference,
-    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str> {
-        Err("kernel_trace_unsupported")
+    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, KernelRouteGap> {
+        Err(KernelRouteGap::Unsupported)
     }
 
-    #[cfg(all(feature = "legacy-tc", feature = "native-api"))]
+    #[cfg(feature = "legacy-tc")]
     fn prepare_receive_trace(&self) -> Option<real::programs::ReceiveTracePreparation> {
         None
     }

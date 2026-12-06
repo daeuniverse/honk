@@ -132,9 +132,7 @@ impl RealEbpfBackend {
                 .override_global("TASK_MM_OFFSET", &offsets.task_mm, true)
                 .override_global("MM_ARG_START_OFFSET", &offsets.mm_arg_start, true);
         }
-        #[cfg(feature = "native-api")]
         let receive_trace_offsets = receive_trace::detect(&kernel_data);
-        #[cfg(feature = "native-api")]
         if let Some(offsets) = &receive_trace_offsets {
             offsets.configure(&mut loader);
         }
@@ -327,12 +325,8 @@ impl RealEbpfBackend {
         let tcp_live_pins = tcp_binding::take_live_pins(&mut bpf)?;
         #[cfg(test)]
         let routing_test_targets = routing::prepare_test_target(&mut bpf)?;
-        let (programs, maps) = programs::ProgramLoader::new(
-            bpf,
-            retained_maps,
-            #[cfg(feature = "native-api")]
-            receive_trace_offsets.is_some(),
-        )?;
+        let (programs, maps) =
+            programs::ProgramLoader::new(bpf, retained_maps, receive_trace_offsets.is_some())?;
 
         // Spawned only after the last fallible step: an early return would detach them.
         let log_flush_handle = async_logger.map(|mut async_logger| {
@@ -386,7 +380,6 @@ impl RealEbpfBackend {
             routing_generation_counter: 0,
             routing_generation_sequence,
             next_trace_policy: 0,
-            #[cfg(feature = "native-api")]
             trace_dictionaries: Default::default(),
             udp_staging_quiesce_incomplete: false,
             aux_deletes: Default::default(),

@@ -16,13 +16,14 @@ use honk_config::diagnostic::{
 use honk_config::error::{DetailedConfigError, ErrorCategory};
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
-use crate::configuration::{DependencyReader, DependencySnapshot};
 use crate::control::ControlPlane;
 use crate::dns::forwarder::HostsSourceSet;
 use crate::dns::policy::PolicyId;
 use crate::dns::routing::DnsRouter;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
-use crate::subscription::{StoredBodies, parse_subscription_content_with_diagnostics};
+use crate::state::reader::StoredBodies;
+use crate::subscription::parse_subscription_content_with_diagnostics;
+use crate::{configuration::DependencySnapshot, management::sources::DependencyReader};
 
 /// Upper bound for one standard asset read during offline validation. A
 /// `geoip.dat` is tens of megabytes; this only guards against a runaway file.
@@ -209,7 +210,7 @@ fn capture_inner(
         {
             let declared = declaring_source(&sources, subscription).unwrap_or(source);
             if deferred.iter().any(|owner| {
-                crate::subscription::same_subscription_source_spec(owner, subscription)
+                crate::subscription::supervisor::same_subscription_source_spec(owner, subscription)
             }) {
                 continue;
             }
@@ -270,7 +271,7 @@ fn capture_inner(
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
-    crate::control::reload::rebase_subscription_nodes(active, &mut config);
+    crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
     let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 
     let dns_requirements = DnsRouter::geo_requirements(&config.dns);

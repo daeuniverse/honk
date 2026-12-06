@@ -46,12 +46,12 @@ fn outcome(provenance: Provenance, final_upstream: Option<&str>) -> DnsOutcome {
 async fn processing_duration_is_monotonic_fractional_and_frozen_before_queuing() {
     let (audit, mut receiver) = capture();
     let mut pending = begin(&audit);
-    pending.entry.as_mut().unwrap().started = SystemTime::now() + Duration::from_secs(3600);
+    pending.request.as_mut().unwrap().started = SystemTime::now() + Duration::from_secs(3600);
     tokio::time::advance(Duration::from_micros(429_064)).await;
     pending.finish(&crate::dns::response::build_dns_refused(&query()), None);
     tokio::time::advance(Duration::from_secs(60)).await;
     let input = receiver.try_recv().unwrap();
-    assert!(input.completed < input.started);
+    assert!(input.completed < input.request.started);
     let value = encode(&input, "instance:1").unwrap();
     assert_eq!(value["duration_ms"], 429.064);
     assert!(value["upstream"].is_null());

@@ -1,8 +1,27 @@
 use crate::dns::query::IngressProfile;
 pub(crate) use crate::dns::response::presentation::{
-    DnsAnswer, DnsQuestion, MAX_JSON_BYTES, ProjectionError, parse_type, project, question,
-    record_type, status,
+    DnsAnswer, DnsQuestion, ProjectionError,
+    answers::{project, status},
+    question, record_type,
 };
+
+pub(crate) const MAX_JSON_BYTES: usize = 262_144;
+
+pub(crate) fn parse_type(value: &str) -> Option<u16> {
+    crate::dns::response::presentation::RECORD_TYPES
+        .iter()
+        .find(|(_, name)| *name == value)
+        .map(|(code, _)| *code)
+        .or_else(|| {
+            let digits = value.strip_prefix("TYPE").unwrap_or(value);
+            (1..=5).contains(&digits.len()).then_some(())?;
+            digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then_some(())?;
+            digits.parse().ok()
+        })
+}
 
 /// Projects one row of a listing page; `None` ends a page that already holds rows. The first row of a page is
 /// always served, past the budget if it must, because its 65535-byte wire bounds the expansion and refusing it

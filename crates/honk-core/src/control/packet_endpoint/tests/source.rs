@@ -123,7 +123,6 @@ async fn source_receipts_preserve_udp_queue_pressure_and_reject_unowned_scopes()
     .expect("source receipt pressure fixture must join");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
     use honk_config::types::DialMode;
@@ -132,7 +131,7 @@ async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
         config.routing.default_mark = Some(42);
     })
     .await;
-    let _native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+    let _native = crate::observe::test_support::attach(&mut plane).await;
     let handle = plane.spawn_handle();
     let scope = ScopeId::allocate().unwrap();
     let source = "192.0.2.10:41000".parse().unwrap();
@@ -217,11 +216,47 @@ async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
     assert_eq!((budget.used(), short.used()), (0, 0));
 }
 
-#[cfg(feature = "native-api")]
+#[tokio::test]
+async fn admitted_udp_transfers_the_funded_snapshot_without_allocating() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_UDP_SNAPSHOT_TRANSFER_CHILD",
+        "control::packet_endpoint::tests::source::admitted_udp_transfers_the_funded_snapshot_without_allocating",
+    ) {
+        return;
+    }
+    let (plane, _health) = local_plane().await;
+    let snapshot = plane
+        .spawn_handle()
+        .prepare_packet_routing_snapshot(
+            ScopeId::allocate().unwrap(),
+            "192.0.2.10:41000".parse().unwrap(),
+            "198.51.100.9:443".parse().unwrap(),
+            "udp",
+            0,
+            None,
+            None,
+            (false, None),
+        )
+        .await
+        .unwrap();
+    let budget = MemoryBudget::new(1 << 20);
+    let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
+    let owner = std::ptr::from_ref(admission.snapshot.as_ref());
+    let charged = budget.used();
+    let count = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+    let moved = std::hint::black_box(admission).into_snapshot();
+    let delta = count.change();
+    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+    assert!(std::ptr::eq(owner, moved.as_ref()));
+    assert_eq!(budget.used(), charged);
+    drop(moved);
+    assert_eq!(budget.used(), 0);
+}
+
 #[tokio::test]
 async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charge() {
     let (mut plane, _health) = local_plane().await;
-    let _native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+    let _native = crate::observe::test_support::attach(&mut plane).await;
     let handle = plane.spawn_handle();
     let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
     let destination: SocketAddr = "198.51.100.9:443".parse().unwrap();
@@ -263,19 +298,16 @@ async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charg
     assert_eq!(short.used(), plain_bytes);
     assert_eq!(degraded.decision.outbound, degraded.mode.name);
     assert!(degraded.decision.trace_overflow);
-    _native.core.flows.set_recording(true);
+    _native.flows.set_recording(true);
     let mut evidence = crate::control::connection::observation::ConnectionObservation::begin_in(
-        Some(&_native.core),
+        Some(&_native),
         crate::observe::vocab::Network::Tcp,
         source,
         destination,
         None,
     );
     evidence.routed(&mut degraded.decision);
-    let detail = _native
-        .core
-        .flows
-        .test_detail(evidence.flow().unwrap().id());
+    let detail = _native.flows.test_detail(evidence.flow().unwrap().id());
     assert_eq!(detail["trace_status"], "partial");
     assert!(
         detail["trace"]["missing"]
@@ -801,7 +833,6 @@ async fn host_dns_rejects_routing_captured_before_source_cell_reuse() {
                 0,
                 Some(&original),
                 None,
-                #[cfg(feature = "native-api")]
                 (false, None),
             )
             .await

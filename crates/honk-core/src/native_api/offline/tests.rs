@@ -932,7 +932,7 @@ fn geodata_overlay_compiles_and_retains_verified_bytes_instead_of_disk() {
     fs::write(&path, b"invalid live disk").unwrap();
     let requirements = GeoRequirements::for_traffic(&active.routing.rules);
     let bytes = geoip_dat("lab", 2);
-    let expected = crate::routing::GeoAssetSnapshot {
+    let expected = crate::routing::geo::GeoAssetSnapshot {
         kind: "geoip",
         path: Some(path),
         sha256: crate::configuration::digest(&bytes),

@@ -200,7 +200,10 @@ impl ValidatedConfig {
                 .filter(|(_, subscription)| subscription.enabled)
             {
                 if deferred.iter().any(|owner| {
-                    crate::subscription::same_subscription_source_spec(owner, subscription)
+                    crate::subscription::supervisor::same_subscription_source_spec(
+                        owner,
+                        subscription,
+                    )
                 }) {
                     continue;
                 }

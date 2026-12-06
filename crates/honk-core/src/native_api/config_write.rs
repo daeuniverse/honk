@@ -490,7 +490,7 @@ struct TemporaryFile {
 
 impl TemporaryFile {
     fn create(directory: &PinnedDir) -> Result<Self, WriteError> {
-        let directory = directory.try_clone().map_err(|_| WriteError::Unavailable)?;
+        let directory = PinnedDir::try_from(directory).map_err(|_| WriteError::Unavailable)?;
         let name = format!(
             "{TEMPORARY_PREFIX}{}{TEMPORARY_SUFFIX}",
             uuid::Uuid::new_v4()

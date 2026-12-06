@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-#[cfg(any(feature = "native-api", test))]
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-#[cfg(any(feature = "native-api", test))]
 use super::PersistInvalidation;
 use super::codec;
 use super::{COMMAND_CAPACITY, Command, CounterSet, PersistControlError, Put};
@@ -167,7 +165,6 @@ fn handle_command(
             let result = flush(db, pending, active_epoch, cleared_epoch, epoch, counters);
             let _ = ack.send(result);
         }
-        #[cfg(any(feature = "native-api", test))]
         Command::Invalidate {
             epoch,
             selection,
@@ -318,7 +315,6 @@ fn flush(
     write_active(db, pending, *active_epoch, counters)
 }
 
-#[cfg(any(feature = "native-api", test))]
 fn invalidate(
     db: &CacheDb,
     pending: &mut HashMap<String, Pending>,

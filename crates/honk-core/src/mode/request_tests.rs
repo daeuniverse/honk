@@ -51,7 +51,7 @@ async fn native_mode_and_target_publish_once_and_failure_preserves_both() {
         DATAPATH_FLAG_NFQ_ENABLED as ENABLED, DATAPATH_FLAG_NFQ_READY as READY,
     };
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let identity = catalog.snapshot();
     let (flags, backend) = owner(ModeState::native(), None).await;
     let first = flags
@@ -154,7 +154,7 @@ async fn concurrent_fence_and_atomic_mode_write_never_reopen_nfqueue() {
         DATAPATH_FLAG_OFFLOAD_ALL as ALL,
     };
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let identity = catalog.snapshot();
     let (flags, backend) = owner(ModeState::native(), None).await;
     let (mode, fence) = tokio::join!(
@@ -204,12 +204,12 @@ async fn refresh_retains_identity_and_missing_or_recreated_targets_fail_closed()
         ModeTarget::from_name(
             "duplicate",
             &config,
-            &Catalog::new(&config).snapshot().groups
+            &Catalog::from(&config).snapshot().groups
         )
         .is_none()
     );
     config.nodes[1].name = "chosen".into();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let (flags, _) = owner(ModeState::native(), None).await;
     let chosen = config.nodes[1].id;
     flags
@@ -298,7 +298,7 @@ async fn explicit_activation_reset_is_transactional_and_keeps_the_fence() {
         DATAPATH_FLAG_TRACE_ENABLED as TRACE,
     };
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let (flags, backend) = owner(ModeState::native(), None).await;
     flags.reconcile_kernel_trace(|| true).await.unwrap();
     flags
@@ -343,7 +343,7 @@ async fn native_clash_mutations_do_not_restore_or_persist_legacy_mode_cache() {
     db.save_clash_mode("Direct");
     db.save_clash_global("old-choice");
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let (native, _) = owner(ModeState::native(), Some(db.clone())).await;
     assert!(native.snapshot().is_rule());
     assert_eq!(native.snapshot().source, ModeSource::Config);
@@ -384,7 +384,7 @@ async fn native_clash_mutations_do_not_restore_or_persist_legacy_mode_cache() {
 #[tokio::test]
 async fn unknown_mode_target_never_mutates_the_owner() {
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let (flags, backend) = owner(ModeState::native(), None).await;
     assert!(matches!(
         flags
@@ -404,7 +404,7 @@ async fn incomplete_fence_blocks_mode_ready_resurrection_and_explicit_reopen() {
         DATAPATH_FLAG_OFFLOAD_ALL as ALL,
     };
     let config = config();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let (flags, backend) = owner(ModeState::native(), None).await;
     backend.write().await.tc_mut().unwrap().arm_quiesce_fault();
     assert!(flags.fence_nfqueue().await.is_err());

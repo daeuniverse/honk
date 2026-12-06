@@ -2,6 +2,9 @@
 //! Native-enabled processes use transient identities; legacy Clash-only
 //! processes continue restoring and persisting their name-based selection.
 
+#[cfg(any(test, feature = "native-api"))]
+mod management;
+
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -14,7 +17,6 @@ pub struct ModeState {
     pub mode: String,
     pub(crate) selection: Selection,
     revision: u64,
-    #[cfg(feature = "native-api")]
     pub(crate) source: ModeSource,
 }
 
@@ -23,21 +25,18 @@ pub struct ModeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Selection {
     Name(String),
-    #[cfg(feature = "native-api")]
     Target(Option<ModeTarget>),
 }
 
 /// Shared routing snapshot, published only through [`DatapathFlagsHandle`].
 pub type SharedModeState = Arc<parking_lot::RwLock<ModeState>>;
 
-#[cfg(feature = "native-api")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModeTarget {
     Node { id: uuid::Uuid, name: String },
     Group { id: String, name: String },
 }
 
-#[cfg(feature = "native-api")]
 impl ModeTarget {
     fn from_id(
         target: &crate::control::client::NativeModeTarget,
@@ -67,7 +66,6 @@ impl ModeTarget {
         }
     }
 
-    #[cfg(any(feature = "clash-api", test))]
     pub(crate) fn from_name(
         name: &str,
         config: &honk_config::Config,
@@ -114,7 +112,6 @@ impl ModeTarget {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ModeSource {
@@ -122,7 +119,6 @@ pub(crate) enum ModeSource {
     Runtime,
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModeOverride {
     Unchanged,
@@ -139,17 +135,10 @@ impl ModeState {
             mode: Self::normalize(mode).unwrap_or_else(|| "Rule".to_string()),
             selection: Selection::Name(global_selection.into()),
             revision: 0,
-            #[cfg(feature = "native-api")]
             source: ModeSource::Config,
         }
     }
 
-    #[cfg(any(test, feature = "native-api"))]
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    #[cfg(feature = "native-api")]
     pub(crate) fn native() -> Self {
         Self {
             selection: Selection::Target(None),
@@ -157,7 +146,6 @@ impl ModeState {
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn is_native(&self) -> bool {
         matches!(self.selection, Selection::Target(_))
     }
@@ -166,14 +154,12 @@ impl ModeState {
     pub fn global_selection(&self) -> &str {
         match &self.selection {
             Selection::Name(name) => name,
-            #[cfg(feature = "native-api")]
             Selection::Target(target) => target.as_ref().map_or("", ModeTarget::name),
         }
     }
 
     /// Call with the accepted config and catalog under the config read barrier.
     /// The returned node identity must remain typed through candidate selection.
-    #[cfg(feature = "native-api")]
     pub(crate) fn native_override(
         &self,
         outbound: &str,
@@ -204,18 +190,6 @@ impl ModeState {
         }
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn api_mode(&self) -> &'static str {
-        if self.is_global() {
-            "global"
-        } else if self.is_direct() {
-            "direct"
-        } else {
-            "rule"
-        }
-    }
-
-    #[cfg(feature = "native-api")]
     fn choose_mode(
         &mut self,
         mode: String,
@@ -291,7 +265,6 @@ impl ModeState {
         if self.is_global() {
             let direct = match &self.selection {
                 Selection::Name(name) => name == "direct",
-                #[cfg(feature = "native-api")]
                 Selection::Target(target) => {
                     matches!(target, Some(ModeTarget::Node { id, .. }) if *id == honk_config::config::DIRECT_NODE_ID)
                 }
@@ -334,7 +307,6 @@ impl ModeState {
                 }
                 Selection::Name(_) => {}
                 // Native callers must carry the identity, not downgrade to a display name.
-                #[cfg(feature = "native-api")]
                 Selection::Target(_) => return "block".to_owned(),
             }
         }
@@ -343,7 +315,6 @@ impl ModeState {
 }
 
 /// Apply a request under the command owner's reload lock and config read barrier.
-#[cfg(feature = "native-api")]
 pub(crate) async fn apply_mode_request(
     config: &honk_config::Config,
     groups: &std::collections::HashMap<String, String>,
@@ -353,14 +324,12 @@ pub(crate) async fn apply_mode_request(
     use crate::control::client::ModeRequest;
 
     match request {
-        ModeRequest::Native { mode, target } => {
+        ModeRequest::Native(crate::control::client::NativeModeRequest { mode, target }) => {
             flags
                 .set_native_mode(&mode, target.as_ref(), config, groups)
                 .await
         }
-        #[cfg(feature = "clash-api")]
         ModeRequest::ClashMode(mode) => flags.set_clash_mode(&mode, config, groups).await,
-        #[cfg(feature = "clash-api")]
         ModeRequest::ClashSelection(selection) => {
             flags
                 .set_clash_global_selection(selection, config, groups)
@@ -369,7 +338,7 @@ pub(crate) async fn apply_mode_request(
     }
 }
 
-#[cfg(all(test, feature = "native-api"))]
+#[cfg(test)]
 mod request_tests;
 
 #[derive(Clone)]
@@ -440,20 +409,13 @@ impl DatapathFlagsHandle {
     }
 
     pub fn snapshot(&self) -> ModeState {
-        self.mode_state.read().clone()
+        self.with_mode(Clone::clone)
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn api_mode(&self) -> &'static str {
-        self.mode_state.read().api_mode()
+    pub(crate) fn with_mode<T>(&self, read: impl FnOnce(&ModeState) -> T) -> T {
+        read(&self.mode_state.read())
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) async fn initialized(&self) -> bool {
-        self.inner.lock().await.state.initialized
-    }
-
-    #[cfg(feature = "native-api")]
     async fn update_control(
         &self,
         change: impl FnOnce(
@@ -475,7 +437,6 @@ impl DatapathFlagsHandle {
         })
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) async fn set_native_mode(
         &self,
         mode: &str,
@@ -508,7 +469,6 @@ impl DatapathFlagsHandle {
     }
 
     /// Clash participates in the same transient identity owner when native is enabled.
-    #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
     pub(crate) async fn set_clash_mode(
         &self,
         mode: &str,
@@ -527,7 +487,6 @@ impl DatapathFlagsHandle {
         .await
     }
 
-    #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
     pub(crate) async fn set_clash_global_selection(
         &self,
         selection: String,
@@ -553,7 +512,6 @@ impl DatapathFlagsHandle {
     }
 
     /// Lock after config, before backend. Drop before calling any other flags method.
-    #[cfg(feature = "native-api")]
     pub(crate) async fn publication(&self) -> DatapathFlagsPublication<'_> {
         DatapathFlagsPublication {
             inner: self.inner.lock().await,
@@ -611,10 +569,7 @@ impl DatapathFlagsHandle {
         *inner.mode_state.write() = mode.clone();
         // The flags write already fenced READY even if staged-state cleanup failed.
         quiescence?;
-        #[cfg(feature = "native-api")]
         let persist = !mode.is_native();
-        #[cfg(not(feature = "native-api"))]
-        let persist = true;
         if let Some(db) = &inner.cache_db
             && persist
         {
@@ -670,66 +625,45 @@ impl DatapathFlagsHandle {
         .map(|_| true)
     }
 
-    /// Optional observation only: retain the applied state on write failure and
-    /// retry on the next maintenance pass without fencing business traffic.
-    /// `recording` must be a side-effect-free effective Settings snapshot.
-    #[cfg(feature = "native-api")]
-    pub(crate) async fn reconcile_kernel_trace(
-        &self,
-        recording: impl Fn() -> bool,
-    ) -> anyhow::Result<()> {
-        let mut inner = self.inner.lock().await;
-        if !inner.state.initialized || inner.state.trace_enabled == recording() {
-            return Ok(());
-        }
-        let backend = Arc::clone(&inner.backend);
-        let mut backend = backend.write().await;
-        if !backend.supports_kernel_trace() {
-            return Ok(());
-        }
-        // Demand may have changed while waiting for either publication lock.
-        // The callback takes only a synchronous Settings snapshot, never a guard
-        // across await; terminal disable cannot be undone by this publisher.
-        let enabled = recording();
-        if inner.state.trace_enabled == enabled {
-            return Ok(());
-        }
-        let mut next = inner.state.clone();
-        next.trace_enabled = enabled;
-        let flags = next.compose(&inner.mode_state.read());
-        backend
-            .set_datapath_flags(flags)
-            .context("failed to publish kernel trace admission")?;
-        inner.state = next;
-        Ok(())
-    }
-
     pub async fn set_mode(&self, mode: &str) -> anyhow::Result<()> {
         let mode = ModeState::normalize(mode).context("invalid clash mode")?;
-        self.update(false, move |state, current| {
-            anyhow::ensure!(state.initialized, "datapath flags are not initialized");
-            #[cfg(feature = "native-api")]
-            anyhow::ensure!(
-                !current.is_native(),
-                "native mode requires identity-aware control"
-            );
-            current.mode = mode;
-            Ok(Persistence::Mode)
-        })
-        .await
-        .map(|_| ())
+        self.apply_legacy(crate::control::client::ModeRequest::ClashMode(mode))
+            .await
     }
 
     pub async fn set_global_selection(&self, selection: String) -> anyhow::Result<()> {
-        self.update(false, move |state, mode| {
+        self.apply_legacy(crate::control::client::ModeRequest::ClashSelection(
+            selection,
+        ))
+        .await
+    }
+
+    async fn apply_legacy(
+        &self,
+        request: crate::control::client::ModeRequest<std::convert::Infallible>,
+    ) -> anyhow::Result<()> {
+        use crate::control::client::ModeRequest;
+        self.update(false, move |state, current| {
             anyhow::ensure!(state.initialized, "datapath flags are not initialized");
-            #[cfg(feature = "native-api")]
-            anyhow::ensure!(
-                !mode.is_native(),
-                "native selection requires identity-aware control"
-            );
-            mode.selection = Selection::Name(selection);
-            Ok(Persistence::Global)
+            match request {
+                ModeRequest::ClashMode(mode) => {
+                    anyhow::ensure!(
+                        !current.is_native(),
+                        "native mode requires identity-aware control"
+                    );
+                    current.mode = mode;
+                    Ok(Persistence::Mode)
+                }
+                ModeRequest::ClashSelection(selection) => {
+                    anyhow::ensure!(
+                        !current.is_native(),
+                        "native selection requires identity-aware control"
+                    );
+                    current.selection = Selection::Name(selection);
+                    Ok(Persistence::Global)
+                }
+                ModeRequest::Native(never) => match never {},
+            }
         })
         .await
         .map(|_| ())
@@ -773,12 +707,10 @@ impl DatapathFlagsHandle {
     }
 }
 
-#[cfg(feature = "native-api")]
 pub(crate) struct DatapathFlagsPublication<'a> {
     inner: tokio::sync::MutexGuard<'a, DatapathFlagsInner>,
 }
 
-#[cfg(feature = "native-api")]
 impl DatapathFlagsPublication<'_> {
     /// No await or flags/backend acquisition; uses the already-owned publication backend.
     /// Failure leaves the previous mode/source intact. After routing-root commit the
@@ -920,7 +852,9 @@ mod tests {
     #[tokio::test]
     async fn mode_revision_distinguishes_aba_and_ignores_flag_only_updates() {
         let (handle, state, _, _) = flags_fixture();
+        assert!(!handle.initialized().await);
         handle.initialize(false, false).await.unwrap();
+        assert!(handle.initialized().await);
         let admitted = state.read().revision();
         handle.set_mode("Direct").await.unwrap();
         let direct = state.read().revision();
@@ -952,7 +886,6 @@ mod tests {
         handle.initialize(false, false).await.unwrap();
         handle.fence_nfqueue().await.unwrap();
         handle.set_mode("Direct").await.unwrap();
-        #[cfg(feature = "native-api")]
         {
             let samples = std::cell::Cell::new(0);
             handle
@@ -1089,7 +1022,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-api")]
     #[tokio::test]
     async fn trace_publication_retries_failure_without_changing_mode_or_nfqueue() {
         use honk_ebpf_common::{
@@ -1146,7 +1078,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native-api")]
     #[tokio::test]
     async fn trace_publication_rechecks_demand_after_backend_wait() {
         use honk_ebpf_common::DATAPATH_FLAG_TRACE_ENABLED as TRACE;

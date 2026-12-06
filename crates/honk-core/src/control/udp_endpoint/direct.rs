@@ -244,14 +244,10 @@ impl Queue {
                     if self.backend == BackendKind::Epoll {
                         self.epoll.add(candidate.socket().as_raw_fd(), events, token)?;
                     }
-                    #[cfg(feature = "native-api")]
                     let terminal = _terminal.cloned();
                     Ok(async move {
                         let completed = async {
-                            #[cfg(feature = "native-api")]
                             super::observation::observe_packet_drops(terminal.as_ref(), std::pin::pin!(async { let _ = wait.await; })).await;
-                            #[cfg(not(feature = "native-api"))]
-                            let _ = wait.await;
                         };
                         let mut completed = std::pin::pin!(completed);
                         let joined = Abortable::new(async { tokio::select! { () = &mut completed => true, () = stop.wait_closed() => false } }, registration).await;
@@ -672,4 +668,4 @@ impl Drop for DirectUdpReactor {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests;
+pub(in crate::control) mod tests;

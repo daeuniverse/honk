@@ -34,7 +34,7 @@ use tracing::debug;
 
 /// How an observed UDP connection ended.
 #[cfg_attr(
-    not(all(feature = "native-api", feature = "legacy-tc")),
+    not(feature = "legacy-tc"),
     allow(
         dead_code,
         reason = "builds name only the outcomes their engine paths report"
@@ -76,7 +76,6 @@ pub(in crate::control) enum UdpTerminal {
     KernelHandoff,
 }
 
-#[cfg(feature = "native-api")]
 impl UdpTerminal {
     fn outcome(self) -> (crate::observe::vocab::ConnectionState, &'static str) {
         use crate::observe::vocab::ConnectionState::{Blocked, Closed, Failed, Unknown};
@@ -123,7 +122,6 @@ mod budget;
 pub(crate) mod direct;
 mod evidence;
 mod foreign_reply;
-#[cfg_attr(not(feature = "native-api"), path = "observation/inert.rs")]
 mod observation;
 mod retirement;
 mod source;
@@ -412,7 +410,6 @@ impl UdpEndpoint {
         self.evidence = evidence;
     }
 
-    #[cfg(feature = "native-api")]
     fn finish_native_source(&self, retirement: SourceRetirement) {
         let outcome = match retirement {
             SourceRetirement::Neutral(ScoreOutcome::Timeout) if self.has_reply() => {
@@ -752,7 +749,7 @@ impl UdpEndpoint {
         }
     }
 
-    #[cfg(all(test, feature = "native-api", feature = "rprx"))]
+    #[cfg(all(test, feature = "rprx"))]
     fn source_owner_id(&self) -> Option<u64> {
         match &self.transport {
             EndpointTransport::Source(source) => Some(source.owner_id()),
@@ -1134,7 +1131,6 @@ impl UdpEndpointPool {
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn packet_memory_budget(
         &self,
     ) -> Option<&Arc<honk_netstack::MemoryBudget>> {

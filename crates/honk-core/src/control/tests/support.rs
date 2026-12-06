@@ -621,7 +621,7 @@ pub(super) async fn serve_test_udp(handle: &ControlPlaneHandle) -> anyhow::Resul
     .await
 }
 
-pub(super) async fn serve_test_udp_to(
+pub(in crate::control) async fn serve_test_udp_to(
     handle: &ControlPlaneHandle,
     client: SocketAddr,
     dst: SocketAddr,
@@ -783,71 +783,6 @@ pub(in crate::control) fn score_reload_config(revision: u64) -> Config {
         ..Default::default()
     }];
     config
-}
-
-#[cfg(feature = "native-api")]
-pub(in crate::control) struct NativeFlowApi {
-    pub(in crate::control) flows: Arc<crate::observe::flows::FlowStore>,
-    addr: SocketAddr,
-    client: reqwest::Client,
-    server: crate::native_api::NativeServer,
-}
-
-#[cfg(feature = "native-api")]
-impl NativeFlowApi {
-    pub(in crate::control) async fn new() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut config = Config::default();
-        config.global.nfqueue_enable = false;
-        config.global.store_subscribe = false;
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.listen = addr.to_string();
-        config.experimental.native_api.secret = "native-flow-test".into();
-        config.ensure_builtin_nodes();
-        let mut control = control_plane(config);
-        let state = Arc::new(
-            crate::native_api::NativeState::new(
-                &mut control,
-                addr,
-                std::time::SystemTime::now(),
-                std::time::Instant::now(),
-            )
-            .await
-            .unwrap(),
-        );
-        let native = Arc::clone(&state.observation);
-        native.attach_for_test();
-        let flows = Arc::clone(&native.core.flows);
-        Self {
-            flows,
-            addr,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap(),
-            server: crate::native_api::NativeServer::start(listener, state),
-        }
-    }
-
-    pub(in crate::control) async fn detail(&self, id: &str) -> serde_json::Value {
-        self.client
-            .get(format!("http://{}/api/v1/flows/{id}", self.addr))
-            .bearer_auth("native-flow-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
-    }
-
-    pub(in crate::control) async fn shutdown(self) {
-        self.server.shutdown().await;
-    }
 }
 
 mod quic;

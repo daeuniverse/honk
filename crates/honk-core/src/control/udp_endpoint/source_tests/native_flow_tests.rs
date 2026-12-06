@@ -1,9 +1,11 @@
 use super::*;
-use crate::control::tests::support::NativeFlowApi;
 
 #[tokio::test]
 async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
-    let api = NativeFlowApi::new().await;
+    let store = crate::observe::test_support::observation(&honk_config::Config::default())
+        .flows
+        .clone();
+    store.set_recording(true);
     let (server, mut events, wire_task) = start_wire_peer().await;
     let node = vless_node(server);
     let generation = Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
@@ -29,7 +31,7 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
     let mut owner_ids = Vec::new();
     for target in targets {
         let flow = Arc::new(
-            api.flows
+            store
                 .begin(crate::observe::vocab::Network::Udp, client_addr, target)
                 .unwrap(),
         );
@@ -126,7 +128,7 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
             .iter()
             .position(|target| *target == removal.dst)
             .unwrap();
-        let before = api.detail(&ids[index]).await;
+        let before = store.test_detail(&ids[index]);
         assert!(
             before["ended_at"].is_null(),
             "source retirement is not cleanup acknowledgement"
@@ -142,7 +144,7 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
         (0, "closed", "reply_idle"),
         (1, "failed", "timeout_before_reply"),
     ] {
-        let detail = api.detail(&ids[index]).await;
+        let detail = store.test_detail(&ids[index]);
         assert_eq!(detail["state"], state);
         let steps = detail["trace"]["steps"].as_array().unwrap();
         assert_eq!(
@@ -170,5 +172,4 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
     assert!(pool.shutdown().await.joined);
     wire_task.abort();
     let _ = wire_task.await;
-    api.shutdown().await;
 }

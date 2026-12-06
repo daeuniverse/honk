@@ -474,7 +474,6 @@ impl ControlPlane {
         if fatal.is_none() {
             let active = epoch.as_mut().expect("startup epoch");
             self.start_epoch_maintenance(active).await;
-            #[cfg(feature = "native-api")]
             self.publish_phase(EnginePhase::Running);
             #[cfg(target_os = "linux")]
             if let Err(error) =

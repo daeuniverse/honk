@@ -166,8 +166,7 @@ pub struct DnsForwarder {
     flights: Singleflight,
     refresh_tasks: Arc<refresh::RefreshTasks>,
     prefetch_tasks: Arc<prefetch::PrefetchTasks>,
-    #[cfg(feature = "native-api")]
-    configured_upstreams: Arc<[String]>,
+    pub(in crate::dns) configured_upstreams: Arc<[String]>,
 }
 
 impl DnsForwarder {
@@ -198,7 +197,6 @@ impl DnsForwarder {
             flights: Singleflight::default(),
             refresh_tasks: refresh::RefreshTasks::new(),
             prefetch_tasks: prefetch::PrefetchTasks::new(),
-            #[cfg(feature = "native-api")]
             configured_upstreams: Arc::from([]),
         }
     }
@@ -279,43 +277,25 @@ impl DnsForwarder {
     }
 
     pub fn with_policy_from_config(self, config: &DnsConfig) -> anyhow::Result<Self> {
-        #[cfg(feature = "native-api")]
         let this = self.with_configured_upstreams(config);
-        #[cfg(not(feature = "native-api"))]
-        let this = self;
         let sources = hosts::HostsSourceSet::load(config)?;
         let policy_id = PolicyId::from_config_with_artifacts(
             config,
             &sources.fingerprint(),
-            &this.routing.geo_fingerprint(),
+            &this.routing.geo().fingerprint,
         )
         .context("failed to derive effective DNS policy identity")?;
         let snapshot = sources.parse().map_err(anyhow::Error::new)?;
         Ok(this.with_policy_id(policy_id).with_hosts_snapshot(snapshot))
     }
 
-    pub(crate) fn with_configured_upstreams(self, _config: &DnsConfig) -> Self {
-        #[cfg(feature = "native-api")]
-        {
-            let mut this = self;
-            this.configured_upstreams = _config
-                .upstream
-                .iter()
-                .map(|upstream| upstream.name.clone())
-                .collect();
-            this
-        }
-        #[cfg(not(feature = "native-api"))]
-        {
-            self
-        }
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn has_configured_upstream(&self, name: &str) -> bool {
-        self.configured_upstreams
+    pub(crate) fn with_configured_upstreams(mut self, config: &DnsConfig) -> Self {
+        self.configured_upstreams = config
+            .upstream
             .iter()
-            .any(|configured| configured == name)
+            .map(|upstream| upstream.name.clone())
+            .collect();
+        self
     }
 
     #[cfg(test)]
@@ -402,7 +382,6 @@ impl DnsForwarder {
             flights: self.flights.clone(),
             refresh_tasks: Arc::clone(&self.refresh_tasks),
             prefetch_tasks: prefetch::PrefetchTasks::closed(),
-            #[cfg(feature = "native-api")]
             configured_upstreams: Arc::clone(&self.configured_upstreams),
         }
     }
@@ -731,7 +710,7 @@ mod strategy {
                 mode,
                 None,
             ));
-            crate::observe::scope_pin!(sibling);
+            let sibling = std::pin::pin!(sibling);
             let sibling = crate::observe::flows::dns::scope_purpose("family_preference", sibling);
             let sibling = sibling.await.map_err(anyhow::Error::from);
             Ok(match sibling {

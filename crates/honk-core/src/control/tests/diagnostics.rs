@@ -42,9 +42,7 @@ async fn reload(cp: &ControlPlane, config: Config, diagnostics: Vec<DetailedDiag
         diagnostics,
         &DrainTracker::new(),
         &mut authorizations,
-        #[cfg(feature = "native-api")]
         None,
-        #[cfg(feature = "native-api")]
         None,
     )
     .await

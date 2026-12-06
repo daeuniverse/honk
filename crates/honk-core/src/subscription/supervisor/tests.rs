@@ -61,7 +61,7 @@ fn rejected_publication_ends_pending_fetch_backoff() {
     assert!(
         next_deadline(&state.providers[&id]).unwrap() >= rejected_at + Duration::from_secs(86400)
     );
-    let load = state.observations.read()[&id].load.clone();
+    let load = state.observations.loads.read()[&id].load.clone();
     assert_eq!(load.error, Some("publication_rejected"));
     assert_eq!(load.rejection, Some("duplicate-node-id"));
 }
@@ -69,7 +69,6 @@ fn rejected_publication_ends_pending_fetch_backoff() {
 fn next_deadline(provider: &Provider) -> Option<Instant> {
     match &provider.schedule {
         ProviderSchedule::RefreshEligible(next) => *next,
-        #[cfg(feature = "native-api")]
         ProviderSchedule::Deferred => None,
     }
 }
@@ -192,8 +191,13 @@ async fn replacement_during_fetch_keeps_original_revision_until_publication_fenc
     let (id, reply) = state.publications.join_next().await.unwrap().unwrap();
     state.finish(id, reply.map_err(|_| "publication_unavailable"));
     assert_eq!(state.flights[&id].authorized.revision, 2);
-    assert!(state.observations.read()[&id].load.updated_at.is_none());
-    assert!(state.observations.read()[&id].load.error.is_none());
+    assert!(
+        state.observations.loads.read()[&id]
+            .load
+            .updated_at
+            .is_none()
+    );
+    assert!(state.observations.loads.read()[&id].load.error.is_none());
     state.shutdown().await.unwrap();
 }
 
@@ -231,8 +235,7 @@ async fn daemon_prepare_failure_releases_queued_subscription() {
         "xdp",
         Some(plane),
         Err(anyhow::anyhow!("simulated prepare failure")),
-        #[cfg(feature = "native-api")]
-        None,
+        crate::publish_failure,
         std::array::from_fn(|_| tokio::spawn(std::future::pending())),
         supervisor
             .shutdown()
@@ -244,7 +247,7 @@ async fn daemon_prepare_failure_releases_queued_subscription() {
         .unwrap_err();
     assert_eq!(error.to_string(), "simulated prepare failure");
     assert_eq!(remaining, Some(0));
-    let load = &observations.read()[&id].load;
+    let load = &observations.loads.read()[&id].load;
     assert_eq!(load.error, Some("publication_unavailable"));
     assert!(load.updated_at.is_none());
     assert!(dns.try_acquire_runtime().is_err());
@@ -260,8 +263,7 @@ async fn daemon_prepare_failure_drains_preclose_command_permit() {
         "xdp",
         Some(plane),
         Err(anyhow::anyhow!("prepare failed")),
-        #[cfg(feature = "native-api")]
-        None,
+        crate::publish_failure,
         std::array::from_fn(|_| tokio::spawn(std::future::pending())),
         async {
             assert!(reply.await.is_err());
@@ -285,7 +287,7 @@ async fn daemon_prepare_failure_drains_preclose_command_permit() {
     assert!(tx.is_closed());
 }
 
-#[cfg(all(feature = "native-api", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn driven_start_failure_reaches_daemon_finalization() {
     use crate::control::{
@@ -309,7 +311,7 @@ async fn driven_start_failure_reaches_daemon_finalization() {
         "tun",
         plane,
         Err(error),
-        None,
+        crate::publish_failure,
         std::array::from_fn(|_| tokio::spawn(std::future::pending())),
         async { Ok(0) },
     )
@@ -321,66 +323,7 @@ async fn driven_start_failure_reaches_daemon_finalization() {
 }
 
 #[cfg(feature = "native-api")]
-#[tokio::test]
-async fn daemon_prepare_failure_publishes_failed_and_stops_native_listener() {
-    use crate::control::{
-        EnginePhase,
-        client::{ControlError, ModeRequest},
-    };
-    use crate::native_api::{NativeRuntime, logs, observation::NativeObservation};
-    use tokio::net::TcpStream;
-
-    let mut config = Config::default();
-    config.ensure_builtin_nodes();
-    config.experimental.native_api.listen = "127.0.0.1:0".into();
-    let mut supervisor = SubscriptionSupervisor::prepare(&mut config, None, Vec::new())
-        .await
-        .unwrap();
-    let mut plane = crate::control::tests::support::control_plane(config);
-    let mut phase = plane.observe_phase();
-    let observation = NativeObservation::attach(&mut plane).await;
-    let (_, binding) = logs::tracing_layer::<tracing_subscriber::Registry>();
-    let native = NativeRuntime::start(
-        &mut plane,
-        observation,
-        SystemTime::now(),
-        std::time::Instant::now(),
-        logs::EngineLevel::default(),
-        &binding,
-    )
-    .await
-    .unwrap();
-    let addr = native.listen;
-    drop(TcpStream::connect(addr).await.unwrap());
-    supervisor.start(plane.command_sender());
-    let client = plane.control_client();
-    let mut waiter = std::pin::pin!(client.mode(ModeRequest::Native {
-        mode: "rule".into(),
-        target: None,
-    }));
-    assert!(futures::poll!(&mut waiter).is_pending());
-    assert_eq!(*phase.borrow_and_update(), EnginePhase::Starting);
-
-    let teardown = crate::finish_daemon_run(
-        "tun",
-        Some(plane),
-        Err(anyhow::anyhow!("simulated prepare failure")),
-        Some(native),
-        std::array::from_fn(|_| tokio::spawn(std::future::pending())),
-        supervisor.shutdown(),
-    );
-    let error = tokio::time::timeout(Duration::from_secs(2), teardown)
-        .await
-        .expect("native teardown stalled")
-        .unwrap_err();
-    assert_eq!(error.to_string(), "simulated prepare failure");
-    assert_eq!(*phase.borrow(), EnginePhase::Failed);
-    assert!(matches!(waiter.await, Err(ControlError::Unavailable)));
-    assert_eq!(
-        TcpStream::connect(addr).await.unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionRefused
-    );
-}
+mod http_operations;
 
 #[tokio::test]
 async fn shutdown_waits_for_admitted_merge_acknowledgement() {
@@ -430,97 +373,12 @@ async fn shutdown_waits_for_admitted_merge_acknowledgement() {
         .unwrap();
     let state = shutdown.await.unwrap();
     assert!(
-        state.observations.read()[&subscription.subscription.id]
+        state.observations.loads.read()[&subscription.subscription.id]
             .load
             .updated_at
             .is_some()
     );
     assert_eq!(state.owned_task_count(), 0);
-}
-
-#[cfg(feature = "native-api")]
-#[tokio::test]
-async fn refresh_queue_refusal_wakes_idempotent_waiters_and_shutdown_settles_accepted_jobs() {
-    use crate::native_api::{
-        events::EventHub,
-        operations::{OperationKind, OperationStore},
-        providers::RefreshOperation,
-    };
-    use axum::response::IntoResponse;
-    let mut state = state();
-    let instance = uuid::Uuid::new_v4().to_string();
-    let operations = Arc::new(OperationStore::new(
-        instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
-    ));
-    let mut accepted = Vec::new();
-    for index in 0..=MAX_REFRESH_QUEUE {
-        let authorized = authorized(
-            uuid::Uuid::new_v4(),
-            index as u64 + 1,
-            "http://127.0.0.1:9".into(),
-        );
-        state.providers.insert(
-            authorized.subscription.id,
-            Provider::new(authorized.clone()),
-        );
-        let path = format!("/api/v1/providers/{}/refresh", authorized.subscription.id);
-        let reservation = operations
-            .reserve(
-                "control",
-                "POST",
-                &path,
-                Some("key"),
-                b"",
-                OperationKind::ProviderRefresh,
-            )
-            .unwrap();
-        let replay = operations
-            .reserve(
-                "control",
-                "POST",
-                &path,
-                Some("key"),
-                b"",
-                OperationKind::ProviderRefresh,
-            )
-            .unwrap();
-        state.refresh(
-            authorized.subscription.clone(),
-            Box::new(RefreshOperation {
-                display_name: authorized.subscription.name.clone(),
-                display_url: authorized.subscription.url.clone(),
-                display_user_agent: None,
-                display_download: None,
-                reservation,
-                operations: Arc::clone(&operations),
-                instance: instance.clone(),
-            }),
-        );
-        if index == MAX_REFRESH_QUEUE {
-            assert_eq!(
-                replay
-                    .admission()
-                    .await
-                    .unwrap_err()
-                    .into_response()
-                    .status(),
-                axum::http::StatusCode::SERVICE_UNAVAILABLE
-            );
-        } else {
-            accepted.push(replay.admission().await.unwrap().operation_id);
-        }
-    }
-    state.shutdown().await.unwrap();
-    for id in accepted {
-        let response = operations.get(&id).unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["status"], "failed");
-        assert_eq!(value["error"]["code"], "supervisor_stopped");
-    }
 }
 
 #[tokio::test]
@@ -539,6 +397,7 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
     let accepted_at = SystemTime::UNIX_EPOCH + Duration::from_secs(17);
     state
         .observations
+        .loads
         .write()
         .get_mut(&periodic.subscription.id)
         .unwrap()
@@ -572,7 +431,7 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
             std::io::ErrorKind::UnexpectedEof
         );
     }
-    let load = state.observations.read()[&periodic.subscription.id]
+    let load = state.observations.loads.read()[&periodic.subscription.id]
         .load
         .clone();
     assert_eq!(load.updated_at, Some(accepted_at));
@@ -663,109 +522,6 @@ fn shutdown_joins_queued_blocking_persistence() {
     });
 }
 
-#[cfg(feature = "native-api")]
-#[tokio::test]
-async fn shutdown_cancels_periodic_and_explicit_fetches_without_losing_replay() {
-    use crate::native_api::{
-        events::EventHub,
-        operations::{OperationKind, OperationStore},
-        providers::RefreshOperation,
-    };
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut periodic = authorized(
-        uuid::Uuid::new_v4(),
-        1,
-        format!("http://{}", listener.local_addr().unwrap()),
-    );
-    periodic.subscription.update_interval = 1;
-    let explicit = authorized(uuid::Uuid::new_v4(), 2, periodic.subscription.url.clone());
-    let queued = authorized(uuid::Uuid::new_v4(), 3, periodic.subscription.url.clone());
-    let mut state = state();
-    state.reconcile(vec![periodic, explicit.clone(), queued.clone()]);
-    for id in [explicit.subscription.id, queued.subscription.id] {
-        state.pending.retain(|pending| *pending != id);
-        state.flights.remove(&id);
-    }
-    let instance = uuid::Uuid::new_v4().to_string();
-    let operations = Arc::new(OperationStore::new(
-        instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
-    ));
-    let mut admitted = Vec::new();
-    for subscription in [&explicit, &queued] {
-        let path = format!("/api/v1/providers/{}/refresh", subscription.subscription.id);
-        let reservation = operations
-            .reserve(
-                "control",
-                "POST",
-                &path,
-                Some("keep"),
-                b"",
-                OperationKind::ProviderRefresh,
-            )
-            .unwrap();
-        let id = reservation.id.clone();
-        state.refresh(
-            subscription.subscription.clone(),
-            Box::new(RefreshOperation {
-                display_name: subscription.subscription.name.clone(),
-                display_url: subscription.subscription.url.clone(),
-                display_user_agent: None,
-                display_download: None,
-                reservation,
-                operations: Arc::clone(&operations),
-                instance: instance.clone(),
-            }),
-        );
-        admitted.push((path, id));
-        if subscription.subscription.id == explicit.subscription.id {
-            state.start_pending(MAX_ACTIVE_FETCHES);
-        }
-    }
-    let mut sockets = Vec::new();
-    for _ in 0..2 {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            header.push(socket.read_u8().await.unwrap());
-        }
-        sockets.push(socket);
-    }
-    state.shutdown().await.unwrap();
-    for mut socket in sockets {
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), socket.read_u8())
-                .await
-                .unwrap()
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::UnexpectedEof
-        );
-    }
-    for (path, id) in admitted {
-        let replay = operations
-            .reserve(
-                "control",
-                "POST",
-                &path,
-                Some("keep"),
-                b"",
-                OperationKind::ProviderRefresh,
-            )
-            .unwrap();
-        assert!(!replay.fresh);
-        assert_eq!(replay.admission().await.unwrap().operation_id, id);
-        let response = operations.get(&id).unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["status"], "failed");
-        assert_eq!(value["error"]["code"], "supervisor_stopped");
-    }
-    assert_eq!(state.owned_task_count(), 0);
-}
-
 #[tokio::test]
 async fn shutdown_preserves_a_completed_http_failure() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -805,11 +561,11 @@ async fn shutdown_preserves_a_completed_http_failure() {
     completion.await.unwrap();
     state.shutdown().await.unwrap();
     assert_eq!(
-        state.observations.read()[&id].load.error,
+        state.observations.loads.read()[&id].load.error,
         Some("fetch_failed")
     );
     assert_eq!(
-        state.observations.read()[&id].load.fetch,
+        state.observations.loads.read()[&id].load.fetch,
         Some(FetchFailure {
             stage: "http_status_rejected",
             via: None,
@@ -817,7 +573,6 @@ async fn shutdown_preserves_a_completed_http_failure() {
     );
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn native_startup_backpressures_all_subscriptions_without_dropping_them() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -890,7 +645,6 @@ async fn native_startup_backpressures_all_subscriptions_without_dropping_them() 
     assert_eq!(supervisor.shutdown().await.unwrap(), 0);
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn deferred_provider_survives_same_revision_reconcile_until_replaced() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -964,10 +718,12 @@ async fn deferred_provider_survives_same_revision_reconcile_until_replaced() {
         .unwrap();
     supervisor.shutdown().await.unwrap();
     assert!(
-        handle
-            .observation(&provider.subscription)
-            .updated_at
-            .is_some()
+        crate::subscription::supervisor::ProviderLoad::from((
+            handle.as_ref(),
+            &provider.subscription
+        ))
+        .updated_at
+        .is_some()
     );
 }
 
@@ -1006,7 +762,7 @@ fn node_names(config: &Config) -> Vec<&str> {
 }
 
 fn assert_rejected(state: &SupervisorState, id: uuid::Uuid) {
-    let load = state.observations.read()[&id].load.clone();
+    let load = state.observations.loads.read()[&id].load.clone();
     assert_eq!(load.error, Some("publication_rejected"));
     assert_eq!(load.rejection, Some("duplicate-node-id"));
 }
@@ -1084,7 +840,7 @@ async fn startup_drops_provider_nodes_another_provider_published() {
         config.validate_assembled().unwrap();
         assert_eq!(node_names(&config), expected);
         for provider in [&first, &second] {
-            let load = state.observations.read()[&provider.subscription.id]
+            let load = state.observations.loads.read()[&provider.subscription.id]
                 .load
                 .clone();
             assert!(load.updated_at.is_some() && load.cached);
@@ -1144,6 +900,7 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
     state.reconcile(vec![provider.clone()]);
     state
         .observations
+        .loads
         .write()
         .get_mut(&provider.subscription.id)
         .unwrap()
@@ -1162,7 +919,7 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
     server.await.unwrap();
     config.validate_assembled().unwrap();
     assert_eq!(node_names(&config), ["kept", "new"]);
-    let load = state.observations.read()[&provider.subscription.id]
+    let load = state.observations.loads.read()[&provider.subscription.id]
         .load
         .clone();
     assert!(load.updated_at.is_some());

@@ -2,7 +2,6 @@ use super::*;
 use crate::control::netstack::{DirectRelayOwner, FlowIo};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::ProxyStream;
-#[cfg(feature = "native-api")]
 use honk_outbound::runtime::flow_observation::{self, FlowObserver};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -184,7 +183,6 @@ impl TcpFlow {
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn packet_memory_budget(&self) -> Option<&Arc<MemoryBudget>> {
         match self {
             Self::Kernel(_) => None,
@@ -292,7 +290,7 @@ impl TcpFlow {
         close: Option<&Arc<CloseSignal>>,
         #[cfg(target_os = "linux")] worker: Option<WorkerRemote<'_>>,
         #[cfg(target_os = "linux")] buffered_tun: bool,
-        #[cfg(feature = "native-api")] observer: Option<&FlowObserver>,
+        observer: Option<&FlowObserver>,
     ) -> Option<(Self, RelayCompletion)> {
         #[cfg(target_os = "linux")]
         if let Some(worker) = worker {
@@ -307,7 +305,6 @@ impl TcpFlow {
                 close,
                 worker,
             );
-            #[cfg(feature = "native-api")]
             let operation = observe_relay(observer, operation);
             let result = operation.await;
             return Some((self, result));
@@ -316,7 +313,6 @@ impl TcpFlow {
         let on_owner = move |mut flow: PacketFlow, proxy: ProxyStream, progress, prefix| {
             let stream = proxy.stream;
             let close = close.cloned();
-            #[cfg(feature = "native-api")]
             let observer = observer.cloned().or_else(flow_observation::current);
             async move {
                 let operation = async {
@@ -348,7 +344,6 @@ impl TcpFlow {
                     )
                     .await
                 };
-                #[cfg(feature = "native-api")]
                 let operation = observe_relay(observer.as_ref(), operation);
                 let result = operation.await;
                 (Self::Packet(flow), result)
@@ -386,7 +381,6 @@ impl TcpFlow {
             }
             relay_until_close(close, self.relay(proxy, client, destination, progress)).await
         };
-        #[cfg(feature = "native-api")]
         let operation = observe_relay(observer, operation);
         let result = operation.await;
         Some((self, result))
@@ -542,7 +536,6 @@ pub(super) async fn relay_until_close(
     }
 }
 
-#[cfg(feature = "native-api")]
 pub(super) async fn observe_relay<T>(
     observer: Option<&FlowObserver>,
     operation: impl Future<Output = T>,

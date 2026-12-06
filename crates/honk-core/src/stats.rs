@@ -29,26 +29,6 @@ impl OutboundKind {
             _ => Self::Node,
         }
     }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Node => "node",
-            Self::Group => "group",
-        }
-    }
-}
-
-#[cfg(feature = "native-api")]
-pub(crate) struct NativeOutboundCounters {
-    pub(crate) name: String,
-    pub(crate) kind: OutboundKind,
-    pub(crate) active_connections: u64,
-    pub(crate) total_connections: u64,
-    pub(crate) upload_bytes: u64,
-    pub(crate) download_bytes: u64,
-    pub(crate) errors: u64,
 }
 
 /// Per-outbound statistics tracked in user-space.
@@ -438,26 +418,17 @@ impl Drop for TcpFlowGuard {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(
-    not(any(feature = "native-api", feature = "clash-api", test)),
-    allow(dead_code)
-)]
 pub(crate) mod xdp {
     use honk_ebpf_common::xdp_gateway::GatewayReason;
     use honk_netstack::{MemoryBudget, MemoryReservation};
     use honk_xsk::{GatewayMaps, RingSnapshot, SocketStats};
     use parking_lot::Mutex;
-    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
     pub(crate) mod wire;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::{io, sync::Arc, time::SystemTime};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[cfg_attr(
-        any(feature = "native-api", feature = "clash-api", test),
-        derive(serde::Serialize),
-        serde(rename_all = "snake_case")
-    )]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+    #[serde(rename_all = "snake_case")]
     pub(crate) enum Lifecycle {
         Starting,
         Active,
@@ -517,27 +488,14 @@ pub(crate) mod xdp {
         Fallback(&'static str),
     }
 
-    impl DnsProjectionState {
-        fn label(self) -> &'static str {
-            match self {
-                Self::Disabled => "disabled_by_config",
-                Self::NoDomainRules => "inactive_no_domain_rules",
-                Self::Staged => "staged_closed",
-                Self::Active => "active_tcp_udp",
-                Self::Closed => "closed",
-                Self::Fallback(_) => "degraded_fallback",
-            }
-        }
-    }
-
     #[derive(Clone, Copy, Debug, Default)]
-    struct DnsObservation {
-        state: DnsProjectionState,
-        counters: Option<crate::xdp::gateway::dns::GatewayDnsCounters>,
-        would_pass: Option<u64>,
+    pub(super) struct DnsObservation {
+        pub(super) state: DnsProjectionState,
+        pub(super) counters: Option<crate::xdp::gateway::dns::GatewayDnsCounters>,
+        pub(super) would_pass: Option<u64>,
     }
 
-    const DNS_DECISIONS: [(&str, GatewayReason); 13] = {
+    pub(super) const DNS_DECISIONS: [(&str, GatewayReason); 13] = {
         use GatewayReason::*;
         [
             ("dns_native_pending_capped", DnsNativePendingCapped),
@@ -557,28 +515,28 @@ pub(crate) mod xdp {
     };
 
     #[derive(Debug)]
-    struct State {
-        lifecycle: Lifecycle,
-        changed_at: SystemTime,
-        queues: Box<[QueueObservation]>,
-        dns: DnsObservation,
-        dns_decisions: Option<[Option<u64>; DNS_DECISIONS.len()]>,
-        dns_bank: std::sync::Weak<crate::xdp::gateway::dns::GatewayDnsBank>,
+    pub(super) struct State {
+        pub(super) lifecycle: Lifecycle,
+        pub(super) changed_at: SystemTime,
+        pub(super) queues: Box<[QueueObservation]>,
+        pub(super) dns: DnsObservation,
+        pub(super) dns_decisions: Option<[Option<u64>; DNS_DECISIONS.len()]>,
+        pub(super) dns_bank: std::sync::Weak<crate::xdp::gateway::dns::GatewayDnsBank>,
     }
 
     #[derive(Debug, Default)]
-    struct HandoffCounts {
-        packets: AtomicU64,
-        bytes: AtomicU64,
-        refused: AtomicU64,
-        refused_bytes: AtomicU64,
+    pub(super) struct HandoffCounts {
+        pub(super) packets: AtomicU64,
+        pub(super) bytes: AtomicU64,
+        pub(super) refused: AtomicU64,
+        pub(super) refused_bytes: AtomicU64,
     }
 
     #[derive(Debug)]
     pub(crate) struct Diagnostics {
-        state: Mutex<State>,
-        handoffs: Box<[[HandoffCounts; 2]]>,
-        worker_pressure: [AtomicU64; 3],
+        pub(super) state: Mutex<State>,
+        pub(super) handoffs: Box<[[HandoffCounts; 2]]>,
+        pub(super) worker_pressure: [AtomicU64; 3],
         pub(super) direct_attach_fallback: AtomicU64,
         pub(super) direct_attach_fallback_failed: AtomicU64,
         _memory: MemoryReservation,
@@ -834,7 +792,8 @@ pub(crate) mod xdp {
                     stats.record_worker_handoff(dest, false, 1 + dest, true);
                     stats.record_worker_handoff(dest, true, 64 - dest, false);
                 }
-                let observation = serde_json::json!(crate::stats::XdpWire(stats.clone(), true));
+                let observation =
+                    serde_json::json!(crate::stats::read::XdpWire(stats.clone(), true));
                 let rows = observation["handoffs"].as_array().unwrap();
                 assert_eq!(rows.len(), usize::from(workers.max(2)));
                 assert_eq!(
@@ -886,7 +845,7 @@ pub(crate) mod xdp {
                 Err(io::Error::from_raw_os_error(libc::EIO)),
                 RingSnapshot::default(),
             );
-            let full = serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), true));
+            let full = serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), true));
             assert_eq!(full["queues"][0]["sequence"], u64::MAX.to_string());
             assert_eq!(
                 full["queues"][0]["socket_read_errors"],
@@ -897,41 +856,65 @@ pub(crate) mod xdp {
             assert_eq!(full["queue_count"], 4096);
             assert!(serde_json::to_vec(&full).unwrap().len() <= 64 * 1024);
             assert!(
-                serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), false))
+                serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), false))
                     .get("queues")
                     .is_none()
             );
             diagnostics.lifecycle(Lifecycle::Closed);
             diagnostics.lifecycle(Lifecycle::FailedRetained);
             assert_eq!(
-                serde_json::json!(crate::stats::XdpWire(diagnostics.clone(), false))["state"],
+                serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), false))["state"],
                 "closed"
             );
         }
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "native-api", feature = "clash-api", test)
-))]
-pub(crate) use xdp::wire::XdpWire;
-#[cfg(all(
-    not(target_os = "linux"),
-    any(feature = "native-api", feature = "clash-api", test)
-))]
-pub(crate) type XdpWire = ();
+#[cfg(any(test, feature = "native-api", feature = "clash-api"))]
+pub(crate) mod read {
+    #[cfg(target_os = "linux")]
+    mod xdp;
+    #[cfg(target_os = "linux")]
+    pub(crate) use xdp::XdpWire;
+    #[cfg(target_os = "linux")]
+    impl super::StatsManager {
+        pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
+            self.xdp
+                .read()
+                .as_ref()
+                .map(|d| XdpWire(std::sync::Arc::clone(d), full))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) type XdpWire = ();
+    #[cfg(not(target_os = "linux"))]
+    impl super::StatsManager {
+        pub(crate) fn xdp_json(&self, _: bool) -> Option<XdpWire> {
+            None
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OutboundCounters {
+    pub(crate) by_kind: [DashMap<String, Arc<OutboundTracker>>; 3],
+    since: std::time::SystemTime,
+}
+
+impl AsRef<std::time::SystemTime> for OutboundCounters {
+    fn as_ref(&self) -> &std::time::SystemTime {
+        &self.since
+    }
+}
 
 /// Statistics manager that tracks per-outbound metrics.
 #[derive(Debug)]
 pub struct StatsManager {
-    trackers: [DashMap<String, Arc<OutboundTracker>>; 3],
+    pub(crate) counters: OutboundCounters,
     udp: UdpStats,
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
-    #[cfg(feature = "native-api")]
-    counter_since: std::time::SystemTime,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
@@ -1002,13 +985,14 @@ impl WarmSnapshot {
 impl StatsManager {
     pub fn new() -> Self {
         Self {
-            trackers: std::array::from_fn(|_| DashMap::new()),
+            counters: OutboundCounters {
+                by_kind: std::array::from_fn(|_| DashMap::new()),
+                since: std::time::SystemTime::now(),
+            },
             udp: UdpStats::default(),
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
-            #[cfg(feature = "native-api")]
-            counter_since: std::time::SystemTime::now(),
             warm_marks: DashMap::new(),
         }
     }
@@ -1034,22 +1018,6 @@ impl StatsManager {
     #[cfg(target_os = "linux")]
     pub(crate) fn install_xdp(&self, diagnostics: Arc<xdp::Diagnostics>) {
         *self.xdp.write() = Some(diagnostics);
-    }
-
-    #[cfg(any(feature = "native-api", feature = "clash-api", test))]
-    pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
-        #[cfg(target_os = "linux")]
-        {
-            self.xdp
-                .read()
-                .as_ref()
-                .map(|d| XdpWire(Arc::clone(d), full))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = full;
-            None
-        }
     }
 
     pub(crate) fn with_tcp_flow_limit(limit: usize) -> Self {
@@ -1152,7 +1120,7 @@ impl StatsManager {
     /// that already retain the returned value avoid allocating an outbound
     /// name and taking a DashMap shard lock for every packet.
     pub fn outbound_tracker(&self, outbound: &str, kind: OutboundKind) -> Arc<OutboundTracker> {
-        let trackers = &self.trackers[kind as usize];
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             return tracker.clone();
         }
@@ -1478,7 +1446,7 @@ impl StatsManager {
 
     /// Record bytes transferred through an outbound.
     pub fn record_bytes(&self, outbound: &str, kind: OutboundKind, tx: u64, rx: u64) {
-        let trackers = &self.trackers[kind as usize];
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             tracker.add_bytes(tx, rx);
             return;
@@ -1489,27 +1457,9 @@ impl StatsManager {
             .add_bytes(tx, rx);
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn traffic_totals(&self) -> Option<(u64, u64)> {
-        self.trackers
-            .iter()
-            .flat_map(|trackers| trackers.iter())
-            .try_fold((0u64, 0u64), |(tx, rx), tracker| {
-                Some((
-                    tx.checked_add(tracker.tx_bytes.load(Ordering::Relaxed))?,
-                    rx.checked_add(tracker.rx_bytes.load(Ordering::Relaxed))?,
-                ))
-            })
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn counter_since(&self) -> std::time::SystemTime {
-        self.counter_since
-    }
-
     /// Record an error on an outbound.
     pub fn record_error(&self, outbound: &str, kind: OutboundKind) {
-        let trackers = &self.trackers[kind as usize];
+        let trackers = &self.counters.by_kind[kind as usize];
         if let Some(tracker) = trackers.get(outbound) {
             tracker.increment_errors();
             return;
@@ -1523,7 +1473,12 @@ impl StatsManager {
     /// Get a snapshot of all per-outbound statistics.
     pub fn snapshot(&self) -> std::collections::HashMap<String, OutboundStats> {
         let mut snapshot = std::collections::HashMap::<String, OutboundStats>::new();
-        for entry in self.trackers.iter().flat_map(|trackers| trackers.iter()) {
+        for entry in self
+            .counters
+            .by_kind
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+        {
             let value = entry.value().snapshot();
             let merged = snapshot.entry(entry.key().clone()).or_default();
             merged.tx_bytes = merged.tx_bytes.saturating_add(value.tx_bytes);
@@ -1532,34 +1487,6 @@ impl StatsManager {
             merged.total_conns = merged.total_conns.saturating_add(value.total_conns);
             merged.errors = merged.errors.saturating_add(value.errors);
         }
-        snapshot
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn native_snapshot(&self) -> Vec<NativeOutboundCounters> {
-        let mut snapshot = Vec::new();
-        for kind in [
-            OutboundKind::Builtin,
-            OutboundKind::Node,
-            OutboundKind::Group,
-        ] {
-            for entry in &self.trackers[kind as usize] {
-                snapshot.push(NativeOutboundCounters {
-                    name: entry.key().clone(),
-                    kind,
-                    active_connections: entry.active_connections.load(Ordering::Relaxed),
-                    total_connections: entry.total_connections.load(Ordering::Relaxed),
-                    upload_bytes: entry.tx_bytes.load(Ordering::Relaxed),
-                    download_bytes: entry.rx_bytes.load(Ordering::Relaxed),
-                    errors: entry.errors.load(Ordering::Relaxed),
-                });
-            }
-        }
-        snapshot.sort_unstable_by(|a, b| {
-            a.name
-                .cmp(&b.name)
-                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-        });
         snapshot
     }
 
@@ -1936,7 +1863,6 @@ mod tests {
         assert_eq!(unavailable.socket_receive_buffer_bytes, 8192);
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_traffic_overflow_is_unknown_not_wrapped() {
         let stats = StatsManager::new();
@@ -1946,7 +1872,6 @@ mod tests {
         assert_eq!(stats.traffic_totals(), None);
     }
 
-    #[cfg(feature = "native-api")]
     #[test]
     fn native_counters_retain_kind_and_full_width_across_config_changes() {
         let stats = StatsManager::new();

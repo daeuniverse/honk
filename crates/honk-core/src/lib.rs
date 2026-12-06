@@ -9,6 +9,8 @@
 //! in dae netns"). Trait-based backends (real aya + mock) for testing
 //! without kernel eBPF support.
 
+#[cfg(any(test, feature = "native-api", feature = "clash-api"))]
+pub(crate) mod api;
 #[cfg_attr(not(feature = "dns-syslog"), path = "audit/inert.rs")]
 mod audit;
 #[cfg(all(test, not(feature = "dns-syslog")))]
@@ -31,19 +33,16 @@ pub mod ebpf;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub mod embed;
 pub(crate) mod fs_guard;
-#[cfg(any(
-    feature = "native-api",
-    all(target_os = "linux", any(feature = "clash-api", test))
-))]
 mod json;
 mod logging;
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) mod management;
 mod marked_http;
 pub mod mode;
 #[cfg(feature = "native-api")]
 pub mod native_api;
 #[cfg(target_os = "linux")]
 pub(crate) mod netlink;
-#[cfg_attr(not(feature = "native-api"), path = "observe/inert.rs")]
 pub(crate) mod observe;
 pub mod pool;
 pub mod relay;
@@ -378,35 +377,39 @@ pub async fn handle_clash_command(cli: &Cli) -> anyhow::Result<()> {
 
     let cmd = cli.command.as_ref().expect("subcommand required");
     let read_config = || -> anyhow::Result<Config> {
-        match cli.store {
-            ConfigStore::File => Ok(Config::from_file(cli.config.to_str().unwrap())?),
-            #[cfg(feature = "native-api")]
-            ConfigStore::Db => {
-                let text = native_api::store::db::export(&cli.data_dir, true)
-                    .map_err(|error| anyhow::anyhow!("configuration db: {error}"))?;
-                Ok(honk_config::parser::parse_dae_config(&text)?)
-            }
-            #[cfg(not(feature = "native-api"))]
-            ConfigStore::Db => anyhow::bail!("--store db needs the native-api feature"),
-        }
+        anyhow::ensure!(
+            cli.store == ConfigStore::File,
+            "--store db needs the native-api feature"
+        );
+        Ok(Config::from_file(cli.config.to_str().unwrap())?)
     };
-
-    match cmd {
-        #[cfg(feature = "native-api")]
-        ClashCommand::Config {
+    #[cfg(feature = "native-api")]
+    let read_config = {
+        if let ClashCommand::Config {
             action:
                 ConfigCommand::Export {
                     out,
                     without_secrets,
                 },
-        } => {
+        } = cmd
+        {
             native_api::store::db::export_to(&cli.data_dir, out, !without_secrets)?;
             println!(
                 "Exported the active configuration revision to {}",
                 out.display()
             );
+            return Ok(());
         }
-        #[cfg(not(feature = "native-api"))]
+        || {
+            if cli.store == ConfigStore::File {
+                return read_config();
+            }
+            let text = native_api::store::db::export(&cli.data_dir, true)
+                .map_err(|error| anyhow::anyhow!("configuration db: {error}"))?;
+            Ok(honk_config::parser::parse_dae_config(&text)?)
+        }
+    };
+    match cmd {
         ClashCommand::Config { .. } => anyhow::bail!("config export needs the native-api feature"),
         ClashCommand::Admin {
             action: AdminCommand::Reset,
@@ -881,7 +884,7 @@ async fn build_policy_plane(
     let dns_policy = dns::policy::PolicyId::from_config_with_artifacts(
         &config.dns,
         &hosts_sources.fingerprint(),
-        &dns_router.geo_fingerprint(),
+        &dns_router.geo().fingerprint,
     )?;
     let hosts_snapshot = hosts_sources.parse()?;
     let dns_forwarder = std::sync::Arc::new(
@@ -954,47 +957,6 @@ fn admit_operator_with(
     finish_attempt(result.map(|()| config), diagnostics)
 }
 
-#[cfg(feature = "native-api")]
-fn load_operator_config_captured(
-    path: &std::path::Path,
-    diagnostics: &mut Vec<DetailedDiagnostic>,
-) -> Result<(Config, Option<configuration::SourceUpdate>), DetailedConfigError> {
-    if !path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("dae"))
-    {
-        return load_operator_config(path.to_str().unwrap_or(""), diagnostics)
-            .map(|config| (config, None));
-    }
-    let start = diagnostics.len();
-    let loaded = match Config::from_dae_file_with_sources(
-        path,
-        &std::collections::HashMap::new(),
-        honk_config::parser::SourceLimits::default(),
-        diagnostics,
-    ) {
-        Ok(loaded) => loaded,
-        Err(captured_error) => {
-            diagnostics.truncate(start);
-            let config = load_operator_config(path.to_str().unwrap_or(""), diagnostics)?;
-            if config.experimental.native_api.config_write {
-                return Err(captured_error);
-            }
-            return Ok((config, None));
-        }
-    };
-    let source = loaded.sources[0].source.clone();
-    let config = admit_operator_config(loaded.config, source, diagnostics)?;
-    Ok((
-        config,
-        Some(configuration::SourceUpdate {
-            sources: loaded.sources,
-            dependencies: Vec::new(),
-            geo_sources: None,
-        }),
-    ))
-}
-
 fn report_startup_failure(diagnostics: &[DetailedDiagnostic]) {
     for diagnostic in diagnostics.iter().filter(|diagnostic| !diagnostic.terminal) {
         eprintln!(
@@ -1065,23 +1027,66 @@ fn validate_runtime_backend(config: &Config, cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The daemon owns publication order; an installed management surface owns its store and listener.
+#[async_trait::async_trait]
+trait DaemonManagement: Send {
+    fn database(&self) -> Option<(Arc<state::StateDb>, &std::path::Path)>;
+    fn record_database(&mut self) -> anyhow::Result<()>;
+    async fn observation(
+        &mut self,
+        plane: &control::ControlPlane,
+    ) -> (Arc<observe::Observation>, Arc<dyn observe::Owner>);
+    fn attach_provider(&self, auto_update: Arc<std::sync::atomic::AtomicBool>);
+    async fn start(&mut self, plane: &mut control::ControlPlane) -> anyhow::Result<()>;
+    async fn configuration(
+        &mut self,
+        plane: &mut control::ControlPlane,
+        entry: &std::path::Path,
+        commands: tokio::sync::mpsc::Sender<control::ControlCommand>,
+        subscriptions: subscription::SubscriptionSupervisorHandle,
+        caches: bool,
+    ) -> Box<dyn Fn() -> bool + Send>;
+    async fn shutdown(&mut self, failed: Option<&control::ControlPlane>);
+}
+
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     cli.validate_object_option()?;
-    #[cfg(feature = "native-api")]
-    let started_at = std::time::SystemTime::now();
-    #[cfg(feature = "native-api")]
-    let started = std::time::Instant::now();
-    // Load the configuration before initializing logging so `log_level` in
-    // the config file is honored (previously only --debug/RUST_LOG had any
-    // effect and config log_level was silently ignored).
     let mut diagnostics = Vec::new();
     #[cfg(feature = "native-api")]
-    let mut native_sources = None;
+    let load = {
+        let source = native_api::store::startup::DaemonSource::new();
+        move |cli: &Cli,
+              diagnostics: &mut Vec<DetailedDiagnostic>,
+              claim: &mut dyn FnMut(&Config) -> anyhow::Result<()>| {
+            let (config, source) = source.load(cli, diagnostics, claim)?;
+            Ok::<_, anyhow::Error>((config, move |registry, console, file, filter| {
+                Some(native_api::DaemonSurface::install(
+                    source, registry, console, file, filter,
+                ))
+            }))
+        }
+    };
     #[cfg(not(feature = "native-api"))]
-    anyhow::ensure!(
-        cli.store == ConfigStore::File,
-        "--store db needs the native-api feature"
-    );
+    let load = {
+        anyhow::ensure!(
+            cli.store == ConfigStore::File,
+            "--store db needs the native-api feature"
+        );
+        |cli: &Cli,
+         diagnostics: &mut Vec<DetailedDiagnostic>,
+         _: &mut dyn FnMut(&Config) -> anyhow::Result<()>|
+         -> anyhow::Result<_> {
+            let config = load_operator_config(cli.config.to_str().unwrap(), diagnostics)?;
+            anyhow::ensure!(
+                !config.experimental.native_api.enabled,
+                "native-api feature is required"
+            );
+            Ok((config, |registry, _, _, _| {
+                tracing_subscriber::util::SubscriberInitExt::init(registry);
+                None::<Box<dyn DaemonManagement>>
+            }))
+        }
+    };
     let mock_mode = cli.mock_ebpf || cfg!(not(feature = "legacy-tc"));
     // Everything else in `run` drops before it.
     let mut _instance_lock = if PACKET_ONLY {
@@ -1098,55 +1103,20 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Ok(())
     };
-    #[cfg(feature = "native-api")]
-    let mut database = None;
     let startup = (|| -> anyhow::Result<_> {
-        #[cfg(feature = "native-api")]
-        let mut config = if cli.store == ConfigStore::Db {
-            // DbStore needs an absolute, lexically normal entry; a missing -c
-            // is fine once the db holds a revision.
-            let entry =
-                std::fs::canonicalize(&cli.config).or_else(|_| std::path::absolute(&cli.config))?;
-            let startup = native_api::store::DatabaseStartup::open_with_admission(
-                &entry,
-                &cli.data_dir,
-                &mut diagnostics,
-                &mut claim_packet,
-            )?;
-            native_sources = Some(startup.sources.clone());
-            let config = startup.config.clone();
-            database = Some(startup);
-            config
-        } else {
-            let (config, sources) = load_operator_config_captured(&cli.config, &mut diagnostics)?;
-            anyhow::ensure!(
-                sources.is_some() || !config.experimental.native_api.config_write,
-                "native configuration administration requires a dae source file"
-            );
-            native_sources = sources;
-            config
-        };
-        #[cfg(not(feature = "native-api"))]
-        let mut config = load_operator_config(cli.config.to_str().unwrap(), &mut diagnostics)?;
-        #[cfg(not(feature = "native-api"))]
-        anyhow::ensure!(
-            !config.experimental.native_api.enabled,
-            "native-api feature is required"
-        );
+        let (mut config, configure_logs) = load(&cli, &mut diagnostics, &mut claim_packet)?;
         #[cfg(not(feature = "dns-syslog"))]
         audit::validate_config(&config.global)?;
         claim_packet(&config)?;
         let requested_data_dir = PathBuf::from(&config.global.data_dir);
         let (runtime_data_dir, data_dir_creation_error) =
             prepare_runtime_data_dir(&requested_data_dir)?;
-        #[cfg(feature = "native-api")]
         anyhow::ensure!(
             cli.store == ConfigStore::File || runtime_data_dir == requested_data_dir,
             "the configuration db needs its data directory {}; refusing to fall back to {}",
             requested_data_dir.display(),
             runtime_data_dir.display()
         );
-        #[cfg(feature = "native-api")]
         anyhow::ensure!(
             !(config.experimental.native_api.enabled
                 && config.experimental.native_api.password_auth
@@ -1197,6 +1167,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         };
         Ok((
             config,
+            configure_logs,
             requested_data_dir,
             data_dir_creation_error,
             log_file_path,
@@ -1207,6 +1178,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     })();
     let (
         mut config,
+        configure_logs,
         requested_data_dir,
         data_dir_creation_error,
         log_file_path,
@@ -1244,8 +1216,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // With no `/logs` subscription, the API layer contributes no callsite interest.
     #[cfg(feature = "clash-api")]
     let (clash_log_layer, clash_log_handle) = clash_api::logs::layer();
-    #[cfg(feature = "native-api")]
-    let (native_log_layer, native_log_binding) = native_api::logs::tracing_layer();
 
     use tracing_subscriber::prelude::*;
     let (console_filter, console_level) =
@@ -1263,20 +1233,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .with(log_file_layer);
     #[cfg(feature = "clash-api")]
     let registry = registry.with(clash_log_layer);
-    #[cfg(feature = "native-api")]
-    let registry = registry.with(native_log_layer);
-    registry.init();
-    #[cfg(feature = "native-api")]
-    let engine_level = {
-        let mut engine = native_api::logs::EngineLevel::default();
-        engine.push(console_level, env_filter.clone());
-        if let Some(level) = log_file_level {
-            engine.push(level, env_filter);
-        }
-        engine
-    };
-    #[cfg(not(feature = "native-api"))]
-    let _ = (console_level, log_file_level, env_filter);
+    let mut management = configure_logs(registry, console_level, log_file_level, env_filter);
 
     info!("honk-core {} starting", VERSION);
     info!("Config: {}", cli.config.display());
@@ -1293,18 +1250,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let degradations = Arc::new(degradations::Degradations::default());
     let (state_db, state_reset) =
         open_state_db(&cli, &config, honk_config::paths::data_dir(), &degradations)?;
-    #[cfg(feature = "native-api")]
-    let state_db = database
-        .as_ref()
-        .map(|database| database.store.state())
-        .or(state_db);
+    let (state_db, config_dir) = match management.as_ref().and_then(|surface| surface.database()) {
+        Some((db, entry)) => (Some(db), entry.parent()),
+        None => (state_db, cli.config.parent()),
+    };
     let legacy_cache = {
         let (path, cache_id) = config.experimental.cache_file.legacy_cache_file();
-        let config_dir = cli.config.parent();
-        #[cfg(feature = "native-api")]
-        let config_dir = database
-            .as_ref()
-            .map_or(config_dir, |database| database.store.entry().parent());
         state::import::LegacyCache::locate(path, cache_id, config_dir)
     };
     if let Some(path) = log_file_path.as_ref() {
@@ -1361,9 +1312,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         info!("Bootstrap resolver: {}", config.global.bootstrap_resolver);
     }
 
-    #[cfg(feature = "native-api")]
-    if let Some(database) = database.as_mut() {
-        database.record()?;
+    if let Some(surface) = management.as_mut() {
+        surface.record_database()?;
     }
     let claimed = claim_state(
         state_db,
@@ -1562,7 +1512,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         info!("Skipping eBPF datapath setup (mock mode)");
     }
 
-    #[cfg(feature = "native-api")]
     let native_enabled = config.experimental.native_api.enabled;
     let (mut control_plane, dns_upstream_pool) = build_policy_plane(
         config,
@@ -1586,15 +1535,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             .startup_downgrades()
             .record_nfqueue_unavailable();
     }
-    #[cfg(feature = "native-api")]
-    let native_observation = if native_enabled {
-        let observation =
-            native_api::observation::NativeObservation::attach(&mut control_plane).await;
-        *observation.providers.auto_update.write() = Some(auto_update);
-        Some(observation)
-    } else {
-        None
-    };
+    if native_enabled && let Some(surface) = management.as_mut() {
+        let (core, owner) = surface.observation(&control_plane).await;
+        control_plane.attach_observation(core, Some(owner)).await;
+        surface.attach_provider(auto_update);
+    }
     control_plane
         .install_startup_diagnostics(startup_diagnostics)
         .await;
@@ -1633,46 +1578,30 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .experimental
         .clash_api
         .clone();
-    let native_mode = cfg!(feature = "native-api")
-        && control_plane
-            .config_handle()
-            .read()
-            .await
-            .experimental
-            .native_api
-            .enabled;
-    let mode_value = match native_mode {
-        #[cfg(feature = "native-api")]
-        true => mode::ModeState::native(),
-        #[cfg(not(feature = "native-api"))]
-        true => unreachable!("native mode needs the native-api feature"),
-        false => {
-            let mode_db = control_plane.mode_db();
-            #[cfg(feature = "clash-api")]
-            let mode = startup_clash_mode(mode_db.as_deref(), &clash_cfg.default_mode);
-            #[cfg(not(feature = "clash-api"))]
-            let mode = "Rule".to_owned();
-            let (default_selection, valid_global_selections) = {
-                let config = control_plane.config_handle();
-                let config = config.read().await;
-                let selections = config
-                    .groups
-                    .iter()
-                    .map(|group| group.name.clone())
-                    .chain(config.nodes.iter().map(|node| node.name.clone()))
-                    .collect::<Vec<_>>();
-                (selections.first().cloned().unwrap_or_default(), selections)
-            };
-            let global_selection = mode_db
-                .as_ref()
-                .and_then(|db| db.load_clash_global())
-                .filter(|selection| {
-                    valid_global_selections
-                        .iter()
-                        .any(|valid| valid == selection)
-                })
-                .unwrap_or(default_selection);
-            mode::ModeState::new(&mode, global_selection)
+    let mode_value = if native_enabled {
+        mode::ModeState::native()
+    } else {
+        #[cfg(feature = "clash-api")]
+        {
+            let db = control_plane.mode_db();
+            let mode = startup_clash_mode(db.as_deref(), &clash_cfg.default_mode);
+            let cached = db.as_ref().and_then(|db| db.load_clash_global());
+            let config = control_plane.config_handle();
+            let config = config.read().await;
+            let names = config
+                .groups
+                .iter()
+                .map(|g| &g.name)
+                .chain(config.nodes.iter().map(|n| &n.name));
+            let selected = cached
+                .filter(|name| names.clone().any(|candidate| candidate == name))
+                .or_else(|| names.into_iter().next().cloned())
+                .unwrap_or_default();
+            mode::ModeState::new(&mode, selected)
+        }
+        #[cfg(not(feature = "clash-api"))]
+        {
+            mode::ModeState::new("Rule", "")
         }
     };
     let mode_state: mode::SharedModeState =
@@ -1682,29 +1611,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         return Err(abort_startup(&mut control_plane, subscription_supervisor, error).await);
     }
 
-    #[cfg(feature = "native-api")]
-    let mut native = match native_observation {
-        Some(observation) => {
-            match native_api::NativeRuntime::start(
-                &mut control_plane,
-                observation,
-                started_at,
-                started,
-                engine_level,
-                &native_log_binding,
-            )
-            .await
-            {
-                Ok(native) => Some(native),
-                Err(error) => {
-                    return Err(
-                        abort_startup(&mut control_plane, subscription_supervisor, error).await,
-                    );
-                }
-            }
-        }
-        None => None,
-    };
+    if native_enabled
+        && let Some(surface) = management.as_mut()
+        && let Err(error) = surface.start(&mut control_plane).await
+    {
+        return Err(abort_startup(&mut control_plane, subscription_supervisor, error).await);
+    }
 
     // Starts only when external_controller is configured; bind/parse
     // failures are logged and never abort startup.
@@ -1778,21 +1690,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         proxy_registry: control_plane.proxy_registry(),
         runtime_registry: control_plane.runtime_registry(),
     });
-    subscription_supervisor.start(cmd_tx.clone());
-    #[cfg(feature = "native-api")]
+    let provider_cache = subscription_supervisor.start(cmd_tx.clone());
     control_plane.attach_subscriptions(subscription_supervisor.handle());
     let reload_subscription_supervisor = subscription_supervisor.handle();
-    #[cfg(feature = "native-api")]
-    let native_configuration = match native.as_mut() {
-        Some(native) => Some(
-            native
-                .start_configuration(
+    let request_sighup = match management.as_mut().filter(|_| native_enabled) {
+        Some(surface) => Some(
+            surface
+                .configuration(
                     &mut control_plane,
-                    database.take(),
-                    native_sources,
                     &cli.config,
                     cmd_tx.clone(),
                     reload_subscription_supervisor.clone(),
+                    provider_cache,
                 )
                 .await,
         ),
@@ -1819,9 +1728,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             sighup.recv().await;
             request_id = request_id.wrapping_add(1).max(1);
             info!("SIGHUP reload request {request_id} received");
-            #[cfg(feature = "native-api")]
-            if let Some(service) = &native_configuration {
-                if service.request_sighup().is_err() {
+            if let Some(request) = &request_sighup {
+                if !request() {
                     warn!("SIGHUP reload coordinator is unavailable or busy");
                 }
                 continue;
@@ -1839,11 +1747,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                         .activate(configuration::ActivationRequest {
                             candidate: new_config,
                             diagnostics,
-                            #[cfg(feature = "native-api")]
                             sources: None,
-                            #[cfg(feature = "native-api")]
                             expected_group_revision: None,
-                            #[cfg(feature = "native-api")]
                             deferred_provider: None,
                         })
                         .await
@@ -1940,19 +1845,27 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         backend_name,
         control_plane,
         control_result,
-        #[cfg(feature = "native-api")]
-        native,
+        async |failed| match management.as_mut().filter(|_| native_enabled) {
+            Some(surface) => surface.shutdown(failed).await,
+            None => publish_failure(failed).await,
+        },
         [sig_handle, sighup_handle],
         subscription_supervisor.shutdown(),
     )
     .await
 }
 
+async fn publish_failure(failed: Option<&control::ControlPlane>) {
+    if let Some(plane) = failed {
+        plane.publish_phase(control::EnginePhase::Failed);
+    }
+}
+
 async fn finish_daemon_run(
     backend_name: &str,
     mut control_plane: Option<control::ControlPlane>,
     control_result: anyhow::Result<()>,
-    #[cfg(feature = "native-api")] native: Option<native_api::NativeRuntime>,
+    shutdown_management: impl AsyncFnOnce(Option<&control::ControlPlane>),
     signals: [tokio::task::JoinHandle<()>; 2],
     subscription_shutdown: impl Future<Output = anyhow::Result<usize>>,
 ) -> anyhow::Result<()> {
@@ -1964,9 +1877,7 @@ async fn finish_daemon_run(
         Some(plane) => plane.close_unstarted_commands().await,
         None => false,
     };
-    #[cfg(feature = "native-api")]
-    native_api::NativeRuntime::shutdown(native, control_plane.as_ref(), control_result.is_err())
-        .await;
+    shutdown_management(control_plane.as_ref().filter(|_| control_result.is_err())).await;
 
     // Signal systemd that we're stopping (Type=notify)
     #[cfg(target_os = "linux")]

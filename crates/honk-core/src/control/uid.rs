@@ -25,7 +25,6 @@ const CAPACITY: usize = 256;
 
 struct Lookup {
     conn_id: Option<Uuid>,
-    #[cfg(feature = "native-api")]
     flow: Option<(Uuid, std::sync::Weak<crate::observe::flows::FlowStore>)>,
     proto: u8,
     src: SocketAddr,
@@ -75,7 +74,6 @@ impl Admission {
         }
         queue.items.push_back(Lookup {
             conn_id,
-            #[cfg(feature = "native-api")]
             flow: flow.map(|flow| flow.uid_target()),
             proto,
             src,
@@ -132,7 +130,6 @@ impl Worker {
                     if let Some(id) = job.conn_id {
                         tracker.update_owner_uid(&id, uid);
                     }
-                    #[cfg(feature = "native-api")]
                     if let Some((id, store)) = job.flow
                         && let Some(store) = store.upgrade()
                     {
@@ -183,30 +180,22 @@ impl Drop for Worker {
     }
 }
 
-#[cfg(all(test, feature = "native-api"))]
-mod tests {
+#[cfg(test)]
+pub(in crate::control) mod tests {
     use super::*;
-    use crate::control::{
-        EndpointReservation, UdpEndpointPool,
-        tests::{
-            store_active_tcp_flow,
-            support::{TestRetirement, UdpTestReplySocketFactory, control_plane},
-        },
+    use crate::control::tests::support::control_plane;
+    use serde_json::Value;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant, SystemTime},
     };
-    use crate::native_api::{NativeServer, NativeState};
-    use serde_json::{Value, json};
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant, SystemTime};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, TcpStream, UdpSocket},
-        time::timeout,
-    };
+    use tokio::time::timeout;
 
     const WAIT: Duration = Duration::from_secs(5);
-    type Call = (u8, SocketAddr, SocketAddr, mpsc::Sender<Option<u32>>);
+    pub(in crate::control) type Call = (u8, SocketAddr, SocketAddr, mpsc::Sender<Option<u32>>);
 
-    fn gated_resolver() -> (UidResolver, tokio::sync::mpsc::UnboundedReceiver<Call>) {
+    pub(in crate::control) fn gated_resolver()
+    -> (UidResolver, tokio::sync::mpsc::UnboundedReceiver<Call>) {
         let (tx, calls) = tokio::sync::mpsc::unbounded_channel();
         (
             Arc::new(move |proto, src, dst| {
@@ -219,135 +208,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uid_enrichment_updates_matching_tcp_udp_flow_without_blocking_admission()
-    -> anyhow::Result<()> {
-        timeout(Duration::from_secs(15), async {
-            for enabled in [false, true] {
-                let api = TcpListener::bind("127.0.0.1:0").await?;
-                let listen = api.local_addr()?;
-                let mut config = honk_config::Config::default();
-                config.ensure_builtin_nodes();
-                config.global.nfqueue_enable = false;
-                config.global.store_subscribe = false;
-                config.global.dial_mode = "ip".into();
-                config.experimental.native_api.enabled = true;
-                config.experimental.native_api.listen = listen.to_string();
-                config.experimental.native_api.allow_anonymous_loopback = true;
-                let mut plane = control_plane(config);
-                plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
-                    2,
-                    Arc::new(UdpTestReplySocketFactory),
-                ));
-                assert!(plane.uid_worker.is_none());
-                let (resolver, mut calls) = gated_resolver();
-                plane.set_uid_resolver(enabled.then_some(resolver));
-                let state =
-                    NativeState::new(&mut plane, listen, SystemTime::now(), Instant::now()).await?;
-                state.observation.attach_for_test();
-                let server = NativeServer::start(api, Arc::new(state));
-                let http = reqwest::Client::builder().no_proxy().build()?;
-                let get = async |path: &str| -> anyhow::Result<Value> {
-                    Ok(http
-                        .get(format!("http://{listen}/api/v1/{path}"))
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?)
-                };
-                let handle = plane.spawn_handle();
-                assert_eq!(handle.uid.is_some(), enabled);
-                let retirement = TestRetirement::start(&handle);
-                let listener = TcpListener::bind("127.0.0.1:0").await?;
-                let tcp_dst = listener.local_addr()?;
-                let mut client = TcpStream::connect(tcp_dst).await?;
-                let (accepted, tcp_src) = listener.accept().await?;
-                store_active_tcp_flow(&handle, tcp_dst, tcp_src).await?;
-                let tcp = handle.clone();
-                let relay =
-                    tokio::spawn(async move { tcp.serve_connection(accepted, tcp_src).await });
-                let (mut upstream, _) = listener.accept().await?;
-                let held = if enabled {
-                    let (proto, src, dst, reply) = calls.recv().await.unwrap();
-                    assert_eq!((proto, src, dst), (6, tcp_src, tcp_dst));
-                    Some(reply)
-                } else {
-                    None
-                };
-                client.write_all(b"t").await?;
-                assert_eq!(upstream.read_u8().await?, b't');
-
-                let client_udp = UdpSocket::bind("127.0.0.1:0").await?;
-                let upstream_udp = UdpSocket::bind("127.0.0.1:0").await?;
-                let (udp_src, udp_dst) = (client_udp.local_addr()?, upstream_udp.local_addr()?);
-                let EndpointReservation::Initializing(lease) = handle.udp_pool.reserve_or_enqueue(
-                    honk_datapath::ScopeId::HOST,
-                    udp_src,
-                    udp_dst,
-                    b"u",
-                    Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
-                    &handle.stats,
-                ) else {
-                    panic!("new UDP tuple must initialize");
-                };
-                handle.serve_udp_connection(lease).await?;
-                let mut bytes = [0];
-                assert_eq!(upstream_udp.recv(&mut bytes).await?, 1);
-                assert_eq!(bytes, *b"u");
-
-                let initial = get("connections?detail=full").await?;
-                let [tcp_flow, udp_flow] = ["tcp", "udp"].map(|network| {
-                    let entry = &initial[network][0];
-                    assert_eq!(entry.get("owner_uid"), Some(&Value::Null));
-                    entry["flow_id"].as_str().unwrap()
-                });
-                let paths = [tcp_flow, udp_flow].map(|id| format!("flows/{id}"));
-                for path in &paths {
-                    assert_eq!(get(path).await?["input"].get("uid"), Some(&Value::Null));
-                }
-                if let Some(reply) = held {
-                    reply.send(Some(0)).unwrap();
-                    let (proto, src, dst, reply) = calls.recv().await.unwrap();
-                    assert_eq!((proto, src, dst), (17, udp_src, udp_dst));
-                    reply.send(Some(u32::MAX - 1)).unwrap();
-                    while get(&paths[1]).await?["input"]["uid"].is_null() {
-                        tokio::task::yield_now().await;
-                    }
-                }
-                let connections = get("connections").await?;
-                let flows = get("flows?detail=full").await?;
-                for (network, flow_id, path, uid) in [
-                    ("tcp", tcp_flow, &paths[0], 0),
-                    ("udp", udp_flow, &paths[1], u32::MAX - 1),
-                ] {
-                    let expected = json!(enabled.then_some(uid));
-                    assert_eq!(connections[network][0]["owner_uid"], expected);
-                    assert_eq!(get(path).await?["input"]["uid"], expected);
-                    let row = flows["flows"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|row| row["id"] == flow_id)
-                        .unwrap();
-                    assert_eq!(row["input"]["uid"], expected);
-                }
-                client.shutdown().await?;
-                upstream.shutdown().await?;
-                relay.await??;
-                retirement.join(&handle).await?;
-                server.shutdown().await;
-                plane.finalize_userspace_shutdown().await?;
-                assert!(plane.uid_worker.is_none() && calls.recv().await.is_none());
-            }
-            Ok(())
-        })
-        .await?
-    }
-
-    #[tokio::test]
     async fn full_queue_and_late_results_never_relabel_a_reused_tuple() -> anyhow::Result<()> {
         use crate::connection_tracker::ConnectionEntry;
-        use crate::native_api::events::EventHub;
+        use crate::observe::test_support::EventCounts;
         use crate::observe::{
             flows::FlowStore,
             vocab::{ConnectionState, Network},
@@ -362,7 +225,7 @@ mod tests {
             let instance = Uuid::new_v4().to_string();
             let store = Arc::new(FlowStore::new(
                 instance.clone(),
-                Arc::new(EventHub::new(instance)),
+                Arc::new(EventCounts::default()),
             ));
             let src = "127.0.0.1:31000".parse()?;
             let dst = "127.0.0.1:443".parse()?;

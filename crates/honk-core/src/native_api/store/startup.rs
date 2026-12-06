@@ -16,6 +16,86 @@ use super::db::{DbStore, StoreError, StoredSecrets};
 use crate::configuration::SourceUpdate;
 use crate::state::{DB_FILE, STATE_DIR, StateDb};
 
+pub(crate) fn load_operator_config_captured(
+    path: &Path,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<(Config, Option<SourceUpdate>), DetailedConfigError> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dae"))
+    {
+        return crate::load_operator_config(path.to_str().unwrap_or(""), diagnostics)
+            .map(|config| (config, None));
+    }
+    let start = diagnostics.len();
+    let loaded = match Config::from_dae_file_with_sources(
+        path,
+        &HashMap::new(),
+        SourceLimits::DEFAULT,
+        diagnostics,
+    ) {
+        Ok(loaded) => loaded,
+        Err(captured_error) => {
+            diagnostics.truncate(start);
+            let config = crate::load_operator_config(path.to_str().unwrap_or(""), diagnostics)?;
+            if config.experimental.native_api.config_write {
+                return Err(captured_error);
+            }
+            return Ok((config, None));
+        }
+    };
+    let source = loaded.sources[0].source.clone();
+    let config = crate::admit_operator_config(loaded.config, source, diagnostics)?;
+    Ok((config, Some(update(loaded.sources))))
+}
+
+pub(crate) struct DaemonSource {
+    pub(crate) started_at: std::time::SystemTime,
+    pub(crate) started: std::time::Instant,
+    pub(crate) sources: Option<SourceUpdate>,
+    pub(crate) database: Option<DatabaseStartup>,
+}
+
+impl DaemonSource {
+    pub(crate) fn new() -> Self {
+        Self {
+            started_at: std::time::SystemTime::now(),
+            started: std::time::Instant::now(),
+            sources: None,
+            database: None,
+        }
+    }
+    pub(crate) fn load(
+        mut self,
+        cli: &crate::Cli,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+        claim: &mut dyn FnMut(&Config) -> anyhow::Result<()>,
+    ) -> anyhow::Result<(Config, Self)> {
+        let (config, sources, database) = if cli.store == crate::ConfigStore::Db {
+            // An existing revision can start without a file at -c.
+            let entry =
+                std::fs::canonicalize(&cli.config).or_else(|_| std::path::absolute(&cli.config))?;
+            let startup =
+                DatabaseStartup::open_with_admission(&entry, &cli.data_dir, diagnostics, claim)?;
+            (
+                startup.config.clone(),
+                Some(startup.sources.clone()),
+                Some(startup),
+            )
+        } else {
+            let (config, sources) = load_operator_config_captured(&cli.config, diagnostics)?;
+            ensure!(
+                sources.is_some() || !config.experimental.native_api.config_write,
+                "native configuration administration requires a dae source file"
+            );
+            (config, sources, None)
+        };
+        self.sources = sources;
+        self.database = database;
+        Ok((config, self))
+    }
+}
+
 pub(crate) struct DatabaseStartup {
     pub(crate) store: Arc<DbStore>,
     pub(crate) config: Config,
@@ -336,7 +416,7 @@ impl FreshImport {
         profile: AdmissionProfile,
     ) -> anyhow::Result<Self> {
         let captured = match profile {
-            AdmissionProfile::Daemon => crate::load_operator_config_captured(entry, diagnostics),
+            AdmissionProfile::Daemon => load_operator_config_captured(entry, diagnostics),
             #[cfg(all(feature = "embedded", packet_datapath))]
             AdmissionProfile::EmbeddedBareTun => Config::from_dae_file_with_sources(
                 entry,

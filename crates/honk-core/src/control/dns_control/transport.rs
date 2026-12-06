@@ -49,7 +49,7 @@ impl DnsController {
             reply,
             audit,
         );
-        crate::observe::scope_pin!(operation);
+        let operation = std::pin::pin!(operation);
         let operation = crate::observe::flows::dns::client_scope(
             data,
             validated.ingress(),
@@ -68,7 +68,6 @@ impl DnsController {
         reply: DnsUdpReply<'_>,
         audit: Option<crate::audit::DnsAuditQuery>,
     ) {
-        #[cfg(feature = "native-api")]
         let started = std::time::Instant::now();
         debug!(%client_addr, "DNS controller (UDP): forwarding query");
         let response = self
@@ -110,7 +109,6 @@ impl DnsController {
             |length| *length == response.wire().len(),
             "client_send_failed",
         );
-        #[cfg(feature = "native-api")]
         self.dns_service.observer.observe_client(
             data,
             validated.ingress(),
@@ -217,7 +215,7 @@ impl DnsController {
         scope: QueryScope,
     ) -> anyhow::Result<()> {
         let operation = self.process_tcp_query_inner(stream, query, client_addr, metadata, scope);
-        crate::observe::scope_pin!(operation);
+        let operation = std::pin::pin!(operation);
         let operation = crate::observe::flows::dns::client_scope(
             query,
             IngressProfile::Tcp,
@@ -235,7 +233,6 @@ impl DnsController {
         metadata: DnsRequestMeta,
         scope: QueryScope,
     ) -> anyhow::Result<()> {
-        #[cfg(feature = "native-api")]
         let started = std::time::Instant::now();
         let audit = self
             .dns_service
@@ -269,7 +266,6 @@ impl DnsController {
                         Some("client_write_failed")
                     },
                 );
-                #[cfg(feature = "native-api")]
                 self.dns_service.observer.observe_client(
                     query,
                     IngressProfile::Tcp,
@@ -302,7 +298,6 @@ impl DnsController {
             return Err(PacketDnsScopeRetired.into());
         }
         crate::observe::flows::dns::reply_delivery(&result, |_| true, "client_write_failed");
-        #[cfg(feature = "native-api")]
         self.dns_service.observer.observe_client(
             query,
             IngressProfile::Tcp,

@@ -142,10 +142,10 @@ impl Live {
             runtime_registry: plane.runtime_registry(),
         });
         let commands = plane.command_sender();
-        subscriptions.start(commands.clone());
+        let caches = subscriptions.start(commands.clone());
         let handle = subscriptions.handle();
         plane.attach_subscriptions(handle.clone());
-        observation.providers.attach(handle.clone());
+        observation.providers.attach(handle.clone(), caches);
         let coordinator = observation
             .configuration
             .start(

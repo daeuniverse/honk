@@ -407,7 +407,6 @@ fn report_flow_failure(
     }
 }
 
-#[cfg(feature = "native-api")]
 impl UdpEndpoint {
     fn finish_native_driver(&self, result: &io::Result<()>) {
         if let EndpointTransport::Source(source) = &self.transport
@@ -486,9 +485,9 @@ impl DriverLaunch {
                         .expect("one first-send acknowledgement")
                         .send(result);
                 });
-                #[cfg(all(packet_datapath, feature = "native-api"))]
+                #[cfg(packet_datapath)]
                 let operation = std::pin::pin!(operation);
-                #[cfg(all(packet_datapath, feature = "native-api"))]
+                #[cfg(packet_datapath)]
                 let operation =
                     super::observation::observe_packet_drops(endpoint.native.terminal(), operation);
                 let UdpDriverResult { result, outcome } = operation.await;
@@ -671,7 +670,6 @@ pub(super) async fn run_endpoint_driver(
         let mut result = Err(failure.into_io_error());
         // Health reporting can synchronously retire and mark this endpoint dead.
         let outcome = score_driver_outcome(&endpoint, &result);
-        #[cfg(feature = "native-api")]
         endpoint.finish_native_driver(&result);
         if let Err(error) = &result
             && !neutral
@@ -706,7 +704,6 @@ pub(super) async fn run_endpoint_driver(
             Err(PacketSendFailure::Rejected(error)) => {
                 let mut result = Err(error);
                 let outcome = score_driver_outcome(&endpoint, &result);
-                #[cfg(feature = "native-api")]
                 endpoint.finish_native_driver(&result);
                 first_ack(result.as_mut().map(|_| ()).map_err(duplicate_send_error));
                 return UdpDriverResult { result, outcome };
@@ -714,7 +711,6 @@ pub(super) async fn run_endpoint_driver(
             Err(PacketSendFailure::Transport(error)) => {
                 let mut result = Err(error);
                 let outcome = score_driver_outcome(&endpoint, &result);
-                #[cfg(feature = "native-api")]
                 endpoint.finish_native_driver(&result);
                 if let Err(error) = &result
                     && !endpoint.is_source()
@@ -773,7 +769,6 @@ fn finish_driver(
     health_family: honk_outbound::alive::IpVersion,
     result: io::Result<()>,
 ) -> UdpDriverResult {
-    #[cfg(feature = "native-api")]
     endpoint.finish_native_driver(&result);
     if endpoint.is_source() && result.as_ref().err().is_some_and(is_reply_idle_timeout) {
         endpoint.source_flow_idle_expired();

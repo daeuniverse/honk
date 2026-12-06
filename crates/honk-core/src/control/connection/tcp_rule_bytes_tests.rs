@@ -90,7 +90,7 @@ async fn udp_admit(
             snapshot.decision.rule_traffic(snapshot.generation),
             Some((handle.diagnostics.read().generation, slot))
         );
-        lease.packet_routing = Some(snapshot);
+        lease.packet_routing = Some(Box::new(snapshot));
         lease.packet_dscp = Some(0);
     }
     handle.serve_udp_connection(lease).await
@@ -311,7 +311,7 @@ async fn rule_bytes_count_final_sniffed_route_once_across_close_and_reload() -> 
         let fallback = udp_exchange(&handle, &fallback_udp, b"fallback", None).await?;
         wait_bytes(tracker, plain.local_addr()?, (4, 3)).await;
         wait_bytes(tracker, fallback.local_addr()?, (8, 3)).await;
-        let fixed = super::super::handoff::HandoffResult::from(RoutingHandoffEntry {
+        let fixed = crate::control::connection::handoff::HandoffResult::from(RoutingHandoffEntry {
             routing_generation: handle.ebpf.read().await.routing_policy_generation(),
             result: RoutingResult {
                 outbound: OutboundIndex::Direct as u8,

@@ -6,8 +6,8 @@ use crate::dns::{
     routing::DnsRouter,
     upstream_pool::UpstreamPool,
 };
-use crate::native_api::events::EventHub;
 use crate::observe::flows::{FlowGuard, FlowStore};
+use crate::observe::test_support::EventCounts;
 use honk_config::{
     dns::{DnsCond, DnsConfig, DnsRequestAction, DnsRequestRule, DnsUpstream},
     types::DnsProtocol,
@@ -83,7 +83,7 @@ async fn fixture() -> (
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
     service.observer.attach(&api);
@@ -127,7 +127,7 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance)),
+        Arc::new(EventCounts::default()),
     ));
     let config = honk_config::parser::parse_dae_config(
         "dns {\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n  }\n }\n}\n",
@@ -233,7 +233,7 @@ async fn node_hosts_without_subtag_rules_keep_complete_evidence() {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance)),
+            Arc::new(EventCounts::default()),
         ));
         let (flow, observation) = observer(&store);
         let service = observation.sync_scope(|| {
@@ -463,7 +463,7 @@ async fn foreign_dns_sink_cannot_publish_unresolved_rule_references() {
     let other_instance = Uuid::new_v4().to_string();
     let other_store = Arc::new(FlowStore::new(
         other_instance.clone(),
-        Arc::new(EventHub::new(other_instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let foreign_api = recorder(other_instance, &other_store);
     service.observer.attach(&foreign_api);
@@ -555,7 +555,7 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
         ],
         ..Default::default()
     });
-    let catalog = crate::observe::catalog::Catalog::new(&config);
+    let catalog = crate::observe::catalog::Catalog::from(&config);
     let consumed = catalog.snapshot();
     let manager = GroupManager::new(&config.groups, &config.nodes);
     let mut removed = config.clone();
@@ -569,7 +569,7 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
     let (flow, observer) = observer(&store);
@@ -679,7 +679,7 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
         service.observer.attach(&api);
@@ -859,7 +859,7 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             nodes: vec![node.clone()],
             ..Default::default()
         };
-        let catalogs = crate::observe::catalog::Catalog::new(&outbound_config);
+        let catalogs = crate::observe::catalog::Catalog::from(&outbound_config);
         let catalog = catalogs.snapshot();
         let manager = collapsed.then(|| {
             let manager = Arc::new(honk_outbound::group::GroupManager::new(
@@ -919,7 +919,7 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
         service.observer.attach(&api);
@@ -1088,7 +1088,7 @@ async fn truncated_udp_keeps_both_wire_lookups_and_tcp_fallback_reason() {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
         service.observer.attach(&api);
@@ -1232,7 +1232,7 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
     let (_flow, observer) = observer(&store);
@@ -1292,7 +1292,7 @@ async fn a_routed_direct_leaf_dials_as_a_proxy_server() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance)),
+        Arc::new(EventCounts::default()),
     ));
     let (_flow, observer) = observer(&store);
     let purpose = |routed: bool| {

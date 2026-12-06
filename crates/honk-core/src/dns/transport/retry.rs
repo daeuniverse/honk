@@ -107,7 +107,7 @@ where
     let reporter = feedback.map(honk_outbound::group::ScoreBusinessGuard::start);
     let first_result = {
         let exchange = once(reporter.clone());
-        crate::observe::scope_pin!(exchange);
+        let exchange = std::pin::pin!(exchange);
         let exchange = crate::observe::flows::dns::transport_exchange_scope(raw_query, exchange);
         exchange.await
     };
@@ -119,7 +119,7 @@ where
             reset(&first).await;
             let retry_stamp = route.as_ref().map(|route| route.revision.admit());
             let exchange = once(reporter.clone());
-            crate::observe::scope_pin!(exchange);
+            let exchange = std::pin::pin!(exchange);
             let exchange =
                 crate::observe::flows::dns::transport_exchange_scope(raw_query, exchange);
             let result = exchange.await.map_err(|error| {

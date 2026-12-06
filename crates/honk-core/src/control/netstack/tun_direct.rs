@@ -116,7 +116,7 @@ impl PacketDriver {
             .is_some_and(|b| b.entries.iter().any(|e| e.active.is_some()))
     }
 
-    #[cfg(all(test, feature = "native-api"))]
+    #[cfg(test)]
     pub(in crate::control) fn refuse_tun_direct_for_test(&mut self) {
         self.tun_pump
             .as_mut()

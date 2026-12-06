@@ -156,12 +156,10 @@ async fn native_follower_size_refusal_preserves_view_with_or_without_burst_credi
             w.f.family,
             None,
         );
-        #[cfg(feature = "native-api")]
         let (endpoint, observation, id) = {
-            let observation = crate::native_api::observation::NativeObservation::new(
-                &honk_config::Config::default(),
-            );
-            let flows = &observation.core.flows;
+            let observation =
+                crate::observe::test_support::observation(&honk_config::Config::default());
+            let flows = &observation.flows;
             flows.set_recording(true);
             let flow = Arc::new(
                 flows
@@ -226,9 +224,8 @@ async fn native_follower_size_refusal_preserves_view_with_or_without_burst_credi
             io::ErrorKind::WouldBlock
         );
         assert_eq!(endpoint.upload.load(Ordering::Acquire), 5 + 3 + 4);
-        #[cfg(feature = "native-api")]
         {
-            let detail = observation.core.flows.test_detail(&id);
+            let detail = observation.flows.test_detail(&id);
             let drops: Vec<_> = detail["trace"]["steps"]
                 .as_array()
                 .unwrap()

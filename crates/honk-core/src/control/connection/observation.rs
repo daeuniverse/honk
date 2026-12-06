@@ -18,7 +18,7 @@ use crate::{
         catalog::CatalogIdentity,
         flows::{
             FlowGuard,
-            kernel::CapturedKernelRoute,
+            kernel::{CapturedKernelRoute, KernelRouteGap},
             record::{
                 EvaluationInput, FlowError, Input, InputValues, OutboundAttempt, RouteInput,
                 Selection, StepData,
@@ -32,13 +32,13 @@ use crate::{
     routing::{ConnectionInfo, RouteMatch, Router},
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(in crate::control) struct PacketRouteSlot {
     pub(super) capture: Option<Box<CapturedKernelRoute>>,
-    pub(super) capture_gap: Option<&'static str>,
+    pub(super) capture_gap: Option<KernelRouteGap>,
 }
 
-const _: () = assert!(size_of::<PacketRouteSlot>() <= 3 * size_of::<usize>());
+const _: () = assert!(size_of::<PacketRouteSlot>() <= 2 * size_of::<usize>());
 
 impl PacketRouteSlot {
     pub(in crate::control) const ABSENT: Self = Self {
@@ -46,7 +46,7 @@ impl PacketRouteSlot {
         capture_gap: None,
     };
 
-    pub(super) const fn failed(reason: &'static str) -> Self {
+    pub(in crate::control) const fn failed(reason: KernelRouteGap) -> Self {
         Self {
             capture: None,
             capture_gap: Some(reason),
@@ -54,7 +54,7 @@ impl PacketRouteSlot {
     }
 
     pub(in crate::control) fn from_capture(
-        capture: Result<CapturedKernelRoute, &'static str>,
+        capture: Result<CapturedKernelRoute, KernelRouteGap>,
     ) -> Self {
         match capture {
             Ok(mut route) => Self {
@@ -389,7 +389,7 @@ impl ConnectionObservation {
             }
             return;
         };
-        if handoff.packet_route.capture_gap == Some("kernel_handoff_ambiguous") {
+        if handoff.capture_gap == Some(KernelRouteGap::HandoffAmbiguous) {
             record.flow.mark_gap(GapReason::NotInstrumented);
             return;
         }
@@ -420,8 +420,8 @@ impl ConnectionObservation {
                 },
             },
         );
-        if let Some(capture) = handoff.packet_route.capture.take() {
-            Self::record_kernel(record, *capture, handoff.packet_route.capture_gap);
+        if let Some(capture) = handoff.capture.take() {
+            Self::record_kernel(record, *capture, handoff.capture_gap);
         } else {
             // Capture diagnostics stay specific; the record keeps only the missing flag.
             record.flow.mark_gap(GapReason::NotInstrumented);
@@ -442,7 +442,7 @@ impl ConnectionObservation {
     fn record_kernel(
         record: &mut ConnectionFacts,
         capture: CapturedKernelRoute,
-        gap: Option<&'static str>,
+        gap: Option<KernelRouteGap>,
     ) {
         if capture.truncated {
             record.flow.mark_overflow();
@@ -1194,26 +1194,26 @@ mod tests {
 
     #[test]
     fn absent_and_failed_packet_routes_project_different_evidence() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
-        native.core.flows.set_recording(true);
-        let failure = PacketRouteSlot::from_capture(Err("receive_metadata_unavailable"));
-        assert_eq!(failure.capture_gap, Some("receive_metadata_unavailable"));
+        let native = crate::observe::test_support::observation(&Config::default());
+        native.flows.set_recording(true);
+        let failure = PacketRouteSlot::failed(KernelRouteGap::ReceiveMetadataUnavailable);
+        assert_eq!(
+            failure.capture_gap.map(KernelRouteGap::as_str),
+            Some("receive_metadata_unavailable")
+        );
         for (slot, missing) in [
             (PacketRouteSlot::ABSENT, serde_json::json!([])),
             (failure, serde_json::json!(["not_instrumented"])),
         ] {
             let mut observation = ConnectionObservation::begin_in(
-                Some(&native.core),
+                Some(&native),
                 Network::Udp,
                 "192.0.2.1:53000".parse().unwrap(),
                 "198.51.100.1:53".parse().unwrap(),
                 None,
             );
             observation.packet_route(slot);
-            let detail = native
-                .core
-                .flows
-                .test_detail(observation.flow().unwrap().id());
+            let detail = native.flows.test_detail(observation.flow().unwrap().id());
             assert_eq!(detail["trace"]["missing"], missing);
             assert!(
                 !detail["trace"]["steps"]
@@ -1227,16 +1227,16 @@ mod tests {
 
     #[test]
     fn captured_packet_and_handoff_routes_keep_partial_evidence() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
-        native.core.flows.set_recording(true);
+        let native = crate::observe::test_support::observation(&Config::default());
+        native.flows.set_recording(true);
         let source = "192.0.2.1:53000".parse().unwrap();
         let destination = "198.51.100.1:53".parse().unwrap();
         let input =
             super::super::routing::build_connection_info(None, destination, source, "udp", None);
-        let gap = Some("kernel_trace_conn_incarnation_mismatch");
+        let gap = Some(KernelRouteGap::ConnIncarnationMismatch);
         for from_handoff in [false, true] {
             let mut observation = ConnectionObservation::begin_in(
-                Some(&native.core),
+                Some(&native),
                 Network::Udp,
                 source,
                 destination,
@@ -1270,18 +1270,16 @@ mod tests {
                     trace_id: 31,
                     ..Default::default()
                 });
-                handoff.packet_route = PacketRouteSlot::from_capture(Ok(capture));
+                handoff.capture = Some(Box::new(capture));
+                handoff.capture_gap = gap;
                 observation.handoff(Some(&mut handoff), true);
-                assert!(handoff.packet_route.capture.is_none());
-                assert_eq!(handoff.packet_route.capture_gap, gap);
+                assert!(handoff.capture.is_none());
+                assert_eq!(handoff.capture_gap, gap);
                 assert_eq!(handoff.trace_id, 31);
             } else {
                 observation.packet_route(PacketRouteSlot::from_capture(Ok(capture)));
             }
-            let detail = native
-                .core
-                .flows
-                .test_detail(observation.flow().unwrap().id());
+            let detail = native.flows.test_detail(observation.flow().unwrap().id());
             assert_eq!(
                 detail["trace"]["missing"],
                 serde_json::json!(["not_instrumented", "started_late"])
@@ -1299,9 +1297,9 @@ mod tests {
 
     #[test]
     fn detached_connection_begin_has_no_recorded_guard() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
+        let native = crate::observe::test_support::observation(&Config::default());
         let observation = ConnectionObservation::begin_in(
-            Some(&native.core),
+            Some(&native),
             Network::Tcp,
             "127.0.0.1:31000".parse().unwrap(),
             "127.0.0.2:443".parse().unwrap(),
@@ -1313,10 +1311,10 @@ mod tests {
 
     #[test]
     fn packet_recording_funds_only_admitted_payloads_and_their_shared_owner() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
+        let native = crate::observe::test_support::observation(&Config::default());
         let begin = |budget| {
             ConnectionObservation::begin_in(
-                Some(&native.core),
+                Some(&native),
                 Network::Udp,
                 "192.0.2.1:41000".parse().unwrap(),
                 "198.51.100.9:53".parse().unwrap(),
@@ -1329,14 +1327,14 @@ mod tests {
         assert!(!unrecorded.is_recording());
         assert!(unrecorded.shared(Some(&short)).is_none());
         assert_eq!(short.used(), 0);
-        native.core.flows.set_recording(true);
+        native.flows.set_recording(true);
         assert!(!begin(&short).is_recording());
         assert_eq!(short.used(), 0);
         let budget = honk_netstack::MemoryBudget::new(bytes);
         let record = begin(&budget);
         assert_eq!(budget.used(), bytes);
         assert!(record.shared(Some(&budget)).is_none());
-        let detail = native.core.flows.test_detail(record.flow().unwrap().id());
+        let detail = native.flows.test_detail(record.flow().unwrap().id());
         assert_eq!(detail["trace_status"], "partial");
         assert!(detail["ended_at"].is_null());
         assert_eq!(
@@ -1362,14 +1360,14 @@ mod tests {
 
     #[test]
     fn gateway_process_survives_sniff_without_socket_mark_or_path() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
-        native.core.flows.set_recording(true);
+        let native = crate::observe::test_support::observation(&Config::default());
+        native.flows.set_recording(true);
         for (network, domain_source, name) in [
             (Network::Tcp, DomainSource::HttpHost, "abcdefghijkl�猫"),
             (Network::Udp, DomainSource::QuicSni, ""),
         ] {
             let mut observation = ConnectionObservation::begin_in(
-                Some(&native.core),
+                Some(&native),
                 network,
                 "192.0.2.1:41000".parse().unwrap(),
                 "198.51.100.7:53".parse().unwrap(),
@@ -1377,10 +1375,7 @@ mod tests {
             );
             observation.packet_facts(ProcessMeta::test_gateway(417, name), 12, None);
             observation.sniffed(Some("example.test"), Some(domain_source), None);
-            let detail = native
-                .core
-                .flows
-                .test_detail(observation.flow().unwrap().id());
+            let detail = native.flows.test_detail(observation.flow().unwrap().id());
             assert_eq!(detail["input"]["pid"], 417);
             assert_eq!(detail["pname"].as_str(), (!name.is_empty()).then_some(name));
             assert!(detail["input"]["mark"].is_null());
@@ -1390,15 +1385,15 @@ mod tests {
 
     #[test]
     fn userspace_route_evidence_distinguishes_keep_zero_and_full_marks() {
-        let native = crate::native_api::observation::NativeObservation::new(&Config::default());
-        native.core.flows.set_recording(true);
+        let native = crate::observe::test_support::observation(&Config::default());
+        native.flows.set_recording(true);
         let source = "192.0.2.1:53000".parse().unwrap();
         let destination = "198.51.100.1:443".parse().unwrap();
         let input =
             super::super::routing::build_connection_info(None, destination, source, "tcp", None);
         for mark in [None, Some(0), Some(u32::MAX)] {
             let mut observation = ConnectionObservation::begin_in(
-                Some(&native.core),
+                Some(&native),
                 Network::Tcp,
                 source,
                 destination,
@@ -1410,9 +1405,9 @@ mod tests {
             routing.default_mark = mark;
             let router = Router::from_config(&routing).unwrap();
             let mut decision =
-                RoutingDecision::from_router(&router, &input, None, Some((&native.core, 1)));
+                RoutingDecision::from_router(&router, &input, None, Some((&native, 1)));
             observation.routed(&mut decision);
-            let detail = native.core.flows.test_detail(flow.id());
+            let detail = native.flows.test_detail(flow.id());
             let route = detail["trace"]["steps"]
                 .as_array()
                 .unwrap()

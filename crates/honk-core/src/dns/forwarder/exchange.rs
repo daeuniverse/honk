@@ -38,9 +38,9 @@ impl DnsForwarder {
                     *destination,
                     Default::default(),
                 );
-                crate::observe::scope_pin!(query);
+                let query = std::pin::pin!(query);
                 let query = crate::observe::flows::dns::outbound_scope(observation.as_ref(), query);
-                crate::observe::scope_pin!(query);
+                let query = std::pin::pin!(query);
                 let query = crate::observe::flows::dns::exchange_scope(raw_query, "asis", query);
                 query.await
             }
@@ -76,7 +76,7 @@ impl DnsForwarder {
             requery_history,
             mode,
         )?;
-        Ok(outcome.with_request_route(prepared))
+        Ok(outcome.with_route(prepared.request_source()))
     }
 
     pub(crate) fn local_outcome_from_wire(
@@ -172,7 +172,6 @@ impl DnsForwarder {
         let cache = self.cache_service().await;
         let (entry, revision) =
             cache.get_stale_exact(cache_key, matches!(mode, ResolveMode::Strict))?;
-        #[cfg(feature = "native-api")]
         crate::observe::flows::dns::cache_state("stale");
         let mut response = entry.response.to_vec();
         if self.stale_reply_ttl != 0 {
@@ -251,7 +250,7 @@ impl DnsForwarder {
         match ingress {
             IngressProfile::Udp { .. } => {
                 let query = self.query_asis_udp(raw_query, destination);
-                crate::observe::scope_pin!(query);
+                let query = std::pin::pin!(query);
                 let query = crate::observe::flows::dns::transport_exchange_scope(raw_query, query);
                 let response = query.await?;
                 if !crate::dns::response::is_truncated(&response) {
@@ -269,7 +268,7 @@ impl DnsForwarder {
             }
         }
         let query = self.query_asis_tcp(raw_query, destination);
-        crate::observe::scope_pin!(query);
+        let query = std::pin::pin!(query);
         let query = crate::observe::flows::dns::transport_exchange_scope(raw_query, query);
         query.await
     }

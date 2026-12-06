@@ -66,7 +66,7 @@ struct Datapath {
 struct Extension {
     #[serde(skip_serializing_if = "Option::is_none")]
     routing: Option<Value>,
-    xdp: Option<crate::stats::XdpWire>,
+    xdp: Option<crate::stats::read::XdpWire>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the

@@ -171,77 +171,9 @@ impl SubscriptionStore {
     }
 }
 
-/// Stored bodies read through a read-only connection, for offline validation.
-#[cfg(feature = "native-api")]
-pub(crate) struct StoredBodies {
-    data_dir: PathBuf,
-    connection: Connection,
-    _directory: File,
-}
-
-#[cfg(feature = "native-api")]
-impl StoredBodies {
-    /// `None` when `data_dir` has no state db: nothing was ever stored.
-    pub(crate) fn open(data_dir: &Path) -> io::Result<Option<Self>> {
-        let path = data_dir
-            .join(crate::state::STATE_DIR)
-            .join(crate::state::DB_FILE);
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        let (directory, connection) =
-            crate::state::open_read_only(data_dir).map_err(io::Error::other)?;
-        Ok(Some(Self {
-            data_dir: data_dir.to_path_buf(),
-            connection,
-            _directory: directory,
-        }))
-    }
-
-    /// The stored body, not yet read, so its length can be checked first.
-    pub(crate) fn find(&self, sub: &Subscription) -> io::Result<Option<StoredBody<'_>>> {
-        if !sub.cache {
-            return Ok(None);
-        }
-        let key = subscription_filename(sub);
-        let Some((blob, length)) = open_body(&self.connection, &key).map_err(io::Error::other)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(StoredBody {
-            label: self
-                .data_dir
-                .join(format!("state/honk.db#subscription/{key}")),
-            length,
-            blob,
-        }))
-    }
-}
-
-#[cfg(feature = "native-api")]
-pub(crate) struct StoredBody<'a> {
-    /// The dependency label naming the body.
-    pub(crate) label: PathBuf,
-    pub(crate) length: usize,
-    blob: rusqlite::blob::Blob<'a>,
-}
-
-#[cfg(feature = "native-api")]
-impl StoredBody<'_> {
-    /// Allocated once at its final size and filled in place.
-    pub(crate) fn read(mut self) -> io::Result<Arc<[u8]>> {
-        let mut body: Arc<[u8]> = std::iter::repeat_n(0, self.length).collect();
-        self.blob
-            .read_exact(Arc::get_mut(&mut body).expect("a new Arc is unique"))?;
-        Ok(body)
-    }
-}
-
 /// The body's blob handle and length, so the caller reads it straight into
 /// its final buffer.
-fn open_body<'a>(
+pub(crate) fn open_body<'a>(
     connection: &'a Connection,
     key: &str,
 ) -> rusqlite::Result<Option<(rusqlite::blob::Blob<'a>, usize)>> {
@@ -510,7 +442,7 @@ pub(crate) fn same_subscription_fetch_identity(a: &Subscription, b: &Subscriptio
         && a.headers == b.headers
 }
 
-fn subscription_filename(sub: &Subscription) -> String {
+pub(crate) fn subscription_filename(sub: &Subscription) -> String {
     fn add_part(hasher: &mut Sha256, value: &[u8]) {
         hasher.update((value.len() as u64).to_be_bytes());
         hasher.update(value);

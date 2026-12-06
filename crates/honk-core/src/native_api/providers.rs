@@ -25,12 +25,12 @@ use super::{
     types::RequestId,
 };
 #[cfg(test)]
-use crate::subscription::FetchFailure;
+use crate::subscription::route::FetchFailure;
 use crate::{
     control::ReloadOutcome,
     subscription::{
-        ProviderLoad, RefreshRefusal, RefreshReport, SubscriptionMergeReply,
-        SubscriptionSupervisorHandle,
+        SubscriptionMergeReply, SubscriptionSupervisorHandle,
+        supervisor::{ProviderLoad, RefreshRefusal, RefreshReport},
     },
 };
 
@@ -271,8 +271,14 @@ impl pages::Snapshot for Snapshot {
     }
 }
 
+#[derive(Clone)]
+struct AttachedProvider {
+    commands: SubscriptionSupervisorHandle,
+    caches: bool,
+}
+
 pub(crate) struct ProviderApi {
-    supervisor: RwLock<Option<SubscriptionSupervisorHandle>>,
+    supervisor: RwLock<Option<AttachedProvider>>,
     /// Kept `pub(crate)` for `lib.rs` startup wiring; native API code uses the methods below.
     pub(crate) auto_update: RwLock<Option<Arc<AtomicBool>>>,
     snapshots: Pages<Snapshot>,
@@ -314,14 +320,18 @@ impl ProviderApi {
         }
     }
 
-    pub(crate) fn attach(&self, supervisor: SubscriptionSupervisorHandle) {
+    pub(crate) fn attach(&self, supervisor: SubscriptionSupervisorHandle, caches: bool) {
         let mut flag = self.auto_update.write();
-        if let Some(previous) = flag.replace(Arc::clone(&supervisor.auto_update)) {
+        if let Some(previous) = flag.replace(Arc::clone(&supervisor.as_ref().auto_update)) {
             supervisor
+                .as_ref()
                 .auto_update
                 .store(previous.load(Ordering::Acquire), Ordering::Release);
         }
-        *self.supervisor.write() = Some(supervisor);
+        *self.supervisor.write() = Some(AttachedProvider {
+            commands: supervisor,
+            caches,
+        });
     }
 
     /// `create_options` gives the value an omitted field takes, so it reports
@@ -335,7 +345,7 @@ impl ProviderApi {
         if self.caches() {
             create_options["cache"] = json!(base.cache);
         }
-        json!({"available": true, "can_refresh": self.supervisor.read().as_ref().is_some_and(SubscriptionSupervisorHandle::running), "create_options": create_options, "max_page_size": MAX_PAGE_SIZE})
+        json!({"available": true, "can_refresh": self.supervisor.read().as_ref().is_some_and(|attached| !attached.commands.command_tx.is_closed()), "create_options": create_options, "max_page_size": MAX_PAGE_SIZE})
     }
 
     /// Whether a subscription's `cache` setting has any effect in this run.
@@ -343,7 +353,7 @@ impl ProviderApi {
         self.supervisor
             .read()
             .as_ref()
-            .is_some_and(SubscriptionSupervisorHandle::caches)
+            .is_some_and(|attached| attached.caches)
     }
 }
 
@@ -356,11 +366,11 @@ pub(super) async fn list(
     let limit = pages::limit(&query, id)?;
     let service = &state.observation.providers;
     if let Some(cursor) = query.get("cursor") {
-        let instance = &state.observation.core.instance_id;
+        let instance = state.observation.core.instance_id();
         return service.snapshots.resume(
             cursor,
             limit,
-            |snapshot| &snapshot.instance == instance,
+            |snapshot| snapshot.instance == instance,
             id,
         );
     }
@@ -369,7 +379,11 @@ pub(super) async fn list(
         (
             Arc::clone(&config),
             state.observation.core.catalog.snapshot(),
-            service.supervisor.read().clone(),
+            service
+                .supervisor
+                .read()
+                .as_ref()
+                .map(|attached| attached.commands.clone()),
         )
     };
     if config
@@ -398,14 +412,17 @@ pub(super) async fn list(
         }
     }
     let inline = Provider::inline(inline_count);
-    let mut bytes =
-        size_of::<Snapshot>() + state.observation.core.instance_id.len() + inline.retained_bytes();
+    let mut bytes = size_of::<Snapshot>()
+        + state.observation.core.instance_id().len()
+        + inline.retained_bytes();
     let mut rows = Vec::with_capacity(config.subscriptions.len() + 1);
     rows.push(inline);
     for subscription in &config.subscriptions {
         let load = supervisor
             .as_ref()
-            .map(|owner| owner.observation(subscription))
+            .map(|owner| {
+                crate::subscription::supervisor::ProviderLoad::from((owner.as_ref(), subscription))
+            })
             .unwrap_or_default();
         let group_id = |name: &str| identity.groups.get(name).cloned();
         let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
@@ -419,7 +436,7 @@ pub(super) async fn list(
     rows[1..].sort_unstable_by(|a, b| a.id.cmp(&b.id));
     service.snapshots.first(
         Snapshot {
-            instance: state.observation.core.instance_id.clone(),
+            instance: state.observation.core.instance_id().to_owned(),
             rows,
             bytes,
         },
@@ -448,7 +465,13 @@ pub(super) async fn detail(
     let config = state.config.read().await;
     provider_value(
         &config,
-        state.observation.providers.supervisor.read().as_ref(),
+        state
+            .observation
+            .providers
+            .supervisor
+            .read()
+            .as_ref()
+            .map(|attached| &attached.commands),
         provider_id,
         Some(&state.observation.configuration),
         |name| super::geodata::group_id(&state.observation.core.catalog, name),
@@ -466,7 +489,7 @@ pub(super) fn provider_value(
 ) -> Option<Value> {
     let subscription = config.subscriptions.iter().find(|s| s.id == provider_id)?;
     let load = supervisor
-        .map(|s| s.observation(subscription))
+        .map(|s| crate::subscription::supervisor::ProviderLoad::from((s.as_ref(), subscription)))
         .unwrap_or_default();
     let count = config
         .nodes
@@ -538,7 +561,8 @@ pub(super) async fn refresh(
                 .providers
                 .supervisor
                 .read()
-                .clone()
+                .as_ref()
+                .map(|attached| attached.commands.clone())
                 .ok_or_else(not_refreshable)?;
             let group_id =
                 |name: &str| super::geodata::group_id(&state.observation.core.catalog, name);
@@ -553,7 +577,7 @@ pub(super) async fn refresh(
                 Box::new(RefreshOperation {
                     reservation,
                     operations: Arc::clone(operations),
-                    instance: state.observation.core.instance_id.clone(),
+                    instance: state.observation.core.instance_id().to_owned(),
                     display_name: display.name,
                     display_url: display.url_redacted.expect("subscription URL is present"),
                     display_user_agent: display.user_agent,
@@ -677,3 +701,34 @@ pub(super) fn not_found() -> ApiError {
 
 #[cfg(test)]
 mod tests;
+
+impl crate::subscription::SubscriptionFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Clash => "clash",
+            Self::SingBox => "sing_box",
+            Self::Sip008 => "sip008",
+            Self::Uri => "uri",
+            Self::Records => "records",
+        }
+    }
+}
+
+impl SubscriptionSupervisorHandle {
+    pub(crate) fn refresh(
+        &self,
+        subscription: Subscription,
+        operation: Box<dyn crate::subscription::supervisor::RefreshReport>,
+    ) -> Result<(), RefreshRefusal> {
+        if let Err(error) = self.command_tx.try_send((subscription, operation).into()) {
+            if let crate::subscription::supervisor::SupervisorCommand::Refresh {
+                operation, ..
+            } = error.into_inner()
+            {
+                operation.reject(RefreshRefusal::Unavailable);
+            }
+            return Err(RefreshRefusal::Unavailable);
+        }
+        Ok(())
+    }
+}

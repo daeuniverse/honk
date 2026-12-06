@@ -362,7 +362,7 @@ impl OperationStore {
     }
 
     pub(crate) fn succeed(&self, id: &str, result: OperationResult) -> bool {
-        if crate::json::encoded_len(&result, MAX_RESULT_BYTES).is_err() {
+        if crate::api::encoded_len(&result, MAX_RESULT_BYTES).is_err() {
             return self.fail(
                 id,
                 "result_too_large",
@@ -403,7 +403,7 @@ impl OperationStore {
     ) -> bool {
         let details = serde_json::to_value(result)
             .ok()
-            .filter(|value| crate::json::encoded_len(value, MAX_RESULT_BYTES).is_ok());
+            .filter(|value| crate::api::encoded_len(value, MAX_RESULT_BYTES).is_ok());
         self.finish(
             id,
             Err(SafeError {
@@ -624,7 +624,7 @@ fn not_found() -> ApiError {
 
 /// Whether `details` is an object that fits an operation error.
 pub(crate) fn error_details_fit(details: &Value) -> bool {
-    details.is_object() && crate::json::encoded_len(details, MAX_ERROR_DETAILS).is_ok()
+    details.is_object() && crate::api::encoded_len(details, MAX_ERROR_DETAILS).is_ok()
 }
 
 #[cfg(test)]

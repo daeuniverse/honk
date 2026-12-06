@@ -1,5 +1,66 @@
 use super::*;
-use crate::control::tests::support::NativeFlowApi;
+struct NativeFlowApi {
+    flows: Arc<crate::observe::flows::FlowStore>,
+    addr: SocketAddr,
+    client: reqwest::Client,
+    server: crate::native_api::NativeServer,
+}
+
+impl NativeFlowApi {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = honk_config::Config::default();
+        config.global.nfqueue_enable = false;
+        config.global.store_subscribe = false;
+        config.experimental.native_api.enabled = true;
+        config.experimental.native_api.listen = addr.to_string();
+        config.experimental.native_api.secret = "native-flow-test".into();
+        config.ensure_builtin_nodes();
+        let mut control = crate::control::tests::support::control_plane(config);
+        let state = Arc::new(
+            crate::native_api::NativeState::new(
+                &mut control,
+                addr,
+                std::time::SystemTime::now(),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let native = Arc::clone(&state.observation);
+        native.attach_for_test();
+        let flows = Arc::clone(&native.core.flows);
+        Self {
+            flows,
+            addr,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            server: crate::native_api::NativeServer::start(listener, state),
+        }
+    }
+
+    async fn detail(&self, id: &str) -> serde_json::Value {
+        self.client
+            .get(format!("http://{}/api/v1/flows/{id}", self.addr))
+            .bearer_auth("native-flow-test")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+    }
+}
 use honk_netstack::MemoryBudget;
 use honk_outbound::alive::HealthSignal::TrafficFailure;
 
@@ -856,7 +917,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         backend.publish_routing_plan(&plan, &[]).unwrap();
         backend.bind_kernel_trace_dictionary(
             crate::observe::flows::kernel::KernelTraceDictionary::prepare(
-                &native.core.instance_id,
+                native.core.instance_id(),
                 17,
                 &router,
                 &config,
@@ -902,7 +963,8 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
                         ..reference
                     },
                 )
-                .unwrap_err(),
+                .unwrap_err()
+                .as_str(),
             "kernel_trace_action_mismatch"
         );
         let captured = backend.capture_kernel_route(&tuples, reference).unwrap();
@@ -1010,7 +1072,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
             assert_eq!(kernel_routes[0]["data"]["rules"][0]["result"], "matched");
             assert_eq!(
                 kernel_routes[0]["data"]["evaluation_id"],
-                format!("{}:kernel:{first_id}", native.core.instance_id)
+                format!("{}:kernel:{first_id}", native.core.instance_id())
             );
         }
         assert!(plane.udp_pool.shutdown().await.joined);

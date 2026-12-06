@@ -860,7 +860,6 @@ impl SourceWork {
         }
         self.scope.direct_udp_queue()
     }
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn memory_budget(&self) -> &Arc<MemoryBudget> {
         &self.scope.0.budget
     }

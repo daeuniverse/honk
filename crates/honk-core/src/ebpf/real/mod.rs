@@ -1,3 +1,4 @@
+use crate::observe::flows::kernel::KernelRouteGap;
 use async_trait::async_trait;
 use aya::maps::lpm_trie::Key as AyaLpmKey;
 use aya::maps::{
@@ -90,7 +91,6 @@ pub struct RealEbpfBackend {
     routing_generation_counter: u64,
     routing_generation_sequence: AyaArray<AyaMapData, u64>,
     next_trace_policy: u32,
-    #[cfg(feature = "native-api")]
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
     udp_staging_quiesce_incomplete: bool,
     aux_deletes: AuxDeleteTally,
@@ -198,7 +198,6 @@ mod layout;
 mod observation;
 mod process_name;
 pub(crate) mod programs;
-#[cfg(feature = "native-api")]
 pub(crate) mod receive_trace;
 mod retirement;
 mod routing;
@@ -612,7 +611,6 @@ impl PolicyBackend for RealEbpfBackend {
         self.quiesce_udp_staging().map(|()| true)
     }
 
-    #[cfg(feature = "native-api")]
     fn supports_kernel_trace(&self) -> bool {
         true
     }
@@ -629,7 +627,6 @@ impl PolicyBackend for RealEbpfBackend {
         self.routing_generation_counter
     }
 
-    #[cfg(feature = "native-api")]
     fn bind_kernel_trace_dictionary(
         &mut self,
         dictionary: crate::observe::flows::kernel::KernelTraceDictionary,
@@ -710,7 +707,6 @@ impl PolicyBackend for RealEbpfBackend {
             h.abort();
             let _ = h.await;
         }
-        #[cfg(feature = "native-api")]
         if let Some(programs) = &self.programs {
             programs.close_receive_trace();
         }
@@ -930,26 +926,24 @@ impl EbpfBackend for RealEbpfBackend {
         self.flow_insert("REDIRECT_TRACK", k, e)
     }
 
-    #[cfg(feature = "native-api")]
     fn capture_kernel_route(
         &self,
         key: &TuplesKey,
         reference: crate::observe::flows::kernel::KernelRouteReference,
-    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str> {
+    ) -> Result<crate::observe::flows::kernel::CapturedKernelRoute, KernelRouteGap> {
         if reference.trace_id == 0 {
-            return Err("kernel_trace_not_captured");
+            return Err(KernelRouteGap::NotCaptured);
         }
         if reference.trace_id == ROUTE_TRACE_LOST {
-            return Err("kernel_trace_lost");
+            return Err(KernelRouteGap::Lost);
         }
         let witness = self
             .hash_lookup::<_, KernelRouteWitness>("ROUTE_TRACE_MAP", &reference.trace_id)
-            .map_err(|_| "kernel_trace_lookup_failed")?
-            .ok_or("kernel_trace_sidecar_missing")?;
+            .map_err(|_| KernelRouteGap::LookupFailed)?
+            .ok_or(KernelRouteGap::SidecarMissing)?;
         self.trace_dictionaries.capture(&witness, key, reference)
     }
 
-    #[cfg(feature = "native-api")]
     fn prepare_receive_trace(&self) -> Option<programs::ReceiveTracePreparation> {
         self.programs
             .as_ref()
@@ -1151,7 +1145,6 @@ impl Drop for RealEbpfBackend {
         if let Some(handle) = self.log_flush_handle.take() {
             handle.abort();
         }
-        #[cfg(feature = "native-api")]
         if let Some(programs) = &self.programs {
             programs.close_receive_trace();
         }

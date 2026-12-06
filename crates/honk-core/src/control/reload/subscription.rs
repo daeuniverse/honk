@@ -140,15 +140,8 @@ impl ControlPlane {
         }
         drop(config_guard);
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
-        self.apply_resolved_runtime_config_locked(
-            new_config,
-            drain,
-            diagnostic_update,
-            None,
-            #[cfg(feature = "native-api")]
-            None,
-        )
-        .await
+        self.apply_resolved_runtime_config_locked(new_config, drain, diagnostic_update, None, None)
+            .await
     }
 
     pub(in crate::control) async fn merge_authorized_subscription_nodes_with_drain(

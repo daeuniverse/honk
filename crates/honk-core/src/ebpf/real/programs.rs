@@ -27,7 +27,6 @@ impl std::fmt::Debug for TcProgramPreparationFixture {
             .finish()
     }
 }
-#[cfg(feature = "native-api")]
 pub(crate) type ReceiveTracePreparation =
     Box<dyn FnOnce() -> Option<Arc<super::receive_trace::ReceiveTrace>> + Send>;
 
@@ -35,13 +34,10 @@ pub(crate) type ReceiveTracePreparation =
 pub(super) struct ProgramLoader {
     object: Mutex<Ebpf>,
     _maps: KernelMaps,
-    #[cfg(feature = "native-api")]
     trace: Mutex<TraceState>,
-    #[cfg(feature = "native-api")]
     trace_available: bool,
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Default)]
 struct TraceState {
     result: Option<Option<Arc<super::receive_trace::ReceiveTrace>>>,
@@ -70,7 +66,7 @@ impl ProgramLoader {
     pub(super) fn new(
         mut object: Ebpf,
         mut maps: KernelMaps,
-        #[cfg(feature = "native-api")] trace_available: bool,
+        trace_available: bool,
     ) -> anyhow::Result<(Arc<Self>, KernelMaps)> {
         let names: Vec<_> = object.maps().map(|(name, _)| name.to_owned()).collect();
         for name in names {
@@ -89,9 +85,7 @@ impl ProgramLoader {
         let loader = Arc::new(Self {
             object: Mutex::new(object),
             _maps: maps,
-            #[cfg(feature = "native-api")]
             trace: Mutex::new(TraceState::default()),
-            #[cfg(feature = "native-api")]
             trace_available,
         });
         Ok((loader, backend_maps))
@@ -121,7 +115,6 @@ impl ProgramLoader {
         })
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn prepare_receive_trace(self: &Arc<Self>) -> ReceiveTracePreparation {
         let loader = Arc::clone(self);
         Box::new(move || {
@@ -172,7 +165,6 @@ impl ProgramLoader {
         })
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn close_receive_trace(&self) {
         let result = {
             let mut state = self.trace.lock();

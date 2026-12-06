@@ -1,6 +1,7 @@
 use nix::fcntl::Flock;
 use std::fs;
 
+use super::reader::open_read_only;
 use super::*;
 
 fn db_path(data_dir: &Path) -> PathBuf {
@@ -171,7 +172,6 @@ fn created_directory_and_file_are_private() {
     );
 }
 
-#[cfg(feature = "native-api")]
 #[test]
 fn readers_refuse_readable_modes_and_leave_them() {
     let directory = tempfile::tempdir().unwrap();
@@ -371,7 +371,6 @@ fn another_process_closing_the_db_keeps_the_wal_of_an_open_one() {
 
 /// A reader opened inside the daemon, as offline validation does, must not
 /// release the daemon's own locks when its checks close their descriptor.
-#[cfg(feature = "native-api")]
 #[test]
 fn a_reader_inside_the_daemon_keeps_its_locks() {
     if run_lock_probe() {
@@ -568,14 +567,14 @@ fn tables_of_disabled_owners_are_cleared_and_strict_tables_kept() {
 // without `geodata_settings`; later builds wrote version 1 with it. Version 2
 // added no `geodata_status`. All upgrade to the current version and keep their
 // rows.
-#[test]
-fn older_databases_upgrade() {
-    for downgrade in [
+pub(crate) fn previous_databases()
+-> impl Iterator<Item = (tempfile::TempDir, String, String, &'static str)> {
+    [
         "DROP TABLE geodata_status; DROP TABLE geodata_settings; PRAGMA user_version = 1;",
         "DROP TABLE geodata_status; INSERT INTO geodata_settings (id, record) VALUES (1, '{}'); PRAGMA user_version = 1;",
         "DROP TABLE geodata_status; INSERT INTO geodata_settings (id, record) VALUES (1, '{}'); PRAGMA user_version = 2;",
         "PRAGMA user_version = 3;",
-    ] {
+    ].into_iter().map(|downgrade| {
         let directory = tempfile::tempdir().unwrap();
         drop(StateDb::open(directory.path()).unwrap());
         let connection = Connection::open(db_path(directory.path())).unwrap();
@@ -598,12 +597,13 @@ fn older_databases_upgrade() {
             .unwrap();
         connection.execute_batch(downgrade).unwrap();
         drop(connection);
-        #[cfg(feature = "native-api")]
-        assert!(
-            crate::native_api::store::db::export(directory.path(), false)
-                .unwrap()
-                .contains(content.trim())
-        );
+        (directory, files, digest, content)
+    })
+}
+
+#[test]
+fn older_databases_upgrade() {
+    for (directory, files, digest, content) in previous_databases() {
         let state = StateDb::open(directory.path()).unwrap();
         assert_eq!(pragma(&state.strict(), "user_version"), Ok(SCHEMA_VERSION));
         let preserved = state

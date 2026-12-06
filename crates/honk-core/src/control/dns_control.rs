@@ -395,16 +395,12 @@ impl DnsController {
         metadata: DnsRequestMeta,
         ingress: IngressProfile,
     ) -> DnsClientAnswer {
-        #[cfg(feature = "native-api")]
         let mut observed_route = self
             .dns_service
             .observer
             .recording()
             .then(crate::dns::outcome::RouteSource::default);
-        #[cfg(feature = "native-api")]
         let evidence = observed_route.as_mut();
-        #[cfg(not(feature = "native-api"))]
-        let evidence = None;
         // The match ends and the outcome moves into `project_answer` before
         // its await, so the answer future stores no second outcome.
         let response = 'failed: {
@@ -453,7 +449,6 @@ impl DnsController {
                 }
             }
         };
-        #[cfg(feature = "native-api")]
         if let Some(source) = observed_route {
             return DnsClientAnswer(crate::dns::outcome::DnsOutcome::client_error(
                 data, ingress, response, source,

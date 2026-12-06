@@ -4,23 +4,15 @@ use axum::{
     http::{StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 
 use super::{ApiError, ErrorCode, NativeState, body, config, error, parse_query, types::RequestId};
 use crate::control::{
     ControlClient,
-    client::{ControlError, ModeRequest, NativeModeTarget},
+    client::{ControlError, NativeModeRequest},
 };
 use crate::mode::{DatapathFlagsHandle, ModeState, ModeTarget, Selection};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SetMode {
-    mode: String,
-    target: Option<NativeModeTarget>,
-}
 
 fn control_error(cause: ControlError, id: &RequestId) -> ApiError {
     let (status, code, message) = match cause {
@@ -120,7 +112,7 @@ pub(super) async fn put(
     let flags = owner(state, id)?;
     parse_query(request.uri(), &[], id)?;
     config::json_type(&request)?;
-    let SetMode { mode, target } =
+    let request: NativeModeRequest =
         body::decode(&body::buffered(request.into_body()).await, || {
             error(
                 StatusCode::BAD_REQUEST,
@@ -133,7 +125,7 @@ pub(super) async fn put(
         .await
         .map_err(|cause| control_error(cause, id))?;
     let published = ControlClient::new(state.control_tx.clone())
-        .mode(ModeRequest::Native { mode, target })
+        .mode(request.into())
         .await
         .map_err(|cause| control_error(cause, id))?;
     Ok(document(state, flags, Some(published)).await)
@@ -206,4 +198,25 @@ async fn packet_endpoints_publish_to_a_preexisting_native_state() {
         plane.datapath_flags_handle().unwrap().snapshot(),
         flags.snapshot()
     );
+}
+
+impl crate::control::client::ControlClient {
+    pub(crate) async fn mode(
+        &self,
+        request: crate::control::client::ModeRequest,
+    ) -> Result<crate::mode::ModeState, ControlError> {
+        self.request(request).await
+    }
+}
+
+impl crate::mode::ModeState {
+    pub(crate) fn api_mode(&self) -> &'static str {
+        if self.is_global() {
+            "global"
+        } else if self.is_direct() {
+            "direct"
+        } else {
+            "rule"
+        }
+    }
 }

@@ -299,7 +299,7 @@ impl UpstreamPool {
                     self.exchange_udp_shards(entry, address, effective_query)
                         .await
                 };
-                crate::observe::scope_pin!(query);
+                let query = std::pin::pin!(query);
                 let query =
                     crate::observe::flows::dns::transport_exchange_scope(effective_query, query);
                 query.await?
@@ -307,7 +307,7 @@ impl UpstreamPool {
             entry.udp.lock().mark_current(address);
             Ok((response, admission, injected))
         };
-        crate::observe::scope_pin!(exchange);
+        let exchange = std::pin::pin!(exchange);
         let exchange =
             crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
         exchange.await
@@ -340,7 +340,7 @@ impl UpstreamPool {
             let resolve = honk_outbound::runtime::flow_observation::observe_resolution(
                 self.resolve_addrs(entry),
             );
-            crate::observe::scope_pin!(resolve);
+            let resolve = std::pin::pin!(resolve);
             crate::observe::flows::dns::scope_purpose("proxy_server", resolve).await
         })
         .await
@@ -442,7 +442,7 @@ impl UpstreamPool {
             );
             Ok(response)
         };
-        crate::observe::scope_pin!(exchange);
+        let exchange = std::pin::pin!(exchange);
         let exchange =
             crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
         exchange.await
@@ -474,7 +474,7 @@ impl UpstreamPool {
                 )
                 .await
             };
-            crate::observe::scope_pin!(exchange);
+            let exchange = std::pin::pin!(exchange);
             let exchange =
                 crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
             exchange.await?
@@ -721,7 +721,7 @@ impl UpstreamPool {
                     business,
                     &mut route_failures,
                 );
-                crate::observe::scope_pin!(exchange);
+                let exchange = std::pin::pin!(exchange);
                 let exchange = crate::observe::flows::dns::outbound_scope(
                     route.observation.as_ref(),
                     exchange,
@@ -786,7 +786,7 @@ impl DnsUpstreamPool for UpstreamPool {
 
     async fn query(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let query = self.query_inner(upstream_name, raw_query);
-        crate::observe::scope_pin!(query);
+        let query = std::pin::pin!(query);
         let query = crate::observe::flows::dns::exchange_scope(raw_query, upstream_name, query);
         query.await
     }

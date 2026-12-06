@@ -7,36 +7,57 @@ pub(super) enum CommandAction {
     Shutdown,
 }
 
-type Reply<T> = (
-    tokio::sync::oneshot::Sender<T>,
-    tokio::sync::oneshot::Receiver<T>,
-);
+pub(super) struct DeferredReply<T> {
+    caller: tokio::sync::oneshot::Sender<T>,
+    completed: tokio::sync::oneshot::Receiver<T>,
+}
+
+impl<T> DeferredReply<T> {
+    fn separate(reply: &mut tokio::sync::oneshot::Sender<T>) -> Self {
+        let (sender, completed) = tokio::sync::oneshot::channel();
+        Self {
+            caller: std::mem::replace(reply, sender),
+            completed,
+        }
+    }
+    fn take(mut self) -> Option<(tokio::sync::oneshot::Sender<T>, T)> {
+        self.completed
+            .try_recv()
+            .ok()
+            .map(|value| (self.caller, value))
+    }
+    fn forward(self) {
+        if let Some((caller, value)) = self.take() {
+            let _ = caller.send(value);
+        }
+    }
+}
 
 pub(super) enum CommandReply {
-    Reload(Reply<ReloadReply>),
-    Subscription(Reply<crate::subscription::SubscriptionMergeReply>),
-    #[cfg(any(feature = "native-api", feature = "clash-api"))]
+    Reload(DeferredReply<ReloadReply>),
+    Subscription(DeferredReply<crate::subscription::SubscriptionMergeReply>),
     Selector(
-        Reply<Result<super::super::client::SelectionResult, super::super::client::ControlError>>,
+        DeferredReply<
+            Result<super::super::client::SelectionResult, super::super::client::ControlError>,
+        >,
     ),
-    #[cfg(feature = "native-api")]
-    Mode(Reply<Result<crate::mode::ModeState, super::super::client::ControlError>>),
+    Mode(DeferredReply<Result<crate::mode::ModeState, super::super::client::ControlError>>),
 }
 
 pub(super) fn separate_reply(command: &mut ControlCommand) -> Option<CommandReply> {
-    fn replace<T>(sender: &mut tokio::sync::oneshot::Sender<T>) -> Reply<T> {
-        let (internal, receiver) = tokio::sync::oneshot::channel();
-        (std::mem::replace(sender, internal), receiver)
-    }
     Some(match command {
-        ControlCommand::ReloadConfig { result, .. } => CommandReply::Reload(replace(result)),
-        ControlCommand::MergeSubscription { result, .. } => {
-            CommandReply::Subscription(replace(result))
+        ControlCommand::ReloadConfig { result, .. } => {
+            CommandReply::Reload(DeferredReply::separate(result))
         }
-        #[cfg(any(feature = "native-api", feature = "clash-api"))]
-        ControlCommand::SetSelector { reply, .. } => CommandReply::Selector(replace(reply)),
-        #[cfg(feature = "native-api")]
-        ControlCommand::SetRuntimeMode { reply, .. } => CommandReply::Mode(replace(reply)),
+        ControlCommand::MergeSubscription { result, .. } => {
+            CommandReply::Subscription(DeferredReply::separate(result))
+        }
+        ControlCommand::SetSelector { reply, .. } => {
+            CommandReply::Selector(DeferredReply::separate(reply))
+        }
+        ControlCommand::SetRuntimeMode { reply, .. } => {
+            CommandReply::Mode(DeferredReply::separate(reply))
+        }
         #[cfg(all(feature = "embedded", packet_datapath))]
         ControlCommand::Embedded(_) => return None,
         ControlCommand::NetworkChanged | ControlCommand::Shutdown => return None,
@@ -45,14 +66,9 @@ pub(super) fn separate_reply(command: &mut ControlCommand) -> Option<CommandRepl
 
 impl CommandReply {
     pub(super) fn forward(self) -> bool {
-        fn forward<T>((sender, mut receiver): Reply<T>) {
-            if let Ok(result) = receiver.try_recv() {
-                let _ = sender.send(result);
-            }
-        }
         match self {
-            Self::Reload((sender, mut receiver)) => {
-                let Ok(reply) = receiver.try_recv() else {
+            Self::Reload(receipt) => {
+                let Some((sender, reply)) = receipt.take() else {
                     return false;
                 };
                 let accepted = reply.outcome.accepted();
@@ -61,11 +77,9 @@ impl CommandReply {
                     return false;
                 }
             }
-            Self::Subscription(reply) => forward(reply),
-            #[cfg(any(feature = "native-api", feature = "clash-api"))]
-            Self::Selector(reply) => forward(reply),
-            #[cfg(feature = "native-api")]
-            Self::Mode(reply) => forward(reply),
+            Self::Subscription(reply) => reply.forward(),
+            Self::Selector(reply) => reply.forward(),
+            Self::Mode(reply) => reply.forward(),
         }
         true
     }
@@ -85,7 +99,6 @@ pub(super) async fn handle_command(
 ) -> CommandAction {
     let closing = plane.shutdown_requested.requested();
     match command {
-        #[cfg(any(feature = "native-api", feature = "clash-api"))]
         ControlCommand::SetSelector { request, reply } => {
             let result = if closing {
                 Err(super::super::client::ControlError::Unavailable)
@@ -94,7 +107,6 @@ pub(super) async fn handle_command(
             };
             let _ = reply.send(result);
         }
-        #[cfg(feature = "native-api")]
         ControlCommand::SetRuntimeMode { request, reply } => {
             let _ = reply.send(plane.apply_runtime_mode(request).await);
         }
@@ -163,7 +175,6 @@ pub(super) async fn shutdown(
 ) -> anyhow::Result<()> {
     plane.shutdown_requested.request();
     plane.drain_tracker.start_rejecting();
-    #[cfg(feature = "native-api")]
     plane.publish_phase(if failure.is_some() {
         super::super::EnginePhase::Failed
     } else {
@@ -186,7 +197,6 @@ pub(super) async fn shutdown(
                 .map_err(anyhow::Error::from),
         );
     }
-    #[cfg(feature = "native-api")]
     if let Some(owner) = &plane.native_owner {
         retain_error(
             &mut failure,
@@ -264,6 +274,54 @@ mod tests {
         config
     }
 
+    #[test]
+    fn reload_completion_is_forwarded_only_after_the_backend_replies() {
+        let command = |result| ControlCommand::ReloadConfig {
+            request_id: 1,
+            config: Box::new(config()),
+            diagnostics: Vec::new(),
+            sources: None,
+            expected_group_revision: None,
+            result,
+        };
+        let (tx, mut caller) = oneshot::channel();
+        let mut pending = command(tx);
+        let deferred = separate_reply(&mut pending).unwrap();
+        assert!(matches!(
+            caller.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(!deferred.forward());
+        assert!(matches!(
+            caller.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        for (outcome, caller_cancelled, confirmed) in [
+            (ReloadOutcome::Rejected, false, true),
+            (ReloadOutcome::Committed { generation: 7 }, false, true),
+            (ReloadOutcome::Rejected, true, true),
+            (ReloadOutcome::Committed { generation: 7 }, true, false),
+        ] {
+            let (tx, caller) = oneshot::channel();
+            let mut caller = (!caller_cancelled).then_some(caller);
+            let mut pending = command(tx);
+            let deferred = separate_reply(&mut pending).unwrap();
+            let ControlCommand::ReloadConfig { result, .. } = pending else {
+                unreachable!()
+            };
+            result
+                .send(ReloadReply {
+                    outcome,
+                    authorized: Vec::new(),
+                })
+                .unwrap();
+            assert_eq!(deferred.forward(), confirmed);
+            if let Some(caller) = &mut caller {
+                assert_eq!(caller.try_recv().unwrap().outcome, outcome);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn reload_merge_and_shutdown_reply_without_backend_access() {
         let mut config = config();
@@ -289,9 +347,7 @@ mod tests {
                     request_id: 7,
                     config: Box::new(replacement),
                     diagnostics: Vec::new(),
-                    #[cfg(feature = "native-api")]
                     sources: None,
-                    #[cfg(feature = "native-api")]
                     expected_group_revision: None,
                     result,
                 }
@@ -373,10 +429,9 @@ mod tests {
                     .await,
                 Err(ControlError::NotFound)
             ));
-            #[cfg(feature = "native-api")]
             assert!(matches!(
                 client
-                    .mode(crate::control::client::ModeRequest::ClashMode(
+                    .request(crate::control::client::ModeRequest::ClashMode(
                         "direct".into(),
                     ))
                     .await,

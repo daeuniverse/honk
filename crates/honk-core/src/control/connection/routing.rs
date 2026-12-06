@@ -26,31 +26,23 @@ pub(super) fn connection_chains(
     selection_chain
 }
 
-#[cfg(feature = "native-api")]
 pub(super) const UNATTRIBUTED_RULE: u32 = u32::MAX;
 
 #[derive(Debug)]
-#[cfg_attr(not(feature = "native-api"), derive(Default))]
 pub(in crate::control) struct RoutingDecision {
     pub(in crate::control) outbound: String,
     pub(in crate::control) must: bool,
     pub(in crate::control) mark: Option<u32>,
     pub(in crate::control) matched_rule: Option<(String, String)>,
-    #[cfg(feature = "native-api")]
     pub(super) matched_rule_index: u32,
-    #[cfg(feature = "native-api")]
     pub(in crate::control) trace_overflow: bool,
     pub(in crate::control) reroute_by_sniffed_domain: bool,
     pub(super) native_route: RouteTraceSlot,
 }
 
-#[cfg(feature = "native-api")]
 const _: () = assert!(size_of::<RoutingDecision>() <= 96);
 
-#[cfg(feature = "native-api")]
 pub(super) type PreparedRoute = (RoutingDecision, u64);
-#[cfg(not(feature = "native-api"))]
-pub(super) type PreparedRoute = RoutingDecision;
 
 pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) source: Option<honk_netstack::SourceContext>,
@@ -63,15 +55,12 @@ pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) config: Arc<Config>,
     pub(in crate::control) group_manager: Arc<honk_outbound::group::GroupManager>,
     pub(in crate::control) runtime: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-    #[cfg(feature = "native-api")]
     pub(in crate::control) generation: u64,
-    #[cfg(feature = "native-api")]
     pub(in crate::control) catalog: Option<Arc<crate::observe::catalog::CatalogIdentity>>,
     pub(in crate::control) memory: Option<honk_netstack::MemoryReservation>,
 }
 
 impl PacketRoutingSnapshot {
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn native(
         &self,
     ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
@@ -88,7 +77,6 @@ impl PacketRoutingSnapshot {
     }
 }
 
-#[cfg(feature = "native-api")]
 impl Default for RoutingDecision {
     fn default() -> Self {
         Self {
@@ -109,9 +97,8 @@ impl RoutingDecision {
         router: &crate::routing::Router,
         input: &ConnectionInfo,
         domain_bitmap: Option<&honk_ebpf_common::DomainRouting>,
-        #[cfg(feature = "native-api")] native: Option<(&crate::observe::Observation, u64)>,
+        native: Option<(&crate::observe::Observation, u64)>,
     ) -> Self {
-        #[cfg(feature = "native-api")]
         let (matched, native_route) = if let Some((native, generation)) = native {
             let observed = router.route_full_observed(
                 input,
@@ -119,13 +106,13 @@ impl RoutingDecision {
                 crate::observe::flows::MAX_RULE_VALUES,
             );
             let rules = crate::observe::rules::observed_rule_evaluations(
-                &native.instance_id,
+                native.instance_id(),
                 generation,
                 router,
                 &observed.rules,
             );
             let route = RouteTraceSlot::userspace(
-                &native.instance_id,
+                native.instance_id(),
                 generation,
                 input,
                 router,
@@ -140,19 +127,12 @@ impl RoutingDecision {
                 RouteTraceSlot::default(),
             )
         };
-        #[cfg(not(feature = "native-api"))]
-        let (matched, native_route) = (
-            router.route_full_with_domain_bitmap(input, domain_bitmap),
-            RouteTraceSlot,
-        );
         let action = matched.as_ref().map_or(router.fallback(), |hit| hit.action);
         Self {
             outbound: action.outbound.clone(),
             must: action.must,
             mark: action.mark,
-            #[cfg(feature = "native-api")]
             trace_overflow: false,
-            #[cfg(feature = "native-api")]
             matched_rule_index: matched
                 .as_ref()
                 .map_or_else(|| router.route_count() as u32, |hit| hit.rule_id),
@@ -163,13 +143,11 @@ impl RoutingDecision {
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn rule_traffic(&self, generation: u64) -> Option<(u64, u32)> {
         (self.matched_rule_index != UNATTRIBUTED_RULE)
             .then_some((generation, self.matched_rule_index))
     }
 
-    #[cfg(any(test, feature = "native-api"))]
     fn action_bytes(&self) -> usize {
         self.outbound.capacity()
             + self
@@ -178,7 +156,6 @@ impl RoutingDecision {
                 .map_or(0, |(kind, payload)| kind.capacity() + payload.capacity())
     }
 
-    #[cfg(any(test, feature = "native-api"))]
     pub(in crate::control) fn fund_packet(
         &mut self,
         budget: Option<&Arc<honk_netstack::MemoryBudget>>,
@@ -212,7 +189,6 @@ impl RoutingDecision {
         if fund(required + trace) {
             return Ok(());
         }
-        #[cfg(feature = "native-api")]
         if trace != 0 {
             self.native_route = RouteTraceSlot::default();
             self.trace_overflow = true;
@@ -296,7 +272,7 @@ impl ControlPlaneHandle {
             self.config.read().await.global.dns_resolve_timeout_ms,
         );
         let resolution = self.dns_resolver.resolve_for_source(domain, source);
-        crate::observe::scope_pin!(resolution);
+        let resolution = std::pin::pin!(resolution);
         let resolution =
             crate::observe::flows::dns::scope_purpose("domain_verification", resolution);
         match tokio::time::timeout(dns_timeout, resolution).await {
@@ -416,10 +392,7 @@ impl ControlPlaneHandle {
         dscp: u8,
         packet_source: Option<&crate::control::netstack::SourceWork>,
         gateway_process: Option<crate::control::netstack::ProcessMeta>,
-        #[cfg(feature = "native-api")] (record_route, budget): (
-            bool,
-            Option<&Arc<honk_netstack::MemoryBudget>>,
-        ),
+        (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
     ) -> anyhow::Result<PacketRoutingSnapshot> {
         let config = Arc::clone(&*self.config.read().await);
         let mut input = build_connection_info(None, destination, client, protocol, None);
@@ -434,7 +407,6 @@ impl ControlPlaneHandle {
         {
             input.mac = packet_source.and_then(crate::control::netstack::SourceWork::source_mac);
         }
-        #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
         let (decision, facts, generation) = {
             let router = self.router.read().await;
             let current = self.config.read().await;
@@ -453,7 +425,6 @@ impl ControlPlaneHandle {
                 &router,
                 &input,
                 facts.bitmap.as_ref(),
-                #[cfg(feature = "native-api")]
                 self.native
                     .as_deref()
                     .filter(|_| record_route)
@@ -461,7 +432,6 @@ impl ControlPlaneHandle {
             );
             (decision, facts, generation)
         };
-        #[cfg(feature = "native-api")]
         let (decision, memory) = {
             let mut decision = decision;
             let mut memory = None;
@@ -477,12 +447,20 @@ impl ControlPlaneHandle {
             "packet routing generation changed"
         );
         let mode_state = self.mode_state.as_ref().map(|state| state.read().clone());
-        #[cfg(feature = "native-api")]
-        let catalog = self.native.as_ref().map(|native| native.catalog.snapshot());
+        let catalog = self
+            .native
+            .as_ref()
+            .filter(|_| {
+                record_route
+                    || self.connection_tracker.is_enabled()
+                    || mode_state
+                        .as_ref()
+                        .is_some_and(|mode| mode.is_native() && mode.is_global())
+            })
+            .map(|native| native.catalog.snapshot());
         let mode = super::handoff::mode_decision(
             mode_state.as_ref(),
             &config,
-            #[cfg(feature = "native-api")]
             catalog.as_deref(),
             decision.outbound.clone(),
             decision.must,
@@ -494,17 +472,12 @@ impl ControlPlaneHandle {
             mode,
             mode_state,
             admission_final: false,
-            #[cfg(feature = "native-api")]
             memory,
-            #[cfg(not(feature = "native-api"))]
-            memory: None,
             decision,
             config,
             group_manager: self.group_manager.read().clone(),
             runtime: self.runtime_registry.read().clone(),
-            #[cfg(feature = "native-api")]
             generation,
-            #[cfg(feature = "native-api")]
             catalog,
         })
     }
@@ -515,10 +488,7 @@ impl ControlPlaneHandle {
         dial_mode: DialMode,
         conn_info: &ConnectionInfo,
         domain_verified: bool,
-        #[cfg(feature = "native-api")] (record_route, budget): (
-            bool,
-            Option<&Arc<honk_netstack::MemoryBudget>>,
-        ),
+        (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
     ) -> anyhow::Result<()> {
         if snapshot.final_before_sniff()
             || !Self::should_route_with_sniffed_domain(
@@ -532,7 +502,6 @@ impl ControlPlaneHandle {
         let mut conn_info = conn_info.clone();
         conn_info.mac = snapshot.source_mac;
         conn_info.process_name = snapshot.process.and_then(|process| process.name());
-        #[cfg(feature = "native-api")]
         let (decision, generation) = self
             .prepare_routing(
                 dial_mode,
@@ -543,15 +512,9 @@ impl ControlPlaneHandle {
                 record_route && !snapshot.decision.trace_overflow,
             )
             .await;
-        #[cfg(feature = "native-api")]
         {
             snapshot.generation = generation;
         }
-        #[cfg(not(feature = "native-api"))]
-        let decision = self
-            .prepare_routing(dial_mode, &conn_info, domain_verified, None, None)
-            .await;
-        #[cfg(feature = "native-api")]
         {
             let fixed = snapshot.memory.as_ref().map_or(0, |m| {
                 m.bytes().saturating_sub(
@@ -568,10 +531,6 @@ impl ControlPlaneHandle {
                     .fund_packet(budget, &mut snapshot.memory, fixed)?;
             }
         }
-        #[cfg(not(feature = "native-api"))]
-        {
-            snapshot.decision = decision;
-        }
         anyhow::ensure!(
             Arc::ptr_eq(&snapshot.config, &*self.config.read().await),
             "packet routing generation changed during sniffing"
@@ -579,7 +538,6 @@ impl ControlPlaneHandle {
         snapshot.mode = super::handoff::mode_decision(
             snapshot.mode_state.as_ref(),
             &snapshot.config,
-            #[cfg(feature = "native-api")]
             snapshot.catalog.as_deref(),
             snapshot.decision.outbound.clone(),
             snapshot.decision.must,
@@ -594,7 +552,7 @@ impl ControlPlaneHandle {
         domain_verified: bool,
         handoff: Option<&HandoffResult>,
         handoff_group: Option<&str>,
-        #[cfg(feature = "native-api")] record_route: bool,
+        record_route: bool,
     ) -> PreparedRoute {
         let reroute_by_sniffed_domain = Self::should_reroute_sniffed_domain(
             dial_mode,
@@ -619,16 +577,10 @@ impl ControlPlaneHandle {
                 outbound: handoff_name(handoff.outbound).await,
                 must: handoff.must != 0,
                 mark: (handoff.mark != 0).then_some(handoff.mark),
-                native_route: RouteTraceSlot::kernel(
-                    #[cfg(feature = "native-api")]
-                    record_route,
-                ),
+                native_route: RouteTraceSlot::kernel(record_route),
                 ..Default::default()
             };
-            #[cfg(feature = "native-api")]
             return (decision, 0);
-            #[cfg(not(feature = "native-api"))]
-            return decision;
         }
         let route_with_domain = Self::should_route_with_sniffed_domain(
             dial_mode,
@@ -639,29 +591,25 @@ impl ControlPlaneHandle {
         if !route_with_domain {
             routing_conn_info.domain = None;
         }
-        #[cfg_attr(not(feature = "native-api"), allow(unused_variables))]
         let (mut decision, rule_generation) = {
             let router = self.router.read().await;
-            #[cfg(feature = "native-api")]
             let native = self
                 .native
                 .as_deref()
                 .filter(|_| record_route && kernel_route.is_none());
-            #[cfg(feature = "native-api")]
             let _config = if native.is_some() {
                 Some(self.config.read().await)
             } else {
                 None
             };
-            #[cfg(feature = "native-api")]
-            let rule_generation = self.diagnostics.read().generation;
-            #[cfg(not(feature = "native-api"))]
-            let rule_generation = 0u64;
+            let rule_generation = self
+                .native
+                .as_ref()
+                .map_or(0, |_| self.diagnostics.read().generation);
             let decision = RoutingDecision::from_router(
                 &router,
                 &routing_conn_info,
                 None,
-                #[cfg(feature = "native-api")]
                 native.map(|native| (native, rule_generation)),
             );
             (decision, rule_generation)
@@ -678,25 +626,14 @@ impl ControlPlaneHandle {
         }
         if let Some(ho) = kernel_route {
             // A repeat for Clash display is not the decision that forwarded these bytes.
-            #[cfg(feature = "native-api")]
-            {
-                decision.matched_rule_index = UNATTRIBUTED_RULE;
-            }
+            decision.matched_rule_index = UNATTRIBUTED_RULE;
             decision.outbound = handoff_name(ho.outbound).await;
             decision.must = ho.must != 0;
             decision.mark = (ho.mark != 0).then_some(ho.mark);
-            decision.native_route = RouteTraceSlot::kernel(
-                #[cfg(feature = "native-api")]
-                record_route,
-            );
+            decision.native_route = RouteTraceSlot::kernel(record_route);
         }
         decision.reroute_by_sniffed_domain = reroute_by_sniffed_domain;
-        #[cfg(feature = "native-api")]
-        {
-            (decision, rule_generation)
-        }
-        #[cfg(not(feature = "native-api"))]
-        decision
+        (decision, rule_generation)
     }
 
     /// Publish all matching domain predicates, independently of the flow's
@@ -822,7 +759,7 @@ mod chains_tests {
     }
 }
 
-#[cfg(all(test, feature = "native-api"))]
+#[cfg(test)]
 mod native_tests {
     use super::*;
 
@@ -895,7 +832,6 @@ mod packet_mac_tests {
                     0,
                     Some(&work),
                     None,
-                    #[cfg(feature = "native-api")]
                     (false, None),
                 )
                 .await
@@ -916,7 +852,6 @@ mod packet_mac_tests {
                     DialMode::DomainPlusPlus,
                     &input,
                     false,
-                    #[cfg(feature = "native-api")]
                     (false, None),
                 )
                 .await

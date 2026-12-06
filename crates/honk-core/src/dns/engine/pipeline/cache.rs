@@ -12,14 +12,6 @@ use crate::dns::forwarder::{
 use crate::dns::outcome::{
     DnsOutcome, EffectiveExpiry, OutcomeStatus, ProjectionLifetime, Provenance, ResponseClass,
 };
-#[cfg(feature = "native-api")]
-use crate::dns::query::IngressProfile;
-
-#[cfg(feature = "native-api")]
-pub(super) fn entry_id_demanded(context: &ExecutionContext<'_>) -> bool {
-    matches!(context.prepared.query().ingress(), IngressProfile::Api)
-        || crate::observe::flows::dns::cache_entry_demanded()
-}
 
 pub(super) async fn lookup(
     context: &ExecutionContext<'_>,
@@ -40,13 +32,11 @@ pub(super) async fn lookup(
             revision: _revision,
         } => {
             crate::observe::flows::dns::cache_state("hit");
-            #[cfg(feature = "native-api")]
-            let entry_id = if entry_id_demanded(context) {
+            let entry_id = if context.capture_cache_id {
                 cache.entry_id_for_revision(&context.cache_key, _revision)
             } else {
                 None
             };
-            #[cfg(feature = "native-api")]
             crate::observe::flows::dns::cache_entry(entry_id.as_deref());
             let response = crate::dns::response::build_dns_error_response(context.raw_query, rcode);
             let response = context
@@ -79,7 +69,6 @@ pub(super) async fn lookup(
                     context.mode,
                 )
                 .map(|outcome| {
-                    #[cfg(feature = "native-api")]
                     let outcome = outcome.with_cache_entry_id(entry_id);
                     Some(outcome)
                 });
@@ -90,13 +79,11 @@ pub(super) async fn lookup(
         }
         ExactLookup::Miss => return Ok(None),
     };
-    #[cfg(feature = "native-api")]
-    let entry_id = if entry_id_demanded(context) {
+    let entry_id = if context.capture_cache_id {
         cache.entry_id_for_revision(&context.cache_key, revision)
     } else {
         None
     };
-    #[cfg(feature = "native-api")]
     crate::observe::flows::dns::cache_entry(entry_id.as_deref());
     let remaining = entry.remaining_ttl_secs();
     let expires_at = entry.expires_at;
@@ -146,7 +133,6 @@ pub(super) async fn lookup(
         )
         .map(|outcome| {
             let outcome = outcome.with_projection_lifetime(Some(lifetime));
-            #[cfg(feature = "native-api")]
             let outcome = outcome.with_cache_entry_id(entry_id);
             Some(outcome)
         })

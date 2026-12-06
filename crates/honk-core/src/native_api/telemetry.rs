@@ -372,7 +372,7 @@ pub(super) async fn outbounds(
     }).collect::<Result<Vec<_>, ApiError>>()?;
     let value = super::config::administrative_projection(
         state,
-        json!({"observed_at": timestamp(SystemTime::now()), "counter_since": timestamp(state.stats.counter_since()), "outbounds": rows}),
+        json!({"observed_at": timestamp(SystemTime::now()), "counter_since": timestamp(*state.stats.counters.as_ref()), "outbounds": rows}),
     )?;
     Ok(Json(value).into_response())
 }

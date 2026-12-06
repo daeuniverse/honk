@@ -216,10 +216,9 @@ impl FlowIo {
     ) -> Option<crate::control::connection::routing::PacketRoutingSnapshot> {
         self.routing
             .take()
-            .map(crate::control::packet_endpoint::EndpointAdmission::into_snapshot)
+            .map(|admission| *admission.into_snapshot())
     }
 
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn memory_budget(&self) -> &std::sync::Arc<honk_netstack::MemoryBudget> {
         &self.scope.0.budget
     }

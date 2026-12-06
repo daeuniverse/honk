@@ -434,12 +434,11 @@ async fn auxiliary_pause_cancels_active_tcp_and_dns_and_drains_late_ingress() {
     .expect("pause must release old auxiliary work while routing is blocked");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn terminal_shutdown_retires_active_auxiliary_tcp_neutrally() {
     use crate::control::ControlCommand;
-    use crate::native_api::observation::NativeObservation;
-    use crate::observe::flows::Filters;
+    use crate::observe::flows::read::Filters;
+    use crate::observe::test_support::attach;
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let budget = MemoryBudget::new(32 << 20);
@@ -449,8 +448,8 @@ async fn terminal_shutdown_retires_active_auxiliary_tcp_neutrally() {
             config.experimental.native_api.record_flows = true;
         })
         .await;
-        let native = NativeObservation::attach(&mut plane).await;
-        native.attach_for_test();
+        let native = attach(&mut plane).await;
+        native.flows.set_recording(true);
         let commands = plane.command_sender();
         let (endpoints, mut supervisor, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![(scope, owner)], 1, None, ScopeId::HOST)
@@ -476,7 +475,7 @@ async fn terminal_shutdown_retires_active_auxiliary_tcp_neutrally() {
         result.unwrap();
         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
 
-        let flows = &native.core.flows;
+        let flows = &native.flows;
         let page = flows
             .page(
                 Filters::new("tcp".into(), "all".into(), None, false, 1),

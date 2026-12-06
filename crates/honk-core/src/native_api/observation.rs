@@ -5,7 +5,7 @@ use honk_config::Config;
 
 use super::{catalog::NodePages, events::EventHub};
 use crate::control::ControlPlane;
-use crate::observe::{CoreEvent, Events, Observation, Owner, catalog::Catalog, flows::FlowStore};
+use crate::observe::{Events, Observation, Owner, catalog::Catalog, flows::FlowStore};
 
 pub(crate) struct NativeObservation {
     pub(crate) core: Arc<Observation>,
@@ -38,19 +38,26 @@ impl NativeObservation {
         control: &mut ControlPlane,
         profile: super::AdmissionProfile,
     ) -> Arc<Self> {
-        let config = Arc::clone(&*control.config_handle().read().await);
-        let native = Arc::new(Self::with_degradations(
-            &config,
-            control.degradations_handle(),
-            profile,
-        ));
+        let native = Self::for_plane(control, profile).await;
         control
             .attach_observation(
                 Arc::clone(&native.core),
-                Arc::clone(&native) as Arc<dyn Owner>,
+                Some(Arc::clone(&native) as Arc<dyn Owner>),
             )
             .await;
         native
+    }
+
+    pub(crate) async fn for_plane(
+        control: &ControlPlane,
+        profile: super::AdmissionProfile,
+    ) -> Arc<Self> {
+        let config = Arc::clone(&*control.config_handle().read().await);
+        Arc::new(Self::with_degradations(
+            &config,
+            control.degradations_handle(),
+            profile,
+        ))
     }
 
     /// `degradations` may already hold startup entries; every later change
@@ -93,13 +100,12 @@ impl NativeObservation {
         let hub = Arc::downgrade(&events);
         degradations.set_notify(Box::new(move || {
             if let Some(hub) = hub.upgrade() {
-                hub.emit(CoreEvent::RuntimeUpdated);
+                hub.runtime_updated();
             }
         }));
         let core = Arc::new(Observation::new(
-            instance_id,
             flows,
-            Arc::new(Catalog::new(config)),
+            Arc::new(Catalog::from(config)),
             Arc::clone(&dns.recorder),
             Arc::clone(&events) as Arc<dyn crate::observe::Events>,
             Arc::clone(&configuration.sources),

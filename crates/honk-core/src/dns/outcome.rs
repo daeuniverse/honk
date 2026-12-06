@@ -100,44 +100,15 @@ impl From<super::cache::FreshCacheEntry> for ProjectionLifetime {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "native-api", derive(serde::Serialize))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum RouteSource {
     #[default]
-    #[cfg_attr(feature = "native-api", serde(rename = "default"))]
+    #[serde(rename = "default")]
     Default,
-    #[cfg_attr(feature = "native-api", serde(rename = "dns.routing"))]
+    #[serde(rename = "dns.routing")]
     Routing,
-    #[cfg_attr(feature = "native-api", serde(rename = "forced"))]
+    #[serde(rename = "forced")]
     Forced,
-}
-
-#[derive(Debug, Clone, Default)]
-#[cfg(feature = "native-api")]
-#[cfg_attr(feature = "native-api", derive(serde::Serialize))]
-pub(crate) struct RequestRoute {
-    pub(crate) source: RouteSource,
-    pub(crate) rule: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct DnsOutcomeTrace {
-    #[cfg(feature = "native-api")]
-    request_route: RequestRoute,
-    #[cfg(feature = "native-api")]
-    cache_entry_id: Option<String>,
-}
-
-#[cfg(not(feature = "native-api"))]
-const _: () = assert!(std::mem::size_of::<DnsOutcomeTrace>() == 0);
-
-impl DnsOutcomeTrace {
-    fn record_request(&mut self, _prepared: &super::engine::PreparedQuery) {
-        #[cfg(feature = "native-api")]
-        {
-            self.request_route.source = _prepared.request_source();
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +128,8 @@ pub struct DnsOutcome {
     rendered: Vec<u8>,
     template: Option<ResponseTemplate>,
     policy_id: Option<PolicyId>,
-    trace: DnsOutcomeTrace,
+    pub(crate) request_source: RouteSource,
+    cache_entry_id: Option<Box<str>>,
 }
 
 pub(crate) struct OutcomeParts {
@@ -177,7 +149,6 @@ pub(crate) struct OutcomeParts {
     pub policy_id: Option<PolicyId>,
 }
 
-#[cfg(feature = "native-api")]
 impl DnsOutcome {
     pub(crate) fn client_error(
         query: &[u8],
@@ -213,31 +184,19 @@ impl DnsOutcome {
         .with_route(source))
     }
 
-    pub(crate) fn request_route(&self) -> &RequestRoute {
-        &self.trace.request_route
-    }
-
     pub(crate) fn cache_entry_id(&self) -> Option<&str> {
-        self.trace.cache_entry_id.as_deref()
+        self.cache_entry_id.as_deref()
     }
 
-    fn with_route(mut self, source: RouteSource) -> Self {
-        self.trace.request_route.source = source;
+    pub(super) fn with_route(mut self, source: RouteSource) -> Self {
+        self.request_source = source;
         self
     }
 
     pub(crate) fn with_cache_entry_id(mut self, id: Option<String>) -> Self {
-        self.trace.cache_entry_id = id;
+        self.cache_entry_id = id.map(String::into_boxed_str);
         self
     }
-}
-
-impl DnsOutcome {
-    pub(super) fn with_request_route(mut self, prepared: &super::engine::PreparedQuery) -> Self {
-        self.trace.record_request(prepared);
-        self
-    }
-
     pub(crate) fn new(parts: OutcomeParts) -> Self {
         Self {
             status: parts.status,
@@ -255,7 +214,8 @@ impl DnsOutcome {
             rendered: parts.rendered,
             template: parts.template,
             policy_id: parts.policy_id,
-            trace: DnsOutcomeTrace::default(),
+            request_source: RouteSource::Default,
+            cache_entry_id: None,
         }
     }
 

@@ -36,10 +36,12 @@ mod ui;
 mod usage;
 
 pub use server::NativeServer;
+pub(crate) use startup::DaemonSurface;
+#[cfg(test)]
 pub(crate) use startup::NativeRuntime;
 pub use types::{ApiError, ErrorCode};
 
-pub(crate) const MAX_SAFE_UINT: u64 = (1 << 53) - 1;
+use crate::json::MAX_SAFE_UINT;
 
 use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -263,7 +265,7 @@ impl NativeState {
             usage,
             ui: ui::load(&settings.ui).await?,
             settings,
-            instance_id: observation.core.instance_id.clone(),
+            instance_id: observation.core.instance_id().to_owned(),
             observation,
             alive_set: control.alive_set(),
             group_manager: control.group_manager(),
@@ -553,7 +555,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
             state
                 .datapath_flags
                 .get()
-                .map(crate::mode::DatapathFlagsHandle::api_mode),
+                .map(|flags| flags.with_mode(crate::mode::ModeState::api_mode)),
             phase,
             state.healthy.load(Ordering::Acquire),
             state.observation.core.reloading(),
@@ -582,7 +584,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         .unwrap_or_else(|| TrafficSummary {
             scope: "visible",
             observed_by: "userspace",
-            counter_since: Some(timestamp(state.stats.counter_since())),
+            counter_since: Some(timestamp(*state.stats.counters.as_ref())),
             sampled_at: None,
             connections: TrafficConnections {
                 tcp: None,
@@ -747,19 +749,18 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
     for mut entry in selected.into_sorted_vec() {
         // A tracker guard must be released before reading the flow recorder.
         let value = &mut entry.value;
-        if let Some(evidence) = value
-            .flow_id
-            .as_deref()
-            .and_then(|id| state.observation.core.flows.connection_evidence(id))
-        {
-            value.chain = evidence.chain;
-            value.chain_source = evidence.chain_source;
-            value.rule_id = evidence.rule_id;
-            value.rule_expression = evidence.rule_expression;
-            value.rule_source = evidence.rule_source;
-            value.domain_source = evidence.domain_source;
-            value.started_at = Some(evidence.started_at);
-        } else {
+        let found = value.flow_id.as_deref().and_then(|id| {
+            state.observation.core.flows.with_summary(id, |summary| {
+                value.chain.clone_from(&summary.chain);
+                value.chain_source = summary.chain_source;
+                value.rule_id.clone_from(&summary.rule_id);
+                value.rule_expression.clone_from(&summary.rule_expression);
+                value.rule_source = summary.rule_source;
+                value.domain_source = summary.domain_source;
+                value.started_at = Some(summary.started_at.clone());
+            })
+        });
+        if found.is_none() {
             value.started_at = Some(timestamp(entry.started_at));
         }
         if entry.tcp {
@@ -783,6 +784,19 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         serde_json::json!(response),
     )?)
     .into_response())
+}
+
+impl ControlPlane {
+    pub(crate) fn degradations_handle(&self) -> Arc<crate::degradations::Degradations> {
+        Arc::clone(&self.degradations)
+    }
+    pub(crate) fn log_files(&self) -> crate::control::LogFiles {
+        self.log_files.clone()
+    }
+    /// The state database, when `init_cache_db` had one.
+    pub(crate) fn state_db(&self) -> Option<Arc<crate::state::StateDb>> {
+        self.state_db.clone()
+    }
 }
 
 #[cfg(test)]

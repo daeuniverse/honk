@@ -1,54 +1,68 @@
-use super::*;
+use crate::control::{
+    DrainTracker, StatsManager,
+    dns_listener::{
+        BoundDnsListener,
+        tests::{
+            controller, controller_with_config, query, read_tcp_frame, start_listener,
+            stop_listener, udp_exchange,
+        },
+    },
+};
+use honk_config::dns::DnsBindEndpoint;
+use honk_datapath::ScopeId;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+};
 
 #[tokio::test]
-async fn native_log_records_bound_udp_success_and_header_only_refusal() {
-    let (controller, _) = controller([192, 0, 2, 10]);
-    let api = Arc::new(crate::native_api::dns::DnsApi::new(
-        "bound-log".into(),
+async fn native_log_feed_admits_the_listener_start() {
+    use futures::StreamExt;
+    if crate::native_api::logs::tests::run_isolated(
+        "control::native_tests::dns::native_log_feed_admits_the_listener_start",
+    ) {
+        return;
+    }
+    use tracing_subscriber::prelude::*;
+    let store = Arc::new(crate::native_api::logs::LogStore::new(
+        "listener-start".into(),
         true,
-        std::sync::Weak::new(),
+        "info",
     ));
-    controller.dns_service().observer.attach(&api.recorder);
-    let (mut listener, address, drain) =
-        start_listener("udp://127.0.0.1:0", Arc::clone(&controller));
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let source = client.local_addr().unwrap();
-    let mut bytes = [0; 512];
-    client
-        .send_to(&query("accepted.example", 1), address)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes[3] & 15, 0);
+    let (layer, binding) = crate::native_api::logs::tracing_layer();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+    binding.bind(Arc::downgrade(&store));
+    let mut stream = store.stream_for_test().into_body().into_data_stream();
+    let mut next = async || {
+        let frame = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        String::from_utf8(frame.to_vec()).unwrap()
+    };
+    assert!(next().await.starts_with("event: stream.ready\n"));
+    let (controller, _) = controller([192, 0, 2, 10]);
+    let (mut listener, _, drain) = tracing::dispatcher::with_default(&dispatch, || {
+        start_listener("udp://127.0.0.1:0", controller)
+    });
+    let frame = next().await;
+    let record: serde_json::Value = serde_json::from_str(
+        frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["message"], "Standalone DNS listener started");
+    assert_eq!(record["fields"]["tcp"], false);
+    assert_eq!(record["fields"]["udp"], true);
     stop_listener(&mut listener, &drain).await;
-    let (saturated, _) =
-        controller_with_config([192, 0, 2, 10], &honk_config::dns::DnsConfig::default(), 0);
-    saturated.dns_service().observer.attach(&api.recorder);
-    let (mut listener, address, drain) = start_listener("udp://127.0.0.1:0", saturated);
-    client
-        .send_to(&query("refused.example", 2), address)
-        .await
-        .unwrap();
-    let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(length, 12);
-    assert_eq!(bytes[3] & 15, 5);
-    stop_listener(&mut listener, &drain).await;
-    let page = api.log_page_for_test();
-    let body = axum::body::to_bytes(page.into_body(), 262144)
-        .await
-        .unwrap();
-    let log: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(log["total"], 2);
-    assert_eq!(log["records"][0]["status"], "REFUSED");
-    assert_eq!(log["records"][0]["question"]["name"], "refused.example.");
-    assert_eq!(log["records"][0]["src"], source.to_string());
-    assert_eq!(log["records"][1]["answers"][0]["data"], "192.0.2.10");
+    store.shutdown();
 }
 
 #[tokio::test]

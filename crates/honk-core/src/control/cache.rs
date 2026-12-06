@@ -265,12 +265,6 @@ impl ControlPlane {
         self.state_tick.task = Some(task);
     }
 
-    /// The state database, when `init_cache_db` had one.
-    #[cfg(feature = "native-api")]
-    pub(crate) fn state_db(&self) -> Option<Arc<StateDb>> {
-        self.state_db.clone()
-    }
-
     /// Shared handle to the persistent cache database (clash API, etc.).
     pub fn cache_db(&self) -> Option<Arc<crate::state::cache::CacheDb>> {
         self.cache_db.clone()

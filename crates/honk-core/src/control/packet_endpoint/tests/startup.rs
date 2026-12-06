@@ -89,14 +89,14 @@ async fn join_packet(
     result.unwrap();
 }
 
-#[cfg(all(feature = "native-api", feature = "clash-api", target_os = "linux"))]
-mod fatal;
+#[cfg(all(feature = "clash-api", target_os = "linux"))]
+pub(in crate::control) mod fatal;
 
 async fn xdp_plane(mode: &str, selection: &str) -> (ControlPlane, tokio::net::TcpListener) {
     xdp_plane_with(mode, selection, |_| {}).await
 }
 
-async fn xdp_plane_with(
+pub(in crate::control) async fn xdp_plane_with(
     mode: &str,
     selection: &str,
     configure: impl FnOnce(&mut honk_config::Config),
@@ -205,7 +205,6 @@ async fn configured_packet_flag_failure_retains_cleanup_until_output_returns() {
     .expect("failed packet flags must retain joined cleanup");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn cancelled_startup_never_activates_and_retains_exported_output() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -214,8 +213,7 @@ async fn cancelled_startup_never_activates_and_retains_exported_output() {
             let (scope, scope_owner) = scope(&budget);
             let (mut plane, _health) = local_plane().await;
             let projection = plane.dns_controller.routing_projection();
-            let native =
-                crate::native_api::observation::NativeObservation::attach(&mut plane).await;
+            let native = crate::observe::test_support::attach(&mut plane).await;
             let generation = plane.diagnostics.read().generation;
             let stopped = Arc::clone(&plane.shutdown_requested);
             let config = Arc::clone(&plane.config);
@@ -255,7 +253,7 @@ async fn cancelled_startup_never_activates_and_retains_exported_output() {
                 .expect("startup cancellation wakes capture before its blocked supervisor resumes");
             drop(config_guard);
             let _ = release.send(());
-            assert!(native.core.activated_at(generation).is_none());
+            assert!(native.activated_at(generation).is_none());
             assert!(output.packet().ends_with(b"retained"));
             output.release();
             assert!(scope.next_output().await.is_none());
@@ -287,28 +285,12 @@ async fn elastic_tcp_admission_has_funded_task_slots_beyond_the_initial_floor() 
             .unwrap();
         let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (flow, _) = established_tcp(&scope, first.local_addr().unwrap()).await;
-        let slot = Arc::clone(&endpoints.shared.tcp_slots)
-            .acquire_owned()
-            .await
-            .unwrap();
-        endpoints
-            .sender
-            .send(Work::Tcp(flow, slot, None))
-            .await
-            .unwrap();
+        admit_established_tcp(&endpoints, flow).await;
         let (_first_peer, _) = first.accept().await.unwrap();
         let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (flow, _) = established_tcp(&scope, second.local_addr().unwrap()).await;
         let id = flow.flow_id();
-        let slot = Arc::clone(&endpoints.shared.tcp_slots)
-            .acquire_owned()
-            .await
-            .unwrap();
-        endpoints
-            .sender
-            .send(Work::Tcp(flow, slot, None))
-            .await
-            .unwrap();
+        admit_established_tcp(&endpoints, flow).await;
         let (mut peer, _) = second.accept().await.unwrap();
         peer.write_all(b"elastic").await.unwrap();
         loop {
@@ -356,15 +338,7 @@ async fn normal_close_aborts_packet_protocol_before_waiting_for_selector_retirem
         let destination = upstream.local_addr().unwrap();
         let (flow, _) = established_tcp(&scope, destination).await;
         let source = flow.peer_addr();
-        let permit = Arc::clone(&endpoints.shared.tcp_slots)
-            .acquire_owned()
-            .await
-            .unwrap();
-        endpoints
-            .sender
-            .send(Work::Tcp(flow, permit, None))
-            .await
-            .unwrap();
+        admit_established_tcp(&endpoints, flow).await;
         let (mut server, _) = upstream.accept().await.unwrap();
         server.write_all(b"held selector output").await.unwrap();
         let output = loop {
@@ -409,11 +383,8 @@ async fn normal_close_aborts_packet_protocol_before_waiting_for_selector_retirem
         assert!(budget.used() > 0, "exported bytes must remain funded");
 
         output.release();
-        let result = selected.await.unwrap().unwrap();
-        #[cfg(feature = "native-api")]
-        assert!(result.interrupted);
-        #[cfg(not(feature = "native-api"))]
-        let _ = result;
+        let (_, interrupted, _, _) = selected.await.unwrap().unwrap();
+        assert!(interrupted);
         assert!(tracker.snapshot().is_empty());
         assert!(futures::poll!(&mut shutdown).is_pending());
         assert!(futures::poll!(&mut joined).is_pending());
@@ -442,7 +413,6 @@ async fn normal_close_aborts_packet_protocol_before_waiting_for_selector_retirem
     .expect("ordinary close must abort packet state and join without further peer ingress");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn configured_packet_running_waits_for_actual_capture_activation() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -563,9 +533,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                     request_id: 1,
                     config: Box::new(candidate),
                     diagnostics: Vec::new(),
-                    #[cfg(feature = "native-api")]
                     sources: None,
-                    #[cfg(feature = "native-api")]
                     expected_group_revision: None,
                     result,
                 })
@@ -865,7 +833,6 @@ async fn driven_task_admission_failure_keeps_unspawned_owner_until_output_return
     .expect("unfunded scope startup must keep and finish real ownership");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn embedded_packet_reload_authorizes_only_current_subscription_revision() {
     use crate::control::{
@@ -1009,9 +976,7 @@ async fn configured_packet_reload_authorizes_subscription_workers() {
                     request_id: 1,
                     config: Box::new(candidate),
                     diagnostics: Vec::new(),
-                    #[cfg(feature = "native-api")]
                     sources: None,
-                    #[cfg(feature = "native-api")]
                     expected_group_revision: None,
                     result,
                 })

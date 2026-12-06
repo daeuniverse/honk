@@ -60,8 +60,13 @@ impl ConfigService {
             let generation = diagnostics.read().generation;
             self.sources
                 .accept(self.sources.prepare_accept(initial), generation);
-            self.sources
-                .generation_committed(&crate::observe::catalog::revision_for(&config), generation);
+            self.sources.generation_committed(
+                &crate::observe::catalog::config_revision(
+                    &config,
+                    &honk_outbound::group::GroupManager::effective_groups(&config.groups),
+                ),
+                generation,
+            );
         }
         self.warn_secret_collisions();
         let (sender, mut receiver) = mpsc::channel(16);
@@ -508,10 +513,7 @@ impl Worker {
         if accepted.revision != patch.revision {
             return Err(changed());
         }
-        let index = *accepted
-            .group_sources
-            .get(&patch.name)
-            .ok_or_else(not_found)?;
+        let index = accepted.group_source(&patch.name).ok_or_else(not_found)?;
         if let Some(reason) = self.service.source_refusal(&accepted, index) {
             return Err(super::super::groups::read_only().with_reason(reason));
         }

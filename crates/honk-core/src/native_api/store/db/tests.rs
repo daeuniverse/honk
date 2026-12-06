@@ -64,6 +64,63 @@ fn write(store: &DbStore, content: &str) -> Pending {
 }
 
 #[test]
+fn cache_writes_stop_at_the_budget_so_a_large_revision_still_commits() {
+    use crate::state::cache::{CacheDb, MAX_DNS_ROWS};
+
+    let directory = tempfile::tempdir().unwrap();
+    // 32 MiB ceiling: an 8 MiB budget for cache writes and 24 MiB for strict ones.
+    let state = Arc::new(StateDb::open_for_test(directory.path(), 8192));
+    let db = CacheDb::open(Arc::clone(&state)).unwrap();
+    // Rows with a 64-hex key and an entry near 4 KiB spill to an overflow
+    // page: 4096 of them take about 18 MiB.
+    for batch in 0..8u64 {
+        let rows = (0..512u64)
+            .map(|index| {
+                (
+                    format!("{batch:032x}{index:032x}"),
+                    10_000 + index,
+                    vec![7; 4050],
+                )
+            })
+            .collect();
+        db.write_dns(rows).unwrap();
+    }
+
+    let entry = directory.path().join("etc/config.dae");
+    let store = DbStore::open(Arc::clone(&state), &entry).unwrap();
+    let initial = parse_dae_sources(
+        &[(entry.clone(), Arc::from("global {}\n"))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .sources;
+    let none = crate::native_api::secrets::ListenerSecrets::new(&[], "");
+    store
+        .initialize(&initial, &none, &Default::default(), "startup")
+        .unwrap();
+    // Just under 16 MiB of stored JSON once every quote is escaped.
+    let content = format!("global {{}}\n# {}\n", "\"".repeat(8_380_000));
+    let candidate = parse_dae_sources(
+        &[(entry.clone(), Arc::from(content.as_str()))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .sources;
+    let pin = store.pin(&entry).unwrap();
+    let pending = store
+        .commit(pin, &content, &candidate, "control", Box::new(|| Ok(())))
+        .unwrap();
+    assert_eq!(store.promote(pending), Ok(2));
+    let rows: i64 = state
+        .strict()
+        .query_row("SELECT count(*) FROM dns_answer", [], |row| row.get(0))
+        .unwrap();
+    assert!(rows < MAX_DNS_ROWS, "the budget prunes DNS rows: {rows}");
+}
+
+#[test]
 fn an_open_db_keeps_the_entry_of_its_active_revision() {
     let fixture = fixture();
     let store = DbStore::open_in(&fixture.data_dir, &fixture.entry).unwrap();
@@ -363,4 +420,15 @@ fn export_closing_last_leaves_the_wal_in_place() {
             .contains("log_level: info")
     );
     assert_eq!(fs::read(state.join("honk.db-wal")).unwrap(), wal);
+}
+
+#[test]
+fn export_reads_each_previous_schema_without_migrating_it() {
+    for (directory, _, _, content) in crate::state::tests::previous_databases() {
+        assert!(
+            export(directory.path(), false)
+                .unwrap()
+                .contains(content.trim())
+        );
+    }
 }

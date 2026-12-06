@@ -15,35 +15,26 @@ use honk_config::types::{NodeProtocol, SubscriptionType};
 
 mod clash;
 mod json;
-#[cfg(feature = "native-api")]
 mod network;
 mod records;
-mod route;
+pub(crate) mod route;
 mod settings;
-mod store;
-mod supervisor;
+pub(crate) mod store;
+pub(crate) mod supervisor;
 
 pub(crate) use settings::SubscriptionSettings;
 
-#[cfg(feature = "native-api")]
-pub(crate) use store::StoredBodies;
 pub use store::SubscriptionStore;
 pub(crate) use store::same_subscription_fetch_identity;
 pub(crate) use store::{LegacySubscriptionStore, legacy_store_roots, prune_bodies};
 
-#[cfg(all(test, feature = "native-api"))]
-pub(crate) use route::FetchFailure;
 pub(crate) use route::{failure_code, failure_stage};
 pub(crate) use supervisor::SubscriptionMergeReply;
-#[cfg(feature = "native-api")]
-pub(crate) use supervisor::same_subscription_source_spec;
 pub(crate) use supervisor::{
     AuthorizedSubscription, SubscriptionAuthorizations, SubscriptionSupervisor,
     SubscriptionSupervisorHandle, drop_nodes_published_elsewhere, same_subscription_worker_set,
     validate_subscription_ids,
 };
-#[cfg(feature = "native-api")]
-pub(crate) use supervisor::{ProviderLoad, RefreshRefusal, RefreshReport};
 
 /// Bounds what a hostile or broken origin can make honk buffer before parsing.
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
@@ -60,19 +51,6 @@ pub(crate) enum SubscriptionFormat {
     Sip008,
     Uri,
     Records,
-}
-
-#[cfg(feature = "native-api")]
-impl SubscriptionFormat {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Clash => "clash",
-            Self::SingBox => "sing_box",
-            Self::Sip008 => "sip008",
-            Self::Uri => "uri",
-            Self::Records => "records",
-        }
-    }
 }
 
 struct ParsedSubscription {
@@ -627,7 +605,6 @@ async fn fetch_following(
 
 enum SubscriptionHttp {
     Shared(crate::marked_http::Client),
-    #[cfg(feature = "native-api")]
     Owned(network::SubscriptionNetwork),
 }
 
@@ -646,7 +623,6 @@ impl SubscriptionManager {
         })
     }
 
-    #[cfg(feature = "native-api")]
     async fn new_owned() -> anyhow::Result<Self> {
         let network = network::SubscriptionNetwork::new()?;
         network.ready().await?;
@@ -662,7 +638,6 @@ impl SubscriptionManager {
     }
 
     async fn pause_network(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "native-api")]
         if let SubscriptionHttp::Owned(network) = &self.http {
             network.pause().await?;
         }
@@ -707,7 +682,6 @@ impl SubscriptionManager {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
                 SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
-                #[cfg(feature = "native-api")]
                 SubscriptionHttp::Owned(network) => network.fetch(sub).await?,
             }
         } else {

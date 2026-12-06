@@ -29,7 +29,7 @@ pub(crate) fn fixture() -> Config {
 #[test]
 fn identities_survive_reordering_but_not_removal_or_restart() {
     let mut config = fixture();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let original = catalog.snapshot();
     let canonical = r#"[["child",null,"selector",[["00000000-0000-0000-0000-000000000002","node-2"],["00000000-0000-0000-0000-000000000003","node-3"]],[],[],null,null,null,null,null,null,null,null],["parent",null,"selector",[["00000000-0000-0000-0000-000000000001","node-1"]],["child"],[],null,null,null,null,null,null,null,null]]"#;
     assert_eq!(
@@ -71,7 +71,7 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
         original.groups["parent"]
     );
     assert_ne!(
-        Catalog::new(&config).snapshot().groups["parent"],
+        Catalog::from(&config).snapshot().groups["parent"],
         original.groups["parent"]
     );
 }
@@ -83,7 +83,7 @@ fn revision_and_members_follow_effective_duplicate_and_cycle_rules() {
     shadow.nodes.clear();
     config.groups.insert(0, shadow);
     config.groups[2].groups.push("parent".into());
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let original = catalog.snapshot();
     config.groups[0].interrupt_connections ^= true;
     catalog.install(&config);
@@ -105,7 +105,7 @@ fn cold_nested_selection_keeps_member_without_inventing_leaf() {
     config.groups[0].default = Some("child".into());
     config.groups[1].policy = GroupPolicy::URLTest;
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let value = selection(
         &manager,
         manager.group("parent").unwrap(),
@@ -159,7 +159,7 @@ fn native_probe_context_keeps_exact_members_without_expanding_probe_set() {
     config.groups[0].nodes.push(config.nodes[1].id);
     config.groups[1].default = Some("node-3".into());
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let probes = manager.delay_test_targets("parent");
     assert_eq!(
         probes
@@ -209,7 +209,7 @@ fn native_probe_context_keeps_exact_members_without_expanding_probe_set() {
 fn manual_selector_reports_runtime_selection_source() {
     let config = fixture();
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let value = selection(
         &manager,
         manager.group("child").unwrap(),

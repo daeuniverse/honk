@@ -226,7 +226,6 @@ impl ControlPlane {
             self.datapath_healthy
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        #[cfg(feature = "native-api")]
         self.publish_phase(if fatal.is_some() {
             EnginePhase::Failed
         } else {
@@ -258,7 +257,6 @@ impl ControlPlane {
             );
         }
         retain_error(&mut fatal, joined(&mut self.health_task).await);
-        #[cfg(feature = "native-api")]
         if let Some(owner) = &self.native_owner {
             retain_error(&mut fatal, cleanup_stage(owner.pause_probes()).await);
         }

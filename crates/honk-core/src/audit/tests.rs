@@ -11,7 +11,15 @@ fn identity() -> Identity {
 }
 
 pub(crate) fn test_pending_event(mut pending: DnsAuditQuery) -> serde_json::Value {
-    let input = pending.entry.take().unwrap();
+    let request = pending.request.take().unwrap();
+    let input = Entry {
+        completed: request.started,
+        request,
+        duration: Duration::ZERO,
+        upstream: None,
+        response: None,
+        _response_memory: None,
+    };
     pending.permit.take();
     encode(&input, "instance:1").unwrap()
 }
@@ -22,15 +30,17 @@ fn query() -> Vec<u8> {
 
 fn entry(response: Vec<u8>) -> Entry {
     Entry {
-        started: SystemTime::UNIX_EPOCH,
+        request: Request {
+            started: SystemTime::UNIX_EPOCH,
+            source: "[::ffff:192.0.2.8]:53000".parse().unwrap(),
+            ingress: IngressProfile::Tcp,
+            query: query().into(),
+            _query_memory: None,
+        },
         completed: SystemTime::UNIX_EPOCH + Duration::from_millis(10),
         duration: Duration::from_millis(10),
         upstream: None,
-        source: "[::ffff:192.0.2.8]:53000".parse().unwrap(),
-        ingress: IngressProfile::Tcp,
-        query: query().into(),
         response: Some(response.into()),
-        _query_memory: None,
         _response_memory: None,
     }
 }
@@ -170,7 +180,7 @@ fn udp_truncation_flag_reflects_the_client_response() {
     let mut truncated = query();
     truncated[2..4].copy_from_slice(&0x8380u16.to_be_bytes());
     let mut truncated = entry(truncated);
-    truncated.ingress = IngressProfile::Udp {
+    truncated.request.ingress = IngressProfile::Udp {
         advertised_size: 512,
     };
     let value = encode(&truncated, "instance:2").unwrap();
@@ -188,7 +198,7 @@ fn readable_message_identifies_responses_and_cancellation() {
     assert_eq!(value["result"], "response");
     assert_eq!(value["rcode"], "REFUSED");
     input.response = None;
-    input.source = "[2001:db8::8]:53000".parse().unwrap();
+    input.request.source = "[2001:db8::8]:53000".parse().unwrap();
     let value = encode(&input, "instance:2").unwrap();
     assert_eq!(
         value["message"],
@@ -278,7 +288,7 @@ fn oversized_unknown_rr_round_trips_without_clipping() {
     response.extend_from_slice(&60000u16.to_be_bytes());
     response.resize(response.len() + 60000, 0xab);
     let mut input = entry(response);
-    input.query = query.into();
+    input.request.query = query.into();
     let value = encode(&input, "instance:1").unwrap();
     assert_eq!(
         value["answers"][0]["data"],
@@ -407,7 +417,7 @@ fn compressed_aaaa_answers_expand_beyond_eight_kib_in_one_frame() {
     }
     let wire_bytes = response.len();
     let mut input = entry(response);
-    input.query = query.into();
+    input.request.query = query.into();
     let value = encode(&input, "instance:1").unwrap();
     let json_bytes = serde_json::to_vec(&value).unwrap().len();
     let bytes = super::frame(&value, input.completed, &identity(), true).unwrap();

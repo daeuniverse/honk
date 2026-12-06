@@ -401,29 +401,12 @@ pub(crate) struct Step {
     pub seq: usize,
     #[serde(serialize_with = "rfc3339")]
     pub observed_at: SystemTime,
-    #[serde(
-        rename = "elapsed_us",
-        serialize_with = "crate::native_api::flows::elapsed_us"
-    )]
+    #[serde(rename = "elapsed_us", serialize_with = "crate::json::elapsed_us")]
     pub elapsed: std::time::Duration,
     pub generation_id: Option<String>,
     pub evidence: &'static str,
     #[serde(flatten)]
     pub data: StepData,
-}
-
-#[derive(Clone, Serialize)]
-pub(crate) struct SnapshotRow {
-    #[serde(flatten)]
-    pub summary: Summary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<Input>,
-}
-
-impl SnapshotRow {
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.summary.heap_bytes() + self.input.as_ref().map_or(0, Input::heap_bytes)
-    }
 }
 
 impl Step {

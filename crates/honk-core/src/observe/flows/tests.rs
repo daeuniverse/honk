@@ -1,6 +1,8 @@
+use super::read::{Filters, FlowMissing, MAX_SNAPSHOTS, PageRefusal};
 use super::record::{FlowError, OutboundAttempt, Selection};
 use super::*;
-use crate::native_api::events::EventHub;
+use crate::observe::test_support::EventCounts;
+use crate::observe::vocab::DomainSource;
 use honk_config::types::DialMode;
 use serde_json::{Value, json};
 
@@ -20,9 +22,9 @@ fn store() -> Arc<FlowStore> {
     store_with_hub().0
 }
 
-fn store_with_hub() -> (Arc<FlowStore>, Arc<EventHub>) {
+fn store_with_hub() -> (Arc<FlowStore>, Arc<EventCounts>) {
     let instance = Uuid::new_v4().to_string();
-    let hub = Arc::new(EventHub::new(instance.clone()));
+    let hub = Arc::new(EventCounts::default());
     let store = Arc::new(FlowStore::new(
         instance,
         Arc::clone(&hub) as Arc<dyn Events>,
@@ -55,13 +57,6 @@ fn dial_mode() -> StepData {
         verification: "not_required",
         reason: "original_destination",
     }
-}
-
-fn count(hub: &EventHub, kind: &str) -> usize {
-    hub.buffered_kinds()
-        .into_iter()
-        .filter(|buffered| *buffered == kind)
-        .count()
 }
 
 #[test]

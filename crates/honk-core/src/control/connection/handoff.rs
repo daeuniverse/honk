@@ -1,7 +1,7 @@
-#[cfg(feature = "native-api")]
-use super::observation::{ConnectionObservation, PacketRouteSlot};
+use super::observation::ConnectionObservation;
 use super::routing::RoutingDecision;
 use crate::control::*;
+use crate::observe::flows::kernel::{CapturedKernelRoute, KernelRouteGap};
 use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
@@ -80,16 +80,13 @@ pub(in crate::control) struct HandoffResult {
     pub(super) mac: [u8; 6],
     pub(super) pname: [u8; 16],
     pub(super) pid: u32,
-    #[cfg(feature = "native-api")]
+
     pub(super) trace_id: u32,
-    #[cfg(feature = "native-api")]
-    pub(super) packet_route: PacketRouteSlot,
+    pub(super) capture: Option<Box<CapturedKernelRoute>>,
+    pub(super) capture_gap: Option<KernelRouteGap>,
 }
 
-#[cfg(feature = "native-api")]
-const _: () = assert!(size_of::<HandoffResult>() <= 80);
-#[cfg(not(feature = "native-api"))]
-const _: () = assert!(size_of::<HandoffResult>() <= 48);
+const _: () = assert!(size_of::<HandoffResult>() <= 64);
 
 impl From<RoutingHandoffEntry> for HandoffResult {
     fn from(entry: RoutingHandoffEntry) -> Self {
@@ -103,16 +100,14 @@ impl From<RoutingHandoffEntry> for HandoffResult {
             mac: entry.result.mac,
             pname: entry.result.pname,
             pid: entry.result.pid,
-            #[cfg(feature = "native-api")]
             trace_id: entry.trace_id,
-            #[cfg(feature = "native-api")]
-            packet_route: PacketRouteSlot::failed("kernel_trace_not_captured"),
+            capture: None,
+            capture_gap: Some(KernelRouteGap::NotCaptured),
         }
     }
 }
 
 impl HandoffResult {
-    #[cfg(feature = "native-api")]
     pub(in crate::control) fn captured(
         backend: &dyn crate::ebpf::EbpfBackend,
         key: &TuplesKey,
@@ -127,7 +122,7 @@ impl HandoffResult {
         {
             // A queued socket datagram cannot identify a later token-zero tuple incarnation.
             handoff.trace_id = 0;
-            handoff.packet_route = PacketRouteSlot::failed("kernel_handoff_ambiguous");
+            handoff.capture_gap = Some(KernelRouteGap::HandoffAmbiguous);
             return handoff;
         }
         if !observation.is_recording() {
@@ -148,15 +143,14 @@ impl HandoffResult {
                             && state.trace_id == entry.trace_id
                             && state.decision_token == entry.result.decision_token
                     }) {
-                        capture.gap = Some("kernel_trace_conn_incarnation_mismatch");
+                        capture.gap = Some(KernelRouteGap::ConnIncarnationMismatch);
                         capture.ambiguous = true;
                     }
                 }
-                handoff.packet_route = PacketRouteSlot::from_capture(Ok(capture));
+                handoff.capture_gap = capture.gap.take();
+                handoff.capture = Some(Box::new(capture));
             }
-            Err(gap) => {
-                handoff.packet_route = PacketRouteSlot::failed(gap);
-            }
+            Err(gap) => handoff.capture_gap = Some(gap),
         }
         handoff
     }
@@ -469,7 +463,6 @@ impl Drop for TcpFlowGuard {
 pub(in crate::control) struct ModeDecision {
     pub(in crate::control) name: String,
     pub(in crate::control) constraint: crate::control::reload::OutboundConstraint,
-    #[cfg(feature = "native-api")]
     pub(in crate::control) group_id: Option<String>,
 }
 
@@ -478,7 +471,6 @@ impl ModeDecision {
         Self {
             name,
             constraint,
-            #[cfg(feature = "native-api")]
             group_id: None,
         }
     }
@@ -494,17 +486,14 @@ impl ModeDecision {
     }
 
     pub(in crate::control) fn builtin_outbound(&self) -> Option<OutboundIndex> {
-        #[cfg(feature = "native-api")]
         if self.group_id.is_some() {
             return None;
         }
         match self.constraint {
             OutboundConstraint::Any => Self::named_builtin(&self.name),
-            #[cfg(feature = "native-api")]
             OutboundConstraint::Node(id) if id == honk_config::config::DIRECT_NODE_ID => {
                 Some(OutboundIndex::Direct)
             }
-            #[cfg(feature = "native-api")]
             OutboundConstraint::Node(id) if id == honk_config::config::BLOCK_NODE_ID => {
                 Some(OutboundIndex::Block)
             }
@@ -513,7 +502,6 @@ impl ModeDecision {
     }
 }
 
-#[cfg(feature = "native-api")]
 impl ModeDecision {
     fn apply_native_override(
         &mut self,
@@ -557,7 +545,6 @@ impl ModeDecision {
 }
 
 impl ControlPlaneHandle {
-    #[cfg(feature = "native-api")]
     pub(super) fn native_catalog_generation(
         &self,
     ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
@@ -654,9 +641,7 @@ impl ControlPlaneHandle {
         constraint: OutboundConstraint,
     ) -> anyhow::Result<u8> {
         match constraint {
-            #[cfg(feature = "native-api")]
             OutboundConstraint::Node(_) => return Ok(OutboundIndex::ControlPlaneRouting as u8),
-            #[cfg(feature = "native-api")]
             OutboundConstraint::Unavailable => anyhow::bail!("UDP selection owner is unavailable"),
             OutboundConstraint::Any => match name {
                 "direct" => return Ok(OutboundIndex::Direct as u8),
@@ -684,17 +669,15 @@ impl ControlPlaneHandle {
         &self,
         tuples: &TuplesKey,
         owner: crate::ebpf::UdpFlowOwner,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
-        #[cfg(feature = "native-api")] packet_trace_id: Option<u32>,
+        observation: &ConnectionObservation,
+        packet_trace_id: Option<u32>,
     ) -> anyhow::Result<(Option<HandoffResult>, Option<UdpGroupProof>)> {
         TcKernelController::require(&self.tc_kernel)?
             .verify_udp_handoff(
                 tuples,
                 owner,
                 |slot, generation, published| self.capture_udp_group(slot, generation, published),
-                #[cfg(feature = "native-api")]
                 observation,
-                #[cfg(feature = "native-api")]
                 packet_trace_id,
             )
             .await
@@ -704,7 +687,7 @@ impl ControlPlaneHandle {
         &self,
         stream: TcpStream,
         tuples: TuplesKey,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
+        observation: &ConnectionObservation,
     ) -> anyhow::Result<(TcpFlowGuard, Option<HandoffResult>)> {
         TcKernelController::require(&self.tc_kernel)?
             .adopt_tcp(
@@ -722,7 +705,6 @@ impl ControlPlaneHandle {
                         pin,
                     )
                 },
-                #[cfg(feature = "native-api")]
                 observation,
             )
             .await
@@ -794,7 +776,6 @@ impl ControlPlaneHandle {
         }
         let config = self.config.read().await;
         let state = mode_state.read().clone();
-        #[cfg(feature = "native-api")]
         let catalog = state
             .is_native()
             .then(|| self.native.as_ref().map(|native| native.catalog.snapshot()))
@@ -802,7 +783,6 @@ impl ControlPlaneHandle {
         resolve_mode_decision(
             Some(&state),
             &config,
-            #[cfg(feature = "native-api")]
             catalog.as_deref(),
             outbound_name,
             must,
@@ -814,7 +794,7 @@ impl ControlPlaneHandle {
 fn resolve_mode_decision(
     state: Option<&crate::mode::ModeState>,
     config: &honk_config::Config,
-    #[cfg(feature = "native-api")] catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    catalog: Option<&crate::observe::catalog::CatalogIdentity>,
     outbound: String,
     must: bool,
     constraint: OutboundConstraint,
@@ -826,7 +806,6 @@ fn resolve_mode_decision(
     if must || result.name == "block" {
         return result;
     }
-    #[cfg(feature = "native-api")]
     if state.is_native() {
         result.apply_native_override(state, must, config, catalog);
         return result;
@@ -847,14 +826,13 @@ fn resolve_mode_decision(
 pub(in crate::control) fn mode_decision(
     state: Option<&crate::mode::ModeState>,
     config: &honk_config::Config,
-    #[cfg(feature = "native-api")] catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    catalog: Option<&crate::observe::catalog::CatalogIdentity>,
     outbound: String,
     must: bool,
 ) -> ModeDecision {
     resolve_mode_decision(
         state,
         config,
-        #[cfg(feature = "native-api")]
         catalog,
         outbound,
         must,
@@ -866,11 +844,11 @@ pub(in crate::control) fn mode_decision(
 #[path = "tcp_flow_lifecycle_tests.rs"]
 mod tcp_flow_lifecycle_tests;
 
-#[cfg(all(test, feature = "native-api"))]
+#[cfg(test)]
 #[path = "handoff_mode_tests.rs"]
 mod handoff_mode_tests;
 
-#[cfg(all(test, feature = "native-api"))]
+#[cfg(test)]
 #[test]
 fn handoff_capture_follows_admission_without_changing_authority() {
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
@@ -890,11 +868,10 @@ fn handoff_capture_follows_admission_without_changing_authority() {
         (true, 6, None, 31, "kernel_trace_sidecar_missing"),
         (true, 17, Some(30), 0, "kernel_handoff_ambiguous"),
     ] {
-        let native =
-            crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-        native.core.flows.set_recording(admitted);
+        let native = crate::observe::test_support::observation(&honk_config::Config::default());
+        native.flows.set_recording(admitted);
         let observation = ConnectionObservation::begin_in(
-            Some(&native.core),
+            Some(&native),
             if l4proto == 17 {
                 crate::observe::vocab::Network::Udp
             } else {
@@ -904,15 +881,15 @@ fn handoff_capture_follows_admission_without_changing_authority() {
             "127.0.0.1:443".parse().unwrap(),
             None,
         );
-        native.core.flows.set_recording(!admitted);
+        native.flows.set_recording(!admitted);
         let key = TuplesKey {
             l4proto,
             ..Default::default()
         };
         let result = HandoffResult::captured(&backend, &key, entry, &observation, packet_trace_id);
         assert_eq!(result.trace_id, trace_id);
-        assert!(result.packet_route.capture.is_none());
-        assert_eq!(result.packet_route.capture_gap, Some(gap));
+        assert!(result.capture.is_none());
+        assert_eq!(result.capture_gap.map(KernelRouteGap::as_str), Some(gap));
         assert_eq!(
             (
                 result.outbound,

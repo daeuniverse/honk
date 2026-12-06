@@ -53,6 +53,7 @@ impl SupervisorState {
                     );
                     requires_network.insert(subscription.id);
                     self.observations
+                        .loads
                         .write()
                         .get_mut(&subscription.id)
                         .unwrap()
@@ -61,7 +62,7 @@ impl SupervisorState {
                 }
             }
         }
-        if !self.auto_update.load(Ordering::Acquire) {
+        if !self.observations.auto_update.load(Ordering::Acquire) {
             return startup_diagnostics;
         }
 
@@ -182,7 +183,7 @@ impl SupervisorState {
             })
             .map(|node| node.id)
             .collect();
-        let mut observations = self.observations.write();
+        let mut observations = self.observations.loads.write();
         let load = &mut observations.get_mut(&subscription.id).unwrap().load;
         if nodes
             .iter()
@@ -220,7 +221,7 @@ impl SupervisorState {
         fetch: Option<super::super::route::FetchFailure>,
     ) {
         {
-            let mut observations = self.observations.write();
+            let mut observations = self.observations.loads.write();
             let load = &mut observations.get_mut(&id).unwrap().load;
             load.error = Some(error);
             load.rejection = None;

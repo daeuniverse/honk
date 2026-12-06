@@ -219,9 +219,7 @@ impl Fixture {
             self.family,
             Some(reporter),
         );
-        #[cfg(feature = "native-api")]
         let mut endpoint = endpoint;
-        #[cfg(feature = "native-api")]
         {
             endpoint.native = EndpointObservation::new(
                 lease.native_terminal(),
@@ -623,20 +621,17 @@ async fn hy2_source_sends_empty_request_but_rejects_empty_reply() {
     f.shutdown().await;
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn native_quic_source_records_current_view_and_reused_peer() {
-    use crate::control::tests::support::NativeFlowApi;
-    let api = NativeFlowApi::new().await;
+    let store = crate::observe::test_support::observation(&honk_config::Config::default())
+        .flows
+        .clone();
+    store.set_recording(true);
     for mode in MODES {
         let mut f = Fixture::new(mode, false).await;
         let network = crate::observe::vocab::Network::Udp;
         let flows = std::array::from_fn::<_, 3, _>(|index| {
-            Arc::new(
-                api.flows
-                    .begin(network, f.client(), f.target(index))
-                    .unwrap(),
-            )
+            Arc::new(store.begin(network, f.client(), f.target(index)).unwrap())
         });
         let mut pending = Vec::new();
         for (index, flow) in flows.iter().enumerate().take(2) {
@@ -685,7 +680,7 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
             let packet = f.packet().await;
             let identity = (packet.connection, packet.session, packet.mapping);
             assert_eq!(*association.get_or_insert(identity), identity);
-            let detail = api.detail(flow.id()).await;
+            let detail = store.test_detail(flow.id());
             let steps = detail["trace"]["steps"].as_array().unwrap();
             let requests: Vec<_> = steps
                 .iter()
@@ -715,7 +710,6 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
         }
         f.shutdown().await;
     }
-    api.shutdown().await;
 }
 
 mod association;

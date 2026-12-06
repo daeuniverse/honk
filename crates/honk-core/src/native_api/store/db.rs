@@ -728,7 +728,7 @@ impl DbStore {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        crate::json::encoded_len(&stored, MAX_RETAINED_BYTES).map_err(|_| StoreError::TooLarge)?;
+        crate::api::encoded_len(&stored, MAX_RETAINED_BYTES).map_err(|_| StoreError::TooLarge)?;
         Ok(stored)
     }
 }
@@ -737,7 +737,7 @@ impl DbStore {
 pub(super) fn read_active(
     data_dir: &Path,
 ) -> Result<Option<(LoadedConfig, StoredSecrets)>, StoreError> {
-    let (_directory, mut connection) = crate::state::open_read_only(data_dir)?;
+    let (_directory, mut connection) = crate::state::reader::open_read_only(data_dir)?;
     let (root, revision, secrets) = {
         let transaction = connection.transaction().map_err(sql)?;
         let Some((_, root, revision)) = active_revision(&transaction)? else {

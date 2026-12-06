@@ -550,7 +550,7 @@ impl SourceEndpoint {
         }
     }
 
-    #[cfg(all(test, feature = "native-api", feature = "rprx"))]
+    #[cfg(all(test, feature = "rprx"))]
     pub(super) fn owner_id(&self) -> u64 {
         self.owner.id
     }
@@ -1123,7 +1123,6 @@ impl UdpEndpointPool {
         }
         let stale = self.source_settlement_endpoints(owner);
         for (key, token, generation, endpoint) in stale {
-            #[cfg(feature = "native-api")]
             endpoint.finish_native_source(SourceRetirement::Neutral(no_reply));
             endpoint.finish_score(no_reply);
             self.retire_if_same(key, token, generation);
@@ -1160,13 +1159,11 @@ impl UdpEndpointPool {
         } else {
             outcome
         };
-        #[cfg(feature = "native-api")]
         let scope = error.map_or(DialFailureScope::Unattributed, |error| {
             dial_failure_scope(error)
         });
         let stale = self.source_settlement_endpoints(owner);
         for (_, _, _, endpoint) in &stale {
-            #[cfg(feature = "native-api")]
             endpoint.finish_native_source(SourceRetirement::Failure(outcome, scope));
             endpoint.finish_score(outcome);
         }

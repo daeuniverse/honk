@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::dns::cache::inspection::{CacheInspectionError, CacheUsage};
 use crate::dns::forwarder::build_dns_query;
 use crate::dns::planner::{RequestScope, UpstreamTag};
 use crate::dns::policy::PolicyId;
@@ -51,7 +52,7 @@ async fn exact_ids_follow_incarnations_not_keys_or_cache_instances() {
     assert!(service.entry_id_for_revision(&key, revision).is_none());
     assert_eq!(
         service
-            .invalidate(CacheInvalidation::Id(first))
+            .invalidate(CacheInvalidation::Id(&first))
             .await
             .unwrap()
             .deleted,
@@ -63,7 +64,7 @@ async fn exact_ids_follow_incarnations_not_keys_or_cache_instances() {
     );
     assert_eq!(
         service
-            .invalidate(CacheInvalidation::Id(replacement.clone()))
+            .invalidate(CacheInvalidation::Id(&replacement))
             .await
             .unwrap()
             .deleted,
@@ -72,7 +73,7 @@ async fn exact_ids_follow_incarnations_not_keys_or_cache_instances() {
     assert_eq!(cache.retained_bytes(), 0);
     assert_eq!(
         service
-            .invalidate(CacheInvalidation::Id(replacement.clone()))
+            .invalidate(CacheInvalidation::Id(&replacement))
             .await
             .unwrap()
             .deleted,

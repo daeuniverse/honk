@@ -401,23 +401,10 @@ mod tests {
 
     #[test]
     fn empty_native_udp_observation_setters_do_not_allocate() {
-        const CHILD: &str = "HONK_UDP_OBSERVATION_ALLOCATION_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "control::udp_endpoint::observation::tests::empty_native_udp_observation_setters_do_not_allocate",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .expect("isolated endpoint allocation test");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if crate::test_support::run_exact_in_child(
+            "HONK_UDP_OBSERVATION_ALLOCATION_CHILD",
+            "control::udp_endpoint::observation::tests::empty_native_udp_observation_setters_do_not_allocate",
+        ) {
             return;
         }
 
@@ -431,9 +418,24 @@ mod tests {
             .unwrap(),
         );
         let hold = budget.reserve(budget.limit() - budget.used()).unwrap();
+        use crate::control::connection::observation::{ConnectionObservation, PacketRouteSlot};
+        use crate::observe::{flows::kernel::KernelRouteGap, vocab::Network};
+        let detached = crate::observe::test_support::observation(&honk_config::Config::default());
+        let addr = "192.0.2.1:53".parse().unwrap();
         let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
         let native = EndpointObservation::new(None, None);
-        assert_eq!(region.change().allocations, 0);
+        let observed = ConnectionObservation::begin_in(
+            Some(&detached),
+            Network::Udp,
+            addr,
+            addr,
+            Some(&budget),
+        );
+        let failed = PacketRouteSlot::failed(std::hint::black_box(KernelRouteGap::Lost));
+        std::hint::black_box((&failed, PacketRouteSlot::ABSENT));
+        let delta = region.change();
+        assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+        assert!(!observed.is_recording());
         assert!(native.terminal().is_none());
         assert_eq!(budget.used(), budget.limit());
         drop(hold);
@@ -446,9 +448,8 @@ mod tests {
     async fn physical_udp_drop_receipts_keep_origin_and_gap_through_retirement() {
         use crate::observe::vocab::Network;
 
-        let native =
-            crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-        let store = &native.core.flows;
+        let native = crate::observe::test_support::observation(&honk_config::Config::default());
+        let store = &native.flows;
         store.set_recording(true);
         let client = "192.0.2.11:50000".parse().unwrap();
         let destination = "198.51.100.20:443".parse().unwrap();

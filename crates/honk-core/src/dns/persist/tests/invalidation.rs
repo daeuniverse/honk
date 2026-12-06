@@ -20,7 +20,7 @@ async fn targeted_deletion_orders_queued_puts_preserves_unrelated_rows_and_rejec
     service.put_exact(second.clone(), response.clone(), 300, None);
     let first_id = service.entry_id(&first).unwrap();
     let result = service
-        .invalidate(CacheInvalidation::Id(first_id))
+        .invalidate(CacheInvalidation::Id(&first_id))
         .await
         .unwrap();
     assert_eq!((result.deleted, result.persistent), (1, true));
@@ -76,7 +76,7 @@ async fn overlapping_mutations_and_cancelled_waiters_keep_publication_and_actor_
     let (first_entered, _first_release) = persister.gate_next_flush();
     let first_task = {
         let service = service.clone();
-        tokio::spawn(async move { service.invalidate(CacheInvalidation::Id(first_id)).await })
+        tokio::spawn(async move { service.invalidate(CacheInvalidation::Id(&first_id)).await })
     };
     tokio::time::timeout(Duration::from_secs(2), first_entered.notified())
         .await
@@ -84,7 +84,7 @@ async fn overlapping_mutations_and_cancelled_waiters_keep_publication_and_actor_
     let (second_entered, second_release) = persister.gate_next_flush();
     let second_task = {
         let service = service.clone();
-        tokio::spawn(async move { service.invalidate(CacheInvalidation::Id(second_id)).await })
+        tokio::spawn(async move { service.invalidate(CacheInvalidation::Id(&second_id)).await })
     };
     tokio::task::yield_now().await;
     assert!(service.entry_id(&second).is_some());

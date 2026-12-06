@@ -115,7 +115,7 @@ pub(crate) fn clash_owner_active(config: &Config) -> bool {
     let experimental = &config.experimental;
     experimental.cache_file.stores_mode()
         && cfg!(feature = "clash-api")
-        && !(cfg!(feature = "native-api") && experimental.native_api.enabled)
+        && !experimental.native_api.enabled
         && !experimental.clash_api.external_controller.is_empty()
 }
 
@@ -314,7 +314,6 @@ mod state_claim_tests {
         assert!(state_dir.join("honk.db.corrupt").exists());
     }
 
-    #[cfg(feature = "native-api")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_native_bind_failure_rolls_back_started_owners_before_returning() {
         const CHILD: &str = "HONK_NATIVE_BIND_ROLLBACK_CHILD";

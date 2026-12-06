@@ -23,6 +23,12 @@ use super::{
     types::RequestId,
 };
 
+fn normalized_check_url(value: &str) -> Option<String> {
+    honk_config::check::decode_http_check_target(value, false)
+        .ok()
+        .map(|target| crate::observe::catalog::probed_url(&target))
+}
+
 pub(super) const MAX_PATCH_OPERATIONS: usize = 32;
 
 /// Patchable group settings, their wire names, JSON pointers and source edits.
@@ -335,7 +341,7 @@ fn check_url(value: &str) -> Option<String> {
     {
         return None;
     }
-    crate::observe::catalog::normalized_check_url(value).filter(|url| {
+    normalized_check_url(value).filter(|url| {
         url.len() <= MAX_CHECK_URL_BYTES
             && !url.contains(',')
             && !(url.contains('\'') && url.contains('"'))
@@ -802,22 +808,18 @@ pub(super) async fn select(
         return Err(invalid());
     }
     let networks = body.network.into();
-    let selected = apply_selection(
+    let (revision, interrupted, source, _) = apply_selection(
         state,
-        crate::control::client::SelectionRequest::Native {
+        crate::control::client::IdentitySelection {
             group_id: group_id.to_owned(),
-            member_id: body.member_id.clone(),
+            member_id: Some(body.member_id.clone()),
             networks,
-        },
+        }
+        .into(),
         id,
     )
     .await?;
-    let source = if selected.overridden {
-        "override"
-    } else {
-        "runtime"
-    };
-    Ok(axum::Json(json!({"group_id":group_id,"member_id":body.member_id,"network":body.network,"source":source,"selection_revision":format!("{}:selection:{}",state.instance_id,selected.revision),"connections_interrupted":selected.interrupted})).into_response())
+    Ok(axum::Json(json!({"group_id":group_id,"member_id":body.member_id,"network":body.network,"source":source,"selection_revision":format!("{}:selection:{}",state.instance_id,revision),"connections_interrupted":interrupted})).into_response())
 }
 
 /// Unpin an automatic group; a Selector has no override to clear.
@@ -835,16 +837,18 @@ pub(super) async fn clear_override(
         Some(_) => return Err(super::invalid_query(id)),
     };
     state.require_running()?;
-    let cleared = apply_selection(
+    let (revision, interrupted, _, selection) = apply_selection(
         state,
-        crate::control::client::SelectionRequest::ClearOverride {
+        crate::control::client::IdentitySelection {
             group_id: group_id.to_owned(),
             networks: network.into(),
-        },
+            member_id: None,
+        }
+        .into(),
         id,
     )
     .await?;
-    Ok(axum::Json(json!({"group_id":group_id,"network":network,"selection_revision":format!("{}:selection:{}",state.instance_id,cleared.revision),"connections_interrupted":cleared.interrupted,"selection":cleared.selection})).into_response())
+    Ok(axum::Json(json!({"group_id":group_id,"network":network,"selection_revision":format!("{}:selection:{}",state.instance_id,revision),"connections_interrupted":interrupted,"selection":selection})).into_response())
 }
 
 async fn apply_selection(
@@ -898,7 +902,7 @@ mod tests {
 
     fn request(operations: Value) -> GroupPatch {
         let active = Arc::new(Config::default());
-        let catalog = Catalog::new(&active);
+        let catalog = Catalog::from(active.as_ref());
         GroupPatch {
             id: "group".into(),
             name: "G".into(),

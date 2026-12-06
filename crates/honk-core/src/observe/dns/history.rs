@@ -1,110 +1,65 @@
 //! Process-scoped client DNS history; retained wire is never a clipped RRset.
 
-use super::{Binding, DnsObserver};
+use super::Binding;
 use crate::observe::{TraceMask, flows::FlowStore};
-use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::ops::Deref;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime};
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 
-use crate::dns::outcome::{DnsOutcome, RequestRoute};
+use crate::dns::outcome::DnsOutcome;
 use crate::dns::query::IngressProfile;
 use crate::dns::response::presentation::{self, DnsQuestion};
 
-pub(crate) const MAX_RECORDS: usize = 512;
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) mod management;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) struct DnsRecorder {
     pub(super) flows: Weak<FlowStore>,
     pub(crate) instance: String,
-    pub(crate) allowed: bool,
     trace: Arc<TraceMask>,
+    row_bytes: usize,
     epoch: AtomicU64,
     inner: Mutex<Ring>,
 }
 
+/// Only an attached client history retains rows. Validation, source time, sequence and admission stay with the recorder.
+trait RetainedRows: Send + Sync {
+    fn len(&self) -> usize;
+    fn evict(&mut self) -> Option<usize>;
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        sequence: u64,
+        observed_at: SystemTime,
+        source: Option<SocketAddr>,
+        question: DnsQuestion,
+        qtype: u16,
+        query: &[u8],
+        response: &[u8],
+        ingress: IngressProfile,
+        outcome: Option<&DnsOutcome>,
+        elapsed: Duration,
+        bytes: usize,
+    );
+    #[cfg(any(test, feature = "native-api"))]
+    fn view(&mut self) -> &mut std::collections::VecDeque<management::Entry>;
+}
+
 struct Ring {
     observers: Vec<Weak<Binding>>,
-    entries: VecDeque<Entry>,
+    entries: Box<dyn RetainedRows>,
     bytes: usize,
     sequence: u64,
     limit: usize,
 }
 
-pub(crate) struct Entry {
-    pub(crate) sequence: u64,
-    pub(crate) observed_at: SystemTime,
-    pub(crate) source: Option<SocketAddr>,
-    pub(crate) question: DnsQuestion,
-    pub(crate) qtype: u16,
-    pub(crate) query: Box<[u8]>,
-    pub(crate) response: Box<[u8]>,
-    pub(crate) ingress: IngressProfile,
-    pub(crate) cached: bool,
-    pub(crate) upstream: Option<Box<str>>,
-    pub(crate) route: RequestRoute,
-    pub(crate) elapsed: Duration,
-    bytes: usize,
-}
-
 impl DnsRecorder {
-    pub(crate) fn new(instance: String, flows: Weak<FlowStore>, recording: bool) -> Self {
-        let trace = flows
-            .upgrade()
-            .map_or_else(Arc::default, |flows| Arc::clone(&flows.trace));
-        trace.set(TraceMask::DNS_HISTORY, recording);
-        Self {
-            instance,
-            allowed: recording,
-            trace,
-            flows,
-            epoch: AtomicU64::new(0),
-            inner: Mutex::new(Ring {
-                entries: VecDeque::new(),
-                observers: Vec::new(),
-                bytes: 0,
-                sequence: 0,
-                limit: MAX_RECORDS,
-            }),
-        }
-    }
-
-    pub(crate) fn view(&self) -> impl Deref<Target = VecDeque<Entry>> + '_ {
-        MutexGuard::map(self.inner.lock(), |ring| &mut ring.entries)
-    }
-
-    pub(crate) fn set_limit(&self, limit: usize) {
-        let mut ring = self.inner.lock();
-        ring.limit = limit;
-        while ring.entries.len() > limit {
-            ring.evict();
-        }
-    }
-
-    pub(crate) fn set_recording(&self, recording: bool) {
-        let mut ring = self.inner.lock();
-        if self.trace.active(TraceMask::DNS_HISTORY) == recording {
-            return;
-        }
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.trace.set(TraceMask::DNS_HISTORY, recording);
-        ring.publish(self, recording);
-        if !recording {
-            ring.entries = VecDeque::new();
-            ring.bytes = 0;
-        }
-    }
-
-    pub(crate) fn recording(&self) -> bool {
-        self.trace.active(TraceMask::DNS_HISTORY)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture(
         &self,
@@ -135,16 +90,11 @@ impl DnsRecorder {
         let upstream = outcome
             .filter(|_| !cached)
             .and_then(DnsOutcome::final_upstream);
-        let route = outcome.map(DnsOutcome::request_route);
-        let metadata = upstream.map_or(0, str::len).saturating_add(
-            route
-                .and_then(|route| route.rule.as_deref())
-                .map_or(0, str::len),
-        );
+        let metadata = upstream.map_or(0, str::len);
         if query
             .len()
             .saturating_add(response.len())
-            .saturating_add(metadata + 2048 + size_of::<Entry>())
+            .saturating_add(metadata + 2048 + self.row_bytes)
             > MAX_BYTES
         {
             return;
@@ -158,7 +108,7 @@ impl DnsRecorder {
             + question.name.capacity()
             + question.rtype.capacity()
             + question.class.capacity()
-            + size_of::<Entry>()
+            + self.row_bytes
             + 256;
         let mut ring = self.inner.lock();
         if !self.trace.active(TraceMask::DNS_HISTORY)
@@ -175,21 +125,19 @@ impl DnsRecorder {
         }
         ring.sequence = sequence;
         ring.bytes += bytes;
-        ring.entries.push_back(Entry {
+        ring.entries.push(
             sequence,
-            observed_at: SystemTime::now(),
+            SystemTime::now(),
             source,
             question,
             qtype,
-            query: query.into(),
-            response: response.into(),
+            query,
+            response,
             ingress,
-            cached,
-            upstream: upstream.map(Into::into),
-            route: route.cloned().unwrap_or_default(),
+            outcome,
             elapsed,
             bytes,
-        });
+        );
     }
 }
 
@@ -216,13 +164,19 @@ impl Ring {
     }
 
     fn evict(&mut self) {
-        if let Some(entry) = self.entries.pop_front() {
-            self.bytes -= entry.bytes;
+        if let Some(bytes) = self.entries.evict() {
+            self.bytes -= bytes;
         }
     }
 }
 
-impl DnsObserver {
+impl DnsRecorder {
+    pub(crate) fn recording(&self) -> bool {
+        self.trace.active(TraceMask::DNS_HISTORY)
+    }
+}
+
+impl crate::observe::DnsObserver {
     pub(crate) fn attach(&self, recorder: &Arc<DnsRecorder>) {
         let mut ring = recorder.inner.lock();
         let mut owner = self.0.owner.write();

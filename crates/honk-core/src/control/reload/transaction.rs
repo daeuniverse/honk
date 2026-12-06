@@ -5,9 +5,7 @@ use crate::dns::projection::{PreparedProjectionPublication, RoutingProjectionSna
 use crate::ebpf::PolicyBackend;
 #[cfg(target_os = "linux")]
 use crate::ebpf::userspace::GatewayReload;
-#[cfg(feature = "native-api")]
 use crate::mode::DatapathFlagsPublication;
-#[cfg(feature = "native-api")]
 use crate::observe::flows::kernel::KernelTraceDictionary;
 use honk_ebpf_common::DomainRouting;
 use std::{collections::BTreeMap, net::IpAddr};
@@ -134,14 +132,7 @@ impl ControlPlane {
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
         let update = DiagnosticUpdate::Replace(diagnostics);
         match self
-            .apply_resolved_runtime_config_locked(
-                new_config,
-                drain,
-                update,
-                None,
-                #[cfg(feature = "native-api")]
-                None,
-            )
+            .apply_resolved_runtime_config_locked(new_config, drain, update, None, None)
             .await
         {
             Ok(applied) => applied,
@@ -157,11 +148,10 @@ impl ControlPlane {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
         authorizations: &mut crate::subscription::SubscriptionAuthorizations,
-        #[cfg(feature = "native-api")] sources: Option<&crate::configuration::SourceUpdate>,
-        #[cfg(feature = "native-api")] expected_group_revision: Option<&str>,
+        sources: Option<&crate::configuration::SourceUpdate>,
+        expected_group_revision: Option<&str>,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
         let _reload = self.reload_lock.lock().await;
-        #[cfg(feature = "native-api")]
         if let Some(expected) = expected_group_revision
             && self
                 .configuration
@@ -196,7 +186,6 @@ impl ControlPlane {
                 declared,
             },
             Some(authorizations),
-            #[cfg(feature = "native-api")]
             sources,
         )
         .await
@@ -236,15 +225,12 @@ impl ControlPlane {
         drain: &DrainTracker,
         diagnostic_update: DiagnosticUpdate,
         authorizations: Option<&mut crate::subscription::SubscriptionAuthorizations>,
-        #[cfg(feature = "native-api")] sources: Option<&crate::configuration::SourceUpdate>,
+        sources: Option<&crate::configuration::SourceUpdate>,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        #[cfg(feature = "native-api")]
         let native = self.native.clone();
-        #[cfg(feature = "native-api")]
         let _reloading = native
             .as_deref()
             .map(crate::observe::Observation::begin_reload);
-        #[cfg(feature = "native-api")]
         let replaces_sources = matches!(
             &diagnostic_update,
             DiagnosticUpdate::Replace(_) | DiagnosticUpdate::Rebase { .. }
@@ -279,7 +265,7 @@ impl ControlPlane {
                 .iter()
                 .any(|interface| interface.role == honk_config::datapath::InterfaceRole::L3Lan)
         });
-        #[cfg(all(not(target_os = "linux"), feature = "native-api"))]
+        #[cfg(not(target_os = "linux"))]
         let gateway_auxiliary = false;
         #[cfg(target_os = "linux")]
         let gateway_dns_enabled = gateway_auxiliary
@@ -338,7 +324,6 @@ impl ControlPlane {
         let admitted_udp_check_dns = admitted_udp_check_dns.as_deref();
         let udp_recovery_unchanged =
             admitted_udp_check_dns == new_config.global.udp_check_dns.as_deref();
-        #[cfg(feature = "native-api")]
         let prepared_sources = sources.and_then(|sources| {
             self.configuration
                 .as_ref()
@@ -414,14 +399,12 @@ impl ControlPlane {
                 .needs_udp_publication(&capable);
             prewritten_manager = Some(manager);
         }
-        #[cfg(feature = "native-api")]
         let prepared_catalog = self
             .native
             .as_ref()
             .map(|native| native.catalog.prepare(&new_config));
         let current_dns_forwarder = self.dns_controller.forwarder();
         let current_dns_router = current_dns_forwarder.routing_snapshot();
-        #[cfg(feature = "native-api")]
         let supplied_geo_sources = sources.and_then(|sources| sources.geo_sources.as_ref());
         if config_unchanged
             && udp_recovery_unchanged
@@ -429,11 +412,9 @@ impl ControlPlane {
             && !uncommitted_composition
             && self.is_datapath_healthy()
         {
-            let traffic_geo = current_router.geo_requirements();
-            let dns_geo = current_dns_router.geo_requirements_snapshot();
-            #[cfg(feature = "native-api")]
+            let traffic_geo = &current_router.geo().requirements;
+            let dns_geo = &current_dns_router.geo().requirements;
             let probed_geo_sources;
-            #[cfg(feature = "native-api")]
             let geo_probe = match supplied_geo_sources {
                 Some(sources) => sources,
                 None => {
@@ -442,11 +423,6 @@ impl ControlPlane {
                     &probed_geo_sources
                 }
             };
-            #[cfg(not(feature = "native-api"))]
-            let probed_geo_sources =
-                crate::routing::GeoSourceSet::probe_union(traffic_geo, dns_geo);
-            #[cfg(not(feature = "native-api"))]
-            let geo_probe = &probed_geo_sources;
             let traffic_geo_fingerprint = geo_probe.fingerprint_for(traffic_geo);
             let dns_geo_fingerprint = geo_probe.fingerprint_for(dns_geo);
             let hosts_fingerprint =
@@ -460,14 +436,13 @@ impl ControlPlane {
                 };
             let mut config = self.config.write().await;
             if Arc::ptr_eq(&config, &current_config)
-                && current_router.geo_fingerprint() == traffic_geo_fingerprint
-                && current_dns_router.geo_fingerprint() == dns_geo_fingerprint
+                && current_router.geo().fingerprint == traffic_geo_fingerprint
+                && current_dns_router.geo().fingerprint == dns_geo_fingerprint
                 && current_dns_forwarder.policy_id().is_some_and(|policy| {
                     policy.matches_artifacts(&hosts_fingerprint, &dns_geo_fingerprint)
                 })
                 && !self.active_routing_plan.read().rebind_requires_commit()
             {
-                #[cfg(feature = "native-api")]
                 if let Some(prepared) = &prepared_sources
                     && self
                         .configuration
@@ -477,15 +452,9 @@ impl ControlPlane {
                     return Ok(ReloadOutcome::Rejected);
                 }
                 let generation = self.diagnostics.read().generation;
-                #[cfg(feature = "native-api")]
                 let reset = self.datapath_flags.get().filter(|_| replaces_sources);
-                #[cfg(feature = "native-api")]
                 let needs_datapath = reset.is_some() || gateway_auxiliary;
-                #[cfg(all(not(feature = "native-api"), target_os = "linux"))]
-                let needs_datapath = gateway_auxiliary;
-                #[cfg(any(feature = "native-api", target_os = "linux"))]
                 if needs_datapath {
-                    #[cfg(feature = "native-api")]
                     let mut mode = match reset {
                         Some(flags) => Some(flags.publication().await),
                         None => None,
@@ -499,7 +468,6 @@ impl ControlPlane {
                         gateway_auxiliary.then(|| {
                             (self.active_routing_plan.read().plan.fingerprint, generation)
                         }),
-                        #[cfg(feature = "native-api")]
                         mode.as_mut(),
                     );
                     if let Err(error) = verified {
@@ -516,14 +484,12 @@ impl ControlPlane {
                 }
                 if !matches!(&diagnostic_update, DiagnosticUpdate::Preserve) {
                     self.diagnostics.write().buckets.apply(diagnostic_update);
-                    #[cfg(feature = "native-api")]
                     if let Some(native) = &self.native {
                         native
                             .catalog
                             .install_prepared(prepared_catalog.expect("native candidate catalog"));
                     }
                 }
-                #[cfg(feature = "native-api")]
                 if let Some(configuration) = &self.configuration {
                     if let Some(prepared) = prepared_sources {
                         configuration.accept(prepared, generation);
@@ -531,7 +497,6 @@ impl ControlPlane {
                         configuration.invalidate();
                     }
                 }
-                #[cfg(feature = "native-api")]
                 if let Some(owner) = &self.native_owner
                     && replaces_sources
                 {
@@ -613,9 +578,7 @@ impl ControlPlane {
 
         let traffic_geo = crate::routing::GeoRequirements::for_traffic(&new_config.routing.rules);
         let dns_geo = crate::dns::routing::DnsRouter::geo_requirements(&new_config.dns);
-        #[cfg(feature = "native-api")]
         let loaded_geo_sources;
-        #[cfg(feature = "native-api")]
         let geo_sources = match supplied_geo_sources {
             Some(sources) => sources,
             None => {
@@ -624,10 +587,6 @@ impl ControlPlane {
                 &loaded_geo_sources
             }
         };
-        #[cfg(not(feature = "native-api"))]
-        let geo_requirements = traffic_geo.union(&dns_geo);
-        #[cfg(not(feature = "native-api"))]
-        let geo_sources = &crate::routing::GeoSourceSet::load(&geo_requirements);
         let traffic_geo_fingerprint = geo_sources.fingerprint_for(&traffic_geo);
         let dns_geo_fingerprint = geo_sources.fingerprint_for(&dns_geo);
         let Some((hosts_sources, candidate_dns_policy)) =
@@ -639,7 +598,7 @@ impl ControlPlane {
         let old_has_direct_marks = current_router.has_direct_marks();
         let reuse_routing_state = group_slots_reusable
             && routing_state_reusable(&current_config, &new_config)
-            && current_router.geo_fingerprint() == traffic_geo_fingerprint;
+            && current_router.geo().fingerprint == traffic_geo_fingerprint;
         // Build the candidate completely before mutating live state. Network lists
         // the live traffic router already holds keep its matchers, even when only
         // the DNS router rebuilds.
@@ -753,10 +712,9 @@ impl ControlPlane {
                 .get()
                 .saturating_add(1),
         );
-        #[cfg(feature = "native-api")]
         let prepared_dictionary = self.native.as_ref().and_then(|native| {
             crate::observe::flows::kernel::KernelTraceDictionary::prepare(
-                &native.instance_id,
+                native.instance_id(),
                 generation.get(),
                 &new_router,
                 &new_config,
@@ -779,7 +737,6 @@ impl ControlPlane {
                 outbound_runtime: Some(Arc::clone(&new_runtime_registry)),
                 transport: new_upstream_pool,
             });
-        #[cfg(feature = "native-api")]
         if let Some(identity) = &prepared_catalog {
             new_runtime.bind_flow_catalog(Arc::clone(identity));
         }
@@ -868,14 +825,12 @@ impl ControlPlane {
             .await;
             return Ok(completion.finish(ReloadOutcome::Rejected));
         }
-        #[cfg(feature = "native-api")]
         let mut mode_reset_failed = false;
         let old_registry_result = {
             #[cfg(all(test, feature = "clash-api"))]
             let _after_unlock = self.clash_publication_pause.lock().take();
             let mut router_guard = self.router.write().await;
             let mut config_guard = self.config.write().await;
-            #[cfg(feature = "native-api")]
             let mut mode_publication = if replaces_sources {
                 Some(datapath_flags.publication().await)
             } else {
@@ -888,7 +843,6 @@ impl ControlPlane {
             let mut plan_guard = self.active_routing_plan.write();
             let mut runtime_guard = self.runtime_registry.write();
             'publication: {
-                #[cfg(feature = "native-api")]
                 if let Some(prepared) = &prepared_sources
                     && self
                         .configuration
@@ -928,7 +882,6 @@ impl ControlPlane {
                     }
                     Err(RoutingPublicationRejection::Rejected) => break 'publication Err(()),
                 };
-                #[cfg(feature = "native-api")]
                 if let Some(mode) = &mut mode_publication
                     && let Err(error) = datapath.reset_mode(mode)
                 {
@@ -969,7 +922,6 @@ impl ControlPlane {
                     &self.connection_tracker,
                     &self.diagnostics,
                     generation.get(),
-                    #[cfg(feature = "native-api")]
                     self.native.as_ref(),
                 );
                 install_selector_warm_callback(
@@ -1002,9 +954,10 @@ impl ControlPlane {
                 }
                 publication.commit();
                 *router_guard = new_router;
-                #[cfg(feature = "native-api")]
-                self.connection_tracker
-                    .reset_rule_traffic(generation.get(), route_count + 1);
+                if self.native.is_some() {
+                    self.connection_tracker
+                        .reset_rule_traffic(generation.get(), route_count + 1);
+                }
                 crate::ebpf::record_pname_routing(
                     &router_guard,
                     datapath.backend,
@@ -1024,10 +977,8 @@ impl ControlPlane {
                 }
                 {
                     let mut active_diagnostics = self.diagnostics.write();
-                    #[cfg(feature = "native-api")]
                     let previous_generation = active_diagnostics.generation;
                     active_diagnostics.generation = generation.get();
-                    #[cfg(feature = "native-api")]
                     if let Some(configuration) = &self.configuration {
                         if let Some(prepared) = prepared_sources {
                             configuration.accept(prepared, generation.get());
@@ -1036,7 +987,6 @@ impl ControlPlane {
                         }
                     }
                     active_diagnostics.buckets.apply(diagnostic_update);
-                    #[cfg(feature = "native-api")]
                     if let Some(native) = &self.native {
                         self.alive_set.invalidate_group_health_observations();
                         if replaces_sources && let Some(owner) = &self.native_owner {
@@ -1065,7 +1015,6 @@ impl ControlPlane {
                     projection_publication,
                     projection_snapshot,
                     published_projection,
-                    #[cfg(feature = "native-api")]
                     prepared_dictionary,
                     #[cfg(target_os = "linux")]
                     gateway_dns_enabled,
@@ -1109,7 +1058,6 @@ impl ControlPlane {
             .await;
         self.start_selector_warm_coordinator(new_runtime_registry)
             .await;
-        #[cfg(feature = "native-api")]
         if mode_reset_failed {
             self.settle_committed_datapath(
                 CommittedDatapath::Degrade,
@@ -1421,10 +1369,9 @@ impl DatapathReloadTx<'_> {
         projection: PreparedProjectionPublication<'_>,
         snapshot: Arc<RoutingProjectionSnapshot>,
         published: Option<BTreeMap<IpAddr, DomainRouting>>,
-        #[cfg(feature = "native-api")] dictionary: Option<KernelTraceDictionary>,
+        dictionary: Option<KernelTraceDictionary>,
         #[cfg(target_os = "linux")] gateway_dns_enabled: bool,
     ) {
-        #[cfg(feature = "native-api")]
         if published.is_some()
             && let Some(dictionary) = dictionary
         {
@@ -1441,25 +1388,22 @@ impl DatapathReloadTx<'_> {
         }
     }
 
-    #[cfg(any(target_os = "linux", feature = "native-api"))]
     fn verify_unchanged(
         &mut self,
         #[cfg(target_os = "linux")] auxiliary: Option<([u8; 32], u64)>,
-        #[cfg(feature = "native-api")] mode: Option<&mut DatapathFlagsPublication<'_>>,
+        mode: Option<&mut DatapathFlagsPublication<'_>>,
     ) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some((fingerprint, generation)) = auxiliary {
             self.require_gateway_auxiliary()?
                 .verify_gateway_auxiliary(fingerprint, generation)?;
         }
-        #[cfg(feature = "native-api")]
         if let Some(mode) = mode {
             self.reset_mode(mode)?;
         }
         Ok(())
     }
 
-    #[cfg(feature = "native-api")]
     fn reset_mode(&mut self, mode: &mut DatapathFlagsPublication<'_>) -> anyhow::Result<()> {
         mode.reset_for_activation(self.backend)
     }
