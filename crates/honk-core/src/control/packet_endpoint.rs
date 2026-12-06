@@ -155,7 +155,7 @@ struct Datagram {
     routing: Option<EndpointAdmission>,
     source_work: SourceWork,
     #[cfg(target_os = "linux")]
-    query: super::netstack::GatewayDnsQuery,
+    query: Option<super::netstack::GatewayDnsQuery>,
     auxiliary: Option<AuxiliaryWork>,
 }
 

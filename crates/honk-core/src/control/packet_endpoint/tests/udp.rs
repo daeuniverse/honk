@@ -185,6 +185,60 @@ async fn reply(scope: &PacketScope, source: SocketAddr, destination: SocketAddr,
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
+    use crate::control::netstack::{capture_realm, capture_scope_with_output};
+    let budget = MemoryBudget::new(64 << 20);
+    let (tun, tun_owner) = capture_scope_with_output(
+        1280,
+        2,
+        2,
+        u16::MAX as usize,
+        honk_netstack::TxCaps::NONE,
+        &budget,
+    )
+    .unwrap();
+    let (realm, mut owners) = capture_realm(1280, 2, 2, 1, 2, &budget).unwrap();
+    let physical = realm.owner(0).unwrap().clone();
+    let (plane, _health) = local_plane().await;
+    let (endpoints, owner) = PacketEndpoints::new(
+        plane,
+        vec![
+            (tun.clone(), tun_owner),
+            (physical.clone(), owners.pop().unwrap()),
+        ],
+        2,
+    )
+    .await
+    .unwrap();
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let dns = "198.51.100.53:53".parse().unwrap();
+    let other = "198.51.100.54:53".parse().unwrap();
+    let query = dns_query_payload();
+    let body = FundedDatagram::copy_from(&query, &budget).unwrap();
+    // Only the DNS index would need new credit: the datagram already owns its bytes.
+    let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
+    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_| Some(body));
+    assert!(
+        matches!(admitted, Ok((false, true))),
+        "standalone TUN DNS admission required gateway hold credit: {admitted:?}"
+    );
+    assert!(!endpoints.retains_gateway_flow(tun.scope(), client, dns, wire::PROTO_UDP));
+    drop(pressure);
+    endpoints
+        .queue_datagram(&physical, client, dns, 0, None, None, None, |b| {
+            FundedDatagram::copy_from(&query, b)
+        })
+        .unwrap();
+    assert!(endpoints.retains_gateway_flow(physical.scope(), client, dns, wire::PROTO_UDP));
+    assert!(!endpoints.retains_gateway_flow(physical.scope(), client, other, wire::PROTO_UDP));
+    endpoints.shutdown().await.unwrap();
+    owner.run().await.unwrap();
+    drop((endpoints, realm, tun, physical));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
     use std::future::poll_fn;
@@ -891,6 +945,13 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
         endpoints.receive(id, &query, Instant::now()).unwrap();
         upstream.recv_from(&mut [0; 512]).await.unwrap();
         assert!(endpoints.retains_source(id, source.ip()));
+        assert!(endpoints.retains_gateway_flow(id, source, destination, wire::PROTO_UDP));
+        assert!(!endpoints.retains_gateway_flow(
+            id,
+            source,
+            "198.51.100.54:53".parse().unwrap(),
+            wire::PROTO_UDP
+        ));
 
         projection.set_aux_binding(id, false).unwrap();
         tokio::time::timeout(Duration::from_secs(1), endpoints.pause_auxiliary(driver))
@@ -898,6 +959,7 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
             .expect("the old DNS application must exit before the unanswered exchange times out")
             .unwrap();
         assert!(!endpoints.retains_source(id, source.ip()));
+        assert!(!endpoints.retains_gateway_flow(id, source, destination, wire::PROTO_UDP));
 
         endpoints.close();
         let (_, result) = std::future::poll_fn(|cx| {

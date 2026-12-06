@@ -350,6 +350,8 @@ impl<'a> SourceReplyPipeline<'a> {
 
     pub(super) async fn wait_and_collect(&mut self) -> bool {
         let retired = self.owner.retire_notify.notified();
+        tokio::pin!(retired);
+        retired.as_mut().enable();
         if self.owner.is_ready() {
             tokio::select! {
                 biased;

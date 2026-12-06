@@ -1799,7 +1799,7 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 | `transportTxWouldBlock` | 保留的兼容字段；发送路径不再经过中间队列 |
 | `transportTxDrops` | 代理传输报告拥塞或超时后主动丢弃的报文数 |
 | `transportRxDrops` | 保留的兼容字段；驱动直接从传输层接收 |
-| `sessionRxDrops` | TUIC/Hysteria2 的 256 包 session 队列已满的次数 |
+| `sessionRxDrops` | 因 TUIC/Hysteria2 会话接收队列已满而丢弃的数据报数 |
 | `sendTimeouts` | 启用指标的连接上，仍计入当前 no-ACK 等待、但发送期限已到的 UDP 发送次数 |
 | `pathStalls` | 路径监视器在完整 no-ACK 宽限期后退役的共享 QUIC 连接数 |
 

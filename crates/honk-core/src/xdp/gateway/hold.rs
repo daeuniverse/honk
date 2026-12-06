@@ -69,6 +69,7 @@ impl HoldCollector {
     ) -> io::Result<usize> {
         let delta = failures.map(|n| n.saturating_sub(std::mem::replace(&mut self.failures, n)));
         if delta.is_some_and(|n| n != 0) {
+            self.live = None;
             self.quiet = Some(0);
         }
         let limit = if self.quiet.is_some() {
@@ -143,6 +144,9 @@ mod tests {
         for _ in 0..3 {
             tick(Some(1), None, 16_384);
         }
+        tick(Some(1), Some(100), 16_384);
+        tick(Some(1), None, 16_384);
+        tick(Some(1), None, 16_384);
         tick(Some(1), None, 2048);
         tick(Some(2), None, 16_384);
     }

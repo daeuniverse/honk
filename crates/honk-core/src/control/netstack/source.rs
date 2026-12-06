@@ -479,8 +479,13 @@ impl PacketScope {
         &self,
         client: SocketAddr,
         destination: SocketAddr,
-    ) -> io::Result<GatewayDnsQuery> {
+    ) -> io::Result<Option<GatewayDnsQuery>> {
         let mut inner = self.0.inner.lock();
+        // Only physical XDP owns a peer table (moved out of Inner for a local worker).
+        // Gateway Host and L3 LAN use auxiliary scopes; standalone TUN HostFacts does not.
+        if !self.is_auxiliary() && !self.is_local() && inner.peers.is_empty() {
+            return Ok(None);
+        }
         let sources = &mut inner.source_work;
         let key = Some((client, destination.ip()));
         let slots = &mut sources.dns_queries;
@@ -508,7 +513,7 @@ impl PacketScope {
         } else {
             slots[index] = key;
         }
-        Ok(GatewayDnsQuery(self.clone(), index))
+        Ok(Some(GatewayDnsQuery(self.clone(), index)))
     }
 
     #[cfg(target_os = "linux")]

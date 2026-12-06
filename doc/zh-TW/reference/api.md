@@ -1775,7 +1775,7 @@ honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使
 | `transportTxWouldBlock` | 保留的相容欄位；傳送路徑不再經過中間佇列 |
 | `transportTxDrops` | 代理傳輸回報壅塞或逾時後主動丟棄的封包數 |
 | `transportRxDrops` | 保留的相容欄位；驅動程式直接從傳輸層接收 |
-| `sessionRxDrops` | TUIC/Hysteria2 的 256 包 session 佇列已滿的次數 |
+| `sessionRxDrops` | 因 TUIC/Hysteria2 會話接收佇列已滿而丟棄的資料報數 |
 | `sendTimeouts` | 啟用指標的連線上，仍計入目前 no-ACK 等待、但傳送期限已到的 UDP 傳送次數 |
 | `pathStalls` | 路徑監視器在完整 no-ACK 寬限期後退役的共享 QUIC 連線數 |
 

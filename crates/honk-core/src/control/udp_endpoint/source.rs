@@ -832,8 +832,10 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
     let native = owner.transport.native_datagrams();
     let mut slots = receive::ReceiveSlots::new();
 
+    let retired = owner.retire_notify.notified();
+    tokio::pin!(retired);
+    retired.as_mut().enable();
     loop {
-        let retired = owner.retire_notify.notified();
         let receive_started = owner.receive_notify.notified();
         if !owner.is_ready() {
             return;
@@ -843,7 +845,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         }
         tokio::select! {
             biased;
-            _ = retired => return,
+            _ = retired.as_mut() => return,
             _ = receive_started => {}
         }
     }
@@ -851,11 +853,6 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
     let mut pipe = reply::SourceReplyPipeline::new(owner);
     let reply_idle_timeout = tokio::time::sleep_until(pipe.last_reply + REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
-    // Created before the first readiness check and kept across packets: a retirement
-    // that publishes `ready = false` and then notifies is seen by the flag or the
-    // future, without re-registering a waiter for every reply.
-    let retired = owner.retire_notify.notified();
-    tokio::pin!(retired);
     loop {
         if !owner.is_ready() {
             return;
@@ -1120,7 +1117,7 @@ impl UdpEndpointPool {
             .collect()
     }
 
-    fn retire_source_neutral(&self, owner: &SourceOwner, no_reply: ScoreOutcome) {
+    pub(super) fn retire_source_neutral(&self, owner: &SourceOwner, no_reply: ScoreOutcome) {
         if !owner.start_retiring(SourceRetirement::Neutral(no_reply)) {
             return;
         }

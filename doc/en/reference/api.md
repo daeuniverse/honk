@@ -1918,7 +1918,7 @@ honk never shrinks a learned window because application demand is low. It never 
 | `transportTxWouldBlock` | Retained compatibility field; there is no intermediate transmit queue |
 | `transportTxDrops` | Datagrams intentionally discarded after the proxied transport reports congestion or timeout |
 | `transportRxDrops` | Retained compatibility field; the driver receives directly from the transport |
-| `sessionRxDrops` | Full 256-packet TUIC or Hysteria2 session queues |
+| `sessionRxDrops` | Datagrams dropped because a TUIC or Hysteria2 session receive queue was full |
 | `sendTimeouts` | UDP sends on a metrics-enabled connection whose deadline expired while still admitted into that connection's current no-ACK wait |
 | `pathStalls` | Shared QUIC connections retired by the path watchdog after a full no-ACK grace |
 

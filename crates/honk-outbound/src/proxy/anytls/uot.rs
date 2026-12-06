@@ -182,9 +182,8 @@ const UOT_MAX_BUFFERED_BYTES: usize =
 // UoT packet makes the reference server close the logical stream.
 const UOT_MAX_PACKET_SIZE: usize = 16 * 1024;
 
-/// Per-stream UoT demux queue depth. At ~1.2KB per datagram, 4096 entries
-/// absorb a ~40ms burst at 100k pps while the reply handler drains. A full
-/// queue retires only this sid; arbitrary chunks cannot be dropped safely.
+/// Each sid queues up to 4096 AnyTLS PSH frames, subject to the pool's shared 12 MiB UoT byte budget.
+/// A full queue retires only that sid: dropping an arbitrary chunk would corrupt the byte stream.
 pub(super) const UOT_DRAIN_QUEUE_CAP: usize = 4096;
 
 impl Drop for AnyTlsUotTransport {

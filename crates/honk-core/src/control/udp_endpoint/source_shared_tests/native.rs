@@ -562,6 +562,23 @@ mod physical {
         ) else {
             panic!("expected vacant packet view")
         };
+        let reporter = f
+            .score
+            .feedback_for_node(
+                f.node.id,
+                ScoreSelectionContext {
+                    network: SelectionNetwork::Udp,
+                    probe_domain: ProbeDomain::DataUdp,
+                    target_family: Some(f.family),
+                    health_family: f.family,
+                    target: Some(target.into()),
+                },
+            )
+            .map(|feedback| {
+                let reporter = feedback.start();
+                reporter.setup_succeeded();
+                reporter
+            });
         let endpoint = Arc::new(UdpEndpoint::new_source_scored(
             attachment,
             target,
@@ -576,12 +593,14 @@ mod physical {
                 .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
             f.node.id,
             f.family,
-            None,
+            reporter,
         ));
         assert!(lease.bind_selected(f.node.id, None));
         assert!(lease.commit_ready(endpoint.clone()));
         drop(lease);
-        endpoint.send_packet(b"prime", true).await.unwrap();
+        let prime = b"prime";
+        endpoint.send_packet(prime, true).await.unwrap();
+        endpoint.with_score(|r| r.tx(prime.len() as u64));
         endpoint
     }
 
@@ -734,46 +753,92 @@ mod physical {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retirement_between_output_publication_and_receipt_keeps_the_delivery() {
-        let mut w = PhysicalWire::new(16).await;
-        w.send(2);
-        w.queued(2).await;
-        w.scope.with_udp_replies(2, |batch| {
-            assert!(
-                batch
-                    .emit(&mut w.driver, None, |_, _| unreachable!("CPU output"))
-                    .unwrap()
-            );
-            let mut cx = Context::from_waker(Waker::noop());
-            let mut frames = [None];
-            assert_eq!(
-                w.driver
-                    .poll_outputs_class(&mut cx, TxClass::Bulk, &mut frames),
-                Poll::Ready(Some(1))
-            );
-            let frame = frames[0].take().unwrap();
-            assert_eq!(&frame.packet()[28..], &[0]);
-            assert!(w.driver.complete_local(&mut frame.into_owner()));
-            // The funded packet was consumed; the batch has not dropped and posted its receipts.
-            w.f.pool.retire_scope_sources(w.scope.scope());
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(w.f.wait_until(
-                    "source receiver dropped inside the publication window",
-                    || w.f.pool.sources.is_empty(),
-                ))
+        for retire_first in [false, true] {
+            let mut w = PhysicalWire::new(16).await;
+            // Three distinct business reporters leave the primary flow one real RX short of qualification.
+            for index in 1..=3 {
+                let target = w.f.target(index);
+                let sibling = w.sibling(target).await;
+                w.send_at(target, 1);
+                w.queued(1).await;
+                service(&mut w.driver, &[0]);
+                w.f.wait_until("sibling response evidence", || {
+                    sibling.has_reply()
+                        && w.f.score.score_cache_snapshot().comparison_cells == index
+                })
+                .await;
+            }
+            let score = || {
+                (
+                    w.f.score.score_cache_snapshot().comparison_cells,
+                    w.f.score
+                        .score_verification_for_network("score", SelectionNetwork::Udp)
+                        .unwrap()
+                        .1
+                        .state,
+                )
+            };
+            let before = (3, ScoreVerificationState::Provisional);
+            let delivered = (4, ScoreVerificationState::ObservedUsable);
+            assert_eq!(score(), before);
+            let source = w.f.pool.sources.iter().next().unwrap().value().clone();
+            w.send(2);
+            w.queued(2).await;
+            w.scope.with_udp_replies(2, |batch| {
+                assert!(
+                    batch
+                        .emit(&mut w.driver, None, |_, _| unreachable!("CPU output"))
+                        .unwrap()
+                );
+                let mut cx = Context::from_waker(Waker::noop());
+                let mut frames = [None];
+                assert_eq!(
+                    w.driver
+                        .poll_outputs_class(&mut cx, TxClass::Bulk, &mut frames),
+                    Poll::Ready(Some(1))
+                );
+                let frame = frames[0].take().unwrap();
+                assert_eq!(&frame.packet()[28..], &[0]);
+                assert!(w.driver.complete_local(&mut frame.into_owner()));
+                // The funded packet was consumed; the batch has not dropped and posted its receipts.
+                if retire_first {
+                    w.f.pool
+                        .retire_source_neutral(&source, ScoreOutcome::Cancelled);
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(w.f.wait_until(
+                            "source receiver dropped inside the publication window",
+                            || w.f.pool.sources.is_empty(),
+                        ))
+                    });
+                    assert_eq!(score(), before);
+                }
             });
-        });
-        let accounting = (
-            w.endpoint.download.load(Ordering::Acquire),
-            w.endpoint.reply_epoch.load(Ordering::Acquire),
-            w.endpoint.has_reply(),
-        );
-        assert_eq!(w.scope.reply_queue_usage(), (0, 256, 0));
-        w.finish().await;
-        assert_eq!(
-            accounting,
-            (1, 1, true),
-            "retirement lost a consumed physical output before receipt registration"
-        );
+            if !retire_first {
+                w.f.wait_until(
+                    "published first response and positive Score RX before finish",
+                    || score() == delivered,
+                )
+                .await;
+                w.f.pool
+                    .retire_source_neutral(&source, ScoreOutcome::Cancelled);
+                w.f.wait_until("settled source receiver", || w.f.pool.sources.is_empty())
+                    .await;
+            }
+            assert_eq!(score(), if retire_first { before } else { delivered });
+            drop(source);
+            let accounting = (
+                w.endpoint.download.load(Ordering::Acquire),
+                w.endpoint.reply_epoch.load(Ordering::Acquire),
+                w.endpoint.has_reply(),
+            );
+            assert_eq!(w.scope.reply_queue_usage(), (0, 256, 0));
+            w.finish().await;
+            assert_eq!(
+                accounting,
+                (1, 1, true),
+                "retirement lost a consumed physical output before receipt registration"
+            );
+        }
     }
 
     #[tokio::test]
