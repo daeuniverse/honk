@@ -510,36 +510,34 @@ impl AliveDialerSet {
         latency: Duration,
     ) -> ProbeChange {
         let idx = alive_index(domain, ipver);
-        let revived = self.with_state(node_id, idx, |e| {
-            let was = e.alive;
-            if was {
+        let (revived, alive, progress) = self.with_state(node_id, idx, |e| {
+            if e.alive {
                 e.reset_on_success();
-                false
+                (false, true, None)
             } else {
                 e.consecutive_successes += 1;
-                e.consecutive_failures = 0;
-                e.traffic_failures = 0;
-                e.cooldown_until = Instant::now();
                 if e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
-                    e.alive = true;
-                    e.route_down_at = 0;
-                    e.stopped = false;
-                    e.consecutive_successes = 0;
-                    true
+                    e.reset_on_success();
+                    (true, true, None)
                 } else {
-                    tracing::debug!(
-                        "Node '{}' recovery progress: {}/{} consecutive successes (domain={:?}, ipver={:?})",
-                        node_id,
-                        e.consecutive_successes,
-                        RECOVERY_SUCCESSES_NEEDED,
-                        domain,
-                        ipver,
-                    );
-                    false
+                    e.consecutive_failures = 0;
+                    e.traffic_failures = 0;
+                    e.cooldown_until = Instant::now();
+                    (false, false, Some(e.consecutive_successes))
                 }
             }
         });
-        if revived || self.read_state(node_id, idx).alive {
+        if let Some(successes) = progress {
+            tracing::debug!(
+                "Node '{}' recovery progress: {}/{} consecutive successes (domain={:?}, ipver={:?})",
+                node_id,
+                successes,
+                RECOVERY_SUCCESSES_NEEDED,
+                domain,
+                ipver,
+            );
+        }
+        if alive {
             self.get_or_create_collection(node_id, idx)
                 .mark_available(latency);
         }
