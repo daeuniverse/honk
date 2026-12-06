@@ -489,6 +489,7 @@ fn test_mac_and_process_name_combined() {
 #[test]
 fn test_normalize_mac() {
     let expected = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    assert_eq!(format_mac(expected), "aa:bb:cc:dd:ee:ff");
     for input in [
         "aa:bb:cc:dd:ee:ff",
         "AA:BB:CC:DD:EE:FF",
@@ -499,11 +500,6 @@ fn test_normalize_mac() {
         "AABBCCDDEEFF",
     ] {
         assert_eq!(normalize_mac_bytes(input), Some(expected), "{input}");
-        assert_eq!(
-            normalize_mac(input).as_deref(),
-            Some("aa:bb:cc:dd:ee:ff"),
-            "{input}"
-        );
     }
     for invalid in [
         "",
@@ -522,7 +518,6 @@ fn test_normalize_mac() {
         "aa.bb.cc.dd.ee.ff",
     ] {
         assert_eq!(normalize_mac_bytes(invalid), None, "{invalid}");
-        assert_eq!(normalize_mac(invalid), None, "{invalid}");
     }
 }
 

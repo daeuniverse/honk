@@ -818,11 +818,6 @@ pub(crate) fn normalize_mac_bytes(s: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
-/// Normalize MAC to canonical `aa:bb:cc:dd:ee:ff` form.
-pub(crate) fn normalize_mac(s: &str) -> Option<String> {
-    normalize_mac_bytes(s).map(format_mac)
-}
-
 fn parse_ip_version(s: &str) -> Option<u8> {
     match s.trim().to_lowercase().as_str() {
         "4" | "ipv4" => Some(4),

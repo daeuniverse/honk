@@ -78,16 +78,12 @@ async fn tcp_close_claims_share_guard_retirement() -> anyhow::Result<()> {
         let tracker = &fixture.handle.connection_tracker;
         let connection = tracker.snapshot().pop().unwrap();
         let backend = fixture.handle.ebpf.write().await;
-        let selected = tracker
-            .snapshot_close(Some("tcp"), None, None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
-        let disappeared = tracker
-            .snapshot_close(Some("tcp"), None, None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let tcp = crate::connection_tracker::ConnectionFilter {
+            network: Some("tcp"),
+            ..Default::default()
+        };
+        let selected = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
+        let disappeared = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
         let completion = tracker.start_close(selected);
         let mut duplicate = Box::pin(tracker.close_id(&connection.id));
         assert!(futures::poll!(&mut duplicate).is_pending());
@@ -204,20 +200,14 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
                 .iter()
                 .any(|step| step["data"]["milestone"] == "terminal")
         );
-        let selected = tracker
-            .snapshot_close(Some("tcp"), None, None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let tcp = crate::connection_tracker::ConnectionFilter {
+            network: Some("tcp"),
+            ..Default::default()
+        };
+        let selected = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
         let completion = tracker.start_close(selected);
         let mut duplicate = Box::pin(
-            tracker.close_selected(
-                tracker
-                    .snapshot_close(Some("tcp"), None, None, 1000)
-                    .unwrap()
-                    .pop()
-                    .unwrap(),
-            ),
+            tracker.close_selected(tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap()),
         );
         assert!(futures::poll!(&mut duplicate).is_pending());
         fixture.task.abort();

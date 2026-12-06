@@ -121,22 +121,22 @@ async fn connections_filter_by_source_mac_across_address_families() {
     let app = TestApp::new(|_| {}).await;
     let tracker = app.control.connection_tracker();
     let now = Instant::now();
-    let with_mac = |row: ConnectionEntry, mac: &str| ConnectionEntry {
-        src_mac: Some(mac.into()),
+    let with_mac = |row: ConnectionEntry, mac: [u8; 6]| ConnectionEntry {
+        src_mac: Some(mac),
         ..row
     };
     for row in [
         with_mac(
             entry("v4", "tcp", "192.0.2.1:4000", now),
-            "aa:bb:cc:dd:ee:ff",
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
         ),
         with_mac(
             entry("v6", "udp", "[2001:db8::1]:4001", now),
-            "aa:bb:cc:dd:ee:ff",
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
         ),
         with_mac(
             entry("other", "tcp", "192.0.2.1:4002", now),
-            "00:11:22:33:44:55",
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
         ),
         entry("local", "tcp", "192.0.2.1:4003", now),
     ] {

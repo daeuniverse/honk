@@ -1,5 +1,7 @@
 use super::*;
-use crate::connection_tracker::{CloseOutcome, ConnectionEntry, ConnectionTracker};
+use crate::connection_tracker::{
+    CloseOutcome, ConnectionEntry, ConnectionFilter, ConnectionTracker,
+};
 use crate::control::retirement_worker::{RetirementPort, spawn_retirement_worker};
 use crate::ebpf::{EbpfBackend, mock::MockEbpfBackend};
 use honk_ebpf_common::{
@@ -161,7 +163,11 @@ async fn udp_close_waits_for_driver_and_exact_backend_ack() {
             let pending = tracker.start_close(selected);
             let mut duplicate = Box::pin(tracker.close_id(&id));
             assert!(futures::poll!(&mut duplicate).is_pending());
-            let mut bulk = Box::pin(tracker.close_matching(Some("udp"), None, None, 1000));
+            let udp = ConnectionFilter {
+                network: Some("udp"),
+                ..Default::default()
+            };
+            let mut bulk = Box::pin(tracker.close_matching(&udp, 1000));
             assert!(futures::poll!(&mut bulk).is_pending());
             while weak.upgrade().is_some() {
                 tokio::task::yield_now().await;
@@ -263,30 +269,16 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                     groups: Vec::new(),
                 },
             );
-            let stale = tracker
-                .snapshot_close(None, None, None, 1000)
-                .unwrap()
-                .pop()
-                .unwrap();
-            let first = tracker.start_close(
-                tracker
-                    .snapshot_close(None, None, None, 1000)
-                    .unwrap()
-                    .pop()
-                    .unwrap(),
-            );
+            let all = ConnectionFilter::default();
+            let stale = tracker.snapshot_close(&all, 1000).unwrap().pop().unwrap();
+            let first =
+                tracker.start_close(tracker.snapshot_close(&all, 1000).unwrap().pop().unwrap());
             assert_eq!(first.wait().await, CloseOutcome::Failed);
             assert_eq!(
                 tracker.close_id("missing-owner").await,
                 CloseOutcome::Failed
             );
-            assert!(
-                tracker
-                    .close_matching(None, None, None, 1000)
-                    .await
-                    .unwrap()
-                    .failed
-            );
+            assert!(tracker.close_matching(&all, 1000).await.unwrap().failed);
             signal.finish(true);
             assert_eq!(
                 tracker.close_id("missing-owner").await,
@@ -361,7 +353,7 @@ async fn udp_exact_ack_completes_claim_before_tombstone_disappears() {
         )
         .unwrap();
         let selected = tracker
-            .snapshot_close(None, None, None, 1000)
+            .snapshot_close(&ConnectionFilter::default(), 1000)
             .unwrap()
             .pop()
             .unwrap();
