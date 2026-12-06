@@ -510,7 +510,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "nodes": {"available": true, "can_manage":config.can_manage()},
             "providers": providers,
             "geodata": geodata,
-            "groups": {"available": true, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS},
+            "groups": {"available": true, "config_patch":config.editable(), "selection": true, "max_patch_operations":super::groups::MAX_PATCH_OPERATIONS, "can_delete":config.can_manage()},
             "probes": state.observation.probes.capability(),
             "connections": {
                 "available": true,

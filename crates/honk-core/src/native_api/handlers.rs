@@ -380,8 +380,16 @@ pub(super) fn routes() -> Router<Arc<NativeState>> {
                             id,
                         )
                     },
+                )
+                .delete(
+                    |State(state): App, Extension(id): Id, request: Request| async move {
+                        let action = management::Action::Delete(management::Mutation::DeleteGroup(
+                            path_id(request.uri().path()).to_owned(),
+                        ));
+                        respond(management::mutate(&state, action, request, &id).await, id)
+                    },
                 ),
-                &["GET"],
+                &["GET", "DELETE"],
             ),
         )
         .route(

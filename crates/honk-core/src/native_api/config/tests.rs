@@ -8,6 +8,7 @@ mod geodata_activation;
 mod geodata_settings;
 mod groups;
 mod management;
+mod management_groups;
 mod management_providers;
 mod secrets;
 mod source_authority;
