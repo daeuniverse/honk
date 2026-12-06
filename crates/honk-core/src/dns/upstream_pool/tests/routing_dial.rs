@@ -1,3 +1,4 @@
+use honk_outbound::alive::HealthSignal::ForceDown;
 use std::sync::Arc;
 
 use honk_config::group::GroupPolicy;
@@ -144,11 +145,11 @@ async fn implicit_quic_routes_use_data_udp_health() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Score, vec![node.id]);
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    alive.report_unavailable_forced(
+    alive.apply_signal(ForceDown(
         node.id,
         honk_outbound::alive::ProbeDomain::DnsUdp,
         honk_outbound::alive::IpVersion::V4,
-    );
+    ));
     let manager = GroupManager::with_alive_set(&[group], std::slice::from_ref(&node), Some(alive))
         .into_shared();
     let traffic = Arc::new(RwLock::new(
@@ -201,11 +202,11 @@ async fn implicit_udp_route_follows_tcp_carrier_health() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Score, vec![node.id]);
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    alive.report_unavailable_forced(
+    alive.apply_signal(ForceDown(
         node.id,
         honk_outbound::alive::ProbeDomain::DnsUdp,
         honk_outbound::alive::IpVersion::V4,
-    );
+    ));
     let manager = GroupManager::with_alive_set(&[group], std::slice::from_ref(&node), Some(alive))
         .into_shared();
     let traffic = Arc::new(RwLock::new(
@@ -642,7 +643,7 @@ async fn proxy_codec_fault_keeps_its_hop_through_dns_tls_and_retry() {
                     nodes[0].name.clone(),
                     Some(nodes[0].address.clone()),
                 );
-                alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V6);
+                alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V6));
                 let manager = Arc::new(GroupManager::with_alive_set(
                     std::slice::from_ref(&group),
                     &nodes,
@@ -1020,7 +1021,11 @@ async fn stale_dns_attempt_does_not_consume_the_current_paths_failure() {
             assert!(!manager.route_prefix_available(route, IpVersion::V4));
             assert!(manager.route_prefix_available(route, IpVersion::V6));
             for node in &nodes[..2] {
-                assert!(alive.is_alive_for(node.id, ProbeDomain::Tcp, IpVersion::V4));
+                assert!(
+                    alive
+                        .store()
+                        .is_alive_for(node.id, ProbeDomain::Tcp, IpVersion::V4)
+                );
                 assert!(!alive.is_failure_demoted(node.id, ProbeDomain::Tcp, IpVersion::V4));
             }
         };

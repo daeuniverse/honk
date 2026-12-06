@@ -1,6 +1,7 @@
 use super::super::selection::ScoreSelectionRules;
 use super::budget::complete_ordinary;
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 
 #[test]
 fn configured_http_probe_quality_stays_in_its_url_cohort() {
@@ -138,7 +139,11 @@ fn recovery_keeps_nested_selector_permissions_health_and_attribution() {
     let feedback = recovery.entries[0].feedback.as_ref().unwrap();
     assert_eq!(feedback.attributions().len(), 1);
     assert_eq!(feedback.attributions()[0].group, "score");
-    alive.report_unavailable_forced(recovery.entries[0].node.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(
+        recovery.entries[0].node.id,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+    ));
     assert!(
         manager
             .score_retry_plan_for_target("outer", &context, failed_node, final_owners, &original)
@@ -282,7 +287,11 @@ fn recovery_does_not_turn_ordinary_child_into_final_after_parent_url_failure() {
     for _ in 0..3 {
         alive.record_url_probe_failure("child", url);
     }
-    assert!(alive.is_alive_for(nodes[1].id, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(
+        alive
+            .store()
+            .is_alive_for(nodes[1].id, ProbeDomain::Tcp, IpVersion::V4)
+    );
     let recovery = manager.score_retry_plan_for_target(
         "parent",
         &context,
@@ -481,7 +490,7 @@ fn selector_refusal_does_not_commit_a_sibling_score_group() {
         ..Default::default()
     };
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(dead.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(dead.id, ProbeDomain::Tcp, IpVersion::V4));
     let manager =
         super::super::super::GroupManager::with_alive_set(&[sub, parent], &nodes, Some(alive));
     let state = manager.score_state();
@@ -542,7 +551,7 @@ fn selector_commit_does_not_restore_a_stale_sibling() {
         for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp] {
             let alive = Arc::new(AliveDialerSet::new());
             for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                alive.report_unavailable_forced(nodes[1].id, domain, IpVersion::V4);
+                alive.apply_signal(ForceDown(nodes[1].id, domain, IpVersion::V4));
             }
             let manager = GroupManager::with_alive_set(&groups, &nodes, Some(alive));
             manager

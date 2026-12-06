@@ -5,6 +5,7 @@ mod score;
 
 use super::exchange::MAX_HTTP_RESPONSE_HEAD;
 use super::*;
+use crate::alive::HealthSignal::ProbeSuccess;
 use crate::proxy::ProxyStream;
 use honk_config::types::NodeProtocol;
 use std::net::SocketAddr;
@@ -915,7 +916,9 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
 
     assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
-        alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
+        alive_set
+            .store()
+            .get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
         None
     );
 }
@@ -934,12 +937,12 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
     let members = vec![make_node("good"), make_node("bad")];
     for member in &members {
         alive_set.register_node(member.id, member.name.clone(), Some(member.address.clone()));
-        alive_set.record_probe_latency(
+        alive_set.apply_signal(ProbeSuccess(
             member.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis(999),
-        );
+        ));
     }
     let published = crate::runtime::OutboundRuntimeRegistry::build(&members)
         .unwrap()
@@ -968,10 +971,16 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         assert!(results.iter().all(|(_, result)| result.is_err()));
     }
     for member in &members {
-        assert!(alive_set.is_alive_for(member.id, ProbeDomain::Tcp, IpVersion::V4));
+        assert!(
+            alive_set
+                .store()
+                .is_alive_for(member.id, ProbeDomain::Tcp, IpVersion::V4)
+        );
         assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
         assert_eq!(
-            alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
+            alive_set
+                .store()
+                .get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
             Some(Duration::from_millis(999)),
         );
         alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);

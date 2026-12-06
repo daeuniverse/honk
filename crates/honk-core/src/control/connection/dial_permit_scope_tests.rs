@@ -325,8 +325,16 @@ fn retired_generation_dial_failures_do_not_poison_health() {
         );
     }
 
-    assert!(!live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
-    assert!(retired.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(
+        !live
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+    );
+    assert!(
+        retired
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+    );
 }
 
 struct HeldMarkedDirect {

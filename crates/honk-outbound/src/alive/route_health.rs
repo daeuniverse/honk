@@ -377,7 +377,7 @@ impl AliveDialerSet {
         node: Uuid,
         retain: bool,
     ) {
-        let mut states = self.states.write();
+        let mut states = self.store.states.write();
         let Some(slots) = states.remove(&node) else {
             return;
         };
@@ -407,7 +407,7 @@ impl AliveDialerSet {
     pub(super) fn prune_unrouted_uuids(&self, mut admitted: impl FnMut(&Uuid) -> bool) {
         let registered = self.registered.read();
         let mut removed = Vec::new();
-        self.states.write().retain(|id, slots| {
+        self.store.states.write().retain(|id, slots| {
             if (slots
                 .route_tcp
                 .iter()
@@ -436,7 +436,7 @@ impl AliveDialerSet {
     }
 
     pub fn admitted_udp_check_dns(&self) -> Option<Arc<[String]>> {
-        self.route_health.read().explicit_udp_dns.clone()
+        self.store.route_health.read().explicit_udp_dns.clone()
     }
 
     pub(crate) fn publish_routes(
@@ -447,14 +447,14 @@ impl AliveDialerSet {
         mut configured: impl FnMut(&Uuid) -> bool,
         walk: impl FnOnce(&mut RouteHealth),
     ) {
-        let mut state = self.route_health.write();
+        let mut state = self.store.route_health.write();
         state.generation = next_episode();
         if state.id == 0 {
             state.id = state.generation;
         }
         if self.may_have_udp_faults() {
             let mut pending = false;
-            self.states.write().retain(|id, slots| {
+            self.store.states.write().retain(|id, slots| {
                 if !slots.has_udp_faults() {
                     return true;
                 }
@@ -464,7 +464,8 @@ impl AliveDialerSet {
                 pending = true;
                 true
             });
-            self.udp_faults
+            self.store
+                .udp_faults
                 .store(pending, std::sync::atomic::Ordering::Release);
         }
         state.owner = Arc::downgrade(manager);
@@ -479,7 +480,7 @@ impl AliveDialerSet {
         self.refresh_routes(&mut state, walk);
         for (key, row) in &mut state.rows {
             if let (Some(episode), Some(evidence)) = (row.hop_failure, row.retained_hop.take()) {
-                let mut states = self.states.write();
+                let mut states = self.store.states.write();
                 let slots = states.entry(key.last()).or_insert_with(super::fresh_states);
                 let tcp = &mut slots[alive_index(TCP, key.family())];
                 tcp.alive = false;
@@ -512,7 +513,7 @@ impl AliveDialerSet {
         selector: u64,
         walk: impl FnOnce(&mut RouteHealth),
     ) {
-        let mut state = self.route_health.write();
+        let mut state = self.store.route_health.write();
         if state.owner_is(manager) && state.selector != selector {
             state.selector = selector;
             self.refresh_routes(&mut state, walk);
@@ -524,7 +525,7 @@ impl AliveDialerSet {
         manager: &GroupManager,
         selector: u64,
     ) -> RouteHealthRevision {
-        let state = self.route_health.read();
+        let state = self.store.route_health.read();
         if state.owner_is(manager) {
             RouteHealthRevision {
                 generation: state.generation,
@@ -543,7 +544,7 @@ impl AliveDialerSet {
         family: IpVersion,
         role: UdpHopRole,
     ) -> bool {
-        let owner = self.route_health.read();
+        let owner = self.store.route_health.read();
         owner.owner_is(manager) && self.routed_udp_retirable(id, domain, family, role)
     }
 
@@ -560,12 +561,12 @@ impl AliveDialerSet {
         attempt: &RouteAttempt<'_>,
         publish: impl FnOnce(bool) -> R,
     ) -> R {
-        let state = self.route_health.read();
+        let state = self.store.route_health.read();
         publish(state.accepts(attempt.manager, attempt.selector, attempt.stamp))
     }
 
     pub(crate) fn hops_available(&self, hops: &[Uuid], scope: RouteScope) -> bool {
-        self.route_health.read().hops_available(hops, scope)
+        self.store.route_health.read().hops_available(hops, scope)
     }
 
     pub(crate) fn current_route_eligible(
@@ -573,7 +574,7 @@ impl AliveDialerSet {
         attempt: &RouteAttempt<'_>,
         nodes_eligible: impl FnOnce() -> bool,
     ) -> bool {
-        let state = self.route_health.read();
+        let state = self.store.route_health.read();
         state.accepts(attempt.manager, attempt.selector, attempt.stamp)
             && state.hops_available(attempt.hops, attempt.scope)
             && nodes_eligible()
@@ -598,7 +599,7 @@ impl AliveDialerSet {
     // Later faults fence in-flight probes without replacing the down edge
     // that owns the witness.
     fn hop_episode(&self, key: Prefix, started: u64) -> Option<u64> {
-        let states = self.states.read();
+        let states = self.store.states.read();
         let slot = states.get(&key.last())?;
         if key.scope.domain() != TCP {
             return slot.udp_hop_episode(key.scope, started);
@@ -621,7 +622,7 @@ impl AliveDialerSet {
         } else {
             Prefix::new(&f.hops[..=f.end], f.scope)
         };
-        let mut state = self.route_health.write();
+        let mut state = self.store.route_health.write();
         if !state.accepts(f.manager, f.selector, f.stamp) {
             return None;
         }
@@ -661,6 +662,7 @@ impl AliveDialerSet {
                     }
                 }
             } else if self
+                .store
                 .states
                 .write()
                 .entry(node)
@@ -753,7 +755,7 @@ impl AliveDialerSet {
     ) {
         if let Some(id) = node {
             self.notify_health_change(id, TCP, family, false, || {
-                let state = self.route_health.read();
+                let state = self.store.route_health.read();
                 state.owner_is(manager) && state.generation == stamp.generation
             });
         } else {
@@ -771,7 +773,7 @@ impl AliveDialerSet {
     ) -> Option<bool> {
         let idx = alive_index(TCP, family);
         let changed = {
-            let mut states = self.states.write();
+            let mut states = self.store.states.write();
             let slots = if let Some(epoch) = episode {
                 let slots = states.get_mut(&id)?;
                 if slots[idx].alive || slots[idx].route_down_at != epoch {
@@ -791,7 +793,7 @@ impl AliveDialerSet {
             }
             changed
         };
-        if let Some(collections) = self.collections.read().get(&id) {
+        if let Some(collections) = self.store.collections.read().get(&id) {
             collections[idx].reset_dial_fail_streak();
         }
         Some(changed)
@@ -838,7 +840,7 @@ impl AliveDialerSet {
             ..
         } = *attempt;
         let family = scope.family();
-        let mut state = self.route_health.write();
+        let mut state = self.store.route_health.write();
         let mut changes = Vec::new();
         if !state.accepts(manager, selector, stamp) {
             return changes;
@@ -909,7 +911,7 @@ impl AliveDialerSet {
         for (id, node) in changes {
             if node {
                 self.notify_health_change(id, TCP, family, true, || {
-                    let state = self.route_health.read();
+                    let state = self.store.route_health.read();
                     state.owner_is(manager) && state.generation == stamp.generation
                 });
             } else {
@@ -973,7 +975,7 @@ impl<'a> UdpHealthNotifications<'a> {
 impl AliveDialerSet {
     pub fn take_route_probe(self: &Arc<Self>) -> Option<RouteProbeTicket> {
         let manager = {
-            let state = self.route_health.read();
+            let state = self.store.route_health.read();
             if state.rows.is_empty() {
                 return None;
             }
@@ -981,7 +983,7 @@ impl AliveDialerSet {
         };
         manager.refresh_route_choices();
         manager.with_route_revision(|selector| {
-            let mut state = self.route_health.write();
+            let mut state = self.store.route_health.write();
             if !state.owner_is(&manager) || state.selector != selector {
                 return None;
             }
@@ -1090,7 +1092,7 @@ impl RouteProbeTicket {
 
     pub fn is_current(&self) -> bool {
         self.manager.with_route_revision(|selector| {
-            let state = self.alive.route_health.read();
+            let state = self.alive.store.route_health.read();
             self.matches(&state, selector)
                 && *self.alive.health_mode.borrow() == super::runner::HealthMode::Running
         })
@@ -1138,7 +1140,7 @@ impl RouteProbeTicket {
     ) -> Vec<(Uuid, bool)> {
         let mut changes = Vec::new();
         self.manager.with_route_revision(|selector| {
-            let mut state = self.alive.route_health.write();
+            let mut state = self.alive.store.route_health.write();
             if udp.is_some_and(|(_, cancel)| cancel.is_cancelled()) { return; }
             let mode = self.alive.health_mode.borrow();
             if *mode != super::runner::HealthMode::Running || !self.matches(&state, selector)
@@ -1188,7 +1190,7 @@ impl RouteProbeTicket {
 
 impl Drop for RouteProbeTicket {
     fn drop(&mut self) {
-        let mut state = self.alive.route_health.write();
+        let mut state = self.alive.store.route_health.write();
         if let Some(row) = state.rows.get_mut(&self.key)
             && row.claim == Some(self.claim)
         {

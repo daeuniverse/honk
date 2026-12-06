@@ -617,7 +617,7 @@ impl GroupManager {
             && self.is_node_alive_for_domain(*exit, domain, family)
             && prefix.iter().all(|&id| {
                 alive.udp_carrier_available(id, domain, family)
-                    && alive.is_alive_for(id, ProbeDomain::Tcp, family)
+                    && alive.store().is_alive_for(id, ProbeDomain::Tcp, family)
             })
     }
 

@@ -1,8 +1,19 @@
 use super::*;
-use crate::group::{
-    ScoreOutcome, ScoreReporter, ScoreSelectionContext, ScoreSource, SelectionNetwork,
-};
 use tokio::time::Instant as Deadline;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawProbeOutcome {
+    Connected(Duration),
+    Io(std::io::ErrorKind),
+    Timeout,
+}
+
+pub trait RawProbeGuard: Send {
+    fn finish(self: Box<Self>, outcome: RawProbeOutcome);
+}
+
+pub type RawProbeFactory =
+    Arc<dyn Fn(Uuid, IpVersion) -> Option<Box<dyn RawProbeGuard>> + Send + Sync>;
 
 /// Verifies a configured HTTP request over the ticket's published route.
 /// `None` is neutral. A sample requires a validated response on the routed
@@ -184,24 +195,6 @@ impl AliveDialerSet {
 }
 
 impl AliveDialerSet {
-    fn raw_probe_reporter(&self, node_id: Uuid, ipver: IpVersion) -> Option<ScoreReporter> {
-        let factory = self.score_feedback.read().clone();
-        factory
-            .and_then(|factory| {
-                factory(
-                    node_id,
-                    ScoreSelectionContext::aggregate(
-                        SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        ipver,
-                    ),
-                )
-            })
-            .map(|feedback| feedback.with_source(ScoreSource::HealthProbe).start())
-    }
-}
-
-impl AliveDialerSet {
     pub(super) fn same_registration(
         current: Option<&Arc<RegisteredNode>>,
         captured: Option<&Arc<RegisteredNode>>,
@@ -226,14 +219,14 @@ impl AliveDialerSet {
             return;
         }
         let changed = match latency {
-            Some(latency) => self.record_probe_latency_state(
+            Some(elapsed) => self.apply_probe_success(
                 node_id,
                 domain,
                 ipver,
-                latency,
+                elapsed,
                 domain != ProbeDomain::Tcp,
             ),
-            None => self.unavailable_change(node_id, domain, ipver, false, false),
+            None => self.apply_failure(node_id, domain, ipver, false, false, None),
         };
         // Removal and result mutation have one order. Notifications run unlocked;
         // a reentrant resolver/callback must not authorize another old update.
@@ -243,12 +236,6 @@ impl AliveDialerSet {
         });
     }
 
-    /// Probe a single node's TCP reachability.
-    ///
-    /// When an HTTP prober is configured (Go: `TcpCheckOption`), this resolves
-    /// the check URL's hostname to IPs and sends an HTTP request through the
-    /// proxy node, validating the status code.
-    /// Falls back to raw TCP connect when no prober is set.
     pub async fn probe_node(&self, node_id: Uuid, timeout: Duration) -> bool {
         let Ok(permit) = self.acquire_health_probe() else {
             return false;
@@ -301,8 +288,6 @@ impl AliveDialerSet {
         }
     }
 
-    /// HTTP-based health check: resolves the check URL hostname, dials through
-    /// the proxy node, and validates the HTTP response status code.
     async fn probe_node_http(
         &self,
         node_id: Uuid,
@@ -379,72 +364,54 @@ impl AliveDialerSet {
                 continue;
             }
 
-            let mut family_ok = false;
-            let mut family_failed = false;
-            for a in family_addrs {
-                let outcome = prober
-                    .probe_http(node_id, *a, &check_url, timeout, cancel.clone())
-                    .await;
-                if let Some(observation) = outcome.observation {
+            match probe_http_addrs(
+                HttpProbeRequest {
+                    prober: prober.as_ref(),
+                    node_id,
+                    addrs: family_addrs,
+                    url: &check_url,
+                    timeout,
+                    cancel,
+                    name: node_name,
+                },
+                |observation| {
                     self.record_health_observation(node_id, Some(registered), observation);
+                },
+            )
+            .await
+            {
+                HttpProbeAttempt::Success(elapsed) => {
+                    self.apply_probe_result(
+                        node_id,
+                        Some(registered),
+                        ProbeDomain::Tcp,
+                        ipver,
+                        Some(elapsed),
+                    );
+                    any_ok = true;
                 }
-                match outcome.result {
-                    HttpProbeResult::Cancelled => {
-                        if family_failed {
-                            self.apply_probe_result(
-                                node_id,
-                                Some(registered),
-                                ProbeDomain::Tcp,
-                                ipver,
-                                None,
-                            );
-                        }
-                        return any_ok;
-                    }
-                    HttpProbeResult::WarmSuccess(elapsed) => {
-                        tracing::debug!(
-                            "HTTP health check succeeded for node '{}' via {} ({}ms)",
-                            node_name,
-                            a,
-                            elapsed.as_millis()
-                        );
+                HttpProbeAttempt::LocalRefusal => return any_ok,
+                HttpProbeAttempt::Cancelled { saw_failure } => {
+                    if saw_failure {
                         self.apply_probe_result(
                             node_id,
                             Some(registered),
                             ProbeDomain::Tcp,
                             ipver,
-                            Some(elapsed),
-                        );
-                        any_ok = true;
-                        family_ok = true;
-                        break;
-                    }
-                    HttpProbeResult::LocalRefusal(error) => {
-                        tracing::debug!(%error, "HTTP health probe locally refused");
-                        return any_ok;
-                    }
-                    HttpProbeResult::SetupFailure(error) => {
-                        family_failed = true;
-                        tracing::debug!(
-                            "HTTP health check establishment failed for node '{}' via {}: {}",
-                            node_name,
-                            a,
-                            error
+                            None,
                         );
                     }
-                    HttpProbeResult::ExchangeFailure(error) => {
-                        family_failed = true;
-                        tracing::debug!(
-                            "HTTP health check warm exchange failed for node '{}' via {}: {}",
-                            node_name,
-                            a,
-                            error
-                        );
-                    }
+                    return any_ok;
                 }
-            }
-            if !family_ok {
-                self.apply_probe_result(node_id, Some(registered), ProbeDomain::Tcp, ipver, None);
+                HttpProbeAttempt::Failed => {
+                    self.apply_probe_result(
+                        node_id,
+                        Some(registered),
+                        ProbeDomain::Tcp,
+                        ipver,
+                        None,
+                    );
+                }
             }
         }
 
@@ -518,79 +485,53 @@ impl AliveDialerSet {
             return false;
         }
 
-        let mut any_ok = false;
-        let mut failed = false;
-        for a in addrs.into_iter().take(3) {
-            let outcome = prober
-                .probe_http(leaf, a, url, timeout, cancel.clone())
-                .await;
-            if let (Some(observation), Some((context, epoch))) = (outcome.observation, native) {
-                self.record_group_health_observation(
+        let selected = &addrs[..addrs.len().min(3)];
+        match probe_http_addrs(
+            HttpProbeRequest {
+                prober: prober.as_ref(),
+                node_id: leaf,
+                addrs: selected,
+                url,
+                timeout,
+                cancel: &cancel,
+                name: tag,
+            },
+            |observation| {
+                if let Some((context, epoch)) = native {
+                    self.record_group_health_observation(
+                        leaf,
+                        registration.as_ref(),
+                        context,
+                        epoch,
+                        observation,
+                    );
+                }
+            },
+        )
+        .await
+        {
+            HttpProbeAttempt::Success(elapsed) => {
+                self.record_url_probe_success(tag, url, elapsed);
+                true
+            }
+            HttpProbeAttempt::LocalRefusal => false,
+            HttpProbeAttempt::Cancelled { saw_failure } => {
+                if saw_failure {
+                    self.record_url_probe_failure(tag, url);
+                }
+                false
+            }
+            HttpProbeAttempt::Failed => {
+                tracing::debug!(
+                    "Member '{}' (leaf '{}') failed HTTP health check against custom URL '{}'",
+                    tag,
                     leaf,
-                    registration.as_ref(),
-                    context,
-                    epoch,
-                    observation,
+                    url
                 );
-            }
-            match outcome.result {
-                HttpProbeResult::Cancelled => {
-                    if failed {
-                        self.record_url_probe_failure(tag, url);
-                    }
-                    return any_ok;
-                }
-                HttpProbeResult::WarmSuccess(elapsed) => {
-                    tracing::debug!(
-                        "HTTP health check succeeded for member '{}' (leaf '{}') via {} ({}ms, url={})",
-                        tag,
-                        leaf,
-                        a,
-                        elapsed.as_millis(),
-                        url
-                    );
-                    self.record_url_probe_success(tag, url, elapsed);
-                    any_ok = true;
-                    break;
-                }
-                HttpProbeResult::LocalRefusal(error) => {
-                    tracing::debug!(%error, "Custom HTTP health probe locally refused");
-                    return false;
-                }
-                HttpProbeResult::SetupFailure(error) => {
-                    failed = true;
-                    tracing::debug!(
-                        "HTTP health check establishment failed for member '{}' (leaf '{}') via {} (url={}): {}",
-                        tag,
-                        leaf,
-                        a,
-                        url,
-                        error
-                    );
-                }
-                HttpProbeResult::ExchangeFailure(error) => {
-                    failed = true;
-                    tracing::debug!(
-                        "HTTP health check warm exchange failed for member '{}' (leaf '{}') via {} (url={}): {}",
-                        tag,
-                        leaf,
-                        a,
-                        url,
-                        error
-                    );
-                }
+                self.record_url_probe_failure(tag, url);
+                false
             }
         }
-        if !any_ok {
-            tracing::debug!(
-                "Member '{}' (leaf '{}') failed HTTP health check against custom URL '{}'",
-                tag,
-                leaf,
-                url
-            );
-            self.record_url_probe_failure(tag, url);
-        }
-        any_ok
     }
 
     /// Raw TCP connect health check when no HTTP prober or check URL is configured.
@@ -608,7 +549,7 @@ impl AliveDialerSet {
         let Some(addr) = node_addr else {
             return [IpVersion::V4, IpVersion::V6]
                 .into_iter()
-                .any(|ipver| self.is_alive_for(node_id, ProbeDomain::Tcp, ipver));
+                .any(|ipver| self.store.is_alive_for(node_id, ProbeDomain::Tcp, ipver));
         };
         let (host, port) = match addr.rsplit_once(':') {
             Some((host, port)) => port.parse::<u16>().map_or((addr, 80), |port| (host, port)),
@@ -674,7 +615,8 @@ impl AliveDialerSet {
                 IpVersion::V6
             };
 
-            let reporter = self.raw_probe_reporter(node_id, ipver);
+            let factory = self.raw_probe_observer.read().clone();
+            let observer = factory.and_then(|open| open(node_id, ipver));
 
             let start = Instant::now();
             let Some(result) = cancel
@@ -705,10 +647,8 @@ impl AliveDialerSet {
 
             match result {
                 Ok(Ok(_stream)) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_succeeded();
-                        reporter.probe_latency(elapsed);
-                        reporter.finish_setup_only();
+                    if let Some(guard) = observer {
+                        guard.finish(RawProbeOutcome::Connected(elapsed));
                     }
                     tracing::debug!(
                         "Health check probe succeeded for node '{}' via {} ({}ms)",
@@ -726,12 +666,8 @@ impl AliveDialerSet {
                     any_ok = true;
                 }
                 Ok(Err(e)) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(if e.kind() == std::io::ErrorKind::TimedOut {
-                            ScoreOutcome::Timeout
-                        } else {
-                            ScoreOutcome::Io(e.kind())
-                        });
+                    if let Some(guard) = observer {
+                        guard.finish(RawProbeOutcome::Io(e.kind()));
                     }
                     tracing::debug!(
                         "Health check probe failed for node '{}' via {}: {}",
@@ -742,8 +678,8 @@ impl AliveDialerSet {
                     self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, None);
                 }
                 Err(_) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(ScoreOutcome::Timeout);
+                    if let Some(guard) = observer {
+                        guard.finish(RawProbeOutcome::Timeout);
                     }
                     tracing::debug!(
                         "Health check probe timed out for node '{}' via {} after {:?}",
@@ -772,24 +708,9 @@ impl AliveDialerSet {
         any_ok
     }
 
-    /// Probe a single node's UDP data path (Go: UdpCheck) through the
-    /// installed [`UdpProber`]: honk-core routes a minimal DNS query through
-    /// the proxy handler's `dial_udp_transport` and awaits the answer, then —
-    /// for Score group members with an HTTPS check URL — independently runs a
-    /// real TLS-in-QUIC handshake against the check target.
-    ///
-    /// DNS success marks BOTH UDP domains (DataUdp + DnsUdp, v4+v6) alive and
-    /// records the round-trip latency for URLTest ranking. When the DNS
-    /// target is unreachable but the data-path handshake succeeded, only
-    /// DnsUdp records a probe failure and DataUdp is marked alive from the
-    /// handshake — a blocked `:53` check target must not condemn a working
-    /// UDP path, because excluded nodes receive no traffic that could revive
-    /// them. Total failure records one probe failure against each domain
-    /// (probe threshold 3, exponential backoff via `mark_unavailable_internal`).
-    /// TCP state is never touched. Without an installed prober this is a
-    /// no-op returning `false`, and no state is recorded — nodes keep the
-    /// legacy TCP-fallback selection semantics (see
-    /// [`AliveDialerSet::has_udp_state`]).
+    /// Probe a single node's UDP path through [`UdpProber`]. DNS success marks both
+    /// UDP domains alive; DNS failure with a working data-path handshake keeps `DataUdp`
+    /// alive so a blocked `:53` check target cannot condemn a working UDP path.
     pub async fn probe_node_udp(&self, node_id: Uuid, timeout: Duration) -> bool {
         let registration = self.registered.read().nodes.get(&node_id).cloned();
         self.probe_node_udp_registered(node_id, timeout, registration)
@@ -827,10 +748,6 @@ impl AliveDialerSet {
             return false;
         };
 
-        let node_name = registration
-            .as_ref()
-            .map(|node| node.name.clone())
-            .unwrap_or_else(|| node_id.to_string());
         const IPVERS: [IpVersion; 2] = [IpVersion::V4, IpVersion::V6];
         let outcome = prober
             .probe_udp(node_id, timeout, permit.cancellation())
@@ -845,123 +762,83 @@ impl AliveDialerSet {
                     .is_err_and(crate::proxy::is_packet_rejection)
             })
         };
-        match (measured(outcome.dns), measured(outcome.data_path)) {
-            (Some(Ok(elapsed)), _) => {
-                tracing::debug!(
-                    "UDP health check succeeded for node '{}' ({}ms)",
-                    node_name,
-                    elapsed.as_millis()
-                );
-                for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
-                        self.apply_probe_result(
-                            node_id,
-                            registration.as_ref(),
-                            domain,
-                            ipver,
-                            Some(elapsed),
-                        );
-                    }
-                }
-                true
+        let (dns, data) = (measured(outcome.dns), measured(outcome.data_path));
+        tracing::debug!(node = %node_id, ?dns, ?data, "UDP health probe");
+        let apply = |domain, family, latency| {
+            self.apply_probe_result(node_id, registration.as_ref(), domain, family, latency);
+        };
+        let both = |domain, latency| IPVERS.into_iter().for_each(|v| apply(domain, v, latency));
+        if let (Some(Err(_)), Some(Ok(elapsed))) = (&dns, &data) {
+            // A DNS down edge can retire endpoints. Publish it before the sibling's
+            // recovery, with a fresh registration check for each individual callback.
+            for family in IPVERS {
+                apply(ProbeDomain::DnsUdp, family, None);
+                apply(ProbeDomain::DataUdp, family, Some(*elapsed));
             }
-            (Some(Err(dns_err)), Some(Ok(data_elapsed))) => {
-                tracing::debug!(
-                    "UDP DNS check failed for node '{}' but the data-path handshake succeeded ({}ms): {}",
-                    node_name,
-                    data_elapsed.as_millis(),
-                    dns_err
-                );
-                for ipver in IPVERS {
-                    self.apply_probe_result(
-                        node_id,
-                        registration.as_ref(),
-                        ProbeDomain::DnsUdp,
-                        ipver,
-                        None,
-                    );
-                    self.apply_probe_result(
-                        node_id,
-                        registration.as_ref(),
-                        ProbeDomain::DataUdp,
-                        ipver,
-                        Some(data_elapsed),
-                    );
-                }
-                true
-            }
-            (Some(Err(err_msg)), data_path) => {
-                match &data_path {
-                    Some(Err(data_err)) => tracing::debug!(
-                        "UDP health check failed for node '{}': {}; data-path handshake: {}",
-                        node_name,
-                        err_msg,
-                        data_err
-                    ),
-                    _ => tracing::debug!(
-                        "UDP health check failed for node '{}': {}",
-                        node_name,
-                        err_msg
-                    ),
-                }
-                for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                    for ipver in IPVERS {
-                        self.apply_probe_result(
-                            node_id,
-                            registration.as_ref(),
-                            domain,
-                            ipver,
-                            None,
-                        );
-                    }
-                }
-                false
-            }
-            (None, Some(Ok(data_elapsed))) => {
-                for ipver in IPVERS {
-                    self.apply_probe_result(
-                        node_id,
-                        registration.as_ref(),
-                        ProbeDomain::DataUdp,
-                        ipver,
-                        Some(data_elapsed),
-                    );
-                }
-                true
-            }
-            (None, Some(Err(_))) => {
-                for ipver in IPVERS {
-                    self.apply_probe_result(
-                        node_id,
-                        registration.as_ref(),
-                        ProbeDomain::DataUdp,
-                        ipver,
-                        None,
-                    );
-                }
-                false
-            }
-            (None, None) => false,
+            return true;
+        }
+        if let Some(result) = dns {
+            let elapsed = result.ok();
+            both(ProbeDomain::DataUdp, elapsed);
+            both(ProbeDomain::DnsUdp, elapsed);
+            elapsed.is_some()
+        } else if let Some(result) = data {
+            let elapsed = result.ok();
+            both(ProbeDomain::DataUdp, elapsed);
+            elapsed.is_some()
+        } else {
+            false
         }
     }
+}
 
-    /// Get recent probe history for a node for API/UI consumption.
-    ///
-    /// Returns the last `MAX_PROBE_HISTORY` probe records for the given
-    /// node, domain, and IP version.  Returns an empty `Vec` if no history
-    /// exists.
-    pub fn get_probe_history(
-        &self,
-        node_id: Uuid,
-        domain: ProbeDomain,
-        ipver: IpVersion,
-    ) -> Vec<ProbeRecord> {
-        let idx = alive_index(domain, ipver);
-        let key = (node_id, idx);
-        self.probe_history
-            .read()
-            .get(&key)
-            .cloned()
-            .unwrap_or_default()
+struct HttpProbeRequest<'a> {
+    prober: &'a dyn HttpProber,
+    node_id: Uuid,
+    addrs: &'a [SocketAddr],
+    url: &'a str,
+    timeout: Duration,
+    cancel: &'a ProbeCancellation,
+    name: &'a str,
+}
+
+enum HttpProbeAttempt {
+    Success(Duration),
+    Failed,
+    LocalRefusal,
+    Cancelled { saw_failure: bool },
+}
+
+async fn probe_http_addrs(
+    request: HttpProbeRequest<'_>,
+    mut on_observation: impl FnMut(HealthObservation),
+) -> HttpProbeAttempt {
+    let mut saw_failure = false;
+    for &addr in request.addrs {
+        let outcome = request
+            .prober
+            .probe_http(
+                request.node_id,
+                addr,
+                request.url,
+                request.timeout,
+                request.cancel.clone(),
+            )
+            .await;
+        if let Some(observation) = outcome.observation {
+            on_observation(observation);
+        }
+        if !matches!(outcome.result, HttpProbeResult::Cancelled) {
+            tracing::debug!(node = %request.node_id, name = request.name, %addr, result = ?outcome.result, "HTTP health probe");
+        }
+        match outcome.result {
+            HttpProbeResult::Cancelled => return HttpProbeAttempt::Cancelled { saw_failure },
+            HttpProbeResult::WarmSuccess(elapsed) => return HttpProbeAttempt::Success(elapsed),
+            HttpProbeResult::LocalRefusal(_) => return HttpProbeAttempt::LocalRefusal,
+            HttpProbeResult::SetupFailure(_) | HttpProbeResult::ExchangeFailure(_) => {
+                saw_failure = true;
+            }
+        }
     }
+    HttpProbeAttempt::Failed
 }

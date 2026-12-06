@@ -3,6 +3,7 @@ use super::*;
 use crate::control::retirement_worker::RetirementPort;
 use crate::control::udp_endpoint::UdpEndpoint;
 use crate::dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
+use honk_outbound::alive::HealthSignal::{ForceDown, ProbeFailure, ProbeSuccess};
 #[cfg(feature = "native-api")]
 pub(super) mod reload_harness;
 pub(crate) mod support;
@@ -2563,30 +2564,30 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
         }],
     );
     let handle = udp_test_handle(config, UdpTestMode::Success, 1);
-    handle.alive_set.record_probe_latency(
+    handle.alive_set.apply_signal(ProbeSuccess(
         tcp_node.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         udp_node.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         tcp_node.id,
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         udp_node.id,
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
+    ));
     assert_eq!(
         handle
             .group_manager
@@ -3023,11 +3024,11 @@ async fn udp_node_dead_before_production_dial_has_zero_dials_and_sends() {
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::ProbeDomain::DnsUdp,
     ] {
-        handle.alive_set.report_unavailable_forced(
+        handle.alive_set.apply_signal(ForceDown(
             udp_test_node().id,
             domain,
             crate::outbound::IpVersion::V4,
-        );
+        ));
     }
     serve_test_udp(&handle).await.unwrap();
 
@@ -3049,11 +3050,11 @@ async fn udp_dns_udp_liveness_keeps_explicit_node_selectable_in_production() {
         1,
     );
 
-    handle.alive_set.report_unavailable_forced(
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::IpVersion::V4,
-    );
+    ));
     serve_test_udp(&handle).await.unwrap();
 
     assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -3148,17 +3149,26 @@ async fn udp_production_death_during_unbound_preparation_prevents_send() {
     // TCP death triggers the production removal callback; both UDP domains
     // becoming unavailable ensure the scheduler's completion recheck rejects
     // the transport before it can become a winner.
-    handle.alive_set.report_unavailable_forced(
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::IpVersion::V4,
-    );
-    handle.alive_set.report_unavailable_forced(
+    ));
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DnsUdp,
         crate::outbound::IpVersion::V4,
-    );
-    handle.alive_set.mark_dead(udp_test_node().id);
+    ));
+    for ipver in [
+        crate::outbound::IpVersion::V4,
+        crate::outbound::IpVersion::V6,
+    ] {
+        handle.alive_set.apply_signal(ProbeFailure(
+            udp_test_node().id,
+            crate::outbound::ProbeDomain::Tcp,
+            ipver,
+        ));
+    }
     assert!(
         !handle.udp_pool.is_empty(),
         "speculative transport preparation must not bind its lease before a winner exists"
@@ -3728,7 +3738,7 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
     let alive = Arc::new(AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(selected.id, domain, ipver);
+            alive.apply_signal(ForceDown(selected.id, domain, ipver));
         }
     }
     let config = udp_test_config(
@@ -3898,8 +3908,8 @@ fn resolve_udp_score_plan_tracks_v4_fallback_and_final_resolution_guards() {
     let v4_only_id = v4_only.id;
     let config = udp_test_config("direct", vec![v4_only], groups);
     let alive = Arc::new(AliveDialerSet::new());
-    alive.report_unavailable_forced(v4_only_id, ProbeDomain::DataUdp, IpVersion::V6);
-    alive.report_unavailable_forced(v4_only_id, ProbeDomain::DnsUdp, IpVersion::V6);
+    alive.apply_signal(ForceDown(v4_only_id, ProbeDomain::DataUdp, IpVersion::V6));
+    alive.apply_signal(ForceDown(v4_only_id, ProbeDomain::DnsUdp, IpVersion::V6));
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 
     let v4_fallback = resolve_udp_score_plan(&config, &manager, "v4-group", IpVersion::V6);
@@ -3961,7 +3971,7 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
     let config = udp_test_config("direct", vec![node], vec![final_group]);
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(node_id, domain, IpVersion::V6);
+        alive.apply_signal(ForceDown(node_id, domain, IpVersion::V6));
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive.clone()));
 
@@ -3992,7 +4002,7 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
     }
 
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(node_id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(node_id, domain, IpVersion::V4));
     }
     for outbound in ["v4-explicit", "final-to-explicit"] {
         assert!(
@@ -4010,7 +4020,7 @@ fn resolve_udp_score_plan_excludes_unselectable_explicit_node() {
     let config = udp_test_config("udp-test", vec![node], vec![]);
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(udp_test_node().id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(udp_test_node().id, domain, IpVersion::V4));
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 

@@ -77,7 +77,7 @@ impl UdpBareReply {
         };
         // A bare reply proves one physical node. Order its watermark with
         // other route settlements while also resetting the legacy slot.
-        let state = alive.route_health.write();
+        let state = alive.store.route_health.write();
         if !state.accepts(manager, attempt.selector, self.stamp) {
             return None;
         }
@@ -254,13 +254,14 @@ impl NodeStates {
 
 impl AliveDialerSet {
     pub(crate) fn may_have_udp_faults(&self) -> bool {
-        self.udp_faults.load(Ordering::Acquire)
+        self.store.udp_faults.load(Ordering::Acquire)
     }
 
     pub(crate) fn has_bare_udp_fault(&self, id: Uuid, family: IpVersion) -> bool {
         let index = RouteScope::new(ProbeDomain::DataUdp, family).udp_index();
         self.may_have_udp_faults()
             && self
+                .store
                 .states
                 .read()
                 .get(&id)
@@ -270,11 +271,11 @@ impl AliveDialerSet {
 
     /// Selection reads the UDP domain history and UUID slots once, including on ordinary managers.
     pub(crate) fn data_udp_available(&self, id: Uuid, family: IpVersion) -> bool {
-        let sampled = self.has_udp_state(id);
-        let states = self.states.read();
+        let states = self.store.states.read();
         let Some(node) = states.get(&id) else {
             return true;
         };
+        let sampled = node.has_udp_sample();
         let scope = RouteScope::new(ProbeDomain::DataUdp, family);
         let row = node.route_udp.as_ref().map(|rows| &rows[scope.udp_index()]);
         if row.is_some_and(|row| row.down_at != 0) {
@@ -297,7 +298,8 @@ impl AliveDialerSet {
         family: IpVersion,
     ) -> bool {
         let index = alive_index(domain, family);
-        self.states
+        self.store
+            .states
             .read()
             .get(&node)
             .is_none_or(|slots| slots.routed_udp_available(domain, index))
@@ -311,11 +313,11 @@ impl AliveDialerSet {
         domain: ProbeDomain,
         family: IpVersion,
     ) -> bool {
-        let inherit_tcp = domain == ProbeDomain::DataUdp && !self.has_udp_state(id);
-        let states = self.states.read();
+        let states = self.store.states.read();
         let Some(node) = states.get(&id) else {
             return true;
         };
+        let inherit_tcp = domain == ProbeDomain::DataUdp && !node.has_udp_sample();
         if inherit_tcp {
             node[alive_index(ProbeDomain::Tcp, family)].alive
         } else if domain == ProbeDomain::DataUdp {
@@ -335,7 +337,8 @@ impl AliveDialerSet {
         let index = RouteScope::new(domain, family)
             .with_role(UdpHopRole::Carrier)
             .udp_index();
-        self.states
+        self.store
+            .states
             .read()
             .get(&node)
             .and_then(|slots| slots.route_udp.as_ref())
@@ -362,7 +365,8 @@ impl AliveDialerSet {
             return false;
         }
         let index = RouteScope::new(domain, family).with_role(role).udp_index();
-        self.states
+        self.store
+            .states
             .read()
             .get(&node)
             .and_then(|slots| slots.route_udp.as_ref())
@@ -381,7 +385,7 @@ impl AliveDialerSet {
             return None;
         }
         let grace = self.is_in_grace_period(node);
-        let mut states = self.states.write();
+        let mut states = self.store.states.write();
         let row = &mut states
             .entry(node)
             .or_insert_with(fresh_states)
@@ -396,7 +400,7 @@ impl AliveDialerSet {
         let threshold = super::traffic_failure_threshold(scope.domain());
         row.failures = row.failures.saturating_add(1);
         if row.failures == 1 {
-            self.udp_faults.store(true, Ordering::Release);
+            self.store.udp_faults.store(true, Ordering::Release);
         }
         if row.failures == threshold {
             row.down_at = event;
@@ -418,7 +422,7 @@ impl AliveDialerSet {
         }
         let index = scope.index();
         let result = {
-            let mut states = self.states.write();
+            let mut states = self.store.states.write();
             let slots = states.entry(node).or_insert_with(fresh_states);
             let framing = scope.role() == UdpHopRole::Framing;
             let legacy_down = framing && !slots[index].alive;
@@ -436,7 +440,7 @@ impl AliveDialerSet {
             (!was_alive, first)
         };
         if scope.role() == UdpHopRole::Framing
-            && let Some(collections) = self.collections.read().get(&node)
+            && let Some(collections) = self.store.collections.read().get(&node)
         {
             collections[index].reset_dial_fail_streak();
         }

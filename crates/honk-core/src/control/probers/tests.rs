@@ -908,9 +908,9 @@ async fn health_shutdown_closes_real_http_probe_without_failure_evidence() {
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         assert!(alive.health_observations(node).is_empty());
         assert!(
-            alive
-                .get_probe_history(node, ProbeDomain::Tcp, IpVersion::V4)
-                .is_empty()
+            !alive
+                .store()
+                .has_probe_sample(node, ProbeDomain::Tcp, IpVersion::V4)
         );
     })
     .await

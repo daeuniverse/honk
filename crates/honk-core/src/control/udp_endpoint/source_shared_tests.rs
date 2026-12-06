@@ -7,6 +7,7 @@ use super::source_quic_tests::{BoundReplies, TEST_TIMEOUT, no_reply, received};
 use super::*;
 use async_trait::async_trait;
 use honk_config::node::{Node, OutboundConfig};
+use honk_outbound::alive::HealthSignal::{ForceDown, TrafficFailure};
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 use honk_outbound::group::{
     GroupManager, ScoreSelectionContext, ScoreVerificationState, SelectionNetwork,
@@ -640,10 +641,8 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
         .unwrap()
         .unwrap();
 
-    fixture
-        .alive
-        .report_unavailable_forced(node, domain, family);
-    assert!(!fixture.alive.is_alive_for(node, domain, family));
+    fixture.alive.apply_signal(ForceDown(node, domain, family));
+    assert!(!fixture.alive.store().is_alive_for(node, domain, family));
     let (published, notification) = oneshot::channel();
     let published = Mutex::new(Some(published));
     let weak_alive = Arc::downgrade(&fixture.alive);
@@ -656,7 +655,7 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
             );
             let alive = weak_alive.upgrade().unwrap();
             assert!(alive.routed_udp_node_proven(node, domain, family));
-            assert!(alive.is_alive_for(node, domain, family));
+            assert!(alive.store().is_alive_for(node, domain, family));
 
             // Force retirement before returning to the reply path. A bounded
             // wait detects a callback that still holds the source lock.
@@ -699,13 +698,13 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
     for _ in 0..48 {
         fixture
             .alive
-            .report_unavailable_traffic(node, domain, family);
+            .apply_signal(TrafficFailure(node, domain, family));
     }
-    assert!(fixture.alive.is_alive_for(node, domain, family));
+    assert!(fixture.alive.store().is_alive_for(node, domain, family));
     fixture
         .alive
-        .report_unavailable_traffic(node, domain, family);
-    assert!(!fixture.alive.is_alive_for(node, domain, family));
+        .apply_signal(TrafficFailure(node, domain, family));
+    assert!(!fixture.alive.store().is_alive_for(node, domain, family));
     drop(owner);
     drop(endpoint);
     fixture.shutdown().await;
@@ -1047,11 +1046,12 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
     owner.set_send_timeout_for_test(Duration::from_millis(20));
     let node_alive = |f: &Fixture| {
         f.alive
+            .store()
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
     for _ in 0..49 {
         f.alive
-            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
     }
     assert!(node_alive(&f));
 
@@ -1089,11 +1089,12 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
     owner.set_send_timeout_for_test(Duration::from_millis(20));
     let node_alive = |f: &Fixture| {
         f.alive
+            .store()
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
     for _ in 0..49 {
         f.alive
-            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
     }
 
     owner.uplink_stall.backdate_for_test();
@@ -1132,7 +1133,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
     owner.set_send_timeout_for_test(Duration::from_millis(20));
     for _ in 0..49 {
         f.alive
-            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
     }
 
     // A run is already due; the admitted send lands in it before the next
@@ -1154,6 +1155,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
     );
     assert!(
         f.alive
+            .store()
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
         "a fresh run does not charge the node"
     );
@@ -1173,11 +1175,12 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
     let transport = f.transport();
     let node_alive = |f: &Fixture| {
         f.alive
+            .store()
             .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
     };
     for _ in 0..49 {
         f.alive
-            .report_unavailable_traffic(f.node.id, ProbeDomain::DataUdp, f.family);
+            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
     }
     assert!(node_alive(&f));
 

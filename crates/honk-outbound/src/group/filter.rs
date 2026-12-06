@@ -45,7 +45,7 @@ impl GroupManager {
         if domain == ProbeDomain::DataUdp {
             return alive.data_udp_available(node_id, ipver);
         }
-        alive.is_alive_for(node_id, domain, ipver)
+        alive.store().is_alive_for(node_id, domain, ipver)
     }
 
     /// Whether the node carries UDP itself or through its bound chain exit.

@@ -232,7 +232,7 @@ impl AliveDialerSet {
         idle_timeout: Option<Duration>,
     ) {
         let mut idle = self.idle_groups.write();
-        let generation = self.idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.store.idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let timeout = idle_timeout.unwrap_or(DEFAULT_GROUP_IDLE_TIMEOUT);
         let last_active_ns =
             self.preserve_last_active_ns(idle.groups.get(group), IdleGroupKind::Automatic, timeout);
@@ -301,10 +301,12 @@ impl AliveDialerSet {
         self.url_check_ips
             .write()
             .retain(|url, _| active_urls.contains(url));
-        self.url_states
+        self.store
+            .url_states
             .write()
             .retain(|(_, url), _| active_urls.contains(url));
-        self.url_collections
+        self.store
+            .url_collections
             .write()
             .retain(|(_, url), _| active_urls.contains(url));
     }
@@ -337,7 +339,8 @@ impl AliveDialerSet {
     /// Whether the member is alive for a custom check URL. The key is the
     /// member tag; members never probed default to alive.
     pub fn is_alive_for_url(&self, node_id: &str, url: &str) -> bool {
-        self.url_states
+        self.store
+            .url_states
             .read()
             .get(&(node_id.to_string(), url.to_string()))
             .map(|s| s.alive)
@@ -346,7 +349,8 @@ impl AliveDialerSet {
 
     /// Whether any probe result has been recorded for (member tag, url).
     pub fn has_url_state(&self, node_id: &str, url: &str) -> bool {
-        self.url_states
+        self.store
+            .url_states
             .read()
             .contains_key(&(node_id.to_string(), url.to_string()))
     }
@@ -354,7 +358,7 @@ impl AliveDialerSet {
     /// Moving-average latency for (member tag, check_url) — the ranking
     /// metric for URLTest groups with a custom check URL.
     pub fn get_avg_latency_for_url(&self, node_id: &str, url: &str) -> Option<Duration> {
-        let cols = self.url_collections.read();
+        let cols = self.store.url_collections.read();
         let coll = cols.get(&(node_id.to_string(), url.to_string()))?;
         let ma = coll.moving_average_duration();
         if ma > Duration::ZERO { Some(ma) } else { None }
@@ -367,7 +371,7 @@ impl AliveDialerSet {
         self.mark_url_probe_succeeded(node_id, url);
         let key = (node_id.to_string(), url.to_string());
         let coll = {
-            let mut cols = self.url_collections.write();
+            let mut cols = self.store.url_collections.write();
             cols.entry(key)
                 .or_insert_with(|| Arc::new(DialerCollection::new()))
                 .clone()
@@ -383,7 +387,7 @@ impl AliveDialerSet {
     /// resolves to a builtin, or the tag stays filtered forever.
     pub(crate) fn mark_url_probe_succeeded(&self, node_id: &str, url: &str) {
         let key = (node_id.to_string(), url.to_string());
-        let mut states = self.url_states.write();
+        let mut states = self.store.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
         if e.alive {
             e.consecutive_failures = 0;
@@ -407,7 +411,7 @@ impl AliveDialerSet {
     /// with no permanent stop.
     pub(crate) fn record_url_probe_failure(&self, node_id: &str, url: &str) {
         let key = (node_id.to_string(), url.to_string());
-        let mut states = self.url_states.write();
+        let mut states = self.store.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
         e.consecutive_successes = 0;
         e.consecutive_failures += 1;
@@ -427,7 +431,8 @@ impl AliveDialerSet {
     /// Whether a (node, url) probe is due (deep backoff still probes on
     /// the slow cadence, matching the global path).
     pub(super) fn should_probe_url(&self, node_id: &str, url: &str) -> bool {
-        self.url_states
+        self.store
+            .url_states
             .read()
             .get(&(node_id.to_string(), url.to_string()))
             .map(|s| Instant::now() >= s.cooldown_until)
@@ -437,6 +442,7 @@ impl AliveDialerSet {
     #[cfg(test)]
     pub(crate) fn reset_url_backoff_for_recovery(&self, node_id: &str, url: &str) {
         if let Some(state) = self
+            .store
             .url_states
             .write()
             .get_mut(&(node_id.to_string(), url.to_string()))
@@ -484,7 +490,7 @@ impl AliveDialerSet {
     /// automatic groups that still exist.
     pub fn sync_idle_groups(&self, groups: &[IdleGroupRegistration]) {
         let mut idle = self.idle_groups.write();
-        let generation = self.idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.store.idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let old_groups = std::mem::take(&mut idle.groups);
         idle.node_groups.clear();
         let mut new_groups = HashMap::with_capacity(groups.len());
@@ -545,7 +551,7 @@ impl AliveDialerSet {
     /// caller must fall back to [`Self::mark_group_active_slot`].
     #[inline]
     pub fn try_touch_activity_slot(&self, slot: &IdleActivitySlot) -> bool {
-        if slot.generation != self.idle_generation.load(Ordering::Acquire) {
+        if slot.generation != self.store.idle_generation.load(Ordering::Acquire) {
             return false;
         }
         if slot.kind == IdleGroupKind::Selector || slot.timeout_ns == 0 {
@@ -603,7 +609,7 @@ impl AliveDialerSet {
             let has_custom_url = if let Some(url) = custom_url {
                 let now = Instant::now();
                 {
-                    let mut url_states = self.url_states.write();
+                    let mut url_states = self.store.url_states.write();
                     for ((_, state_url), state) in url_states.iter_mut() {
                         if state_url == &url {
                             state.cooldown_until = now;
@@ -678,7 +684,7 @@ impl AliveDialerSet {
             return false;
         };
         let idx_v4 = alive_index(domain, IpVersion::V4);
-        let states = self.states.read();
+        let states = self.store.states.read();
         groups.iter().any(|group| {
             let Some(entry) = idle.groups.get(group) else {
                 return false;
@@ -742,7 +748,7 @@ impl AliveDialerSet {
             let Some(url) = self.group_check_urls.read().get(group).cloned() else {
                 continue;
             };
-            if let Some(state) = self.url_states.write().get_mut(&(tag.clone(), url)) {
+            if let Some(state) = self.store.url_states.write().get_mut(&(tag.clone(), url)) {
                 state.cooldown_until = now;
             }
             self.enqueue_url_group_wake(group);

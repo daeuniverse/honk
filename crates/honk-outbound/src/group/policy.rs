@@ -258,9 +258,11 @@ impl GroupManager {
             && !self.alive_set.as_ref().is_some_and(|alive| {
                 candidates.iter().any(|c| {
                     alive
+                        .store()
                         .get_moving_average(c.node.id, ProbeDomain::DataUdp, ipver)
                         .is_some()
                         || alive
+                            .store()
                             .get_moving_average(c.node.id, ProbeDomain::DnsUdp, ipver)
                             .is_some()
                 })
@@ -496,19 +498,23 @@ impl GroupManager {
                     .alive_set
                     .as_ref()
                     .and_then(|a| a.get_avg_latency_for_url(tag, url)),
-                None => self
-                    .alive_set
-                    .as_ref()
-                    .and_then(|a| a.get_moving_average(node.id, ProbeDomain::Tcp, ipver)),
+                None => self.alive_set.as_ref().and_then(|a| {
+                    a.store()
+                        .get_moving_average(node.id, ProbeDomain::Tcp, ipver)
+                }),
             },
             SelectionNetwork::Udp => self
                 .alive_set
                 .as_ref()
-                .and_then(|a| a.get_moving_average(node.id, ProbeDomain::DataUdp, ipver))
+                .and_then(|a| {
+                    a.store()
+                        .get_moving_average(node.id, ProbeDomain::DataUdp, ipver)
+                })
                 .or_else(|| {
-                    self.alive_set
-                        .as_ref()
-                        .and_then(|a| a.get_moving_average(node.id, ProbeDomain::DnsUdp, ipver))
+                    self.alive_set.as_ref().and_then(|a| {
+                        a.store()
+                            .get_moving_average(node.id, ProbeDomain::DnsUdp, ipver)
+                    })
                 }),
         };
         let latency = latency.unwrap_or(Duration::MAX);

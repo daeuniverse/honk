@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 
 #[test]
 fn selection_reason_instrumentation_preserves_existing_winners() {
@@ -19,7 +20,7 @@ fn selection_reason_instrumentation_preserves_existing_winners() {
 
     let last_resort = node("last-resort");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(last_resort.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(last_resort.id, ProbeDomain::Tcp, IpVersion::V4));
     let last_resort_manager = super::super::super::GroupManager::with_alive_set(
         &[group("score", std::slice::from_ref(&last_resort))],
         std::slice::from_ref(&last_resort),
@@ -548,7 +549,7 @@ fn selection_reason_counting_respects_apply_and_filter_boundaries() {
     let live = [node("live-a"), node("live-b")];
     let all_nodes = [dead.clone(), live[0].clone(), live[1].clone()];
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(dead.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(dead.id, ProbeDomain::Tcp, IpVersion::V4));
     let groups = [
         selector_with_children("dead-path", std::slice::from_ref(&dead), &[]),
         group_with_children("target-top", &all_nodes, &["dead-path"]),

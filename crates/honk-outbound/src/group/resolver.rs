@@ -872,7 +872,11 @@ mod native_probe_tests {
             .collect();
         assert_eq!(leaves, [nodes[0].id, nodes[1].id, nodes[0].id]);
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[0].id,
+                domain,
+                IpVersion::V4,
+            ));
             assert_eq!(
                 manager
                     .probe_leaf(GroupMember::Node(&nodes[0]), domain, IpVersion::V4)
@@ -936,12 +940,12 @@ mod native_probe_tests {
                 .probe_leaf(member, ProbeDomain::DataUdp, IpVersion::V6)
                 .is_none()
         );
-        alive.record_probe_latency(
+        alive.apply_signal(crate::alive::HealthSignal::ProbeSuccess(
             nodes[1].id,
             ProbeDomain::DataUdp,
             IpVersion::V6,
             Duration::from_millis(10),
-        );
+        ));
         assert_eq!(
             manager
                 .probe_leaf(member, ProbeDomain::DataUdp, IpVersion::V6)
@@ -959,7 +963,11 @@ mod native_probe_tests {
             None
         );
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[1].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[1].id,
+                domain,
+                IpVersion::V4,
+            ));
         }
         assert_eq!(
             manager
@@ -968,7 +976,11 @@ mod native_probe_tests {
             Some(nodes[0].id)
         );
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[0].id,
+                domain,
+                IpVersion::V4,
+            ));
         }
         assert!(
             manager

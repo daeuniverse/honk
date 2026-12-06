@@ -150,11 +150,11 @@ impl UdpEndpoint {
                     return;
                 }
             }
-            alive.report_available_traffic(
+            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
                 self.node_id,
                 honk_outbound::alive::ProbeDomain::DataUdp,
                 self.health_family,
-            );
+            ));
         }
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::udp_endpoint::source::{SourceReplyTarget, SourceScope};
 use honk_config::node::{Node, OutboundConfig, VlessConfig, VlessUdpEncoding, VlessUdpPath};
+use honk_outbound::alive::HealthSignal::TrafficFailure;
 use honk_outbound::runtime::OutboundRuntimeRegistry;
 use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
@@ -945,13 +946,13 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         identity_b.1,
     ));
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
-    assert!(alive.is_alive_for(
+    assert!(alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -959,7 +960,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let remote_end = io::Error::new(io::ErrorKind::ConnectionAborted, "remote source END");
     assert!(!owner.handle_transport_error(&remote_end));
     owner.fail(ScoreOutcome::from_io_error(&remote_end), Some(&remote_end));
-    assert!(!alive.is_alive_for(
+    assert!(!alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,

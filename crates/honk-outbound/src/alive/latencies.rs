@@ -96,7 +96,6 @@ impl Latencies10 {
         None
     }
 
-    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         self.len
     }
@@ -123,6 +122,10 @@ impl SyncLatencies10 {
 
     pub(crate) fn last_real_sample(&self) -> Option<LatencySample> {
         self.inner.lock().last_real_sample()
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.inner.lock().count()
     }
 }
 

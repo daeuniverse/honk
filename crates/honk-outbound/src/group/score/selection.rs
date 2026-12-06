@@ -225,6 +225,18 @@ impl super::GroupManager {
         self.dial_plan_with_routes(group_name, context, original, false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn dial_plan_aggregate(
+        &self,
+        group_name: &str,
+        network: SelectionNetwork,
+        domain: ProbeDomain,
+        family: IpVersion,
+    ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
+        let context = ScoreSelectionContext::aggregate(network, domain, family);
+        self.dial_plan_for_target(group_name, &context, None)
+    }
+
     /// Select a target for a packet dialer that can open only a node's own transport.
     pub fn node_packet_dial_plan(
         &self,

@@ -1,4 +1,5 @@
 use super::*;
+use honk_outbound::alive::HealthSignal::TrafficFailure;
 pub(super) mod closure;
 
 #[cfg(feature = "native-api")]
@@ -2217,15 +2218,11 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
         );
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 7);
         assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
-        assert!(
-            alive
-                .get_probe_history(
-                    TEST_NODE_ID,
-                    honk_outbound::alive::ProbeDomain::DataUdp,
-                    honk_outbound::alive::IpVersion::V4
-                )
-                .is_empty()
-        );
+        assert!(!alive.store().has_probe_sample(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ));
     }
 }
 
@@ -2673,13 +2670,11 @@ async fn udp_endpoint_worker_keeps_flow_alive_on_congested_steady_send() {
         b"first".len() as u64
     );
     assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            )
-            .is_empty(),
+        !alive.store().has_probe_sample(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
         "send congestion must not report the node unavailable"
     );
 }
@@ -2721,15 +2716,11 @@ async fn udp_endpoint_worker_keeps_first_packet_rejection_health_neutral() {
         honk_outbound::proxy::packet_error_class(&error),
         honk_outbound::proxy::PacketErrorClass::Rejected
     );
-    assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            )
-            .is_empty()
-    );
+    assert!(!alive.store().has_probe_sample(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
 }
 
 #[tokio::test]
@@ -2768,15 +2759,11 @@ async fn udp_endpoint_worker_keeps_steady_packet_rejection_health_neutral() {
         honk_outbound::proxy::packet_error_class(&error),
         honk_outbound::proxy::PacketErrorClass::Rejected
     );
-    assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            )
-            .is_empty()
-    );
+    assert!(!alive.store().has_probe_sample(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
 }
 
 #[tokio::test]
@@ -3015,13 +3002,19 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         })
     );
     assert!(pool.is_empty());
-    let history = alive.get_probe_history(
+    assert!(alive.store().has_probe_sample(
         TEST_NODE_ID,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
+    ));
+    assert_eq!(
+        alive.store().failure_counts(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        ),
+        (0, 1)
     );
-    assert_eq!(history.len(), 1);
-    assert!(!history[0].success);
     assert_eq!(
         pool.global_payload_bytes.available_permits(),
         GLOBAL_PAYLOAD_CAPACITY
@@ -3102,15 +3095,11 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
     assert_eq!(pool.driver_count(), 0);
     assert!(endpoint.dead.load(Ordering::Acquire));
     assert_eq!(stats.snapshot()["shutdown-node"].active_conns, 0);
-    assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                honk_outbound::alive::IpVersion::V4,
-            )
-            .is_empty()
-    );
+    assert!(!alive.store().has_probe_sample(
+        TEST_NODE_ID,
+        honk_outbound::alive::ProbeDomain::DataUdp,
+        honk_outbound::alive::IpVersion::V4,
+    ));
     assert_eq!(
         removal,
         Some(EndpointRemoval {
@@ -3298,16 +3287,22 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
             })
         );
         assert!(pool.is_empty());
-        let history = alive.get_probe_history(
+        let sampled = alive.store().has_probe_sample(
+            TEST_NODE_ID,
+            honk_outbound::alive::ProbeDomain::DataUdp,
+            honk_outbound::alive::IpVersion::V4,
+        );
+        let failures = alive.store().failure_counts(
             TEST_NODE_ID,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
         );
         if upstream_failure {
-            assert_eq!(history.len(), 1);
-            assert!(!history[0].success);
+            assert!(sampled);
+            assert_eq!(failures, (0, 1));
         } else {
-            assert!(history.is_empty(), "local reply errors are health-neutral");
+            assert!(!sampled, "local reply errors are health-neutral");
+            assert_eq!(failures, (0, 0), "local reply errors are health-neutral");
         }
         assert!(matches!(
             removed_rx.try_recv(),
@@ -3478,11 +3473,11 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
         })));
         // DataUdp retires on the 50th traffic failure; the driver supplies the last one.
         for _ in 0..49 {
-            alive.report_unavailable_traffic(
+            alive.apply_signal(TrafficFailure(
                 TEST_NODE_ID,
                 honk_outbound::alive::ProbeDomain::DataUdp,
                 honk_outbound::alive::IpVersion::V4,
-            );
+            ));
         }
 
         let slow_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();

@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::tests::support::NativeFlowApi;
 use honk_netstack::MemoryBudget;
+use honk_outbound::alive::HealthSignal::TrafficFailure;
 
 #[tokio::test]
 async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
@@ -201,11 +202,11 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
                 callback_pool.remove_by_node(node);
             })));
             for _ in 0..49 {
-                alive.report_unavailable_traffic(
+                alive.apply_signal(TrafficFailure(
                     TEST_NODE_ID,
                     honk_outbound::alive::ProbeDomain::DataUdp,
                     honk_outbound::alive::IpVersion::V4,
-                );
+                ));
             }
         }
         let queue = lease.take_queue_receiver().unwrap();

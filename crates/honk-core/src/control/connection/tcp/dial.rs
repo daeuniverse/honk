@@ -239,8 +239,13 @@ impl ControlPlaneHandle {
                     Ok((Ok((stream, fresh)), idx, elapsed, target, reporter, native, stamp)) => {
                         if stamp.is_none() {
                             let owner = target.node.id;
-                            ctx.alive_set
-                                .report_available_traffic(owner, ProbeDomain::Tcp, ipver);
+                            ctx.alive_set.apply_signal(
+                                honk_outbound::alive::HealthSignal::TrafficSuccess(
+                                    owner,
+                                    ProbeDomain::Tcp,
+                                    ipver,
+                                ),
+                            );
                             if fresh
                                 && ctx.alive_set.report_dial_latency(
                                     owner,

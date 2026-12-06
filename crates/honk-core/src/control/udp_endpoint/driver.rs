@@ -399,11 +399,11 @@ fn report_flow_failure(
     {
         evidence.report_failure(error);
     } else {
-        alive_set.report_unavailable_traffic(
+        alive_set.apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
             endpoint.node_id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             family,
-        );
+        ));
     }
 }
 

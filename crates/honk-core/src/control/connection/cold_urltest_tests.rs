@@ -93,6 +93,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         assert!(
             handle
                 .alive_set
+                .store()
                 .is_alive_for(blocked.id, ProbeDomain::Tcp, IpVersion::V4)
         );
         let Err(error) = result else {
@@ -187,6 +188,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     assert!(
         handle
             .alive_set
+            .store()
             .is_alive_for(blocked.id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(handle.connection_pool.acquire_ready(&key).await.is_none());

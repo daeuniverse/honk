@@ -1,3 +1,4 @@
+use honk_outbound::alive::HealthSignal::TrafficSuccess;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -46,7 +47,11 @@ fn bench_group_selection(c: &mut Criterion) {
     ];
     let alive = Arc::new(AliveDialerSet::new());
     let manager = GroupManager::with_alive_set(&groups, &nodes, Some(Arc::clone(&alive)));
-    alive.report_available_traffic(nodes[0].id, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(
+        nodes[0].id,
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+    ));
 
     let score_nodes: Vec<_> = (0..64)
         .map(|index| node(&format!("score-{index}")))
@@ -101,11 +106,11 @@ fn bench_group_selection(c: &mut Criterion) {
     });
     group.bench_function("clean_health_success", |b| {
         b.iter(|| {
-            alive.report_available_traffic(
+            alive.apply_signal(TrafficSuccess(
                 black_box(nodes[0].id),
                 ProbeDomain::DataUdp,
                 IpVersion::V4,
-            );
+            ));
         });
     });
     group.finish();

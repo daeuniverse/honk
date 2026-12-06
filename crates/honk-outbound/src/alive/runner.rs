@@ -150,7 +150,7 @@ impl AliveDialerSet {
         Ok(ProbeCancellation {
             mode: Some(self.health_mode.clone()),
             #[cfg(feature = "owned-tasks")]
-            resolver_tasks: self.health_observations.read().is_some().then(|| {
+            resolver_tasks: self.store.health_observations.read().is_some().then(|| {
                 Arc::clone(
                     self.health_resolver_tasks
                         .lock()
@@ -370,24 +370,26 @@ impl AliveDialerSet {
             let suspended = self.is_probe_suspended(id);
             let tcp_due = if suspended {
                 self.needs_idle_recovery(id, ProbeDomain::Tcp)
-                    && !self.is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
+                    && !self.store.is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
                     && self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4)
             } else {
                 [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                    !self.is_alive_for(id, ProbeDomain::Tcp, ipver)
+                    !self.store.is_alive_for(id, ProbeDomain::Tcp, ipver)
                         && self.should_probe(id, ProbeDomain::Tcp, ipver)
                 })
             };
             let udp_due = if suspended {
                 self.needs_idle_recovery(id, ProbeDomain::DataUdp)
-                    && !self.is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
+                    && !self
+                        .store
+                        .is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
                     && self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
             } else {
                 [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
                     .into_iter()
                     .any(|domain| {
                         [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                            !self.is_alive_for(id, domain, ipver)
+                            !self.store.is_alive_for(id, domain, ipver)
                                 && self.should_probe(id, domain, ipver)
                         })
                     })
@@ -409,52 +411,95 @@ impl AliveDialerSet {
         self.run_probe_batch(due, timeout, concurrency, &cancel)
             .await;
         if !cancel.is_cancelled() {
-            self.run_custom_url_recovery_cycle(timeout, concurrency, &cancel)
-                .await;
+            self.run_custom_url_sweep(
+                CustomUrlSweep::RecoveryOnly { concurrency },
+                timeout,
+                &cancel,
+            )
+            .await;
         }
     }
 
-    async fn run_custom_url_recovery_cycle(
+    async fn run_custom_url_sweep(
         self: &Arc<Self>,
+        scope: CustomUrlSweep<'_>,
         timeout: Duration,
-        concurrency: usize,
         cancel: &ProbeCancellation,
     ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return;
         }
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-        let mut join_set = tokio::task::JoinSet::new();
+        let group_urls: Vec<(String, String)> = match scope {
+            CustomUrlSweep::GroupWoken { group, .. } => {
+                let Some(url) = self.group_check_urls.read().get(group).cloned() else {
+                    return;
+                };
+                vec![(group.to_owned(), url)]
+            }
+            CustomUrlSweep::FullCycle { .. }
+            | CustomUrlSweep::RecoveryOnly { .. }
+            | CustomUrlSweep::NodeTriggered { .. } => self.group_check_urls(),
+        };
+        if group_urls.is_empty() {
+            return;
+        }
+
         let native_epoch = self.health_epoch();
+        let now = Instant::now();
+        let semaphore = scope
+            .concurrency()
+            .map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1))));
+        let mut join_set = tokio::task::JoinSet::new();
+
         for (group, url) in group_urls {
             if cancel.is_cancelled() {
                 break;
             }
             let members = self.url_members_for(&group);
-            if members.is_empty()
-                || members
-                    .iter()
-                    .all(|member| self.is_alive_for_url(&member.tag, &url))
-            {
+            if members.is_empty() {
                 continue;
             }
+            match scope {
+                CustomUrlSweep::RecoveryOnly { .. }
+                    if members
+                        .iter()
+                        .all(|member| self.is_alive_for_url(&member.tag, &url)) =>
+                {
+                    continue;
+                }
+                CustomUrlSweep::NodeTriggered { node_id }
+                    if !members.iter().any(|member| member.leaf == node_id) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             let idle = self.is_group_idle(&group);
-            let all_dead = !members
-                .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
-            let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
+            let pinned = match scope {
+                CustomUrlSweep::FullCycle { .. } => {
+                    idle.then(|| self.pinned_url_members_for(&group))
+                }
+                CustomUrlSweep::RecoveryOnly { .. }
+                | CustomUrlSweep::NodeTriggered { .. }
+                | CustomUrlSweep::GroupWoken { .. } => {
+                    let all_dead = !members
+                        .iter()
+                        .any(|member| self.is_alive_for_url(&member.tag, &url));
+                    (idle && !all_dead).then(|| self.pinned_url_members_for(&group))
+                }
+            };
             if pinned.as_ref().is_some_and(HashSet::is_empty) {
+                if matches!(scope, CustomUrlSweep::FullCycle { .. }) {
+                    tracing::trace!(
+                        "Skipping custom-URL health checks for idle group '{}'",
+                        group
+                    );
+                }
                 continue;
             }
             for member in members {
                 if cancel.is_cancelled() {
                     break;
-                }
-                if self.is_alive_for_url(&member.tag, &url)
-                    || !self.should_probe_url(&member.tag, &url)
-                {
-                    continue;
                 }
                 if pinned
                     .as_ref()
@@ -462,12 +507,60 @@ impl AliveDialerSet {
                 {
                     continue;
                 }
-                let this = Arc::clone(self);
-                let url = url.clone();
-                let permit = Arc::clone(&semaphore);
-                join_set.spawn(async move {
-                    let _p = permit.acquire().await;
-                    this.probe_node_with_url(
+                match scope {
+                    CustomUrlSweep::FullCycle { .. } => {
+                        if !self.should_probe_url(&member.tag, &url) {
+                            continue;
+                        }
+                    }
+                    CustomUrlSweep::RecoveryOnly { .. } => {
+                        if self.is_alive_for_url(&member.tag, &url)
+                            || !self.should_probe_url(&member.tag, &url)
+                        {
+                            continue;
+                        }
+                    }
+                    CustomUrlSweep::NodeTriggered { node_id } => {
+                        if member.leaf != node_id {
+                            continue;
+                        }
+                        if let Some(state) = self
+                            .store
+                            .url_states
+                            .write()
+                            .get_mut(&(member.tag.clone(), url.clone()))
+                        {
+                            state.cooldown_until = now;
+                        }
+                    }
+                    CustomUrlSweep::GroupWoken { .. } => {
+                        if let Some(state) = self
+                            .store
+                            .url_states
+                            .write()
+                            .get_mut(&(member.tag.clone(), url.clone()))
+                        {
+                            state.cooldown_until = now;
+                        }
+                    }
+                }
+                if let Some(permit) = semaphore.as_ref() {
+                    let this = Arc::clone(self);
+                    let url = url.clone();
+                    let permit = Arc::clone(permit);
+                    join_set.spawn(async move {
+                        let _p = permit.acquire().await;
+                        this.probe_node_with_url(
+                            &member.tag,
+                            member.leaf,
+                            &url,
+                            timeout,
+                            member.native.zip(native_epoch),
+                        )
+                        .await;
+                    });
+                } else {
+                    self.probe_node_with_url(
                         &member.tag,
                         member.leaf,
                         &url,
@@ -475,72 +568,12 @@ impl AliveDialerSet {
                         member.native.zip(native_epoch),
                     )
                     .await;
-                });
+                }
             }
         }
         while let Some(result) = join_set.join_next().await {
             if result.is_err() {
                 self.health_worker_failed();
-            }
-        }
-    }
-
-    async fn probe_triggered_custom_urls(
-        &self,
-        node_id: Uuid,
-        timeout: Duration,
-        cancel: &ProbeCancellation,
-    ) {
-        let group_urls = self.group_check_urls();
-        if group_urls.is_empty() || cancel.is_cancelled() {
-            return;
-        }
-        let native_epoch = self.health_epoch();
-        let now = Instant::now();
-        for (group, url) in group_urls {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let members = self.url_members_for(&group);
-            if !members.iter().any(|member| member.leaf == node_id) {
-                continue;
-            }
-            let idle = self.is_group_idle(&group);
-            let all_dead = !members
-                .iter()
-                .any(|member| self.is_alive_for_url(&member.tag, &url));
-            let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(&group));
-            if pinned.as_ref().is_some_and(HashSet::is_empty) {
-                continue;
-            }
-            for member in members {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                if member.leaf != node_id {
-                    continue;
-                }
-                if pinned
-                    .as_ref()
-                    .is_some_and(|pins| !pins.contains(&member.tag))
-                {
-                    continue;
-                }
-                if let Some(state) = self
-                    .url_states
-                    .write()
-                    .get_mut(&(member.tag.clone(), url.clone()))
-                {
-                    state.cooldown_until = now;
-                }
-                self.probe_node_with_url(
-                    &member.tag,
-                    member.leaf,
-                    &url,
-                    timeout,
-                    member.native.zip(native_epoch),
-                )
-                .await;
             }
         }
     }
@@ -555,65 +588,13 @@ impl AliveDialerSet {
             return;
         };
         let cancel = permit.cancellation();
-        let Some(url) = self.group_check_urls.read().get(group).cloned() else {
-            return;
-        };
-        let members = self.url_members_for(group);
-        if members.is_empty() || cancel.is_cancelled() {
-            return;
-        }
-        let idle = self.is_group_idle(group);
-        let all_dead = !members
-            .iter()
-            .any(|member| self.is_alive_for_url(&member.tag, &url));
-        let pinned = (idle && !all_dead).then(|| self.pinned_url_members_for(group));
-        if pinned.as_ref().is_some_and(HashSet::is_empty) {
-            return;
-        }
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-        let mut join_set = tokio::task::JoinSet::new();
-        let native_epoch = self.health_epoch();
-        let now = Instant::now();
-        for member in members {
-            if cancel.is_cancelled() {
-                break;
-            }
-            if pinned
-                .as_ref()
-                .is_some_and(|pins| !pins.contains(&member.tag))
-            {
-                continue;
-            }
-            if let Some(state) = self
-                .url_states
-                .write()
-                .get_mut(&(member.tag.clone(), url.clone()))
-            {
-                state.cooldown_until = now;
-            }
-            let this = Arc::clone(self);
-            let url = url.clone();
-            let permit = Arc::clone(&semaphore);
-            join_set.spawn(async move {
-                let _p = permit.acquire().await;
-                this.probe_node_with_url(
-                    &member.tag,
-                    member.leaf,
-                    &url,
-                    timeout,
-                    member.native.zip(native_epoch),
-                )
-                .await;
-            });
-        }
-        while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
-            }
-        }
+        self.run_custom_url_sweep(
+            CustomUrlSweep::GroupWoken { group, concurrency },
+            timeout,
+            &cancel,
+        )
+        .await;
     }
-
-    /// Run health check cycle with concurrent probing.
     ///
     /// Node and route work share available slots (default 10). TCP backoff
     /// does not gate the shared UDP probe; emergency TCP probes retain their
@@ -669,58 +650,14 @@ impl AliveDialerSet {
         if !has_registered_nodes || cancel.is_cancelled() {
             return;
         }
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-        let mut join_set = tokio::task::JoinSet::new();
-
         // Per-group custom check URLs (sing-box urltest `url` option):
         // probe each group's members against its own target. Members are
         // (tag, leaf) pairs resolved fresh every cycle — for a sub-group
         // member the probe dials its CURRENT pick, and the result is
         // recorded under the sub-group's tag (sing-box RealTag semantics),
         // so nested groups rank correctly even as sub-picks change.
-        let native_epoch = self.health_epoch();
-        for (group, url) in self.group_check_urls() {
-            let idle = self.is_group_idle(&group);
-            let pinned = idle.then(|| self.pinned_url_members_for(&group));
-            if pinned.as_ref().is_some_and(HashSet::is_empty) {
-                tracing::trace!(
-                    "Skipping custom-URL health checks for idle group '{}'",
-                    group
-                );
-                continue;
-            }
-            for member in self.url_members_for(&group) {
-                if pinned
-                    .as_ref()
-                    .is_some_and(|pins| !pins.contains(&member.tag))
-                {
-                    continue;
-                }
-                if !self.should_probe_url(&member.tag, &url) {
-                    continue;
-                }
-                let this = self.clone();
-                let url = url.clone();
-                let permit = semaphore.clone();
-                join_set.spawn(async move {
-                    let _p = permit.acquire().await;
-                    this.probe_node_with_url(
-                        &member.tag,
-                        member.leaf,
-                        &url,
-                        timeout,
-                        member.native.zip(native_epoch),
-                    )
-                    .await;
-                });
-            }
-        }
-
-        while let Some(result) = join_set.join_next().await {
-            if result.is_err() {
-                self.health_worker_failed();
-            }
-        }
+        self.run_custom_url_sweep(CustomUrlSweep::FullCycle { concurrency }, timeout, &cancel)
+            .await;
     }
     pub fn spawn_health_check_loop(
         self: &Arc<Self>,
@@ -801,7 +738,7 @@ impl AliveDialerSet {
                     node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
                         if let Some(id) = node {
                             {
-                                let mut states = this.states.write();
+                                let mut states = this.store.states.write();
                                 // The emergency probe runs TCP only; UDP
                                 // backoff stays with the UDP domains.
                                 if let Some(entry) = states.get_mut(&id) {
@@ -817,8 +754,12 @@ impl AliveDialerSet {
                                     let cancel = permit.cancellation();
                                     this.probe_node(id, timeout).await;
                                     if this.take_trigger_custom_urls(id) {
-                                        this.probe_triggered_custom_urls(id, timeout, &cancel)
-                                            .await;
+                                        this.run_custom_url_sweep(
+                                            CustomUrlSweep::NodeTriggered { node_id: id },
+                                            timeout,
+                                            &cancel,
+                                        )
+                                        .await;
                                     }
                                 }
                                 this.finish_trigger_probe(id);
@@ -834,5 +775,24 @@ impl AliveDialerSet {
                 }
             }
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CustomUrlSweep<'a> {
+    FullCycle { concurrency: usize },
+    RecoveryOnly { concurrency: usize },
+    NodeTriggered { node_id: Uuid },
+    GroupWoken { group: &'a str, concurrency: usize },
+}
+
+impl CustomUrlSweep<'_> {
+    const fn concurrency(self) -> Option<usize> {
+        match self {
+            Self::FullCycle { concurrency }
+            | Self::RecoveryOnly { concurrency }
+            | Self::GroupWoken { concurrency, .. } => Some(concurrency),
+            Self::NodeTriggered { .. } => None,
+        }
     }
 }

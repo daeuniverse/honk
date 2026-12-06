@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, ProbeSuccess};
 use crate::group::observation::ObservedMember;
 use crate::runtime::flow_observation::{FlowContext, FlowObserver};
 
@@ -123,18 +124,18 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         nodes.iter().map(|node| node.id).collect(),
     );
     let alive = Arc::new(AliveDialerSet::new());
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nodes[0].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
-    alive.record_probe_latency(
+    ));
+    alive.apply_signal(ProbeSuccess(
         nodes[1].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(80),
-    );
+    ));
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(Arc::clone(&alive)));
     let context = context(SelectionNetwork::Tcp, IpVersion::V4);
     assert_eq!(
@@ -143,12 +144,12 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
             .id,
         nodes[0].id
     );
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nodes[0].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(190),
-    );
+    ));
     let plan = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     let facts = plan.observation.unwrap();
     let decision = &facts.decisions[0];
@@ -163,7 +164,7 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
             .collect::<Vec<_>>(),
         [Some(100.0), Some(80.0)]
     );
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     let replacement = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     assert_eq!(replacement.entries[0].node.id, nodes[1].id);
     assert_eq!(
@@ -359,7 +360,7 @@ fn rejected_family_and_final_preflight_survive_ipv4_fallback() {
     let alive = Arc::new(AliveDialerSet::new());
     for node in &nodes {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(node.id, domain, IpVersion::V6);
+            alive.apply_signal(ForceDown(node.id, domain, IpVersion::V6));
         }
     }
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(alive));
@@ -412,7 +413,7 @@ fn fallback_reports_dead_incumbent_without_reconstructing_it_after_mutation() {
             .id,
         nodes[0].id
     );
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     let plan = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     let facts = plan.observation.unwrap();
     let decision = &facts.decisions[0];
@@ -530,12 +531,12 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
     );
     let alive = Arc::new(AliveDialerSet::new());
     for (index, node) in nodes.iter().enumerate() {
-        alive.record_probe_latency(
+        alive.apply_signal(ProbeSuccess(
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis((4 - index) as u64),
-        );
+        ));
     }
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(alive));
     let context = context(SelectionNetwork::Tcp, IpVersion::V4);

@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 #[test]
 fn normalizes_domain_key_and_keeps_target_dimensions_independent() {
     let nodes = [node("a"), node("b")];
@@ -235,7 +236,7 @@ fn nested_final_feedback_reaches_score_ancestors_and_probe_membership() {
     let outer = group_with_children("outer", &[], &["bridge"]);
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V4));
     }
     let manager = super::super::super::GroupManager::with_alive_set(
         &[
@@ -284,7 +285,7 @@ fn nested_final_feedback_reaches_score_ancestors_and_probe_membership() {
 fn nested_score_last_resort_keeps_child_attribution() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = group("parent", &[]);
     parent.groups.push(child.name.clone());
@@ -313,7 +314,7 @@ fn nested_score_last_resort_keeps_child_attribution() {
 fn deep_score_last_resort_keeps_every_attribution() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut middle = group("middle", &[]);
     middle.groups.push(child.name.clone());
@@ -347,7 +348,7 @@ fn deep_score_last_resort_keeps_every_attribution() {
 fn selector_tcp_last_resort_keeps_the_chosen_member_chain() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = selector_with_children("parent", std::slice::from_ref(&leaf), &["child"]);
     parent.default = Some("child".into());
@@ -376,7 +377,7 @@ fn selector_tcp_last_resort_keeps_the_chosen_member_chain() {
 fn duplicate_direct_leaf_stays_direct_on_last_resort() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = group("parent", std::slice::from_ref(&leaf));
     parent.groups.push(child.name.clone());
@@ -696,7 +697,7 @@ fn network_target_and_family_buckets_are_isolated() {
 fn dead_candidate_is_excluded_before_scoring() {
     let nodes = [node("a"), node("b")];
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     let manager = super::super::super::GroupManager::with_alive_set(
         &[group("score", &nodes)],
         &nodes,
@@ -984,4 +985,45 @@ fn urltest_retry_plan_keeps_the_group_in_the_selection_chain() {
             "the retry plan promises the same chain as an ordinary plan"
         );
     }
+}
+
+#[test]
+fn raw_probe_guard_reports_connected_io_and_timeout_to_score() {
+    use crate::alive::{RawProbeGuard, RawProbeOutcome};
+    let nodes = [node("a"), node("b")];
+    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
+    let ctx =
+        ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
+    let mk = |id| {
+        let reporter = manager
+            .feedback_for_node(id, ctx.clone())
+            .expect("score feedback")
+            .with_source(ScoreSource::HealthProbe)
+            .start();
+        Box::new(reporter) as Box<dyn RawProbeGuard>
+    };
+
+    for _ in 0..4 {
+        mk(nodes[0].id).finish(RawProbeOutcome::Connected(Duration::from_millis(500)));
+        mk(nodes[1].id).finish(RawProbeOutcome::Connected(Duration::from_millis(5)));
+    }
+    assert_eq!(
+        manager
+            .get_score_selection_for_network("score", SelectionNetwork::Tcp)
+            .as_deref(),
+        Some("b"),
+        "Connected raw probe latency must rank the faster leaf ahead"
+    );
+
+    for _ in 0..4 {
+        mk(nodes[1].id).finish(RawProbeOutcome::Timeout);
+        mk(nodes[1].id).finish(RawProbeOutcome::Io(std::io::ErrorKind::ConnectionRefused));
+    }
+    assert_eq!(
+        manager
+            .get_score_selection_for_network("score", SelectionNetwork::Tcp)
+            .as_deref(),
+        Some("a"),
+        "Timeout/Io raw probe outcomes must demote the failing leaf"
+    );
 }

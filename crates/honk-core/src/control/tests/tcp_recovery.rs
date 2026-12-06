@@ -1,5 +1,6 @@
 use super::*;
 use anyhow::Context as _;
+use honk_outbound::alive::HealthSignal::{ForceDown, ProbeSuccess};
 
 #[tokio::test]
 async fn tcp_authoritative_dial_failure_retries_with_replacement() -> anyhow::Result<()> {
@@ -59,12 +60,12 @@ async fn tcp_urltest_retries_the_same_leaf_through_the_remaining_exit() -> anyho
     handle
         .alive_set
         .register_node(bad.id, bad.name, Some(bad.address));
-    handle.alive_set.record_probe_latency(
+    handle.alive_set.apply_signal(ProbeSuccess(
         leaf.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(1),
-    );
+    ));
 
     let mut client = TcpStream::connect(target).await?;
     let (accepted, peer) = destination.accept().await?;
@@ -78,7 +79,7 @@ async fn tcp_urltest_retries_the_same_leaf_through_the_remaining_exit() -> anyho
         // Publish liveness while the primary is in flight so only the other route can retry.
         handle
             .alive_set
-            .report_unavailable_forced(bad.id, ProbeDomain::Tcp, IpVersion::V4);
+            .apply_signal(ForceDown(bad.id, ProbeDomain::Tcp, IpVersion::V4));
         drop(failed);
         let (mut upstream, _) = destination.accept().await?;
         client.write_u8(b'q').await?;
@@ -397,18 +398,18 @@ async fn loopback_recovery(
     let retirement = support::TestRetirement::start(&handle);
 
     // Warm URLTest measurements: a (1ms) wins over b (50ms).
-    handle.alive_set.record_probe_latency(
+    handle.alive_set.apply_signal(ProbeSuccess(
         node_a.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(1),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         node_b.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(50),
-    );
+    ));
     let gm = handle.group_manager.read().clone();
     if policy == honk_config::group::GroupPolicy::Score {
         train_score_setup(&gm, &node_a, &node_b, target);
@@ -719,11 +720,11 @@ async fn tcp_score_refusal_and_retirement_do_not_retry() -> anyhow::Result<()> {
             );
         }
         assert!(attempts.try_recv().is_err());
-        assert!(
-            handle
-                .alive_set
-                .is_alive_for(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4)
-        );
+        assert!(handle.alive_set.store().is_alive_for(
+            nodes[0].id,
+            ProbeDomain::Tcp,
+            IpVersion::V4
+        ));
         retirement.join(&handle).await?;
     }
     Ok(())
@@ -753,12 +754,12 @@ async fn tcp_urltest_retry_after_deadline_preserves_original_business() -> anyho
     let (handle, nodes, release, mut attempts) = held_score_handle(None, false, true);
     let retirement = support::TestRetirement::start(&handle);
     for (index, node) in nodes.iter().enumerate() {
-        handle.alive_set.record_probe_latency(
+        handle.alive_set.apply_signal(ProbeSuccess(
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis(1 + index as u64 * 50),
-        );
+        ));
     }
     let (_client, serve) = start_held_flow(&handle, &nodes).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
@@ -787,12 +788,12 @@ async fn tcp_urltest_retry_after_score_reload_requires_committed_pool() -> anyho
     let (handle, nodes, release, mut attempts) = held_score_handle(None, false, true);
     let retirement = support::TestRetirement::start(&handle);
     for (index, node) in nodes.iter().enumerate() {
-        handle.alive_set.record_probe_latency(
+        handle.alive_set.apply_signal(ProbeSuccess(
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis(1 + index as u64 * 50),
-        );
+        ));
     }
     let (_client, serve) = start_held_flow(&handle, &nodes).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));

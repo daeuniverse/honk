@@ -423,11 +423,11 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
                     1,
                     "the ready refill is not a second business attempt"
                 );
-                assert!(
-                    f.handle
-                        .alive_set
-                        .is_alive_for(f.node, ProbeDomain::Tcp, IpVersion::V4)
-                );
+                assert!(f.handle.alive_set.store().is_alive_for(
+                    f.node,
+                    ProbeDomain::Tcp,
+                    IpVersion::V4
+                ));
             }
             assert!(futures::poll!(std::pin::pin!(f.listener.accept())).is_pending());
             f.finish().await?;

@@ -19,6 +19,7 @@ use honk_core::dns::routing::DnsRouter;
 use honk_core::mode::ModeState;
 use honk_core::state::StateDb;
 use honk_core::state::cache::CacheDb;
+use honk_outbound::alive::HealthSignal::ProbeSuccess;
 use honk_outbound::alive::{IpVersion, ProbeDomain};
 use honk_outbound::proxy::ProxyRegistry;
 use std::net::SocketAddr;
@@ -1473,12 +1474,12 @@ async fn test_group_delay_omits_failed_members() {
     let http_addr = spawn_mock_http_server().await;
 
     // A lone transient failure must preserve the existing latency history.
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-a").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(123),
-    );
+    ));
 
     // The URL is https but the server speaks plaintext HTTP: the TLS
     // handshake fails, so both members are omitted from the result.
@@ -1497,7 +1498,7 @@ async fn test_group_delay_omits_failed_members() {
     );
 
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-a").id,
             ProbeDomain::Tcp,
             IpVersion::V4
@@ -1695,6 +1696,7 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
     assert!(
         app.state
             .alive_set
+            .store()
             .is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(
@@ -1759,12 +1761,12 @@ async fn node_delay_resolver_refusal_does_not_demote_node() {
                 .collect())
         })
     }));
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-a").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(123),
-    );
+    ));
     let client = http_client();
     for _ in 0..2 {
         let response = client
@@ -1806,12 +1808,12 @@ async fn test_nested_group_delay_endpoints() {
     let app = spawn_app_with_config(config, "", "").await;
     let client = http_client();
 
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-b").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(55),
-    );
+    ));
 
     let resp = client
         .get(app.url("/group/parent/delay?url=https://127.0.0.1:1/&timeout=1000"))
@@ -1826,7 +1828,7 @@ async fn test_nested_group_delay_endpoints() {
         "failed members must be omitted, got: {map:?}"
     );
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-b").id,
             ProbeDomain::Tcp,
             IpVersion::V4
@@ -1844,7 +1846,7 @@ async fn test_nested_group_delay_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), 503);
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-b").id,
             ProbeDomain::Tcp,
             IpVersion::V4

@@ -3,6 +3,7 @@
 //! Local mock servers exercise the real UDP, TCP, TLS, HTTP/2, QUIC, and
 //! HTTP/3 wire paths.
 
+use honk_outbound::alive::HealthSignal::{ForceDown, TrafficSuccess};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -689,7 +690,7 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
             let nodes = vec![entry, exit, chain, sibling];
             let alive = Arc::new(AliveDialerSet::new());
             for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-                alive.report_unavailable_forced(sibling_id, domain, IpVersion::V4);
+                alive.apply_signal(ForceDown(sibling_id, domain, IpVersion::V4));
             }
             let groups = [group];
             let manager = Arc::new(GroupManager::with_alive_set(
@@ -729,7 +730,11 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
                     .business_starts,
                 3
             );
-            alive.report_available_traffic(sibling_id, ProbeDomain::DataUdp, IpVersion::V4);
+            alive.apply_signal(TrafficSuccess(
+                sibling_id,
+                ProbeDomain::DataUdp,
+                IpVersion::V4,
+            ));
             let exclusions = || manager.score_reason_snapshot()[0].udp.fail_streak_excluded;
             let before = exclusions();
             let context = ScoreSelectionContext::aggregate(

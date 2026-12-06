@@ -1,4 +1,5 @@
 use super::*;
+use honk_outbound::alive::HealthSignal::TrafficFailure;
 const OTHER_SCORE_NODE_ID: uuid::Uuid = uuid::Uuid::from_u128(0x5c07e);
 
 #[tokio::test(flavor = "current_thread")]
@@ -72,11 +73,11 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let endpoint_c = source_endpoint(&pool, attachment_c, target_c, &stats, node.id, None);
 
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
     let a_endpoint = Arc::clone(&endpoint_a);
     let mut send_a = Box::pin(async move { a_endpoint.send_packet(b"from-a", true).await });
@@ -113,7 +114,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let queued_error = driver.wait_first_ack().await.unwrap_err();
     assert_eq!(queued_error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(endpoint_c.upload.load(Ordering::Relaxed), 0);
-    assert!(alive.is_alive_for(
+    assert!(alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -186,11 +187,11 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     drop(lease);
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
 
     // Advance the deadline without running the current-thread carrier writer.
@@ -244,7 +245,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
         io::ErrorKind::TimedOut
     );
     assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
-    assert!(!alive.is_alive_for(
+    assert!(!alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -337,11 +338,11 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let reporter = manager.feedback_for_node(node.id, context).unwrap().start();
 
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
     pool.remove(honk_datapath::ScopeId::HOST, client_addr, target_a);
     drop(endpoint_a);
@@ -360,7 +361,7 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
             .get_score_selection_for_network("score", honk_outbound::group::SelectionNetwork::Udp),
         before,
     );
-    assert!(alive.is_alive_for(
+    assert!(alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -599,11 +600,11 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         callback_pool.remove_by_node(node_id);
     })));
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
     owner.fail(honk_outbound::group::ScoreOutcome::NodeFailure, None);
     assert_eq!(deaths.load(Ordering::Relaxed), 1);
@@ -766,13 +767,13 @@ async fn post_admission_view_cancel_is_health_neutral() {
             (b"healthy".to_vec(), target_a)
         );
         for _ in 0..49 {
-            alive.report_unavailable_traffic(
+            alive.apply_signal(TrafficFailure(
                 node.id,
                 honk_outbound::alive::ProbeDomain::DataUdp,
                 honk_outbound::alive::IpVersion::V4,
-            );
+            ));
         }
-        assert!(alive.is_alive_for(
+        assert!(alive.store().is_alive_for(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
@@ -811,7 +812,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
                 .expect_err("cancelled source must refuse the sibling send");
         }
         wait_source_removed(&pool, &scope).await;
-        assert!(alive.is_alive_for(
+        assert!(alive.store().is_alive_for(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,

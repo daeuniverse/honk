@@ -435,14 +435,18 @@ mod tests {
             .unwrap()
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !alive
-                .get_probe_history(
+            while !alive.store().has_probe_sample(
+                honk_config::config::DIRECT_NODE_ID,
+                ProbeDomain::Tcp,
+                IpVersion::V4,
+            ) || alive
+                .store()
+                .get_last_latency(
                     honk_config::config::DIRECT_NODE_ID,
                     ProbeDomain::Tcp,
                     IpVersion::V4,
                 )
-                .iter()
-                .any(|record| record.success && record.latency.is_some())
+                .is_none()
             {
                 tokio::task::yield_now().await;
             }

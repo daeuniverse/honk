@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, TrafficSuccess};
 use std::collections::BTreeSet;
 
 fn members(count: usize) -> Vec<Node> {
@@ -385,7 +386,7 @@ fn representative_reconciliation_preserves_a_health_filtered_direct_leaf() {
         committed_ids(&manager, "score", &nodes),
         BTreeSet::from([nodes[0].id, nodes[1].id])
     );
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     manager
         .set_selector_choice(
             "choice",
@@ -407,8 +408,8 @@ fn representative_reconciliation_preserves_a_health_filtered_direct_leaf() {
         .begin()
         .unwrap()
         .finish(ScoreOutcome::Cancelled);
-    alive.report_available_traffic(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
-    alive.report_unavailable_forced(nodes[2].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
+    alive.apply_signal(ForceDown(nodes[2].id, ProbeDomain::Tcp, IpVersion::V4));
     let restored = manager.selection_plan_for_target("score", &target);
     assert_eq!(restored.entries[0].node.id, nodes[0].id);
     restored.entries[0]
@@ -437,7 +438,7 @@ fn health_filtering_replaces_an_unavailable_pool_without_extra_slots() {
     let before = committed_ids(&manager, "score", &nodes);
     assert_eq!(before.len(), 3);
     for node in &before {
-        alive.report_unavailable_forced(*node, ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(*node, ProbeDomain::Tcp, IpVersion::V4));
     }
     let plan = manager.selection_plan_for_target("score", &target);
     let entry = plan
@@ -593,7 +594,7 @@ fn withdrawn_children_are_replaced(change_choice: bool) {
         if before.contains(&pair[0].id) {
             let unavailable = &pair[usize::from(change_choice)];
             for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-                alive.report_unavailable_forced(unavailable.id, domain, IpVersion::V4);
+                alive.apply_signal(ForceDown(unavailable.id, domain, IpVersion::V4));
             }
             if change_choice {
                 manager
@@ -648,7 +649,7 @@ fn ipv4_pool_reconciliation_precedes_explicit_final() {
     score.final_outbound = Some("direct".into());
     let alive = Arc::new(crate::alive::AliveDialerSet::new());
     for (index, node) in nodes.iter().enumerate() {
-        alive.report_unavailable_forced(
+        alive.apply_signal(ForceDown(
             node.id,
             ProbeDomain::Tcp,
             if index < 3 {
@@ -656,7 +657,7 @@ fn ipv4_pool_reconciliation_precedes_explicit_final() {
             } else {
                 IpVersion::V6
             },
-        );
+        ));
     }
     let manager = GroupManager::with_alive_set(
         &[score, selector_with_children("outer", &[], &["score"])],
@@ -678,7 +679,7 @@ fn ipv4_pool_reconciliation_precedes_explicit_final() {
     let before = committed_ids(&manager, "score", &nodes);
     assert_eq!(before.len(), 3);
     for id in &before {
-        alive.report_unavailable_forced(*id, ProbeDomain::Tcp, IpVersion::V6);
+        alive.apply_signal(ForceDown(*id, ProbeDomain::Tcp, IpVersion::V6));
     }
     let plan = manager.selection_plan_for_target_with_health_fallback("outer", &target, None);
     assert_eq!(
@@ -720,7 +721,7 @@ fn pool_preflight_is_readonly_and_rejects_stale_authority() {
     drop(manager.selection_plan_for_target("score", &target));
     let before = committed_ids(&manager, "score", &nodes);
     for id in &before {
-        alive.report_unavailable_forced(*id, ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(*id, ProbeDomain::Tcp, IpVersion::V4));
     }
     let pick = |manager: &GroupManager, effects| {
         manager

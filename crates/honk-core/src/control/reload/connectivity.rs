@@ -308,11 +308,11 @@ pub(in crate::control) fn group_datapath_alive(
             || group_manager
                 .reachable_leaf_nodes_in_group(&group.name)
                 .iter()
-                .any(|node| alive_set.is_alive_for(node.id, domain, ipver));
+                .any(|node| alive_set.store().is_alive_for(node.id, domain, ipver));
     }
     group_manager.any_udp_leaf_in_group(&group.name, |node| {
         (node.protocol() == NodeProtocol::Block || group_manager.node_carries_udp(node))
-            && alive_set.is_alive_for(node.id, domain, ipver)
+            && alive_set.store().is_alive_for(node.id, domain, ipver)
     })
 }
 

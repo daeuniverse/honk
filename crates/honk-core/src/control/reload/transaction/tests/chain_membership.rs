@@ -1,5 +1,6 @@
 use super::*;
 use honk_config::config::BLOCK_NODE_ID;
+use honk_outbound::alive::HealthSignal::{ForceDown, ProbeSuccess};
 fn named_node<'a>(config: &'a Config, name: &str) -> &'a Node {
     config.nodes.iter().find(|node| node.name == name).unwrap()
 }
@@ -200,9 +201,10 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     let (mut old_peer, _) = tokio::time::timeout(deadline, listener.accept()).await??;
 
     cp.alive_set
-        .report_unavailable_forced(id, ProbeDomain::Tcp, IpVersion::V4);
+        .apply_signal(ForceDown(id, ProbeDomain::Tcp, IpVersion::V4));
     assert!(
         !cp.alive_set
+            .store()
             .is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(
@@ -219,6 +221,7 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     assert_eq!(renamed.groups[0].nodes, [id]);
     assert!(
         !cp.alive_set
+            .store()
             .is_alive_for(id, ProbeDomain::Tcp, IpVersion::V4)
     );
 
@@ -247,6 +250,7 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     assert!(registrations.contains_key(&via.id));
     assert!(
         cp.alive_set
+            .store()
             .is_alive_for(via.id, ProbeDomain::Tcp, IpVersion::V4)
     );
 
@@ -358,7 +362,7 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
     let front_id = named_node(&previous, "front").id;
     let old_land_id = named_node(&previous, "land").id;
     cp.alive_set
-        .report_unavailable_forced(old_chain_id, ProbeDomain::Tcp, IpVersion::V4);
+        .apply_signal(ForceDown(old_chain_id, ProbeDomain::Tcp, IpVersion::V4));
 
     let mut authorizations = SubscriptionAuthorizations::new(&previous.subscriptions).unwrap();
     let revision = authorizations.revision(id).unwrap();
@@ -398,6 +402,7 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
     assert_eq!(active.groups[1].nodes, [active_chain.id]);
     assert!(
         cp.alive_set
+            .store()
             .is_alive_for(active_chain.id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(!cp.alive_set.registered_nodes().contains_key(&old_chain_id));
@@ -511,21 +516,23 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
     assert_eq!(selected_tcp_v4(&cp, "pool"), old_id);
     assert_eq!(selected_tcp_v4(&cp, "alternative"), entry_id);
 
-    let history = |id| {
+    let has_sample = |id| {
         cp.alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     };
-    cp.alive_set.record_probe_latency(
+    cp.alive_set.apply_signal(ProbeSuccess(
         old_id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(23),
-    );
-    assert!(!history(old_id).is_empty());
+    ));
+    assert!(has_sample(old_id));
     cp.alive_set
-        .report_unavailable_forced(old_id, ProbeDomain::Tcp, IpVersion::V4);
+        .apply_signal(ForceDown(old_id, ProbeDomain::Tcp, IpVersion::V4));
     assert!(
         !cp.alive_set
+            .store()
             .is_alive_for(old_id, ProbeDomain::Tcp, IpVersion::V4)
     );
 
@@ -550,10 +557,11 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
     assert!(registered.contains_key(&new_id));
     assert!(
         cp.alive_set
+            .store()
             .is_alive_for(new_id, ProbeDomain::Tcp, IpVersion::V4)
     );
-    assert!(history(old_id).is_empty());
-    assert!(history(new_id).is_empty());
+    assert!(!has_sample(old_id));
+    assert!(!has_sample(new_id));
 
     let generation = cp.runtime_registry.read().clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

@@ -1182,11 +1182,13 @@ impl UdpEndpointPool {
                 }
                 return;
             }
-            owner.alive_set.report_unavailable_traffic(
-                owner.node_id,
-                honk_outbound::alive::ProbeDomain::DataUdp,
-                owner.health_family,
-            );
+            owner
+                .alive_set
+                .apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
+                    owner.node_id,
+                    honk_outbound::alive::ProbeDomain::DataUdp,
+                    owner.health_family,
+                ));
         }
     }
 }

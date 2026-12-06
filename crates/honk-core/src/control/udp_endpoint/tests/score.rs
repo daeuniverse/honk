@@ -734,13 +734,9 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         ack.await.unwrap().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                aggregate.probe_domain,
-                aggregate.health_family,
-            )
-            .is_empty()
-    );
+    assert!(!alive.store().has_probe_sample(
+        TEST_NODE_ID,
+        aggregate.probe_domain,
+        aggregate.health_family,
+    ));
 }

@@ -24,7 +24,9 @@ pub(in crate::control) fn report_dial_failure_if_current(
     if generation.is_shutdown() {
         return;
     }
-    alive_set.report_unavailable_traffic(node_id, domain, ipver);
+    alive_set.apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
+        node_id, domain, ipver,
+    ));
     alive_set.record_dial_failure(node_id, domain, ipver);
     alive_set.notify_check_tcp(node_id);
 }

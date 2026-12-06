@@ -308,7 +308,8 @@ impl ManualDelay {
 impl AliveDialerSet {
     /// Allocate retention only for an enabled native listener.
     pub fn enable_health_history(&self) {
-        self.health_observations
+        self.store
+            .health_observations
             .write()
             .get_or_insert_with(|| HealthHistory {
                 epoch: Some(Uuid::new_v4()),
@@ -432,13 +433,8 @@ impl AliveDialerSet {
         };
         let domain = ProbeDomain::Tcp;
         let family = IpVersion::V4;
-        let revived = self.record_probe_latency_state(
-            ticket.node,
-            domain,
-            family,
-            measurement.latency,
-            false,
-        );
+        let revived =
+            self.apply_probe_success(ticket.node, domain, family, measurement.latency, false);
         drop(authority);
         self.notify_probe_change(revived, ticket.node, domain, family, true, || {
             current().is_some()
@@ -494,7 +490,8 @@ impl AliveDialerSet {
 
     /// Like [`Self::health_observations`], with each key's averages while it is healthy.
     pub fn health_samples(&self, node: Uuid) -> Vec<(HealthObservation, HealthAverages)> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .and_then(|observations| observations.nodes.get(&node))
@@ -532,7 +529,7 @@ impl AliveDialerSet {
         let Some(_registered) = self.lock_probe_registration(node, registration) else {
             return false;
         };
-        let mut retained = self.health_observations.write();
+        let mut retained = self.store.health_observations.write();
         let Some(retained) = retained.as_mut() else {
             return false;
         };
@@ -573,7 +570,8 @@ impl AliveDialerSet {
     }
 
     pub fn group_health_observations(&self, group: Uuid) -> Vec<GroupHealthObservation> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .map_or_else(Vec::new, |retained| {
@@ -587,7 +585,8 @@ impl AliveDialerSet {
     }
 
     pub(super) fn health_epoch(&self) -> Option<Uuid> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .and_then(|retained| retained.epoch)
@@ -597,21 +596,21 @@ impl AliveDialerSet {
     /// cleanup can leave old probe targets beside the newly published catalog.
     /// Capture resumes only after `sync_group_check_urls` installs accepted targets.
     pub fn invalidate_group_health_observations(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut() {
+        if let Some(retained) = self.store.health_observations.write().as_mut() {
             retained.epoch = None;
             retained.clear_groups();
         }
     }
 
     pub(super) fn reset_group_health_observations(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut() {
+        if let Some(retained) = self.store.health_observations.write().as_mut() {
             retained.epoch = Some(Uuid::new_v4());
             retained.clear_groups();
         }
     }
 
     pub(super) fn advance_probe_epoch(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut()
+        if let Some(retained) = self.store.health_observations.write().as_mut()
             && retained.epoch.is_some()
         {
             retained.epoch = Some(Uuid::new_v4());
@@ -629,7 +628,7 @@ impl AliveDialerSet {
         let Some(_registered) = self.lock_probe_registration(node, registration) else {
             return false;
         };
-        let mut retained = self.health_observations.write();
+        let mut retained = self.store.health_observations.write();
         let Some(retained) = retained
             .as_mut()
             .filter(|retained| retained.epoch == Some(epoch))
@@ -660,7 +659,7 @@ mod tests {
         let (generation, ticket) = set.clash_node_ticket(&node, &published);
         let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let ms = Duration::from_millis;
-        set.restore_latency(node.id, ms(394), at(20));
+        set.store().restore_latency(node.id, ms(394), at(20));
         let legacy = set.get_last_real_sample(node.id, ProbeDomain::Tcp, IpVersion::V4);
         let manual = ProbeMeasurement {
             latency: ms(17),
@@ -684,7 +683,7 @@ mod tests {
         assert_eq!(displayed(), Some((ms(19), at(12))));
 
         // A different real sample may legitimately have the same wall time.
-        set.restore_latency(node.id, ms(225), at(20));
+        set.store().restore_latency(node.id, ms(225), at(20));
         assert_eq!(displayed(), Some((ms(225), at(20))));
     }
 
@@ -984,7 +983,10 @@ mod tests {
             samples
         );
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            assert_eq!(set.get_last_latency(node, domain, IpVersion::V4), None);
+            assert_eq!(
+                set.store().get_last_latency(node, domain, IpVersion::V4),
+                None
+            );
         }
     }
 

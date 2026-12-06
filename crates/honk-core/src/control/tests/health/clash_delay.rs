@@ -10,6 +10,7 @@ use honk_config::{
     group::GroupPolicy,
     node::{Group, Node},
 };
+use honk_outbound::alive::HealthSignal::ForceDown;
 use honk_outbound::alive::{IpVersion, ProbeDomain};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -283,16 +284,28 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     let (control, api, server) = spawn_clash(config_a.clone()).await;
     let mut delay = ClashDelay::new(api, Some(exit), path, result_name);
     let alive = control.alive_set();
-    let history = |id| alive.get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4);
-    let successes = |id| {
-        history(id)
-            .into_iter()
-            .map(|sample| sample.success)
-            .collect::<Vec<_>>()
+    let has_sample = |id| {
+        alive
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let sample_count = |id| {
+        alive
+            .store()
+            .latency_sample_count(id, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let failures = |id| {
+        alive
+            .store()
+            .failure_counts(id, ProbeDomain::Tcp, IpVersion::V4)
     };
     let last = |id| alive.get_last_real_sample(id, ProbeDomain::Tcp, IpVersion::V4);
-    let is_alive = || alive.is_alive_for(a, ProbeDomain::Tcp, IpVersion::V4);
-    let force_dead = || alive.report_unavailable_forced(a, ProbeDomain::Tcp, IpVersion::V4);
+    let is_alive = || {
+        alive
+            .store()
+            .is_alive_for(a, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let force_dead = || alive.apply_signal(ForceDown(a, ProbeDomain::Tcp, IpVersion::V4));
 
     let prior = control.runtime_registry.read().clone();
     let mut unrelated = config_a.clone();
@@ -314,7 +327,9 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         })
         .await;
     let measured = delay.success(response);
-    assert_eq!(successes(a), [true]);
+    let first_sample = last(a);
+    assert!(has_sample(a) && first_sample.is_some());
+    assert_eq!(sample_count(a), 1);
     assert_eq!(delay.visible_delay("via").await, Some(measured));
 
     // A metadata change can replace the exit runtime while preserving all node IDs.
@@ -333,8 +348,8 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         .await;
     delay.success(response);
     assert_eq!(
-        successes(a),
-        [true],
+        (sample_count(a), last(a)),
+        (1, first_sample),
         "replaced physical exit received a delay"
     );
 
@@ -350,13 +365,10 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     delay.success(response);
     assert!(!alive.registered_nodes().contains_key(&a));
     assert!(
-        history(a).is_empty() && last(a).is_none(),
+        !has_sample(a) && last(a).is_none(),
         "removed A was recreated"
     );
-    assert!(
-        history(b).is_empty() && last(b).is_none(),
-        "B inherited A's delay"
-    );
+    assert!(!has_sample(b) && last(b).is_none(), "B inherited A's delay");
     assert_eq!(delay.visible_delay("via").await, None);
 
     assert!(
@@ -375,9 +387,8 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         })
         .await;
     delay.success(response);
-    assert_eq!(
-        successes(a),
-        [false],
+    assert!(
+        !is_alive() && sample_count(a) == 0 && last(a).is_none() && failures(a).0 > 0,
         "an old registration credited its replacement"
     );
 
@@ -398,9 +409,8 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         .await;
     delay.success(response);
     assert!(!is_alive());
-    assert_eq!(
-        successes(a),
-        [false],
+    assert!(
+        sample_count(a) == 0 && last(a).is_none() && failures(a).0 > 0,
         "A's old result reached reintroduced A"
     );
 
@@ -410,7 +420,7 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     } else {
         assert_eq!(failed, (StatusCode::OK, json!({})));
     }
-    assert_eq!(successes(a), [false]);
+    assert!(sample_count(a) == 0 && last(a).is_none() && failures(a).0 > 0);
     assert_eq!(delay.visible_delay("via").await, None);
 
     let (first, ()) = delay.measure("204 No Content", async {}).await;
@@ -419,17 +429,19 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     let (second, ()) = delay.measure("204 No Content", async {}).await;
     let measured = delay.success(second);
     assert!(is_alive());
-    assert_eq!(successes(a), [false, true, true]);
+    assert_eq!(sample_count(a), 1);
+    assert_eq!(failures(a), (0, 0));
     assert_eq!(last(a).unwrap().0.as_millis(), u128::from(measured));
     assert!(
         alive
+            .store()
             .get_moving_average(a, ProbeDomain::Tcp, IpVersion::V4)
             .is_some()
     );
     assert!(
-        alive
-            .get_probe_history(a, ProbeDomain::Tcp, IpVersion::V6)
-            .is_empty()
+        !alive
+            .store()
+            .has_probe_sample(a, ProbeDomain::Tcp, IpVersion::V6)
     );
     assert_eq!(delay.visible_delay("via").await, Some(measured));
 
@@ -446,7 +458,7 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         .await;
     delay.success(response);
     assert!(
-        history(a).is_empty() && last(a).is_none(),
+        !has_sample(a) && last(a).is_none(),
         "retired A was recreated"
     );
     assert_eq!(delay.visible_delay("via").await, None);
@@ -462,19 +474,19 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
         .await;
     delay.success(response);
     assert!(
-        history(b).is_empty() && last(b).is_none(),
+        !has_sample(b) && last(b).is_none(),
         "B had no registration at admission"
     );
     assert_eq!(delay.visible_delay("via").await, None);
     let (response, ()) = delay.measure("204 No Content", async {}).await;
     let measured = delay.success(response);
-    assert_eq!(successes(b), [true]);
+    assert!(has_sample(b) && sample_count(b) == 1 && failures(b) == (0, 0));
     assert_eq!(delay.visible_delay("via").await, Some(measured));
 
     drop(warm);
     assert!(reload.await.unwrap());
     assert!(!alive.registered_nodes().contains_key(&a));
-    assert!(history(a).is_empty() && last(a).is_none());
+    assert!(!has_sample(a) && last(a).is_none());
     server.abort();
 }
 
@@ -507,10 +519,22 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
     let (control, api, server) = spawn_clash(config.clone()).await;
     let delay = ClashDelay::new(api, Some(exit), "/proxies/steady/delay", "delay");
     let runtime = || control.runtime_registry.read().get(&id).unwrap();
-    let history = || {
+    let has_sample = || {
         control
             .alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let sample_count = || {
+        control
+            .alive_set
+            .store()
+            .latency_sample_count(id, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let last_sample = || {
+        control
+            .alive_set
+            .get_last_real_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     };
 
     let retained = runtime();
@@ -522,9 +546,10 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
         })
         .await;
     let measured = delay.success(response);
-    let samples = history();
-    assert_eq!(samples.len(), 1);
-    assert!(samples[0].success);
+    let first_sample = last_sample();
+    assert!(first_sample.is_some());
+    assert!(has_sample());
+    assert_eq!(sample_count(), 1);
     assert_eq!(delay.visible_delay("steady").await, Some(measured));
 
     // Tag metadata replaces the runtime while preserving the node ID and registration.
@@ -536,8 +561,8 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
         })
         .await;
     delay.success(response);
-    assert_eq!(history().len(), 1);
-    assert_eq!(history()[0].timestamp, samples[0].timestamp);
+    assert_eq!(sample_count(), 1);
+    assert_eq!(last_sample(), first_sample);
 
     let retained = runtime();
     let mut rejected = config.clone();
@@ -561,7 +586,7 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
         })
         .await;
     let measured = delay.success(response);
-    assert_eq!(history().len(), 2, "rejection discarded an admitted delay");
+    assert_eq!(sample_count(), 2, "rejection discarded an admitted delay");
     assert_eq!(delay.visible_delay("steady").await, Some(measured));
 
     config.groups[0].nodes = vec![honk_config::config::DIRECT_NODE_ID];
@@ -578,16 +603,16 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
                 Arc::ptr_eq(&retained, &runtime()),
                 "membership alone changed"
             );
-            (reload, history().len())
+            (reload, sample_count())
         })
         .await;
     delay.success(response);
     assert_eq!(
-        history().len(),
+        sample_count(),
         before_completion,
         "old delay wrote after publication"
     );
-    assert!(history().is_empty());
+    assert!(!has_sample());
     assert_eq!(delay.visible_delay("steady").await, None);
     resume.send(()).unwrap();
     assert!(reload.await.unwrap());
@@ -618,7 +643,7 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
     let alive = control.alive_set();
     let (domain, family) = (ProbeDomain::Tcp, IpVersion::V4);
     assert!(!alive.registered_nodes().contains_key(&id));
-    alive.report_unavailable_forced(id, domain, family);
+    alive.apply_signal(ForceDown(id, domain, family));
     alive.set_outbound_resolver(None);
     alive.set_ebpf_callback(Box::new(move |node, _, _, _, _| {
         assert_ne!(
@@ -626,7 +651,7 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
             "display-only delay emitted a liveness notification"
         );
     }));
-    let average = alive.get_moving_average(id, domain, family);
+    let average = alive.store().get_moving_average(id, domain, family);
     let score = control.group_manager.read().score_cache_snapshot();
     assert_eq!(delay.visible_delay("measured").await, None);
 
@@ -648,11 +673,14 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
         history
     );
     assert!(!alive.registered_nodes().contains_key(&id));
-    assert!(!alive.is_alive_for(id, domain, family));
-    assert_eq!(alive.get_moving_average(id, domain, family), average);
-    let health = alive.get_probe_history(id, domain, family);
-    assert_eq!(health.len(), 1);
-    assert!(!health[0].success);
+    assert!(!alive.store().is_alive_for(id, domain, family));
+    assert_eq!(
+        alive.store().get_moving_average(id, domain, family),
+        average
+    );
+    assert!(alive.store().has_probe_sample(id, domain, family));
+    assert_eq!(alive.store().latency_sample_count(id, domain, family), 0);
+    assert!(alive.store().failure_counts(id, domain, family).0 > 0);
     assert_eq!(control.group_manager.read().score_cache_snapshot(), score);
 
     let (response, successor) = delay
@@ -674,7 +702,7 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
         delay.document("/proxies/measured").await["history"],
         successor["history"]
     );
-    assert!(alive.get_probe_history(id, domain, family).is_empty());
+    assert!(!alive.store().has_probe_sample(id, domain, family));
     server.abort();
 }
 
@@ -689,7 +717,10 @@ async fn clash_ungrouped_delay_survives_publications_that_retain_its_physical_le
     let delay = ClashDelay::new(api, Some(exit), "/proxies/measured/delay", "delay");
     let restored = Duration::from_millis(394);
     let restored_at = std::time::SystemTime::now() + Duration::from_secs(3600);
-    control.alive_set.restore_latency(id, restored, restored_at);
+    control
+        .alive_set
+        .store()
+        .restore_latency(id, restored, restored_at);
     assert_eq!(delay.visible_delay("measured").await, Some(394));
     // A's first HEAD has already succeeded. B publishes before A's second HEAD
     // receives EOF, so A returns its own earlier first-round measurement.
@@ -748,10 +779,10 @@ async fn clash_ungrouped_delay_survives_publications_that_retain_its_physical_le
         Some((restored, restored_at))
     );
     assert!(
-        control
+        !control
             .alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     );
     server.abort();
 }
@@ -813,10 +844,10 @@ async fn clash_ungrouped_delay_cannot_credit_a_replaced_or_removed_leaf() {
     reload(&control, config).await;
     assert_eq!(delay.visible_delay("measured").await, None);
     assert!(
-        control
+        !control
             .alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     );
     server.abort();
 }
@@ -850,10 +881,10 @@ async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild(
     assert_eq!(control.runtime_registry.read().generation(), generation);
     assert_eq!(delay.visible_delay("old").await, None);
     assert!(
-        control
+        !control
             .alive_set
-            .get_probe_history(old_id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(old_id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert_eq!(
         control.group_manager.read().get_urltest_selection("pool"),
@@ -919,10 +950,10 @@ async fn clash_unregistered_direct_delay_survives_reload_but_not_registration_ab
         .await;
     delay.success(response);
     assert!(
-        control
+        !control
             .alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert_eq!(delay.visible_delay("direct").await, None);
 
@@ -940,10 +971,10 @@ async fn clash_unregistered_direct_delay_survives_reload_but_not_registration_ab
         .await;
     delay.success(response);
     assert!(
-        control
+        !control
             .alive_set
-            .get_probe_history(id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert_eq!(delay.visible_delay("direct").await, None);
     server.abort();
@@ -986,10 +1017,10 @@ async fn delay_cannot_select_a_successor(
         .await;
     delay.success(response);
     assert!(
-        control
+        !control
             .alive_set()
-            .get_probe_history(old_id, ProbeDomain::Tcp, IpVersion::V4)
-            .is_empty()
+            .store()
+            .has_probe_sample(old_id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert_eq!(
         choice(),

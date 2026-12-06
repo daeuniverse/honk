@@ -410,6 +410,29 @@ impl Clone for ScoreReporter {
     }
 }
 
+impl crate::alive::RawProbeGuard for ScoreReporter {
+    fn finish(self: Box<Self>, outcome: crate::alive::RawProbeOutcome) {
+        match outcome {
+            crate::alive::RawProbeOutcome::Connected(elapsed) => {
+                self.setup_succeeded();
+                self.probe_latency(elapsed);
+                self.finish_setup_only();
+            }
+            crate::alive::RawProbeOutcome::Io(kind) => ScoreReporter::finish(
+                &self,
+                if kind == std::io::ErrorKind::TimedOut {
+                    ScoreOutcome::Timeout
+                } else {
+                    ScoreOutcome::Io(kind)
+                },
+            ),
+            crate::alive::RawProbeOutcome::Timeout => {
+                ScoreReporter::finish(&self, ScoreOutcome::Timeout)
+            }
+        }
+    }
+}
+
 impl ScoreReporter {
     pub fn setup_succeeded(&self) {
         self.setup_succeeded_at(Instant::now());

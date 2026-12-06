@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, ProbeSuccess, TrafficSuccess};
 use std::time::Duration;
 
 /// Repro of the gateway scenario: urltest group where one node has a
@@ -15,25 +16,25 @@ fn udp_pick_prefers_node_with_udp_latency_over_mirror() {
         Some(alive.clone()),
     );
     // anytls: great TCP latency (best TCP), no UDP latency.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nid("anytls"),
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(50),
-    );
+    ));
     // trojan: worse TCP, but has real UDP latency.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nid("trojan"),
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(200),
-    );
-    alive.record_probe_latency(
+    ));
+    alive.apply_signal(ProbeSuccess(
         nid("trojan"),
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(283),
-    );
+    ));
 
     let udp = m.select_node_for_domain("japan", ProbeDomain::DataUdp, IpVersion::V4);
     assert_eq!(
@@ -53,18 +54,18 @@ fn udp_pick_keeps_tcp_mirror_with_only_synthetic_failures() {
     let alive = Arc::new(AliveDialerSet::new());
     let manager = GroupManager::with_alive_set(&[child, parent], &nodes, Some(alive.clone()));
 
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         a,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    alive.record_probe_latency(
+    ));
+    alive.apply_signal(ProbeSuccess(
         b,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
+    ));
     assert_eq!(
         manager
             .select_node_for_domain("udp-mirror-parent", ProbeDomain::Tcp, IpVersion::V4)
@@ -97,18 +98,18 @@ fn udp_pick_switches_after_real_evidence_survives_ring_eviction() {
         Some(alive.clone()),
     );
 
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         a,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    alive.record_probe_latency(
+    ));
+    alive.apply_signal(ProbeSuccess(
         b,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
+    ));
     assert_eq!(
         manager
             .select_node_for_domain("udp-ring", ProbeDomain::Tcp, IpVersion::V4)
@@ -122,12 +123,12 @@ fn udp_pick_switches_after_real_evidence_survives_ring_eviction() {
         .select_node_for_domain("udp-ring", ProbeDomain::DataUdp, IpVersion::V4)
         .map(|node| node.name.as_str());
 
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         b,
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(20),
-    );
+    ));
     for _ in 0..11 {
         alive.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
     }
@@ -367,7 +368,7 @@ fn selector_udp_choice_does_not_fall_back_to_default_or_sibling() {
 
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[1].id, domain, ipver);
+            alive.apply_signal(ForceDown(nodes[1].id, domain, ipver));
         }
     }
     assert_udp_selection(&manager, "selector", None);
@@ -383,8 +384,8 @@ fn selector_udp_choice_does_not_fall_back_to_default_or_sibling() {
 
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_available_traffic(nodes[1].id, domain, ipver);
-            alive.report_unavailable_forced(nodes[0].id, domain, ipver);
+            alive.apply_signal(TrafficSuccess(nodes[1].id, domain, ipver));
+            alive.apply_signal(ForceDown(nodes[0].id, domain, ipver));
         }
     }
     assert_udp_selection(&manager, "selector", Some("b"));
@@ -422,7 +423,7 @@ fn selector_udp_nested_choice_preserves_subgroup_policy_boundary() {
 
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, ipver);
+            alive.apply_signal(ForceDown(nodes[0].id, domain, ipver));
         }
     }
     assert_udp_selection(&manager, "parent", None);
@@ -440,7 +441,7 @@ fn selector_udp_nested_choice_preserves_subgroup_policy_boundary() {
 
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[1].id, domain, ipver);
+            alive.apply_signal(ForceDown(nodes[1].id, domain, ipver));
         }
     }
     assert_udp_selection(&manager, "parent", None);
@@ -460,7 +461,7 @@ fn selector_udp_health_family_fallback_keeps_the_selected_member() {
     );
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V6);
+        alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V6));
     }
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(alive));
     manager
@@ -563,7 +564,7 @@ fn selector_duplicate_names_keep_one_identity_across_entrypoints() {
         }
     }
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(first_id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(first_id, domain, IpVersion::V4));
     }
     let mut refused = Vec::new();
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp] {
@@ -573,7 +574,7 @@ fn selector_duplicate_names_keep_one_identity_across_entrypoints() {
     }
     assert!(refused.iter().flatten().all(Vec::is_empty), "{refused:?}");
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_available_traffic(first_id, domain, IpVersion::V4);
+        alive.apply_signal(TrafficSuccess(first_id, domain, IpVersion::V4));
     }
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp] {
         for name in ["direct-members", "mixed-members", "parent"] {
@@ -612,8 +613,8 @@ fn named_final_uses_first_declaration_not_hash_order_or_health() {
     );
     for (manager, first, second) in [(&forward, 0, 1), (&reverse, 1, 0)] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_available_traffic(nodes[first].id, domain, IpVersion::V4);
-            alive.report_unavailable_forced(nodes[second].id, domain, IpVersion::V4);
+            alive.apply_signal(TrafficSuccess(nodes[first].id, domain, IpVersion::V4));
+            alive.apply_signal(ForceDown(nodes[second].id, domain, IpVersion::V4));
         }
         let plan = manager.selection_plan_for_target("parent", &context);
         assert_eq!(
@@ -624,8 +625,8 @@ fn named_final_uses_first_declaration_not_hash_order_or_health() {
             [nodes[first].id]
         );
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[first].id, domain, IpVersion::V4);
-            alive.report_available_traffic(nodes[second].id, domain, IpVersion::V4);
+            alive.apply_signal(ForceDown(nodes[first].id, domain, IpVersion::V4));
+            alive.apply_signal(TrafficSuccess(nodes[second].id, domain, IpVersion::V4));
         }
         assert!(
             manager
@@ -651,7 +652,7 @@ fn nested_score_udp_final_is_explicit_and_health_checked() {
     let alive = Arc::new(AliveDialerSet::new());
     for family in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, family);
+            alive.apply_signal(ForceDown(nodes[0].id, domain, family));
         }
     }
     let manager = GroupManager::with_alive_set(
@@ -701,7 +702,7 @@ fn nested_score_udp_final_is_explicit_and_health_checked() {
         .unwrap();
     for family in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(nodes[1].id, domain, family);
+            alive.apply_signal(ForceDown(nodes[1].id, domain, family));
         }
     }
     assert_udp_selection(&manager, "parent", None);
@@ -716,7 +717,7 @@ fn nested_final_waits_for_ipv4_proxy_health_before_direct() {
     parent.final_outbound = Some("block".into());
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V6);
+        alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V6));
     }
     let manager = GroupManager::with_alive_set(&[child, parent], &nodes, Some(alive.clone()));
     let context = ScoreSelectionContext {
@@ -736,7 +737,7 @@ fn nested_final_waits_for_ipv4_proxy_health_before_direct() {
         ["parent", "child", "proxy"]
     );
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V4));
     }
     let plan = manager.selection_plan_for_target_with_health_fallback("parent", &context, None);
     assert_eq!(plan.entries[0].node.id, honk_config::config::DIRECT_NODE_ID);

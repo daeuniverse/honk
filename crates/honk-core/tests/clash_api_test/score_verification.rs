@@ -1,5 +1,6 @@
 use super::*;
 use honk_config::group::GroupPolicy;
+use honk_outbound::alive::HealthSignal::ForceDown;
 use honk_outbound::group::{
     GroupManager, ScoreOutcome, ScoreSelectionContext, ScoreSource, ScoreTarget, SelectionNetwork,
 };
@@ -234,12 +235,12 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
     for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         app.state
             .alive_set
-            .report_unavailable_forced(dead.id, domain, IpVersion::V4);
+            .apply_signal(ForceDown(dead.id, domain, IpVersion::V4));
     }
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         app.state
             .alive_set
-            .report_unavailable_forced(b.id, domain, IpVersion::V4);
+            .apply_signal(ForceDown(b.id, domain, IpVersion::V4));
     }
     let manager = app.state.group_manager.read().clone();
     let private_context = ScoreSelectionContext {

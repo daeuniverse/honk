@@ -359,6 +359,7 @@ async fn quic_source_send_outcomes_preserve_siblings() {
         );
         assert!(
             f.alive
+                .store()
                 .is_alive_for(f.peer.node.id, ProbeDomain::DataUdp, f.family)
         );
         assert_eq!(

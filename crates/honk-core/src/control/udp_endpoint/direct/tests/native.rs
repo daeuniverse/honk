@@ -617,7 +617,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
         assert_eq!(if receipt_first { second } else { first }, -libc::ECANCELED);
         f.service_ready(&a.socket, due);
         assert_eq!(a.endpoint.byte_counters().0.load(Ordering::Relaxed), 5);
-        assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+        assert!(!f.alive.store().has_udp_state(a.endpoint.node_id));
         assert!(matches!(
             f.enqueue(a.client, b"next"),
             EndpointReservation::Enqueued
@@ -672,11 +672,11 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
         let ack = a.handle.wait_first_ack().await;
         if stop {
             assert!(ack.is_err());
-            assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+            assert!(!f.alive.store().has_udp_state(a.endpoint.node_id));
         } else if cancel {
             assert_eq!(target, -libc::ECANCELED);
             assert_eq!(ack.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-            assert!(!f.alive.has_udp_state(a.endpoint.node_id));
+            assert!(!f.alive.store().has_udp_state(a.endpoint.node_id));
         } else if data == FIRST {
             ack.unwrap();
             assert_eq!(target, FIRST.len() as i32);

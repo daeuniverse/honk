@@ -633,7 +633,11 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     let cp = control_plane(config);
     for family in [IpVersion::V4, IpVersion::V6] {
         cp.alive_set
-            .report_unavailable_forced(spare.id, ProbeDomain::Tcp, family);
+            .apply_signal(honk_outbound::alive::HealthSignal::ForceDown(
+                spare.id,
+                ProbeDomain::Tcp,
+                family,
+            ));
     }
     let mut updates = HealthUpdates::start(&cp);
     let manager = cp.group_manager.read().clone();
@@ -666,13 +670,19 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     );
     let family = IpVersion::V4;
     cp.alive_set
-        .record_probe_latency(first.id, ProbeDomain::Tcp, family, Duration::from_millis(1));
-    cp.alive_set.record_probe_latency(
-        other.id,
-        ProbeDomain::Tcp,
-        family,
-        Duration::from_millis(500),
-    );
+        .apply_signal(honk_outbound::alive::HealthSignal::ProbeSuccess(
+            first.id,
+            ProbeDomain::Tcp,
+            family,
+            Duration::from_millis(1),
+        ));
+    cp.alive_set
+        .apply_signal(honk_outbound::alive::HealthSignal::ProbeSuccess(
+            other.id,
+            ProbeDomain::Tcp,
+            family,
+            Duration::from_millis(500),
+        ));
     let context = ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, family);
     let plan = |name| manager.dial_plan_for_target(name, &context, None);
     let entries = |name| plan(name).0.entries;
@@ -740,12 +750,19 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     assert!(
         [first.id, near.id, far.id]
             .into_iter()
-            .all(|id| cp.alive_set.is_alive_for(id, ProbeDomain::Tcp, family))
+            .all(|id| cp
+                .alive_set
+                .store()
+                .is_alive_for(id, ProbeDomain::Tcp, family))
     );
 
     for _ in 0..10 {
         cp.alive_set
-            .report_unavailable_traffic(far.id, ProbeDomain::Tcp, IpVersion::V6);
+            .apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
+                far.id,
+                ProbeDomain::Tcp,
+                IpVersion::V6,
+            ));
     }
     let v6_context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V6);
@@ -756,7 +773,11 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     }
     for _ in 0..10 {
         cp.alive_set
-            .report_unavailable_traffic(far.id, ProbeDomain::Tcp, family);
+            .apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
+                far.id,
+                ProbeDomain::Tcp,
+                family,
+            ));
     }
     assert!(entries("root").is_empty() && entries("via-final").is_empty());
     assert_eq!(entries("fallback")[0].node.protocol(), NodeProtocol::Block);
@@ -764,7 +785,11 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     slot(root, 0, 1, false).await?;
     slot(root + 4, 0, 0, false).await?;
     cp.alive_set
-        .report_available_traffic(far.id, ProbeDomain::Tcp, family);
+        .apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
+            far.id,
+            ProbeDomain::Tcp,
+            family,
+        ));
     slot(root, 0, 1, true).await?;
     manager.set_selector_choice("root", "deny", SelectorNetworks::Both)?;
     assert_eq!(
@@ -786,12 +811,13 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
             .select_node_for_domain("root", ProbeDomain::DataUdp, family)
             .is_none()
     );
-    cp.alive_set.record_probe_latency(
-        spare.id,
-        ProbeDomain::DnsUdp,
-        IpVersion::V6,
-        Duration::from_millis(1),
-    );
+    cp.alive_set
+        .apply_signal(honk_outbound::alive::HealthSignal::ProbeSuccess(
+            spare.id,
+            ProbeDomain::DnsUdp,
+            IpVersion::V6,
+            Duration::from_millis(1),
+        ));
     slot(root, 2, 0, true).await?;
     let provider = cp.dns_controller.runtime_provider();
     let before = provider.current_generation();

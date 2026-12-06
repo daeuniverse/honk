@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 
 #[test]
 fn split_selector_drives_routes_peeks_score_finals_and_warmth() {
@@ -74,7 +75,7 @@ fn split_selector_drives_routes_peeks_score_finals_and_warmth() {
         );
     }
 
-    alive.report_unavailable_forced(b.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(b.id, ProbeDomain::Tcp, IpVersion::V4));
     for group in ["child", "parent", "score", "final"] {
         assert!(
             manager
@@ -119,7 +120,7 @@ fn udp_choice_cannot_open_tcp_empty_path_or_replace_sole_dead_leaf() {
     selector.default = Some("empty".into());
     let parent = make_subgroup("parent", GroupPolicy::Selector, &["selector"]);
     let alive = Arc::new(AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let manager = GroupManager::with_alive_set(
         &[empty, selector, parent],
         std::slice::from_ref(&leaf),
@@ -449,7 +450,7 @@ fn automatic_group_pins_act_as_selector_choices_until_replaced() {
             matches!(manager.peek_selection("auto", SelectionNetwork::Tcp).unwrap().member, GroupMember::Node(node) if node.id == b.id)
         );
 
-        alive.report_unavailable_forced(b.id, ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(b.id, ProbeDomain::Tcp, IpVersion::V4));
         assert!(
             manager.select_node("auto").is_none(),
             "{policy:?}: an unavailable pin must not fall back to a sibling"

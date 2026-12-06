@@ -1,5 +1,6 @@
 use super::*;
-use crate::group::{OwnedTarget, ScoreSelectionContext, SelectionNetwork, Target};
+use crate::alive::HealthSignal::{ProbeFailure, TrafficSuccess};
+use crate::group::{OwnedTarget, SelectionNetwork, Target};
 use crate::proxy::{ChainHopFailure, NodeFailure, PacketRejection, TargetFailure};
 use honk_config::group::{Group, GroupPolicy};
 use honk_config::node::Node;
@@ -38,8 +39,7 @@ fn manager(alive: &Arc<AliveDialerSet>, groups: &[Group], nodes: &[Node]) -> Arc
 }
 
 fn pick(manager: &GroupManager, root: &str) -> OwnedTarget {
-    let context = ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, TCP, V4);
-    let (plan, _) = manager.dial_plan_for_target(root, &context, None);
+    let (plan, _) = manager.dial_plan_aggregate(root, SelectionNetwork::Tcp, TCP, V4);
     let entry = plan.entries.into_iter().next().unwrap();
     let mut target = manager.own_target(Target {
         node: entry.node,
@@ -98,7 +98,7 @@ fn ordered_prefix_threshold_shared_episode_and_traffic_aba() {
     // The same cause does not consume another ordered prefix's claim.
     assert!(refuse(&gm, "B", &b, V4, &second));
     let b_prefix = Prefix::new(physical_hops(&b.key()), RouteScope::new(TCP, V4));
-    assert_eq!(alive.route_health.read().rows[&b_prefix].failures, 1);
+    assert_eq!(alive.store.route_health.read().rows[&b_prefix].failures, 1);
     let refusal = crate::proxy::test_prefix_refusal(1);
     for _ in 3..traffic_failure_threshold(TCP) {
         assert!(refuse(&gm, "A", &a, V4, refusal.as_ref()));
@@ -109,16 +109,18 @@ fn ordered_prefix_threshold_shared_episode_and_traffic_aba() {
     assert!(!gm.route_prefix_available(longer.route().unwrap(), V4));
     assert!(gm.route_prefix_available(a.route().unwrap(), V6));
     assert!(gm.route_prefix_available(b.route().unwrap(), V4));
-    assert!(alive.is_alive_for(nodes[2].id, TCP, V4));
+    assert!(alive.store().is_alive_for(nodes[2].id, TCP, V4));
     for node in &nodes {
         assert_eq!(
             alive
+                .store
                 .read_state(node.id, alive_index(TCP, V4))
                 .traffic_failures,
             0
         );
         assert_eq!(
             alive
+                .store
                 .read_state(node.id, alive_index(TCP, V6))
                 .traffic_failures,
             0
@@ -136,7 +138,7 @@ fn ordered_prefix_threshold_shared_episode_and_traffic_aba() {
         gm.route_health_revision("B").admit(),
         None,
     );
-    alive.report_available_traffic(nodes[2].id, TCP, V4);
+    alive.apply_signal(TrafficSuccess(nodes[2].id, TCP, V4));
     gm.report_route_response(
         "A",
         a.key(),
@@ -173,7 +175,7 @@ fn ordered_prefix_threshold_shared_episode_and_traffic_aba() {
     gm.publish_route_health();
     assert!(!refuse(&gm, "A", &a, V4, &first));
     let a_prefix = Prefix::new(physical_hops(&a.key()), RouteScope::new(TCP, V4));
-    assert!(!alive.route_health.read().rows.contains_key(&a_prefix));
+    assert!(!alive.store.route_health.read().rows.contains_key(&a_prefix));
 }
 
 #[test]
@@ -195,7 +197,7 @@ fn publication_reattaches_alternate_root_and_rejects_retired_receipts() {
     original.report_route_response("old", target.key(), V4, stamp, None);
     successor.report_route_response("new", target.key(), V4, stamp, None);
     assert!(!successor.route_prefix_available(target.route().unwrap(), V4));
-    for row in alive.route_health.write().rows.values_mut() {
+    for row in alive.store.route_health.write().rows.values_mut() {
         row.due = Instant::now();
     }
     let current = alive.take_route_probe().unwrap();
@@ -203,13 +205,13 @@ fn publication_reattaches_alternate_root_and_rejects_retired_receipts() {
     assert_eq!(current.url(), "http://replacement.example/check");
     // Cancellation releases only the claim. A due row can be taken again.
     drop(current);
-    for row in alive.route_health.write().rows.values_mut() {
+    for row in alive.store.route_health.write().rows.values_mut() {
         row.due = Instant::now();
     }
     assert!(alive.take_route_probe().is_some());
     let empty = manager(&alive, &[group("new", &nodes[1])], &nodes);
     empty.publish_route_health();
-    assert!(alive.route_health.read().rows.is_empty());
+    assert!(alive.store.route_health.read().rows.is_empty());
     assert!(alive.take_route_probe().is_none());
 }
 
@@ -243,7 +245,7 @@ fn only_attributed_hop_charges_uuid_and_probes_its_own_path() {
             ));
         }
     }
-    assert!(alive.route_health.read().rows.is_empty());
+    assert!(alive.store.route_health.read().rows.is_empty());
     let cause = ChainHopFailure {
         node: id,
         hop: 1,
@@ -256,7 +258,7 @@ fn only_attributed_hop_charges_uuid_and_probes_its_own_path() {
             index == 0
         );
     }
-    assert!(alive.is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V4));
     for _ in 1..traffic_failure_threshold(TCP) {
         let cause = ChainHopFailure {
             node: id,
@@ -272,19 +274,26 @@ fn only_attributed_hop_charges_uuid_and_probes_its_own_path() {
         ));
     }
     assert!(!alive.is_registered(id));
-    assert!(!alive.is_alive_for(id, TCP, V4));
-    assert!(alive.is_alive_for(id, TCP, V6));
-    assert!(alive.is_alive_for(nodes[0].id, TCP, V4));
+    assert!(!alive.store().is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V6));
+    assert!(alive.store().is_alive_for(nodes[0].id, TCP, V4));
     assert_eq!(
-        alive.read_state(id, alive_index(TCP, V4)).traffic_failures,
+        alive
+            .store
+            .read_state(id, alive_index(TCP, V4))
+            .traffic_failures,
         traffic_failure_threshold(TCP)
     );
     assert_eq!(
-        alive.read_state(id, alive_index(TCP, V6)).traffic_failures,
+        alive
+            .store
+            .read_state(id, alive_index(TCP, V6))
+            .traffic_failures,
         0
     );
     assert_eq!(
         alive
+            .store
             .read_state(nodes[0].id, alive_index(TCP, V4))
             .traffic_failures,
         0
@@ -292,7 +301,7 @@ fn only_attributed_hop_charges_uuid_and_probes_its_own_path() {
     let probe = alive.take_route_probe().unwrap();
     assert_eq!(probe.target(), a.key());
     probe.finish(true);
-    assert!(alive.is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V4));
     assert!(alive.take_route_probe().is_none());
 
     for _ in 0..traffic_failure_threshold(TCP) {
@@ -311,13 +320,13 @@ fn only_attributed_hop_charges_uuid_and_probes_its_own_path() {
     );
     successor.publish_route_health();
     // The actual hop is still down, but config removed the path that could recover it.
-    assert!(!alive.is_alive_for(id, TCP, V4));
-    assert!(alive.route_health.read().rows.is_empty());
+    assert!(!alive.store().is_alive_for(id, TCP, V4));
+    assert!(alive.store.route_health.read().rows.is_empty());
     assert!(alive.take_route_probe().is_none());
     let removed = manager(&alive, &[], &nodes);
     alive.sync_registrations_retaining_routes(Default::default(), |_| true, |_| false);
     removed.publish_route_health();
-    assert!(!alive.states.read().contains_key(&id));
+    assert!(!alive.store.states.read().contains_key(&id));
 }
 
 #[test]
@@ -355,11 +364,15 @@ fn stale_http_and_business_successes_keep_the_original_hop_witness() {
 
         assert!(gm.report_route_failure("B", &b, V4, b_revision.admit(), &fault));
         assert_eq!(
-            alive.read_state(id, alive_index(TCP, V4)).traffic_failures,
+            alive
+                .store
+                .read_state(id, alive_index(TCP, V4))
+                .traffic_failures,
             traffic_failure_threshold(TCP) + 1
         );
         assert_eq!(
             alive
+                .store
                 .read_state(nodes[1].id, alive_index(TCP, V4))
                 .traffic_failures,
             0
@@ -368,19 +381,20 @@ fn stale_http_and_business_successes_keep_the_original_hop_witness() {
         assert_eq!(old.is_current(), prefix_down);
         old.finish(true);
         assert!(gm.route_prefix_available(a.route().unwrap(), V4));
-        assert!(!alive.is_alive_for(id, TCP, V4));
+        assert!(!alive.store().is_alive_for(id, TCP, V4));
         assert_eq!(
-            alive.route_health.read().rows[&prefix].hop_failure,
+            alive.store.route_health.read().rows[&prefix].hop_failure,
             Some(episode)
         );
 
         gm.report_route_response("A", a.key(), V4, business, None);
-        assert!(!alive.is_alive_for(id, TCP, V4));
+        assert!(!alive.store().is_alive_for(id, TCP, V4));
         assert_eq!(
-            alive.route_health.read().rows[&prefix].hop_failure,
+            alive.store.route_health.read().rows[&prefix].hop_failure,
             Some(episode)
         );
         alive
+            .store
             .route_health
             .write()
             .rows
@@ -393,6 +407,7 @@ fn stale_http_and_business_successes_keep_the_original_hop_witness() {
         drop(dropped);
 
         alive
+            .store
             .route_health
             .write()
             .rows
@@ -402,9 +417,9 @@ fn stale_http_and_business_successes_keep_the_original_hop_witness() {
         let current = alive.take_route_probe().unwrap();
         assert_eq!(current.target(), a.key());
         current.finish(true);
-        assert!(alive.is_alive_for(id, TCP, V4));
+        assert!(alive.store().is_alive_for(id, TCP, V4));
         assert!(
-            alive.route_health.read().rows[&prefix]
+            alive.store.route_health.read().rows[&prefix]
                 .hop_failure
                 .is_none()
         );
@@ -437,7 +452,7 @@ fn a_ticket_cannot_recover_a_replacement_hop_episode() {
     let first_episode = alive.hop_episode(prefix, u64::MAX).unwrap();
     gm.report_route_response("A", a.key(), V4, revision.admit(), None);
     assert!(
-        alive.route_health.read().rows[&prefix]
+        alive.store.route_health.read().rows[&prefix]
             .hop_failure
             .is_none()
     );
@@ -448,11 +463,12 @@ fn a_ticket_cannot_recover_a_replacement_hop_episode() {
     assert!(!old.is_current());
     old.finish(true);
     assert_eq!(
-        alive.route_health.read().rows[&prefix].hop_failure,
+        alive.store.route_health.read().rows[&prefix].hop_failure,
         Some(next_episode)
     );
 
     alive
+        .store
         .route_health
         .write()
         .rows
@@ -462,7 +478,7 @@ fn a_ticket_cannot_recover_a_replacement_hop_episode() {
     let current = alive.take_route_probe().unwrap();
     assert_eq!(current.target(), a.key());
     current.finish(true);
-    assert!(alive.is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V4));
 }
 
 #[test]
@@ -496,27 +512,31 @@ fn reversed_shared_hop_failures_each_count_once_in_their_scope() {
         assert!(!gm.report_route_failure("B", &b, V4, b_revision.admit(), cause));
     }
     assert_eq!(
-        alive.read_state(id, idx).traffic_failures,
+        alive.store.read_state(id, idx).traffic_failures,
         traffic_failure_threshold(TCP)
     );
-    assert!(!alive.is_alive_for(id, TCP, V4));
+    assert!(!alive.store().is_alive_for(id, TCP, V4));
 
     let unseen = SharedError::fanout(fault().into());
     gm.report_route_response("A", a.key(), V4, a_revision.admit(), None);
     assert!(!gm.report_route_failure("A", &a, V4, a_revision.admit(), &unseen));
-    assert_eq!(alive.read_state(id, idx).traffic_failures, 0);
-    assert!(alive.is_alive_for(id, TCP, V4));
+    assert_eq!(alive.store.read_state(id, idx).traffic_failures, 0);
+    assert!(alive.store().is_alive_for(id, TCP, V4));
 
     assert!(gm.report_route_failure("B", &b, V6, b_revision.admit(), &first));
     assert!(!gm.report_route_failure("A", &a, V6, a_revision.admit(), &first));
     assert_eq!(
-        alive.read_state(id, alive_index(TCP, V6)).traffic_failures,
+        alive
+            .store
+            .read_state(id, alive_index(TCP, V6))
+            .traffic_failures,
         1
     );
     for front in &nodes[..2] {
-        assert_eq!(alive.read_state(front.id, idx).traffic_failures, 0);
+        assert_eq!(alive.store.read_state(front.id, idx).traffic_failures, 0);
         assert_eq!(
             alive
+                .store
                 .read_state(front.id, alive_index(TCP, V6))
                 .traffic_failures,
             0
@@ -544,10 +564,10 @@ fn dropping_leaf_registration_retains_only_the_routed_hop_verdict() {
     }
     // Legacy raw failure has no routed receipt for v6.
     for _ in 0..super::super::probe_failure_threshold(TCP) {
-        alive.unavailable_change(id, TCP, V6, false, false);
+        alive.apply_signal(ProbeFailure(id, TCP, V6));
     }
-    assert!(!alive.is_alive_for(id, TCP, V4));
-    assert!(!alive.is_alive_for(id, TCP, V6));
+    assert!(!alive.store().is_alive_for(id, TCP, V4));
+    assert!(!alive.store().is_alive_for(id, TCP, V6));
     assert!(alive.take_route_probe().is_none());
     let successor = manager(&alive, &[group("new", &nodes[0])], &nodes);
     alive.sync_registrations_retaining_routes(
@@ -558,12 +578,12 @@ fn dropping_leaf_registration_retains_only_the_routed_hop_verdict() {
     assert_eq!(gm.route_health_revision("A").generation, 0);
     successor.publish_route_health();
     assert!(!alive.is_registered(id));
-    assert!(!alive.is_alive_for(id, TCP, V4));
-    assert!(alive.is_alive_for(id, TCP, V6));
+    assert!(!alive.store().is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V6));
     let probe = alive.take_route_probe().unwrap();
     assert_eq!((probe.target(), probe.family()), (a.key(), V4));
     probe.finish(true);
-    assert!(alive.is_alive_for(id, TCP, V4));
+    assert!(alive.store().is_alive_for(id, TCP, V4));
 }
 
 #[test]
@@ -602,7 +622,7 @@ fn releasing_old_ticket_during_deregistration_preserves_the_staged_hop() {
             |_| true,
             |id| *id == exit.id,
         );
-        assert!(!alive.states.read().contains_key(&exit.id));
+        assert!(!alive.store.states.read().contains_key(&exit.id));
         if finish {
             old.finish(true);
         } else {
@@ -614,10 +634,11 @@ fn releasing_old_ticket_during_deregistration_preserves_the_staged_hop() {
             pick(&successor, "B").node.id,
             honk_config::config::BLOCK_NODE_ID
         );
-        assert!(!alive.is_alive_for(exit.id, TCP, V4));
-        assert!(alive.is_alive_for(exit.id, TCP, V6));
+        assert!(!alive.store().is_alive_for(exit.id, TCP, V4));
+        assert!(alive.store().is_alive_for(exit.id, TCP, V6));
         let prefix = Prefix::new(physical_hops(&a.key()), RouteScope::new(TCP, V4));
         alive
+            .store
             .route_health
             .write()
             .rows
@@ -676,7 +697,7 @@ fn selector_change_fences_probe_and_never_borrows_its_custom_url() {
     assert!(alive.take_route_probe().is_none());
     gm.set_selector_choice("root", "a", crate::group::SelectorNetworks::Tcp)
         .unwrap();
-    for row in alive.route_health.write().rows.values_mut() {
+    for row in alive.store.route_health.write().rows.values_mut() {
         row.due = Instant::now();
     }
     let current = alive.take_route_probe().unwrap();
@@ -715,12 +736,14 @@ fn a_leaf_that_is_its_own_exit_can_supply_a_collapsed_witness() {
     }
     assert_eq!(
         alive
+            .store
             .read_state(exit.id, alive_index(TCP, V4))
             .traffic_failures,
         traffic_failure_threshold(TCP)
     );
     assert_eq!(
         alive
+            .store
             .read_state(exit.id, alive_index(TCP, V6))
             .traffic_failures,
         0
@@ -728,7 +751,7 @@ fn a_leaf_that_is_its_own_exit_can_supply_a_collapsed_witness() {
     let ticket = alive.take_route_probe().unwrap();
     assert_eq!(ticket.target(), DialKey::Node(exit.id));
     ticket.finish(true);
-    assert!(alive.is_alive_for(exit.id, TCP, V4));
+    assert!(alive.store().is_alive_for(exit.id, TCP, V4));
 }
 
 #[test]
@@ -757,11 +780,15 @@ fn only_the_proven_attempt_can_report_its_late_hop_failure() {
     assert!(!gm.report_route_failure("A", &target, V4, proven, &late));
     assert!(!gm.report_route_failure("A", &target, V4, proven, &failure()));
     assert_eq!(
-        alive.read_state(id, alive_index(TCP, V4)).traffic_failures,
+        alive
+            .store
+            .read_state(id, alive_index(TCP, V4))
+            .traffic_failures,
         1
     );
     assert_eq!(
         alive
+            .store
             .read_state(target.node.id, alive_index(TCP, V4))
             .traffic_failures,
         0
@@ -781,7 +808,7 @@ fn first_proof_fences_older_attempts_only_on_its_actual_prefix() {
         let (a, b) = (pick(&gm, "A"), pick(&gm, "B"));
         let older: [_; traffic_failure_threshold(TCP) as usize] =
             std::array::from_fn(|_| (revision.admit(), crate::proxy::test_prefix_refusal(1)));
-        assert!(alive.route_health.read().rows.is_empty());
+        assert!(alive.store.route_health.read().rows.is_empty());
         let proof = if proof_root == "A" { &a } else { &b };
         let proof_stamp = gm.route_health_revision(proof_root).admit();
         gm.report_route_response(proof_root, proof.key(), V4, proof_stamp, None);
@@ -799,12 +826,14 @@ fn first_proof_fences_older_attempts_only_on_its_actual_prefix() {
         for node in &nodes {
             assert_eq!(
                 alive
+                    .store
                     .read_state(node.id, alive_index(TCP, V4))
                     .traffic_failures,
                 0
             );
             assert_eq!(
                 alive
+                    .store
                     .read_state(node.id, alive_index(TCP, V6))
                     .traffic_failures,
                 0
@@ -829,13 +858,13 @@ fn first_proof_fences_older_attempts_only_on_its_actual_prefix() {
         if proof_root == "A" {
             let prefix = Prefix::new(physical_hops(&a.key()), RouteScope::new(TCP, V4));
             {
-                let state = alive.route_health.read();
+                let state = alive.store.route_health.read();
                 assert!(!state.rows.contains_key(&prefix));
                 assert!(state.positive.contains_key(&prefix));
             }
             let refusal = crate::proxy::test_prefix_refusal(1);
             assert!(refuse(&gm, "A", &a, V4, refusal.as_ref()));
-            let state = alive.route_health.read();
+            let state = alive.store.route_health.read();
             assert_eq!(state.rows[&prefix].failures, 1);
             assert!(!state.positive.contains_key(&prefix));
         }

@@ -1,4 +1,5 @@
 use super::*;
+use honk_outbound::alive::HealthSignal::ForceDown;
 
 #[tokio::test]
 async fn connections_filter_before_combined_limit_and_preserve_full_width_live_bytes() {
@@ -518,15 +519,15 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
 
     let alive = app.control.alive_set();
     for id in [first, trained, nested] {
-        alive.report_unavailable_forced(id, ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(id, ProbeDomain::Tcp, IpVersion::V4));
     }
     // A UDP observation distinguishes this leaf's still-live DataUdp from TCP liveness fallback.
-    alive.report_unavailable_forced(trained, ProbeDomain::DnsUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(trained, ProbeDomain::DnsUdp, IpVersion::V4));
     assert_eq!(
         get(&path).await["runtime"]["score"]["coverage"],
         json!({"candidates":1,"evaluated":1,"unevaluated":0,"pending":1})
     );
-    alive.report_unavailable_forced(trained, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(trained, ProbeDomain::DataUdp, IpVersion::V4));
     let empty = get(&path).await;
     assert_eq!(
         empty["runtime"]["score"]["coverage"],

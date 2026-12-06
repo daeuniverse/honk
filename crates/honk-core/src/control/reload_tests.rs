@@ -9,6 +9,9 @@ use super::tests::support::{
 };
 use super::udp_endpoint::UdpEndpoint;
 use super::*;
+use honk_outbound::alive::HealthSignal::{
+    ForceDown, ProbeFailure, ProbeSuccess, TrafficFailure, TrafficSuccess,
+};
 
 use crate::ebpf::mock::MockEbpfBackend;
 use crate::ebpf::{DatapathFlagsWriteOrigin, RoutingPushPhase};
@@ -723,8 +726,8 @@ fn single_leaf_tcp_connectivity_stays_open_for_recovery() {
         ..Default::default()
     };
     let alive = Arc::new(crate::outbound::AliveDialerSet::new());
-    alive.report_unavailable_forced(node.id, ProbeDomain::Tcp, IpVersion::V4);
-    alive.report_unavailable_forced(node.id, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(node.id, ProbeDomain::Tcp, IpVersion::V4));
+    alive.apply_signal(ForceDown(node.id, ProbeDomain::DataUdp, IpVersion::V4));
     let manager =
         GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
     let snapshot = group_connectivity_snapshot(&config, &manager, &alive);
@@ -790,9 +793,9 @@ fn udp_connectivity_requires_a_live_udp_capable_leaf() {
             for ipver in [IpVersion::V4, IpVersion::V6] {
                 for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
                     if capable_alive {
-                        alive.report_available_traffic(capable.id, domain, ipver);
+                        alive.apply_signal(TrafficSuccess(capable.id, domain, ipver));
                     } else {
-                        alive.report_unavailable_forced(capable.id, domain, ipver);
+                        alive.apply_signal(ForceDown(capable.id, domain, ipver));
                     }
                 }
             }
@@ -949,7 +952,12 @@ fn bulk_health_resync_preserves_retained_and_unregistered_direct_history() {
         assert!(alive.complete_probe(&ticket, Some(context(node)), sample(ms)));
         for domain in domains {
             for family in families {
-                alive.record_probe_latency(node, domain, family, Duration::from_millis(ms));
+                alive.apply_signal(ProbeSuccess(
+                    node,
+                    domain,
+                    family,
+                    Duration::from_millis(ms),
+                ));
             }
         }
     }
@@ -977,11 +985,12 @@ fn bulk_health_resync_preserves_retained_and_unregistered_direct_history() {
         }
         for domain in domains {
             for family in families {
-                let history = alive.get_probe_history(node, domain, family);
-                assert_eq!(history.len(), usize::from(kept));
+                assert_eq!(alive.store().has_probe_sample(node, domain, family), kept);
                 let expected = kept.then_some(Duration::from_millis(ms));
-                assert_eq!(history.first().and_then(|row| row.latency), expected);
-                assert_eq!(alive.get_last_latency(node, domain, family), expected);
+                assert_eq!(
+                    alive.store().get_last_latency(node, domain, family),
+                    expected
+                );
             }
         }
     }
@@ -1001,7 +1010,7 @@ fn nested_final_keeps_datapath_group_alive_without_reviving_dead_members() {
     let alive = Arc::new(AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(primary, domain, ipver);
+            alive.apply_signal(ForceDown(primary, domain, ipver));
         }
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive.clone()));
@@ -1018,9 +1027,13 @@ fn nested_final_keeps_datapath_group_alive_without_reviving_dead_members() {
                 .unwrap()
         );
     }
-    assert!(!alive.is_alive_for(primary, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(
+        !alive
+            .store()
+            .is_alive_for(primary, ProbeDomain::DataUdp, IpVersion::V4)
+    );
 
-    alive.report_unavailable_forced(backup, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(backup, ProbeDomain::DataUdp, IpVersion::V4));
     publish_group_connectivity(
         &mut backend,
         &group_connectivity_snapshot(&config, &manager, &alive),
@@ -1318,7 +1331,7 @@ fn parsed_nested_score_udp_plan_uses_healthy_final_chain() {
     let alive = Arc::new(AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(primary, domain, ipver);
+            alive.apply_signal(ForceDown(primary, domain, ipver));
         }
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
@@ -1359,7 +1372,7 @@ fn udp_warm_candidates_include_healthy_final_only_leaf() {
     let alive = Arc::new(AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(primary, domain, ipver);
+            alive.apply_signal(ForceDown(primary, domain, ipver));
         }
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
@@ -1382,8 +1395,8 @@ async fn final_only_leaf_health_push_updates_all_ancestor_datapath_slots() {
         ..Default::default()
     });
     let alive = Arc::new(AliveDialerSet::new());
-    alive.report_unavailable_forced(primary, ProbeDomain::DataUdp, IpVersion::V4);
-    alive.report_unavailable_forced(backup, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(primary, ProbeDomain::DataUdp, IpVersion::V4));
+    alive.apply_signal(ForceDown(backup, ProbeDomain::DataUdp, IpVersion::V4));
     let outbound_ids = build_outbound_id_map(&config);
     alive.set_outbound_resolver(Some(Arc::new(move |id| outbound_ids.get(&id).copied())));
     let (updates, received) = std::sync::mpsc::channel();
@@ -1415,7 +1428,7 @@ async fn final_only_leaf_health_push_updates_all_ancestor_datapath_slots() {
         alive.clone(),
     ));
 
-    alive.report_available_traffic(backup, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(backup, ProbeDomain::DataUdp, IpVersion::V4));
     let (node_id, domain, ipver) = received.try_recv().unwrap();
     publisher
         .clone()
@@ -1438,7 +1451,7 @@ async fn final_only_leaf_health_push_updates_all_ancestor_datapath_slots() {
             .unwrap()
     );
     for _ in 0..50 {
-        alive.report_unavailable_traffic(backup, ProbeDomain::DataUdp, IpVersion::V4);
+        alive.apply_signal(TrafficFailure(backup, ProbeDomain::DataUdp, IpVersion::V4));
     }
     let (node_id, domain, ipver) = received.try_recv().unwrap();
     publisher
@@ -1471,7 +1484,7 @@ fn group_connectivity_follows_reordered_outbound_ids() {
         ..Default::default()
     };
     let alive = Arc::new(crate::outbound::AliveDialerSet::new());
-    alive.report_unavailable_forced(a.id, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(a.id, ProbeDomain::DataUdp, IpVersion::V4));
 
     let original_manager =
         GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
@@ -4204,8 +4217,8 @@ fn udp_warm_candidates_bound_capacity_and_exclude_explicitly_dead_udp_leaves() {
     };
     let alive = Arc::new(crate::outbound::AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
-        alive.report_unavailable_forced(dead.id, ProbeDomain::DataUdp, ipver);
-        alive.report_unavailable_forced(dead.id, ProbeDomain::DnsUdp, ipver);
+        alive.apply_signal(ForceDown(dead.id, ProbeDomain::DataUdp, ipver));
+        alive.apply_signal(ForceDown(dead.id, ProbeDomain::DnsUdp, ipver));
     }
     let manager =
         GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
@@ -4258,12 +4271,12 @@ fn udp_warm_candidates_enforce_a_process_wide_latency_ordered_cap() {
     // Global latency order: n0-0 fastest (1ms) ... n5-1 slowest (12ms).
     let alive = Arc::new(crate::outbound::AliveDialerSet::new());
     for (index, node) in nodes.iter().enumerate() {
-        alive.record_probe_latency(
+        alive.apply_signal(ProbeSuccess(
             node.id,
             ProbeDomain::DataUdp,
             IpVersion::V4,
             Duration::from_millis(index as u64 + 1),
-        );
+        ));
     }
     let config = Config {
         nodes,
@@ -4364,7 +4377,7 @@ fn udp_warm_candidates_do_not_mutate_group_selection_state() {
     })));
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(fallback_a.id, domain, ipver);
+            alive.apply_signal(ForceDown(fallback_a.id, domain, ipver));
         }
     }
     assert!(alive.is_group_idle("cold-urltest"));
@@ -4941,7 +4954,10 @@ async fn node_death_purges_ready_stream_when_config_lock_is_busy() {
     let _config_guard = config_handle.write().await;
 
     for _ in 0..3 {
-        cp.alive_set().mark_dead(node_id);
+        for ipver in [IpVersion::V4, IpVersion::V6] {
+            cp.alive_set()
+                .apply_signal(ProbeFailure(node_id, ProbeDomain::Tcp, ipver));
+        }
     }
 
     assert!(
@@ -5369,7 +5385,7 @@ fn publication_and_selection_agree_on_udp_capability() {
         }
         let alive = Arc::new(crate::outbound::AliveDialerSet::new());
         for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(dead.id, domain, IpVersion::V4);
+            alive.apply_signal(ForceDown(dead.id, domain, IpVersion::V4));
         }
         let manager =
             GroupManager::with_alive_set(&config.groups, &config.nodes, Some(Arc::clone(&alive)));
@@ -5504,7 +5520,7 @@ async fn manager_only_reload_keeps_the_compiled_groups_numeric_slots() -> anyhow
         ))
     };
     cp.alive_set
-        .report_unavailable_forced(leaf.id, ProbeDomain::DataUdp, IpVersion::V4);
+        .apply_signal(ForceDown(leaf.id, ProbeDomain::DataUdp, IpVersion::V4));
     publish_group_connectivity(
         cp.ebpf.write().await.as_mut(),
         &group_connectivity_snapshot(&config, &published, &cp.alive_set),
@@ -5523,7 +5539,7 @@ async fn manager_only_reload_keeps_the_compiled_groups_numeric_slots() -> anyhow
     // Forced death seeds the snapshot, but only a normal transition emits
     // the raw eBPF event this test delays across the manager-only reorder.
     cp.alive_set
-        .report_available_traffic(leaf.id, ProbeDomain::DataUdp, IpVersion::V4);
+        .apply_signal(TrafficSuccess(leaf.id, ProbeDomain::DataUdp, IpVersion::V4));
     let (node, slot, domain, family, alive) = queued.try_recv()?;
     assert_eq!(
         (node, slot, domain, family),
@@ -5537,6 +5553,7 @@ async fn manager_only_reload_keeps_the_compiled_groups_numeric_slots() -> anyhow
     assert!(alive);
     assert!(
         cp.alive_set
+            .store()
             .is_alive_for(leaf.id, ProbeDomain::DataUdp, IpVersion::V4)
     );
     assert!(matches!(

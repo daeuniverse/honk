@@ -152,7 +152,7 @@ impl ControlPlane {
                 let Some(node_id) = id_by_name.get(node.as_str()).copied() else {
                     continue;
                 };
-                self.alive_set.restore_latency(
+                self.alive_set.store().restore_latency(
                     node_id,
                     std::time::Duration::from_millis(delay_ms),
                     std::time::UNIX_EPOCH + std::time::Duration::from_secs(measured_at),
@@ -222,6 +222,7 @@ impl ControlPlane {
                 };
                 let samples = if db.is_some() {
                     alive
+                        .store()
                         .latency_snapshot()
                         .into_iter()
                         .filter_map(|(node_id, latency, at)| {
@@ -481,12 +482,12 @@ mod tests {
             let db = plane.cache_db().unwrap();
             let alive = plane.alive_set();
             let record = |delay| {
-                alive.record_probe_latency(
+                alive.apply_signal(honk_outbound::alive::HealthSignal::ProbeSuccess(
                     node_id,
                     ProbeDomain::Tcp,
                     IpVersion::V4,
                     Duration::from_millis(delay),
-                );
+                ));
             };
             let persisted = || {
                 db.load_delay_samples(

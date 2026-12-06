@@ -1,5 +1,6 @@
 use super::super::evaluation::{self, EvaluationSet};
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 
 fn replace_pool(manager: &GroupManager, nodes: &[Node], departed: Uuid) {
     let refs: Vec<_> = nodes.iter().filter(|node| node.id != departed).collect();
@@ -372,9 +373,9 @@ fn packet_ipv4_fallback_cannot_seed_a_pool_that_ordinary_ipv6_would_not_use() {
     for ordinary_has_v6 in [true, false] {
         let alive = Arc::new(crate::alive::AliveDialerSet::new());
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(safe_id, domain, IpVersion::V6);
+            alive.apply_signal(ForceDown(safe_id, domain, IpVersion::V6));
             if !ordinary_has_v6 {
-                alive.report_unavailable_forced(front.id, domain, IpVersion::V6);
+                alive.apply_signal(ForceDown(front.id, domain, IpVersion::V6));
             }
         }
         let manager = GroupManager::with_alive_set(

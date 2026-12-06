@@ -5,6 +5,7 @@ use crate::control::{
     ControlPlane, drain::DrainTracker, probers::UdpDnsProbeTarget, reload::sync_health_check_nodes,
 };
 use honk_config::{Config, node::Node, parser::parse_dae_config, types::NodeProtocol};
+use honk_outbound::alive::HealthSignal::ProbeSuccess;
 use honk_outbound::alive::{
     AliveDialerSet, HttpProbeOutcome, HttpProbeResult, HttpProber, IpVersion, ProbeDomain,
     UdpProber,
@@ -80,6 +81,7 @@ async fn raw_health_only_skips_virtual_chains() {
 
     for check_url in [None, Some("")] {
         let alive = Arc::new(AliveDialerSet::new());
+        alive.enable_health_history();
         let (http_attempts, mut probed) = tokio::sync::mpsc::unbounded_channel();
         if let Some(url) = check_url {
             alive
@@ -108,16 +110,32 @@ async fn raw_health_only_skips_virtual_chains() {
             .await;
         assert!(probed.try_recv().is_err());
         for family in [IpVersion::V4, IpVersion::V6] {
-            assert!(alive.is_alive_for(chain_id, ProbeDomain::Tcp, family));
             assert!(
                 alive
-                    .get_probe_history(chain_id, ProbeDomain::Tcp, family)
-                    .is_empty()
+                    .store()
+                    .is_alive_for(chain_id, ProbeDomain::Tcp, family)
+            );
+            assert!(
+                !alive
+                    .store()
+                    .has_probe_sample(chain_id, ProbeDomain::Tcp, family)
             );
             for node in &config.nodes[..2] {
-                let history = alive.get_probe_history(node.id, ProbeDomain::Tcp, family);
-                assert_eq!(history.len(), 1, "{} {family:?} {check_url:?}", node.name);
-                assert!(!history[0].success);
+                assert!(
+                    alive
+                        .store()
+                        .has_probe_sample(node.id, ProbeDomain::Tcp, family),
+                    "{} {family:?} {check_url:?}",
+                    node.name
+                );
+                let samples = alive.health_samples(node.id);
+                assert!(
+                    samples
+                        .iter()
+                        .any(|(obs, _)| obs.ip_version == family && obs.latency.is_none()),
+                    "{} {family:?} {check_url:?}: {samples:?}",
+                    node.name
+                );
             }
         }
     }
@@ -461,7 +479,7 @@ async fn udp_dns_target_recovers_after_capacity_refusal_and_pins_success() {
 
     assert!(!alive.probe_node_udp(node.id, Duration::from_secs(1)).await);
     assert!(
-        !alive.has_udp_state(node.id),
+        !alive.store().has_udp_state(node.id),
         "local refusal is not node evidence"
     );
     assert_eq!(
@@ -475,7 +493,7 @@ async fn udp_dns_target_recovers_after_capacity_refusal_and_pins_success() {
     let expected = Some("127.0.0.2:5301".parse::<SocketAddr>().unwrap());
     assert_eq!(*capture.lock(), expected);
     for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-        assert!(alive.is_alive_for(node.id, domain, IpVersion::V4));
+        assert!(alive.store().is_alive_for(node.id, domain, IpVersion::V4));
     }
 
     let _held_again = capacity.acquire_owned().await.unwrap();
@@ -532,7 +550,7 @@ async fn udp_dns_initialization_timeout_is_neutral_and_retryable() {
         .expect("DNS initialization must honor the probe deadline")
     );
     assert!(
-        !alive.has_udp_state(node.id),
+        !alive.store().has_udp_state(node.id),
         "local resolution timeout is neutral"
     );
     assert_eq!(*capture.lock(), None);
@@ -621,12 +639,12 @@ async fn c28_dae_tolerance_reload_changes_real_urltest_selection() {
     let alive = cp.alive_set();
     // Establish the incumbent through the real URLTest policy before the
     // challenger has a measurement.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         a_id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
+    ));
     assert_eq!(
         cp.group_manager()
             .read()
@@ -636,12 +654,12 @@ async fn c28_dae_tolerance_reload_changes_real_urltest_selection() {
         "a"
     );
     // The challenger is now faster, but the old 100ms tolerance retains a.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         b_id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(60),
-    );
+    ));
     assert_eq!(
         cp.group_manager()
             .read()
@@ -1094,6 +1112,7 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
     assert!(
         handle
             .alive_set
+            .store()
             .is_alive_for(land.id, ProbeDomain::Tcp, IpVersion::V4)
     );
     retirement.join(&handle).await.unwrap();

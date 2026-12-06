@@ -340,7 +340,7 @@ async fn check_routed_tcp_health() {
     assert!(select("gated").is_empty());
     for id in [first_id, exit_id] {
         for family in [IpVersion::V4, IpVersion::V6] {
-            assert!(alive.is_alive_for(id, ProbeDomain::Tcp, family));
+            assert!(alive.store().is_alive_for(id, ProbeDomain::Tcp, family));
             assert!(!alive.is_failure_demoted(id, ProbeDomain::Tcp, family));
         }
     }
