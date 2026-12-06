@@ -738,15 +738,15 @@ fn ip_server_name_sends_no_sni() {
     let ctx = SslContextBuilder::new(SslMethod::tls()).unwrap().build();
 
     let mut ssl = Ssl::new(&ctx).unwrap();
-    assert!(apply_server_name(&mut ssl, "203.0.113.10").unwrap());
+    apply_server_name(&mut ssl, "203.0.113.10").unwrap();
     assert_eq!(ssl.servername(boring::ssl::NameType::HOST_NAME), None);
 
     let mut ssl = Ssl::new(&ctx).unwrap();
-    assert!(apply_server_name(&mut ssl, "2001:db8::1").unwrap());
+    apply_server_name(&mut ssl, "2001:db8::1").unwrap();
     assert_eq!(ssl.servername(boring::ssl::NameType::HOST_NAME), None);
 
     let mut ssl = Ssl::new(&ctx).unwrap();
-    assert!(!apply_server_name(&mut ssl, "example.com").unwrap());
+    apply_server_name(&mut ssl, "example.com").unwrap();
     assert_eq!(
         ssl.servername(boring::ssl::NameType::HOST_NAME),
         Some("example.com")

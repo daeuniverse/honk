@@ -24,7 +24,9 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use anyhow::Context as _;
 use boring::aead::{AeadCtx, Algorithm as AeadAlgorithm};
 use boring::error::ErrorStack;
-use boring::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
+use boring::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
 use bytes::BytesMut;
 use foreign_types::ForeignTypeRef;
 use hkdf::Hkdf;
@@ -626,22 +628,19 @@ impl BoringQuicClientConfig {
 /// must not be sent as SNI, and its certificate is verified against
 /// iPAddress SANs rather than dNSName SANs. This mirrors boring's own
 /// `setup_verify_hostname`, which this hand-rolled QUIC session setup
-/// otherwise bypasses. Returns whether the name is an IP literal.
-fn apply_server_name(ssl: &mut Ssl, server_name: &str) -> Result<bool, ConnectError> {
-    let ip = server_name.parse::<std::net::IpAddr>().ok();
-    if ip.is_none() {
-        ssl.set_hostname(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
+/// otherwise bypasses.
+fn apply_server_name(ssl: &mut SslRef, server_name: &str) -> Result<(), ConnectError> {
+    let invalid = |_| ConnectError::InvalidServerName(server_name.into());
+    match server_name.parse::<std::net::IpAddr>() {
+        Ok(ip) => ssl.param_mut().set_ip(ip).map_err(invalid),
+        Err(_) => {
+            // `set_hostname` rejects `""`; `set_host("")` alone would clear verification.
+            ssl.set_hostname(server_name).map_err(invalid)?;
+            let param = ssl.param_mut();
+            param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            param.set_host(server_name).map_err(invalid)
+        }
     }
-    // SNI alone does not configure certificate hostname verification.
-    let param = ssl.param_mut();
-    param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
-    match ip {
-        Some(ip) => param.set_ip(ip),
-        None => param.set_host(server_name),
-    }
-    .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-    Ok(ip.is_some())
 }
 
 impl crypto::ClientConfig for BoringQuicClientConfig {
@@ -661,7 +660,7 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
         // payload is actually sent is quinn's decision (into_0rtt), and
         // servers that ignore the offer are unaffected.
         unsafe { boring_sys::SSL_set_early_data_enabled(ssl.as_ptr(), 1) };
-        let is_ip = apply_server_name(&mut ssl, server_name)?;
+        apply_server_name(&mut ssl, server_name)?;
         // Resume a cached ticket when we have one for this server (PSK
         // handshake; the server may additionally accept 0-RTT early data).
         // pinSHA256 nodes never resume: PSK skips certificate verification,
@@ -690,9 +689,7 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
             ssl.set_permute_extensions(true);
             crate::tls::set_chrome_key_shares_ssl_ref(&ssl).expect("SSL_set1_client_key_shares");
             // BoringSSL sends ECH GREASE only when no supported ECHConfig is selected.
-            // ECH is keyed to a DNS name; an IP-literal server name has no
-            // ECH public name to offer, so skip GREASE for IPs.
-            ssl.set_enable_ech_grease(!is_ip);
+            ssl.set_enable_ech_grease(true);
         }
         if let Some(list) = &self.ech_config_list {
             ssl.set_ech_config_list(list)
