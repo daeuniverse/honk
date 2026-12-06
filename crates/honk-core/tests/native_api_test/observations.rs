@@ -156,6 +156,35 @@ async fn connections_filter_by_source_mac_across_address_families() {
     assert_eq!(device["tcp"][0]["id"], "v4");
     assert_eq!(device["udp"][0]["id"], "v6");
     assert_eq!(device["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    assert!(device["udp"][0].get("src").is_none());
+    let full = response_json(
+        app.get("/api/v1/connections?mac=AA-BB-CC-DD-EE-FF&detail=full")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(full["tcp"][0]["src"], "192.0.2.1:4000");
+    assert_eq!(full["tcp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    assert_eq!(full["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    for alt in ["aabb.ccdd.eeff", "AABBCCDDEEFF"] {
+        let limited = response_json(
+            app.get(&format!("/api/v1/connections?mac={alt}&limit=1"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (limited["total_tcp"].as_u64(), limited["total_udp"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(
+            limited["tcp"].as_array().unwrap().len() + limited["udp"].as_array().unwrap().len(),
+            1
+        );
+    }
     let both = response_json(
         app.get("/api/v1/connections?src=2001:db8::1&mac=aa:bb:cc:dd:ee:ff")
             .send()
@@ -183,14 +212,28 @@ async fn connections_filter_by_source_mac_across_address_families() {
             )
             .bearer_auth(SECRET)
     };
-    error_response(
-        delete("mac=aa:bb:cc:dd:ee").send().await.unwrap(),
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-    )
-    .await;
-    let closed = response_json(delete("mac=aa:bb:cc:dd:ee:ff").send().await.unwrap()).await;
-    assert_eq!(closed, json!({"closed": 0, "skipped": 2}));
+    for invalid in [
+        "mac=aa:bb:cc:dd:ee",
+        "mac=%2Ba:bb:cc:dd:ee:ff",
+        "mac=:::aabbccddeeff:::",
+        "mac=aa:bb:cc:dd:ee:ff&mac=aa:bb:cc:dd:ee:ff",
+        "mac=aa:bb:cc:dd:ee:ff&limit=1",
+    ] {
+        error_response(
+            delete(invalid).send().await.unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    for (query, skipped) in [
+        ("type=tcp&mac=aa:bb:cc:dd:ee:ff", 1),
+        ("src=2001:db8::1&mac=aa-bb-cc-dd-ee-ff", 1),
+        ("mac=aa:bb:cc:dd:ee:ff", 2),
+    ] {
+        let closed = response_json(delete(query).send().await.unwrap()).await;
+        assert_eq!(closed, json!({"closed": 0, "skipped": skipped}), "{query}");
+    }
     app.shutdown().await;
 }
 

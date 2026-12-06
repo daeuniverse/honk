@@ -781,3 +781,179 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         server.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn native_udp_handoff_mac_propagates_without_recording_and_bulk_closes() {
+    use crate::control::tests::support::{UdpTestReplySocketFactory, control_plane};
+    use crate::ebpf::{EbpfBackend, mock::MockEbpfBackend};
+    use honk_ebpf_common::*;
+
+    for handoff_mac in [
+        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+        Some([0; 6]),
+        None,
+    ] {
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_addr = api_listener.local_addr().unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let mut config = honk_config::Config::default();
+        config.global.nfqueue_enable = false;
+        config.global.store_subscribe = false;
+        config.global.dial_mode = "ip".into();
+        config.routing.default_outbound = "direct".into();
+        config.experimental.native_api.enabled = true;
+        config.experimental.native_api.record_flows = false;
+        config.experimental.native_api.allow_anonymous_loopback = true;
+        config.experimental.native_api.listen = api_addr.to_string();
+        config.ensure_builtin_nodes();
+
+        let mut plane = control_plane(config);
+        plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
+            2,
+            Arc::new(UdpTestReplySocketFactory),
+        ));
+        let state = crate::native_api::NativeState::new(
+            &mut plane,
+            api_addr,
+            std::time::SystemTime::now(),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        let server = crate::native_api::NativeServer::start(api_listener, Arc::new(state));
+        let (fatal_tx, mut removal_errors) = mpsc::unbounded_channel();
+        let removals = crate::control::spawn_retirement_worker(
+            Arc::clone(&plane.udp_pool),
+            Arc::clone(&plane.ebpf),
+            Arc::clone(&plane.connection_tracker),
+            fatal_tx,
+            Arc::clone(&plane.tcp_flow_pins),
+            Arc::clone(&plane.retirement),
+        );
+
+        let tuples = crate::control::connection::build_tuples_key(
+            destination.ip(),
+            destination.port(),
+            client_addr.ip(),
+            client_addr.port(),
+            17,
+        );
+        let mut backend = MockEbpfBackend::new();
+        backend
+            .udp_conn_state_store(
+                &tuples,
+                &ConnState {
+                    state: UdpDecisionState::Proxy as u8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if let Some(mac) = handoff_mac {
+            let key = *backend.udp_conn_states.keys().next().unwrap();
+            backend.routing_handoffs.lock().insert(
+                key,
+                RoutingHandoffEntry {
+                    result: RoutingResult {
+                        mac,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        *plane.ebpf.write().await = Box::new(backend);
+
+        let ingress = crate::control::udp_ingress::UdpLoopState::new(&plane, true);
+        ingress
+            .dispatch_datagram_at(
+                b"udp-mac",
+                client_addr,
+                &crate::control::sockets::UdpRecvMeta {
+                    original_dst_cmsg: Some(destination),
+                    packet_dst_ip: Some(destination.ip()),
+                    packet_ifindex: Some(1),
+                    packet_mark: Some(TPROXY_MARK),
+                    packet_priority: None,
+                    local_addr: make_addr("0.0.0.0", 15000),
+                },
+                crate::control::udp_endpoint::queue_now(),
+            )
+            .await;
+
+        let mut received = [0; 32];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut received))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&received[..length], b"udp-mac");
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{api_addr}/api/v1/connections");
+        let expected = handoff_mac
+            .filter(|mac| *mac != [0; 6])
+            .map(|_| serde_json::json!("aa:bb:cc:dd:ee:ff"))
+            .unwrap_or(serde_json::Value::Null);
+        let full: serde_json::Value = http
+            .get(format!("{base}?detail=full"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(full["total_udp"], 1);
+        assert_eq!(full["udp"][0]["src_mac"], expected);
+
+        if expected.is_string() {
+            let filtered: serde_json::Value = http
+                .get(format!("{base}?mac=AA-BB-CC-DD-EE-FF"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(filtered["total_udp"], 1);
+            assert_eq!(filtered["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+            let closed: serde_json::Value = http
+                .delete(format!("{base}?mac=aabb.ccdd.eeff"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(closed, serde_json::json!({"closed": 1, "skipped": 0}));
+            assert!(plane.connection_tracker.snapshot().is_empty());
+        } else {
+            let zero: serde_json::Value = http
+                .get(format!("{base}?mac=00:00:00:00:00:00"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(zero["total_udp"], 0);
+        }
+
+        assert!(plane.udp_pool.shutdown().await.joined);
+        plane.retirement.sink.lock().take();
+        removals.await.unwrap();
+        assert!(removal_errors.try_recv().is_err());
+        server.shutdown().await;
+    }
+}

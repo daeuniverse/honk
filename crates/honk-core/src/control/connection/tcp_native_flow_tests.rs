@@ -44,6 +44,25 @@ impl Fixture {
         recording: bool,
         configure: impl FnOnce(&mut Config),
     ) -> anyhow::Result<Self> {
+        Self::build(selected, dial_mode, recording, None, configure).await
+    }
+
+    async fn with_handoff_mac(
+        selected: &str,
+        dial_mode: &str,
+        recording: bool,
+        handoff_mac: Option<[u8; 6]>,
+    ) -> anyhow::Result<Self> {
+        Self::build(selected, dial_mode, recording, handoff_mac, |_| {}).await
+    }
+
+    async fn build(
+        selected: &str,
+        dial_mode: &str,
+        recording: bool,
+        handoff_mac: Option<[u8; 6]>,
+        configure: impl FnOnce(&mut Config),
+    ) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
         let client = TcpStream::connect(destination).await?;
@@ -79,9 +98,38 @@ impl Fixture {
         config.experimental.native_api.allow_anonymous_loopback = true;
         configure(&mut config);
         let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
+        let mut backend = crate::ebpf::mock::MockEbpfBackend::new();
+        if let Some(mac) = handoff_mac {
+            let tuples = build_tuples_key(
+                destination.ip(),
+                destination.port(),
+                source.ip(),
+                source.port(),
+                6,
+            );
+            backend.tcp_conn_state_store(
+                &tuples,
+                &honk_ebpf_common::conn::ConnState {
+                    state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
+                    last_seen_ns: 1,
+                    ..Default::default()
+                },
+            )?;
+            let key = *backend.tcp_conn_states.keys().next().unwrap();
+            backend.routing_handoffs.lock().insert(
+                key,
+                RoutingHandoffEntry {
+                    result: RoutingResult {
+                        mac,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
         let mut plane = ControlPlane::new(
             config,
-            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            Box::new(backend),
             router,
             Arc::new(ProxyRegistry::default_resolver()?),
             DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
