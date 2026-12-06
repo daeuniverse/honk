@@ -19,7 +19,22 @@ impl Wire {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = relay.local_addr().unwrap().port().to_be_bytes();
-        let f = Fixture::at(false, 8, listener.local_addr().unwrap(), budget).await;
+        let mut f = Fixture::at(false, 8, listener.local_addr().unwrap(), budget).await;
+        if domain != ScopeId::HOST {
+            let sockets = f
+                .targets
+                .iter()
+                .map(|s| {
+                    let socket = socket2::SockRef::from(s).try_clone().unwrap();
+                    ((domain, s.local_addr().unwrap()), socket.into())
+                })
+                .collect();
+            f.pool = Arc::new(UdpEndpointPool::build_pool(
+                8,
+                Arc::new(BoundReplies(sockets)),
+                budget.map(|b| budget::PoolMemory::new(8, b.clone()).unwrap()),
+            ));
+        }
         let registry = honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap();
         let prepare = f.pool.prepare_source(
             domain,
@@ -508,4 +523,601 @@ async fn tun_accounts_same_peer_prefix_before_tail_credit() {
     f.shutdown().await;
     drop((control, tun_owner, scope));
     assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+mod physical {
+    use super::*;
+    use crate::control::netstack::{PacketDriver, PacketOwner, PacketScope, capture_realm};
+    use honk_datapath::buffer::TxClass;
+    use honk_netstack::MemoryBudget;
+    use std::task::{Context, Poll, Waker};
+
+    struct PhysicalWire {
+        f: Fixture,
+        scope: PacketScope,
+        device: PacketOwner,
+        driver: PacketDriver,
+        endpoint: Arc<UdpEndpoint>,
+        relay: UdpSocket,
+        _control: TcpStream,
+        source: SocketAddr,
+        budget: Arc<MemoryBudget>,
+    }
+
+    async fn attach(
+        f: &Fixture,
+        scope: &PacketScope,
+        attachment: SourceAttachment,
+        target: SocketAddr,
+    ) -> Arc<UdpEndpoint> {
+        let domain = scope.scope();
+        let EndpointReservation::Initializing(mut lease) = f.pool.reserve_or_enqueue(
+            domain,
+            f.client(),
+            target,
+            b"prime",
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            &f.stats,
+        ) else {
+            panic!("expected vacant packet view")
+        };
+        let endpoint = Arc::new(UdpEndpoint::new_source_scored(
+            attachment,
+            target,
+            None,
+            Arc::new(ReplySocket {
+                scope: domain,
+                packet_source: None,
+                socket: ReplySocketFd::Packet(scope.datagram_sender(target)),
+                _permit: None,
+            }),
+            f.stats
+                .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node),
+            f.node.id,
+            f.family,
+            None,
+        ));
+        assert!(lease.bind_selected(f.node.id, None));
+        assert!(lease.commit_ready(endpoint.clone()));
+        drop(lease);
+        endpoint.send_packet(b"prime", true).await.unwrap();
+        endpoint
+    }
+
+    fn device(bulk: usize) -> (Arc<MemoryBudget>, PacketScope, PacketOwner, PacketDriver) {
+        let budget = MemoryBudget::new(64 << 20);
+        let (realm, mut owners) = capture_realm(1500, 64, bulk, 1, 1, &budget).unwrap();
+        let scope = realm.owner(0).unwrap().clone();
+        let owner = owners.pop().unwrap();
+        let mut driver = owner.hand_off();
+        driver.make_local(1).unwrap();
+        (budget, scope, owner, driver)
+    }
+
+    fn service(driver: &mut PacketDriver, expected: &[u8]) {
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.service(&mut cx, Instant::now());
+        for &byte in expected {
+            let mut output = [None];
+            assert_eq!(
+                driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut output),
+                Poll::Ready(Some(1))
+            );
+            let out = output[0].take().unwrap();
+            assert_eq!(&out.packet()[28..], &[byte]);
+            assert!(driver.complete_local(&mut out.into_owner()));
+        }
+    }
+
+    impl PhysicalWire {
+        async fn new(bulk: usize) -> Self {
+            let (budget, scope, device, driver) = device(bulk);
+            let (f, relay, control, attachment) =
+                Wire::association(Some(&budget), scope.scope()).await;
+            let endpoint = attach(&f, &scope, attachment, f.target(0)).await;
+            let (_, source) = tokio::time::timeout(TEST_TIMEOUT, relay.recv_from(&mut [0; 64]))
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                f,
+                scope,
+                device,
+                driver,
+                endpoint,
+                relay,
+                _control: control,
+                source,
+                budget,
+            }
+        }
+        fn send(&self, count: usize) {
+            self.send_at(self.f.target(0), count);
+        }
+        async fn sibling(&self, target: SocketAddr) -> Arc<UdpEndpoint> {
+            let attachment = self
+                .f
+                .pool
+                .prepare_source(
+                    self.scope.scope(),
+                    &honk_outbound::proxy::ProxyRegistry::new(),
+                    self.f.generation.clone(),
+                    self.f.runtime.clone(),
+                    self.f.client(),
+                    SourcePath::Shared,
+                    None,
+                    target,
+                    None,
+                    TEST_TIMEOUT,
+                    self.f.alive.clone(),
+                    self.f.stats.clone(),
+                    self.f.family,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+                .commit(&self.f.pool)
+                .await
+                .unwrap();
+            let endpoint = attach(&self.f, &self.scope, attachment, target).await;
+            let (_, from) = tokio::time::timeout(TEST_TIMEOUT, self.relay.recv_from(&mut [0; 64]))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, self.source);
+            endpoint
+        }
+        fn send_at(&self, target: SocketAddr, count: usize) {
+            Wire::return_to(
+                &self.relay,
+                self.source,
+                &(0..count).map(|i| (target, i as u8)).collect::<Vec<_>>(),
+            );
+        }
+        async fn queued(&self, n: usize) {
+            let _ = tokio::time::timeout(TEST_TIMEOUT, async {
+                while self.scope.reply_queue_usage().0 != n {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(
+                self.scope.reply_queue_usage().0,
+                n,
+                "physical FIFO depth before any receipt"
+            );
+        }
+        fn assert_accounted(&self, n: u64) {
+            assert_eq!(
+                (
+                    self.endpoint.download.load(Ordering::Acquire),
+                    self.endpoint.reply_epoch.load(Ordering::Acquire),
+                    self.endpoint.has_reply()
+                ),
+                (n, n, n != 0)
+            );
+        }
+        async fn finish(self) {
+            drop(self.endpoint);
+            self.f.shutdown().await;
+            self.scope.shutdown(true);
+            drop(self.driver);
+            self.device.run().await;
+            drop(self.scope);
+            assert_eq!(
+                self.budget.used(),
+                0,
+                "physical and task reservations survived join"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn physical_proxy_pipelines_three_batches_before_publication() {
+        let mut w = PhysicalWire::new(64).await;
+        // Grow the initially scalar receiver on a different peer; the next three runs are full batches.
+        w.send_at(w.f.target(1), 5);
+        w.send(48);
+        w.queued(48).await;
+        w.assert_accounted(0);
+        service(&mut w.driver, &(0..48).collect::<Vec<_>>());
+        w.f.wait_until("published replies", || {
+            w.endpoint.reply_epoch.load(Ordering::Acquire) == 48
+        })
+        .await;
+        w.assert_accounted(48);
+        assert_eq!(w.scope.reply_queue_usage(), (0, 256, 0));
+        w.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retirement_between_output_publication_and_receipt_keeps_the_delivery() {
+        let mut w = PhysicalWire::new(16).await;
+        w.send(2);
+        w.queued(2).await;
+        w.scope.with_udp_replies(2, |batch| {
+            assert!(
+                batch
+                    .emit(&mut w.driver, None, |_, _| unreachable!("CPU output"))
+                    .unwrap()
+            );
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut frames = [None];
+            assert_eq!(
+                w.driver
+                    .poll_outputs_class(&mut cx, TxClass::Bulk, &mut frames),
+                Poll::Ready(Some(1))
+            );
+            let frame = frames[0].take().unwrap();
+            assert_eq!(&frame.packet()[28..], &[0]);
+            assert!(w.driver.complete_local(&mut frame.into_owner()));
+            // The funded packet was consumed; the batch has not dropped and posted its receipts.
+            w.f.pool.retire_scope_sources(w.scope.scope());
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(w.f.wait_until(
+                    "source receiver dropped inside the publication window",
+                    || w.f.pool.sources.is_empty(),
+                ))
+            });
+        });
+        let accounting = (
+            w.endpoint.download.load(Ordering::Acquire),
+            w.endpoint.reply_epoch.load(Ordering::Acquire),
+            w.endpoint.has_reply(),
+        );
+        assert_eq!(w.scope.reply_queue_usage(), (0, 256, 0));
+        w.finish().await;
+        assert_eq!(
+            accounting,
+            (1, 1, true),
+            "retirement lost a consumed physical output before receipt registration"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_retirement_and_abort_settle_published_prefix_only() {
+        for abort in [false, true] {
+            let mut w = PhysicalWire::new(16).await;
+            w.send(32);
+            w.queued(32).await;
+            w.assert_accounted(0);
+            service(&mut w.driver, &(0..16).collect::<Vec<_>>());
+            if abort {
+                w.f.pool.source_tasks.lock().abort_all();
+            } else {
+                w.f.pool.retire_scope_sources(w.scope.scope());
+            }
+            w.f.wait_until("receiver teardown", || w.f.pool.sources.is_empty())
+                .await;
+            w.assert_accounted(16);
+            assert_eq!(
+                w.scope.reply_queue_usage(),
+                (0, 256, 0),
+                "cancelled physical tail retained slots or bytes"
+            );
+            w.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn isolated_physical_reply_releases_view_without_further_traffic() {
+        let mut w = PhysicalWire::new(16).await;
+        let baseline = Arc::strong_count(&w.endpoint);
+        w.send(1);
+        w.queued(1).await;
+        assert!(Arc::strong_count(&w.endpoint) > baseline);
+        w.assert_accounted(0);
+        service(&mut w.driver, &[0]);
+        w.f.wait_until("idle receipt and view release", || {
+            Arc::strong_count(&w.endpoint) == baseline && w.endpoint.has_reply()
+        })
+        .await;
+        w.assert_accounted(1);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn physical_view_switch_drains_before_next_endpoint() {
+        let mut w = PhysicalWire::new(16).await;
+        let target = w.f.target(1);
+        let sibling = w.sibling(target).await;
+        w.send(1);
+        w.send_at(target, 2);
+        w.queued(1).await;
+        service(&mut w.driver, &[0]);
+        w.queued(2).await;
+        w.assert_accounted(1);
+        assert!(!sibling.has_reply());
+        service(&mut w.driver, &[0, 1]);
+        w.f.wait_until("sibling receipts", || {
+            sibling.reply_epoch.load(Ordering::Acquire) == 2
+        })
+        .await;
+        assert_eq!(sibling.download.load(Ordering::Acquire), 2);
+        drop(sibling);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn foreign_delivery_waits_for_physical_publication() {
+        let mut w = PhysicalWire::new(16).await;
+        let foreign = w.f.target(1);
+        let owner = w.f.pool.sources.iter().next().unwrap().value().clone();
+        let hook = Arc::new(ReplyAdmissionHook::default());
+        *owner.foreign_reply_hook.lock() = Some(hook.clone());
+        let mut entered = Box::pin(hook.entered.notified());
+        w.send(1);
+        w.send_at(foreign, 1);
+        w.queued(1).await;
+        assert!(
+            futures::poll!(&mut entered).is_pending(),
+            "foreign reply overtook the physical receipt"
+        );
+        service(&mut w.driver, &[0]);
+        tokio::time::timeout(TEST_TIMEOUT, entered).await.unwrap();
+        w.assert_accounted(1);
+        hook.release.notify_one();
+        assert_eq!(received(&w.f.client).await, (vec![0], foreign));
+        w.assert_accounted(1);
+        drop(owner);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn older_failed_run_does_not_cancel_a_successful_split_runs_tail() {
+        let mut w = PhysicalWire::new(16).await;
+        w.send_at(w.f.target(2), 5);
+        w.send(1);
+        w.queued(1).await;
+        let busy = w.scope.datagram_sender(w.f.target(2));
+        let mut blockers = Vec::new();
+        for _ in 0..254 {
+            let mut send = Box::pin(busy.send_to(b"busy", w.f.client()));
+            assert!(futures::poll!(&mut send).is_pending());
+            blockers.push(send);
+        }
+        w.send(3);
+        w.queued(256).await;
+        w.scope
+            .with_udp_replies(1, |b| b.reject(io::ErrorKind::InvalidData.into()));
+        drop(blockers);
+        drop(busy);
+        service(&mut w.driver, &[0]);
+        w.queued(2).await;
+        w.assert_accounted(1);
+        service(&mut w.driver, &[1, 2]);
+        w.f.wait_until("split run tail", || {
+            w.endpoint.reply_epoch.load(Ordering::Acquire) == 3
+        })
+        .await;
+        w.assert_accounted(3);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn physical_pressure_rechecks_the_view_before_submitting_its_suffix() {
+        let mut w = PhysicalWire::new(16).await;
+        let sibling = w.sibling(w.f.target(1)).await;
+        let busy = w.scope.datagram_sender(w.f.target(2));
+        let mut blockers = Vec::new();
+        for _ in 0..255 {
+            let mut send = Box::pin(busy.send_to(b"busy", w.f.client()));
+            assert!(futures::poll!(&mut send).is_pending());
+            blockers.push(send);
+        }
+        w.send_at(w.f.target(2), 5);
+        w.send(3);
+        w.queued(256).await;
+        w.assert_accounted(0);
+        w.endpoint.kill(true);
+        drop(blockers);
+        drop(busy);
+        service(&mut w.driver, &[0]);
+        w.send_at(w.f.target(1), 1);
+        w.f.wait_until("sibling after stale suffix", || {
+            w.endpoint.has_reply() && w.scope.reply_queue_usage().0 != 0
+        })
+        .await;
+        assert_eq!(
+            w.scope.reply_queue_usage().0,
+            1,
+            "stale physical suffix survived a credit wait"
+        );
+        service(&mut w.driver, &[0]);
+        w.f.wait_until("live sibling", || sibling.has_reply()).await;
+        w.assert_accounted(1);
+        drop(sibling);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn physical_timeout_refunds_stalled_replies_without_positive_evidence() {
+        let mut w = PhysicalWire::new(16).await;
+        w.send(1);
+        w.queued(1).await;
+        tokio::time::pause();
+        tokio::time::advance(TRANSPORT_SEND_TIMEOUT + Duration::from_millis(1)).await;
+        w.queued(0).await;
+        w.assert_accounted(0);
+        assert_eq!(w.scope.reply_queue_usage(), (0, 256, 0));
+        tokio::time::resume();
+        w.send(1);
+        w.queued(1).await;
+        service(&mut w.driver, &[0]);
+        w.f.wait_until("new run delivered", || w.endpoint.has_reply())
+            .await;
+        w.assert_accounted(1);
+        w.finish().await;
+    }
+
+    #[tokio::test]
+    async fn physical_receipt_preserves_partial_trojan_reply() {
+        use honk_outbound::proxy::{
+            SharedSourceOutbound, TunnelDialOptions, trojan::TrojanHandler,
+        };
+
+        let (budget, scope, device, mut driver) = device(16);
+        let mut f = Fixture::at(false, 8, "127.0.0.1:1080".parse().unwrap(), Some(&budget)).await;
+        f.node.outbound = OutboundConfig::Trojan(honk_config::node::TrojanConfig {
+            password: Some("test".into()),
+            ..Default::default()
+        });
+        f.node.id = f.node.derive_id();
+        f.generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&f.node)).unwrap());
+        f.runtime = f.generation.get(&f.node.id).unwrap();
+        let target = f.target(0);
+        let (input, mut peer) = tokio::io::duplex(1);
+        let transport = TrojanHandler::new()
+            .prepare_shared_source_over(
+                f.runtime.clone(),
+                Box::new(tokio::io::join(input, tokio::io::sink())),
+                target,
+                None,
+                TunnelDialOptions::new(TEST_TIMEOUT),
+            )
+            .await
+            .unwrap();
+        let mut prep = f.fresh(f.client(), None);
+        let SourcePreparation::Fresh {
+            scope: key,
+            prepared,
+            ..
+        } = &mut prep
+        else {
+            unreachable!()
+        };
+        *key = SourceScope::new(
+            scope.scope(),
+            &f.runtime,
+            f.client(),
+            SourcePath::Shared,
+            None,
+            None,
+        );
+        *prepared = PreparedSourceTransport::Shared(PreparedUdpTransport::ready(transport));
+        let endpoint = attach(&f, &scope, prep.commit(&f.pool).await.unwrap(), target).await;
+
+        let [hi, lo] = target.port().to_be_bytes();
+        let mut header = [1, 127, 0, 0, 1, hi, lo, 0, 1, b'\r', b'\n'];
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            peer.write_all(&header).await.unwrap();
+            peer.write_all(b"a").await.unwrap();
+            header[8] = 2;
+            peer.write_all(&header).await.unwrap();
+            // With one byte of capacity, this write proves the decoder took the entire header.
+            peer.write_all(&[0xe1]).await.unwrap();
+        })
+        .await
+        .expect("second Trojan header consumed before first publication");
+        assert_eq!(scope.reply_queue_usage().0, 1);
+        assert!(!endpoint.has_reply());
+        service(&mut driver, b"a");
+        f.wait_until("first receipt while second frame is incomplete", || {
+            endpoint.has_reply()
+        })
+        .await;
+        assert_eq!(endpoint.download.load(Ordering::Acquire), 1);
+
+        tokio::time::timeout(TEST_TIMEOUT, peer.write_all(&[0xa7]))
+            .await
+            .expect("resuming partial Trojan payload")
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        f.wait_until("second frame or carrier closure", || {
+            scope.reply_queue_usage().0 != 0 || f.pool.sources.is_empty()
+        })
+        .await;
+        assert_eq!(
+            scope.reply_queue_usage().0,
+            1,
+            "receipt wake lost the partial Trojan reply"
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.service(&mut cx, Instant::now());
+        let mut packets = [None];
+        assert_eq!(
+            driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut packets),
+            Poll::Ready(Some(1))
+        );
+        let out = packets[0].take().unwrap();
+        assert_eq!(&out.packet()[12..16], &[127, 0, 0, 1]);
+        assert_eq!(&out.packet()[20..22], &[hi, lo]);
+        assert_eq!(&out.packet()[28..], &[0xe1, 0xa7]);
+        assert!(driver.complete_local(&mut out.into_owner()));
+        f.wait_until("Trojan EOF after both receipts", || {
+            f.pool.sources.is_empty()
+        })
+        .await;
+        assert_eq!(
+            (
+                endpoint.reply_epoch.load(Ordering::Acquire),
+                endpoint.download.load(Ordering::Acquire)
+            ),
+            (2, 3)
+        );
+        assert_eq!(scope.reply_queue_usage(), (0, 256, 0));
+        drop(endpoint);
+        f.shutdown().await;
+        scope.shutdown(true);
+        drop(driver);
+        device.run().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn upstream_eof_flushes_queued_physical_replies() {
+        let (budget, scope, owner, mut driver) = device(16);
+        let f = Fixture::at(false, 8, "127.0.0.1:1080".parse().unwrap(), Some(&budget)).await;
+        let mut prep = f.fresh(f.client(), None);
+        let SourcePreparation::Fresh { scope: key, .. } = &mut prep else {
+            unreachable!()
+        };
+        *key = SourceScope::new(
+            scope.scope(),
+            &f.runtime,
+            f.client(),
+            SourcePath::Shared,
+            None,
+            None,
+        );
+        let target = f.target(0);
+        let transport = f.transport();
+        let endpoint = attach(&f, &scope, prep.commit(&f.pool).await.unwrap(), target).await;
+        for i in 0..16 {
+            transport.reply(target, &[i]);
+        }
+        transport.fail_recv();
+        f.wait_until("EOF consumed by the real source receiver", || {
+            transport.replies.try_lock().is_ok_and(|r| r.is_empty())
+        })
+        .await;
+        assert_eq!(
+            scope.reply_queue_usage().0,
+            16,
+            "transport failure discarded enrolled replies before publication"
+        );
+        assert!(!endpoint.has_reply());
+        service(&mut driver, &(0..16).collect::<Vec<_>>());
+        f.wait_until("EOF teardown", || f.pool.sources.is_empty())
+            .await;
+        assert_eq!(
+            (
+                endpoint.reply_epoch.load(Ordering::Acquire),
+                endpoint.download.load(Ordering::Acquire)
+            ),
+            (16, 16)
+        );
+        assert_eq!(scope.reply_queue_usage(), (0, 256, 0));
+        drop((endpoint, transport));
+        f.shutdown().await;
+        scope.shutdown(true);
+        drop(driver);
+        owner.run().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
 }

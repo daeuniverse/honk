@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::netstack::direct_reply::ReplyDelivery;
 
 mod direct;
 pub(in crate::control::netstack) use direct::PhysicalReceipts;
@@ -23,7 +24,7 @@ enum Phase {
     Claimed,
     Emitting,
     // The waiter left after claim. Only the owner can release this generation.
-    Detached,
+    Detached(Option<Arc<dyn ReplyDelivery>>),
     Done(io::Result<usize>),
 }
 
@@ -95,12 +96,30 @@ impl Replies {
         }
     }
 
+    fn poll_ready(&mut self, id: ReplyId, cx: Option<&Context<'_>>) -> Poll<()> {
+        let slot = &mut self.slots[usize::from(id.index)];
+        if slot.generation != id.generation
+            || matches!(slot.phase, Phase::Done(_))
+            || (self.closed && !matches!(slot.phase, Phase::Emitting))
+        {
+            return Poll::Ready(());
+        }
+        if let Some(cx) = cx {
+            register(&mut slot.waiter, cx.waker());
+        } else {
+            // Upstream can win a select after this task registered on the same generation.
+            slot.waiter = None;
+        }
+        Poll::Pending
+    }
+
     fn poll_receipt(
         &mut self,
         shared: &LocalShared,
         id: ReplyId,
-        cx: &Context<'_>,
+        cx: Option<&Context<'_>>,
     ) -> Poll<io::Result<usize>> {
+        std::task::ready!(self.poll_ready(id, cx));
         let slot = &mut self.slots[usize::from(id.index)];
         Poll::Ready(if slot.generation != id.generation {
             Err(shared.reply_closed())
@@ -110,12 +129,9 @@ impl Replies {
             };
             self.free.push(id.index);
             result
-        } else if self.closed && !matches!(slot.phase, Phase::Emitting) {
+        } else {
             self.cancel(shared, id);
             Err(shared.reply_closed())
-        } else {
-            register(&mut slot.waiter, cx.waker());
-            return Poll::Pending;
         })
     }
 
@@ -228,7 +244,7 @@ impl Replies {
         let slot = &mut self.slots[usize::from(id.index)];
         match slot.phase {
             Phase::Claimed | Phase::Emitting => slot.phase = Phase::Done(result),
-            Phase::Detached => {
+            Phase::Detached(None) => {
                 slot.phase = Phase::Empty;
                 self.free.push(id.index);
             }
@@ -238,6 +254,15 @@ impl Replies {
     }
 
     fn cancel(&mut self, shared: &LocalShared, id: ReplyId) -> bool {
+        self.cancel_with(shared, id, None)
+    }
+
+    fn cancel_with(
+        &mut self,
+        shared: &LocalShared,
+        id: ReplyId,
+        delivery: Option<&Arc<dyn ReplyDelivery>>,
+    ) -> bool {
         let slot = &mut self.slots[usize::from(id.index)];
         if slot.generation != id.generation {
             return false;
@@ -259,8 +284,12 @@ impl Replies {
                 self.free.push(id.index);
                 pos == 0
             }
-            Phase::Claimed | Phase::Emitting => {
-                slot.phase = Phase::Detached;
+            Phase::Claimed => {
+                slot.phase = Phase::Detached(None);
+                false
+            }
+            Phase::Emitting => {
+                slot.phase = Phase::Detached(delivery.cloned());
                 false
             }
             Phase::Done(_) => {
@@ -268,7 +297,7 @@ impl Replies {
                 self.free.push(id.index);
                 false
             }
-            Phase::Empty | Phase::Detached => false,
+            Phase::Empty | Phase::Detached(_) => false,
         }
     }
 
@@ -281,7 +310,7 @@ impl Replies {
             let slot = &mut self.slots[i];
             if !matches!(
                 slot.phase,
-                Phase::Claimed | Phase::Emitting | Phase::Detached
+                Phase::Claimed | Phase::Emitting | Phase::Detached(_)
             ) {
                 if matches!(slot.phase, Phase::Queued) {
                     self.live_bytes -= slot.payload.len();
@@ -393,6 +422,11 @@ impl PacketScope {
     }
 }
 
+enum ReplyNotice {
+    Wake(Waker),
+    Detached(Arc<dyn ReplyDelivery>, Option<usize>),
+}
+
 impl Drop for ReplyBatch<'_> {
     fn drop(&mut self) {
         if self.len == 0 {
@@ -410,7 +444,7 @@ impl Drop for ReplyBatch<'_> {
             slot.payload = std::mem::take(&mut claim.payload);
             if i >= self.used {
                 let claim = cell.take().unwrap();
-                match slot.phase {
+                match &mut slot.phase {
                     Phase::Emitting if !closed => {
                         slot.route = Some(claim.route);
                         slot.phase = Phase::Queued;
@@ -420,10 +454,13 @@ impl Drop for ReplyBatch<'_> {
                         replies.release_packet(claim.id.index);
                         let slot = &mut replies.slots[usize::from(claim.id.index)];
                         slot.phase = Phase::Done(Err(shared.reply_closed()));
-                        wakes[i] = slot.waiter.take();
+                        wakes[i] = slot.waiter.take().map(ReplyNotice::Wake);
                         released = true;
                     }
-                    Phase::Detached => {
+                    Phase::Detached(delivery) => {
+                        wakes[i] = delivery
+                            .take()
+                            .map(|view| ReplyNotice::Detached(view, None));
                         replies.release_packet(claim.id.index);
                         replies.slots[usize::from(claim.id.index)].phase = Phase::Empty;
                         replies.free.push(claim.id.index);
@@ -437,12 +474,30 @@ impl Drop for ReplyBatch<'_> {
         // An interrupted current claim is ambiguous: never replay it or report success.
         for (cell, wake) in self.claims[..self.used].iter_mut().zip(&mut wakes) {
             let claim = cell.take().unwrap();
-            *wake = replies.finish(
+            let slot = &mut replies.slots[usize::from(claim.id.index)];
+            let delivery = if let Phase::Detached(view) = &mut slot.phase {
+                view.take()
+            } else {
+                None
+            };
+            if delivery.is_some() {
+                // The original source task left during publication. Consume its real Done receipt here.
+                slot.phase = Phase::Emitting;
+            }
+            let waiter = replies.finish(
                 claim.id,
                 claim
                     .result
                     .unwrap_or_else(|| Err(io::Error::other("UDP reply publication interrupted"))),
             );
+            *wake = if let Some(view) = delivery {
+                let Poll::Ready(result) = replies.poll_receipt(shared, claim.id, None) else {
+                    unreachable!("finished reply receipt")
+                };
+                Some(ReplyNotice::Detached(view, result.ok()))
+            } else {
+                waiter.map(ReplyNotice::Wake)
+            };
         }
         let queued = !replies.fifo.is_empty();
         shared.has_replies.store(queued, Ordering::Release);
@@ -452,8 +507,12 @@ impl Drop for ReplyBatch<'_> {
         if room {
             outcome = catch_unwind(AssertUnwindSafe(|| shared.wake_room()));
         }
-        for w in wakes.into_iter().flatten() {
-            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| w.wake())));
+        for notice in wakes.into_iter().flatten() {
+            outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| match notice {
+                ReplyNotice::Wake(waker) => waker.wake(),
+                ReplyNotice::Detached(view, Some(bytes)) => view.published(1, bytes),
+                ReplyNotice::Detached(_, None) => (),
+            })));
         }
         if self.used != 0 && queued {
             outcome = outcome.and(catch_unwind(AssertUnwindSafe(|| shared.wake.wake())));
@@ -636,7 +695,7 @@ impl Future for ReplyWait<'_> {
         let shared = self.shared;
         let id = self.id.expect("live reply waiter");
         let mut replies = shared.replies.lock();
-        let result = replies.poll_receipt(shared, id, cx);
+        let result = replies.poll_receipt(shared, id, Some(cx));
         if result.is_ready() {
             self.id = None;
             let room = !replies.room.is_empty();
@@ -689,7 +748,7 @@ impl Future for ReplyBatchWait<'_> {
                 break Poll::Ready(Ok(()));
             }
             let id = this.ids[this.next].expect("enrolled reply");
-            let Poll::Ready(result) = replies.poll_receipt(shared, id, cx) else {
+            let Poll::Ready(result) = replies.poll_receipt(shared, id, Some(cx)) else {
                 break Poll::Pending;
             };
             this.next += 1;
@@ -729,9 +788,7 @@ impl Drop for ReplyBatchWait<'_> {
                 && slot.generation == id.generation
                 && matches!(slot.phase, Phase::Done(Ok(_)))
             {
-                if let Poll::Ready(Ok(bytes)) =
-                    replies.poll_receipt(self.shared, id, &Context::from_waker(Waker::noop()))
-                {
+                if let Poll::Ready(Ok(bytes)) = replies.poll_receipt(self.shared, id, None) {
                     sent.accepted += 1;
                     sent.bytes += bytes;
                 }
@@ -859,6 +916,20 @@ impl LocalShared {
             self.wake.wake();
         }
         wait.await
+    }
+}
+
+#[cfg(test)]
+impl PacketScope {
+    pub(in crate::control) fn reply_queue_usage(&self) -> (usize, usize, usize) {
+        let q = self
+            .0
+            .local
+            .get()
+            .expect("physical output scope")
+            .replies
+            .lock();
+        (q.fifo.len(), q.free.len(), q.live_bytes)
     }
 }
 
@@ -1064,6 +1135,110 @@ mod tests {
         }
         let delta = region.change();
         assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+        scope.shutdown(true);
+        drop(driver);
+        owner.run().await;
+    }
+
+    #[tokio::test]
+    async fn warmed_physical_pipeline_has_bounded_unindexed_receipts() {
+        use crate::control::netstack::direct_reply::PhysicalReplyPipeline;
+        let name = "control::netstack::local::replies::tests::warmed_physical_pipeline_has_bounded_unindexed_receipts";
+        if crate::test_support::run_exact_in_child("HONK_PHYSICAL_PIPE_ALLOC_CHILD", name) {
+            return;
+        }
+        let (scope, owner, driver) = physical();
+        let shared = scope.0.local.get().unwrap();
+        let client = "192.0.2.1:1234".parse().unwrap();
+        let sender = scope.datagram_sender("192.0.2.2:53".parse().unwrap());
+        let mut pipe = PhysicalReplyPipeline::new(sender.physical_scope(client).unwrap().unwrap());
+        let packets = [&b"reply"[..]; 16];
+        let wake = Arc::new(CheckUnlock(scope.clone(), AtomicUsize::new(0)));
+        let waker = Waker::from(wake.clone());
+        let mut cx = Context::from_waker(&waker);
+        shared.wake.register(&waker);
+        for _ in 0..3 {
+            assert_eq!(
+                pipe.collect_and_submit(&sender, client, &packets)
+                    .1
+                    .consumed,
+                16,
+                "three full proxy batches must fit"
+            );
+        }
+        assert_eq!(
+            pipe.available(),
+            0,
+            "proxy receipt window must be exactly 48"
+        );
+        assert_eq!(
+            pipe.collect_and_submit(&sender, client, &packets)
+                .1
+                .consumed,
+            0
+        );
+        assert_eq!(wake.1.load(Ordering::Relaxed), 1);
+        let complete = || {
+            let mut q = shared.replies.lock();
+            for _ in 0..16 {
+                let id = q.claim(shared).unwrap();
+                assert!(
+                    q.finish(id, Ok(5)).is_none(),
+                    "a hot source registered a receipt wake"
+                );
+            }
+        };
+        shared.wake.register(&waker);
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        for _ in 0..128 {
+            complete();
+            let (done, next) = pipe.collect_and_submit(&sender, client, &packets);
+            assert_eq!((done.accepted, done.bytes, next.consumed), (16, 80, 16));
+        }
+        let delta = region.change();
+        assert_eq!(
+            (delta.allocations, delta.reallocations),
+            (0, 0),
+            "warm combined receipt turn allocated"
+        );
+        assert_eq!(
+            wake.1.load(Ordering::Relaxed),
+            1,
+            "a nonempty FIFO woke the device again"
+        );
+        assert!(pipe.poll_ready(&mut cx).is_pending());
+        let waiter = {
+            let mut q = shared.replies.lock();
+            let id = q.claim(shared).unwrap();
+            q.finish(id, Ok(5)).unwrap()
+        };
+        waiter.wake();
+        assert!(pipe.poll_ready(&mut cx).is_ready());
+        assert_eq!(pipe.try_collect().accepted, 1);
+        let mut occupied = Vec::new();
+        {
+            let mut q = shared.replies.lock();
+            while !q.free.is_empty() {
+                occupied.push(q.enqueue(shared, &sender, b"other", client).unwrap().0);
+            }
+        }
+        let (_, blocked) = pipe.collect_and_submit(&sender, client, &packets);
+        assert_eq!(blocked.consumed, 0);
+        assert!(blocked.error.is_none());
+        let mut empty = PhysicalReplyPipeline::new(scope.clone());
+        let (_, refused) = empty.collect_and_submit(&sender, client, &packets);
+        assert_eq!(refused.error.unwrap().kind(), io::ErrorKind::OutOfMemory);
+        {
+            let mut q = shared.replies.lock();
+            assert!(q.room.is_empty(), "proxy source took a Direct room slot");
+            for id in occupied {
+                q.cancel(shared, id);
+            }
+        }
+        let cancelled = pipe.cancel_and_collect(None);
+        assert_eq!(cancelled.accepted, 0);
+        assert_eq!(scope.reply_queue_usage(), (0, UDP_FRAMES, 0));
+        drop((empty, pipe, sender, waker, wake));
         scope.shutdown(true);
         drop(driver);
         owner.run().await;

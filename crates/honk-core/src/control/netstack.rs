@@ -3148,6 +3148,20 @@ impl DatagramSender {
         }))
     }
 
+    pub(in crate::control) fn physical_scope(
+        &self,
+        client: SocketAddr,
+    ) -> io::Result<Option<PacketScope>> {
+        let scope = self.output_scope(client)?;
+        #[cfg(target_os = "linux")]
+        if scope.0.local.get().is_some() {
+            return Ok(Some(scope.clone()));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = scope;
+        Ok(None)
+    }
+
     /// A packet is accepted only after funded Stack or physical producer publication.
     pub async fn send_to(&self, payload: &[u8], client: SocketAddr) -> io::Result<usize> {
         let scope = self.output_scope(client)?;
