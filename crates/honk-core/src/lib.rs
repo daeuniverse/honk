@@ -30,6 +30,7 @@ pub(crate) mod download_route;
 pub mod ebpf;
 #[cfg(all(feature = "embedded", packet_datapath))]
 pub mod embed;
+pub(crate) mod fs_guard;
 mod logging;
 mod marked_http;
 pub mod mode;

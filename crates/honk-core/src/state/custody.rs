@@ -8,9 +8,10 @@
 use std::fs::File;
 use std::io::{self, Write as _};
 
-use nix::fcntl::{AtFlags, OFlag, openat, renameat};
-use nix::sys::stat::{FileStat, Mode, fstat, fstatat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
+
+use crate::fs_guard::PinnedDir;
 
 /// Failure-cleanup policy owned by each receipt kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +56,7 @@ pub(crate) enum CustodyError {
 
 /// Private FD-relative custody journal holding typed header and entry data.
 pub(crate) struct CustodyJournal<H, E> {
-    directory: File,
+    directory: PinnedDir,
     file_name: String,
     // A saved dev/ino pair alone can be recycled after another writer unlinks it.
     file: File,
@@ -64,15 +65,14 @@ pub(crate) struct CustodyJournal<H, E> {
     pub(crate) entries: Vec<E>,
 }
 
-pub(crate) fn create_private(directory: &File, name: &str) -> io::Result<File> {
-    openat(
-        directory,
-        name,
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
+pub(crate) fn create_private(directory: &PinnedDir, name: &str) -> io::Result<File> {
+    directory
+        .open_file(
+            name,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+            Mode::S_IRUSR | Mode::S_IWUSR,
+        )
+        .map_err(io::Error::from)
 }
 
 pub(crate) fn process_starttime() -> io::Result<u64> {
@@ -84,16 +84,10 @@ pub(crate) fn process_starttime() -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unparseable /proc/self/stat"))
 }
 
-fn identity(stat: &FileStat) -> (libc::dev_t, libc::ino_t) {
-    (stat.st_dev, stat.st_ino)
-}
-
-fn file_owned(directory: &File, name: &str, file: &File) -> io::Result<bool> {
-    let named = fstatat(directory, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    Ok(
-        named.st_mode & libc::S_IFMT == libc::S_IFREG
-            && identity(&named) == identity(&fstat(file)?),
-    )
+fn file_owned(directory: &PinnedDir, name: &str, file: &File) -> io::Result<bool> {
+    directory
+        .is_same_regular_file(name, file)
+        .map_err(io::Error::from)
 }
 
 impl<H, E> CustodyJournal<H, E> {
@@ -104,6 +98,7 @@ impl<H, E> CustodyJournal<H, E> {
         header: H,
         encode: impl FnOnce(&H, &[E], &mut Vec<u8>) -> io::Result<()>,
     ) -> Result<Self, CustodyError> {
+        let directory = PinnedDir::from_file(directory);
         let file = create_private(&directory, &file_name).map_err(CustodyError::Create)?;
         let journal = Self {
             directory,
@@ -121,11 +116,7 @@ impl<H, E> CustodyJournal<H, E> {
                 && file_owned(&journal.directory, &journal.file_name, &journal.file)
                     .unwrap_or(false)
             {
-                let _ = unlinkat(
-                    &journal.directory,
-                    journal.file_name.as_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
+                let _ = journal.directory.unlink_file(journal.file_name.as_str());
             }
             return Err(CustodyError::Io(error));
         }
@@ -133,7 +124,7 @@ impl<H, E> CustodyJournal<H, E> {
     }
 
     #[cfg(test)]
-    pub(crate) fn directory(&self) -> &File {
+    pub(crate) fn directory(&self) -> &PinnedDir {
         &self.directory
     }
 
@@ -155,23 +146,15 @@ impl<H, E> CustodyJournal<H, E> {
             .map_err(CustodyError::Io)
             .and_then(|()| self.check_owned())
             .and_then(|()| {
-                renameat(
-                    &self.directory,
-                    temporary.as_str(),
-                    &self.directory,
-                    self.file_name.as_str(),
-                )
-                .map_err(|err| CustodyError::Io(io::Error::from(err)))
+                self.directory
+                    .rename_replace(temporary.as_str(), self.file_name.as_str())
+                    .map_err(|err| CustodyError::Io(io::Error::from(err)))
             });
         if let Err(error) = replaced {
             if self.policy.cleanup_owned_on_error()
                 && file_owned(&self.directory, &temporary, &file).unwrap_or(false)
             {
-                let _ = unlinkat(
-                    &self.directory,
-                    temporary.as_str(),
-                    UnlinkatFlags::NoRemoveDir,
-                );
+                let _ = self.directory.unlink_file(temporary.as_str());
             }
             return Err(error);
         }
@@ -183,12 +166,9 @@ impl<H, E> CustodyJournal<H, E> {
 
     pub(crate) fn remove(&self) -> Result<(), CustodyError> {
         self.check_owned()?;
-        unlinkat(
-            &self.directory,
-            self.file_name.as_str(),
-            UnlinkatFlags::NoRemoveDir,
-        )
-        .map_err(|err| CustodyError::Io(io::Error::from(err)))?;
+        self.directory
+            .unlink_file(self.file_name.as_str())
+            .map_err(|err| CustodyError::Io(io::Error::from(err)))?;
         self.directory.sync_all().map_err(CustodyError::Io)
     }
 

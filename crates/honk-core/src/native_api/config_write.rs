@@ -4,13 +4,14 @@ use std::ffi::OsString;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
-use nix::fcntl::{OFlag, open, openat, renameat};
+use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
-use nix::unistd::{UnlinkatFlags, unlinkat};
 use sha2::{Digest as _, Sha256};
+
+use crate::fs_guard::PinnedDir;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub(crate) enum WriteError {
@@ -37,7 +38,7 @@ pub(crate) enum WriteError {
 }
 
 pub(crate) struct SourceFile {
-    directory: File,
+    directory: PinnedDir,
     parent_path: PathBuf,
     filename: OsString,
     // Pin the original inode until replacement finishes, including across external renames.
@@ -245,7 +246,7 @@ pub(crate) struct StagedFile {
 }
 
 struct Target {
-    directory: File,
+    directory: PinnedDir,
     parent_path: PathBuf,
     filename: OsString,
 }
@@ -255,7 +256,7 @@ impl Target {
         let path = std::path::absolute(path).map_err(|_| WriteError::Unavailable)?;
         let parent_path = path.parent().ok_or(WriteError::UnsafePath)?.to_owned();
         let filename = path.file_name().ok_or(WriteError::UnsafePath)?.to_owned();
-        let directory = open_directory(&parent_path).map_err(path_error)?;
+        let directory = PinnedDir::open_walk(&parent_path).map_err(path_error)?;
         Ok(Self {
             directory,
             parent_path,
@@ -265,15 +266,12 @@ impl Target {
 
     /// Moves `temporary` to the target name; never replaces anything already there.
     fn install(&self, temporary: &mut TemporaryFile) -> Result<(), WriteError> {
-        crate::state::rename_noreplace(
-            &self.directory,
-            temporary.name.as_str(),
-            self.filename.as_os_str(),
-        )
-        .map_err(|error| match error {
-            Errno::EEXIST => WriteError::Conflict,
-            error => path_error(error),
-        })?;
+        self.directory
+            .rename_noreplace(temporary.name.as_str(), self.filename.as_os_str())
+            .map_err(|error| match error {
+                Errno::EEXIST => WriteError::Conflict,
+                error => path_error(error),
+            })?;
         temporary.renamed = true;
         Ok(())
     }
@@ -335,13 +333,13 @@ impl StagedFile {
         before_rename()?;
         self.source.recheck()?;
         let Some(target) = self.target.take() else {
-            renameat(
-                &self.source.directory,
-                self.temporary.name.as_str(),
-                &self.source.directory,
-                self.source.filename.as_os_str(),
-            )
-            .map_err(path_error)?;
+            self.source
+                .directory
+                .rename_replace(
+                    self.temporary.name.as_str(),
+                    self.source.filename.as_os_str(),
+                )
+                .map_err(path_error)?;
             self.temporary.renamed = true;
             let metadata = self
                 .temporary
@@ -395,29 +393,12 @@ fn read_limit(max_bytes: usize) -> u64 {
     (max_bytes as u64).saturating_add(1)
 }
 
-fn open_directory(path: &Path) -> Result<File, Errno> {
-    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut directory = File::from(open(Path::new("/"), flags, Mode::empty())?);
-    for component in path.components() {
-        let name = match component {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Normal(name) => name,
-            Component::ParentDir => std::ffi::OsStr::new(".."),
-            Component::Prefix(_) => return Err(Errno::EINVAL),
-        };
-        directory = File::from(openat(&directory, name, flags, Mode::empty())?);
-    }
-    Ok(directory)
-}
-
-fn open_source(directory: &File, filename: &OsString) -> Result<File, Errno> {
-    openat(
-        directory,
+fn open_source(directory: &PinnedDir, filename: &OsString) -> Result<File, Errno> {
+    directory.open_file(
         filename.as_os_str(),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NONBLOCK,
         Mode::empty(),
     )
-    .map(File::from)
 }
 
 fn regular_metadata(file: &File, max_bytes: usize) -> Result<Metadata, WriteError> {
@@ -455,12 +436,11 @@ fn path_error(error: Errno) -> WriteError {
 }
 
 /// Fails unless `parent_path` still walks, without symlinks, to `directory`.
-fn recheck_directory(directory: &File, parent_path: &Path) -> Result<(), WriteError> {
-    let current = open_directory(parent_path).map_err(recheck_error)?;
-    if !same_inode(
-        &directory.metadata().map_err(|_| WriteError::Unavailable)?,
-        &current.metadata().map_err(|_| WriteError::Unavailable)?,
-    ) {
+fn recheck_directory(directory: &PinnedDir, parent_path: &Path) -> Result<(), WriteError> {
+    if !directory
+        .matches_walked_path(parent_path)
+        .map_err(recheck_error)?
+    {
         return Err(WriteError::Conflict);
     }
     Ok(())
@@ -502,41 +482,36 @@ pub(crate) fn remove_stale_temporaries(directory: &Path) -> Vec<PathBuf> {
 }
 
 struct TemporaryFile {
-    directory: File,
+    directory: PinnedDir,
     name: String,
     file: File,
     renamed: bool,
 }
 
 impl TemporaryFile {
-    fn create(directory: &File) -> Result<Self, WriteError> {
+    fn create(directory: &PinnedDir) -> Result<Self, WriteError> {
         let directory = directory.try_clone().map_err(|_| WriteError::Unavailable)?;
         let name = format!(
             "{TEMPORARY_PREFIX}{}{TEMPORARY_SUFFIX}",
             uuid::Uuid::new_v4()
         );
-        let descriptor = openat(
-            &directory,
-            name.as_str(),
-            OFlag::O_WRONLY
-                | OFlag::O_CREAT
-                | OFlag::O_EXCL
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o600),
-        )
-        .map_err(path_error)?;
+        let file = directory
+            .open_file(
+                name.as_str(),
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NONBLOCK,
+                Mode::from_bits_truncate(0o600),
+            )
+            .map_err(path_error)?;
         Ok(Self {
             directory,
             name,
-            file: File::from(descriptor),
+            file,
             renamed: false,
         })
     }
 
     /// A synced temporary file holding `content` with the permission bits of `mode`.
-    fn write(directory: &File, content: &[u8], mode: u32) -> Result<Self, WriteError> {
+    fn write(directory: &PinnedDir, content: &[u8], mode: u32) -> Result<Self, WriteError> {
         let mut temporary = Self::create(directory)?;
         temporary
             .file
@@ -557,11 +532,7 @@ impl TemporaryFile {
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
         if !self.renamed {
-            let _ = unlinkat(
-                &self.directory,
-                self.name.as_str(),
-                UnlinkatFlags::NoRemoveDir,
-            );
+            let _ = self.directory.unlink_file(self.name.as_str());
         }
     }
 }

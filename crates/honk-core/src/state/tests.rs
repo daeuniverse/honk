@@ -1,3 +1,4 @@
+use nix::fcntl::Flock;
 use std::fs;
 
 use super::*;

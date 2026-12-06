@@ -16,12 +16,13 @@ use anyhow::Context as _;
 use honk_config::diagnostic::{DetailedDiagnostic, report_detailed_diagnostics};
 use honk_config::node::Node;
 use honk_config::subscription::Subscription;
-use nix::fcntl::{OFlag, open, openat};
+use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use rusqlite::{Connection, MAIN_DB, OptionalExtension as _, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 
 use super::{ParsedSubscription, SUBSCRIPTION_STORE_DIR, parse_subscription};
+use crate::fs_guard::PinnedDir;
 use crate::state::{StateDb, effective_uid};
 
 /// All stored bodies together.
@@ -379,7 +380,7 @@ pub(crate) fn prune_bodies(
 /// after the instance lock by `remove`.
 pub(crate) struct LegacySubscriptionStore {
     root: PathBuf,
-    directory: File,
+    directory: PinnedDir,
     /// Files whose body the state db now holds.
     copied: HashSet<String>,
 }
@@ -418,19 +419,12 @@ impl LegacySubscriptionStore {
     /// locations are not touched.
     pub(crate) fn remove(self) {
         let result = (|| -> io::Result<()> {
-            use std::os::fd::AsRawFd as _;
             // The listing goes through the held FD, so a replaced path is not read.
-            let listing =
-                std::fs::read_dir(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))?;
-            for entry in listing {
+            for entry in self.directory.read_dir()? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 if self.copied.contains(&name) || (name.starts_with('.') && name.ends_with(".tmp"))
                 {
-                    nix::unistd::unlinkat(
-                        &self.directory,
-                        name.as_str(),
-                        nix::unistd::UnlinkatFlags::NoRemoveDir,
-                    )?;
+                    self.directory.unlink_file(name.as_str())?;
                 }
             }
             self.directory.sync_all()
@@ -451,7 +445,7 @@ impl LegacySubscriptionStore {
 /// The keys of the enabled bodies the state db holds after the copy.
 fn copy_legacy(
     state: &StateDb,
-    directory: &File,
+    directory: &PinnedDir,
     subscriptions: &[Subscription],
 ) -> Result<HashSet<String>, PutError> {
     let mut connection = state.strict();
@@ -536,17 +530,11 @@ fn subscription_filename(sub: &Subscription) -> String {
     )
 }
 
-fn open_store_directory(root: &Path) -> io::Result<File> {
-    open(
-        root,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
+fn open_store_directory(root: &Path) -> io::Result<PinnedDir> {
+    PinnedDir::open_final(root).map_err(io::Error::from)
 }
 
-fn inspect_store_directory(directory: &File) -> io::Result<()> {
+fn inspect_store_directory(directory: &PinnedDir) -> io::Result<()> {
     let metadata = directory.metadata()?;
     if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -557,15 +545,10 @@ fn inspect_store_directory(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn open_store_file(directory: &File, filename: &str) -> io::Result<File> {
-    let descriptor = openat(
-        directory,
-        filename,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    let file = File::from(descriptor);
+fn open_store_file(directory: &PinnedDir, filename: &str) -> io::Result<File> {
+    let file = directory
+        .open_file(filename, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
+        .map_err(io::Error::from)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("subscription cache is not a regular file"));
