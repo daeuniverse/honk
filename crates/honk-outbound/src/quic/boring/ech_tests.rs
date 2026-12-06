@@ -33,7 +33,7 @@ fn boring_quic_client_config_rejects_malformed_ech_config_list() {
 
 /// Parse extension types from a raw TLS ClientHello handshake message (without
 /// any 5-byte TLS record header).
-fn parse_client_hello_extensions(handshake: &[u8]) -> Vec<u16> {
+pub(super) fn parse_client_hello_extensions(handshake: &[u8]) -> Vec<u16> {
     assert_eq!(
         handshake.first().copied(),
         Some(0x01),

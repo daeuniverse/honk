@@ -781,3 +781,27 @@ async fn request_observation_follows_each_flow() {
         );
     }
 }
+
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link(&format!(
+        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
+    ))
+    .unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = JuicityHandler::new()
+        .build_client(&node, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node = Node::from_share_link(&format!(
+        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
+    ))
+    .unwrap();
+    let sni_client = JuicityHandler::new()
+        .build_client(&sni_node, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
+}
