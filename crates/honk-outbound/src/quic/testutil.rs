@@ -21,22 +21,34 @@ pub fn server_config_with_cert(
     alpn: &[&[u8]],
     datagrams: bool,
 ) -> anyhow::Result<(ServerConfig, Vec<u8>)> {
-    server_config_impl(alpn, datagrams, false)
+    server_config_impl(&["localhost"], alpn, datagrams, false)
+}
+
+/// [`server_config_with_cert`] with custom certificate SANs (IP literals
+/// become `iPAddress` SANs, hostnames become `dNSName` SANs).
+pub fn server_config_with_sans(
+    sans: &[&str],
+    alpn: &[&[u8]],
+    datagrams: bool,
+) -> anyhow::Result<(ServerConfig, Vec<u8>)> {
+    server_config_impl(sans, alpn, datagrams, false)
 }
 
 /// [`server_config`] restricted to TLS 1.3 ChaCha20-Poly1305, forcing the
 /// peer onto the ChaCha20 header-protection path.
 pub fn server_config_chacha20(alpn: &[&[u8]], datagrams: bool) -> anyhow::Result<ServerConfig> {
-    server_config_impl(alpn, datagrams, true).map(|(config, _)| config)
+    server_config_impl(&["localhost"], alpn, datagrams, true).map(|(config, _)| config)
 }
 
 fn server_config_impl(
+    sans: &[&str],
     alpn: &[&[u8]],
     datagrams: bool,
     chacha20_only: bool,
 ) -> anyhow::Result<(ServerConfig, Vec<u8>)> {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(
+        sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+    )?;
 
     let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     if chacha20_only {

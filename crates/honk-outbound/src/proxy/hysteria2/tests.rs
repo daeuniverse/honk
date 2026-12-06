@@ -1789,5 +1789,24 @@ fn test_hop_state_rotation() {
     assert!(seen.len() > 1, "hops should visit multiple ports: {seen:?}");
 }
 
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/").unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = Hysteria2Handler::new()
+        .build_client(&node, None)
+        .await
+        .unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node =
+        Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/?sni=edge.example").unwrap();
+    let sni_client = Hysteria2Handler::new()
+        .build_client(&sni_node, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
+}
+
 mod quic_submission;
 mod source_udp;

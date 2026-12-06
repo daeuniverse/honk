@@ -454,12 +454,7 @@ impl TuicHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("TUIC node '{}': invalid uuid", node.name))?;
         let password = tuic.password.as_deref().unwrap_or("").to_string();
-        let server_name = tuic
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
+        let server_name = node.tls_server_name().into_owned();
         // ALPN override from the share link (`alpn=h3`, comma-separated);
         // servers configured without `tuic` in their ALPN list reject the
         // handshake at the TLS layer otherwise.

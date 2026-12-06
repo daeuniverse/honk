@@ -24,7 +24,9 @@ use aes::cipher::{BlockCipherEncrypt, KeyInit};
 use anyhow::Context as _;
 use boring::aead::{AeadCtx, Algorithm as AeadAlgorithm};
 use boring::error::ErrorStack;
-use boring::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
+use boring::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
 use bytes::BytesMut;
 use foreign_types::ForeignTypeRef;
 use hkdf::Hkdf;
@@ -620,6 +622,22 @@ impl BoringQuicClientConfig {
     }
 }
 
+/// Mirror boring's `into_ssl`/`setup_verify_hostname`: omit SNI for IP
+/// literals (RFC 6066) and verify against iPAddress vs dNSName SANs.
+fn apply_server_name(ssl: &mut SslRef, server_name: &str) -> Result<(), ConnectError> {
+    let invalid = |_| ConnectError::InvalidServerName(server_name.into());
+    match server_name.parse::<std::net::IpAddr>() {
+        Ok(ip) => ssl.param_mut().set_ip(ip).map_err(invalid),
+        Err(_) => {
+            ssl.set_hostname(server_name).map_err(invalid)?;
+            // SNI alone does not configure certificate hostname verification.
+            let param = ssl.param_mut();
+            param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+            param.set_host(server_name).map_err(invalid)
+        }
+    }
+}
+
 impl crypto::ClientConfig for BoringQuicClientConfig {
     fn start_session(
         self: Arc<Self>,
@@ -637,15 +655,7 @@ impl crypto::ClientConfig for BoringQuicClientConfig {
         // payload is actually sent is quinn's decision (into_0rtt), and
         // servers that ignore the offer are unaffected.
         unsafe { boring_sys::SSL_set_early_data_enabled(ssl.as_ptr(), 1) };
-        ssl.set_hostname(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        // SNI alone does not configure certificate hostname verification.
-        let cache_name = std::ffi::CString::new(server_name)
-            .map_err(|_| ConnectError::InvalidServerName(server_name.into()))?;
-        let ok = unsafe { boring_sys::SSL_set1_host(ssl.as_ptr(), cache_name.as_ptr()) };
-        if ok != 1 {
-            return Err(ConnectError::InvalidServerName(server_name.into()));
-        }
+        apply_server_name(&mut ssl, server_name)?;
         // Resume a cached ticket when we have one for this server (PSK
         // handshake; the server may additionally accept 0-RTT early data).
         // pinSHA256 nodes never resume: PSK skips certificate verification,

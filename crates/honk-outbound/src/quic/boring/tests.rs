@@ -727,3 +727,222 @@ fn cross_impl_initial_keys_match_rustls() {
         assert_eq!(buf, original, "{name} HP roundtrip");
     }
 }
+
+/// IP literals omit wire SNI (`0x0000`) while keeping Chrome ECH GREASE (`0xfe0d`);
+/// invalid names fail closed with `ConnectError::InvalidServerName`.
+#[test]
+fn ip_server_name_sends_no_sni() {
+    // Non-default initial_max_data (16) so TransportParameters::write emits non-empty bytes.
+    let params = TransportParameters::read(Side::Server, &mut &[0x04, 0x01, 0x10][..]).unwrap();
+
+    for (server_name, expect_sni) in [
+        ("203.0.113.10", false),
+        ("2001:db8::1", false),
+        ("example.com", true),
+    ] {
+        for skip_cert_verify in [false, true] {
+            for chrome in [false, true] {
+                let cfg = Arc::new(
+                    BoringQuicClientConfig::new(BoringQuicOptions {
+                        alpn_wire: b"\x02h3".to_vec(),
+                        skip_cert_verify,
+                        chrome,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                );
+                let mut session =
+                    crypto::ClientConfig::start_session(cfg, 1, server_name, &params).unwrap();
+                let mut client_hello = Vec::new();
+                session.write_handshake(&mut client_hello);
+                let exts = super::ech_tests::parse_client_hello_extensions(&client_hello);
+                assert_eq!(
+                    exts.contains(&0x0000),
+                    expect_sni,
+                    "server_name={server_name} skip_cert_verify={skip_cert_verify} chrome={chrome}: SNI mismatch"
+                );
+                assert_eq!(
+                    exts.contains(&0xfe0d),
+                    chrome,
+                    "server_name={server_name} skip_cert_verify={skip_cert_verify} chrome={chrome}: ECH GREASE mismatch"
+                );
+            }
+        }
+    }
+
+    let too_long = "a".repeat(256);
+    for skip_cert_verify in [false, true] {
+        let cfg = Arc::new(
+            BoringQuicClientConfig::new(BoringQuicOptions {
+                alpn_wire: b"\x02h3".to_vec(),
+                skip_cert_verify,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for bad in ["", "a\0b", too_long.as_str()] {
+            let err = match crypto::ClientConfig::start_session(Arc::clone(&cfg), 1, bad, &params) {
+                Ok(_) => panic!("invalid server_name {bad:?} must fail closed"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, ConnectError::InvalidServerName(_)),
+                "server_name={bad:?} skip_cert_verify={skip_cert_verify}: expected InvalidServerName, got {err:?}"
+            );
+        }
+    }
+}
+
+fn trusted_quic_client_config(cert_der: &[u8], ticket_key: String) -> quinn::ClientConfig {
+    let mut store = boring::x509::store::X509StoreBuilder::new().unwrap();
+    store
+        .add_cert(boring::x509::X509::from_der(cert_der).unwrap())
+        .unwrap();
+    let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+    builder
+        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    builder
+        .set_max_proto_version(Some(SslVersion::TLS1_3))
+        .unwrap();
+    builder.set_verify(SslVerifyMode::PEER);
+    builder.set_verify_cert_store(store.build()).unwrap();
+    quinn::ClientConfig::new(Arc::new(BoringQuicClientConfig {
+        ctx: builder.build(),
+        alpn_wire: b"\x02h3".to_vec(),
+        chrome: false,
+        ech_config_list: None,
+        has_pin: false,
+        skip_cert_verify: false,
+        ticket_key: Some(ticket_key),
+    }))
+}
+
+#[tokio::test]
+async fn quic_x509_san_verification() {
+    #[derive(Clone, Copy)]
+    enum Expected {
+        Ok,
+        CertRejected,
+        PeerRejectedSni,
+    }
+    use Expected::{CertRejected, Ok as HandshakeOk, PeerRejectedSni};
+
+    let cases: &[(&str, &str, &str, Expected)] = &[
+        ("ipv4-san-match", "127.0.0.1", "127.0.0.1", HandshakeOk),
+        ("ipv6-san-match", "2001:db8::1", "2001:db8::1", HandshakeOk),
+        ("ipv4-san-mismatch", "127.0.0.1", "127.0.0.2", CertRejected),
+        (
+            "ipv6-san-mismatch",
+            "2001:db8::1",
+            "2001:db8::2",
+            CertRejected,
+        ),
+        (
+            "ipv6-bracketed-rejected",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            PeerRejectedSni,
+        ),
+        (
+            "dns-only-san-rejects-ip",
+            "localhost",
+            "127.0.0.1",
+            CertRejected,
+        ),
+        ("dns-san-match", "example.com", "example.com", HandshakeOk),
+        (
+            "dns-san-mismatch",
+            "example.com",
+            "other.example.com",
+            CertRejected,
+        ),
+        (
+            "wildcard-dns-match",
+            "*.example.com",
+            "foo.example.com",
+            HandshakeOk,
+        ),
+        (
+            "partial-wildcard-rejected",
+            "f*.example.com",
+            "foo.example.com",
+            CertRejected,
+        ),
+    ];
+
+    let cert_unknown = TransportErrorCode::crypto(boring_sys::SSL_AD_CERTIFICATE_UNKNOWN as u8);
+    let bad_cert = TransportErrorCode::crypto(boring_sys::SSL_AD_BAD_CERTIFICATE as u8);
+    let illegal_param = TransportErrorCode::crypto(boring_sys::SSL_AD_ILLEGAL_PARAMETER as u8);
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        for &(label, san, server_name, expected) in cases {
+            let (server_cfg, cert_der) =
+                crate::quic::testutil::server_config_with_sans(&[san], &[b"h3"], true).unwrap();
+            let server =
+                quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = server.local_addr().unwrap();
+            let accepted = tokio::spawn(async move {
+                let conn = server.accept().await?.await.ok()?;
+                let sni = conn
+                    .handshake_data()
+                    .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                    .and_then(|d| d.server_name);
+                Some((conn, sni))
+            });
+
+            let client_cfg = trusted_quic_client_config(&cert_der, format!("san|{label}|{addr}"));
+            let client = crate::quic::client_endpoint(false).unwrap();
+            let result = client
+                .connect_with(client_cfg, addr, server_name)
+                .unwrap()
+                .await;
+
+            match expected {
+                HandshakeOk => {
+                    let conn = result.unwrap_or_else(|e| panic!("{label}: handshake failed: {e}"));
+                    let (server_conn, sni) = accepted
+                        .await
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{label}: server did not accept connection"));
+                    let expected_sni = server_name
+                        .parse::<std::net::IpAddr>()
+                        .is_err()
+                        .then_some(server_name);
+                    assert_eq!(sni.as_deref(), expected_sni, "{label}: wire SNI mismatch");
+                    conn.close(0u32.into(), b"done");
+                    server_conn.close(0u32.into(), b"done");
+                }
+                CertRejected => {
+                    let err =
+                        result.expect_err(&format!("{label}: must fail X.509 SAN verification"));
+                    assert!(
+                        matches!(
+                            &err,
+                            quinn::ConnectionError::TransportError(e)
+                                if e.code == cert_unknown || e.code == bad_cert
+                        ),
+                        "{label}: expected TLS certificate alert, got: {err}"
+                    );
+                    let _ = accepted.await;
+                }
+                PeerRejectedSni => {
+                    let err =
+                        result.expect_err(&format!("{label}: bracketed IPv6 must fail handshake"));
+                    assert!(
+                        matches!(
+                            &err,
+                            quinn::ConnectionError::ConnectionClosed(c)
+                                if c.error_code == illegal_param
+                        ),
+                        "{label}: expected peer illegal_parameter alert, got: {err}"
+                    );
+                    let _ = accepted.await;
+                }
+            }
+            client.close(0u32.into(), b"done");
+        }
+    })
+    .await
+    .expect("QUIC X.509 SAN verification test timed out");
+}

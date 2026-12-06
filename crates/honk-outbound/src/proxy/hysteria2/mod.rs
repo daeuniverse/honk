@@ -605,12 +605,7 @@ impl Hysteria2Handler {
                 ))
             })
             .transpose()?;
-        let server_name = hy2
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
+        let server_name = node.tls_server_name().into_owned();
         // A positive upload hint selects the fixed-rate sender; no hint uses BBR.
         let factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match hy2.up_mbps
         {

@@ -499,7 +499,7 @@ struct State<C> {
 pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
-    server_name: String,
+    pub(crate) server_name: String,
     config: ClientConfig,
     /// Optional custom endpoint constructor, called with the address family
     /// (`true` = IPv6) of the resolved server address. Hysteria2 uses this to

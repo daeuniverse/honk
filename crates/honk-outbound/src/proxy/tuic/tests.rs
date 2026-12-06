@@ -498,4 +498,25 @@ fn test_fragmentation_small_packet_not_fragmented() {
     assert_eq!(msg.data, data);
 }
 
+#[tokio::test]
+async fn ipv6_share_link_uses_unbracketed_server_name() {
+    let node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
+    ))
+    .unwrap();
+    assert_eq!(node.host(), "[2001:db8::1]");
+    let client = TuicHandler::new().build_client(&node, None).await.unwrap();
+    assert_eq!(client.quic.server_name, "2001:db8::1");
+
+    let sni_node = Node::from_share_link(&format!(
+        "tuic://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
+    ))
+    .unwrap();
+    let sni_client = TuicHandler::new()
+        .build_client(&sni_node, None)
+        .await
+        .unwrap();
+    assert_eq!(sni_client.quic.server_name, "edge.example");
+}
+
 mod source_udp;
