@@ -96,7 +96,8 @@ pub(super) async fn close_idle_pool<S>(
         let _ = tokio::time::timeout(timeout, stream.io.shutdown()).await;
     }
 }
-trait StreamDialect: Send + Sync {
+
+pub trait StreamDialect: Send + Sync {
     const LABEL: &'static str;
     type Stream: AsyncRead + AsyncWrite + Unpin + Send;
 
@@ -108,7 +109,7 @@ trait StreamDialect: Send + Sync {
 }
 
 /// Monomorphized idle pool shared by plain DNS-over-TCP (RFC 7766) and DoT (RFC 7858).
-struct StreamPool<D: StreamDialect> {
+pub struct StreamPool<D: StreamDialect> {
     dial: DialContext,
     dialect: D,
     lifecycle: tokio::sync::RwLock<IdlePoolState>,
@@ -116,7 +117,7 @@ struct StreamPool<D: StreamDialect> {
 }
 
 impl<D: StreamDialect> StreamPool<D> {
-    fn new(dial: DialContext, dialect: D) -> Self {
+    fn with_dialect(dial: DialContext, dialect: D) -> Self {
         Self {
             dial,
             dialect,
@@ -125,8 +126,16 @@ impl<D: StreamDialect> StreamPool<D> {
         }
     }
 
-    async fn exchange_routed(
-        &self,
+    pub async fn exchange(
+        self: &Arc<Self>,
+        raw_query: &[u8],
+        feedback: Option<ScoreBusinessGuard>,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.exchange_routed(raw_query, feedback, None).await
+    }
+
+    pub(crate) async fn exchange_routed(
+        self: &Arc<Self>,
         raw_query: &[u8],
         feedback: Option<ScoreBusinessGuard>,
         route: Option<RouteExchange<'_>>,
@@ -164,16 +173,16 @@ impl<D: StreamDialect> StreamPool<D> {
         .await
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.idle.lock().is_empty()
     }
 
-    async fn close(&self) {
+    pub(crate) async fn close(&self) {
         close_idle_pool(&self.lifecycle, &self.idle, self.dial.query_timeout).await;
     }
 }
 
-struct PlainTcp;
+pub struct PlainTcp;
 
 impl StreamDialect for PlainTcp {
     const LABEL: &'static str = "TCP DNS";
@@ -188,7 +197,7 @@ impl StreamDialect for PlainTcp {
     }
 }
 
-struct TlsTcp {
+pub struct TlsTcp {
     connector: TlsConnector,
 }
 
@@ -228,73 +237,21 @@ impl StreamDialect for TlsTcp {
 }
 
 /// Idle-pool plain-TCP DNS client for one upstream (RFC 7766).
-#[repr(transparent)]
-pub struct TcpPool(StreamPool<PlainTcp>);
+pub type TcpPool = StreamPool<PlainTcp>;
 
 impl TcpPool {
     pub fn new(dial: DialContext) -> Arc<Self> {
-        Arc::new(Self(StreamPool::new(dial, PlainTcp)))
-    }
-
-    pub async fn exchange(
-        self: &Arc<Self>,
-        raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
-    ) -> anyhow::Result<Vec<u8>> {
-        self.0.exchange_routed(raw_query, feedback, None).await
-    }
-
-    pub(crate) async fn exchange_routed(
-        self: &Arc<Self>,
-        raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
-        route: Option<RouteExchange<'_>>,
-    ) -> anyhow::Result<Vec<u8>> {
-        self.0.exchange_routed(raw_query, feedback, route).await
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) async fn close(&self) {
-        self.0.close().await;
+        Arc::new(Self::with_dialect(dial, PlainTcp))
     }
 }
 
 /// Idle-pool DoT client for one upstream (RFC 7858).
-#[repr(transparent)]
-pub struct DotPool(StreamPool<TlsTcp>);
+pub type DotPool = StreamPool<TlsTcp>;
 
 impl DotPool {
     pub fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
         let connector = honk_outbound::tls::build_dns_connector(false, b"\x03dot")?;
-        Ok(Arc::new(Self(StreamPool::new(dial, TlsTcp { connector }))))
-    }
-
-    pub async fn exchange(
-        self: &Arc<Self>,
-        raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
-    ) -> anyhow::Result<Vec<u8>> {
-        self.0.exchange_routed(raw_query, feedback, None).await
-    }
-
-    pub(crate) async fn exchange_routed(
-        self: &Arc<Self>,
-        raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
-        route: Option<RouteExchange<'_>>,
-    ) -> anyhow::Result<Vec<u8>> {
-        self.0.exchange_routed(raw_query, feedback, route).await
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub(crate) async fn close(&self) {
-        self.0.close().await;
+        Ok(Arc::new(Self::with_dialect(dial, TlsTcp { connector })))
     }
 }
 

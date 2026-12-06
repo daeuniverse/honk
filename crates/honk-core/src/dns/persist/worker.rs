@@ -105,13 +105,12 @@ pub(super) fn run(
     let mut pending = HashMap::<String, Pending>::new();
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
-    // First tick fires immediately (matching `tokio::time::interval`), and due ticks
-    // always run ahead of queued commands so continuous traffic cannot starve flushes.
-    let mut next_tick = Instant::now();
+    // A batch keeps its first Put's deadline even under continuous queue traffic.
+    let mut next_tick: Option<Instant> = None;
     loop {
-        if Instant::now() >= next_tick {
+        if !pending.is_empty() && next_tick.is_some_and(|deadline| Instant::now() >= deadline) {
             let _ = write_active(&db, &mut pending, active_epoch, &counters);
-            next_tick = Instant::now() + FLUSH_INTERVAL;
+            next_tick = (!pending.is_empty()).then(|| Instant::now() + FLUSH_INTERVAL);
             continue;
         }
         match receiver.poll_recv(&mut cx) {
@@ -128,17 +127,27 @@ pub(super) fn run(
                 {
                     return;
                 }
+                if pending.is_empty() {
+                    next_tick = None;
+                } else {
+                    next_tick.get_or_insert_with(|| Instant::now() + FLUSH_INTERVAL);
+                }
             }
             Poll::Ready(None) => {
                 let _ = write_newest(&db, &mut pending, &mut active_epoch, &counters);
                 return;
             }
-            Poll::Pending => {
-                let remaining = next_tick.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    std::thread::park_timeout(remaining);
+            Poll::Pending => match next_tick {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        #[cfg(test)]
+                        counters.timed_parks.fetch_add(1, Ordering::Relaxed);
+                        std::thread::park_timeout(remaining);
+                    }
                 }
-            }
+                None => std::thread::park(),
+            },
         }
     }
 }

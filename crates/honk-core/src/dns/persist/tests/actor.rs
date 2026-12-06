@@ -355,3 +355,32 @@ async fn a_batch_over_the_page_budget_is_counted_as_skipped_not_written() {
     assert!(counters.written > 0);
     assert_eq!(db.load_dns().expect("rows").len() as u64, counters.written);
 }
+
+#[tokio::test]
+async fn idle_worker_parks_at_zero_hz_and_flushes_put_on_interval() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = test_db(&dir);
+    let persister = DnsCachePersister::spawn(Arc::clone(&db));
+
+    let timed_parks = || persister.counters.timed_parks.load(Ordering::Relaxed);
+    persister.flush().await.expect("worker started");
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(timed_parks(), 0, "idle worker armed a timer");
+
+    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("idle-test"));
+    persister.save(key, response.into(), unix_now() + 300);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while persister.counters().written == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending Put was not automatically flushed on FLUSH_INTERVAL");
+    assert_eq!(db.load_dns().expect("rows").len(), 1);
+
+    let after_flush = timed_parks();
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(timed_parks(), after_flush, "drained worker rearmed a timer");
+    persister.shutdown().await.expect("shutdown");
+}

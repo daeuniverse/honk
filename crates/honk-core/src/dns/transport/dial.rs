@@ -42,7 +42,7 @@ pub struct ProxyDial {
 
 // TLS borrows the carrier error and HTTP/2 fans it out. Keep its provenance and
 // episode before either library has to project it.
-pub(super) struct CarrierIo<S> {
+pub struct CarrierIo<S> {
     inner: S,
     failure: Option<Arc<OnceLock<SharedError>>>,
 }

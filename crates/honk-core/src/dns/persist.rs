@@ -55,6 +55,8 @@ mod counters {
         pub(super) policy_mismatch: AtomicU64,
         pub(super) db_errors: AtomicU64,
         pub(super) write_attempts: AtomicU64,
+        #[cfg(test)]
+        pub(super) timed_parks: AtomicU64,
     }
 
     impl CounterSet {
