@@ -629,8 +629,8 @@ fn apply_server_name(ssl: &mut SslRef, server_name: &str) -> Result<(), ConnectE
     match server_name.parse::<std::net::IpAddr>() {
         Ok(ip) => ssl.param_mut().set_ip(ip).map_err(invalid),
         Err(_) => {
-            // `set_hostname` rejects `""`; `set_host("")` alone would clear verification.
             ssl.set_hostname(server_name).map_err(invalid)?;
+            // SNI alone does not configure certificate hostname verification.
             let param = ssl.param_mut();
             param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
             param.set_host(server_name).map_err(invalid)
