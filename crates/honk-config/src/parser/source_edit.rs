@@ -244,6 +244,54 @@ pub fn remove_node_source(
     }))
 }
 
+/// Why [`remove_group_source`] removed nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum GroupRemovalError {
+    #[error(transparent)]
+    Source(#[from] SourceEditError),
+    /// The indices of every source declaring the name, in order, each once.
+    /// Removing one declaration would let another take effect.
+    #[error("group is declared more than once")]
+    DeclaredMoreThanOnce(Vec<usize>),
+}
+
+/// Remove the one declaration of group `name` across `sources`, returning the
+/// declaring source's index and its new text; `None` means no source declares it.
+pub fn remove_group_source(
+    sources: &[SourceSnapshot],
+    name: &str,
+) -> Result<Option<(usize, String)>, GroupRemovalError> {
+    let mut found = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let document = managed_document(source)?;
+        found.extend(
+            document
+                .sections()
+                .filter(|root| root.header() == "group")
+                .filter_map(|root| root.body_with(BodySyntax::Declarations))
+                .flatten()
+                .filter(|group| {
+                    read::block_header(group).is_some_and(|header| header.raw() == name)
+                })
+                .map(|group| (index, group.header_span().start..group.span().end)),
+        );
+    }
+    match found.as_slice() {
+        [] => Ok(None),
+        [(index, range)] => {
+            let content = &sources[*index].content;
+            let mut output = content.to_string();
+            output.replace_range(line_of(content, range.clone()), "");
+            Ok(Some((*index, output)))
+        }
+        _ => {
+            let mut indices: Vec<usize> = found.iter().map(|(index, _)| *index).collect();
+            indices.dedup();
+            Err(GroupRemovalError::DeclaredMoreThanOnce(indices))
+        }
+    }
+}
+
 /// Per-subscription settings for a new entry; `None` keeps the default.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SubscriptionOptions<'a> {
