@@ -30,13 +30,19 @@ pub(crate) enum ExactLookup {
 }
 
 impl DnsCacheService {
+    #[inline]
     pub fn get(&self, key: &str) -> Option<CachedEntry> {
-        self.get_slot(&CacheSlot::Legacy(key.to_owned()))
+        self.get_at(key, Instant::now())
+    }
+
+    #[inline]
+    pub(super) fn get_at(&self, key: &str, now: Instant) -> Option<CachedEntry> {
+        self.get_slot(&CacheSlot::Legacy(key.to_owned()), now)
     }
 
     #[cfg(test)]
     pub(crate) fn get_exact(&self, key: &CacheKey) -> Option<CachedEntry> {
-        self.get_slot(&CacheSlot::Exact(key.clone()))
+        self.get_slot(&CacheSlot::Exact(key.clone()), Instant::now())
     }
 
     pub(crate) fn lookup_exact(&self, key: &CacheKey, require_strict: bool) -> ExactLookup {
@@ -119,16 +125,20 @@ impl DnsCacheService {
         key: &CacheKey,
         require_strict: bool,
     ) -> Option<(CachedEntry, u64)> {
-        self.get_stale_slot(&CacheSlot::Exact(key.clone()), require_strict)
+        self.get_stale_slot(
+            &CacheSlot::Exact(key.clone()),
+            require_strict,
+            Instant::now(),
+        )
     }
 
-    fn get_slot(&self, key: &CacheSlot) -> Option<CachedEntry> {
+    fn get_slot(&self, key: &CacheSlot, now: Instant) -> Option<CachedEntry> {
         let index = self.shard_index(key);
         let mut shard = lock(&self.shards[index]);
         let (result, clear_positive) = match shard.get(key) {
             Some(value) => match value.positive.as_ref() {
-                Some(entry) if entry.is_stale_retention_exceeded() => (None, true),
-                Some(entry) if !entry.is_expired() => (Some(entry.clone()), false),
+                Some(entry) if entry.is_stale_retention_exceeded_at(now) => (None, true),
+                Some(entry) if !entry.is_expired_at(now) => (Some(entry.clone()), false),
                 Some(_) | None => (None, false),
             },
             None => (None, false),
@@ -148,12 +158,23 @@ impl DnsCacheService {
         result
     }
 
+    #[inline]
     pub fn get_stale(&self, key: &str) -> Option<CachedEntry> {
-        self.get_stale_slot(&CacheSlot::Legacy(key.to_owned()), false)
+        self.get_stale_at(key, Instant::now())
+    }
+
+    #[inline]
+    pub(super) fn get_stale_at(&self, key: &str, now: Instant) -> Option<CachedEntry> {
+        self.get_stale_slot(&CacheSlot::Legacy(key.to_owned()), false, now)
             .map(|(entry, _)| entry)
     }
 
-    fn get_stale_slot(&self, key: &CacheSlot, require_strict: bool) -> Option<(CachedEntry, u64)> {
+    fn get_stale_slot(
+        &self,
+        key: &CacheSlot,
+        require_strict: bool,
+        now: Instant,
+    ) -> Option<(CachedEntry, u64)> {
         let index = self.shard_index(key);
         let mut shard = lock(&self.shards[index]);
         let result = shard.get(key).and_then(|value| {
@@ -161,7 +182,9 @@ impl DnsCacheService {
                 .positive
                 .as_ref()
                 .filter(|entry| !require_strict || entry.strict_reusable)
-                .filter(|entry| entry.is_expired() && !entry.is_stale_retention_exceeded())
+                .filter(|entry| {
+                    entry.is_expired_at(now) && !entry.is_stale_retention_exceeded_at(now)
+                })
                 .map(|entry| (entry.clone(), value.revision))
         });
         if result.is_some() {
@@ -172,13 +195,25 @@ impl DnsCacheService {
         result
     }
 
+    #[inline]
     pub fn put(&self, key: String, response: Vec<u8>, min_ttl: u32) {
+        self.put_at(key, response, min_ttl, Instant::now());
+    }
+
+    #[inline]
+    pub(super) fn put_at(&self, key: String, response: Vec<u8>, min_ttl: u32, now: Instant) {
         let publication = lock(&self.publication);
         if !publication.accepting {
             return;
         }
-        let ttl = min_ttl.max(1);
-        let _ = self.put_slot(CacheSlot::Legacy(key), response.into(), ttl, true, None);
+        let _ = self.put_slot(
+            CacheSlot::Legacy(key),
+            response.into(),
+            min_ttl,
+            true,
+            None,
+            now,
+        );
     }
 
     #[cfg(test)]
@@ -212,6 +247,7 @@ impl DnsCacheService {
             ttl,
             true,
             refreshing,
+            Instant::now(),
         );
         if retained.is_some()
             && let Some(persister) = lock(&self.persister).clone()
@@ -251,7 +287,14 @@ impl DnsCacheService {
         publication.accepting
             && publication.epoch == epoch.0
             && self
-                .put_slot(CacheSlot::Exact(key), response.into(), min_ttl, false, None)
+                .put_slot(
+                    CacheSlot::Exact(key),
+                    response.into(),
+                    min_ttl,
+                    false,
+                    None,
+                    Instant::now(),
+                )
                 .is_some()
     }
 
@@ -262,14 +305,16 @@ impl DnsCacheService {
         min_ttl: u32,
         strict_reusable: bool,
         refreshing: Option<u64>,
+        now: Instant,
     ) -> Option<FreshCacheEntry> {
         if response.len() > super::service::MAX_ANSWER_BYTES
             || crate::dns::response::is_truncated(&response)
         {
             return None;
         }
-        let ttl = Duration::from_secs(u64::from(min_ttl.max(1)));
-        let expires_at = Instant::now() + ttl;
+        let clamped_ttl = min_ttl.max(1);
+        let ttl = Duration::from_secs(u64::from(clamped_ttl));
+        let expires_at = now + ttl;
         // Projection follows Tokio time, which can advance independently in tests.
         let projection_expires_at = tokio::time::Instant::now() + ttl;
         let index = self.shard_index(&key);
@@ -288,7 +333,7 @@ impl DnsCacheService {
         let entry = CachedEntry {
             response,
             expires_at,
-            min_ttl,
+            min_ttl: clamped_ttl,
             strict_reusable,
             fresh,
         };

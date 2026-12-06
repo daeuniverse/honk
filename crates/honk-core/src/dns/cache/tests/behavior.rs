@@ -1,4 +1,3 @@
-use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{CacheCounters, CachedEntry, DnsCache, FreshCacheEntry, make_test_response};
@@ -37,13 +36,21 @@ fn cache_counters_are_exact_for_hit_miss_and_stale_paths() {
 fn test_serve_stale_window() {
     let mut cache = DnsCache::new(10);
     let response = make_test_response([93, 184, 216, 34], 0);
-    cache.put("example.com:1".into(), response.clone(), 0);
-    thread::sleep(Duration::from_secs(2));
+    let base = Instant::now();
+    cache.put_at("example.com:1".into(), response.clone(), 0, base);
 
-    assert!(cache.get("example.com:1").is_none());
-    let stale = cache.get_stale("example.com:1").expect("stale entry");
+    assert!(
+        cache
+            .get_at("example.com:1", base + Duration::from_millis(500))
+            .is_some()
+    );
+    let expired_at = base + Duration::from_secs(2);
+    assert!(cache.get_at("example.com:1", expired_at).is_none());
+    let stale = cache
+        .get_stale_at("example.com:1", expired_at)
+        .expect("stale entry");
     assert_eq!(stale.response, response);
-    assert!(stale.is_expired());
+    assert!(stale.is_expired_at(expired_at));
 }
 
 #[test]

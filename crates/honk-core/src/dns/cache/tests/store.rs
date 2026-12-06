@@ -1,5 +1,4 @@
-use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dns::planner::{RequestScope, UpstreamTag};
 use crate::dns::query::IngressProfile;
@@ -47,11 +46,19 @@ fn legacy_negative_replaces_the_positive_for_the_same_key() {
 fn test_expiry() {
     let mut cache = DnsCache::new(10);
     let response = make_test_response([93, 184, 216, 34], 0);
-    cache.put("example.com:1".into(), response, 0);
+    let base = Instant::now();
+    cache.put_at("example.com:1".into(), response, 0, base);
 
-    assert!(cache.get("example.com:1").is_some());
-    thread::sleep(Duration::from_secs(2));
-    assert!(cache.get("example.com:1").is_none());
+    assert!(
+        cache
+            .get_at("example.com:1", base + Duration::from_millis(500))
+            .is_some()
+    );
+    assert!(
+        cache
+            .get_at("example.com:1", base + Duration::from_secs(2))
+            .is_none()
+    );
 }
 
 #[test]
@@ -285,17 +292,23 @@ fn test_clear() {
 #[test]
 fn test_purge_expired() {
     let mut cache = DnsCache::new(10);
-    cache.put("stale.com:1".into(), make_test_response([1, 1, 1, 1], 0), 0);
+    let base = Instant::now();
+    cache.put_at(
+        "stale.com:1".into(),
+        make_test_response([1, 1, 1, 1], 0),
+        0,
+        base,
+    );
     let fresh = make_test_response([2, 2, 2, 2], 3600);
-    cache.put("fresh.com:1".into(), fresh.clone(), 3600);
+    cache.put_at("fresh.com:1".into(), fresh.clone(), 3600, base);
     assert_eq!(cache.len(), 2);
 
-    thread::sleep(Duration::from_secs(2));
-    cache.purge_expired();
+    let after = base + Duration::from_secs(2);
+    cache.purge_expired_at(after);
 
     assert_eq!(cache.len(), 1);
-    assert!(cache.get("fresh.com:1").is_some());
-    assert!(cache.get("stale.com:1").is_none());
+    assert!(cache.get_at("fresh.com:1", after).is_some());
+    assert!(cache.get_at("stale.com:1", after).is_none());
     assert_eq!(cache.retained_bytes(), fresh.len());
 }
 

@@ -487,3 +487,38 @@ impl OutboundRuntimeRegistry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OutboundRuntimeRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_dial_permits_cap_concurrent_callers() {
+        let generation = Arc::new(
+            OutboundRuntimeRegistry::build_reusing(&[], 3, None)
+                .unwrap()
+                .0,
+        );
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let generation = Arc::clone(&generation);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                let _permit = generation.acquire_dial_permit().await;
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(peak.load(Ordering::Acquire), 3);
+    }
+}

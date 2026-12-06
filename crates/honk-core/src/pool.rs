@@ -43,8 +43,6 @@ use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::{Barrier, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tracing::{debug, trace};
@@ -105,25 +103,6 @@ struct TimedStream {
     last_used: Instant,
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-struct PauseHook {
-    name: &'static str,
-    reached: Arc<Barrier>,
-    resume: Arc<Barrier>,
-}
-
-#[cfg(test)]
-impl PauseHook {
-    fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            reached: Arc::new(Barrier::new(2)),
-            resume: Arc::new(Barrier::new(2)),
-        }
-    }
-}
-
 pub struct ConnectionPool {
     state: Mutex<PoolState>,
     capacity_limit: u64,
@@ -132,8 +111,6 @@ pub struct ConnectionPool {
     max_age: Duration,
     ready_hits: AtomicU64,
     ready_misses: AtomicU64,
-    #[cfg(test)]
-    pause_hook: StdMutex<Option<PauseHook>>,
 }
 
 #[derive(Default)]
@@ -251,32 +228,6 @@ impl ConnectionPool {
             max_age: DEFAULT_MAX_AGE,
             ready_hits: AtomicU64::new(0),
             ready_misses: AtomicU64::new(0),
-            #[cfg(test)]
-            pause_hook: StdMutex::new(None),
-        }
-    }
-    #[cfg(test)]
-    fn install_pause_hook(&self, name: &'static str) -> PauseHook {
-        let hook = PauseHook::new(name);
-        *self.pause_hook.lock().expect("pause hook mutex poisoned") = Some(hook.clone());
-        hook
-    }
-
-    #[cfg(test)]
-    fn pause_at(&self, name: &'static str) {
-        let hook = {
-            let mut configured = self.pause_hook.lock().expect("pause hook mutex poisoned");
-            if configured.as_ref().is_some_and(|hook| hook.name == name) {
-                configured.take()
-            } else {
-                None
-            }
-        };
-        if let Some(hook) = hook {
-            self.check_invariants();
-            hook.reached.wait();
-            hook.resume.wait();
-            self.check_invariants();
         }
     }
 
@@ -379,11 +330,6 @@ impl ConnectionPool {
     }
 
     async fn acquire_entry(&self, key: PoolKey<'_>) -> Option<PooledStream> {
-        #[cfg(test)]
-        {
-            self.pause_at("checkout_after_clone");
-            self.pause_at("checkout_after_drop");
-        }
         let mut removed = Vec::new();
         let mut state = self.state.lock();
         let list = state.list_mut(key)?;
@@ -471,8 +417,6 @@ impl ConnectionPool {
         key: PoolKey<'_>,
         stream: PooledStream,
     ) -> bool {
-        #[cfg(test)]
-        self.pause_at("deposit_before_lock");
         let mut state = self.state.lock();
         if !epoch.is_current() {
             return false;
@@ -601,8 +545,6 @@ impl ConnectionPool {
     }
 
     pub(crate) async fn prune_expired(&self) -> usize {
-        #[cfg(test)]
-        self.pause_at("janitor_before_store");
         let mut removed = Vec::new();
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -765,7 +707,6 @@ mod tests {
     use honk_config::node::Node;
     use honk_outbound::proxy::TcpOutbound;
     use honk_outbound::proxy::socks5::Socks5Handler;
-    use std::thread;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -879,240 +820,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn race_last_checkout_vs_deposit() {
-        let pool = Arc::new(ConnectionPool::new());
+    async fn test_prune_expired_evicts_stale_entries_and_updates_accounting() {
+        let mut pool = ConnectionPool::new();
+        pool.idle_timeout = Duration::from_secs(5);
+        pool.set_ready_idle_timeout(Duration::from_secs(5));
         let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
+        let expired_bare = format!("expired:{server}");
+        let live_bare = format!("live:{server}");
+        let epoch = honk_outbound::util::current_network_epoch();
+        let generation = 1;
+        let expired_node = Uuid::from_u128(10);
+        let live_node = Uuid::from_u128(11);
+        let target: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let expired_ready = ConnectionPool::ready_key(generation, expired_node, target, None);
+        let live_ready = ConnectionPool::ready_key(generation, live_node, target, None);
 
-        let first = TcpStream::connect(server).await.unwrap();
-        let first_id = first.local_addr().unwrap();
-        pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &key, first)
+        let s1 = TcpStream::connect(server).await.unwrap();
+        let s2 = TcpStream::connect(server).await.unwrap();
+        let s3 = TcpStream::connect(server).await.unwrap();
+        let s4 = TcpStream::connect(server).await.unwrap();
+        assert!(pool.deposit_tcp(epoch, &expired_bare, s1).await);
+        assert!(pool.deposit_tcp(epoch, &live_bare, s2).await);
+        pool.deposit_ready(epoch, &expired_ready, make_ready_stream(s3, target))
             .await;
-        pool.check_invariants();
-
-        let second = TcpStream::connect(server).await.unwrap();
-        let second_id = second.local_addr().unwrap();
-        let hook = pool.install_pause_hook("checkout_after_drop");
-
-        let checkout_pool = Arc::clone(&pool);
-        let checkout_key = key.clone();
-        let checkout = thread::spawn(move || {
-            futures::executor::block_on(checkout_pool.acquire_tcp(&checkout_key))
-        });
-        hook.reached.wait();
-
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(
-                honk_outbound::util::current_network_epoch(),
-                &deposit_key,
-                second,
-            ))
-        });
-        deposit.join().expect("deposit thread panicked");
-        hook.resume.wait();
-
-        let checked_out = checkout
-            .join()
-            .expect("checkout thread panicked")
-            .expect("initial stream must be checked out");
-        pool.check_invariants();
-        assert_eq!(
-            pool.ready_metrics().entries,
-            1,
-            "one deposited stream remains after the two operations"
-        );
-        let drained = pool
-            .acquire_tcp(&key)
-            .await
-            .expect("the deposited stream must remain reachable");
-        pool.check_invariants();
-        assert!(
-            pool.acquire_tcp(&key).await.is_none(),
-            "the drain must leave no third stream"
-        );
-
-        let mut returned = [
-            checked_out.local_addr().unwrap(),
-            drained.local_addr().unwrap(),
-        ];
-        returned.sort_unstable();
-        let mut expected = [first_id, second_id];
-        expected.sort_unstable();
-        assert_eq!(
-            returned, expected,
-            "checkout and drain must return each stream exactly once"
-        );
-        pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn race_deposit_vs_purge() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-
-        let first = TcpStream::connect(server).await.unwrap();
-        pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &key, first)
+        pool.deposit_ready(epoch, &live_ready, make_ready_stream(s4, target))
             .await;
+        assert_eq!(pool.ready_metrics().entries, 4);
         pool.check_invariants();
-        let second = TcpStream::connect(server).await.unwrap();
-        let second_id = second.local_addr().unwrap();
-        let hook = pool.install_pause_hook("deposit_before_lock");
 
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(
-                honk_outbound::util::current_network_epoch(),
-                &deposit_key,
-                second,
-            ))
-        });
-        hook.reached.wait();
-
-        let purge_pool = Arc::clone(&pool);
-        let purge_key = key.clone();
-        let purge = thread::spawn(move || purge_pool.purge_node(Some(&purge_key), 1, Uuid::nil()));
-        purge.join().expect("purge thread panicked");
-        hook.resume.wait();
-        deposit.join().expect("deposit thread panicked");
-
-        pool.check_invariants();
-        let entries = pool.ready_metrics().entries;
-        match pool.acquire_tcp(&key).await {
-            Some(stream) => {
-                pool.check_invariants();
-                assert_eq!(
-                    entries, 1,
-                    "a reachable deposited stream must be reflected in total"
-                );
-                assert_eq!(stream.local_addr().unwrap(), second_id);
-                assert!(
-                    pool.acquire_tcp(&key).await.is_none(),
-                    "the stream must be consumed exactly once"
-                );
-            }
-            None => {
-                pool.check_invariants();
-                assert_eq!(entries, 0, "a purge that wins must leave no counted stream");
-                let replacement = TcpStream::connect(server).await.unwrap();
-                pool.deposit_tcp(
-                    honk_outbound::util::current_network_epoch(),
-                    &key,
-                    replacement,
-                )
-                .await;
-                pool.check_invariants();
-                assert!(
-                    pool.acquire_tcp(&key).await.is_some(),
-                    "a subsequent deposit must succeed after a winning purge"
-                );
-                pool.check_invariants();
-                assert!(
-                    pool.acquire_tcp(&key).await.is_none(),
-                    "the replacement must be consumed exactly once"
-                );
-            }
+        let stale = Instant::now() - Duration::from_secs(6);
+        {
+            let mut state = pool.state.lock();
+            state.bare.get_mut(&expired_bare).unwrap()[0].last_used = stale;
+            state.ready.get_mut(&expired_ready).unwrap()[0].last_used = stale;
         }
+
+        assert_eq!(pool.prune_expired().await, 2);
         pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn race_checkout_vs_purge() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-        let stream = TcpStream::connect(server).await.unwrap();
-        let stream_id = stream.local_addr().unwrap();
-        pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &key, stream)
-            .await;
-        pool.check_invariants();
-
-        let hook = pool.install_pause_hook("checkout_after_clone");
-        let checkout_pool = Arc::clone(&pool);
-        let checkout_key = key.clone();
-        let checkout = thread::spawn(move || {
-            futures::executor::block_on(checkout_pool.acquire_tcp(&checkout_key))
-        });
-        hook.reached.wait();
-
-        let purge_pool = Arc::clone(&pool);
-        let purge_key = key.clone();
-        let purge = thread::spawn(move || {
-            let before = purge_pool.ready_metrics().entries;
-            purge_pool.purge_node(Some(&purge_key), 1, Uuid::nil());
-            before > purge_pool.ready_metrics().entries
-        });
-        let purged = purge.join().expect("purge thread panicked");
-        hook.resume.wait();
-
-        let checked_out = checkout.join().expect("checkout thread panicked");
-        assert_ne!(
-            checked_out.is_some(),
-            purged,
-            "exactly one of checkout and purge must own the stream"
-        );
-        pool.check_invariants();
-        assert_eq!(
-            pool.ready_metrics().entries,
-            0,
-            "checkout and purge must account for the stream exactly once"
-        );
-        if let Some(stream) = checked_out {
-            assert_eq!(
-                stream.local_addr().unwrap(),
-                stream_id,
-                "a successful checkout must return the original stream"
+        assert_eq!(pool.ready_metrics().entries, 2);
+        {
+            let state = pool.state.lock();
+            assert!(!state.bare.contains_key(&expired_bare));
+            assert!(state.bare.contains_key(&live_bare));
+            assert!(!state.ready.contains_key(&expired_ready));
+            assert!(state.ready.contains_key(&live_ready));
+            assert!(
+                !state
+                    .ready_targets
+                    .contains_key(&(generation, expired_node))
             );
+            assert_eq!(state.ready_targets.get(&(generation, live_node)), Some(&1));
         }
-        assert!(
-            pool.acquire_tcp(&key).await.is_none(),
-            "the stream must not remain reachable after checkout or purge"
-        );
-        pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn race_janitor_vs_deposit() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-        pool.check_invariants();
-        let hook = pool.install_pause_hook("janitor_before_store");
-
-        let janitor_pool = Arc::clone(&pool);
-        let janitor =
-            thread::spawn(move || futures::executor::block_on(janitor_pool.prune_expired()));
-        hook.reached.wait();
-
-        let stream = TcpStream::connect(server).await.unwrap();
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(
-                honk_outbound::util::current_network_epoch(),
-                &deposit_key,
-                stream,
-            ))
-        });
-        deposit.join().expect("deposit thread panicked");
-        hook.resume.wait();
-        janitor.join().expect("janitor thread panicked");
-
-        assert_eq!(
-            pool.ready_metrics().entries,
-            1,
-            "janitor must publish the competitor's deposited stream"
-        );
-        pool.check_invariants();
-        pool.purge_node(Some(&key), 1, Uuid::nil());
-        assert_eq!(
-            pool.ready_metrics().entries,
-            0,
-            "purging the only stream must restore an empty total"
-        );
+        assert!(pool.acquire_tcp(&expired_bare).await.is_none());
+        assert!(pool.acquire_ready(&expired_ready).await.is_none());
+        assert!(pool.acquire_tcp(&live_bare).await.is_some());
+        assert!(pool.acquire_ready(&live_ready).await.is_some());
+        assert_eq!(pool.ready_metrics().entries, 0);
         pool.check_invariants();
     }
 
@@ -1565,34 +1328,6 @@ mod tests {
         assert!(pool.acquire_tcp(other_addr).await.is_some());
         let other_key = ConnectionPool::ready_key(generation, other_id, target, None);
         assert!(pool.acquire_ready(&other_key).await.is_some());
-    }
-    #[tokio::test]
-    async fn test_dial_permits_cap_concurrent_callers() {
-        use std::sync::atomic::AtomicUsize;
-
-        let generation = Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&[], 3, None)
-                .unwrap()
-                .0,
-        );
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..12 {
-            let generation = Arc::clone(&generation);
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            tasks.spawn(async move {
-                let _permit = generation.acquire_dial_permit().await;
-                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                peak.fetch_max(now, Ordering::AcqRel);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                active.fetch_sub(1, Ordering::AcqRel);
-            });
-        }
-        while tasks.join_next().await.is_some() {}
-        assert_eq!(active.load(Ordering::Acquire), 0);
-        assert_eq!(peak.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]

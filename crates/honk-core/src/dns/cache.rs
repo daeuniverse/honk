@@ -24,6 +24,35 @@ mod compatibility {
         }
 
         #[cfg(test)]
+        pub(super) fn get_at(&mut self, key: &str, now: std::time::Instant) -> Option<CachedEntry> {
+            self.service.get_at(key, now)
+        }
+
+        #[cfg(test)]
+        pub(super) fn get_stale_at(
+            &mut self,
+            key: &str,
+            now: std::time::Instant,
+        ) -> Option<CachedEntry> {
+            self.service.get_stale_at(key, now)
+        }
+
+        #[cfg(test)]
+        pub(super) fn put_at(
+            &mut self,
+            key: String,
+            response: Vec<u8>,
+            min_ttl: u32,
+            now: std::time::Instant,
+        ) {
+            self.service.put_at(key, response, min_ttl, now);
+        }
+
+        #[cfg(test)]
+        pub(super) fn purge_expired_at(&mut self, now: std::time::Instant) {
+            self.service.purge_expired_at(now);
+        }
+        #[cfg(test)]
         pub(crate) fn insert_expired_for_test(&mut self, key: String, response: Vec<u8>, ttl: u32) {
             self.service.insert_expired_for_test(key, response, ttl);
         }
@@ -172,7 +201,11 @@ mod maintenance {
         }
 
         pub fn purge_expired_negatives(&self) {
-            let now = Instant::now();
+            self.purge_expired_negatives_at(Instant::now());
+        }
+
+        #[inline]
+        pub(super) fn purge_expired_negatives_at(&self, now: Instant) {
             for shard in &self.shards {
                 let mut shard = lock(shard);
                 let expired: Vec<CacheSlot> = shard
@@ -195,12 +228,20 @@ mod maintenance {
         }
 
         pub fn purge_expired(&self) {
+            self.purge_expired_at(Instant::now());
+        }
+
+        #[inline]
+        pub(super) fn purge_expired_at(&self, now: Instant) {
             for shard in &self.shards {
                 let mut shard = lock(shard);
                 let expired: Vec<CacheSlot> = shard
                     .iter()
                     .filter(|(_, value)| {
-                        value.positive.as_ref().is_some_and(CachedEntry::is_expired)
+                        value
+                            .positive
+                            .as_ref()
+                            .is_some_and(|entry| entry.is_expired_at(now))
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
@@ -208,7 +249,7 @@ mod maintenance {
                     shard.drop_positive(&key);
                 }
             }
-            self.purge_expired_negatives();
+            self.purge_expired_negatives_at(now);
         }
 
         pub fn remove(&self, key: &str) -> Option<CachedEntry> {
@@ -338,10 +379,16 @@ mod storage {
     }
 
     impl CachedEntry {
+        /// Returns `true` if `now` is past `expires_at`.
+        #[inline]
+        pub(crate) fn is_expired_at(&self, now: Instant) -> bool {
+            now >= self.expires_at
+        }
+
         /// Returns `true` if the current time is past `expires_at`.
         #[inline]
         pub fn is_expired(&self) -> bool {
-            Instant::now() >= self.expires_at
+            self.is_expired_at(Instant::now())
         }
 
         /// Returns the remaining TTL in seconds (0 if expired).
@@ -354,11 +401,17 @@ mod storage {
             self.expires_at.saturating_duration_since(Instant::now())
         }
 
+        /// Returns `true` once `now` is past `expires_at + STALE_RETENTION`.
+        #[inline]
+        pub(crate) fn is_stale_retention_exceeded_at(&self, now: Instant) -> bool {
+            now >= self.expires_at + STALE_RETENTION
+        }
+
         /// Returns `true` once the entry is too old even for serve-stale use
         /// (past `expires_at + STALE_RETENTION`).
         #[inline]
         pub fn is_stale_retention_exceeded(&self) -> bool {
-            Instant::now() >= self.expires_at + STALE_RETENTION
+            self.is_stale_retention_exceeded_at(Instant::now())
         }
     }
 }

@@ -18,14 +18,12 @@ mod doh;
 mod doh3;
 mod doh_message;
 mod doq;
-mod dot;
 mod framing;
 mod idle_pool;
 mod lifecycle;
 mod owned_task;
 mod quic;
 mod retry;
-mod tcp_pool;
 mod udp_pool;
 
 #[cfg(test)]
@@ -35,7 +33,6 @@ use body::{DnsMessageBody, doh_content_length};
 #[cfg(test)]
 use body::{DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE};
 use doh_message::{build_doh_request, check_doh_status, finish_doh_response};
-use idle_pool::{IdlePoolState, close_idle_pool, idle_pool_exchange};
 use quic::{dns_drivers, quic_connect_endpoint};
 pub(crate) use retry::{RouteExchange, RouteFailures, TcpRouteExchange};
 fn is_valid_response(query: &[u8], response: &[u8]) -> bool {
@@ -52,10 +49,10 @@ pub use dial::{DialContext, ProxyDial};
 pub use doh::DohClient;
 pub use doh3::Doh3Client;
 pub use doq::DoqClient;
-pub use dot::DotPool;
 pub use framing::{exchange_length_prefixed, force_dns_id_zero, restore_dns_id};
 pub(crate) use framing::{read_length_prefixed_into, write_length_prefixed};
+pub use idle_pool::DotPool;
+pub use idle_pool::TcpPool;
 pub(crate) use lifecycle::LifecycleSlot;
-pub use tcp_pool::TcpPool;
 pub use udp_pool::UdpPool;
 pub(crate) use udp_pool::UdpPoolCapacity;
