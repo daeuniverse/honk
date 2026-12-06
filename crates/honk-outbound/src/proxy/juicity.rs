@@ -192,12 +192,7 @@ impl JuicityHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("Juicity node '{}': invalid uuid", node.name))?;
         let password = juicity.password.as_deref().unwrap_or("").to_string();
-        let server_name = juicity
-            .quic
-            .tls
-            .sni
-            .clone()
-            .unwrap_or_else(|| node.host().to_string());
+        let server_name = node.tls_server_name().into_owned();
         // Upstream juicity (Go and juicity-rs) defaults to BBR on the client
         // when no congestion_control is configured.
         let config = crate::quic::client_config(
