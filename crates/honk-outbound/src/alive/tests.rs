@@ -304,6 +304,46 @@ fn test_network_change_bypasses_backoff_but_requires_fresh_success() {
 }
 
 #[tokio::test]
+async fn test_network_change_primes_dead_udp_for_single_probe_recovery() {
+    let set = Arc::new(AliveDialerSet::new());
+    let node_id = id(1);
+    set.register_node(node_id, "n1".into(), None);
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(6))));
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for ipver in [IpVersion::V4, IpVersion::V6] {
+            set.report_unavailable_forced(node_id, domain, ipver);
+            set.states.write().get_mut(&node_id).unwrap()[alive_index(domain, ipver)]
+                .cooldown_until = Instant::now() + Duration::from_secs(300);
+            assert!(!set.is_alive_for(node_id, domain, ipver));
+            assert!(!set.should_probe(node_id, domain, ipver));
+        }
+    }
+    let mut trigger_rx = set.take_trigger_rx().expect("trigger receiver");
+
+    set.notify_network_change();
+
+    assert_eq!(trigger_rx.try_recv(), Ok(node_id));
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for ipver in [IpVersion::V4, IpVersion::V6] {
+            assert!(set.should_probe(node_id, domain, ipver));
+            assert!(!set.is_alive_for(node_id, domain, ipver));
+        }
+    }
+
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for ipver in [IpVersion::V4, IpVersion::V6] {
+            assert!(set.is_alive_for(node_id, domain, ipver));
+            assert_eq!(
+                set.get_last_latency(node_id, domain, ipver),
+                Some(Duration::from_millis(6))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_recovery_cycle_probes_due_dead_nodes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let set = Arc::new(AliveDialerSet::new());
@@ -1489,6 +1529,14 @@ async fn test_udp_recovery_hysteresis_is_independent_per_domain_and_preserves_co
         assert!(!set.is_alive_for(node, domain, IpVersion::V4));
     }
 
+    let ebpf_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ebpf_events_cb = Arc::clone(&ebpf_events);
+    set.set_ebpf_callback(Box::new(
+        move |_node_id, _outbound, domain, ipver, alive| {
+            ebpf_events_cb.lock().unwrap().push((domain, ipver, alive));
+        },
+    ));
+
     set.set_udp_probe(Arc::new(MockUdpProber::dns_blocked_data_ok(
         Duration::from_millis(12),
     )));
@@ -1498,15 +1546,18 @@ async fn test_udp_recovery_hysteresis_is_independent_per_domain_and_preserves_co
         set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V4),
         None
     );
+    assert!(ebpf_events.lock().unwrap().is_empty());
 
     set.set_udp_probe(Arc::new(MockUdpProber::err("transient drop")));
     assert!(!set.probe_node_udp(node, Duration::from_millis(200)).await);
+    assert!(ebpf_events.lock().unwrap().is_empty());
 
     set.set_udp_probe(Arc::new(MockUdpProber::dns_blocked_data_ok(
         Duration::from_millis(12),
     )));
     assert!(set.probe_node_udp(node, Duration::from_millis(200)).await);
     assert!(!set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(ebpf_events.lock().unwrap().is_empty());
     assert!(set.probe_node_udp(node, Duration::from_millis(200)).await);
     assert!(set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4));
     assert!(!set.is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V4));
@@ -1514,16 +1565,31 @@ async fn test_udp_recovery_hysteresis_is_independent_per_domain_and_preserves_co
         set.get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V4),
         Some(Duration::from_millis(12))
     );
+    assert_eq!(
+        std::mem::take(&mut *ebpf_events.lock().unwrap()),
+        vec![
+            (ProbeDomain::DataUdp as u32, IpVersion::V4 as u32, true),
+            (ProbeDomain::DataUdp as u32, IpVersion::V6 as u32, true),
+        ]
+    );
 
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(9))));
     assert!(set.probe_node_udp(node, Duration::from_millis(200)).await);
     assert!(set.is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4));
     assert!(!set.is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V4));
+    assert!(ebpf_events.lock().unwrap().is_empty());
     assert!(set.probe_node_udp(node, Duration::from_millis(200)).await);
     assert!(set.is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V4));
     assert_eq!(
         set.get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V4),
         Some(Duration::from_millis(9))
+    );
+    assert_eq!(
+        std::mem::take(&mut *ebpf_events.lock().unwrap()),
+        vec![
+            (ProbeDomain::DnsUdp as u32, IpVersion::V4 as u32, true),
+            (ProbeDomain::DnsUdp as u32, IpVersion::V6 as u32, true),
+        ]
     );
 }
 
@@ -1531,7 +1597,7 @@ async fn test_udp_recovery_hysteresis_is_independent_per_domain_and_preserves_co
 async fn test_periodic_udp_success_clears_stale_dns_udp_backoff_for_recovery_confirmation() {
     let set = Arc::new(AliveDialerSet::new());
     let node = id(13);
-    set.register_node(node, "n13".into(), Some("127.0.0.1:1".into()));
+    set.register_node(node, "n13".into(), None);
     set.node_registered_at
         .write()
         .insert(node, Instant::now() - GRACE_PERIOD);
