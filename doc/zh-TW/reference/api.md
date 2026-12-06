@@ -27,7 +27,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/version` | 回傳原生契約身分、引擎建置版本、建置提交與目標平台；`built_at` 一律為 `null`。 |
 | GET | `/api/v1/capabilities` | 回傳已實作的資源與請求上限。 |
 | GET | `/api/v1/runtime?detail=summary\|full` | 回傳引擎階段、已接受的 generation，以及帶獨立時間戳記的使用者態流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal，可選的 `mac` 是源 MAC 位址。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal，可選的 `mac` 是來源 MAC 位址。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 確認精確的傳輸 owner 已關閉。批次關閉要帶過濾器，或明確指定 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出使用中與保留的終態使用者態決策。詳情會帶追蹤，證據按來源記錄。 |
 | GET | `/api/v1/nodes` | 回傳穩定的節點 ID、目前的直接成員或來源，以及符合資格要求的測量。 |
@@ -1349,7 +1349,7 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 同一個 owner 還在連線追蹤記錄中時，並行或重複的關閉會共用同一個真實完成訊號，也就是 `Pending`，並繼承成功或 `Failed` 的結果。處於 `Closing` 或 `Failed` 狀態的 owner 不會被回報成 `Gone` 或 404。ID 不存在，或擷取的 owner 已被別的 incarnation 替換時，仍然回傳 `Gone` 或 404；不可關閉的非使用者態 owner 回傳 409；無法確認退役回傳 503。
 
-批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all`、不帶連接埠的 `src` 與源 MAC 位址 `mac`。網路、來源 IP 與 MAC 都沒限制時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
+批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all`、不帶連接埠的 `src` 與來源 MAC 位址 `mac`。網路、來源 IP 與 MAC 都沒限制時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
 
 成功時回傳實際的 `closed/skipped`。關閉選定集合之後新出現的連線不受影響。批次關閉中只要有一項退役無法確認，就等所有選定的連線處理完，再回傳 503，`error.details` 帶上 `closed/skipped` 計數；這些連線不會復原。
 

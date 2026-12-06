@@ -3991,7 +3991,7 @@ paths:
             default: all
         - name: src
           in: query
-          description: Exact source IP literal, without a port; applied with type before limit. Totals and truncated describe only matching visible entries.
+          description: Exact source IP literal, without a port; applied with type and mac before limit. Totals and truncated describe only matching visible entries.
           schema:
             $ref: '#/components/schemas/IpAddress'
           example: 192.168.1.100
@@ -6715,16 +6715,17 @@ components:
     '1':
       name: src
       in: query
-      description: Exact source IP literal, without a port; applied with type before limit. Totals and truncated describe only matching visible entries.
+      description: Exact source IP literal, without a port; applied with type and mac.
       schema:
         $ref: '#/components/schemas/IpAddress'
       example: 192.168.1.100
     Mac:
       name: mac
       in: query
-      description: Source MAC address such as aa:bb:cc:dd:ee:ff, compared case-insensitively; applied with type and src before limit. Connections with a null src_mac never match.
+      description: Source MAC address in colon, hyphen, dot or bare hex form (case-insensitive); applied with type and src (before limit on GET). Connections with a null src_mac never match.
       schema:
         type: string
+        minLength: 1
       example: aa:bb:cc:dd:ee:ff
     Detail:
       name: detail

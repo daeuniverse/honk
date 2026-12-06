@@ -94,7 +94,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 
 IPv4 映射的 IPv6 来源按 IPv4 地址比较。
 
-`src_mac` 在两种 `detail` 下都会出现，值是客户端 MAC 地址的小写冒号格式；未取得时为 null。该值取自该流第一个以太网帧的源地址：LAN 客户端的地址，或路由器本机发出流量时其接口的地址。非以太网接口，以及没有 eBPF handoff 的流（例如 LAN 上走 `must` 群组的 UDP/53）为 null。`mac` 过滤器接受路由条件 [`mac(...)`](routing.md#条件函数) 支持的写法，不区分大小写，只匹配 `src_mac` 相同的记录；与 `src` 同时使用时两者都要匹配。
+`src_mac` 在两种 `detail` 下都会出现，值是客户端 MAC 地址的小写冒号格式；未取得时为 null。该值取自该流第一个以太网帧的源地址：LAN 客户端的地址，或路由器本机发出流量时其接口的地址。非以太网接口，以及没有 eBPF handoff 的流（例如 LAN 上走 `must` 组的 UDP/53）为 null。`mac` 过滤器接受路由条件 [`mac(...)`](routing.md#条件函数) 支持的写法，不区分大小写，只匹配 `src_mac` 相同的记录；与 `src` 同时使用时两者都要匹配。
 
 连接里的 `outbound` 是选路当时的组或动作，既不是当前叶节点，也不是按现状重建的选择。开启记录后，`flow_id`、捕获的 root-first 组和叶 ID、首次观测的 UTC 时间、域名来源和用户态 rule ID 都会关联到保留下来的证据。证据缺失或已被淘汰时保持 unknown。
 
