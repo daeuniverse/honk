@@ -459,28 +459,13 @@ pub(crate) fn daens_netns_id() -> anyhow::Result<i32> {
 /// living there, which is how sock_ops tells honk's listeners from every other host socket.
 pub(crate) fn daens_netns_cookie() -> anyhow::Result<u64> {
     use anyhow::Context as _;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::AsFd as _;
 
     with_daens_netns("read daens netns cookie", || {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
             .context("create daens cookie probe socket")?;
-        let mut cookie = 0u64;
-        let mut length = size_of::<u64>() as libc::socklen_t;
-        // SAFETY: `cookie` and `length` outlive the call and describe a u64 option value.
-        let result = unsafe {
-            libc::getsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NETNS_COOKIE,
-                (&raw mut cookie).cast(),
-                &mut length,
-            )
-        };
-        if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("SO_NETNS_COOKIE (Linux 5.14 or newer required)");
-        }
-        Ok(cookie)
+        honk_xsk::rtnl::netns_cookie(socket.as_fd())
+            .context("SO_NETNS_COOKIE (Linux 5.14 or newer required)")
     })
 }
 

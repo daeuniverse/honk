@@ -11,40 +11,14 @@
 //! inside a scoped `setns` operates on that namespace, which is how the
 //! daens-internal setup works without `nsenter`.
 
+use honk_xsk::rtnl::{self, TailPolicy};
 use honk_xsk::topology::{TunRoute, TunRouteKind, TunRule, TunRuleAction, TunRuleSelector};
 use std::io;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::time::Duration;
 
-use nix::sys::socket::recvfrom;
-use nix::sys::socket::{MsgFlags, NetlinkAddr, bind, recv, send, setsockopt, sockopt};
-use nix::sys::time::TimeVal;
-
-pub(crate) fn namespace_cookie(fd: std::os::fd::RawFd) -> io::Result<u64> {
-    let mut cookie = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: getsockopt writes only the supplied live cookie buffer and length.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            71,
-            (&mut cookie as *mut u64).cast(),
-            &mut length,
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != size_of::<u64>() || cookie == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid SO_NETNS_COOKIE",
-        ));
-    }
-    Ok(cookie)
-}
-
+use nix::sys::socket::{MsgFlags, NetlinkAddr, recv, recvfrom, send};
 pub(crate) mod addresses;
 #[cfg(feature = "packet-ebpf")]
 mod links;
@@ -213,6 +187,7 @@ struct NdMsg {
 
 const NLMSG_ALIGNTO: usize = 4;
 
+#[cfg(test)]
 fn align(len: usize) -> usize {
     len.div_ceil(NLMSG_ALIGNTO) * NLMSG_ALIGNTO
 }
@@ -329,20 +304,13 @@ fn mutation_ack(bytes: &[u8], sequence: u32) -> Result<Option<()>, MutationError
             "malformed rtnetlink mutation acknowledgement",
         ))
     };
-    let mut offset: usize = 0;
-    while offset < bytes.len() {
-        let header = bytes.get(offset..offset + 16).ok_or_else(malformed)?;
-        let length = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
-        let message = bytes
-            .get(offset..offset.checked_add(length).ok_or_else(malformed)?)
-            .filter(|_| length >= 16)
-            .ok_or_else(malformed)?;
-        let kind = u16::from_ne_bytes(header[4..6].try_into().unwrap());
-        let seq = u32::from_ne_bytes(header[8..12].try_into().unwrap());
-        if seq == sequence && kind == NLMSG_ERROR {
+    for message in rtnl::messages(bytes, TailPolicy::AllowUnpaddedTail) {
+        let message = message.map_err(|_| malformed())?;
+        if message.seq == sequence && message.kind == NLMSG_ERROR {
             let error = i32::from_ne_bytes(
                 message
-                    .get(16..20)
+                    .body
+                    .get(..4)
                     .ok_or_else(malformed)?
                     .try_into()
                     .unwrap(),
@@ -355,7 +323,6 @@ fn mutation_ack(bytes: &[u8], sequence: u32) -> Result<Option<()>, MutationError
                 _ => Err(malformed()),
             };
         }
-        offset = offset.checked_add(align(length)).ok_or_else(malformed)?;
     }
     Ok(None)
 }
@@ -464,20 +431,8 @@ impl NlSock {
     }
 
     pub(crate) fn from_protocol(protocol: i32) -> io::Result<Self> {
-        // SAFETY: socket returns a new descriptor, adopted exactly once below.
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                protocol,
-            )
-        };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        setsockopt(&fd, sockopt::ReceiveTimeout, &TimeVal::new(2, 0)).map_err(io::Error::from)?;
-        bind(fd.as_raw_fd(), &NetlinkAddr::new(0, 0)).map_err(io::Error::from)?;
+        let fd = rtnl::open_socket(protocol, false, 0)?;
+        rtnl::set_recv_timeout(fd.as_fd(), Duration::from_secs(2))?;
         Ok(Self { fd, seq: 0 })
     }
 

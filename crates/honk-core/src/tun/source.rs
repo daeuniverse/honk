@@ -14,7 +14,7 @@ use object::Object;
 use reader::Reader;
 pub(super) use reader::is_expired;
 use receipt::Receipt;
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsFd as _, RawFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,7 +71,7 @@ impl Source {
             .context("TUN source loader memory budget exhausted")?;
         let layout = kernel::KernelLayout::probe(budget)?;
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-        let netns_cookie = crate::netlink::namespace_cookie(socket.as_raw_fd())?;
+        let netns_cookie = honk_xsk::rtnl::netns_cookie(socket.as_fd())?;
         let owner_epoch = honk_datapath::ScopeId::allocate()
             .context("TUN source owner incarnation exhausted")?
             .as_u64();

@@ -322,8 +322,8 @@ impl AuxLinkWatch {
             None
         };
         let fd = route_socket(true)?;
-        join_route_group(fd.as_fd(), libc::RTNLGRP_TC)?;
-        join_route_group(fd.as_fd(), libc::RTNLGRP_NEXTHOP)?;
+        join_group(fd.as_fd(), libc::RTNLGRP_TC)?;
+        join_group(fd.as_fd(), libc::RTNLGRP_NEXTHOP)?;
         Ok(Self {
             netns_cookie: netns_cookie(fd.as_fd())?,
             fd,
@@ -1169,7 +1169,7 @@ struct Changes {
 impl Changes {
     fn inspect(
         &mut self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         name: InterfaceName,
         previous: Option<AuxLinkInfo>,
         inner: Option<(InterfaceName, u32, u32)>,
@@ -1180,24 +1180,13 @@ impl Changes {
             .map(|info| info.ifindex)
             .or(observed.selector.index);
         let waiting_for_default = previous.is_none() && observed.selector.default_refused;
-        while !bytes.is_empty() {
-            if bytes.len() < 16 {
-                return Err(malformed("short auxiliary notification"));
-            }
-            let length = u32_at(bytes, 0)? as usize;
-            if length < 16 || length > bytes.len() {
-                return Err(malformed("truncated auxiliary notification"));
-            }
-            let advance = (length + 3) & !3;
-            if advance > bytes.len() && length != bytes.len() {
-                return Err(malformed("short auxiliary notification alignment"));
-            }
-            let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
-            let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-            if flags & NLM_F_DUMP_INTR != 0 {
+        for message in messages(bytes, TailPolicy::AllowUnpaddedTail) {
+            let message = message?;
+            let kind = message.kind;
+            if message.flags & NLM_F_DUMP_INTR != 0 {
                 return Err(malformed("interrupted auxiliary notification"));
             }
-            let body = &bytes[16..length];
+            let body = message.body;
             let mut parsed = Snapshot {
                 tunnel_identity_target: observed.host.then_some(name),
                 ..Snapshot::default()
@@ -1316,7 +1305,6 @@ impl Changes {
                 | RTM_DELNEXTHOPBUCKET => {}
                 _ => return Err(malformed("unexpected auxiliary notification")),
             }
-            bytes = &bytes[advance.min(bytes.len())..];
         }
         Ok(())
     }

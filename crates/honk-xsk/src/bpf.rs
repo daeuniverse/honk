@@ -752,26 +752,19 @@ fn set_xdp(ifindex: u32, program: RawFd, expected: Option<RawFd>) -> io::Result<
 }
 
 #[cfg(test)]
-fn parse_setlink_ack(mut bytes: &[u8], sequence: u32) -> io::Result<Option<()>> {
+fn parse_setlink_ack(bytes: &[u8], sequence: u32) -> io::Result<Option<()>> {
     let mut outcome = None;
-    while !bytes.is_empty() {
-        if bytes.len() < 16 {
-            return Err(invalid_data("truncated netlink ACK header"));
-        }
-        let length = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as usize;
-        if length < 16 || length > bytes.len() {
-            return Err(invalid_data("invalid netlink ACK extent"));
-        }
-        let advance = aligned_extent(length, bytes.len())?;
-        if u32::from_ne_bytes(bytes[8..12].try_into().unwrap()) == sequence {
-            if u16::from_ne_bytes(bytes[6..8].try_into().unwrap()) & 0x10 != 0 {
+    for message in crate::rtnl::messages(bytes, crate::rtnl::TailPolicy::AllowUnpaddedTail) {
+        let message = message?;
+        if message.seq == sequence {
+            if message.flags & 0x10 != 0 {
                 return Err(invalid_data("interrupted netlink ACK"));
             }
-            if u16::from_ne_bytes(bytes[4..6].try_into().unwrap()) == 2 {
-                if length < 36 {
+            if message.kind == 2 {
+                if message.body.len() < 20 {
                     return Err(invalid_data("truncated netlink ACK request"));
                 }
-                let request = &bytes[20..36];
+                let request = &message.body[4..20];
                 if u32::from_ne_bytes(request[..4].try_into().unwrap()) < 32
                     || u16::from_ne_bytes(request[4..6].try_into().unwrap()) != 19
                     || u16::from_ne_bytes(request[6..8].try_into().unwrap()) & 5 != 5
@@ -779,13 +772,12 @@ fn parse_setlink_ack(mut bytes: &[u8], sequence: u32) -> io::Result<Option<()>> 
                 {
                     return Err(invalid_data("netlink ACK request identity mismatch"));
                 }
-                let error = i32::from_ne_bytes(bytes[16..20].try_into().unwrap());
+                let error = i32::from_ne_bytes(message.body[..4].try_into().unwrap());
                 if error > 0 || error == i32::MIN || outcome.replace(error).is_some() {
                     return Err(invalid_data("invalid or duplicate netlink ACK outcome"));
                 }
             }
         }
-        bytes = &bytes[advance..];
     }
     match outcome {
         Some(0) => Ok(Some(())),
@@ -807,154 +799,48 @@ pub(crate) fn exchange_netlink_buffer<T>(
     buffer: &mut [u8],
     mut parse: impl FnMut(&[u8]) -> io::Result<Option<T>>,
 ) -> io::Result<T> {
-    // SAFETY: socket has no pointer arguments and returns a newly owned descriptor.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: raw is the newly created descriptor, transferred exactly once.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: an all-zero sockaddr_nl is valid before setting its family.
-    let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    // SAFETY: local points to a complete sockaddr_nl for the supplied length.
-    if unsafe {
-        libc::bind(
-            raw,
-            (&local as *const libc::sockaddr_nl).cast(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let kernel = local;
+    let fd = crate::rtnl::open_route_socket(true, 0)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        // SAFETY: request and kernel are live buffers matching their supplied lengths.
-        let sent = unsafe {
-            libc::sendto(
-                raw,
-                request.as_ptr().cast(),
-                request.len(),
-                libc::MSG_DONTWAIT,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent >= 0 {
-            if sent as usize != request.len() {
+        match crate::rtnl::send_kernel_nonblocking(fd.as_fd(), request) {
+            Ok(sent) if sent == request.len() => break,
+            Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "short route netlink send",
                 ));
             }
-            break;
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLOUT, deadline)?;
+            }
+            Err(error) => return Err(error),
         }
-        let error = io::Error::last_os_error();
-        if !matches!(
-            error.kind(),
-            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-        ) {
-            return Err(error);
-        }
-        wait_netlink(fd.as_fd(), libc::POLLOUT, deadline)?;
     }
     loop {
-        wait_netlink(fd.as_fd(), libc::POLLIN, deadline)?;
-        let mut source = local;
-        let mut source_len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-        // SAFETY: buffer/source are writable for the lengths supplied to recvfrom.
-        let received = unsafe {
-            libc::recvfrom(
-                raw,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                (&mut source as *mut libc::sockaddr_nl).cast(),
-                &mut source_len,
-            )
-        };
-        if received < 0 {
-            let error = io::Error::last_os_error();
-            if matches!(
-                error.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-            ) {
+        crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLIN, deadline)?;
+        let received = match crate::rtnl::recv_kernel_nonblocking(
+            fd.as_fd(),
+            buffer,
+            "invalid route netlink reply sender or extent",
+        ) {
+            Ok(received) => received,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
                 continue;
             }
-            return Err(error);
-        }
-        let received = received as usize;
-        if received == 0 || received > buffer.len() {
-            return Err(invalid_data("empty or truncated route netlink datagram"));
-        }
-        if source_len as usize != size_of::<libc::sockaddr_nl>()
-            || source.nl_family != libc::AF_NETLINK as libc::sa_family_t
-            || source.nl_pid != 0
-        {
-            return Err(invalid_data("route netlink reply is not from the kernel"));
-        }
+            Err(error) => return Err(error),
+        };
         if let Some(reply) = parse(&buffer[..received])? {
             return Ok(reply);
-        }
-    }
-}
-
-pub(crate) fn wait_netlink(
-    fd: BorrowedFd<'_>,
-    events: libc::c_short,
-    deadline: Instant,
-) -> io::Result<()> {
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() && events & libc::POLLIN == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "route netlink deadline expired",
-            ));
-        }
-        // RTM_SETLINK may execute synchronously inside sendto beyond the deadline.
-        // Its queued ACK still owns the outcome; poll it once without extending the wait.
-        let milliseconds = if remaining.is_zero() {
-            0
-        } else {
-            remaining
-                .as_millis()
-                .saturating_add(1)
-                .min(i32::MAX as u128) as i32
-        };
-        let mut pollfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events,
-            revents: 0,
-        };
-        // SAFETY: pollfd is a live single-element array for the duration of poll.
-        let result = unsafe { libc::poll(&mut pollfd, 1, milliseconds) };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        if pollfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(io::Error::other("RTM_GETLINK socket poll error"));
-        }
-        if result > 0 && pollfd.revents & events != 0 {
-            return Ok(());
-        }
-        if result == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "route netlink deadline expired",
-            ));
         }
     }
 }
@@ -963,47 +849,9 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-pub(crate) fn aligned_extent(length: usize, remaining: usize) -> io::Result<usize> {
-    let aligned = length
-        .checked_add(3)
-        .ok_or_else(|| invalid_data("netlink length overflow"))?
-        & !3;
-    if aligned > remaining && length != remaining {
-        return Err(invalid_data("truncated netlink alignment padding"));
-    }
-    Ok(aligned.min(remaining))
-}
-
-pub(crate) fn attributes<'a>(
-    bytes: &'a [u8],
-    mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    raw_attributes(bytes, |kind, value| visit(kind & 0x3fff, value))
-}
-
-pub(crate) fn raw_attributes<'a>(
-    mut bytes: &'a [u8],
-    mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(invalid_data("truncated netlink attribute header"));
-        }
-        let length = usize::from(u16::from_ne_bytes([bytes[0], bytes[1]]));
-        if length < 4 || length > bytes.len() {
-            return Err(invalid_data("invalid netlink attribute extent"));
-        }
-        let advance = aligned_extent(length, bytes.len())?;
-        let kind = u16::from_ne_bytes([bytes[2], bytes[3]]);
-        visit(kind, &bytes[4..length])?;
-        bytes = &bytes[advance..];
-    }
-    Ok(())
-}
-
 fn parse_xdp_attributes(bytes: &[u8]) -> io::Result<XdpState> {
     let mut state = XdpState::default();
-    attributes(bytes, |kind, value| {
+    crate::rtnl::attributes(bytes, |kind, value| {
         if kind == 2 {
             if value.len() != 1 {
                 return Err(invalid_data("invalid IFLA_XDP_ATTACHED extent"));
@@ -1029,31 +877,16 @@ fn parse_xdp_attributes(bytes: &[u8]) -> io::Result<XdpState> {
     Ok(state)
 }
 
-fn parse_link_messages(
-    mut bytes: &[u8],
-    sequence: u32,
-    ifindex: u32,
-) -> io::Result<Option<XdpState>> {
+fn parse_link_messages(bytes: &[u8], sequence: u32, ifindex: u32) -> io::Result<Option<XdpState>> {
     let mut found = None;
-    while !bytes.is_empty() {
-        if bytes.len() < 16 {
-            return Err(invalid_data("truncated netlink message header"));
-        }
-        let length = usize::try_from(u32::from_ne_bytes(bytes[..4].try_into().unwrap()))
-            .map_err(|_| invalid_data("netlink message length exceeds usize"))?;
-        if length < 16 || length > bytes.len() {
-            return Err(invalid_data("invalid netlink message extent"));
-        }
-        let advance = aligned_extent(length, bytes.len())?;
-        let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
-        let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-        let actual_sequence = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
-        if actual_sequence == sequence {
-            if flags & 0x10 != 0 {
+    for message in crate::rtnl::messages(bytes, crate::rtnl::TailPolicy::AllowUnpaddedTail) {
+        let message = message?;
+        if message.seq == sequence {
+            if message.flags & 0x10 != 0 {
                 return Err(invalid_data("interrupted RTM_GETLINK reply"));
             }
-            let body = &bytes[16..length];
-            match kind {
+            let body = message.body;
+            match message.kind {
                 2 => {
                     let error = i32::from_ne_bytes(
                         body.get(..4)
@@ -1086,7 +919,7 @@ fn parse_link_messages(
                     let actual_index = i32::from_ne_bytes(body[4..8].try_into().unwrap());
                     if actual_index == ifindex as i32 {
                         let mut state = XdpState::default();
-                        attributes(&body[16..], |kind, value| {
+                        crate::rtnl::attributes(&body[16..], |kind, value| {
                             if kind == 43 {
                                 state = parse_xdp_attributes(value)?;
                             }
@@ -1100,7 +933,6 @@ fn parse_link_messages(
                 _ => {}
             }
         }
-        bytes = &bytes[advance..];
     }
     Ok(found)
 }
@@ -1537,7 +1369,7 @@ mod tests {
             length as isize
         );
         let deadline = Instant::now() - Duration::from_secs(1);
-        wait_netlink(fd.as_fd(), libc::POLLIN, deadline).unwrap();
+        crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLIN, deadline).unwrap();
         let mut reply = [0u8; 512];
         // SAFETY: reply is writable for its whole extent; no sender address is requested.
         let received = unsafe {
@@ -1555,13 +1387,13 @@ mod tests {
             Some(libc::EINVAL | libc::EPERM)
         ));
         assert_eq!(
-            wait_netlink(fd.as_fd(), libc::POLLIN, deadline)
+            crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLIN, deadline)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut
         );
         assert_eq!(
-            wait_netlink(fd.as_fd(), libc::POLLOUT, deadline)
+            crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLOUT, deadline)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut

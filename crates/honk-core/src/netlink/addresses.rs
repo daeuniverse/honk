@@ -1,6 +1,7 @@
 //! Namespace-bound local addresses for the XDP Gateway. Join multicast groups before taking the baseline.
 use super::*;
 use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_xsk::rtnl;
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -35,38 +36,13 @@ impl AddressObserver {
     /// to any asynchronous executor. The socket itself retains that namespace binding.
     pub(crate) fn new(budget: &Arc<MemoryBudget>, namespace: u64) -> io::Result<Self> {
         let socket = NlSock::new()?;
-        let observed = namespace_cookie(socket.fd.as_raw_fd())?;
+        let observed = rtnl::netns_cookie(socket.fd.as_fd())?;
         if namespace == 0 || namespace != observed {
             return Err(invalid("address observer namespace identity mismatch"));
         }
-        let packet_info = 1u32;
-        // SAFETY: setsockopt reads one initialized u32 for this synchronous call.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.fd.as_raw_fd(),
-                libc::SOL_NETLINK,
-                libc::NETLINK_PKTINFO,
-                (&packet_info as *const u32).cast(),
-                size_of::<u32>() as libc::socklen_t,
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        rtnl::enable_pktinfo(socket.fd.as_fd())?;
         for group in ADDRESS_GROUPS {
-            // SAFETY: setsockopt reads one initialized u32 for this synchronous call.
-            let result = unsafe {
-                libc::setsockopt(
-                    socket.fd.as_raw_fd(),
-                    libc::SOL_NETLINK,
-                    libc::NETLINK_ADD_MEMBERSHIP,
-                    (&group as *const u32).cast(),
-                    size_of::<u32>() as libc::socklen_t,
-                )
-            };
-            if result < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            rtnl::join_group(socket.fd.as_fd(), group)?;
         }
         let bytes = MAX_MESSAGE + MAX_ADDRESSES * size_of::<IpAddr>() + size_of::<Self>();
         let charge = budget
@@ -84,10 +60,9 @@ impl AddressObserver {
     pub(crate) fn state(&self) -> AddressState {
         self.state
     }
-    fn invalidate(&mut self) -> io::Result<()> {
-        self.state = AddressState::Synchronizing;
-        self.generation = self
-            .generation
+    fn invalidate_state(state: &mut AddressState, generation: &mut u64) -> io::Result<()> {
+        *state = AddressState::Synchronizing;
+        *generation = generation
             .checked_add(1)
             .ok_or_else(|| invalid("address observer generation exhausted"))?;
         Ok(())
@@ -127,14 +102,13 @@ impl AddressObserver {
     }
 
     fn drain_datagram(&mut self, n: usize, group: u32) -> io::Result<()> {
-        let mut at = 0;
-        while at < n {
-            let (length, kind, flags, _) = header(&self.receive[at..n])?;
-            if flags & NLM_F_DUMP_INTR != 0 || !multicast_notification(group, kind)? {
+        for message in rtnl::messages(&self.receive[..n], rtnl::TailPolicy::StrictPadding) {
+            let message = message?;
+            if message.flags & NLM_F_DUMP_INTR != 0 || !multicast_notification(group, message.kind)?
+            {
                 return Err(invalid("unexpected or late address observer reply"));
             }
-            self.invalidate()?;
-            at += align(length);
+            Self::invalidate_state(&mut self.state, &mut self.generation)?;
         }
         Ok(())
     }
@@ -267,38 +241,42 @@ impl AddressObserver {
         group: u32,
         exchange: &mut Exchange<'_>,
     ) -> io::Result<()> {
-        let (_, kind, _, sequence) = header(exchange.request)?;
-        let mut at = 0;
-        while at < n {
+        let request = rtnl::messages(exchange.request, rtnl::TailPolicy::StrictPadding)
+            .next()
+            .ok_or_else(|| invalid("short netlink header"))??;
+        let (kind, sequence) = (request.kind, request.seq);
+        for message in rtnl::messages(&self.receive[..n], rtnl::TailPolicy::StrictPadding) {
             exchange.messages += 1;
             if exchange.messages > MAX_DUMP_MESSAGES {
                 return Err(invalid("address observer dump limit exceeded"));
             }
-            let (length, response, response_flags, response_sequence) =
-                header(&self.receive[at..n])?;
-            if multicast_notification(group, response)? {
-                self.invalidate()?;
-                if response_flags & NLM_F_DUMP_INTR != 0 {
+            let message = message?;
+            if multicast_notification(group, message.kind)? {
+                Self::invalidate_state(&mut self.state, &mut self.generation)?;
+                if message.flags & NLM_F_DUMP_INTR != 0 {
                     return Err(invalid("interrupted address observer notification"));
                 }
-            } else if response_sequence != sequence || exchange.complete {
+            } else if message.seq != sequence || exchange.complete {
                 return Err(invalid("late or mismatched address observer reply"));
             } else {
-                if response_flags & NLM_F_DUMP_INTR != 0 {
+                if message.flags & NLM_F_DUMP_INTR != 0 {
                     exchange.interrupted = true;
                 }
-                let payload = &self.receive[at + 16..at + length];
-                match response {
+                match message.kind {
                     2 | 3 => {
-                        let error =
-                            completion_error(response, response_flags, payload, exchange.request)?;
+                        let error = completion_error(
+                            message.kind,
+                            message.flags,
+                            message.body,
+                            exchange.request,
+                        )?;
                         if error != 0 {
                             exchange.error = Some(io::Error::from_raw_os_error(error));
                         }
                         exchange.complete = true;
                     }
                     RTM_NEWADDR if kind == RTM_GETADDR => {
-                        if let Some(ip) = parse_address(payload)? {
+                        if let Some(ip) = parse_address(message.body)? {
                             if self.addresses.len() == MAX_ADDRESSES {
                                 return Err(invalid("address dump bound exceeded"));
                             }
@@ -308,7 +286,6 @@ impl AddressObserver {
                     _ => return Err(invalid("unexpected address dump reply")),
                 }
             }
-            at += align(length);
         }
         Ok(())
     }
@@ -492,37 +469,13 @@ fn ip_address(family: u8, bytes: &[u8]) -> io::Result<IpAddr> {
     }
 }
 
-fn header(bytes: &[u8]) -> io::Result<(usize, u16, u16, u32)> {
-    if bytes.len() < 16 {
-        return Err(invalid("short netlink header"));
-    }
-    let length = u32_attr(&bytes[..4])? as usize;
-    if length < 16 || length > bytes.len() || align(length) > bytes.len() {
-        return Err(invalid("truncated netlink message"));
-    }
-    Ok((
-        length,
-        u16::from_ne_bytes(bytes[4..6].try_into().unwrap()),
-        u16::from_ne_bytes(bytes[6..8].try_into().unwrap()),
-        u32_attr(&bytes[8..12])?,
-    ))
-}
-
 fn attributes<'a>(
-    mut bytes: &'a [u8],
+    bytes: &'a [u8],
     mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(invalid("short route attribute"));
-        }
-        let length = u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as usize;
-        let kind = u16::from_ne_bytes(bytes[2..4].try_into().unwrap()) & 0x3fff;
-        if length < 4 || length > bytes.len() || align(length) > bytes.len() {
-            return Err(invalid("truncated route attribute"));
-        }
-        visit(kind, &bytes[4..length])?;
-        bytes = &bytes[align(length)..];
+    for attr in rtnl::attrs(bytes, rtnl::TailPolicy::StrictPadding) {
+        let attr = attr?;
+        visit(attr.kind(), attr.value)?;
     }
     Ok(())
 }
@@ -563,7 +516,7 @@ mod tests {
     use super::*;
     fn observer() -> AddressObserver {
         let socket = NlSock::new().unwrap();
-        let ns = namespace_cookie(socket.fd.as_raw_fd()).unwrap();
+        let ns = rtnl::netns_cookie(socket.fd.as_fd()).unwrap();
         AddressObserver::new(&MemoryBudget::new(4 << 20), ns).unwrap()
     }
     fn address(last: u8) -> Vec<u8> {
@@ -781,7 +734,14 @@ mod tests {
         for _ in 0..64 {
             let (length, group) = fib.receive_datagram(false).unwrap().unwrap();
             if group == 0 {
-                assert_eq!(header(&fib.receive[..length]).unwrap().3, 41);
+                assert_eq!(
+                    rtnl::messages(&fib.receive[..length], rtnl::TailPolicy::StrictPadding)
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .seq,
+                    41
+                );
                 return;
             }
             fib.drain_datagram(length, group).unwrap();

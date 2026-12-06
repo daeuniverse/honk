@@ -405,7 +405,7 @@ pub(super) async fn prepare(
             crate::control::probe_socket_marks(config.global.effective_so_mark())?
         } else {
             let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
-            crate::netlink::namespace_cookie(socket.as_raw_fd())?
+            honk_xsk::rtnl::netns_cookie(socket.as_fd())?
         };
         let mut links = AddressObserver::new(&budget, namespace)?;
         links.synchronize()?;
@@ -648,7 +648,7 @@ pub(super) async fn prepare(
         ensure!(
             ports
                 .iter()
-                .all(|port| crate::netlink::namespace_cookie(port.as_raw_fd())
+                .all(|port| honk_xsk::rtnl::netns_cookie(port.as_fd())
                     .is_ok_and(|observed| observed == namespace)),
             "queue capture namespace changed"
         );

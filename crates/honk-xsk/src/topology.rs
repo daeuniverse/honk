@@ -6,13 +6,16 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use honk_netstack::{MemoryBudget, MemoryReservation};
 
-use crate::bpf::{attributes, raw_attributes, wait_netlink};
+use crate::rtnl::{
+    TailPolicy, attributes, join_group, messages, netns_cookie, open_route_socket, raw_attributes,
+    recv_kernel_nonblocking, send_kernel_nonblocking, wait_netlink,
+};
 
 mod auxiliary;
 pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostFraming, HostLinkChange};
@@ -625,23 +628,17 @@ impl CaptureWatch {
 
     fn datagram(
         &self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         mut program: impl FnMut(u32) -> io::Result<crate::XdpState>,
     ) -> io::Result<bool> {
         let mut dirty = false;
         let bond_kind = interface_name(b"bond")?;
-        while !bytes.is_empty() {
-            if bytes.len() < 16 {
-                return Err(malformed("short capture notification"));
-            }
-            let length = u32_at(bytes, 0)? as usize;
-            if length < 16 || length > bytes.len() || ((length + 3) & !3) > bytes.len() {
-                return Err(malformed("truncated capture notification"));
-            }
-            if u16::from_ne_bytes([bytes[6], bytes[7]]) & NLM_F_DUMP_INTR != 0 {
+        for message in messages(bytes, TailPolicy::StrictPadding) {
+            let message = message?;
+            if message.flags & NLM_F_DUMP_INTR != 0 {
                 return Err(malformed("interrupted capture notification"));
             }
-            let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
+            let kind = message.kind;
             let normalized = match kind {
                 16 | 17 => 16,
                 20 | 21 => 20,
@@ -651,12 +648,12 @@ impl CaptureWatch {
             };
             let mut parsed = Snapshot::default();
             if matches!(normalized, 24 | 32) {
-                if length < 28 {
+                if message.body.len() < 12 {
                     return Err(malformed("short route or rule notification"));
                 }
-                attributes(&bytes[28..length], |_, _| Ok(()))?;
+                attributes(&message.body[12..], |_, _| Ok(()))?;
             } else {
-                parsed.push(normalized, &bytes[16..length])?;
+                parsed.push(normalized, message.body)?;
             }
             if normalized == 20 {
                 dirty = true;
@@ -689,7 +686,6 @@ impl CaptureWatch {
                     return Err(unsupported("captured link identity changed"));
                 }
             }
-            bytes = &bytes[(length + 3) & !3..];
         }
         Ok(dirty)
     }
@@ -938,23 +934,15 @@ impl Topology {
     }
 }
 
-fn tun_notifications(mut bytes: &[u8], spec: &TunSpec<'_>, ifindex: u32) -> io::Result<bool> {
+fn tun_notifications(bytes: &[u8], spec: &TunSpec<'_>, ifindex: u32) -> io::Result<bool> {
     let mut owned_changed = false;
-    while !bytes.is_empty() {
-        if bytes.len() < 16 {
-            return Err(malformed("short topology notification"));
-        }
-        let length = u32_at(bytes, 0)? as usize;
-        if length < 16 || length > bytes.len() || ((length + 3) & !3) > bytes.len() {
-            return Err(malformed("invalid topology notification length"));
-        }
-        let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
-        let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-        if flags & NLM_F_DUMP_INTR != 0 {
+    for message in messages(bytes, TailPolicy::StrictPadding) {
+        let message = message?;
+        if message.flags & NLM_F_DUMP_INTR != 0 {
             return Err(malformed("interrupted topology notification"));
         }
-        let body = &bytes[16..length];
-        let normalized = match kind {
+        let body = message.body;
+        let normalized = match message.kind {
             16 | 17 => 16,
             20 | 21 => 20,
             24 | 25 => 24,
@@ -976,7 +964,6 @@ fn tun_notifications(mut bytes: &[u8], spec: &TunSpec<'_>, ifindex: u32) -> io::
                 rule.table == spec.table
                     || (spec.rule_priority..=spec.rule_priority + 4).contains(&rule.priority)
             });
-        bytes = &bytes[(length + 3) & !3..];
     }
     Ok(owned_changed)
 }
@@ -1101,82 +1088,17 @@ fn unique_attribute(seen: &mut u64, kind: u16) -> io::Result<()> {
 }
 
 fn route_socket(watch: bool) -> io::Result<OwnedFd> {
-    // SAFETY: socket takes scalar arguments and returns a new owned descriptor.
-    let raw = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            libc::NETLINK_ROUTE,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful socket returned this unique descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: zero is valid initialization for sockaddr_nl.
-    let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     // Subscribe before dumping, including both rule families.
-    address.nl_groups = if watch {
+    let groups = if watch {
         1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400
     } else {
         0
     };
-    // SAFETY: address is complete and alive during bind.
-    if unsafe {
-        libc::bind(
-            raw,
-            (&address as *const libc::sockaddr_nl).cast(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let fd = open_route_socket(true, groups)?;
     if watch {
-        join_route_group(fd.as_fd(), libc::RTNLGRP_IPV6_RULE)?;
+        join_group(fd.as_fd(), libc::RTNLGRP_IPV6_RULE)?;
     }
     Ok(fd)
-}
-
-fn join_route_group(fd: BorrowedFd<'_>, group: libc::c_uint) -> io::Result<()> {
-    // SAFETY: the supplied option points to a live group number.
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_NETLINK,
-            libc::NETLINK_ADD_MEMBERSHIP,
-            (&group as *const libc::c_uint).cast(),
-            size_of::<libc::c_uint>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn netns_cookie(fd: BorrowedFd<'_>) -> io::Result<u64> {
-    let mut value = 0u64;
-    let mut length = size_of::<u64>() as libc::socklen_t;
-    // SAFETY: value is writable and length names its exact extent.
-    if unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NETNS_COOKIE,
-            (&mut value as *mut u64).cast(),
-            &mut length,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != size_of::<u64>() || value == 0 {
-        return Err(malformed("invalid topology RTNL namespace cookie"));
-    }
-    Ok(value)
 }
 
 fn receive_netlink(
@@ -1184,31 +1106,7 @@ fn receive_netlink(
     buffer: &mut [u8],
     invalid_sender: &'static str,
 ) -> io::Result<usize> {
-    // SAFETY: recvfrom writes only the provided buffer and sockaddr extent.
-    let mut source: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    let mut length = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-    let n = unsafe {
-        libc::recvfrom(
-            fd.as_raw_fd(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-            (&mut source as *mut libc::sockaddr_nl).cast(),
-            &mut length,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if n == 0
-        || n as usize > buffer.len()
-        || length as usize != size_of::<libc::sockaddr_nl>()
-        || source.nl_family != libc::AF_NETLINK as libc::sa_family_t
-        || source.nl_pid != 0
-    {
-        return Err(malformed(invalid_sender));
-    }
-    Ok(n as usize)
+    recv_kernel_nonblocking(fd, buffer, invalid_sender)
 }
 
 struct TopologyDump<'a> {
@@ -1358,36 +1256,21 @@ fn dump_request(
     request[6..8].copy_from_slice(&0x301u16.to_ne_bytes());
     request[8..12].copy_from_slice(&sequence.to_ne_bytes());
     request[16..length].copy_from_slice(request_body);
-    // SAFETY: zero is valid initialization for sockaddr_nl.
-    let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
     loop {
         check_dump_deadline(deadline)?;
-        // SAFETY: request and kernel match their supplied lengths.
-        let n = unsafe {
-            libc::sendto(
-                fd.as_raw_fd(),
-                request.as_ptr().cast(),
-                length,
-                libc::MSG_DONTWAIT,
-                (&kernel as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if n >= 0 {
-            if n as usize != length {
-                return Err(malformed("short topology dump request"));
+        match send_kernel_nonblocking(fd, &request[..length]) {
+            Ok(n) if n == length => break,
+            Ok(_) => return Err(malformed("short topology dump request")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                wait_netlink(fd, libc::POLLOUT, deadline)?;
             }
-            break;
+            Err(error) => return Err(error),
         }
-        let error = io::Error::last_os_error();
-        if !matches!(
-            error.kind(),
-            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-        ) {
-            return Err(error);
-        }
-        wait_netlink(fd, libc::POLLOUT, deadline)?;
     }
     loop {
         check_dump_deadline(deadline)?;
@@ -1412,32 +1295,20 @@ fn dump_request(
 }
 
 fn dump_datagram(
-    mut bytes: &[u8],
+    bytes: &[u8],
     sequence: u32,
     kind: u16,
     mut receive: impl FnMut(u16, &[u8]) -> io::Result<()>,
 ) -> io::Result<bool> {
     let mut done = false;
-    while !bytes.is_empty() {
-        if bytes.len() < 16 {
-            return Err(malformed("short topology message"));
-        }
-        let length = u32_at(bytes, 0)? as usize;
-        if length < 16 || length > bytes.len() {
-            return Err(malformed("invalid topology message length"));
-        }
-        let advance = (length + 3) & !3;
-        if advance > bytes.len() && length != bytes.len() {
-            return Err(malformed("short topology alignment"));
-        }
-        let message = u16::from_ne_bytes([bytes[4], bytes[5]]);
-        let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-        if u32_at(bytes, 8)? != sequence {
+    for message in messages(bytes, TailPolicy::AllowUnpaddedTail) {
+        let message = message?;
+        if message.seq != sequence {
             return Err(unsupported(DUMP_INTERRUPTED));
         }
-        let interrupted = flags & NLM_F_DUMP_INTR != 0;
-        let body = &bytes[16..length];
-        match message {
+        let interrupted = message.flags & NLM_F_DUMP_INTR != 0;
+        let body = message.body;
+        match message.kind {
             2 => {
                 let errno = u32_at(body, 0)? as i32;
                 if errno != 0 {
@@ -1458,9 +1329,9 @@ fn dump_datagram(
                 done = true;
             }
             4 => return Err(malformed("topology netlink overrun")),
-            _ if !done && message == kind - 2 && flags & 2 != 0 => {
+            _ if !done && message.kind == kind - 2 && message.flags & 2 != 0 => {
                 if !interrupted {
-                    receive(message, body)?;
+                    receive(message.kind, body)?;
                 }
             }
             _ => return Err(malformed("unexpected topology dump message")),
@@ -1468,7 +1339,6 @@ fn dump_datagram(
         if interrupted {
             return Err(io::Error::new(io::ErrorKind::Interrupted, InterruptedDump));
         }
-        bytes = &bytes[advance.min(bytes.len())..];
     }
     Ok(done)
 }

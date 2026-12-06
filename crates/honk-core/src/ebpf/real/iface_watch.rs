@@ -10,9 +10,7 @@
 //! subscription the same loop runs on the ticker alone.
 
 use nix::errno::Errno;
-use nix::sys::socket::{
-    AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, socket,
-};
+use nix::sys::socket::{MsgFlags, recv};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,16 +150,7 @@ pub(super) fn subscribe(degradations: &crate::degradations::Degradations) -> Opt
 }
 
 fn subscribe_network_events() -> std::io::Result<OwnedFd> {
-    let fd = socket(
-        AddressFamily::Netlink,
-        SockType::Raw,
-        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-        Some(SockProtocol::NetlinkRoute),
-    )
-    .map_err(std::io::Error::from)?;
-    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, RTMGRP_NETWORK_MASK))
-        .map_err(std::io::Error::from)?;
-    Ok(fd)
+    honk_xsk::rtnl::open_route_socket(true, RTMGRP_NETWORK_MASK)
 }
 
 /// What one bounded drain of the subscription saw.

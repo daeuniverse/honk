@@ -9,6 +9,7 @@ mod bpf;
 mod capture;
 pub mod device;
 mod port;
+pub mod rtnl;
 pub mod topology;
 
 pub use bpf::gateway::{

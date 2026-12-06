@@ -26,17 +26,12 @@ fn invalid_data(message: &'static str) -> io::Error {
 /// Walk `len/type/payload` attributes. Any attribute that overruns the buffer is
 /// `InvalidData`; fewer than four trailing bytes are alignment padding.
 fn for_each_attr(
-    mut buf: &[u8],
+    buf: &[u8],
     mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    while buf.len() >= 4 {
-        let len = u16::from_ne_bytes([buf[0], buf[1]]) as usize;
-        let ty = u16::from_ne_bytes([buf[2], buf[3]]) & 0x3fff; // strip NLA_F_NESTED/NET_BYTEORDER
-        if len < 4 || len > buf.len() {
-            return Err(invalid_data("truncated netlink attribute"));
-        }
-        visit(ty, &buf[4..len])?;
-        buf = &buf[align(len).min(buf.len())..];
+    for attr in rtnl::attrs(buf, TailPolicy::AllowShortTail) {
+        let attr = attr?;
+        visit(attr.kind(), attr.value)?;
     }
     Ok(())
 }
@@ -105,39 +100,32 @@ fn parse_link(msg: &[u8]) -> io::Result<LinkSnapshot> {
 /// Returns `true` once NLMSG_DONE is seen. Datagrams of an older request
 /// (different seq) are ignored.
 fn parse_link_datagram(buf: &[u8], seq: u32, links: &mut Vec<LinkSnapshot>) -> io::Result<bool> {
-    let mut off = 0usize;
-    while off + 16 <= buf.len() {
-        let hlen = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-        if hlen < 16 || off + hlen > buf.len() {
-            return Err(invalid_data("malformed netlink message header"));
-        }
-        let htype = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-        let hflags = u16::from_ne_bytes(buf[off + 6..off + 8].try_into().unwrap());
-        let hseq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
-        if hseq != seq {
+    for message in rtnl::messages(buf, TailPolicy::AllowShortTail) {
+        let message = message?;
+        if message.seq != seq {
             break;
         }
         // The dump raced an interface-table change; its contents are not a
         // consistent snapshot.
-        if hflags & NLM_F_DUMP_INTR != 0 {
+        if message.flags & NLM_F_DUMP_INTR != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "link dump interrupted by table change",
             ));
         }
-        match htype {
+        match message.kind {
             NLMSG_DONE => return Ok(true),
             NLMSG_ERROR => {
-                if hlen < 20 {
-                    return Err(invalid_data("short NLMSG_ERROR"));
-                }
-                let err = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap());
+                let error = message
+                    .body
+                    .get(..4)
+                    .ok_or_else(|| invalid_data("short NLMSG_ERROR"))?;
+                let err = i32::from_ne_bytes(error.try_into().unwrap());
                 return Err(io::Error::from_raw_os_error(-err));
             }
-            RTM_NEWLINK => links.push(parse_link(&buf[off + 16..off + hlen])?),
+            RTM_NEWLINK => links.push(parse_link(message.body)?),
             _ => {}
         }
-        off += align(hlen);
     }
     Ok(false)
 }
