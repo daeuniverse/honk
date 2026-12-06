@@ -622,13 +622,8 @@ impl BoringQuicClientConfig {
     }
 }
 
-/// Apply SNI and certificate-name verification for `server_name`.
-///
-/// SNI is only defined for DNS names (RFC 6066); an IP-literal server name
-/// must not be sent as SNI, and its certificate is verified against
-/// iPAddress SANs rather than dNSName SANs. This mirrors boring's own
-/// `setup_verify_hostname`, which this hand-rolled QUIC session setup
-/// otherwise bypasses.
+/// Mirror boring's `into_ssl`/`setup_verify_hostname`: omit SNI for IP
+/// literals (RFC 6066) and verify against iPAddress vs dNSName SANs.
 fn apply_server_name(ssl: &mut SslRef, server_name: &str) -> Result<(), ConnectError> {
     let invalid = |_| ConnectError::InvalidServerName(server_name.into());
     match server_name.parse::<std::net::IpAddr>() {
