@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, Write},
     sync::{Arc, Weak},
     time::{Duration, SystemTime},
 };
@@ -308,19 +307,6 @@ fn unavailable(id: &RequestId) -> ApiError {
     .with_retry_after(1)
 }
 
-struct BoundedJson(Vec<u8>, usize);
-impl Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) > self.1 {
-            return Err(io::Error::other("DNS response budget exceeded"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 fn bounded_response(
     state: &NativeState,
     value: &impl Serialize,
@@ -337,11 +323,10 @@ fn json_response(
 ) -> Result<Response, ApiError> {
     let mut value = serde_json::to_value(value).map_err(|_| unavailable(id))?;
     secrets.mask_value(&mut value);
-    let mut writer = BoundedJson(Vec::new(), cap);
-    serde_json::to_writer(&mut writer, &value).map_err(|_| unavailable(id))?;
+    let bytes = super::body::serialize_bounded(&value, cap).map_err(|_| unavailable(id))?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
-        Body::from(writer.0),
+        Body::from(bytes),
     )
         .into_response())
 }

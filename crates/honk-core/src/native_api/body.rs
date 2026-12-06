@@ -4,9 +4,11 @@
 //! the HTTP boundary. Submitted values and unknown keys are never echoed: body
 //! types are closed structs, so every key left in a field path is a schema name.
 
+use std::io;
+
 use axum::body::Body;
 use bytes::Bytes;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, error::Category, json};
 use serde_path_to_error::{Path, Segment};
 
@@ -84,6 +86,72 @@ where
 /// Details for a body over its size limit.
 pub(super) fn too_large() -> Value {
     json!({"field":"body","kind":"too_large"})
+}
+
+/// Capped JSON buffer whose allocation never grows past `limit`.
+struct BoundedJson {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedJson {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl io::Write for BoundedJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other("json output budget exceeded"));
+        }
+        let required = self.bytes.len() + bytes.len();
+        if required > self.bytes.capacity() {
+            let capacity = required
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `value` as compact JSON, failing if the output exceeds `limit` bytes.
+pub(super) fn serialize_bounded<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut writer = BoundedJson::new(limit);
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.bytes)
+}
+
+/// Counts the compact JSON byte length of `value` with saturation and no output buffer.
+pub(super) fn json_size<T: Serialize + ?Sized>(value: &T) -> Result<usize, serde_json::Error> {
+    struct Counter(usize);
+
+    impl io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 fn invalid_json() -> Value {
@@ -313,5 +381,22 @@ mod tests {
     #[test]
     fn too_large_names_the_body() {
         assert_eq!(too_large(), json!({"field":"body","kind":"too_large"}));
+    }
+
+    #[test]
+    fn serialize_bounded_enforces_exact_limit_and_caps_capacity() {
+        let value = json!({"k": "1234567890"});
+        let expected = serde_json::to_vec(&value).unwrap();
+        let exact = serialize_bounded(&value, expected.len()).unwrap();
+        assert_eq!(exact, expected);
+        assert!(exact.capacity() <= expected.len());
+        assert!(serialize_bounded(&value, expected.len() - 1).is_err());
+    }
+
+    #[test]
+    fn json_size_matches_serialized_byte_length() {
+        let value = json!({"items": [1, 2, "abc"]});
+        let expected = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(json_size(&value).unwrap(), expected);
     }
 }

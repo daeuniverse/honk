@@ -9,12 +9,14 @@ use honk_config::assets::GeodataDefaults;
 use honk_config::cron::Cron;
 use honk_config::experimental::{MAX_GEODATA_URL_BYTES, NativeApiConfig, parse_geodata_url};
 use parking_lot::Mutex;
-use rusqlite::{OptionalExtension as _, TransactionBehavior};
+#[cfg(test)]
+use rusqlite::OptionalExtension as _;
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::native_api::ApiError;
-use crate::state::StateDb;
+use crate::state::{SingletonTable, StateDb, delete_singleton, load_singleton, save_singleton};
 
 pub(crate) const KINDS: [&str; 2] = ["geosite", "geoip"];
 pub(super) const MAX_URLS: usize = 4;
@@ -485,14 +487,7 @@ fn unix_secs(time: SystemTime) -> Option<u64> {
 /// The stored status, or an empty one when the row is missing; a row that
 /// cannot be read is ignored the same way, with a warning.
 fn read_status(db: &StateDb) -> Status {
-    let record = db
-        .strict()
-        .query_row(
-            "SELECT record FROM geodata_status WHERE id = 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional();
+    let record = load_singleton(&db.strict(), SingletonTable::GeodataStatus);
     let stored = match record {
         Ok(None) => return Status::default(),
         Ok(Some(record)) => serde_json::from_str::<StoredStatus>(&record).ok(),
@@ -531,14 +526,7 @@ impl Sources {
         settings: &NativeApiConfig,
         file: &GeodataDefaults,
     ) -> Result<Self, Error> {
-        let record: Option<String> = db
-            .strict()
-            .query_row(
-                "SELECT record FROM geodata_settings WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let record = load_singleton(&db.strict(), SingletonTable::GeodataSettings)?;
         let stored = record.map_or_else(Stored::default, |record| {
             serde_json::from_str::<Stored>(&record)
                 .ok()
@@ -710,14 +698,10 @@ impl Sources {
         let mut connection = self.db.strict();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if *stored == Stored::default() {
-            transaction.execute("DELETE FROM geodata_settings", [])?;
+            delete_singleton(&transaction, SingletonTable::GeodataSettings)?;
         } else {
             let record = serde_json::to_string(stored).expect("stored settings serialize");
-            transaction.execute(
-                "INSERT INTO geodata_settings (id, record) VALUES (1, ?1)
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-                [&record],
-            )?;
+            save_singleton(&transaction, SingletonTable::GeodataSettings, &record)?;
         }
         transaction.commit()
     }
@@ -795,12 +779,7 @@ impl Sources {
 
     fn write_status(&self, status: &StoredStatus) -> rusqlite::Result<()> {
         let record = serde_json::to_string(status).expect("stored status serializes");
-        self.db.strict().execute(
-            "INSERT INTO geodata_status (id, record) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-            [&record],
-        )?;
-        Ok(())
+        save_singleton(&self.db.strict(), SingletonTable::GeodataStatus, &record)
     }
 
     /// Moves a due check an hour on while an update that will record its

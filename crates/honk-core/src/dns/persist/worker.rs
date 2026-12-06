@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 #[cfg(any(feature = "native-api", test))]
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -81,21 +83,19 @@ struct Pending {
     bytes: Vec<u8>,
 }
 
-pub(super) fn run(db: Arc<CacheDb>, receiver: mpsc::Receiver<Command>, counters: Arc<CounterSet>) {
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::error!(%error, "DNS persistence worker runtime failed");
-            return;
-        }
-    };
-    runtime.block_on(run_loop(db, receiver, counters));
+struct ThreadWaker(std::thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
 }
 
-async fn run_loop(
+pub(super) fn run(
     db: Arc<CacheDb>,
     mut receiver: mpsc::Receiver<Command>,
     counters: Arc<CounterSet>,
@@ -103,58 +103,87 @@ async fn run_loop(
     let mut active_epoch = 0u64;
     let mut cleared_epoch = 0u64;
     let mut pending = HashMap::<String, Pending>::new();
-    let mut interval = tokio::time::interval(FLUSH_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    // First tick fires immediately (matching `tokio::time::interval`), and due ticks
+    // always run ahead of queued commands so continuous traffic cannot starve flushes.
+    let mut next_tick = Instant::now();
     loop {
-        tokio::select! {
-            biased;
-            _ = interval.tick() => {
-                let _ = write_active(&db, &mut pending, active_epoch, &counters);
-            }
-            command = receiver.recv() => {
-                let Some(command) = command else {
-                    let _ = write_newest(&db, &mut pending, &mut active_epoch, &counters);
+        if Instant::now() >= next_tick {
+            let _ = write_active(&db, &mut pending, active_epoch, &counters);
+            next_tick = Instant::now() + FLUSH_INTERVAL;
+            continue;
+        }
+        match receiver.poll_recv(&mut cx) {
+            Poll::Ready(Some(command)) => {
+                if handle_command(
+                    command,
+                    &db,
+                    &mut pending,
+                    &mut active_epoch,
+                    &mut cleared_epoch,
+                    &counters,
+                )
+                .is_break()
+                {
                     return;
-                };
-                counters.queued.fetch_sub(1, Ordering::Relaxed);
-                match command {
-                    Command::Put(value) => receive_put(
-                        value,
-                        active_epoch,
-                        &mut pending,
-                        &counters,
-                    ),
-                    Command::Flush { epoch, ack } => {
-                        let result = flush(
-                            &db,
-                            &mut pending,
-                            &mut active_epoch,
-                            &mut cleared_epoch,
-                            epoch,
-                            &counters,
-                        );
-                        let _ = ack.send(result);
-                    }
-                    #[cfg(any(feature = "native-api", test))]
-                    Command::Invalidate { epoch, selection, ack } => {
-                        let result = invalidate(&db, &mut pending, &mut active_epoch,
-                            epoch, selection, &counters);
-                        let _ = ack.send(result);
-                    }
-                    Command::Restore { cache, publication_epoch, policy, ack } => {
-                        let restored = restore::restore(&db, &cache, publication_epoch, policy.as_ref(), &counters);
-                        let _ = ack.send(restored);
-                    }
-                    Command::Shutdown { ack } => {
-                        let result =
-                            write_newest(&db, &mut pending, &mut active_epoch, &counters);
-                        let _ = ack.send(result);
-                        return;
-                    }
+                }
+            }
+            Poll::Ready(None) => {
+                let _ = write_newest(&db, &mut pending, &mut active_epoch, &counters);
+                return;
+            }
+            Poll::Pending => {
+                let remaining = next_tick.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::park_timeout(remaining);
                 }
             }
         }
     }
+}
+
+fn handle_command(
+    command: Command,
+    db: &CacheDb,
+    pending: &mut HashMap<String, Pending>,
+    active_epoch: &mut u64,
+    cleared_epoch: &mut u64,
+    counters: &CounterSet,
+) -> ControlFlow<()> {
+    counters.queued.fetch_sub(1, Ordering::Relaxed);
+    match command {
+        Command::Put(value) => receive_put(value, *active_epoch, pending, counters),
+        Command::Flush { epoch, ack } => {
+            let result = flush(db, pending, active_epoch, cleared_epoch, epoch, counters);
+            let _ = ack.send(result);
+        }
+        #[cfg(any(feature = "native-api", test))]
+        Command::Invalidate {
+            epoch,
+            selection,
+            ack,
+        } => {
+            let result = invalidate(db, pending, active_epoch, epoch, selection, counters);
+            let _ = ack.send(result);
+        }
+        Command::Restore {
+            cache,
+            publication_epoch,
+            policy,
+            ack,
+        } => {
+            let restored =
+                restore::restore(db, &cache, publication_epoch, policy.as_ref(), counters);
+            let _ = ack.send(restored);
+        }
+        Command::Shutdown { ack } => {
+            let result = write_newest(db, pending, active_epoch, counters);
+            let _ = ack.send(result);
+            return ControlFlow::Break(());
+        }
+    }
+    ControlFlow::Continue(())
 }
 
 fn receive_put(

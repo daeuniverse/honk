@@ -1,9 +1,10 @@
 use std::sync::{Arc, atomic::AtomicBool};
 
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
-use crate::state::StateDb;
+#[cfg(feature = "native-api")]
+use crate::state::save_singleton;
+use crate::state::{SingletonTable, StateDb, load_singleton};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -16,14 +17,8 @@ impl SubscriptionSettings {
         let enabled = match db {
             Some(db) => {
                 tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-                    let record: Option<String> = db
-                        .strict()
-                        .query_row(
-                            "SELECT record FROM subscription_settings WHERE id = 1",
-                            [],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
+                    let record =
+                        load_singleton(&db.strict(), SingletonTable::SubscriptionSettings)?;
                     Ok(record
                         .as_deref()
                         .map(serde_json::from_str::<Self>)
@@ -40,10 +35,6 @@ impl SubscriptionSettings {
     #[cfg(feature = "native-api")]
     pub(crate) fn store(self, db: &StateDb) -> rusqlite::Result<()> {
         let record = serde_json::to_string(&self).expect("boolean settings serialize");
-        db.strict().execute(
-            "INSERT INTO subscription_settings (id, record) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-            [record],
-        )?;
-        Ok(())
+        save_singleton(&db.strict(), SingletonTable::SubscriptionSettings, &record)
     }
 }

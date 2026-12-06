@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    io::{self, Write},
     ops::Range,
     sync::Arc,
     time::SystemTime,
@@ -79,32 +78,6 @@ impl Snapshot for NodeSnapshot {
             Body::from(body),
         )
             .into_response()
-    }
-}
-
-struct BoundedJson {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(io::Error::other("snapshot capacity"));
-        }
-        let required = self.bytes.len() + bytes.len();
-        if required > self.bytes.capacity() {
-            let capacity = required
-                .max(self.bytes.capacity().saturating_mul(2))
-                .min(self.limit);
-            self.bytes.reserve_exact(capacity - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -327,14 +300,11 @@ fn node_snapshot(
         group_ids.sort_unstable();
         group_ids.dedup();
         let value = node_row(node, config, alive, group_ids, secrets);
-        let mut writer = BoundedJson {
-            bytes: Vec::new(),
-            limit: MAX_SNAPSHOT_BYTES - snapshot.bytes,
-        };
-        serde_json::to_writer(&mut writer, &value).map_err(|_| snapshot_unavailable(id))?;
-        snapshot.bytes += writer.bytes.len();
+        let bytes = super::body::serialize_bounded(&value, MAX_SNAPSHOT_BYTES - snapshot.bytes)
+            .map_err(|_| snapshot_unavailable(id))?;
+        snapshot.bytes += bytes.len();
         snapshot.nodes.push(
-            String::from_utf8(writer.bytes)
+            String::from_utf8(bytes)
                 .expect("JSON is UTF-8")
                 .into_boxed_str(),
         );

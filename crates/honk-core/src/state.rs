@@ -301,6 +301,86 @@ impl StateDb {
     }
 }
 
+/// Closed set of single-row (`id = 1, record TEXT`) strict state tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SingletonTable {
+    #[cfg(feature = "native-api")]
+    GeodataSettings,
+    #[cfg(feature = "native-api")]
+    GeodataStatus,
+    SubscriptionSettings,
+}
+
+impl SingletonTable {
+    const fn select_sql(self) -> &'static str {
+        match self {
+            #[cfg(feature = "native-api")]
+            Self::GeodataSettings => "SELECT record FROM geodata_settings WHERE id = 1",
+            #[cfg(feature = "native-api")]
+            Self::GeodataStatus => "SELECT record FROM geodata_status WHERE id = 1",
+            Self::SubscriptionSettings => "SELECT record FROM subscription_settings WHERE id = 1",
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    const fn upsert_sql(self) -> &'static str {
+        match self {
+            Self::GeodataSettings => {
+                "INSERT INTO geodata_settings (id, record) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
+            }
+            Self::GeodataStatus => {
+                "INSERT INTO geodata_status (id, record) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
+            }
+            Self::SubscriptionSettings => {
+                "INSERT INTO subscription_settings (id, record) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET record = excluded.record"
+            }
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    const fn delete_sql(self) -> &'static str {
+        match self {
+            Self::GeodataSettings => "DELETE FROM geodata_settings WHERE id = 1",
+            Self::GeodataStatus => "DELETE FROM geodata_status WHERE id = 1",
+            Self::SubscriptionSettings => "DELETE FROM subscription_settings WHERE id = 1",
+        }
+    }
+}
+
+/// Reads the raw JSON text from a singleton table without masking SQL errors.
+pub(crate) fn load_singleton(
+    connection: &Connection,
+    table: SingletonTable,
+) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(table.select_sql(), [], |row| row.get(0))
+        .optional()
+}
+
+/// Upserts the single row (`id = 1`) of `table` on a caller-held connection or transaction.
+#[cfg(feature = "native-api")]
+pub(crate) fn save_singleton(
+    connection: &Connection,
+    table: SingletonTable,
+    record: &str,
+) -> rusqlite::Result<()> {
+    connection.execute(table.upsert_sql(), [record])?;
+    Ok(())
+}
+
+/// Deletes the single row (`id = 1`) of `table` on a caller-held connection or transaction.
+#[cfg(feature = "native-api")]
+pub(crate) fn delete_singleton(
+    connection: &Connection,
+    table: SingletonTable,
+) -> rusqlite::Result<()> {
+    connection.execute(table.delete_sql(), [])?;
+    Ok(())
+}
+
 /// Deletes the administrator record, for `honk-core admin reset`; `Ok(false)`
 /// when there was none. Refused while any process has the db open through
 /// `StateDb`, because each holds a shared lock on `state/`.

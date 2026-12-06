@@ -992,21 +992,7 @@ fn prune(connection: &Connection, active: i64) -> rusqlite::Result<()> {
 
 /// The length `insert` will store, without building the text.
 fn json_len(sources: &[StoredSource]) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    match serde_json::to_writer(&mut count, sources) {
-        Ok(()) => count.0,
-        Err(_) => usize::MAX,
-    }
+    crate::native_api::body::json_size(sources).unwrap_or(usize::MAX)
 }
 
 fn valid_name(name: &Path) -> Result<(), StoreError> {
