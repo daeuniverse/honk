@@ -565,7 +565,7 @@ impl ControlPlaneHandle {
         let staged_outbound;
         let (
             plan,
-            close_group_ids,
+            close_group_id,
             outbound_kind,
             selection_manager,
             runtime_generation,
@@ -578,18 +578,17 @@ impl ControlPlaneHandle {
                 current_config = self.config.read().await;
                 &*current_config
             };
+            let tracking = self.connection_tracker.is_enabled();
             #[cfg(feature = "native-api")]
-            let pinned_native = packet_routing.as_ref().map_or_else(
-                || {
-                    self.native.as_ref().map(|native| {
-                        (
-                            self.diagnostics.read().generation,
-                            native.catalog.snapshot(),
-                        )
-                    })
-                },
-                |snapshot| snapshot.native(),
-            );
+            let pinned_native =
+                if observation.is_recording() || mode_decision.group_id.is_some() || tracking {
+                    match &packet_routing {
+                        Some(snapshot) => snapshot.native(),
+                        None => self.native_catalog_generation(),
+                    }
+                } else {
+                    None
+                };
             #[cfg(feature = "native-api")]
             let mode_constraint = if let Some(expected) = &mode_decision.group_id {
                 if pinned_native
@@ -657,37 +656,19 @@ impl ControlPlaneHandle {
                 };
             #[cfg(feature = "native-api")]
             observation.selection_observed(plan.observation.as_ref(), plan.health_family);
-            let selection_chains = &plan.selection_chains;
-            let close_group_ids: std::collections::HashMap<String, String> =
-                if self.connection_tracker.is_enabled() {
+            let close_group_id = tracking.then_some({
+                move |name: &str, manager: &crate::group::GroupManager| {
                     #[cfg(feature = "native-api")]
-                    let catalog = pinned_native.as_ref().map(|(_, catalog)| catalog);
-                    selection_chains
-                        .iter()
-                        .flatten()
-                        .filter_map(|name| {
-                            #[cfg(feature = "native-api")]
-                            if let Some(catalog) = &catalog {
-                                return catalog
-                                    .groups
-                                    .get(name)
-                                    .map(|id| (name.clone(), id.clone()));
-                            }
-                            config
-                                .groups
-                                .iter()
-                                .rev()
-                                .find(|group| group.name == *name)
-                                .map(|group| (name.clone(), group.id.to_string()))
-                        })
-                        .collect()
-                } else {
-                    std::collections::HashMap::new()
-                };
+                    if let Some((_, catalog)) = &pinned_native {
+                        return catalog.groups.get(name).cloned();
+                    }
+                    manager.group(name).map(|group| group.id.to_string())
+                }
+            });
             let kind = crate::stats::OutboundKind::routed(&gm, &outbound_name);
             (
                 plan,
-                close_group_ids,
+                close_group_id,
                 kind,
                 gm,
                 packet_routing
@@ -1082,11 +1063,14 @@ impl ControlPlaneHandle {
                 "UDP initializer generation was cancelled before ready commit"
             ));
         }
-        let groups = selection_chain
-            .iter()
-            .take(selection_chain.len().saturating_sub(1))
-            .filter_map(|name| close_group_ids.get(name).cloned())
-            .collect();
+        let groups = close_group_id
+            .map(|id| {
+                selection_chain[..selection_chain.len().saturating_sub(1)]
+                    .iter()
+                    .filter_map(|name| id(name, &selection_manager))
+                    .collect()
+            })
+            .unwrap_or_default();
         let tracker_id = self
             .udp_pool
             .register_ready_tracker(

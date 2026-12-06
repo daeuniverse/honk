@@ -737,12 +737,7 @@ impl ControlPlaneHandle {
                             || close.is_some()
                             || mode_decision.group_id.is_some()
                         {
-                            pinned_native = self.native.as_ref().map(|native| {
-                                (
-                                    self.diagnostics.read().generation,
-                                    native.catalog.snapshot(),
-                                )
-                            });
+                            pinned_native = self.native_catalog_generation();
                         }
                         (
                             Arc::clone(&config),

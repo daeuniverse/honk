@@ -4,10 +4,7 @@ use std::{
     collections::VecDeque,
     mem::size_of,
     net::SocketAddr,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -15,7 +12,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Events, MAX_SAFE_UINT, timestamp};
+use super::{Events, MAX_SAFE_UINT, TraceMask, timestamp};
 
 pub(crate) mod dns;
 pub(crate) mod kernel;
@@ -50,7 +47,7 @@ const OWNER_BYTES: usize = 256 * 1024 + kernel::MAX_RETAINED_BYTES;
 pub(crate) struct FlowStore {
     instance_id: String,
     events: Arc<dyn Events>,
-    recording: AtomicBool,
+    pub(crate) trace: Arc<TraceMask>,
     inner: Mutex<Store>,
 }
 
@@ -170,16 +167,17 @@ impl Store {
 
 impl FlowStore {
     pub(crate) fn new(instance_id: String, events: Arc<dyn Events>) -> Self {
+        let trace = Arc::new(TraceMask((TraceMask::FLOWS | TraceMask::EVENTS).into()));
         Self {
             instance_id,
             events,
-            recording: AtomicBool::new(true),
+            trace,
             inner: Mutex::new(Store::new(true)),
         }
     }
 
     pub(crate) fn recording(&self) -> bool {
-        self.recording.load(Ordering::Acquire)
+        self.trace.active(TraceMask::FLOWS)
     }
 
     pub(crate) fn set_recording(&self, enabled: bool) {
@@ -187,12 +185,12 @@ impl FlowStore {
         if store.recording == enabled {
             return;
         }
-        let max_records = store.max_records;
-        let retention = store.retention;
-        *store = Store::new(enabled);
-        store.max_records = max_records;
-        store.retention = retention;
-        self.recording.store(enabled, Ordering::Release);
+        *store = Store {
+            max_records: store.max_records,
+            retention: store.retention,
+            ..Store::new(enabled)
+        };
+        self.trace.set(TraceMask::FLOWS, enabled);
         self.gap(&store, "recording_changed");
     }
 

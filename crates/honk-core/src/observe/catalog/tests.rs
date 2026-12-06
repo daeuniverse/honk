@@ -31,6 +31,11 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
     let mut config = fixture();
     let catalog = Catalog::new(&config);
     let original = catalog.snapshot();
+    let canonical = r#"[["child",null,"selector",[["00000000-0000-0000-0000-000000000002","node-2"],["00000000-0000-0000-0000-000000000003","node-3"]],[],[],null,null,null,null,null,null,null,null],["parent",null,"selector",[["00000000-0000-0000-0000-000000000001","node-1"]],["child"],[],null,null,null,null,null,null,null,null]]"#;
+    assert_eq!(
+        original.revision,
+        crate::configuration::digest(canonical.as_bytes())
+    );
     config.groups.reverse();
     for group in &mut config.groups {
         group.id = Uuid::new_v4();

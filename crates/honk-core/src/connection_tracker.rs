@@ -304,6 +304,7 @@ impl RuleTrafficTable {
 
 /// Concurrent-safe tracking of all active connections.
 /// When nested: consumer_transition → rule_accounting → entries. Relay byte updates need none of these locks.
+#[derive(Default)]
 pub struct ConnectionTracker {
     entries: DashMap<uuid::Uuid, TrackedConnection>,
     consumers: AtomicU8,
@@ -313,6 +314,8 @@ pub struct ConnectionTracker {
     consumer_transition: parking_lot::Mutex<()>,
     #[cfg(feature = "native-api")]
     rule_accounting: parking_lot::RwLock<RuleTrafficTable>,
+    #[cfg(feature = "native-api")]
+    has_rule_accounting: std::sync::atomic::AtomicBool,
 }
 
 const API_CONSUMER: u8 = 1;
@@ -323,13 +326,7 @@ const NATIVE_CONSUMER: u8 = 4;
 impl ConnectionTracker {
     /// Create an empty tracker.
     pub fn new() -> Self {
-        Self {
-            entries: DashMap::new(),
-            consumers: AtomicU8::new(0),
-            consumer_transition: Default::default(),
-            #[cfg(feature = "native-api")]
-            rule_accounting: Default::default(),
-        }
+        Self::default()
     }
 
     /// Enable tracking for the Clash API.
@@ -607,7 +604,9 @@ impl ConnectionTracker {
     #[cfg(feature = "native-api")]
     pub(crate) fn reset_rule_traffic(&self, generation: u64, slot_count: usize) {
         let closed = (0..slot_count).map(|_| Default::default()).collect();
-        *self.rule_accounting.write() = RuleTrafficTable {
+        let mut table = self.rule_accounting.write();
+        self.has_rule_accounting.store(true, Ordering::Release);
+        *table = RuleTrafficTable {
             generation: Some(generation),
             closed,
         };
@@ -672,12 +671,18 @@ impl ConnectionTracker {
     /// Remove a connection from the tracker.
     pub fn remove(&self, id: &uuid::Uuid) {
         #[cfg(feature = "native-api")]
-        let table = self.rule_accounting.read();
-        let _removed = self.entries.remove(id);
-        #[cfg(feature = "native-api")]
-        if let Some((_, removed)) = _removed {
-            table.flush(&removed.entry);
+        {
+            let active = || self.has_rule_accounting.load(Ordering::Acquire);
+            if !active() && (self.entries.remove_if(id, |_, _| !active()).is_some() || !active()) {
+                return;
+            }
+            let table = self.rule_accounting.read();
+            if let Some((_, removed)) = self.entries.remove(id) {
+                table.flush(&removed.entry);
+            }
         }
+        #[cfg(not(feature = "native-api"))]
+        self.entries.remove(id);
     }
 
     /// Return a point-in-time snapshot of all active connections.
@@ -686,12 +691,6 @@ impl ConnectionTracker {
             .iter()
             .map(|ref_multi| ref_multi.value().entry.snapshot())
             .collect()
-    }
-}
-
-impl Default for ConnectionTracker {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

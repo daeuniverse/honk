@@ -86,7 +86,7 @@ async fn fixture() -> (
         Arc::new(EventHub::new(instance.clone())),
     ));
     let api = recorder(instance, &store);
-    service.attach_observer(Arc::downgrade(&api));
+    service.observer.attach(&api);
     (service, store, api, gate, received, server)
 }
 
@@ -466,7 +466,7 @@ async fn foreign_dns_sink_cannot_publish_unresolved_rule_references() {
         Arc::new(EventHub::new(other_instance.clone())),
     ));
     let foreign_api = recorder(other_instance, &other_store);
-    service.attach_observer(Arc::downgrade(&foreign_api));
+    service.observer.attach(&foreign_api);
     let (flow, observer) = observer(&store);
     gate.add_permits(1);
     observer
@@ -682,7 +682,7 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
             Arc::new(EventHub::new(instance.clone())),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         let (flow, observer) = observer(&store);
         let resolve = tokio::spawn(async move {
             observer
@@ -922,7 +922,7 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             Arc::new(EventHub::new(instance.clone())),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         for (index, name) in ["cold.example", "warm.example"].into_iter().enumerate() {
             let (flow, _) = observer(&store);
             let observation = flow.observer(7, None, "intercepted_query").unwrap();
@@ -1091,7 +1091,7 @@ async fn truncated_udp_keeps_both_wire_lookups_and_tcp_fallback_reason() {
             Arc::new(EventHub::new(instance.clone())),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         let (flow, observer) = observer(&store);
         let query = build_dns_query("truncated.example", 1);
         let response = tokio::time::timeout(

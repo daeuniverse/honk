@@ -548,7 +548,7 @@ fn reused_middle_slot_preserves_live_ids_page_order_and_accounted_storage() {
 fn detached_begin_records_nothing_without_locking() {
     let owner =
         crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-    assert!(!owner.core.flows.recording.load(Ordering::Acquire));
+    assert!(!owner.core.flows.recording());
     let inner = owner.core.flows.inner.lock();
     assert!(try_begin(&owner.core.flows, Network::Tcp).is_none());
     assert!(inner.records.is_empty());

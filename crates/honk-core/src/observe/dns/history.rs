@@ -1,9 +1,14 @@
 //! Process-scoped client DNS history; retained wire is never a clipped RRset.
 
+use super::{Binding, DnsObserver};
+use crate::observe::{TraceMask, flows::FlowStore};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, SystemTime};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -15,15 +20,17 @@ use crate::dns::response::presentation::{self, DnsQuestion};
 pub(crate) const MAX_RECORDS: usize = 512;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) struct DnsHistory {
-    instance: String,
-    allowed: bool,
-    recording: AtomicBool,
+pub(crate) struct DnsRecorder {
+    pub(super) flows: Weak<FlowStore>,
+    pub(crate) instance: String,
+    pub(crate) allowed: bool,
+    trace: Arc<TraceMask>,
     epoch: AtomicU64,
     inner: Mutex<Ring>,
 }
 
 struct Ring {
+    observers: Vec<Weak<Binding>>,
     entries: VecDeque<Entry>,
     bytes: usize,
     sequence: u64,
@@ -46,28 +53,26 @@ pub(crate) struct Entry {
     bytes: usize,
 }
 
-impl DnsHistory {
-    pub(crate) fn new(instance: String, recording: bool) -> Self {
+impl DnsRecorder {
+    pub(crate) fn new(instance: String, flows: Weak<FlowStore>, recording: bool) -> Self {
+        let trace = flows
+            .upgrade()
+            .map_or_else(Arc::default, |flows| Arc::clone(&flows.trace));
+        trace.set(TraceMask::DNS_HISTORY, recording);
         Self {
             instance,
             allowed: recording,
-            recording: AtomicBool::new(recording),
+            trace,
+            flows,
             epoch: AtomicU64::new(0),
             inner: Mutex::new(Ring {
                 entries: VecDeque::new(),
+                observers: Vec::new(),
                 bytes: 0,
                 sequence: 0,
                 limit: MAX_RECORDS,
             }),
         }
-    }
-
-    pub(crate) fn instance(&self) -> &str {
-        &self.instance
-    }
-
-    pub(crate) fn allowed(&self) -> bool {
-        self.allowed
     }
 
     pub(crate) fn view(&self) -> impl Deref<Target = VecDeque<Entry>> + '_ {
@@ -84,11 +89,12 @@ impl DnsHistory {
 
     pub(crate) fn set_recording(&self, recording: bool) {
         let mut ring = self.inner.lock();
-        if self.recording.load(Ordering::Acquire) == recording {
+        if self.trace.active(TraceMask::DNS_HISTORY) == recording {
             return;
         }
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.recording.store(recording, Ordering::Release);
+        self.trace.set(TraceMask::DNS_HISTORY, recording);
+        ring.publish(self, recording);
         if !recording {
             ring.entries = VecDeque::new();
             ring.bytes = 0;
@@ -96,7 +102,7 @@ impl DnsHistory {
     }
 
     pub(crate) fn recording(&self) -> bool {
-        self.recording.load(Ordering::Acquire)
+        self.trace.active(TraceMask::DNS_HISTORY)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -110,7 +116,7 @@ impl DnsHistory {
         elapsed: Duration,
     ) {
         let epoch = self.epoch.load(Ordering::Acquire);
-        if !self.recording.load(Ordering::Acquire)
+        if !self.trace.active(TraceMask::DNS_HISTORY)
             || matches!(ingress, IngressProfile::Api)
             || (matches!(ingress, IngressProfile::Internal) && source.is_none())
         {
@@ -155,7 +161,7 @@ impl DnsHistory {
             + size_of::<Entry>()
             + 256;
         let mut ring = self.inner.lock();
-        if !self.recording.load(Ordering::Acquire)
+        if !self.trace.active(TraceMask::DNS_HISTORY)
             || self.epoch.load(Ordering::Acquire) != epoch
             || ring.limit == 0
         {
@@ -189,10 +195,48 @@ impl DnsHistory {
     }
 }
 
+impl Drop for DnsRecorder {
+    fn drop(&mut self) {
+        let owner = std::ptr::from_ref(self);
+        self.inner.get_mut().publish(owner, false);
+    }
+}
+
 impl Ring {
+    // Ring -> binding; a replaced owner must never turn off its successor.
+    fn publish(&mut self, owner: *const DnsRecorder, active: bool) {
+        self.observers.retain(|weak| {
+            weak.upgrade().is_some_and(|binding| {
+                let bound = binding.owner.read();
+                if bound.as_ptr() != owner {
+                    return false;
+                }
+                binding.active.store(active, Ordering::Release);
+                true
+            })
+        });
+    }
+
     fn evict(&mut self) {
         if let Some(entry) = self.entries.pop_front() {
             self.bytes -= entry.bytes;
         }
+    }
+}
+
+impl DnsObserver {
+    pub(crate) fn attach(&self, recorder: &Arc<DnsRecorder>) {
+        let mut ring = recorder.inner.lock();
+        let mut owner = self.0.owner.write();
+        let next = Arc::downgrade(recorder);
+        if !owner.ptr_eq(&next) {
+            *owner = next;
+            let binding = Arc::downgrade(&self.0);
+            // A service may reattach after another recorder temporarily owned it.
+            ring.observers
+                .retain(|bound| bound.strong_count() != 0 && !bound.ptr_eq(&binding));
+            ring.observers.push(binding);
+        }
+        self.0.active.store(recorder.recording(), Ordering::Release);
     }
 }

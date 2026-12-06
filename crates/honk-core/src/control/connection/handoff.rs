@@ -557,6 +557,17 @@ impl ModeDecision {
 }
 
 impl ControlPlaneHandle {
+    #[cfg(feature = "native-api")]
+    pub(super) fn native_catalog_generation(
+        &self,
+    ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
+        let native = self.native.as_ref()?;
+        Some((
+            self.diagnostics.read().generation,
+            native.catalog.snapshot(),
+        ))
+    }
+
     /// `/proc/<pid>/exe` is display-only enrichment. Never hold first-packet
     /// delivery behind the blocking pool used to resolve it.
     pub(super) fn spawn_process_path_enrichment(

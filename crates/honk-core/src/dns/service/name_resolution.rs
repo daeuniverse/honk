@@ -657,7 +657,7 @@ fn resolve_family<'a>(
                 #[cfg(feature = "native-api")]
                 let mut route = crate::dns::outcome::RouteSource::Default;
                 #[cfg(feature = "native-api")]
-                let evidence = _service.observation_enabled().then_some(&mut route);
+                let evidence = _service.observer.recording().then_some(&mut route);
                 #[cfg(not(feature = "native-api"))]
                 let evidence = None;
                 let result = forwarder
@@ -671,33 +671,30 @@ fn resolve_family<'a>(
                     )
                     .await;
                 #[cfg(feature = "native-api")]
-                if _service.observation_enabled() {
-                    match &result {
-                        Ok(outcome) => _service.observer.observe_client(
+                if _service.observer.recording() {
+                    let failed;
+                    let outcome = match &result {
+                        Ok(outcome) => Some(outcome),
+                        Err(_) => {
+                            failed = crate::dns::outcome::DnsOutcome::client_error(
+                                query,
+                                IngressProfile::Internal,
+                                crate::dns::response::build_dns_servfail(query),
+                                route,
+                            )
+                            .ok();
+                            failed.as_ref()
+                        }
+                    };
+                    if let Some(outcome) = outcome {
+                        _service.observer.observe_client(
                             query,
                             IngressProfile::Internal,
                             Some(_source),
                             Some(outcome),
                             outcome.rendered(),
                             started.elapsed(),
-                        ),
-                        Err(_) => {
-                            if let Ok(outcome) = crate::dns::outcome::DnsOutcome::client_error(
-                                query,
-                                IngressProfile::Internal,
-                                crate::dns::response::build_dns_servfail(query),
-                                route,
-                            ) {
-                                _service.observer.observe_client(
-                                    query,
-                                    IngressProfile::Internal,
-                                    Some(_source),
-                                    Some(&outcome),
-                                    outcome.rendered(),
-                                    started.elapsed(),
-                                );
-                            }
-                        }
+                        );
                     }
                 }
                 result

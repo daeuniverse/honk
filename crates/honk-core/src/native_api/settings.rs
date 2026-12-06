@@ -80,36 +80,15 @@ impl<'de> Deserialize<'de> for RecorderMode {
 /// Diagnostics requested by one admitted stream or successful observation read.
 /// Ordinary event attachment is separate from these three recorder demands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Demand {
-    pub(crate) flows: bool,
-    pub(crate) logs: bool,
-    pub(crate) dns_log: bool,
-}
+pub(crate) struct Demand([bool; 3]);
 impl Demand {
-    pub(crate) const NONE: Self = Self {
-        flows: false,
-        logs: false,
-        dns_log: false,
-    };
-    pub(crate) const FLOWS: Self = Self {
-        flows: true,
-        ..Self::NONE
-    };
-    pub(crate) const LOGS: Self = Self {
-        logs: true,
-        ..Self::NONE
-    };
-    pub(crate) const DNS_LOG: Self = Self {
-        dns_log: true,
-        ..Self::NONE
-    };
-
-    fn recorders(self) -> [bool; 3] {
-        [self.flows, self.logs, self.dns_log]
-    }
+    pub(crate) const NONE: Self = Self([false; 3]);
+    pub(crate) const FLOWS: Self = Self([true, false, false]);
+    pub(crate) const LOGS: Self = Self([false, true, false]);
+    pub(crate) const DNS_LOG: Self = Self([false, false, true]);
     fn attachments(self) -> impl Iterator<Item = usize> {
         std::iter::once(0).chain(
-            self.recorders()
+            self.0
                 .into_iter()
                 .enumerate()
                 .filter_map(|(index, requested)| requested.then_some(index + 1)),
@@ -156,7 +135,7 @@ impl Values {
         std::array::from_fn(|index| {
             self.allowed[index]
                 && match self.modes[index] {
-                    RecorderMode::Auto => self.demand.recorders()[index],
+                    RecorderMode::Auto => self.demand.0[index],
                     RecorderMode::On => true,
                     RecorderMode::Off => false,
                 }
@@ -184,7 +163,7 @@ impl Values {
             .logs
             .set_engine_level(self.level_overridden.then(|| self.level.as_str()));
         owner.logs.set_limit(self.logs);
-        owner.dns.set_log_limit(self.dns);
+        owner.dns.recorder.set_limit(self.dns);
         owner.core.flows.set_limits(self.flows, self.retention);
         self.apply_recording(owner);
     }
@@ -195,10 +174,14 @@ impl Values {
         }
         owner.core.flows.set_recording(active[0]);
         owner.logs.set_recording(active[1]);
-        owner.dns.set_recording(active[2]);
+        owner.dns.recorder.set_recording(active[2]);
         if !self.events_active() {
             owner.events.set_recording(false);
         }
+        owner
+            .core
+            .trace
+            .set(crate::observe::TraceMask::EVENTS, self.events_active());
     }
 }
 
@@ -288,9 +271,6 @@ impl Settings {
             );
         }
     }
-    pub(crate) fn flow_recording(&self) -> bool {
-        self.values.lock().active()[0]
-    }
     /// The flow recorder's policy for `resources.flows.recording`, not
     /// whether it captures now.
     pub(crate) fn flow_recording_policy(&self) -> &'static str {
@@ -335,11 +315,7 @@ impl Settings {
             let now = Instant::now();
             std::array::from_fn(|index| running && attachment[index].active(now))
         };
-        let demand = Demand {
-            flows,
-            logs,
-            dns_log,
-        };
+        let demand = Demand([flows, logs, dns_log]);
         if current.attached != attached || current.demand != demand {
             current.attached = attached;
             current.demand = demand;

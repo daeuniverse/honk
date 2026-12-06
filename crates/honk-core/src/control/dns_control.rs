@@ -398,7 +398,8 @@ impl DnsController {
         #[cfg(feature = "native-api")]
         let mut observed_route = self
             .dns_service
-            .observation_enabled()
+            .observer
+            .recording()
             .then(crate::dns::outcome::RouteSource::default);
         #[cfg(feature = "native-api")]
         let evidence = observed_route.as_mut();

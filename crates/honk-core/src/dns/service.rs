@@ -73,16 +73,6 @@ impl OperationToken {
 }
 
 impl DnsService {
-    #[cfg(feature = "native-api")]
-    pub(crate) fn attach_observer(&self, observer: std::sync::Weak<crate::observe::DnsRecorder>) {
-        self.observer.attach(observer);
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn observation_enabled(&self) -> bool {
-        self.observer.recording()
-    }
-
     pub fn with_forwarder(forwarder: Arc<DnsForwarder>) -> Self {
         let (flush_generation, _) = watch::channel(0);
         Self {

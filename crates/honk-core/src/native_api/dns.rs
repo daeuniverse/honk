@@ -57,12 +57,6 @@ impl DnsApi {
         }
     }
 
-    pub(crate) fn set_log_limit(&self, limit: usize) {
-        self.recorder.history().set_limit(limit);
-    }
-    pub(crate) fn set_recording(&self, recording: bool) {
-        self.recorder.history().set_recording(recording);
-    }
     pub(crate) fn query_capability(&self) -> Value {
         json!({"available":true,"record_types":TYPES.iter().map(|&value| records::record_type(value)).collect::<Vec<_>>(),
             "limits":{"max_types_per_request":MAX_QUERY_TYPES,"query_timeout_ms":QUERY_TIMEOUT.as_millis(),"max_response_bytes":MAX_RESPONSE_BYTES,
@@ -71,12 +65,9 @@ impl DnsApi {
     pub(crate) fn cache_capability(&self) -> Value {
         json!({"available":true,"read":true,"delete_entry":true,"delete_name":true,"flush":true,"entry_kinds":["positive","negative"]})
     }
-    pub(crate) fn log_capability(&self) -> Value {
-        log::capability(self.recorder.history())
-    }
     #[cfg(test)]
     pub(crate) fn log_page_for_test(&self) -> Response {
-        log::page_for_test(self.recorder.history())
+        log::page_for_test(&self.recorder)
     }
 }
 

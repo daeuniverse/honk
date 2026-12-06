@@ -56,9 +56,7 @@ async fn native_log_captures_transparent_udp_completion_with_full_source() {
         true,
         std::sync::Weak::new(),
     ));
-    controller
-        .dns_service()
-        .attach_observer(Arc::downgrade(&api.recorder));
+    controller.dns_service().observer.attach(&api.recorder);
     let source: SocketAddr = "[2001:db8::12]:53000".parse().unwrap();
     let admission = controller.try_admit_query(true).unwrap();
     controller

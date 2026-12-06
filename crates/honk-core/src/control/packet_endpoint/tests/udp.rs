@@ -775,7 +775,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 plane
                     .dns_controller
                     .dns_service()
-                    .attach_observer(Arc::downgrade(&api.recorder));
+                    .observer.attach(&api.recorder);
                 api
             };
             let held_queries: Vec<_> = match disposition {

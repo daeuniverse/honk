@@ -8,9 +8,7 @@ async fn native_log_records_bound_udp_success_and_header_only_refusal() {
         true,
         std::sync::Weak::new(),
     ));
-    controller
-        .dns_service()
-        .attach_observer(Arc::downgrade(&api.recorder));
+    controller.dns_service().observer.attach(&api.recorder);
     let (mut listener, address, drain) =
         start_listener("udp://127.0.0.1:0", Arc::clone(&controller));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -28,9 +26,7 @@ async fn native_log_records_bound_udp_success_and_header_only_refusal() {
     stop_listener(&mut listener, &drain).await;
     let (saturated, _) =
         controller_with_config([192, 0, 2, 10], &honk_config::dns::DnsConfig::default(), 0);
-    saturated
-        .dns_service()
-        .attach_observer(Arc::downgrade(&api.recorder));
+    saturated.dns_service().observer.attach(&api.recorder);
     let (mut listener, address, drain) = start_listener("udp://127.0.0.1:0", saturated);
     client
         .send_to(&query("refused.example", 2), address)
@@ -85,7 +81,8 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
     let (controller, calls) = controller([192, 0, 2, 10]);
     controller
         .dns_service()
-        .attach_observer(Arc::downgrade(&native.dns.recorder));
+        .observer
+        .attach(&native.dns.recorder);
     let bound = BoundDnsListener::bind(
         &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
         None,
@@ -120,7 +117,8 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
         controller_with_config([192, 0, 2, 10], &honk_config::dns::DnsConfig::default(), 0);
     saturated
         .dns_service()
-        .attach_observer(Arc::downgrade(&native.dns.recorder));
+        .observer
+        .attach(&native.dns.recorder);
     let bound = BoundDnsListener::bind(&DnsBindEndpoint::parse("udp://127.0.0.1:0").unwrap(), None)
         .unwrap();
     let address = bound.local_addr();

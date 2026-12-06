@@ -78,7 +78,7 @@ async fn reconcile_kernel_trace(state: &NativeState, failing: &mut bool) {
         return;
     };
     match flags
-        .reconcile_kernel_trace(|| state.observation.settings.flow_recording())
+        .reconcile_kernel_trace(|| state.observation.core.flows.recording())
         .await
     {
         Ok(()) => {

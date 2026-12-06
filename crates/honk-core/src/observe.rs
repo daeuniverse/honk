@@ -23,6 +23,24 @@ use flows::FlowStore;
 /// Largest integer a JSON reader can hold exactly (2^53 - 1).
 pub(crate) const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
 
+#[derive(Default)]
+pub(crate) struct TraceMask(std::sync::atomic::AtomicU8);
+impl TraceMask {
+    pub(crate) const FLOWS: u8 = 1;
+    pub(crate) const DNS_HISTORY: u8 = 2;
+    pub(crate) const EVENTS: u8 = 4;
+    pub(crate) fn active(&self, bit: u8) -> bool {
+        self.0.load(Ordering::Acquire) & bit != 0
+    }
+    pub(crate) fn set(&self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0.fetch_or(bit, Ordering::Release);
+        } else {
+            self.0.fetch_and(!bit, Ordering::Release);
+        }
+    }
+}
+
 /// Where recorded evidence announces itself to readers.
 pub(crate) trait Events: Send + Sync {
     fn publish(&self, kind: &'static str, data: Value, flow_id: Option<&str>);
@@ -41,6 +59,7 @@ pub(crate) trait Owner: Send + Sync {
 pub(crate) struct Observation {
     pub(crate) instance_id: String,
     pub(crate) flows: Arc<FlowStore>,
+    pub(crate) trace: Arc<TraceMask>,
     pub(crate) catalog: Arc<Catalog>,
     pub(crate) dns: Arc<DnsRecorder>,
     pub(crate) events: Arc<dyn Events>,
@@ -69,6 +88,7 @@ impl Observation {
     ) -> Self {
         Self {
             instance_id,
+            trace: Arc::clone(&flows.trace),
             flows,
             catalog,
             dns,
@@ -108,16 +128,20 @@ impl Observation {
             .generation_committed(&identity.revision, generation);
         if previous != generation {
             *self.activated.lock() = Some((generation, SystemTime::now()));
-            self.events.publish(
-                "generation.changed",
-                json!({
-                    "previous_generation_id": format!("{}:{previous}", self.instance_id),
-                    "generation_id": format!("{}:{generation}", self.instance_id),
-                }),
-                None,
-            );
+            if self.trace.active(TraceMask::EVENTS) {
+                self.events.publish(
+                    "generation.changed",
+                    json!({
+                        "previous_generation_id": format!("{}:{previous}", self.instance_id),
+                        "generation_id": format!("{}:{generation}", self.instance_id),
+                    }),
+                    None,
+                );
+            }
         }
-        self.events.publish("runtime.updated", json!({}), None);
+        if self.trace.active(TraceMask::EVENTS) {
+            self.events.publish("runtime.updated", json!({}), None);
+        }
     }
 }
 

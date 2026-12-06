@@ -553,7 +553,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "logs": state.observation.logs.capability(),
             "dns_query": state.observation.dns.query_capability(),
             "dns_cache": state.observation.dns.cache_capability(),
-            "dns_log": state.observation.dns.log_capability(),
+            "dns_log": super::dns::log::capability(&state.observation.core.dns),
             "dns_rules": dns_rules,
             "runtime_settings": super::settings::capability(state),
             "operations": {"available":true,"retention_seconds":super::operations::RETENTION.as_secs(),"max_replay_keys":super::operations::MAX_TOMBSTONES},

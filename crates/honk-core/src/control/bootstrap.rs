@@ -553,7 +553,8 @@ impl ControlPlane {
         provider.enable_lifecycle();
         self.dns_controller
             .dns_service()
-            .attach_observer(Arc::downgrade(&native.dns));
+            .observer
+            .attach(&native.dns);
         install_interrupt_callback(
             &self.group_manager.read(),
             &config.groups,

@@ -418,10 +418,7 @@ impl RuleCapture {
         let suffix = index.map_or_else(|| "fallback".into(), |index| index.to_string());
         let id = format!(
             "{}:{}:{}:{}",
-            self.api.instance(),
-            context.generation,
-            self.chain,
-            suffix
+            self.api.instance, context.generation, self.chain, suffix
         );
         let count = conditions.len().min(self.remaining);
         self.remaining -= count;
@@ -717,12 +714,12 @@ pub(crate) fn route_upstream(
     }
     let evaluation_id = Uuid::new_v4().to_string();
     let rule_id = crate::observe::rules::rule_id(
-        api.instance(),
+        &api.instance,
         context.generation,
         observed.matched.as_ref().map(|matched| matched.rule_id),
     );
     let rules = crate::observe::rules::observed_rule_evaluations(
-        api.instance(),
+        &api.instance,
         context.generation,
         router,
         &observed.rules,

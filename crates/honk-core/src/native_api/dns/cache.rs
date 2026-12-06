@@ -85,7 +85,7 @@ pub(super) async fn serve(
         let snapshot = snapshots
             .iter()
             .find(|snapshot| {
-                snapshot.id == snapshot_id && snapshot.instance == api.recorder.instance()
+                snapshot.id == snapshot_id && snapshot.instance == api.recorder.instance
             })
             .ok_or_else(expired)?;
         if position == 0 || position >= snapshot.entries.len() {
@@ -106,7 +106,7 @@ pub(super) async fn serve(
         .map(|snapshot| snapshot.bytes)
         .sum::<usize>();
     let overhead = std::mem::size_of::<Snapshot>()
-        + api.recorder.instance().len()
+        + api.recorder.instance.len()
         + 256
         + filters.name.as_ref().map_or(0, String::capacity)
         + filters.domain.as_ref().map_or(0, String::capacity)
@@ -144,7 +144,7 @@ pub(super) async fn serve(
         + (entries.capacity() - entries.len()) * std::mem::size_of::<ExactCacheEntry>();
     let snapshot = Snapshot {
         id: Uuid::new_v4().to_string(),
-        instance: api.recorder.instance().to_owned(),
+        instance: api.recorder.instance.clone(),
         created,
         observed_at: timestamp(wall),
         filters,
