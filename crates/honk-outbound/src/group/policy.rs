@@ -149,7 +149,7 @@ impl GroupManager {
         view: ScoreView<'_, 'a>,
         group: &Group,
         context: &ScoreSelectionContext,
-        effects: SelectionEffects,
+        (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
         allow_trials: bool,
     ) -> Option<Candidate<'a>> {
         let unique = Self::unique_score_candidates(view.origins);
@@ -160,13 +160,13 @@ impl GroupManager {
                 &group.name,
                 context,
                 &nodes,
-                view,
+                (view, trace.as_deref_mut()),
                 allow_trials,
             )?
         } else {
             (
                 self.score_state
-                    .peek_rank(&group.name, context, &nodes, view)?,
+                    .peek_rank(&group.name, context, &nodes, (view, trace))?,
                 None,
             )
         };
@@ -183,7 +183,7 @@ impl GroupManager {
         group: &Group,
         context: &ScoreSelectionContext,
         bootstrap: Option<(ScoreSelectionContext, Vec<Candidate<'a>>)>,
-        commit: bool,
+        (commit, trace): (bool, Option<&mut GroupTrace>),
     ) -> Option<Candidate<'a>> {
         let unique = Self::unique_score_candidates(candidates);
         let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
@@ -213,7 +213,7 @@ impl GroupManager {
             context,
             &nodes,
             bootstrap,
-            commit,
+            (commit, trace),
         )?;
         Some(unique[index].clone())
     }
@@ -246,11 +246,14 @@ impl GroupManager {
         group: &Group,
         network: SelectionNetwork,
         ipver: IpVersion,
-        effects: SelectionEffects,
+        (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> Candidate<'a> {
         let tolerance = Duration::from_millis(group.tolerance.max(1));
-        observation::metric("sorting_latency", Some(tolerance.as_secs_f64() * 1000.0));
-        observation::reason("lowest_latency");
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.metric = Some("sorting_latency");
+            d.tolerance_ms = Some(tolerance.as_secs_f64() * 1000.0);
+            d.reason = "lowest_latency";
+        };
 
         // Without real UDP ranking evidence, keep the TCP-chosen member.
         // Synthetic dial failures alone must not disable this mirror.
@@ -275,9 +278,14 @@ impl GroupManager {
             if let Some(entry) = tcp_entry
                 && let Some(c) = candidates.iter().find(|c| c.tag() == entry.tag)
             {
-                observation::reason("udp_tcp_mirror");
-                observation::metric("tcp_selection", None);
-                observation::previous_tag(self, group, &entry.tag);
+                if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+                    d.reason = "udp_tcp_mirror";
+                    d.metric = Some("tcp_selection");
+                    d.tolerance_ms = None;
+                };
+                if let Some(t) = trace.as_deref_mut() {
+                    t.previous_tag(self, group, &entry.tag);
+                };
                 if effects.applies()
                     && self.cache_urltest_selection(group, network, c, entry.latency)
                 {
@@ -289,14 +297,19 @@ impl GroupManager {
             // evaluation (which ranks by the latency fallback chain).
         }
 
-        let best = self.pick_best_by_latency(candidates, group, network, ipver);
+        let best =
+            self.pick_best_by_latency(candidates, group, network, (ipver, trace.as_deref_mut()));
 
         {
             let cache = self.urltest_cache.read();
             if let Some(current) = cache
                 .get(&group.name)
                 .and_then(|sel| sel.get(network))
-                .inspect(|current| observation::previous_tag(self, group, &current.tag))
+                .inspect(|current| {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.previous_tag(self, group, &current.tag);
+                    }
+                })
                 && let Some(pos) = candidates.iter().position(|c| c.tag() == current.tag)
             {
                 let best_latency = self.node_latency(
@@ -304,7 +317,7 @@ impl GroupManager {
                     network,
                     ipver,
                     group.check_url.as_deref(),
-                    best.tag(),
+                    best.sample(trace.as_deref_mut()),
                 );
                 // Hysteresis baseline is the incumbent's *current* measured
                 // latency, not the latency recorded when it was selected
@@ -318,7 +331,7 @@ impl GroupManager {
                     network,
                     ipver,
                     group.check_url.as_deref(),
-                    candidates[pos].tag(),
+                    candidates[pos].sample(trace.as_deref_mut()),
                 );
                 if current_latency != Duration::MAX
                     && !self.failure_demoted(
@@ -329,7 +342,9 @@ impl GroupManager {
                     )
                     && best_latency.saturating_add(tolerance) >= current_latency
                 {
-                    observation::reason("tolerance_held");
+                    if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+                        d.reason = "tolerance_held";
+                    };
                     return candidates[pos].clone();
                 }
             }
@@ -340,7 +355,7 @@ impl GroupManager {
             network,
             ipver,
             group.check_url.as_deref(),
-            best.tag(),
+            best.sample(trace),
         );
         if effects.applies() && self.cache_urltest_selection(group, network, &best, latency) {
             self.maybe_interrupt(&group.name, network);
@@ -363,15 +378,19 @@ impl GroupManager {
         candidates: &[Candidate<'_>],
         group: &Group,
         network: SelectionNetwork,
-        effects: SelectionEffects,
+        (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> usize {
-        observation::reason("round_robin");
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.reason = "round_robin";
+        };
         let Some(counter) = self
             .lb_counters
             .get(&group.name)
             .map(|counters| &counters[network.slot()])
         else {
-            observation::reason("first_member");
+            if let Some(d) = trace.and_then(GroupTrace::row) {
+                d.reason = "first_member";
+            };
             return 0;
         };
         let cursor = if effects.applies() {
@@ -396,18 +415,26 @@ impl GroupManager {
         candidates: &[Candidate<'_>],
         group: &Group,
         network: SelectionNetwork,
-        effects: SelectionEffects,
+        (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> usize {
-        observation::reason("first_alive");
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.reason = "first_alive";
+        };
         {
             let cache = self.fallback_cache.read();
             if let Some(pinned) = cache
                 .get(&group.name)
                 .and_then(|pins| pins[network.slot()].as_deref())
-                .inspect(|pinned| observation::previous_tag(self, group, pinned))
+                .inspect(|pinned| {
+                    if let Some(t) = trace.as_deref_mut() {
+                        t.previous_tag(self, group, pinned);
+                    }
+                })
                 && let Some(index) = candidates.iter().position(|c| c.tag() == pinned)
             {
-                observation::reason("pinned_alive");
+                if let Some(d) = trace.and_then(GroupTrace::row) {
+                    d.reason = "pinned_alive";
+                };
                 return index;
             }
         }
@@ -428,17 +455,29 @@ impl GroupManager {
         candidates: &[Candidate<'a>],
         group: &Group,
         network: SelectionNetwork,
-        ipver: IpVersion,
+        (ipver, mut trace): (IpVersion, Option<&mut GroupTrace>),
     ) -> Candidate<'a> {
         candidates
             .iter()
             .min_by_key(|c| {
                 let demoted =
                     self.failure_demoted(c.node, network, ipver, group.check_url.as_deref());
-                observation::latency_tier(c, demoted);
+                if let Some(facts) = c.sample(trace.as_deref_mut()).1 {
+                    facts.reason = if demoted {
+                        "failure_demoted"
+                    } else {
+                        "latency_ranked"
+                    };
+                };
                 (
                     demoted,
-                    self.node_latency(c.node, network, ipver, group.check_url.as_deref(), c.tag()),
+                    self.node_latency(
+                        c.node,
+                        network,
+                        ipver,
+                        group.check_url.as_deref(),
+                        c.sample(trace.as_deref_mut()),
+                    ),
                 )
             })
             .cloned()
@@ -490,7 +529,7 @@ impl GroupManager {
         network: SelectionNetwork,
         ipver: IpVersion,
         check_url: Option<&str>,
-        tag: &str,
+        (tag, sample): (&str, Option<&mut observation::CandidateFacts>),
     ) -> Duration {
         let latency = match network {
             SelectionNetwork::Tcp => match check_url {
@@ -518,7 +557,10 @@ impl GroupManager {
                 }),
         };
         let latency = latency.unwrap_or(Duration::MAX);
-        observation::latency(node.id, tag, latency);
+        if let Some(sample) = sample {
+            sample.sorting_latency_ms =
+                (latency != Duration::MAX).then_some(latency.as_secs_f64() * 1000.0);
+        }
         latency
     }
 
@@ -528,10 +570,20 @@ impl GroupManager {
         mut candidates: Vec<Candidate<'a>>,
         network: SelectionNetwork,
         ipver: IpVersion,
-        check_url: Option<&str>,
+        (check_url, mut trace): (Option<&str>, Option<&mut GroupTrace>),
     ) -> Vec<Candidate<'a>> {
-        candidates.sort_by_key(|c| self.node_latency(c.node, network, ipver, check_url, c.tag()));
-        observation::ordered(&candidates);
+        candidates.sort_by_key(|c| {
+            self.node_latency(
+                c.node,
+                network,
+                ipver,
+                check_url,
+                c.sample(trace.as_deref_mut()),
+            )
+        });
+        if let Some(d) = trace.and_then(GroupTrace::row) {
+            d.ordered(&mut candidates);
+        };
         candidates
     }
 }

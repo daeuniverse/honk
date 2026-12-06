@@ -20,12 +20,11 @@ mod wireguard;
 pub use route::{MAX_ROUTE_RUNTIMES, RouteRuntime};
 pub use tasks::TaskOwner;
 pub use tasks::TaskScope;
-pub(crate) use tasks::{SharedTask, spawn_joinable, spawn_owned};
+pub(crate) use tasks::{SharedTask, scope_owner, spawn_joinable, spawn_owned};
 pub use wireguard::WireGuardRuntime;
 #[cfg(any(feature = "rprx", test))]
 mod vless;
 
-#[cfg(feature = "owned-tasks")]
 pub use admission::PinnedServers;
 pub(crate) use admission::pinned_server_address;
 pub(crate) use admission::{
@@ -411,24 +410,12 @@ pub struct NodeRuntime {
     /// long-lived owner to keep warm state for, only [`Self::close`] to
     /// release it deterministically.
     ephemeral: bool,
-    #[cfg(feature = "owned-tasks")]
     task_owner: Option<Arc<tasks::TaskOwner>>,
     /// Serializes warm establishment and release while tracking independent
     /// selector/UDP owners across runtime reuse on reload.
     warm_retention: Arc<tokio::sync::Mutex<u8>>,
     #[cfg(any(feature = "rprx", test))]
     vless_carriers: Arc<tokio::sync::Semaphore>,
-}
-
-/// Run `future` outside any task owner, as a runtime without one does.
-pub(crate) fn scope_unowned<T, F>(future: F) -> impl Future<Output = anyhow::Result<T>>
-where
-    F: Future<Output = anyhow::Result<T>>,
-{
-    #[cfg(feature = "owned-tasks")]
-    return tasks::scope_owner(None, future);
-    #[cfg(not(feature = "owned-tasks"))]
-    future
 }
 
 impl NodeRuntime {
@@ -447,7 +434,7 @@ impl NodeRuntime {
     fn build(
         node: &Node,
         ephemeral: bool,
-        #[cfg(feature = "owned-tasks")] task_owner: Option<Arc<tasks::TaskOwner>>,
+        task_owner: Option<Arc<tasks::TaskOwner>>,
         wireguard: Arc<TunnelRegistry>,
         #[cfg(any(feature = "rprx", test))] vless_carriers: Arc<tokio::sync::Semaphore>,
         hops: Option<Box<[Arc<NodeRuntime>]>>,
@@ -471,17 +458,13 @@ impl NodeRuntime {
                 xhttp: Self::build_xhttp(node),
                 ephemeral,
                 transport_quality,
-                #[cfg(feature = "owned-tasks")]
                 task_owner: task_owner.clone(),
                 warm_retention: Arc::new(tokio::sync::Mutex::new(0)),
                 #[cfg(any(feature = "rprx", test))]
                 vless_carriers,
             })
         };
-        #[cfg(feature = "owned-tasks")]
-        return tasks::sync_scope_owner(task_owner.as_ref().map(Arc::downgrade), build);
-        #[cfg(not(feature = "owned-tasks"))]
-        build()
+        tasks::sync_scope_owner(task_owner.as_ref().map(Arc::downgrade), build)
     }
 
     fn build_ephemeral_with(
@@ -492,7 +475,6 @@ impl NodeRuntime {
         Self::build(
             node,
             true,
-            #[cfg(feature = "owned-tasks")]
             Some(Arc::new(tasks::TaskOwner::default())),
             wireguard,
             #[cfg(any(feature = "rprx", test))]
@@ -574,17 +556,13 @@ impl NodeRuntime {
     where
         F: Future<Output = anyhow::Result<T>>,
     {
-        #[cfg(feature = "owned-tasks")]
         match &self.task_owner {
             Some(owner) => futures_util::future::Either::Left(owner.scope(future)),
             None => futures_util::future::Either::Right(tasks::scope_owner(None, future)),
         }
-        #[cfg(not(feature = "owned-tasks"))]
-        future
     }
 
     pub(crate) fn task_scope(&self) -> TaskScope {
-        #[cfg(feature = "owned-tasks")]
         if let Some(owner) = &self.task_owner {
             return owner.task_scope();
         }
@@ -600,7 +578,6 @@ impl NodeRuntime {
     }
 
     /// Configuration of the physical entry, without exposing its live runtime.
-    #[cfg(feature = "owned-tasks")]
     pub fn chain_entry_node(&self) -> Option<&Node> {
         self.chain_hops().first().map(|entry| entry.node.as_ref())
     }
@@ -612,13 +589,9 @@ impl NodeRuntime {
 
     /// Whether an owned protocol task panicked, including already reaped tasks.
     pub fn tasks_failed(&self) -> bool {
-        #[cfg(feature = "owned-tasks")]
-        return self
-            .task_owner
+        self.task_owner
             .as_ref()
-            .is_some_and(|owner| owner.has_failed());
-        #[cfg(not(feature = "owned-tasks"))]
-        false
+            .is_some_and(|owner| owner.has_failed())
     }
 
     pub(crate) fn anytls_pool(&self) -> anyhow::Result<Arc<crate::proxy::anytls::AnyTlsPool>> {
@@ -876,7 +849,6 @@ pub struct OutboundRuntimeRegistry {
     /// Process-wide descriptor gate shared by every overlapping generation.
     dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
     dial_ceiling_limit: usize,
-    #[cfg(feature = "owned-tasks")]
     own_node_tasks: bool,
     background_tasks: std::sync::LazyLock<Arc<tasks::TaskOwner>>,
     #[cfg(any(feature = "rprx", test))]
@@ -928,7 +900,6 @@ impl OutboundRuntimeRegistry {
     /// Admit a private one-shot runtime using this generation's carrier budget.
     /// A chain owns fresh runtimes for only its admitted physical hops. The
     /// caller scopes dials to this registry and closes the returned guard.
-    #[cfg(feature = "owned-tasks")]
     pub fn try_ephemeral_guarded(
         &self,
         node: &Node,
@@ -999,7 +970,7 @@ impl OutboundRuntimeRegistry {
             previous.map_or_else(TunnelRegistry::new, |previous| {
                 Arc::clone(&previous.wireguard)
             }),
-            previous.is_some_and(Self::owns_tasks),
+            previous.is_some_and(|runtime| runtime.own_node_tasks),
             previous,
         )
     }
@@ -1026,7 +997,7 @@ impl OutboundRuntimeRegistry {
             #[cfg(any(feature = "rprx", test))]
             Arc::clone(&self.vless_carrier_semaphore),
             Arc::clone(&self.wireguard),
-            self.owns_tasks(),
+            self.own_node_tasks,
             None,
         )?;
         fork.dial_semaphore = Arc::clone(&self.dial_semaphore);
@@ -1134,7 +1105,6 @@ impl OutboundRuntimeRegistry {
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         honk_config::node::validate_node_collection(nodes)
             .map_err(RuntimeRegistryError::Admission)?;
-        let own_tasks = cfg!(feature = "owned-tasks") && own_tasks;
         let mut map = HashMap::with_capacity(nodes.len());
         let mut reused = HashSet::new();
         for node in nodes.iter().filter(|node| node.chain_hops().is_none()) {
@@ -1154,11 +1124,10 @@ impl OutboundRuntimeRegistry {
                 })?;
             }
             let reused_runtime = previous.and_then(|previous| {
-                if previous.is_shutdown() || previous.owns_tasks() != own_tasks {
+                if previous.is_shutdown() || previous.own_node_tasks != own_tasks {
                     return None;
                 }
                 let runtime = previous.get(&node.id)?;
-                #[cfg(feature = "owned-tasks")]
                 if runtime
                     .task_owner
                     .as_ref()
@@ -1176,7 +1145,6 @@ impl OutboundRuntimeRegistry {
                 None => NodeRuntime::build(
                     node,
                     false,
-                    #[cfg(feature = "owned-tasks")]
                     own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
                     Arc::clone(&wireguard),
                     #[cfg(any(feature = "rprx", test))]
@@ -1196,7 +1164,6 @@ impl OutboundRuntimeRegistry {
             let runtime = NodeRuntime::build(
                 node,
                 false,
-                #[cfg(feature = "owned-tasks")]
                 own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
                 Arc::clone(&wireguard),
                 #[cfg(any(feature = "rprx", test))]
@@ -1217,7 +1184,6 @@ impl OutboundRuntimeRegistry {
                 dial_limit: max_concurrent_dials.max(1).min(dial_ceiling_limit),
                 dial_ceiling_semaphore,
                 dial_ceiling_limit,
-                #[cfg(feature = "owned-tasks")]
                 own_node_tasks: own_tasks,
                 background_tasks: std::sync::LazyLock::new(|| {
                     Arc::new(tasks::TaskOwner::production())
@@ -1229,13 +1195,6 @@ impl OutboundRuntimeRegistry {
             },
             reused,
         ))
-    }
-
-    fn owns_tasks(&self) -> bool {
-        #[cfg(feature = "owned-tasks")]
-        return self.own_node_tasks;
-        #[cfg(not(feature = "owned-tasks"))]
-        false
     }
 
     /// Spawn generation-local deposits, never accepted flows or reused-node drivers.
@@ -1330,7 +1289,6 @@ impl OutboundRuntimeRegistry {
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.reap();
         }
-        #[cfg(feature = "owned-tasks")]
         {
             for runtime in self.nodes.values() {
                 if let Some(owner) = &runtime.task_owner {
@@ -1351,7 +1309,6 @@ impl OutboundRuntimeRegistry {
     pub fn tasks_failed(&self) -> bool {
         let background = std::sync::LazyLock::get(&self.background_tasks)
             .is_some_and(|owner| owner.has_failed());
-        #[cfg(feature = "owned-tasks")]
         {
             background || {
                 let moved_out = self.moved_out.lock();
@@ -1360,8 +1317,6 @@ impl OutboundRuntimeRegistry {
                     .any(|(id, runtime)| !moved_out.contains(id) && runtime.tasks_failed())
             }
         }
-        #[cfg(not(feature = "owned-tasks"))]
-        background
     }
 
     /// Make the generation unavailable to new generation-owned work without
@@ -1413,7 +1368,6 @@ impl OutboundRuntimeRegistry {
     pub async fn shutdown(&self) {
         self.begin_retirement();
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
-        #[cfg(feature = "owned-tasks")]
         {
             for (id, runtime) in &self.nodes {
                 if !moved_out.contains(id)

@@ -340,7 +340,6 @@ async fn legacy_tcp_relay_runs_over_a_non_tcp_stream() {
     assert_legacy_bulk_echo(&mut stream.stream).await;
 }
 
-#[cfg(feature = "flow-observation")]
 mod tunneled_request_observation {
     use super::*;
     use crate::proxy::request_observation_support::{DeferringCarrier, observed};

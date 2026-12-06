@@ -202,7 +202,7 @@ fn unsupported_global_best_cannot_mask_comparable_third_challenger() {
                 "score",
                 &target,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         2
@@ -614,7 +614,7 @@ fn http_probe_path_query_and_method_define_distinct_comparison_cohorts() {
         let refs = nodes.iter().collect::<Vec<_>>();
         assert_eq!(
             state
-                .peek_rank("score", &target, &refs, Default::default())
+                .peek_rank("score", &target, &refs, (Default::default(), None))
                 .unwrap(),
             0,
             "{uri} {method} is not the same workload"
@@ -630,7 +630,7 @@ fn http_probe_path_query_and_method_define_distinct_comparison_cohorts() {
         );
         assert_eq!(
             state
-                .peek_rank("score", &target, &refs, Default::default())
+                .peek_rank("score", &target, &refs, (Default::default(), None))
                 .unwrap(),
             1
         );
@@ -663,7 +663,7 @@ fn same_host_probe_url_reload_discards_baselines_at_commit_before_new_samples() 
     let refs = nodes.iter().collect::<Vec<_>>();
     assert_eq!(
         state
-            .peek_rank("score", &target, &refs, Default::default())
+            .peek_rank("score", &target, &refs, (Default::default(), None))
             .unwrap(),
         0
     );
@@ -721,7 +721,7 @@ fn same_host_probe_url_reload_discards_baselines_at_commit_before_new_samples() 
     );
     assert_eq!(
         state
-            .peek_rank("score", &target, &refs, Default::default())
+            .peek_rank("score", &target, &refs, (Default::default(), None))
             .unwrap(),
         1
     );

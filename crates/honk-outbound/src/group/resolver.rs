@@ -29,13 +29,11 @@ impl LeafWalk {
     };
 }
 
-#[cfg(feature = "flow-observation")]
 pub struct GroupSelection<'a> {
     pub member: GroupMember<'a>,
     pub leaf: Option<&'a Node>,
 }
 
-#[cfg(feature = "flow-observation")]
 impl GroupManager {
     /// Apply the same last-definition and cycle rules as the runtime graph.
     pub fn effective_groups(groups: &[Group]) -> HashMap<String, Group> {
@@ -177,7 +175,7 @@ impl GroupManager {
                 let candidate = self.pick_candidate_for_target(
                     group,
                     &context,
-                    &mut Vec::new(),
+                    (&mut Vec::new(), None),
                     depth,
                     SelectionEffects::Peek,
                     score::selection::ScoreSelectionRules::default(),
@@ -234,7 +232,7 @@ impl GroupManager {
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules {
@@ -266,7 +264,7 @@ impl GroupManager {
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules {
@@ -298,7 +296,7 @@ impl GroupManager {
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules::default(),
@@ -769,7 +767,7 @@ impl GroupManager {
     }
 }
 
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod native_probe_tests {
     use super::*;
     use honk_config::node::OutboundConfig;

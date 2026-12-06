@@ -1,5 +1,4 @@
 mod http2;
-#[cfg(feature = "flow-observation")]
 mod native;
 mod score;
 

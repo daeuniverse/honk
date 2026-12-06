@@ -54,7 +54,7 @@ fn cold_exploration_is_deterministic_and_cancelled_loser_is_neutral() {
                 "score",
                 &context,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         0
@@ -97,7 +97,7 @@ fn rejected_exact_attempt_is_neutral() {
                 "score",
                 &context,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         0
@@ -531,7 +531,7 @@ fn setup_only_exact_samples_keep_aggregate_reliability() {
                 "score",
                 &target,
                 &[&nodes[0], &nodes[1]],
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         0
@@ -583,7 +583,7 @@ fn setup_only_family_samples_keep_global_reliability() {
                 "score",
                 &context("fresh.example", IpVersion::V4),
                 &[&nodes[0], &nodes[1]],
-                Default::default(),
+                (Default::default(), None)
             )
             .unwrap(),
         0

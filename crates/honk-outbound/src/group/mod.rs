@@ -35,7 +35,6 @@ use crate::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 
 use state::{SelectorState, SelectorStorage, UrlTestSelections};
 
-#[cfg(feature = "flow-observation")]
 pub use resolver::GroupSelection;
 pub use score::{
     ScoreAttempt, ScoreAttribution, ScoreBudgetCounters, ScoreBusinessGuard, ScoreCacheSnapshot,
@@ -201,6 +200,7 @@ impl<'a> GroupMember<'a> {
 /// A leaf and its immediate member path, independent of display-name collisions.
 #[derive(Debug, Clone)]
 struct Candidate<'a> {
+    trace_row: Option<u8>,
     /// `None` is a direct member; a subgroup may resolve to the same physical leaf.
     via: Option<&'a Group>,
     /// Leaf node that would actually be dialed.
@@ -225,6 +225,18 @@ struct ScoreView<'a, 'node> {
 }
 
 impl<'a> Candidate<'a> {
+    fn sample<'t>(
+        &self,
+        trace: Option<&'t mut GroupTrace>,
+    ) -> (&'a str, Option<&'t mut observation::CandidateFacts>) {
+        (
+            self.tag(),
+            trace.and_then(GroupTrace::row).and_then(|row| {
+                Some(&mut row.candidates.get_mut(usize::from(self.trace_row?))?.facts)
+            }),
+        )
+    }
+
     fn member(&self) -> GroupMember<'a> {
         match self.via {
             Some(group) => GroupMember::Group(group),
@@ -620,7 +632,7 @@ impl GroupManager {
             group,
             Some(&entry.idle_activity),
             &context,
-            &mut Vec::new(),
+            (&mut Vec::new(), None),
             0,
             effects,
             score::selection::ScoreSelectionRules {
@@ -751,7 +763,7 @@ impl GroupManager {
             ProbeDomain::DataUdp,
             ipver,
             group,
-            visited,
+            (visited, None),
             score::selection::ScoreSelectionRules {
                 routes,
                 ..Default::default()
@@ -790,7 +802,7 @@ impl GroupManager {
             candidates,
             SelectionNetwork::Udp,
             ipver,
-            group.check_url.as_deref(),
+            (group.check_url.as_deref(), None),
         );
         ordered.into_iter().take(limit).map(|c| c.node).collect()
     }
@@ -800,13 +812,14 @@ impl GroupManager {
     /// merged per-group candidate lists by this to enforce its process-wide
     /// cap on the globally fastest leaves.
     pub fn udp_latency(&self, node: &Node, ipver: IpVersion) -> Duration {
-        self.node_latency(node, SelectionNetwork::Udp, ipver, None, &node.name)
+        self.node_latency(node, SelectionNetwork::Udp, ipver, None, (&node.name, None))
     }
 }
 
 mod exit;
 mod filter;
 pub mod observation;
+use observation::GroupTrace;
 mod policy;
 mod resolver;
 mod score;

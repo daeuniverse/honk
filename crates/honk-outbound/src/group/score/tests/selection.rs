@@ -639,7 +639,7 @@ fn publication_between_ranking_and_plan_construction_refuses_node_work() {
     let (mode, candidates) = manager.selection_candidates_for_target(
         &group,
         &context,
-        &mut Vec::new(),
+        (&mut Vec::new(), None),
         0,
         SelectionEffects::Apply,
         ScoreSelectionRules {

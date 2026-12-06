@@ -371,7 +371,6 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn udp_request_observation_follows_each_source_view() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};

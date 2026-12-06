@@ -274,7 +274,7 @@ impl ProxyStream {
     }
 }
 
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod request_observation_support;
 #[cfg(test)]
 mod tests;

@@ -1,14 +1,12 @@
 //! Source-owned, optional evidence for one observed business operation.
 
-#[cfg(feature = "flow-observation")]
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-#[cfg(feature = "flow-observation")]
 use std::sync::Arc;
 
 use uuid::Uuid;
 
-/// A closed wire vocabulary: `as_str` is the only spelling, and serde reuses it.
+/// A closed vocabulary with one spelling per variant.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! wire_enum {
@@ -20,12 +18,6 @@ macro_rules! wire_enum {
         impl $name {
             pub const fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $wire),+ }
-            }
-        }
-
-        impl ::serde::Serialize for $name {
-            fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(self.as_str())
             }
         }
     };
@@ -40,7 +32,6 @@ wire_enum! {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 impl Milestone {
     const fn bit(self) -> u8 {
         1 << self as u8
@@ -138,7 +129,6 @@ pub struct FlowContext {
     pub dns_purpose: &'static str,
 }
 
-#[cfg(feature = "flow-observation")]
 #[derive(Clone)]
 pub struct FlowObserver {
     context: FlowContext,
@@ -149,7 +139,6 @@ pub struct FlowObserver {
     request_lifetime: Option<std::sync::Weak<QuicSubmissions>>,
 }
 
-#[cfg(feature = "flow-observation")]
 impl std::fmt::Debug for FlowObserver {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -159,7 +148,6 @@ impl std::fmt::Debug for FlowObserver {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 impl FlowObserver {
     pub fn new(
         context: FlowContext,
@@ -223,14 +211,12 @@ impl FlowObserver {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 tokio::task_local! {
     static FLOW_OBSERVER: Option<FlowObserver>;
     static SUPPRESSED: bool;
     static REQUEST_WRITE: Option<RequestWrite>;
 }
 
-#[cfg(feature = "flow-observation")]
 pub fn current() -> Option<FlowObserver> {
     if is_suppressed() {
         return None;
@@ -238,14 +224,12 @@ pub fn current() -> Option<FlowObserver> {
     FLOW_OBSERVER.try_with(Clone::clone).ok().flatten()
 }
 
-#[cfg(feature = "flow-observation")]
 pub(crate) fn is_suppressed() -> bool {
     SUPPRESSED
         .try_with(|suppressed| *suppressed)
         .unwrap_or(false)
 }
 
-#[cfg(feature = "flow-observation")]
 pub(crate) fn scope<F: Future>(
     observer: Option<FlowObserver>,
     future: F,
@@ -253,7 +237,6 @@ pub(crate) fn scope<F: Future>(
     FLOW_OBSERVER.scope(observer, future)
 }
 
-#[cfg(feature = "flow-observation")]
 pub fn without<F: Future>(future: F) -> impl Future<Output = F::Output> {
     SUPPRESSED.scope(true, scope(None, future))
 }
@@ -261,7 +244,6 @@ pub fn without<F: Future>(future: F) -> impl Future<Output = F::Output> {
 /// Run a proxy chain hop other than the last. Its target is the next hop's
 /// server, so its target milestones are dropped; transport events and
 /// `TransportReady` still reach the flow, deduplicated with the other hops.
-#[cfg(feature = "flow-observation")]
 pub(crate) fn without_target_milestones<F: Future>(future: F) -> impl Future<Output = F::Output> {
     let observer = current().map(|flow| FlowObserver {
         dropped: flow.dropped
@@ -272,18 +254,15 @@ pub(crate) fn without_target_milestones<F: Future>(future: F) -> impl Future<Out
     scope(observer, future)
 }
 
-#[cfg(feature = "flow-observation")]
 pub fn milestone(milestone: Milestone) {
     if let Some(observer) = current() {
         observer.milestone_once(milestone);
     }
 }
 
-#[cfg(feature = "flow-observation")]
 mod request;
-#[cfg(all(feature = "flow-observation", test))]
+#[cfg(test)]
 pub(crate) use request::RequestDelivery;
-#[cfg(feature = "flow-observation")]
 pub(crate) use request::{
     DriverRequest, QuicSubmissions, RelayedPipe, RequestWrite, Submission, observe_chain_request,
     request_write,
@@ -335,14 +314,12 @@ pub struct DnsLookup {
     pub error: Option<&'static str>,
 }
 
-#[cfg(feature = "flow-observation")]
 /// Lookup facts captured by this resolution operation, never recovered by name.
 pub struct LookupSelection {
     observer: FlowObserver,
     lookups: Arc<parking_lot::Mutex<Vec<(FlowContext, DnsLookup)>>>,
 }
 
-#[cfg(feature = "flow-observation")]
 impl LookupSelection {
     pub fn selected_ip(&self, ip: IpAddr) {
         let (selected, ambiguous) = {
@@ -369,7 +346,6 @@ impl LookupSelection {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 /// Preserve source identity until a consumer chooses an address from the result.
 pub async fn observe_resolution<F: Future>(future: F) -> (F::Output, Option<LookupSelection>) {
     let future = std::pin::pin!(future);
@@ -415,7 +391,6 @@ pub async fn observe_resolution<F: Future>(future: F) -> (F::Output, Option<Look
     (result, Some(LookupSelection { observer, lookups }))
 }
 
-#[cfg(feature = "flow-observation")]
 /// One real physical attempt. Capture before starting I/O, not before admission.
 pub struct TransportAttempt {
     observer: FlowObserver,
@@ -425,7 +400,6 @@ pub struct TransportAttempt {
     finished: bool,
 }
 
-#[cfg(feature = "flow-observation")]
 impl TransportAttempt {
     pub fn start(
         server_addr: Option<SocketAddr>,
@@ -461,208 +435,11 @@ impl TransportAttempt {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 impl Drop for TransportAttempt {
     fn drop(&mut self) {
         self.finish(TransportStatus::Cancelled, Some(TransportError::Cancelled));
     }
 }
 
-/// Inert twin: uninhabited types keep `Option<_>` fields zero-sized and every
-/// hook folds away, so call sites need no feature gates.
-#[cfg(not(feature = "flow-observation"))]
-mod inert {
-    use std::future::Future;
-    use std::net::{IpAddr, SocketAddr};
-    use std::pin::Pin;
-
-    use futures_util::FutureExt;
-
-    use super::{
-        FlowContext, FlowEvent, Milestone, ResolutionLocation, TransportError, TransportStatus,
-    };
-
-    #[derive(Clone, Debug)]
-    pub enum FlowObserver {}
-
-    impl FlowObserver {
-        #[inline]
-        pub fn context(&self) -> FlowContext {
-            match *self {}
-        }
-
-        #[inline]
-        pub fn with_context(&self, _context: FlowContext) -> Self {
-            match *self {}
-        }
-
-        #[inline]
-        pub fn publish(&self, _event: FlowEvent) {
-            match *self {}
-        }
-
-        #[inline]
-        pub fn milestone_once(&self, _milestone: Milestone) {
-            match *self {}
-        }
-
-        #[inline]
-        pub fn scope<F: Future>(&self, _future: F) -> F {
-            match *self {}
-        }
-
-        #[inline]
-        pub fn sync_scope<T>(&self, _build: impl FnOnce() -> T) -> T {
-            match *self {}
-        }
-    }
-
-    #[inline]
-    pub fn current() -> Option<FlowObserver> {
-        None
-    }
-
-    #[inline]
-    pub(crate) fn is_suppressed() -> bool {
-        false
-    }
-
-    // Only the rprx VMess relay re-scopes a captured observer in inert builds.
-    #[cfg(feature = "rprx")]
-    #[inline]
-    pub(crate) fn scope<F: Future>(_observer: Option<FlowObserver>, future: F) -> F {
-        future
-    }
-
-    #[inline]
-    pub fn without<F: Future>(future: F) -> F {
-        future
-    }
-
-    #[inline]
-    pub(crate) fn without_target_milestones<F: Future>(future: F) -> F {
-        future
-    }
-
-    #[inline]
-    pub fn milestone(_milestone: Milestone) {}
-
-    #[derive(Clone, Debug)]
-    pub(crate) struct RelayedPipe;
-
-    impl RelayedPipe {
-        #[inline]
-        pub(crate) const fn new() -> Self {
-            Self
-        }
-
-        #[inline]
-        pub(crate) fn poll_write(
-            &self,
-            write: impl FnOnce() -> std::task::Poll<std::io::Result<usize>>,
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            write()
-        }
-
-        #[inline]
-        pub(crate) fn take(&self, _relayed: u64) -> Option<RelayedRequest> {
-            None
-        }
-    }
-
-    pub(crate) enum RelayedRequest {}
-
-    impl RelayedRequest {
-        pub(crate) async fn write<F: Future>(self, _write: Pin<&mut F>) -> F::Output {
-            match self {}
-        }
-    }
-
-    #[derive(Debug)]
-    pub(crate) struct DriverRequest;
-
-    impl DriverRequest {
-        #[inline]
-        pub(crate) const fn new() -> Self {
-            Self
-        }
-
-        #[inline]
-        pub(crate) fn capture(&mut self) {}
-
-        #[inline]
-        pub(crate) fn drive<T>(&self, poll: impl FnOnce() -> T) -> T {
-            poll()
-        }
-
-        #[inline]
-        pub(crate) fn release(&mut self) {}
-
-        #[inline]
-        pub(crate) fn discard(&mut self) {}
-    }
-
-    #[inline]
-    pub(crate) fn request_write<F: Future>(future: Pin<&mut F>) -> Pin<&mut F> {
-        future
-    }
-
-    #[inline]
-    pub(crate) fn observe_chain_request<F: Future>(future: F) -> F {
-        future
-    }
-
-    pub enum LookupSelection {}
-
-    impl LookupSelection {
-        #[inline]
-        pub fn selected_ip(&self, _ip: IpAddr) {
-            match *self {}
-        }
-    }
-
-    #[inline]
-    pub fn observe_resolution<F: Future>(
-        future: F,
-    ) -> impl Future<Output = (F::Output, Option<LookupSelection>)> {
-        future.map(|output| (output, None))
-    }
-
-    pub enum TransportAttempt {}
-
-    impl TransportAttempt {
-        #[inline]
-        pub fn start(
-            _server_addr: Option<SocketAddr>,
-            _resolution_location: ResolutionLocation,
-        ) -> Option<Self> {
-            None
-        }
-
-        #[inline]
-        pub fn finish(&mut self, _status: TransportStatus, _error: Option<TransportError>) {
-            match *self {}
-        }
-    }
-
-    const _: () = assert!(size_of::<Option<FlowObserver>>() == 0);
-    const _: () = assert!(size_of::<Option<TransportAttempt>>() == 0);
-    const _: () = assert!(size_of::<RelayedPipe>() == 0);
-    const _: () = assert!(size_of::<DriverRequest>() == 0);
-}
-
-#[cfg(all(not(feature = "flow-observation"), feature = "rprx"))]
-pub(crate) use inert::scope;
-#[cfg(not(feature = "flow-observation"))]
-pub(crate) use inert::{
-    DriverRequest, RelayedPipe, is_suppressed, observe_chain_request, request_write,
-    without_target_milestones,
-};
-#[cfg(not(feature = "flow-observation"))]
-pub use inert::{
-    FlowObserver, LookupSelection, TransportAttempt, current, milestone, observe_resolution,
-    without,
-};
-
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod tests;

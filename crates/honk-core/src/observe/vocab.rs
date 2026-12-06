@@ -109,3 +109,20 @@ impl From<RoutingSource> for RuleSource {
         }
     }
 }
+
+#[cfg(feature = "native-api")]
+macro_rules! serialize_vocab {
+    ($($ty:ty),+) => { $(impl serde::Serialize for $ty {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.as_str()) }
+    })+ };
+}
+#[cfg(feature = "native-api")]
+serialize_vocab!(
+    Network,
+    ConnectionState,
+    ConnectionMilestone,
+    Plane,
+    DomainSource,
+    RoutingSource,
+    RuleSource
+);

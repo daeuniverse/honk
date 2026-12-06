@@ -728,7 +728,7 @@ fn pool_preflight_is_readonly_and_rejects_stale_authority() {
             .pick_candidate_for_target(
                 &manager.groups["score"].group,
                 &target,
-                &mut Vec::new(),
+                (&mut Vec::new(), None),
                 0,
                 effects,
                 super::super::selection::ScoreSelectionRules::default(),

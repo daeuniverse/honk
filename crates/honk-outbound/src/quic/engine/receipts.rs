@@ -8,14 +8,12 @@ pub(crate) type SendReceipt = oneshot::Receiver<bool>;
 
 pub(crate) enum ReceiptSink {
     Oneshot(oneshot::Sender<bool>),
-    #[cfg(feature = "flow-observation")]
     Observer(crate::runtime::flow_observation::Submission),
 }
 impl ReceiptSink {
     fn pending(&self) -> bool {
         match *self {
             Self::Oneshot(ref tx) => !tx.is_closed(),
-            #[cfg(feature = "flow-observation")]
             Self::Observer(ref submission) => submission.pending(),
         }
     }
@@ -24,7 +22,6 @@ impl ReceiptSink {
             Self::Oneshot(tx) => {
                 let _ = tx.send(confirmed);
             }
-            #[cfg(feature = "flow-observation")]
             Self::Observer(s) => s.notify(confirmed),
         }
     }
@@ -110,7 +107,7 @@ impl SendReceipts {
         notifications
     }
 
-    #[cfg(all(test, feature = "flow-observation"))]
+    #[cfg(test)]
     pub(super) fn intersects(&self, id: u64, range: &Range<u64>) -> bool {
         self.pending
             .range((id, range.start + 1)..=(id, u64::MAX))

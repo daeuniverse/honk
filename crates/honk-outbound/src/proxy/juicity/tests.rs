@@ -727,7 +727,6 @@ async fn dropping_the_transport_releases_the_stream() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn request_observation_follows_each_flow() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};

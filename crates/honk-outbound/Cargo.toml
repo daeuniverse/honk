@@ -84,8 +84,6 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 # handlers nor VLESS runtime pools/carrier semaphores. Unit backend tests remain.
 rprx = []
 socket-protect = []
-flow-observation = []
-owned-tasks = []
 quic-test-support = []
 
 [[bench]]

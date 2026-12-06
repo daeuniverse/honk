@@ -57,7 +57,6 @@ async fn local_answers_bypass_network_admission_even_after_its_deadline() {
             expected
         );
     }
-    #[cfg(feature = "owned-tasks")]
     {
         let registry = crate::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
         let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
@@ -237,7 +236,6 @@ async fn silent_aaaa_keeps_a_answer_within_family_budget() {
 
 #[tokio::test]
 async fn truncated_udp_answer_retries_over_tcp() {
-    #[cfg(feature = "flow-observation")]
     if run_global_test_in_child("bootstrap::tests::truncated_udp_answer_retries_over_tcp") {
         return;
     }
@@ -293,11 +291,8 @@ async fn truncated_udp_answer_retries_over_tcp() {
     });
 
     let resolver = BootstrapResolver::parse(&format!("udp://{server}")).unwrap();
-    #[cfg(feature = "flow-observation")]
     let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-    #[cfg(feature = "flow-observation")]
     let parent = uuid::Uuid::new_v4();
-    #[cfg(feature = "flow-observation")]
     let observer = {
         use crate::runtime::flow_observation::{FlowContext, FlowObserver};
         let events = std::sync::Arc::clone(&events);
@@ -313,12 +308,8 @@ async fn truncated_udp_answer_retries_over_tcp() {
         )
     };
     let query = resolver.query("many-records.invalid");
-    #[cfg(feature = "flow-observation")]
     let ips = observer.scope(query).await.unwrap();
-    #[cfg(not(feature = "flow-observation"))]
-    let ips = query.await.unwrap();
     assert_eq!(ips, vec![a]);
-    #[cfg(feature = "flow-observation")]
     {
         use crate::runtime::flow_observation::FlowEvent;
 
@@ -485,7 +476,6 @@ async fn test_query_ech_config_via_bootstrap_udp() {
     assert_eq!(query_ech_config("1.2.3.4").await.unwrap(), None);
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn observed_bootstrap_lookup_preserves_source_lineage_and_cancellation() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};

@@ -281,7 +281,6 @@ async fn udp_domain_reply_requires_exact_captured_target() {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn udp_request_observation_follows_each_source_view() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};

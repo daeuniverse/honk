@@ -302,7 +302,6 @@ async fn connect_marked_inner(
     let resolution = crate::bootstrap::resolve(host);
     // Lookup observation enlarges the resolver future embedded by every dial
     // wrapper above this one; inert builds keep their unboxed resolver.
-    #[cfg(feature = "flow-observation")]
     let resolution = Box::pin(resolution);
     let (resolution, selection) =
         crate::runtime::flow_observation::observe_resolution(resolution).await;

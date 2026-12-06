@@ -38,7 +38,6 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
         }
     }
 }
-#[cfg(feature = "flow-observation")]
 mod flow {
     use super::*;
     use crate::proxy::request_observation_support::{milestones, observed};

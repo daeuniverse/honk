@@ -540,7 +540,7 @@ impl ProxyRegistry {
         let dial =
             std::pin::pin!(chain.dial_route_tcp(&runtime, target, target_domain, connect_timeout));
         let result = generation
-            .scope_dials(crate::runtime::scope_unowned(dial))
+            .scope_dials(crate::runtime::scope_owner(None, dial))
             .await?;
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation shut down during dial");
@@ -736,7 +736,7 @@ impl ProxyRegistry {
         let dial =
             std::pin::pin!(chain.dial_route_udp(&runtime, target, target_domain, connect_timeout));
         let result = generation
-            .scope_dials(crate::runtime::scope_unowned(dial))
+            .scope_dials(crate::runtime::scope_owner(None, dial))
             .await?;
         if generation.is_shutdown() {
             anyhow::bail!("outbound runtime generation shut down during dial");

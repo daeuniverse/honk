@@ -211,7 +211,6 @@ pub struct AliveDialerSet {
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     health_changed: tokio::sync::Notify,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
-    #[cfg(feature = "owned-tasks")]
     health_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     so_mark: Option<u32>,
     last_emergency_tcp: Mutex<HashMap<Uuid, Instant>>,
@@ -272,7 +271,6 @@ impl AliveDialerSet {
             health_mode,
             health_changed: tokio::sync::Notify::new(),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
-            #[cfg(feature = "owned-tasks")]
             health_resolver_tasks: Mutex::new(None),
             so_mark: None,
             last_emergency_tcp: Mutex::new(HashMap::new()),

@@ -70,7 +70,6 @@ async fn ephemeral_guard_releases_session_when_probe_is_aborted() {
     .expect("the connection must close on abort");
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_ephemeral_close_joins_drivers_after_closed_session_was_pruned() {
     use futures_util::FutureExt as _;
@@ -97,7 +96,6 @@ async fn native_ephemeral_close_joins_drivers_after_closed_session_was_pruned() 
     ));
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_ephemeral_close_joins_cancelled_pool_factory_before_releasing_capacity() {
     use futures_util::FutureExt as _;
@@ -121,7 +119,6 @@ async fn native_ephemeral_close_joins_cancelled_pool_factory_before_releasing_ca
     assert!(!anytls.pool.has_usable_session());
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_production_factory_and_drivers_travel_with_reused_runtime() {
     use futures_util::FutureExt as _;
@@ -170,7 +167,6 @@ async fn native_production_factory_and_drivers_travel_with_reused_runtime() {
     ));
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_production_close_joins_factory_cancelled_before_first_poll() {
     use futures_util::FutureExt as _;
@@ -797,7 +793,6 @@ async fn shared_source_speculative_loser_unregisters_sid_synchronously() {
 
 /// The opener's flow must not be credited with other flows' first flush:
 /// each confirmed source send reports in its own context.
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn shared_source_confirmed_send_reports_in_caller_context_only() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};

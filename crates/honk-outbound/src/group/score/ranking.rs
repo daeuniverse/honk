@@ -6,7 +6,7 @@ use super::{
     SCORE_SWITCH_FULL_EVIDENCE, ScoreSelectionContext, ScoreSnapshot, SelectionHistoryKey,
     SelectionReason, SelectionReasonKey, StateInner, Stats, comparison,
 };
-use crate::group::observation;
+use crate::group::observation::GroupTrace;
 use honk_config::node::Node;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -35,12 +35,12 @@ pub(super) fn decision(
     group: &str,
     context: &ScoreSelectionContext,
     nodes: &[&Node],
-    origins: super::super::ScoreView<'_, '_>,
+    (origins, trace): (super::super::ScoreView<'_, '_>, Option<&mut GroupTrace>),
     now: Instant,
     apply: bool,
 ) -> Option<Decision> {
     let view = comparison::View::new(inner, group, context, nodes, now);
-    let (mut decision, evaluation) = ordinary_decision(&view, origins, apply)?;
+    let (mut decision, evaluation) = ordinary_decision(&view, (origins, trace), apply)?;
     if decision.ordinary.index != decision.pairs.reference {
         decision.pairs = view.pairs(
             (&decision.scores, decision.baseline),
@@ -55,7 +55,7 @@ pub(super) fn decision(
 /// The ordinary choice alone: no verification evidence, and pairs stay bound to the incumbent.
 fn ordinary_decision<'a>(
     view: &comparison::View<'a>,
-    origins: super::super::ScoreView<'_, '_>,
+    (origins, trace): (super::super::ScoreView<'_, '_>, Option<&mut GroupTrace>),
     apply: bool,
 ) -> Option<(
     Decision,
@@ -63,7 +63,7 @@ fn ordinary_decision<'a>(
 )> {
     ordinary_decision_with_pool(
         view,
-        origins,
+        (origins, trace),
         apply,
         view.inner.evaluation(view.group, view.context.network),
     )
@@ -71,7 +71,7 @@ fn ordinary_decision<'a>(
 
 fn ordinary_decision_with_pool<'a>(
     view: &comparison::View<'a>,
-    origins: super::super::ScoreView<'_, '_>,
+    (origins, mut trace): (super::super::ScoreView<'_, '_>, Option<&mut GroupTrace>),
     apply: bool,
     stored: Option<&'a super::evaluation::EvaluationSet>,
 ) -> Option<(
@@ -122,14 +122,17 @@ fn ordinary_decision_with_pool<'a>(
     let incumbent = inner
         .selection_history
         .peek(&SelectionHistoryKey::new(group, context))
-        .inspect(|history| observation::previous_node(history.current))
+        .inspect(|history| {
+            if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+                d.previous_member = None;
+                d.previous_leaf_node_id = Some(history.current);
+            }
+        })
         .and_then(|history| nodes.iter().position(|node| node.id == history.current))
         .filter(|index| membership[*index]);
     if !membership.iter().any(|member| *member) {
-        if observation::active() {
-            for node in nodes {
-                observation::score_eligible(node.id, false);
-            }
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.scores(nodes.iter().map(|node| (node.id, false, None)));
         }
         return None;
     }
@@ -139,14 +142,21 @@ fn ordinary_decision_with_pool<'a>(
             .zip(&membership)
             .filter_map(|(score, member)| member.then_some(score)),
     );
-    if observation::active() {
-        for ((node, score), member) in nodes.iter().zip(&scores).zip(&membership) {
-            let eligible = *member && normal_eligible(score, baseline);
-            observation::score_eligible(node.id, eligible);
-            if eligible {
-                observation::score(node.id, utility(score, baseline));
-            }
-        }
+    if let Some(d) = trace.and_then(GroupTrace::row) {
+        d.scores(
+            nodes
+                .iter()
+                .zip(&scores)
+                .zip(&membership)
+                .map(|((node, score), member)| {
+                    let eligible = *member && normal_eligible(score, baseline);
+                    (
+                        node.id,
+                        eligible,
+                        eligible.then(|| utility(score, baseline)),
+                    )
+                }),
+        );
     }
     let reference = incumbent
         .unwrap_or_else(|| best_index(&scores, nodes, baseline, |index| membership[index]).index);

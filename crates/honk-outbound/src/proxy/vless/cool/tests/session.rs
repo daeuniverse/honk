@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn refused_end_task_closes_the_carrier() {
     let owner = Arc::new(crate::runtime::TaskOwner::default());
@@ -58,7 +57,6 @@ async fn fragmented_and_coalesced_responses_are_demultiplexed() {
     session.close();
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn shared_xudp_records_each_business_target_once_without_carrying_opener_context() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};

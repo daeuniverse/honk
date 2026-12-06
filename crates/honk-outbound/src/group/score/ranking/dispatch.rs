@@ -13,14 +13,14 @@ impl ScorePolicyState {
         group: &str,
         context: &ScoreSelectionContext,
         nodes: &[&Node],
-        origins: ScoreView<'_, '_>,
+        (origins, trace): (ScoreView<'_, '_>, Option<&mut GroupTrace>),
         allow_trials: bool,
     ) -> Option<(usize, Option<Arc<budget::Work>>)> {
         self.rank_inner(
             Some(authority),
             group,
             context,
-            (nodes, origins),
+            ((nodes, origins), trace),
             Instant::now(),
             allow_trials,
         )
@@ -31,13 +31,13 @@ impl ScorePolicyState {
         group: &str,
         context: &ScoreSelectionContext,
         nodes: &[&Node],
-        origins: ScoreView<'_, '_>,
+        (origins, trace): (ScoreView<'_, '_>, Option<&mut GroupTrace>),
     ) -> Option<usize> {
         self.rank_inner(
             None,
             group,
             context,
-            (nodes, origins),
+            ((nodes, origins), trace),
             Instant::now(),
             false,
         )
@@ -64,7 +64,7 @@ impl ScorePolicyState {
         context: &ScoreSelectionContext,
         nodes: &[&Node],
         bootstrap: Option<(&ScoreSelectionContext, &[&Node], ScoreView<'_, '_>)>,
-        commit: bool,
+        (commit, mut trace): (bool, Option<&mut GroupTrace>),
     ) -> Option<usize> {
         let mut inner = self.inner.lock();
         if !inner
@@ -83,7 +83,7 @@ impl ScorePolicyState {
         {
             let (ordinary, full_nodes, origins) = bootstrap?;
             let view = comparison::View::new(&inner, group, ordinary, full_nodes, now);
-            let (choice, pool) = ordinary_decision(&view, origins, true)?;
+            let (choice, pool) = ordinary_decision(&view, (origins, trace.as_deref_mut()), true)?;
             let mut pool = pool.into_owned();
             pool.anchor(full_nodes[choice.ordinary.index].id, now);
             if commit {
@@ -96,10 +96,17 @@ impl ScorePolicyState {
             .as_ref()
             .or_else(|| inner.evaluation(group, context.network))?;
         let view = comparison::View::new(&inner, group, context, nodes, now);
-        let (choice, _) =
-            ordinary_decision_with_pool(&view, ScoreView::default(), false, Some(pool))?;
-        observation::metric("score_utility", None);
-        observe_reason(choice.ordinary.reason);
+        let (choice, _) = ordinary_decision_with_pool(
+            &view,
+            (ScoreView::default(), trace.as_deref_mut()),
+            false,
+            Some(pool),
+        )?;
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.metric = Some("score_utility");
+            d.tolerance_ms = None;
+        };
+        observe_reason(choice.ordinary.reason, trace);
         Some(choice.ordinary.index)
     }
 
@@ -115,7 +122,7 @@ impl ScorePolicyState {
             None,
             group,
             context,
-            (nodes, Default::default()),
+            ((nodes, Default::default()), None),
             now,
             false,
         )
@@ -141,7 +148,7 @@ impl ScorePolicyState {
             Some(&authority),
             group,
             context,
-            (nodes, Default::default()),
+            ((nodes, Default::default()), None),
             now,
             true,
         )
@@ -168,7 +175,7 @@ impl ScorePolicyState {
                 Some(&authority),
                 group,
                 context,
-                (nodes, Default::default()),
+                ((nodes, Default::default()), None),
                 now,
                 true,
             )
@@ -196,7 +203,7 @@ impl ScorePolicyState {
         authority: Option<&Arc<ScoreAuthority>>,
         group: &str,
         context: &ScoreSelectionContext,
-        view: (&[&Node], ScoreView<'_, '_>),
+        (view, mut trace): ((&[&Node], ScoreView<'_, '_>), Option<&mut GroupTrace>),
         now: Instant,
         allow_trials: bool,
     ) -> Option<(usize, Option<Arc<budget::Work>>)> {
@@ -205,7 +212,10 @@ impl ScorePolicyState {
             return None;
         }
         let mut inner = self.inner.lock();
-        observation::metric("score_utility", None);
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.metric = Some("score_utility");
+            d.tolerance_ms = None;
+        };
         let authorized = authority.is_some_and(|authority| {
             inner
                 .active_authority
@@ -214,14 +224,25 @@ impl ScorePolicyState {
         }) && inner.valid_groups.contains(group);
         if !authorized || origins.preview {
             let view = comparison::View::new(&inner, group, context, nodes, now);
-            return ordinary_decision(&view, origins, authorized && origins.preview).map(
-                |(decision, _)| {
-                    observe_reason(decision.ordinary.reason);
-                    (decision.ordinary.index, None)
-                },
-            );
+            return ordinary_decision(
+                &view,
+                (origins, trace.as_deref_mut()),
+                authorized && origins.preview,
+            )
+            .map(|(decision, _)| {
+                observe_reason(decision.ordinary.reason, trace.as_deref_mut());
+                (decision.ordinary.index, None)
+            });
         }
-        let mut decision = decision(&inner, group, context, nodes, origins, now, true)?;
+        let mut decision = decision(
+            &inner,
+            group,
+            context,
+            nodes,
+            (origins, trace.as_deref_mut()),
+            now,
+            true,
+        )?;
         let mut set = decision
             .evaluation
             .take()
@@ -304,21 +325,23 @@ impl ScorePolicyState {
                 selection.reason,
             );
         }
-        observe_reason(selection.reason);
+        observe_reason(selection.reason, trace);
         Some((selection.index, reservation))
     }
 }
 
-fn observe_reason(reason: SelectionReason) {
-    observation::reason(match reason {
-        SelectionReason::ColdExplore => "cold_explore",
-        SelectionReason::PeriodicExplore => "periodic_explore",
-        SelectionReason::ReliabilityWinner => "reliability_winner",
-        SelectionReason::PerformanceWinner => "performance_winner",
-        SelectionReason::IncumbentHeld => "incumbent_held",
-        SelectionReason::InsufficientEvidenceHeld => "insufficient_evidence_held",
-        SelectionReason::DirectionalTradeoffHeld => "directional_tradeoff_held",
-        SelectionReason::IncumbentIneligible => "incumbent_ineligible",
-        SelectionReason::FreshFailureBypass => "fresh_failure_bypass",
-    });
+fn observe_reason(reason: SelectionReason, trace: Option<&mut GroupTrace>) {
+    if let Some(d) = trace.and_then(GroupTrace::row) {
+        d.reason = match reason {
+            SelectionReason::ColdExplore => "cold_explore",
+            SelectionReason::PeriodicExplore => "periodic_explore",
+            SelectionReason::ReliabilityWinner => "reliability_winner",
+            SelectionReason::PerformanceWinner => "performance_winner",
+            SelectionReason::IncumbentHeld => "incumbent_held",
+            SelectionReason::InsufficientEvidenceHeld => "insufficient_evidence_held",
+            SelectionReason::DirectionalTradeoffHeld => "directional_tradeoff_held",
+            SelectionReason::IncumbentIneligible => "incumbent_ineligible",
+            SelectionReason::FreshFailureBypass => "fresh_failure_bypass",
+        };
+    };
 }

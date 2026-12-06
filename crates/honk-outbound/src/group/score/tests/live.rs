@@ -407,7 +407,7 @@ fn setup_quality_survives_neutral_completion_without_a_response() {
                     "score",
                     &target,
                     &nodes.iter().collect::<Vec<_>>(),
-                    Default::default()
+                    (Default::default(), None)
                 )
                 .unwrap(),
             1,
@@ -449,7 +449,7 @@ fn concurrent_failed_probe_cannot_retire_successful_probe_evidence() {
                 "score",
                 &target,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         1
@@ -534,7 +534,7 @@ fn warmup_setup_quality_remains_available_without_business_completions() {
                 "score",
                 &target,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         1

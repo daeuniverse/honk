@@ -451,7 +451,6 @@ async fn nested_physical_setups_share_progress_but_release_independent_permits()
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn captured_factory_keeps_pinned_server_address_outside_initial_scope() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

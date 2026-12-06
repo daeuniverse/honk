@@ -74,13 +74,13 @@ impl GroupManager {
         domain: ProbeDomain,
         ipver: IpVersion,
         group: &Group,
-        ancestors: &[&str],
+        (ancestors, mut trace): (&[&str], Option<&mut GroupTrace>),
         rules: score::selection::ScoreSelectionRules<'_>,
     ) -> Vec<Candidate<'a>> {
         if rules.routes && self.has_exits() {
             // Children already checked the complete path with these ancestors.
             let udp = domain != ProbeDomain::Tcp;
-            candidates.retain(|candidate| {
+            candidates.retain_mut(|candidate| {
                 let eligible = candidate.via.is_some()
                     || self.leaf_route_available(
                         candidate.node,
@@ -91,15 +91,18 @@ impl GroupManager {
                         rules.node_targets_only,
                     );
                 if !eligible || udp {
-                    observation::candidate(
-                        candidate,
-                        eligible,
-                        if eligible {
-                            "eligible"
-                        } else {
-                            "exit_unavailable"
-                        },
-                    );
+                    candidate.trace_row = trace.as_deref_mut().and_then(|t| {
+                        t.member(
+                            candidate.member(),
+                            Some(candidate.node),
+                            Some(eligible),
+                            if eligible {
+                                "eligible"
+                            } else {
+                                "exit_unavailable"
+                            },
+                        )
+                    });
                 }
                 eligible
             });
@@ -124,40 +127,42 @@ impl GroupManager {
             // dialed its current pick and recorded the result under the
             // sub-group's tag, so a sub-pick change re-evaluates with the
             // tag's state instead of leaking the old leaf's.
-            return candidates
-                .into_iter()
-                .filter(|c| {
-                    let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
-                        || alive.is_alive_for_url(c.tag(), url);
-                    observation::candidate(
-                        c,
-                        eligible,
+            candidates.retain_mut(|c| {
+                let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
+                    || alive.is_alive_for_url(c.tag(), url);
+                c.trace_row = trace.as_deref_mut().and_then(|t| {
+                    t.member(
+                        c.member(),
+                        Some(c.node),
+                        Some(eligible),
                         if eligible {
                             "eligible"
                         } else {
                             "custom_url_unavailable"
                         },
-                    );
-                    eligible
-                })
-                .collect();
+                    )
+                });
+                eligible
+            });
+            return candidates;
         }
-        candidates
-            .into_iter()
-            .filter(|c| {
-                let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
-                    || self.is_node_selectable_for_domain(c.node.id, domain, ipver);
-                observation::candidate(
-                    c,
-                    eligible,
+        candidates.retain_mut(|c| {
+            let eligible = c.node.protocol() == honk_config::types::NodeProtocol::Block
+                || self.is_node_selectable_for_domain(c.node.id, domain, ipver);
+            c.trace_row = trace.as_deref_mut().and_then(|t| {
+                t.member(
+                    c.member(),
+                    Some(c.node),
+                    Some(eligible),
                     if eligible {
                         "eligible"
                     } else {
                         "capability_or_health_unavailable"
                     },
-                );
-                eligible
-            })
-            .collect()
+                )
+            });
+            eligible
+        });
+        candidates
     }
 }

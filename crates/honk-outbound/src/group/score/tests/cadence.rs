@@ -100,7 +100,7 @@ fn new_targets_cannot_mint_exploration_and_peek_cannot_spend_it() {
                     "score",
                     &target,
                     &nodes.iter().collect::<Vec<_>>(),
-                    Default::default(),
+                    (Default::default(), None),
                 )
                 .unwrap();
         }
@@ -237,7 +237,7 @@ fn expired_backoff_gets_bounded_recovery_despite_normal_exclusion() {
         "score",
         &target,
         &node_refs,
-        Default::default(),
+        (Default::default(), None),
         expired,
         false,
     )
@@ -318,7 +318,7 @@ fn unchanged_failed_incumbent_allows_funded_recovery_without_free_trials() {
             "score",
             &target,
             &refs,
-            Default::default(),
+            (Default::default(), None),
             later,
             false,
         )
@@ -342,7 +342,7 @@ fn unchanged_failed_incumbent_allows_funded_recovery_without_free_trials() {
             "score",
             &target,
             &refs,
-            Default::default(),
+            (Default::default(), None),
             at,
             false,
         )
@@ -430,7 +430,7 @@ fn unchanged_failed_incumbent_allows_funded_recovery_without_free_trials() {
             "score",
             &target,
             &refs,
-            Default::default(),
+            (Default::default(), None),
             escape_at,
             false,
         )

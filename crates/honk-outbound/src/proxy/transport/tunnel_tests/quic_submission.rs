@@ -687,7 +687,6 @@ async fn graceful_final_websocket_close_keeps_the_attempts_pending_receipt() {
     .expect("graceful close lost pending physical evidence or the payload");
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn full_task_owner_survives_observed_final_quic_write() {
     timeout(TIMEOUT, async {

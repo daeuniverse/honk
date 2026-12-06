@@ -35,7 +35,7 @@ fn runtime_for(
             8,
             8,
             1,
-            cfg!(feature = "flow-observation"),
+            true,
             None,
         )
         .unwrap()

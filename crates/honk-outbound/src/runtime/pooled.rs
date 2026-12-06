@@ -259,7 +259,6 @@ impl NodeRuntime {
     }
 
     pub(super) fn request_close(&self) {
-        #[cfg(feature = "owned-tasks")]
         if let Some(owner) = &self.task_owner {
             owner.abort();
         }
@@ -280,7 +279,6 @@ impl NodeRuntime {
                 _ => {}
             }
         }
-        #[cfg(feature = "owned-tasks")]
         if let Some(owner) = &self.task_owner {
             owner.close().await;
         }

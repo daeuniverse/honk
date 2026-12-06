@@ -736,7 +736,6 @@ async fn ephemeral_guard_releases_quic_client_when_probe_is_aborted() {
     .expect("the guard Drop must drive the QUIC close after abort");
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_ephemeral_close_waits_for_quic_endpoint_idle() {
     let (server_endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
@@ -758,7 +757,6 @@ async fn native_ephemeral_close_waits_for_quic_endpoint_idle() {
     peer.await.unwrap();
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_close_drains_endpoint_from_cancelled_unpublished_handshake() {
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -777,7 +775,6 @@ async fn native_close_drains_endpoint_from_cancelled_unpublished_handshake() {
     std::net::UdpSocket::bind(local).unwrap();
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_production_close_drains_cancelled_quic_handshake() {
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -823,7 +820,6 @@ async fn native_production_close_drains_cancelled_quic_handshake() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
@@ -927,7 +923,6 @@ async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once()
     client.force_close().await;
 }
 
-#[cfg(all(feature = "flow-observation", feature = "owned-tasks"))]
 #[tokio::test]
 async fn synchronous_quic_start_failure_settles_one_failed_attempt() {
     use crate::runtime::flow_observation::{

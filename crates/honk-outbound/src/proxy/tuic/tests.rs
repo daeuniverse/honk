@@ -336,9 +336,7 @@ async fn assert_udp_session_id_rotation(datagrams: bool) {
         .unwrap();
     assert!(old_state.sessions.lock().contains_key(&u16::MAX));
 
-    #[cfg(feature = "flow-observation")]
     let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    #[cfg(feature = "flow-observation")]
     let observer = {
         use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
         let events = Arc::clone(&events);
@@ -358,10 +356,8 @@ async fn assert_udp_session_id_rotation(datagrams: bool) {
         )
     };
     let fresh = handler.udp_transport_via_client(Arc::clone(&client), target, None, timeout);
-    #[cfg(feature = "flow-observation")]
     let fresh = observer.scope(fresh);
     let fresh = fresh.await.unwrap();
-    #[cfg(feature = "flow-observation")]
     assert_eq!(
         events.lock().as_slice(),
         [

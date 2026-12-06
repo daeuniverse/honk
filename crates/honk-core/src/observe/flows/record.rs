@@ -247,13 +247,8 @@ pub(crate) struct SelectionDecision {
 pub(crate) struct SelectionCandidate {
     pub member_id: String,
     pub member_name: Option<String>,
-    pub leaf_node_id: Option<String>,
-    pub leaf_node_name: Option<String>,
-    pub eligible: Option<bool>,
-    pub sorting_latency_ms: Option<f64>,
-    pub score: Option<f64>,
-    pub selected: bool,
-    pub reason: &'static str,
+    #[serde(flatten)]
+    pub facts: honk_outbound::group::observation::CandidateFacts,
 }
 
 impl Selection {
@@ -272,8 +267,7 @@ impl Selection {
                             candidate.member_id.capacity()
                                 + optional_bytes([
                                     &candidate.member_name,
-                                    &candidate.leaf_node_id,
-                                    &candidate.leaf_node_name,
+                                    &candidate.facts.leaf_node_name,
                                 ])
                         })
                         .sum::<usize>()
@@ -298,6 +292,7 @@ pub(crate) struct OutboundAttempt {
     pub target_kind: &'static str,
     pub dial_ip: Option<IpAddr>,
     pub server_addr: Option<SocketAddr>,
+    #[serde(serialize_with = "resolution_location")]
     pub resolution_location: ResolutionLocation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_id: Option<String>,
@@ -381,6 +376,7 @@ pub(crate) enum StepData {
         attempt_id: String,
         #[serde(flatten)]
         attempt: OutboundAttempt,
+        #[serde(serialize_with = "transport_status")]
         status: TransportStatus,
         error: Option<FlowError>,
     },
@@ -773,12 +769,14 @@ fn sanitize_selections(
             }
             for candidate in &mut selection.candidates {
                 redact_display(&mut candidate.member_name, redacted, overflow);
-                redact_display(&mut candidate.leaf_node_name, redacted, overflow);
+                redact_display(&mut candidate.facts.leaf_node_name, redacted, overflow);
                 if !safe_text(&candidate.member_id)
-                    || !safe_text(candidate.reason)
-                    || !candidate.leaf_node_id.as_deref().is_none_or(safe_text)
-                    || !candidate.sorting_latency_ms.is_none_or(f64::is_finite)
-                    || !candidate.score.is_none_or(f64::is_finite)
+                    || !safe_text(candidate.facts.reason)
+                    || !candidate
+                        .facts
+                        .sorting_latency_ms
+                        .is_none_or(f64::is_finite)
+                    || !candidate.facts.score.is_none_or(f64::is_finite)
                 {
                     return false;
                 }
@@ -816,4 +814,17 @@ fn x_honk_mode_override<S: serde::Serializer>(
 
 fn rfc3339<S: serde::Serializer>(time: &SystemTime, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&crate::observe::timestamp(*time))
+}
+
+fn resolution_location<S: serde::Serializer>(
+    value: &ResolutionLocation,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_str())
+}
+fn transport_status<S: serde::Serializer>(
+    value: &TransportStatus,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_str())
 }

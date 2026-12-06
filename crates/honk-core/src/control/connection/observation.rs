@@ -323,11 +323,7 @@ impl ConnectionObservation {
         else {
             return;
         };
-        let decisions = crate::observe::flows::producer::map_selection_observation(
-            observation,
-            &selection.catalog,
-            &observer,
-        );
+        let decisions = selection.catalog.selections(observation, &observer);
         record
             .flow
             .observe_selection(selection.generation, decisions.clone());

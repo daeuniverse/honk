@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{
     MAX_RULE_VALUES, MAX_TEXT,
-    producer::{bounded, captured_selection, map_selection_observation},
+    producer::{bounded, captured_selection},
     record::{DnsRequestInput, DnsResponseInput, EvaluationInput, StepData},
 };
 use crate::dns::{
@@ -793,7 +793,7 @@ pub(crate) fn selection_evaluated(
         observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
         return Vec::new();
     };
-    let selections = map_selection_observation(observation, &catalog, &observer);
+    let selections = catalog.selections(observation, &observer);
     let context = observer.context();
     if !api.record_flow(
         context,

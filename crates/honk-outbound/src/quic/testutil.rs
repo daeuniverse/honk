@@ -149,9 +149,9 @@ mod observation_helpers {
     }
 }
 
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 pub(crate) use gate::*;
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod gate {
     use super::super::{DirectUdp, QuicClientConfig, QuicConnection};
     use futures_util::task::AtomicWaker;

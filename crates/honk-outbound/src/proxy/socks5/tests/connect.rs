@@ -210,7 +210,6 @@ async fn dial_over_relays_through_the_carrier() {
     assert_eq!(server.await.unwrap(), EXAMPLE_COM_80);
 }
 
-#[cfg(feature = "flow-observation")]
 mod request_observation {
     use super::*;
     use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};

@@ -559,7 +559,7 @@ fn one_unrelated_probe_cannot_suppress_comparable_http_pair() {
                 "score",
                 &aggregate,
                 &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
+                (Default::default(), None)
             )
             .unwrap(),
         2
@@ -669,7 +669,7 @@ fn exhausted_budget_and_retired_authority_leave_counters_unchanged() {
         "score",
         &target,
         &nodes.iter().collect::<Vec<_>>(),
-        Default::default(),
+        (Default::default(), None),
         true,
     );
     assert_eq!(

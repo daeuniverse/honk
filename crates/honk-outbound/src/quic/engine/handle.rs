@@ -54,7 +54,7 @@ impl std::fmt::Debug for QuicConnection {
     }
 }
 impl QuicConnection {
-    #[cfg(all(test, feature = "owned-tasks"))]
+    #[cfg(test)]
     pub(crate) fn shared_local_addr(&self) -> SocketAddr {
         self.shared().local
     }
@@ -457,7 +457,6 @@ impl QuicSendStream {
         }
     }
 
-    #[cfg(feature = "flow-observation")]
     pub(in crate::quic) fn poll_observed_write(
         &mut self,
         cx: &mut Context<'_>,

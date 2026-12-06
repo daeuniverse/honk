@@ -41,7 +41,7 @@ pub(crate) struct DirectUdp {
     pub(super) plain_send: Mutex<std::collections::VecDeque<Result<usize, i32>>>,
     #[cfg(test)]
     pub(super) before_plain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(all(test, feature = "flow-observation"))]
+    #[cfg(test)]
     pub(crate) gate: Option<Arc<crate::quic::testutil::SubmissionGate>>,
 }
 
@@ -84,7 +84,7 @@ impl DirectUdp {
             plain_send: Default::default(),
             #[cfg(test)]
             before_plain: Default::default(),
-            #[cfg(all(test, feature = "flow-observation"))]
+            #[cfg(test)]
             gate: None,
         })
     }
@@ -147,7 +147,7 @@ impl DirectUdp {
         let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
-            #[cfg(all(test, feature = "flow-observation"))]
+            #[cfg(test)]
             if let Some(g) = &self.gate {
                 g.receive().await;
             }
@@ -208,10 +208,10 @@ impl DirectUdp {
             } else {
                 (batch.segs[i].info.to, end - i)
             };
-            #[cfg(all(test, feature = "flow-observation"))]
+            #[cfg(test)]
             let count = if self.gate.is_some() { 1 } else { count };
             let dest = SockAddr::from(peer);
-            #[cfg(all(test, feature = "flow-observation"))]
+            #[cfg(test)]
             let confirmed = if let Some(g) = &self.gate {
                 let relevant = || {
                     let core = shared.core.lock();
@@ -225,7 +225,7 @@ impl DirectUdp {
             } else {
                 true
             };
-            #[cfg(not(all(test, feature = "flow-observation")))]
+            #[cfg(not(test))]
             let confirmed = true;
             let mut calls = 0;
             let outcome = self

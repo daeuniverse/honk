@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-#[cfg(feature = "flow-observation")]
 mod delivery;
 
 #[derive(Debug, Default)]
@@ -618,7 +617,6 @@ async fn grpc_reader_preserves_the_terminal_flush_through_websocket() {
 /// DATA a request queued may be written by the read side's poll; the carrier
 /// below still sees that request and can defer its event, and control frames
 /// either side's poll writes afterwards do not extend it.
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn grpc_request_written_by_the_read_driver_stays_deferrable() {
     use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};

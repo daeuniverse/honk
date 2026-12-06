@@ -328,7 +328,6 @@ async fn upload_batches_a_queued_burst_and_flushes_when_input_goes_idle() {
     assert!(relay.await.unwrap_err().is_cancelled());
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn runtime_shutdown_joins_vmess_relay_with_live_stream() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -716,7 +715,6 @@ async fn response_chunk_length_preserves_typed_carrier_failures_after_payload() 
     }
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn deferred_request_observation_follows_relay_write_not_stream_construction() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};

@@ -5,7 +5,6 @@ use crate::alive::HealthSignal::{
 
 mod exit;
 
-#[cfg(feature = "flow-observation")]
 mod observation;
 mod selector_networks;
 mod udp_selection;

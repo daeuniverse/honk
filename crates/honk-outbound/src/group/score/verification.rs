@@ -189,10 +189,13 @@ impl ScorePolicyState {
             group,
             context,
             members.0,
-            super::super::ScoreView {
-                origins,
-                ..Default::default()
-            },
+            (
+                super::super::ScoreView {
+                    origins,
+                    ..Default::default()
+                },
+                None,
+            ),
             now,
             false,
         )?;

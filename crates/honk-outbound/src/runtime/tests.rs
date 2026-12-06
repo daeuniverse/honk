@@ -574,7 +574,6 @@ async fn retirement_is_terminal_and_shutdown_remains_idempotent() {
     );
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     use futures_util::FutureExt as _;
@@ -624,7 +623,7 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     assert!(!anytls.pool.is_retired());
     assert!(old.scope_tasks(async { Ok(()) }).await.is_err());
     let fork = resumed.fork_for_dns().unwrap();
-    assert!(fork.owns_tasks());
+    assert!(fork.own_node_tasks);
     resumed.shutdown().await;
     assert!(
         fork.get(&node.id)
@@ -636,7 +635,6 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     fork.shutdown().await;
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_generation_deposits_stop_without_closing_reused_node_tasks() {
     let node = canonical_node("moved-tasks");
@@ -695,7 +693,6 @@ async fn generation_shutdown_joins_background_jobs_without_native_tracking() {
     assert!(!generation.tasks_failed());
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn ephemeral_close_reports_reaped_panic_but_not_intentional_abort() {
     for panic in [true, false] {
@@ -728,7 +725,6 @@ async fn ephemeral_close_reports_reaped_panic_but_not_intentional_abort() {
     }
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn cancelled_ephemeral_close_retains_owner_until_joined() {
     use futures_util::FutureExt as _;

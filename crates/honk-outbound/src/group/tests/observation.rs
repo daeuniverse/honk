@@ -74,13 +74,13 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                 decision
                     .candidates
                     .iter()
-                    .map(|row| row.leaf_node_id)
+                    .map(|row| row.facts.leaf_node_id)
                     .collect::<Vec<_>>(),
                 [Some(nodes[0].id), Some(nodes[1].id)]
             );
             if actual.mode == SelectionPlanMode::ColdUrlTest {
                 assert!(decision.selected_member.is_none());
-                assert!(decision.candidates.iter().all(|row| !row.selected));
+                assert!(decision.candidates.iter().all(|row| !row.facts.selected));
             } else {
                 assert_eq!(
                     member_id(&decision.selected_member),
@@ -90,7 +90,7 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                     decision
                         .candidates
                         .iter()
-                        .filter(|row| row.selected)
+                        .filter(|row| row.facts.selected)
                         .count(),
                     1
                 );
@@ -100,7 +100,7 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                     decision
                         .candidates
                         .iter()
-                        .all(|row| row.score.is_some_and(f64::is_finite))
+                        .all(|row| row.facts.score.is_some_and(f64::is_finite))
                 );
             }
         }
@@ -160,7 +160,7 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         decision
             .candidates
             .iter()
-            .map(|row| row.sorting_latency_ms)
+            .map(|row| row.facts.sorting_latency_ms)
             .collect::<Vec<_>>(),
         [Some(100.0), Some(80.0)]
     );
@@ -172,8 +172,8 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         Some(nodes[0].id)
     );
     assert_eq!(member_id(&decision.selected_member), Some(nodes[0].id));
-    assert_eq!(decision.candidates[0].eligible, Some(true));
-    assert_eq!(decision.candidates[0].sorting_latency_ms, Some(100.0));
+    assert_eq!(decision.candidates[0].facts.eligible, Some(true));
+    assert_eq!(decision.candidates[0].facts.sorting_latency_ms, Some(100.0));
 }
 
 #[test]
@@ -275,13 +275,17 @@ fn score_does_not_attach_utility_to_a_health_filtered_alias() {
                 }
         })
         .unwrap();
-    assert_eq!(excluded.eligible, Some(false));
-    assert!(!excluded.selected);
-    assert_eq!(excluded.score, None);
-    assert_eq!(excluded.reason, "custom_url_unavailable");
-    let selected = decision.candidates.iter().find(|row| row.selected).unwrap();
-    assert_eq!(selected.eligible, Some(true));
-    assert!(selected.score.is_some_and(f64::is_finite));
+    assert_eq!(excluded.facts.eligible, Some(false));
+    assert!(!excluded.facts.selected);
+    assert_eq!(excluded.facts.score, None);
+    assert_eq!(excluded.facts.reason, "custom_url_unavailable");
+    let selected = decision
+        .candidates
+        .iter()
+        .find(|row| row.facts.selected)
+        .unwrap();
+    assert_eq!(selected.facts.eligible, Some(true));
+    assert!(selected.facts.score.is_some_and(f64::is_finite));
 }
 
 #[test]
@@ -340,9 +344,9 @@ fn selected_subgroup_empty_members_and_final_selection_remain_distinct() {
         facts.decisions[0]
             .candidates
             .iter()
-            .any(|row| row.reason == "empty_member"
-                && row.eligible == Some(false)
-                && row.leaf_node_id.is_none())
+            .any(|row| row.facts.reason == "empty_member"
+                && row.facts.eligible == Some(false)
+                && row.facts.leaf_node_id.is_none())
     );
     assert_eq!(
         facts.decisions[0].selected_member,
@@ -387,7 +391,7 @@ fn rejected_family_and_final_preflight_survive_ipv4_fallback() {
         facts.decisions[0]
             .candidates
             .iter()
-            .all(|row| row.eligible == Some(false))
+            .all(|row| row.facts.eligible == Some(false))
     );
     assert!(facts.decisions[0].selected_member.is_none());
     assert_eq!(
@@ -419,7 +423,7 @@ fn fallback_reports_dead_incumbent_without_reconstructing_it_after_mutation() {
     let decision = &facts.decisions[0];
     assert_eq!(member_id(&decision.previous_member), Some(nodes[0].id));
     assert_eq!(member_id(&decision.selected_member), Some(nodes[1].id));
-    assert_eq!(decision.candidates[0].eligible, Some(false));
+    assert_eq!(decision.candidates[0].facts.eligible, Some(false));
     assert_eq!(decision.reason, "first_alive");
     let later = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     assert_eq!(
@@ -510,7 +514,7 @@ fn unsafe_display_names_are_omitted_without_changing_node_identity() {
         facts.decisions[0]
             .candidates
             .iter()
-            .all(|row| row.leaf_node_name.is_none()
+            .all(|row| row.facts.leaf_node_name.is_none()
                 && matches!(row.member, ObservedMember::Node { name: None, .. }))
     );
     assert_eq!(plan.entries[0].node.id, nodes[0].id);
@@ -552,12 +556,12 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
     let decision = &facts.decisions[0];
     assert!(!decision.applied);
     assert!(decision.selected_member.is_none());
-    assert!(decision.candidates.iter().all(|row| !row.selected));
+    assert!(decision.candidates.iter().all(|row| !row.facts.selected));
     assert_eq!(
         decision
             .candidates
             .iter()
-            .map(|row| row.leaf_node_id)
+            .map(|row| row.facts.leaf_node_id)
             .collect::<Vec<_>>(),
         [
             Some(nodes[3].id),
@@ -570,7 +574,7 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
         decision
             .candidates
             .iter()
-            .map(|row| row.sorting_latency_ms)
+            .map(|row| row.facts.sorting_latency_ms)
             .collect::<Vec<_>>(),
         [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
     );
@@ -605,7 +609,7 @@ fn cold_final_reports_candidates_without_inventing_a_winner() {
             .decisions
             .iter()
             .all(|decision| decision.selected_member.is_none()
-                && decision.candidates.iter().all(|row| !row.selected))
+                && decision.candidates.iter().all(|row| !row.facts.selected))
     );
 }
 

@@ -27,7 +27,6 @@ fn ws_node() -> Node {
     node
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
     use crate::proxy::request_observation_support::{gated_ws_frame, milestones, observed};

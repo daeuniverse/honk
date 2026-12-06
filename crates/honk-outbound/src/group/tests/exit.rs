@@ -1604,6 +1604,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         &all,
     );
     let candidate = |name: &'static str, node| Candidate {
+        trace_row: None,
         via: None,
         node,
         attribution: Vec::new(),
@@ -1629,7 +1630,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
             ProbeDomain::DataUdp,
             IpVersion::V4,
             group,
-            ancestors,
+            (ancestors, None),
             crate::group::score::selection::ScoreSelectionRules::default(),
         );
         let change = region.change();
