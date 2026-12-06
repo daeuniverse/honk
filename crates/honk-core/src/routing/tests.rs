@@ -488,25 +488,42 @@ fn test_mac_and_process_name_combined() {
 
 #[test]
 fn test_normalize_mac() {
-    assert_eq!(
-        normalize_mac("aa:bb:cc:dd:ee:ff"),
-        Some("aa:bb:cc:dd:ee:ff".into())
-    );
-    assert_eq!(
-        normalize_mac("AA-BB-CC-DD-EE-FF"),
-        Some("aa:bb:cc:dd:ee:ff".into())
-    );
-    assert_eq!(
-        normalize_mac("aabb.ccdd.eeff"),
-        Some("aa:bb:cc:dd:ee:ff".into())
-    );
-    assert_eq!(
-        normalize_mac("aabbccddeeff"),
-        Some("aa:bb:cc:dd:ee:ff".into())
-    );
-    assert_eq!(normalize_mac("aa:bb:cc:dd:ee"), None);
-    assert_eq!(normalize_mac("aa:bb:cc:dd:ee:gg"), None);
-    assert_eq!(normalize_mac(""), None);
+    let expected = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+    for input in [
+        "aa:bb:cc:dd:ee:ff",
+        "AA:BB:CC:DD:EE:FF",
+        "AA-BB-CC-DD-EE-FF",
+        "aabb.ccdd.eeff",
+        "AABB.CCDD.EEFF",
+        "aabbccddeeff",
+        "AABBCCDDEEFF",
+    ] {
+        assert_eq!(normalize_mac_bytes(input), Some(expected), "{input}");
+        assert_eq!(
+            normalize_mac(input).as_deref(),
+            Some("aa:bb:cc:dd:ee:ff"),
+            "{input}"
+        );
+    }
+    for invalid in [
+        "",
+        "aa:bb:cc:dd:ee",
+        "aa:bb:cc:dd:ee:gg",
+        "€€€€",
+        "+a:bb:cc:dd:ee:ff",
+        "-a:bb:cc:dd:ee:ff",
+        ":::aabbccddeeff:::",
+        "a:b:c:d:e:f:0:1:2:3:4:5",
+        "aa-bb:cc.dd:ee-ff",
+        "aa:bb:cc:dd-ee:ff",
+        "aa:bb:cc:dd:ee:ff:",
+        "aabb.ccdd.eeff.",
+        "aabb:ccdd:eeff",
+        "aa.bb.cc.dd.ee.ff",
+    ] {
+        assert_eq!(normalize_mac_bytes(invalid), None, "{invalid}");
+        assert_eq!(normalize_mac(invalid), None, "{invalid}");
+    }
 }
 
 #[test]
