@@ -351,7 +351,7 @@ pub(super) async fn run(
     };
     tokio::select! {
         result = survivor => { result.map_err(SpliceError::Io)?; }
-        _ = super::drain_idle(0, || survivor_cnt.load(Ordering::Relaxed)) => {}
+        _ = super::drain_idle(|| survivor_cnt.load(Ordering::Relaxed)) => {}
     }
     Ok((
         progress.upload.load(Ordering::Relaxed) - baseline.0,

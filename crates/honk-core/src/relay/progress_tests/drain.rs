@@ -323,6 +323,42 @@ async fn idle_before_eof_stays_open_and_accepted_short_writes_renew_the_drain() 
         counters.assert_counts(full, full);
         assert_eq!(receiver.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
     }
+
+    // A write into the queue can finish before the owner accepts those bytes.
+    let (mut queue, mut owner) = tokio::io::duplex(LAST.len());
+    let (up, down) = (CopyProgress::default(), CopyProgress::default());
+    let eof = tokio::sync::Notify::new();
+    let accepted = std::cell::Cell::new(0);
+    let mut source = LAST;
+    let copy = copy_way(
+        &mut source,
+        &mut queue,
+        &down,
+        &eof,
+        false,
+        None,
+        (|| {}, |_| {}),
+    );
+    let mut relay = std::pin::pin!(join_copy(pending(), copy, &up, &down, &eof, None, || {
+        accepted.get()
+    }));
+    let start = Instant::now();
+    assert!(futures::poll!(relay.as_mut()).is_pending());
+    sleep_until(start + WINDOW / 2).await;
+    assert_eq!(owner.read_u8().await.unwrap(), LAST[0]);
+    accepted.set(1);
+    let renewed = Instant::now() + WINDOW;
+    assert!(futures::poll!(relay.as_mut()).is_pending());
+    sleep_until(start + WINDOW).await;
+    assert!(
+        futures::poll!(relay.as_mut()).is_pending(),
+        "owner acceptance did not renew the drain"
+    );
+    sleep_until(renewed).await;
+    assert_eq!(
+        relay.now_or_never().unwrap().unwrap(),
+        ((0, LAST.len() as u64), true)
+    );
 }
 
 #[tokio::test(start_paused = true)]

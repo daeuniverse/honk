@@ -912,7 +912,7 @@ async fn join_copy(
     let cutoff = async {
         // SPSC writes finish when queued, so also count the owner's later TCP writes.
         eof.notified().await;
-        drain::drain_copy_idle(upload, download, accepted_download).await;
+        drain::drain_idle(|| (upload.snapshot(), download.snapshot(), accepted_download())).await;
     };
     // A pending codec can exhaust the copy task's budget before the timer is polled.
     let expired = tokio::select! {
@@ -1292,7 +1292,7 @@ mod tests {
             assert_eq!((&reply[..], uploaded), (&b"down"[..], feed.eof()));
         }
 
-        // EOF after idle shrink still bounds a silent peer via drain_copy_idle.
+        // Idle shrink must not postpone the silent peer's EOF drain deadline.
         {
             let (mut feed, rd) = Feeder::new();
             let (_app_rx, client_wr) = tokio::io::duplex(64);
@@ -1476,79 +1476,6 @@ mod tests {
     #[tokio::test]
     async fn relay_auto_flushes_trojan_grpc_sniff_prefix_without_more_input() {
         trojan_grpc_request_response(true).await;
-    }
-
-    /// A silent peer must not pin the copy relay forever either: after the
-    /// client EOFs, the surviving direction is cut at the drain deadline.
-    #[tokio::test]
-    async fn test_relay_tcp_drain_deadline_reaps_silent_peer() {
-        // Blackhole: accept and hold the socket, never read or write.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                std::mem::forget(stream);
-            }
-        });
-        let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let front = front_listener.local_addr().unwrap();
-        let relay = tokio::spawn(async move {
-            let (client, client_addr) = front_listener.accept().await.unwrap();
-            let upstream = TcpStream::connect(backend).await.unwrap();
-            relay_tcp(client, upstream, client_addr, backend)
-                .await
-                .unwrap()
-        });
-
-        let mut client = TcpStream::connect(front).await.unwrap();
-        let payload = vec![7u8; 64 * 1024];
-        client.write_all(&payload).await.unwrap();
-        client.shutdown().await.unwrap();
-
-        let stats = tokio::time::timeout(std::time::Duration::from_secs(5), relay)
-            .await
-            .expect("relay pinned by silent peer")
-            .unwrap();
-        assert_eq!(stats.client_to_proxy, payload.len() as u64);
-    }
-
-    /// A survivor that keeps making progress past the deadline must not be
-    /// cut: the deadline counts idle time, not total time.
-    #[tokio::test]
-    async fn test_relay_tcp_drain_tolerates_slow_active_survivor() {
-        const CHUNKS: usize = 6;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut sink = Vec::new();
-            stream.read_to_end(&mut sink).await.unwrap();
-            // Outlast several drain deadlines (500ms in tests) while always
-            // staying within one deadline of the previous chunk.
-            for _ in 0..CHUNKS {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                stream.write_all(&[9u8; 1024]).await.unwrap();
-            }
-        });
-        let front_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let front = front_listener.local_addr().unwrap();
-        let relay = tokio::spawn(async move {
-            let (client, client_addr) = front_listener.accept().await.unwrap();
-            let upstream = TcpStream::connect(backend).await.unwrap();
-            relay_tcp(client, upstream, client_addr, backend)
-                .await
-                .unwrap()
-        });
-
-        let mut client = TcpStream::connect(front).await.unwrap();
-        client.write_all(&[7u8; 4096]).await.unwrap();
-        client.shutdown().await.unwrap();
-
-        let stats = tokio::time::timeout(std::time::Duration::from_secs(10), relay)
-            .await
-            .expect("active survivor was cut at the deadline")
-            .unwrap();
-        assert_eq!(stats.proxy_to_client, (CHUNKS * 1024) as u64);
     }
 
     /// When the drain does cut a stalled survivor, the stats keep the
