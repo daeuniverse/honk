@@ -53,13 +53,13 @@ fn retryable_error(error: anyhow::Error) -> anyhow::Result<anyhow::Error> {
 }
 
 fn admit_score_attempt(
-    feedback: Option<&honk_outbound::group::ScoreAttempt>,
-    original: &mut Option<honk_outbound::group::ScoreContinuation>,
-) -> anyhow::Result<Option<honk_outbound::group::ScoreBusinessGuard>> {
+    feedback: Option<&honk_outbound::group::ScoreRoute>,
+    original: &mut Option<honk_outbound::group::ScoreRoute>,
+) -> anyhow::Result<Option<crate::observe::meter::CoreFlowMeter>> {
     feedback
         .map(|feedback| {
-            let business = feedback.begin()?;
-            original.get_or_insert_with(|| business.continuation());
+            let business = crate::observe::meter::CoreFlowMeter::admit(feedback)?;
+            original.get_or_insert_with(|| business.origin());
             Ok(business)
         })
         .transpose()
@@ -365,7 +365,7 @@ impl UpstreamPool {
         entry: &UpstreamEntry,
         route: &DnsDialRoute,
         raw_query: &[u8],
-        business: Option<honk_outbound::group::ScoreBusinessGuard>,
+        business: Option<crate::observe::meter::CoreFlowMeter>,
         route_failures: &mut RouteFailures,
     ) -> anyhow::Result<Vec<u8>> {
         Box::pin(async move {
@@ -408,7 +408,7 @@ impl UpstreamPool {
         entry: &UpstreamEntry,
         route: &DnsDialRoute,
         raw_query: &[u8],
-        original: &mut Option<honk_outbound::group::ScoreContinuation>,
+        original: &mut Option<honk_outbound::group::ScoreRoute>,
         route_failures: &mut RouteFailures,
     ) -> anyhow::Result<Vec<u8>> {
         let exchange = async {

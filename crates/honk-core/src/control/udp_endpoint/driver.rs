@@ -1091,7 +1091,9 @@ pub(super) fn settle_send(
                 if let Some(started_at) = started_at {
                     reporter.tx_completed(length as u64, started_at);
                 } else {
-                    reporter.tx(length as u64);
+                    if reporter.has_score() {
+                        reporter.transfer_at(length as u64, 0, Instant::now());
+                    }
                 }
             });
             outbound_tracker.add_bytes(length as u64, 0);

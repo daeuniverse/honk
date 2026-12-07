@@ -22,11 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::observe::meter::CoreFlowMeter;
 use honk_config::Config;
-use honk_outbound::group::{
-    ScoreAttempt, ScoreBusinessGuard, ScoreContinuation, ScoreOutcome, ScoreReporter,
-    SharedGroupManager,
-};
+use honk_outbound::group::{ScoreOutcome, ScoreRoute, SharedGroupManager};
 use honk_outbound::proxy::{AsyncReadWrite, ProxyRegistry};
 use honk_outbound::runtime::SharedRuntimeRegistry;
 use tokio::io::AsyncWriteExt;
@@ -204,7 +202,7 @@ async fn decide_route(
     ctx: &UiDownloadContext,
     host: &str,
     port: u16,
-    original: Option<&ScoreContinuation>,
+    original: Option<&ScoreRoute>,
 ) -> anyhow::Result<UiRoute> {
     let detour = ctx
         .config
@@ -283,7 +281,7 @@ async fn fetch_routed(
     stop: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<bool> {
     let mut url = url.to_string();
-    let mut original_business: Option<ScoreContinuation> = None;
+    let mut original_business: Option<ScoreRoute> = None;
     for _ in 0..=MAX_REDIRECTS {
         let (parsed, host, port) = parse_download_url(&url)?;
         let route = tokio::select! {
@@ -314,7 +312,7 @@ async fn fetch_routed(
             ProxiedFetch::Stopped => return Ok(false),
             ProxiedFetch::Redirect(location) => {
                 if let Some(original) = original_attempt {
-                    original_business = Some(original.continuation()?);
+                    original_business = Some(original.origin()?);
                 }
                 url = parsed.join(&location)?.to_string();
                 debug!(url = %url, "external UI download following redirect");
@@ -327,15 +325,14 @@ async fn fetch_routed(
 /// Direct fetch on a bypass-marked socket, streaming with the archive size cap.
 async fn fetch_direct(
     url: &str,
-    feedback: Option<ScoreAttempt>,
+    feedback: Option<ScoreRoute>,
     archive: &mut ArchiveFile,
     stop: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<ProxiedFetch> {
     let reporter = feedback
         .as_ref()
-        .map(ScoreAttempt::begin)
-        .transpose()?
-        .map(ScoreBusinessGuard::start);
+        .map(crate::observe::meter::CoreFlowMeter::admit)
+        .transpose()?;
     let result = tokio::select! {
         biased;
         _ = download_stopped(stop) => Ok(ProxiedFetch::Stopped),
@@ -385,7 +382,7 @@ enum UiResponseFailure {
 async fn fetch_proxied(
     registry: &ProxyRegistry,
     proxy: &crate::download_route::DownloadProxy,
-    feedback: Option<ScoreAttempt>,
+    feedback: Option<ScoreRoute>,
     (url, host, port): (&reqwest::Url, &str, u16),
     archive: &mut ArchiveFile,
     stop: &mut Option<watch::Receiver<bool>>,
@@ -405,9 +402,8 @@ async fn fetch_proxied(
         result = async {
             reporter = feedback
                 .as_ref()
-                .map(ScoreAttempt::begin)
-                .transpose()?
-                .map(ScoreBusinessGuard::start);
+                .map(crate::observe::meter::CoreFlowMeter::admit)
+                .transpose()?;
             stamp = proxy.admit_route_health();
             let stream = tunnel.dial().await.map_err(|error| {
                 error.context("external UI download dial failed")
@@ -456,7 +452,7 @@ async fn proxied_get(
     stream: Box<dyn AsyncReadWrite>,
     url: &reqwest::Url,
     archive: &mut ArchiveFile,
-    reporter: &Option<ScoreReporter>,
+    reporter: &Option<CoreFlowMeter>,
     by: tokio::time::Instant,
 ) -> anyhow::Result<ProxiedFetch> {
     let prepared = client
@@ -482,10 +478,9 @@ async fn receive(
     mut response: crate::marked_http::Response,
     url: &str,
     archive: &mut ArchiveFile,
-    reporter: &Option<ScoreReporter>,
+    reporter: &Option<CoreFlowMeter>,
 ) -> anyhow::Result<ProxiedFetch> {
     if let Some(reporter) = reporter {
-        reporter.first_response();
         reporter.tx(url.len() as u64);
     }
     if crate::marked_http::followed_redirect(response.status()) {
@@ -1548,7 +1543,6 @@ mod tests {
         assert_eq!(
             feedback
                 .attributions()
-                .iter()
                 .map(|attribution| attribution.group.as_str())
                 .collect::<Vec<_>>(),
             ["ui-parent", "ui-child"]
@@ -1574,8 +1568,8 @@ mod tests {
         else {
             panic!("Score group must resolve to a proxy leaf");
         };
-        assert_eq!(proxy.target.node.id, nodes[1].id);
-        let reporter = feedback.unwrap().begin().unwrap().start();
+        assert_eq!(proxy.target.node.id, nodes[0].id);
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(&(feedback.unwrap())).unwrap();
         reporter.setup_succeeded();
         reporter.finish(ScoreOutcome::Success);
 
@@ -1640,7 +1634,6 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .attributions()
-                .iter()
                 .map(|attribution| attribution.group.as_str())
                 .collect::<Vec<_>>(),
             ["ui-direct"]
@@ -1662,12 +1655,9 @@ mod tests {
         else {
             panic!("Score group must still resolve to direct");
         };
-        feedback
+        crate::observe::meter::CoreFlowMeter::admit(&(feedback.unwrap()))
             .unwrap()
-            .begin()
-            .unwrap()
-            .start()
-            .setup_failed(ScoreOutcome::Timeout);
+            .finish(ScoreOutcome::Timeout);
     }
 
     /// The rustls default provider is process-global, so only a child may break it.
@@ -1793,22 +1783,6 @@ mod tests {
             ..Default::default()
         };
         let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
-        // Trials only serve challengers trailing the selection's completions.
-        let seed = manager
-            .feedback_for_node(
-                nodes[0].id,
-                ScoreSelectionContext::aggregate(
-                    SelectionNetwork::Tcp,
-                    ProbeDomain::Tcp,
-                    IpVersion::V4,
-                ),
-            )
-            .unwrap()
-            .start();
-        seed.setup_succeeded();
-        seed.tx(1);
-        seed.rx(1);
-        seed.finish(ScoreOutcome::Success);
         let mut registry = ProxyRegistry::new();
         registry.register(ProtocolEntry::new(
             NodeProtocol::Socks5,
@@ -1847,7 +1821,7 @@ mod tests {
                 cost.cold_available,
                 cost.refunded
             ),
-            (1, 1, 3, 1, 2, 0)
+            (1, 0, 3, 0, 0, 0)
         );
         assert_eq!(manager.score_state().root_business_starts(), 1);
     }

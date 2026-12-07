@@ -3,7 +3,7 @@
 //! group it names, like every other download honk makes itself.
 
 use honk_config::subscription::Subscription;
-use honk_outbound::group::ScoreContinuation;
+use honk_outbound::group::ScoreRoute;
 use tokio::time::Instant;
 
 use crate::download_route::{Detour, Failed, NoUsableNode, Request, Via};
@@ -157,7 +157,7 @@ pub(super) enum Hop<'a> {
     /// admitted Score business, which later hops continue.
     Routed {
         routing: &'a Routing,
-        original: Option<ScoreContinuation>,
+        original: Option<ScoreRoute>,
     },
 }
 

@@ -1,9 +1,7 @@
 use super::*;
 use honk_config::group::GroupPolicy;
 use honk_outbound::alive::HealthSignal::ForceDown;
-use honk_outbound::group::{
-    GroupManager, ScoreOutcome, ScoreSelectionContext, ScoreSource, ScoreTarget, SelectionNetwork,
-};
+use honk_outbound::group::{ScoreOutcome, ScoreSelectionContext, ScoreTarget, SelectionNetwork};
 
 async fn get_json(app: &TestApp, path: &str) -> serde_json::Value {
     let response = http_client().get(app.url(path)).send().await.unwrap();
@@ -20,25 +18,6 @@ fn context(network: SelectionNetwork) -> ScoreSelectionContext {
         },
         IpVersion::V4,
     )
-}
-
-fn business_success(
-    manager: &GroupManager,
-    node: &Node,
-    context: &ScoreSelectionContext,
-    response: bool,
-) {
-    let reporter = manager
-        .feedback_for_node(node.id, context.clone())
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    if response {
-        reporter.first_response();
-    }
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
 }
 
 #[tokio::test]
@@ -87,37 +66,6 @@ async fn score_stats_count_only_committed_switches_and_distinguish_ineligible_in
             target_family: Some(IpVersion::V4),
             ..context(network)
         };
-        for (index, node) in nodes.iter().enumerate() {
-            let plan = manager.selection_plan_for_target("auto", &context);
-            assert_eq!(plan.entries[0].node.id, node.id);
-            let reporter = plan.entries[0]
-                .feedback
-                .as_ref()
-                .unwrap()
-                .begin()
-                .unwrap()
-                .start();
-            // Cold exploration reaches the challenger only once the selection has evidence.
-            if index == 0 {
-                reporter.setup_succeeded();
-                reporter.tx(1);
-                reporter.first_response();
-                reporter.rx(1);
-                reporter.finish(ScoreOutcome::Success);
-            } else {
-                reporter.finish(ScoreOutcome::Cancelled);
-            }
-            assert_eq!(
-                get_json(&app, "/stats").await["score"]["groups"][0][label]["ordinarySwitch"],
-                0
-            );
-        }
-        for node in &nodes {
-            for _ in 0..16 {
-                business_success(&manager, node, &context, true);
-            }
-        }
-
         let first = manager.selection_plan_for_target("auto", &context);
         let incumbent = first.entries[0].node.id;
         let first_stats = get_json(&app, "/stats").await;
@@ -134,10 +82,16 @@ async fn score_stats_count_only_committed_switches_and_distinguish_ineligible_in
 
         for _ in 0..3 {
             manager
-                .feedback_for_node(incumbent, context.clone())
+                .score_route_for_node(incumbent, context.clone())
                 .unwrap()
-                .start()
-                .setup_failed(ScoreOutcome::Timeout);
+                .admit(std::time::Instant::now())
+                .unwrap()
+                .finish(
+                    ScoreOutcome::Timeout,
+                    false,
+                    false,
+                    std::time::Instant::now(),
+                );
         }
         let switched = manager.selection_plan_for_target("auto", &context);
         let challenger = nodes.iter().find(|node| node.id != incumbent).unwrap();
@@ -250,9 +204,10 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
     };
     drop(
         manager
-            .feedback_for_node(a.id, private_context)
+            .score_route_for_node(a.id, private_context)
             .unwrap()
-            .start(),
+            .admit(std::time::Instant::now())
+            .unwrap(),
     );
     let before = get_json(&app, "/stats").await;
     for path in ["/proxies", "/proxies/auto"] {
@@ -271,9 +226,9 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
             assert_eq!(summary["state"], "provisional");
             assert_eq!(summary["challengers"], serde_json::json!([]));
             assert_eq!(summary["coverage"]["candidates"], candidates);
-            assert_eq!(summary["coverage"]["pending"], candidates);
-            assert_eq!(summary["question"], "availability");
-            assert_eq!(summary["nextAction"], "nextBusinessFlow");
+            assert_eq!(summary["coverage"]["pending"], 0);
+            assert_eq!(summary["question"], "none");
+            assert_eq!(summary["nextAction"], "none");
             assert_eq!(summary["network"], network);
             assert_eq!(summary["targetSpecific"], false);
             assert!(summary["targetFamily"].is_null());
@@ -312,182 +267,4 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
     }
     let after = get_json(&app, "/stats").await;
     assert_eq!(before["score"], after["score"]);
-}
-
-#[tokio::test]
-async fn score_verification_separates_probe_comparison_from_business_usability() {
-    let nodes = [make_node("fast"), make_node("slow")];
-    let group = Group {
-        name: "auto".into(),
-        policy: GroupPolicy::Score,
-        nodes: nodes.iter().map(|node| node.id).collect(),
-        ..Default::default()
-    };
-    let config = Config {
-        nodes: nodes.to_vec(),
-        groups: vec![group],
-        ..Default::default()
-    };
-    let app = spawn_app_with_config(config.clone(), "", "").await;
-    let manager = app.state.group_manager.read().clone();
-    let context = ScoreSelectionContext {
-        target: Some(ScoreTarget::domain("business-private.example", 443)),
-        target_family: Some(IpVersion::V4),
-        ..context(SelectionNetwork::Tcp)
-    };
-    for (node, latency) in nodes.iter().zip([10, 100]) {
-        for _ in 0..16 {
-            let reporter = manager
-                .feedback_for_node(node.id, context.clone())
-                .unwrap()
-                .with_source(ScoreSource::HealthProbe)
-                .start();
-            reporter.probe_latency(Duration::from_millis(latency));
-            reporter.finish(ScoreOutcome::Success);
-        }
-    }
-    let probes = get_json(&app, "/proxies/auto").await;
-    let verification = &probes["scoreVerification"]["tcp"];
-    assert_eq!(verification["state"], "provisional");
-    let challenger = &verification["challengers"][0];
-    assert_eq!(challenger["name"], "slow");
-    assert_eq!(challenger["basis"], "configuredProbe");
-    assert_eq!(challenger["relation"], "selectedFaster");
-    assert_eq!(verification["question"], "availability");
-    assert_eq!(verification["nextAction"], "nextBusinessFlow");
-
-    for node in &nodes {
-        for _ in 0..16 {
-            business_success(&manager, node, &context, false);
-        }
-    }
-    manager.selection_plan_for_target("auto", &context);
-    let observed = get_json(&app, "/proxies/auto").await;
-    let verification = &observed["scoreVerification"]["tcp"];
-    assert_eq!(observed["now"], "fast");
-    assert_eq!(verification["state"], "observedUsable");
-    assert_eq!(
-        verification["challengers"],
-        serde_json::json!([{
-            "name": "slow", "basis": "configuredProbe", "relation": "selectedFaster",
-            "reporters": 4, "validForMs": verification["challengers"][0]["validForMs"],
-        }])
-    );
-    // Configured probes never settle a pair question, so the slower member stays pending.
-    assert_eq!(
-        verification["coverage"],
-        serde_json::json!({
-            "scope": "all", "candidates": 2, "evaluated": 2, "unevaluated": 0, "pending": 1,
-        })
-    );
-    assert_eq!(verification["question"], "response");
-    assert_eq!(verification["nextAction"], "nextBusinessFlow");
-    let validity = verification["challengers"][0]["validForMs"]
-        .as_u64()
-        .unwrap();
-    assert!(validity > 0 && validity <= 120_000);
-    assert_eq!(observed["scoreVerification"]["udp"]["state"], "provisional");
-
-    let before = get_json(&app, "/stats").await;
-    assert_eq!(
-        before["score"]["groups"][0]["verification"]["tcp"]["usableSelections"],
-        1
-    );
-    for path in ["/proxies", "/proxies/auto", "/stats"] {
-        get_json(&app, path).await;
-    }
-    assert_eq!(get_json(&app, "/stats").await["score"], before["score"]);
-
-    let replacement = GroupManager::with_alive_set_and_score_state(
-        &config.groups,
-        &config.nodes,
-        Some(app.state.alive_set.clone()),
-        manager.score_state(),
-    );
-    replacement.publish_score_membership();
-    *app.state.group_manager.write() = Arc::new(replacement);
-    let reloaded = get_json(&app, "/proxies/auto").await;
-    let verification = &reloaded["scoreVerification"]["tcp"];
-    assert_eq!(verification["state"], "provisional");
-    assert_eq!(verification["challengers"], serde_json::json!([]));
-    assert_eq!(verification["question"], "availability");
-    assert_eq!(verification["nextAction"], "nextBusinessFlow");
-
-    let manager = app.state.group_manager.read().clone();
-    for node in &nodes {
-        manager
-            .feedback_for_node(node.id, context.clone())
-            .unwrap()
-            .start()
-            .finish(ScoreOutcome::Timeout);
-    }
-    let failed = get_json(&app, "/proxies/auto").await;
-    assert_eq!(failed["scoreVerification"]["tcp"]["state"], "provisional");
-    assert_eq!(failed["scoreVerification"]["tcp"]["question"], "recovery");
-}
-
-#[tokio::test]
-async fn score_verification_keeps_singleton_aggregate_availability_separate_from_target_response() {
-    let node = make_node("single");
-    let app = spawn_app_with_config(
-        Config {
-            nodes: vec![node.clone()],
-            groups: vec![Group {
-                name: "auto".into(),
-                policy: GroupPolicy::Score,
-                nodes: vec![node.id],
-                ..Default::default()
-            }],
-            ..Default::default()
-        },
-        "",
-        "",
-    )
-    .await;
-    let manager = app.state.group_manager.read().clone();
-    let mut reporters = Vec::new();
-    for network in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
-        let context = ScoreSelectionContext {
-            target: Some(ScoreTarget::domain("business-private.example", 443)),
-            target_family: Some(IpVersion::V6),
-            ..context(network)
-        };
-        for _ in 0..4 {
-            let reporter = manager
-                .feedback_for_node(node.id, context.clone())
-                .unwrap()
-                .start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.first_response();
-            reporter.rx(1);
-            reporters.push(reporter);
-        }
-    }
-    let observed = get_json(&app, "/proxies/auto").await;
-    for network in ["tcp", "udp"] {
-        let verification = &observed["scoreVerification"][network];
-        assert_eq!(verification["state"], "observedUsable");
-        assert_eq!(verification["challengers"], serde_json::json!([]));
-        assert_eq!(verification["coverage"]["candidates"], 1);
-        assert_eq!(verification["question"], "none");
-        assert_eq!(verification["nextAction"], "none");
-        assert_eq!(verification["targetSpecific"], false);
-        assert!(verification["targetFamily"].is_null());
-    }
-    assert!(
-        !observed["scoreVerification"]
-            .to_string()
-            .contains("business-private.example")
-    );
-    for reporter in reporters {
-        reporter.finish(ScoreOutcome::Cancelled);
-    }
-    let cancelled = get_json(&app, "/proxies/auto").await;
-    for network in ["tcp", "udp"] {
-        assert_eq!(
-            cancelled["scoreVerification"][network]["state"],
-            "observedUsable"
-        );
-    }
 }

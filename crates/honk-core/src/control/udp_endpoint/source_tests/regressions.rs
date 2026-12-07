@@ -335,7 +335,10 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let context = score_context(target_b);
     let before = manager
         .get_score_selection_for_network("score", honk_outbound::group::SelectionNetwork::Udp);
-    let reporter = manager.feedback_for_node(node.id, context).unwrap().start();
+    let reporter = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager.score_route_for_node(node.id, context).unwrap()),
+    )
+    .unwrap();
 
     for _ in 0..49 {
         alive.apply_signal(TrafficFailure(
@@ -385,24 +388,16 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
 fn train_score_context(
     manager: &honk_outbound::group::GroupManager,
     preferred: uuid::Uuid,
-    other: uuid::Uuid,
+    _other: uuid::Uuid,
     context: &honk_outbound::group::ScoreSelectionContext,
 ) {
-    for _ in 0..8 {
-        let preferred_reporter = manager
-            .feedback_for_node(preferred, context.clone())
+    for _ in 0..2 {
+        let route = manager
+            .score_route_for_node(preferred, context.clone())
+            .unwrap();
+        crate::observe::meter::CoreFlowMeter::admit(&route)
             .unwrap()
-            .start();
-        preferred_reporter.setup_succeeded();
-        preferred_reporter.finish_setup_only();
-
-        let other_reporter = manager
-            .feedback_for_node(other, context.clone())
-            .unwrap()
-            .start();
-        std::thread::sleep(Duration::from_millis(1));
-        other_reporter.setup_succeeded();
-        other_reporter.finish_setup_only();
+            .finish(ScoreOutcome::NodeFailure);
     }
     assert_eq!(
         manager
@@ -455,15 +450,19 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     let context_b = score_context(target_b);
     train_score_context(&manager_a, node.id, other_id, &context_a);
     train_score_context(&manager_b, node.id, other_id, &context_b);
-    let reporter_a = manager_a
-        .feedback_for_node(node.id, context_a.clone())
-        .unwrap()
-        .start();
+    let reporter_a = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager_a
+            .score_route_for_node(node.id, context_a.clone())
+            .unwrap()),
+    )
+    .unwrap();
     reporter_a.setup_succeeded();
-    let reporter_b = manager_b
-        .feedback_for_node(node.id, context_b.clone())
-        .unwrap()
-        .start();
+    let reporter_b = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager_b
+            .score_route_for_node(node.id, context_b.clone())
+            .unwrap()),
+    )
+    .unwrap();
     reporter_b.setup_succeeded();
 
     let mut lease_a = reserve_source(&pool, &stats, client_addr, target_a, node.id);
@@ -890,10 +889,12 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
             &stats,
         )
         .await;
-        let reporter = managers[index]
-            .feedback_for_node(node.id, contexts[index].clone())
-            .unwrap()
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(managers[index]
+                .score_route_for_node(node.id, contexts[index].clone())
+                .unwrap()),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         let endpoint = source_endpoint(&pool, attachment, target, &stats, node.id, Some(reporter));
         if index < 3 {

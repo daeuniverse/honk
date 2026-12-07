@@ -23,7 +23,6 @@ pub(in crate::control) struct SelectorWarmResources {
     pub(in crate::control) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
     pub(in crate::control) connection_pool: Arc<ConnectionPool>,
-    pub(in crate::control) group_manager: crate::group::SharedGroupManager,
     pub(in crate::control) stats: Arc<StatsManager>,
     pub(in crate::control) selected_ids:
         Arc<parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>>,
@@ -191,7 +190,6 @@ pub(in crate::control) async fn warm_selector_candidate(
             generation,
             proxy_registry,
             connection_pool,
-            group_manager,
             stats,
             bare_warm,
             ..
@@ -215,30 +213,11 @@ pub(in crate::control) async fn warm_selector_candidate(
         }
 
         if descriptor.supports_warm(&node, honk_outbound::proxy::WarmRequirement::Session) {
-            let reporter = group_manager
-                .read()
-                .feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .map(|feedback| {
-                    feedback
-                        .with_source(crate::group::ScoreSource::Warmup)
-                        .start()
-                });
             match proxy_registry
                 .warm_session(Arc::clone(&generation), node.id, connect_timeout)
                 .await
             {
                 Ok(honk_outbound::proxy::WarmOutcome::Ready) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_succeeded();
-                        reporter.finish_setup_only();
-                    }
                     if let Some(addr) = bare_warm.lock().remove(&node.id) {
                         connection_pool.purge_bare(&addr);
                     }
@@ -247,20 +226,10 @@ pub(in crate::control) async fn warm_selector_candidate(
                 }
                 Ok(honk_outbound::proxy::WarmOutcome::NotApplicable) => {}
                 Err(error) if generation.is_shutdown() => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                    }
                     debug!(node = %node.name, %error, "Selector warm generation ended");
                     return;
                 }
                 Err(error) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_failed(if error.is::<tokio::time::error::Elapsed>() {
-                            crate::group::ScoreOutcome::Timeout
-                        } else {
-                            crate::group::ScoreOutcome::from_error(&error)
-                        });
-                    }
                     debug!(node = %node.name, %error, "Selector warm session failed");
                     return;
                 }
@@ -271,21 +240,6 @@ pub(in crate::control) async fn warm_selector_candidate(
             return;
         };
         if !connection_pool.has_live_bare_entry(&addr) {
-            let reporter = group_manager
-                .read()
-                .feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .map(|feedback| {
-                    feedback
-                        .with_source(crate::group::ScoreSource::Warmup)
-                        .start()
-                });
             let epoch = honk_outbound::util::current_network_epoch();
             let stream = match generation
                 .scope_dials(honk_outbound::util::connect_outbound(
@@ -295,35 +249,15 @@ pub(in crate::control) async fn warm_selector_candidate(
                 .await
             {
                 Ok(_) if generation.is_shutdown() => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                    }
                     return;
                 }
                 Ok(stream) => stream,
                 Err(error) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_failed(if error.kind() == io::ErrorKind::TimedOut {
-                            crate::group::ScoreOutcome::Timeout
-                        } else {
-                            crate::group::ScoreOutcome::from_io_error(&error)
-                        });
-                    }
                     debug!(node = %node.name, %error, "Selector warm bare TCP failed");
                     return;
                 }
             };
-            if connection_pool.deposit_tcp(epoch, &addr, stream).await {
-                if let Some(reporter) = &reporter {
-                    reporter.setup_succeeded();
-                    reporter.finish_setup_only();
-                }
-            } else {
-                if let Some(reporter) = &reporter {
-                    reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                        io::ErrorKind::ConnectionAborted,
-                    ));
-                }
+            if !connection_pool.deposit_tcp(epoch, &addr, stream).await {
                 return;
             }
         }
@@ -590,66 +524,14 @@ impl ControlPlane {
             Duration::from_millis(config.global.connect_timeout_ms)
         };
         let proxy_registry = self.proxy_registry.clone();
-        let group_manager = self.group_manager.clone();
         let dispatch = Arc::new(
             move |generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
                   node_id: uuid::Uuid| {
                 let proxy_registry = proxy_registry.clone();
-                let group_manager = group_manager.clone();
                 async move {
-                    let reporter = generation
-                        .get(&node_id)
-                        .filter(|runtime| {
-                            honk_outbound::descriptor::descriptor(runtime.node.protocol())
-                                .supports_warm(
-                                    &runtime.node,
-                                    honk_outbound::proxy::WarmRequirement::Udp,
-                                )
-                        })
-                        .and_then(|_| {
-                            group_manager.read().feedback_for_node(
-                                node_id,
-                                crate::group::ScoreSelectionContext::aggregate(
-                                    crate::group::SelectionNetwork::Udp,
-                                    ProbeDomain::DataUdp,
-                                    IpVersion::V4,
-                                ),
-                            )
-                        })
-                        .map(|feedback| {
-                            feedback
-                                .with_source(crate::group::ScoreSource::Warmup)
-                                .start()
-                        });
-                    let result = proxy_registry
-                        .warm_udp(generation.clone(), node_id, connect_timeout)
-                        .await;
-                    match &result {
-                        Ok(honk_outbound::proxy::WarmOutcome::Ready) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_succeeded();
-                                reporter.finish_setup_only();
-                            }
-                        }
-                        Ok(honk_outbound::proxy::WarmOutcome::NotApplicable) => {}
-                        Err(_) if generation.is_shutdown() => {
-                            if let Some(reporter) = &reporter {
-                                reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_failed(
-                                    if error.is::<tokio::time::error::Elapsed>() {
-                                        crate::group::ScoreOutcome::Timeout
-                                    } else {
-                                        crate::group::ScoreOutcome::from_error(error)
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    result
+                    proxy_registry
+                        .warm_udp(generation, node_id, connect_timeout)
+                        .await
                 }
             },
         );
@@ -700,7 +582,6 @@ impl ControlPlane {
                 generation,
                 proxy_registry: self.proxy_registry.clone(),
                 connection_pool: self.connection_pool.clone(),
-                group_manager: self.group_manager.clone(),
                 stats: self.stats.clone(),
                 selected_ids: self.selector_warm_ids.clone(),
                 bare_warm: self.selector_bare_warm.clone(),

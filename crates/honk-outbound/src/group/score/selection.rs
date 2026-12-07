@@ -12,7 +12,6 @@ pub(in crate::group) struct ExcludedScoreLeaf<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::group) struct ScoreSelectionRules<'a> {
     pub(in crate::group) cold_urltest: bool,
-    pub(in crate::group) allow_trials: bool,
     pub(in crate::group) excluded: Option<&'a ExcludedScoreLeaf<'a>>,
     pub(in crate::group) selector: Option<&'a SelectorState>,
     /// The root group's `routes`: false when no group the root reaches has
@@ -30,7 +29,7 @@ impl Default for ScoreSelectionRules<'_> {
     fn default() -> Self {
         Self {
             cold_urltest: false,
-            allow_trials: true,
+
             excluded: None,
             selector: None,
             routes: true,
@@ -42,117 +41,6 @@ impl Default for ScoreSelectionRules<'_> {
 }
 
 impl super::GroupManager {
-    /// Shared scorer handle for fallible reload construction.
-    pub fn score_state(&self) -> Arc<ScorePolicyState> {
-        Arc::clone(&self.score_state)
-    }
-
-    /// Publish committed group/leaf membership and prune only removed pairs.
-    /// Extant non-Score groups remain valid for reporters started before a
-    /// policy change; new selection creates feedback only for Score groups.
-    pub fn publish_score_membership(&self) {
-        let groups = self.groups.keys().cloned().collect::<Vec<_>>();
-        let membership = self
-            .groups
-            .values()
-            .map(|entry| &entry.group)
-            .flat_map(|group| {
-                self.reachable_leaf_nodes_in_group(&group.name)
-                    .into_iter()
-                    .map(move |node| (group.name.clone(), node.id))
-            });
-        self.score_state
-            .publish_generation(Arc::clone(&self.score_authority), groups, membership);
-    }
-
-    /// Aggregate scorer feedback for concrete work scheduled by leaf ID.
-    /// Every Score group that recursively contains the leaf is attributed
-    /// once, regardless of how many nested paths reach it.
-    pub fn feedback_for_node(
-        &self,
-        node_id: Uuid,
-        context: ScoreSelectionContext,
-    ) -> Option<ScoreFeedback> {
-        let attributions: Vec<_> = self
-            .groups
-            .values()
-            .map(|entry| &entry.group)
-            .filter(|group| group.policy == honk_config::group::GroupPolicy::Score)
-            .filter(|group| self.group_reaches_node(&group.name, node_id))
-            .map(|group| ScoreAttribution {
-                group: group.name.clone(),
-                node_id,
-            })
-            .collect();
-        (!attributions.is_empty() && self.score_state.is_current_authority(&self.score_authority))
-            .then(|| {
-                ScoreFeedback::new(
-                    Arc::clone(&self.score_state),
-                    Arc::clone(&self.score_authority),
-                    context,
-                    attributions,
-                )
-            })
-    }
-
-    /// Attribute configured HTTP quality only to groups checking the same URL.
-    pub fn feedback_for_http_probe(
-        &self,
-        node_id: Uuid,
-        context: ScoreSelectionContext,
-        probe_url: &str,
-        default_probe_url: &str,
-    ) -> Option<ScoreFeedback> {
-        let attributions: Vec<_> = self
-            .groups
-            .values()
-            .map(|entry| &entry.group)
-            .filter(|group| group.policy == honk_config::group::GroupPolicy::Score)
-            .filter(|group| group.check_url.as_deref().unwrap_or(default_probe_url) == probe_url)
-            .filter(|group| self.group_reaches_node(&group.name, node_id))
-            .map(|group| ScoreAttribution {
-                group: group.name.clone(),
-                node_id,
-            })
-            .collect();
-        (!attributions.is_empty() && self.score_state.is_current_authority(&self.score_authority))
-            .then(|| {
-                ScoreFeedback::new(
-                    Arc::clone(&self.score_state),
-                    Arc::clone(&self.score_authority),
-                    context,
-                    attributions,
-                )
-                .with_source(ScoreSource::HealthProbe)
-            })
-    }
-
-    /// Feedback for work explicitly attributed to one Score group.
-    /// Selected leaves should use their plan-carried feedback.
-    pub fn feedback_for_group_node(
-        &self,
-        group_name: &str,
-        node_id: Uuid,
-        context: ScoreSelectionContext,
-    ) -> Option<ScoreFeedback> {
-        self.groups
-            .get(group_name)
-            .map(|entry| &entry.group)
-            .filter(|group| group.policy == honk_config::group::GroupPolicy::Score)
-            .filter(|_| self.score_state.is_current_authority(&self.score_authority))
-            .map(|group| {
-                ScoreFeedback::new(
-                    Arc::clone(&self.score_state),
-                    Arc::clone(&self.score_authority),
-                    context,
-                    vec![ScoreAttribution {
-                        group: group.name.clone(),
-                        node_id,
-                    }],
-                )
-            })
-    }
-
     /// Connectivity admission for exit routes and UDP-capable configured chains.
     /// Preview avoids Score membership changes, counters and trial reservations.
     pub fn routed_group_available(
@@ -181,7 +69,6 @@ impl super::GroupManager {
                 0,
                 super::SelectionEffects::Preview,
                 ScoreSelectionRules {
-                    allow_trials: false,
                     selector: selector.as_deref(),
                     routes: entry.routes,
                     ..Default::default()
@@ -212,7 +99,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> super::ScoreSelectionPlan<'_> {
         self.dial_plan_for_target(group_name, context, original).0
     }
@@ -222,7 +109,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         self.dial_plan_with_routes(group_name, context, original, false)
     }
@@ -244,7 +131,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         self.dial_plan_with_routes(group_name, context, original, true)
     }
@@ -253,7 +140,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
         node_targets_only: bool,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         let node_targets_only = node_targets_only && context.network == SelectionNetwork::Udp;
@@ -292,7 +179,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> super::ScoreSelectionPlan<'_> {
         self.urltest_retry_dial_plan(group_name, context, original)
             .0
@@ -303,7 +190,7 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         self.capture_dial_plan(group_name, context, |selector, mut trace| {
             let Some(entry) = self.groups.get(group_name) else {
@@ -356,7 +243,6 @@ impl super::GroupManager {
                         0,
                         super::SelectionEffects::Peek,
                         ScoreSelectionRules {
-                            allow_trials: false,
                             routes: entry.routes,
                             selector,
                             ..Default::default()
@@ -435,7 +321,7 @@ impl super::GroupManager {
         context: &ScoreSelectionContext,
         failed_node: Uuid,
         final_owners: &[String],
-        original: &ScoreContinuation,
+        original: &ScoreRoute,
     ) -> super::ScoreSelectionPlan<'_> {
         self.score_retry_dial_plan(group_name, context, failed_node, final_owners, original)
             .0
@@ -448,7 +334,7 @@ impl super::GroupManager {
         context: &ScoreSelectionContext,
         failed_node: Uuid,
         final_owners: &[String],
-        original: &ScoreContinuation,
+        original: &ScoreRoute,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         self.capture_dial_plan(group_name, context, |selector, trace| {
             let excluded = ExcludedScoreLeaf {
@@ -479,7 +365,7 @@ impl super::GroupManager {
         candidates: Vec<super::Candidate<'a>>,
         mode: super::SelectionPlanMode,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
         routes: bool,
     ) -> super::ScoreSelectionPlan<'a> {
         if routes {
@@ -508,45 +394,23 @@ impl super::GroupManager {
         targets: impl Iterator<Item = (super::Candidate<'a>, Target<'a>)>,
         mode: super::SelectionPlanMode,
         context: &ScoreSelectionContext,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> super::ScoreSelectionPlan<'a> {
-        let mut opportunity = original.map(|original| Arc::clone(&original.opportunity));
+        let mut origin = original.map(ScoreRoute::original_id);
         // Filtered plans have no exact size, but their candidate count bounds the allocation.
         let mut entries = Vec::with_capacity(targets.size_hint().1.unwrap_or_default());
         entries.extend(targets.map(|(candidate, target)| {
-            let attributions: Vec<_> = candidate
-                .attribution
-                .into_iter()
-                .map(|group| ScoreAttribution {
-                    group: group.to_string(),
-                    node_id: candidate.node.id,
-                })
-                .collect();
+            let feedback = self.score_route(
+                candidate.attribution.into_iter(),
+                candidate.node.id,
+                context,
+                &mut origin,
+            );
             let selection_chain = candidate
                 .selection_chain
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            let feedback = (!attributions.is_empty()).then(|| {
-                ScoreAttempt::planned(
-                    ScoreFeedback::new(
-                        Arc::clone(&self.score_state),
-                        Arc::clone(&self.score_authority),
-                        context.clone(),
-                        attributions,
-                    )
-                    .with_pool_bound(candidate.pool_bound),
-                    Arc::clone(
-                        opportunity.get_or_insert_with(|| Arc::new(budget::Opportunity::default())),
-                    ),
-                    candidate.score_work,
-                    if original.is_some() {
-                        ScoreTrialSource::Recovery
-                    } else {
-                        ScoreTrialSource::None
-                    },
-                )
-            });
             super::ScoreSelectionEntry {
                 node: target.node,
                 collapse: target.collapse(candidate.node, candidate.exit_on_path),
@@ -598,7 +462,7 @@ impl super::GroupManager {
         group_name: &str,
         context: &ScoreSelectionContext,
         effects: super::SelectionEffects,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
         (rules, mut trace): (ScoreSelectionRules<'_>, Option<&mut GroupTrace>),
     ) -> super::ScoreSelectionPlan<'_> {
         let Some(entry) = self.groups.get(group_name) else {
@@ -622,7 +486,7 @@ impl super::GroupManager {
             effects,
             ScoreSelectionRules {
                 cold_urltest: rules.excluded.is_none(),
-                allow_trials: rules.excluded.is_none() && original.is_none(),
+
                 routes: entry.routes,
                 node_targets_only: rules.node_targets_only && entry.routes,
                 packet_initial_family: rules.packet_initial_family.filter(|_| entry.routes),
@@ -690,7 +554,18 @@ impl super::GroupManager {
                 effects,
                 rules,
             );
+            let udp_tripped = || {
+                context.network == SelectionNetwork::Udp
+                    && self
+                        .shard(&group.name, context.network)
+                        .is_some_and(|shard| {
+                            let s = shard.lock();
+                            !s.hot.is_empty()
+                                && s.hot.iter().all(|h| s.members[&h.node].failures >= 3)
+                        })
+            };
             if candidates.is_empty()
+                && !udp_tripped()
                 && let Some(member) = self.final_member(group)
                 && rules.excluded.is_none_or(|excluded| {
                     matches!(member, GroupMember::Group(_))
@@ -770,7 +645,7 @@ impl super::GroupManager {
                                 via: None,
                                 node,
                                 attribution: Vec::new(),
-                                pool_bound: 0,
+
                                 selection_chain: vec![node.name.as_str()],
                                 exit_on_path: false,
                                 final_owners: if context.network == SelectionNetwork::Udp
@@ -780,7 +655,6 @@ impl super::GroupManager {
                                 } else {
                                     Vec::new()
                                 },
-                                score_work: Vec::new(),
                             });
                         }
                     }
@@ -855,8 +729,9 @@ impl super::GroupManager {
             }
             for candidate in &mut candidates {
                 if group.policy == honk_config::group::GroupPolicy::Score {
-                    candidate.pool_bound = (candidate.pool_bound << 1) | u8::from(ordinary);
-                    candidate.attribution.insert(0, group.name.as_str());
+                    candidate
+                        .attribution
+                        .insert(0, (group.name.as_str(), ordinary));
                 }
                 candidate.selection_chain.insert(0, group.name.as_str());
                 candidate.exit_on_path |= group.exit.is_some();
@@ -939,7 +814,7 @@ impl super::GroupManager {
         let before_filter = (!rules.node_targets_only
             && effects.prepares_score()
             && group.policy == honk_config::group::GroupPolicy::Score
-            && self.score_state.is_current_authority(&self.score_authority))
+            && self.score_authority.0.load(Ordering::Acquire))
         .then(|| super::unique_candidate_ids(&candidates))
         .flatten();
         candidates = self.filter_alive_candidates(
@@ -954,12 +829,12 @@ impl super::GroupManager {
             before_filter.and_then(|before| super::removed_unique_candidates(before, &candidates));
         if effects.applies()
             && let Some(filtered) = &health_filtered
+            && let Some(shard) = self.shard(&group.name, context.network)
         {
-            self.score_state.record_dead_filtered(
-                &self.score_authority,
-                SelectionReasonKey::new(&group.name, context.network),
-                filtered.len(),
-            );
+            let mut s = shard.lock();
+            if s.current(&self.score_authority) {
+                s.counts.dead_filtered += filtered.len();
+            }
         }
         if candidates.is_empty() {
             let candidate = (rules.excluded.is_none()
@@ -993,13 +868,12 @@ impl super::GroupManager {
                     self.pick_score(
                         ScoreView {
                             origins: &[candidate],
-                            preview: effects == super::SelectionEffects::Preview,
+
                             ..Default::default()
                         },
                         group,
                         context,
                         (effects, trace.as_deref_mut()),
-                        false,
                     )
                 } else {
                     Some(candidate)
@@ -1091,9 +965,9 @@ impl super::GroupManager {
                 Some(candidates.swap_remove(index))
             }
             honk_config::group::GroupPolicy::Score if rules.node_targets_only => {
-                let cold = !self
-                    .score_state
-                    .score_pool_initialized(&group.name, context.network);
+                let cold = self
+                    .shard(&group.name, context.network)
+                    .is_some_and(|s| s.lock().hot.is_empty());
                 let bootstrap = cold.then(|| {
                     self.packet_score_bootstrap(
                         group,
@@ -1116,12 +990,10 @@ impl super::GroupManager {
                     origins: &candidates,
                     health_filtered: health_filtered.as_ref(),
                     withdrawn: &withdrawn,
-                    preview: effects == super::SelectionEffects::Preview,
                 },
                 group,
                 context,
                 (effects, trace.as_deref_mut()),
-                rules.allow_trials,
             ),
         };
         if let Some(t) = trace.as_deref_mut() {
@@ -1151,7 +1023,6 @@ impl super::GroupManager {
         ordinary.probe_domain = ProbeDomain::DataUdp;
         ordinary.health_family = rules.packet_initial_family.unwrap_or(context.health_family);
         let rules = ScoreSelectionRules {
-            allow_trials: false,
             node_targets_only: false,
             ..rules
         };
@@ -1218,11 +1089,10 @@ impl super::GroupManager {
                 via: None,
                 node,
                 attribution: Vec::new(),
-                pool_bound: 0,
+
                 selection_chain: vec![node.name.as_str()],
                 exit_on_path: false,
                 final_owners: Vec::new(),
-                score_work: Vec::new(),
             });
         }
 
@@ -1361,11 +1231,10 @@ impl super::GroupManager {
                 via: None,
                 node,
                 attribution: Vec::new(),
-                pool_bound: 0,
+
                 selection_chain: vec![node.name.as_str()],
                 exit_on_path: false,
                 final_owners: Vec::new(),
-                score_work: Vec::new(),
             })
             .collect();
         let mut withdrawn = Vec::new();
@@ -1445,61 +1314,107 @@ impl super::GroupManager {
                 ..Default::default()
             },
         );
-        let mut seen = HashSet::with_capacity(candidates.len());
-        let unique: Vec<_> = candidates
+        let s = self.shard(group_name, network)?.lock();
+        if !s.current(&self.score_authority) {
+            return None;
+        }
+        let now = Instant::now();
+        let pool = if s.hot.is_empty() {
+            s.pool(&candidates, &[], None)
+        } else {
+            std::borrow::Cow::Borrowed(s.hot.as_slice())
+        };
+        let mut hot = [Uuid::nil(); HOT_MAX];
+        let mut len = 0;
+        for slot in pool
             .iter()
-            .filter(|candidate| seen.insert(candidate.node.id))
-            .collect();
-        let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
-        let names: Vec<_> = unique.iter().map(|candidate| candidate.tag()).collect();
-        let (index, mut snapshot) = self.score_state.verification_selection(
-            group_name,
-            &context,
-            &nodes,
-            &names,
-            &candidates,
-        )?;
-        let positions: HashMap<Uuid, usize> = unique
+            .filter(|m| candidates.iter().any(|c| c.node.id == m.node))
+        {
+            hot[len] = slot.node;
+            len += 1;
+        }
+        let id = s.rank(&hot[..len], &context, now)?;
+        let selected = candidates
             .iter()
-            .enumerate()
-            .map(|(index, candidate)| (candidate.node.id, index))
-            .collect();
-        for candidate in &candidates {
-            if let Some(via) = candidate.via
-                && let Some(&pos) = positions.get(&candidate.node.id)
+            .find(|c| c.node.id == id)?
+            .tag()
+            .to_owned();
+        let mut members: Vec<ScoreMemberCoverage> = Vec::new();
+        let mut positions = HashMap::new();
+        for c in &candidates {
+            let row = *positions.entry(c.node.id).or_insert_with(|| {
+                let pos = members.len();
+                let m = s.members.get(&c.node.id);
+                let evaluated = hot[..len].contains(&c.node.id);
+                let excluded = m.is_some_and(|m| m.failures >= 3);
+                members.push(ScoreMemberCoverage {
+                    node_id: c.node.id,
+                    via_groups: Vec::new(),
+                    evaluated,
+                    pending: false,
+                    usable: m.is_some_and(|m| m.replied) && !excluded,
+                    excluded,
+                    question: if excluded {
+                        ScoreEvidenceQuestion::Recovery
+                    } else {
+                        ScoreEvidenceQuestion::None
+                    },
+                });
+                pos
+            });
+            if let Some(via) = c.via
+                && !members[row].via_groups.contains(&via.name)
             {
-                let groups = &mut snapshot.members[pos].via_groups;
-                if !groups.iter().any(|name| name == &via.name) {
-                    groups.push(via.name.clone());
-                }
+                members[row].via_groups.push(via.name.clone());
             }
         }
-        Some((names[index].to_owned(), snapshot))
+        Some((
+            selected,
+            ScoreVerificationSnapshot {
+                state: if s.members[&id].replied {
+                    ScoreVerificationState::ObservedUsable
+                } else {
+                    ScoreVerificationState::Provisional
+                },
+                next_action: ScoreValidationAction::None,
+                question: ScoreEvidenceQuestion::None,
+                wait_reason: ScoreWaitReason::None,
+                challengers: Vec::new(),
+                candidate_count: members.len(),
+                evaluated_count: len,
+                pending_count: 0,
+                members,
+                health_family: context.health_family,
+                network,
+                target_family: None,
+                target_specific: false,
+            },
+        ))
     }
-
-    /// Group/network counters advance only during authorized selections.
     pub fn score_verification_counters(
         &self,
-        group_name: &str,
+        group: &str,
         network: SelectionNetwork,
     ) -> ScoreVerificationCounters {
-        if self
-            .groups
-            .get(group_name)
-            .is_none_or(|entry| entry.group.policy != honk_config::group::GroupPolicy::Score)
-        {
-            return ScoreVerificationCounters::default();
-        }
-        self.score_state.verification_counters(group_name, network)
+        self.shard(group, network)
+            .map(|s| s.lock().coverage)
+            .unwrap_or_default()
     }
-
-    /// Fixed aggregate accounting; reading cannot reserve, expire, or earn currency.
     pub fn score_budget_counters(
         &self,
-        group_name: &str,
+        group: &str,
         network: SelectionNetwork,
     ) -> ScoreBudgetCounters {
-        self.score_state.budget_counters(group_name, network)
+        self.shard(group, network)
+            .map(|s| {
+                let s = s.lock();
+                ScoreBudgetCounters {
+                    business_starts: s.starts,
+                    recovery_starts: s.retries,
+                    ..Default::default()
+                }
+            })
+            .unwrap_or_default()
     }
 
     fn aggregate_score_context(network: SelectionNetwork) -> ScoreSelectionContext {

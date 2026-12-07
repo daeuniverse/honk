@@ -100,7 +100,7 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                     decision
                         .candidates
                         .iter()
-                        .all(|row| row.facts.score.is_some_and(f64::is_finite))
+                        .all(|row| row.facts.score.is_none())
                 );
             }
         }
@@ -204,16 +204,6 @@ fn score_previous_leaf_is_not_reconstructed_as_a_subgroup_member() {
             target_family: Some(IpVersion::V4),
             ..context(SelectionNetwork::Tcp, IpVersion::V4)
         };
-        for node in &nodes {
-            let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-            for _ in 0..20 {
-                let reporter = feedback.start();
-                reporter.setup_succeeded();
-                reporter.tx(1);
-                reporter.rx(1);
-                reporter.finish(ScoreOutcome::Success);
-            }
-        }
         let previous = manager.selection_plan_for_target("root", &context).entries[0]
             .node
             .id;
@@ -285,7 +275,7 @@ fn score_does_not_attach_utility_to_a_health_filtered_alias() {
         .find(|row| row.facts.selected)
         .unwrap();
     assert_eq!(selected.facts.eligible, Some(true));
-    assert!(selected.facts.score.is_some_and(f64::is_finite));
+    assert_eq!(selected.facts.score, None, "no measured probe");
 }
 
 #[test]

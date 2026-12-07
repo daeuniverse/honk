@@ -517,13 +517,11 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         Arc::default(),
         true,
     );
-    let context = quic_target.resolve().await.unwrap().unwrap().context();
-    assert_eq!(context.network, SelectionNetwork::Udp);
-    assert_eq!(context.probe_domain, ProbeDomain::DataUdp);
-    assert_eq!(context.target_family, Some(IpVersion::V4));
+    let target = quic_target.resolve().await.unwrap().unwrap();
+    assert_eq!(target.addr, "127.0.0.1:9443".parse().unwrap());
     assert_eq!(
-        context.target,
-        Some(ScoreTarget::domain("quic.example.test", 9443))
+        target.identity,
+        ScoreTarget::domain("quic.example.test", 9443)
     );
     let budget_before = manager
         .read()

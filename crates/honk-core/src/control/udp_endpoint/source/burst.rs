@@ -79,7 +79,10 @@ impl<'a> SourceBurst<'a> {
             return Poll::Ready(Ok(Submitted::Expired));
         }
         let started = (bytes != 0
-            && endpoint.score_reporter.is_some()
+            && endpoint
+                .score_reporter
+                .as_ref()
+                .is_some_and(crate::observe::meter::CoreFlowMeter::has_score)
             && endpoint.upload.load(Ordering::Relaxed) == 0)
             .then(Instant::now);
         let n = std::task::ready!(self.io.poll_send(

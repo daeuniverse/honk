@@ -435,8 +435,8 @@ fn automatic_group_pins_act_as_selector_choices_until_replaced() {
                 let plan = manager.selection_plan_for_target("auto", &context);
                 assert_eq!(plan.entries[0].node.id, expected);
                 let attempt = plan.entries[0].feedback.as_ref().unwrap();
-                let _admitted = attempt.begin().unwrap();
-                assert_eq!(attempt.attributions()[0].node_id, expected);
+                let _admitted = attempt.admit(Instant::now()).unwrap();
+                assert_eq!(attempt.attributions().next().unwrap().node_id, expected);
             }
         }
         assert_eq!(

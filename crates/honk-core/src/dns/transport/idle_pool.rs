@@ -1,4 +1,4 @@
-use honk_outbound::group::{ScoreBusinessGuard, ScoreReporter};
+use crate::observe::meter::CoreFlowMeter;
 use honk_outbound::tls::{TlsConnector, TlsStream};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub(super) async fn idle_pool_exchange<S, Dial, DialFut>(
     dial: Dial,
     raw_query: &[u8],
     query_timeout: Duration,
-    reporter: Option<&ScoreReporter>,
+    reporter: Option<&CoreFlowMeter>,
     routed: bool,
 ) -> anyhow::Result<Vec<u8>>
 where
@@ -129,7 +129,7 @@ impl<D: StreamDialect> StreamPool<D> {
     pub async fn exchange(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
+        feedback: Option<CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(raw_query, feedback, None).await
     }
@@ -137,7 +137,7 @@ impl<D: StreamDialect> StreamPool<D> {
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
+        feedback: Option<CoreFlowMeter>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
@@ -158,7 +158,7 @@ impl<D: StreamDialect> StreamPool<D> {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&ScoreReporter>,
+        reporter: Option<&CoreFlowMeter>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
         idle_pool_exchange(

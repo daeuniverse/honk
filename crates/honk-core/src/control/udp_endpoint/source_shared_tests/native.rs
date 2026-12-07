@@ -560,7 +560,7 @@ mod physical {
         };
         let reporter = f
             .score
-            .feedback_for_node(
+            .score_route_for_node(
                 f.node.id,
                 ScoreSelectionContext {
                     network: SelectionNetwork::Udp,
@@ -571,7 +571,7 @@ mod physical {
                 },
             )
             .map(|feedback| {
-                let reporter = feedback.start();
+                let reporter = crate::observe::meter::CoreFlowMeter::admit(&(feedback)).unwrap();
                 reporter.setup_succeeded();
                 reporter
             });
@@ -751,7 +751,7 @@ mod physical {
     async fn retirement_between_output_publication_and_receipt_keeps_the_delivery() {
         for retire_first in [false, true] {
             let mut w = PhysicalWire::new(16).await;
-            // Three distinct business reporters leave the primary flow one real RX short of qualification.
+            // Sibling deliveries must not credit the primary view.
             for index in 1..=3 {
                 let target = w.f.target(index);
                 let sibling = w.sibling(target).await;
@@ -760,23 +760,18 @@ mod physical {
                 service(&mut w.driver, &[0]);
                 w.f.wait_until("sibling response evidence", || {
                     sibling.has_reply()
-                        && w.f.score.score_cache_snapshot().comparison_cells == index
+                        && sibling.score_reporter.as_ref().unwrap().confirmed_reply()
                 })
                 .await;
             }
             let score = || {
-                (
-                    w.f.score.score_cache_snapshot().comparison_cells,
-                    w.f.score
-                        .score_verification_for_network("score", SelectionNetwork::Udp)
-                        .unwrap()
-                        .1
-                        .state,
-                )
+                w.endpoint
+                    .score_reporter
+                    .as_ref()
+                    .unwrap()
+                    .confirmed_reply()
             };
-            let before = (3, ScoreVerificationState::Provisional);
-            let delivered = (4, ScoreVerificationState::ObservedUsable);
-            assert_eq!(score(), before);
+            assert!(!score());
             let source = w.f.pool.sources.iter().next().unwrap().value().clone();
             w.send(2);
             w.queued(2).await;
@@ -806,13 +801,13 @@ mod physical {
                             || w.f.pool.sources.is_empty(),
                         ))
                     });
-                    assert_eq!(score(), before);
+                    assert!(!score());
                 }
             });
             if !retire_first {
                 w.f.wait_until(
                     "published first response and positive Score RX before finish",
-                    || score() == delivered,
+                    score,
                 )
                 .await;
                 w.f.pool
@@ -820,7 +815,7 @@ mod physical {
                 w.f.wait_until("settled source receiver", || w.f.pool.sources.is_empty())
                     .await;
             }
-            assert_eq!(score(), if retire_first { before } else { delivered });
+            assert_eq!(score(), !retire_first);
             drop(source);
             let accounting = (
                 w.endpoint.download.load(Ordering::Acquire),

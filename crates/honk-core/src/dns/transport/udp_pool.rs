@@ -302,7 +302,7 @@ impl UdpPool {
     pub async fn exchange(
         &self,
         query: &[u8],
-        reporter: Option<&honk_outbound::group::ScoreReporter>,
+        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         if query.len() < 12 {
             anyhow::bail!("malformed DNS query");
@@ -354,7 +354,11 @@ impl UdpPool {
                 reporter.setup_succeeded();
                 reporter.tx(query.len() as u64);
             }
-            Self::received_reply(receiver.await)
+            let reply = Self::received_reply(receiver.await)?;
+            if let Some(meter) = reporter {
+                meter.rx(reply.len() as u64);
+            }
+            Ok(reply)
         })
         .await
         .map_err(|_| anyhow::anyhow!("UDP DNS query timed out after {:?}", self.timeout))?

@@ -13,7 +13,7 @@ pub(super) struct RouteTraffic {
 pub(super) struct TcpDialWinner {
     pub(super) stream: crate::proxy::ProxyStream,
     pub(super) target: OwnedTarget,
-    pub(super) reporter: Option<crate::group::ScoreReporter>,
+    pub(super) reporter: Option<crate::observe::meter::CoreFlowMeter>,
     pub(super) route_traffic: Option<RouteTraffic>,
     pub(super) attempt_id: Option<uuid::Uuid>,
     pub(super) observer: Option<honk_outbound::runtime::flow_observation::FlowObserver>,
@@ -25,7 +25,6 @@ pub(super) struct TcpPoolRefill {
     pub(super) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) target: (SocketAddr, Option<String>),
     pub(super) connect_timeout: Duration,
-    pub(super) health_ipver: IpVersion,
 }
 
 impl ControlPlaneHandle {
@@ -51,7 +50,7 @@ impl ControlPlaneHandle {
         group_manager: &honk_outbound::group::GroupManager,
         ipver: IpVersion,
         route_revision: RouteHealthRevision,
-        feedback: &HashMap<DialKey, crate::group::ScoreAttempt>,
+        feedback: &HashMap<DialKey, honk_outbound::group::ScoreRoute>,
         cold_urltest: bool,
         selection_chains: &HashMap<DialKey, Vec<String>>,
         native: &ConnectionObservation,
@@ -97,7 +96,7 @@ impl ControlPlaneHandle {
                         .and_then(|attempt| attempt.observer());
                     let business = match feedback
                         .as_ref()
-                        .map(crate::group::ScoreAttempt::begin)
+                        .map(crate::observe::meter::CoreFlowMeter::admit)
                         .transpose()
                     {
                         Ok(business) => business,
@@ -121,14 +120,15 @@ impl ControlPlaneHandle {
                     let stamp = candidate
                         .uses_route_evidence()
                         .then(|| route_revision.admit());
-                    let score = Arc::new(parking_lot::Mutex::new((business, None)));
+                    let score =
+                        business.map(|m| Arc::new(parking_lot::Mutex::new((Some(m), None))));
                     let on_start = {
-                        let score = Arc::clone(&score);
+                        let score = score.clone();
                         let routed = candidate.uses_route_evidence();
                         move || {
+                            let Some(score) = &score else { return };
                             let mut score = score.lock();
-                            let started =
-                                score.0.take().map(crate::group::ScoreBusinessGuard::start);
+                            let started = score.0.take();
                             if let Some(reporter) = &started {
                                 started_reporters.lock().push((reporter.clone(), routed));
                             }
@@ -171,12 +171,15 @@ impl ControlPlaneHandle {
                             })
                     };
                     let elapsed = start.elapsed();
-                    let mut score = score.lock();
-                    let reporter = score.1.clone();
+                    let mut score = score.as_ref().map(|s| s.lock());
+                    let reporter = score.as_ref().and_then(|s| s.1.clone());
                     match &result {
-                        Ok(_) => {
+                        Ok((_, fresh)) => {
                             if let Some(reporter) = &reporter {
                                 reporter.setup_succeeded();
+                                if *fresh && stamp.is_none() {
+                                    reporter.fresh_dial(elapsed);
+                                }
                             }
                         }
                         Err(error) => {
@@ -186,10 +189,10 @@ impl ControlPlaneHandle {
                                     error.as_ref(),
                                 )
                             };
-                            if let Some(business) = score.0.take() {
+                            if let Some(business) = score.as_mut().and_then(|s| s.0.take()) {
                                 business.finish(outcome());
                             } else if let Some(reporter) = &reporter {
-                                reporter.setup_failed(outcome());
+                                reporter.finish(outcome());
                             }
                         }
                     }
@@ -344,8 +347,7 @@ impl ControlPlaneHandle {
                 let registry = ctx.proxy_registry.clone();
                 let target_domain = target_domain.clone();
                 let generation = Arc::clone(&runtime_generation);
-                let pool_feedback = feedback.get(&candidate.key()).cloned();
-                let pool_health_family = ipver;
+
                 deposit_count += 1;
                 let epoch = honk_outbound::util::current_network_epoch();
                 let _ = runtime_generation.spawn_background(async move {
@@ -370,10 +372,6 @@ impl ControlPlaneHandle {
                         let Some(_warm_guard) = pool.try_begin_warm(&key) else {
                             return;
                         };
-                        let pool_reporter = pool_feedback.map(|attempt| {
-                            let context = attempt.context().clone();
-                            attempt.start_warmup(context)
-                        });
                         match registry
                             .dial_runtime(
                                 Arc::clone(&generation),
@@ -386,21 +384,11 @@ impl ControlPlaneHandle {
                         {
                             Ok(stream) => {
                                 if generation.is_shutdown() {
-                                    if let Some(reporter) = &pool_reporter {
-                                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                                    }
                                     return;
-                                }
-                                if let Some(reporter) = &pool_reporter {
-                                    reporter.setup_succeeded();
-                                    reporter.finish_setup_only();
                                 }
                                 pool.deposit_ready(epoch, &key, stream).await;
                             }
                             Err(e) => {
-                                if let Some(reporter) = &pool_reporter {
-                                    reporter.setup_failed(score_runtime_outcome(&generation, &e));
-                                }
                                 debug!(
                                     "Post-race pool deposit: ready dial to {} via {} failed: {}",
                                     target, node_addr, e
@@ -414,13 +402,6 @@ impl ControlPlaneHandle {
                         // instead; a bare TCP is useless to them.
                         return;
                     }
-                    let pool_reporter = pool_feedback.map(|attempt| {
-                        attempt.start_warmup(crate::group::ScoreSelectionContext::aggregate(
-                            SelectionNetwork::Tcp,
-                            ProbeDomain::Tcp,
-                            pool_health_family,
-                        ))
-                    });
                     match generation
                         .scope_dials(honk_outbound::util::connect_outbound(
                             &node_addr,
@@ -430,33 +411,13 @@ impl ControlPlaneHandle {
                     {
                         Ok(stream) => {
                             if generation.is_shutdown() {
-                                if let Some(reporter) = &pool_reporter {
-                                    reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                                }
                                 return;
                             }
-                            if pool.deposit_tcp(epoch, &node_addr, stream).await {
-                                if let Some(reporter) = &pool_reporter {
-                                    reporter.setup_succeeded();
-                                    reporter.finish_setup_only();
-                                }
-                            } else {
-                                if let Some(reporter) = &pool_reporter {
-                                    reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                                        std::io::ErrorKind::ConnectionReset,
-                                    ));
-                                }
+                            if !pool.deposit_tcp(epoch, &node_addr, stream).await {
                                 debug!("Post-race pool deposit: stream to {} is dead", node_addr);
                             }
                         }
                         Err(e) => {
-                            if let Some(reporter) = &pool_reporter {
-                                reporter.setup_failed(if generation.is_shutdown() {
-                                    crate::group::ScoreOutcome::Shutdown
-                                } else {
-                                    crate::group::ScoreOutcome::from_io_error(&e)
-                                });
-                            }
                             debug!(
                                 "Post-race pool deposit: connect to {} failed: {}",
                                 node_addr, e
@@ -528,18 +489,13 @@ impl ControlPlaneHandle {
 }
 
 impl TcpPoolRefill {
-    pub(super) fn replenish_tcp_pool(
-        self,
-        node: impl std::borrow::Borrow<Node> + Send + 'static,
-        pool_feedback: Option<crate::group::ScoreReporter>,
-    ) {
+    pub(super) fn replenish_tcp_pool(self, node: impl std::borrow::Borrow<Node> + Send + 'static) {
         let Self {
             pool,
             registry,
             generation: runtime_generation,
             target: (original_dst, target_domain),
             connect_timeout,
-            health_ipver: pool_health_family,
         } = self;
         let generation = Arc::clone(&runtime_generation);
         let epoch = honk_outbound::util::current_network_epoch();
@@ -566,13 +522,6 @@ impl TcpPoolRefill {
                 if !pool.note_target(&key) {
                     return;
                 }
-                let pool_reporter = pool_feedback.map(|reporter| {
-                    reporter.start_warmup(tcp_score_context(
-                        original_dst,
-                        target_domain.as_deref(),
-                        pool_health_family,
-                    ))
-                });
                 match registry
                     .dial_runtime(
                         Arc::clone(&generation),
@@ -585,21 +534,11 @@ impl TcpPoolRefill {
                 {
                     Ok(stream) => {
                         if generation.is_shutdown() {
-                            if let Some(reporter) = &pool_reporter {
-                                reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                            }
                             return;
-                        }
-                        if let Some(reporter) = &pool_reporter {
-                            reporter.setup_succeeded();
-                            reporter.finish_setup_only();
                         }
                         pool.deposit_ready(epoch, &key, stream).await;
                     }
                     Err(e) => {
-                        if let Some(reporter) = &pool_reporter {
-                            reporter.setup_failed(score_runtime_outcome(&generation, &e));
-                        }
                         debug!(
                             "Pool deposit: ready dial to {} via {}:{} failed: {}",
                             original_dst,
@@ -617,13 +556,6 @@ impl TcpPoolRefill {
                 return;
             }
             let node_addr = format!("{}:{}", node.host(), node.port);
-            let pool_reporter = pool_feedback.map(|reporter| {
-                reporter.start_warmup(crate::group::ScoreSelectionContext::aggregate(
-                    SelectionNetwork::Tcp,
-                    ProbeDomain::Tcp,
-                    pool_health_family,
-                ))
-            });
             match generation
                 .scope_dials(honk_outbound::util::connect_outbound(
                     &node_addr,
@@ -633,33 +565,13 @@ impl TcpPoolRefill {
             {
                 Ok(stream) => {
                     if generation.is_shutdown() {
-                        if let Some(reporter) = &pool_reporter {
-                            reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                        }
                         return;
                     }
-                    if pool.deposit_tcp(epoch, &node_addr, stream).await {
-                        if let Some(reporter) = &pool_reporter {
-                            reporter.setup_succeeded();
-                            reporter.finish_setup_only();
-                        }
-                    } else {
-                        if let Some(reporter) = &pool_reporter {
-                            reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                                std::io::ErrorKind::ConnectionReset,
-                            ));
-                        }
+                    if !pool.deposit_tcp(epoch, &node_addr, stream).await {
                         debug!("Pool deposit: stream to {} is dead", node_addr);
                     }
                 }
                 Err(e) => {
-                    if let Some(reporter) = &pool_reporter {
-                        reporter.setup_failed(if generation.is_shutdown() {
-                            crate::group::ScoreOutcome::Shutdown
-                        } else {
-                            crate::group::ScoreOutcome::from_io_error(&e)
-                        });
-                    }
                     debug!("Pool deposit: connect to {} failed: {}", node_addr, e);
                 }
             }

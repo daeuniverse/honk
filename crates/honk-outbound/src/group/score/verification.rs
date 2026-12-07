@@ -1,11 +1,4 @@
-use super::ranking::decision;
 use super::*;
-use honk_config::node::Node;
-
-mod question;
-pub(super) use question::{plan, usable};
-#[cfg(test)]
-pub(super) use question::{questions, report};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoreVerificationState {
@@ -69,15 +62,6 @@ pub enum ScoreWaitReason {
     Backoff,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ScoreTrialSource {
-    #[default]
-    None,
-    Cold,
-    Periodic,
-    Recovery,
-}
-
 /// Read-only verification evidence for a candidate leaf and any immediate subgroups routing to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScoreMemberCoverage {
@@ -116,126 +100,73 @@ pub struct ScoreVerificationCounters {
     pub validation_selections: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct TimedMetric {
-    pub reporters: u8,
-    pub latest_at: Instant,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScoreBudgetCounters {
+    pub business_starts: u64,
+    pub trial_starts: u64,
+    pub cold_trial_starts: u64,
+    pub periodic_trial_starts: u64,
+    pub recovery_starts: u64,
+    pub reserved: u64,
+    pub spent: u64,
+    pub budget_blocked: u64,
+    pub in_flight_blocked: u64,
+    pub refunded: u64,
+    pub expired: u64,
+    pub cold_allowance: u64,
+    pub cold_available: u64,
+    pub earned_available: u64,
+    pub earning_period: u64,
+    pub scopes: u64,
+    pub trial_success: u64,
+    pub trial_failure: u64,
+    pub trial_cancelled: u64,
+    pub trial_setup_histogram: [u64; 8],
+    pub trial_setup_millis: u64,
+    pub trial_elapsed_millis: u64,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct VerificationEvidence {
-    pub business: Option<TimedMetric>,
-    pub failed_at: Option<Instant>,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScoreReasonCounters {
+    pub cold_explore: u64,
+    pub periodic_explore: u64,
+    pub reliability_winner: u64,
+    pub performance_winner: u64,
+    pub incumbent_held: u64,
+    pub insufficient_evidence_held: u64,
+    pub directional_tradeoff_held: u64,
+    pub incumbent_ineligible: u64,
+    pub fresh_failure_bypass: u64,
+    pub dead_filtered: u64,
+    pub ordinary_switch: u64,
+    pub switch_flap: u64,
+    pub fail_streak_excluded: u64,
+    pub explore_backed_off: u64,
+    pub carrier_pressure: u64,
+    pub carrier_rtt_pressure: u64,
+    pub carrier_loss_pressure: u64,
+    pub carrier_validation: u64,
 }
 
-impl VerificationEvidence {
-    pub(super) fn new(stats: &Stats, now: Instant) -> Self {
-        let availability = &stats.availability;
-        Self {
-            business: availability
-                .latest_rx_at
-                .filter(|at| {
-                    *at <= now && now < *at + LIVE_QUALIFICATION_TTL && availability.reporters > 0
-                })
-                .map(|latest_at| TimedMetric {
-                    reporters: availability.reporters,
-                    latest_at,
-                }),
-            failed_at: stats.failed_at,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScoreReasonGroupSnapshot {
+    pub name: String,
+    pub tcp: ScoreReasonCounters,
+    pub udp: ScoreReasonCounters,
 }
 
-impl ScorePolicyState {
-    /// `names` are the members' display tags, aligned with `nodes`.
-    pub(in crate::group) fn verification_selection(
-        &self,
-        group: &str,
-        context: &ScoreSelectionContext,
-        nodes: &[&Node],
-        names: &[&str],
-        origins: &[super::super::Candidate<'_>],
-    ) -> Option<(usize, ScoreVerificationSnapshot)> {
-        self.verification_selection_at(group, context, (nodes, names), origins, Instant::now())
-    }
-
-    #[cfg(test)]
-    pub(super) fn verification_snapshot_at(
-        &self,
-        group: &str,
-        context: &ScoreSelectionContext,
-        nodes: &[&Node],
-        now: Instant,
-    ) -> Option<ScoreVerificationSnapshot> {
-        let names: Vec<_> = nodes.iter().map(|node| node.name.as_str()).collect();
-        self.verification_selection_at(group, context, (nodes, &names), &[], now)
-            .map(|(_, snapshot)| snapshot)
-    }
-
-    fn verification_selection_at(
-        &self,
-        group: &str,
-        context: &ScoreSelectionContext,
-        members: (&[&Node], &[&str]),
-        origins: &[super::super::Candidate<'_>],
-        now: Instant,
-    ) -> Option<(usize, ScoreVerificationSnapshot)> {
-        if members.0.is_empty() {
-            return None;
-        }
-        let inner = self.inner.lock();
-        let decision = decision(
-            &inner,
-            group,
-            context,
-            members.0,
-            (
-                super::super::ScoreView {
-                    origins,
-                    ..Default::default()
-                },
-                None,
-            ),
-            now,
-            false,
-        )?;
-        let report = question::report(&inner, (group, context), &decision, members, now);
-        Some((decision.ordinary.index, report))
-    }
-
-    pub(in crate::group) fn verification_counters(
-        &self,
-        group: &str,
-        network: SelectionNetwork,
-    ) -> ScoreVerificationCounters {
-        self.inner
-            .lock()
-            .verification_counters
-            .get(&SelectionReasonKey::new(group, network))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    pub(super) fn record_verification(
-        inner: &mut StateInner,
-        key: &SelectionHistoryKey,
-        selected_usable: bool,
-        validation: bool,
-    ) {
-        let counts = inner
-            .verification_counters
-            .entry(SelectionReasonKey::new(&key.group, key.network))
-            .or_default();
-        let selections = if selected_usable {
-            &mut counts.usable_selections
-        } else {
-            &mut counts.provisional_selections
-        };
-        *selections = selections.saturating_add(1);
-        if validation {
-            counts.validation_selections = counts.validation_selections.saturating_add(1);
-        }
-        // Every authorized rank, including trials, keeps its target history resident in the LRU.
-        inner.selection_history.promote(key);
-    }
+/// Occupancy and eviction totals of bounded evidence stores; carries no
+/// group, node, or target identity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScoreCacheSnapshot {
+    pub exact_cells: usize,
+    pub aggregate_cells: usize,
+    pub exact_evictions: u64,
+    pub aggregate_evictions: u64,
+    pub comparison_cells: usize,
+    pub comparison_logical_bytes: usize,
+    pub comparison_logical_capacity: usize,
+    pub comparison_evictions: u64,
+    pub comparison_expired: u64,
+    pub comparison_rejected: u64,
 }

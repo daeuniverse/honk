@@ -140,7 +140,7 @@ impl crate::control::netstack::RemoteCounters {
             download: Arc::clone(&progress.download),
             outbound: progress.outbound.clone(),
             // Recording observes accepted uploads in the relay, not remote download progress.
-            observe_live: meter.is_some_and(|meter| meter.score.is_some()),
+            observe_live: meter.is_some_and(CoreFlowMeter::has_score),
         }
     }
 }
@@ -148,7 +148,7 @@ impl crate::control::netstack::RemoteCounters {
 #[cfg(target_os = "linux")]
 pub(super) struct RemoteAccounting {
     progress: crate::control::netstack::RemoteProgress,
-    score: Option<crate::group::ScoreReporter>,
+    score: Option<crate::observe::meter::CoreFlowMeter>,
     accepted: u64,
 }
 
@@ -440,7 +440,7 @@ impl TcpFlow {
                 .stream
                 .remote_progress()
                 .expect("bound remote stream"),
-            score: remote.meter.and_then(|m| m.score.clone()),
+            score: remote.meter.filter(|m| m.has_score()).cloned(),
             accepted: 0,
         });
         let mut result = 'relay: {

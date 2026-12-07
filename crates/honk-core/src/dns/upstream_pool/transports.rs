@@ -2,8 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::observe::meter::CoreFlowMeter;
 use honk_config::types::DnsProtocol;
-use honk_outbound::group::{DialKey, ExitCollapse, OwnedTarget, ScoreBusinessGuard};
+use honk_outbound::group::{DialKey, ExitCollapse, OwnedTarget};
 
 use super::UpstreamPool;
 use super::entries::UpstreamEntry;
@@ -184,7 +185,7 @@ impl PooledTransport {
     pub(super) async fn exchange(
         &self,
         raw_query: &[u8],
-        feedback: Option<ScoreBusinessGuard>,
+        feedback: Option<CoreFlowMeter>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         let (upstream, carrier) = match self {

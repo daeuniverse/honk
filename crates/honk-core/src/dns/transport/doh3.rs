@@ -60,7 +60,7 @@ impl Doh3Client {
     pub async fn exchange(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+        feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(raw_query, feedback, None).await
     }
@@ -68,7 +68,7 @@ impl Doh3Client {
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+        feedback: Option<crate::observe::meter::CoreFlowMeter>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
@@ -92,7 +92,7 @@ impl Doh3Client {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&honk_outbound::group::ScoreReporter>,
+        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         let session = self.get_sender().await?;
         if let Some(reporter) = reporter {
@@ -135,7 +135,6 @@ impl Doh3Client {
             if let Some(reporter) = reporter
                 && super::is_valid_response(raw_query, &response)
             {
-                reporter.first_response();
                 reporter.rx(response.len() as u64);
             }
             Ok::<_, anyhow::Error>(response)

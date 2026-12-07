@@ -49,17 +49,19 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                     Arc::clone(&handle.retirement),
                 );
                 let manager = handle.group_manager.read().clone();
-                let seed = manager
-                    .feedback_for_node(
-                        nodes[0].id,
-                        crate::group::ScoreSelectionContext::aggregate(
-                            SelectionNetwork::Tcp,
-                            ProbeDomain::Tcp,
-                            IpVersion::V4,
-                        ),
-                    )
-                    .unwrap()
-                    .start();
+                let seed = crate::observe::meter::CoreFlowMeter::admit(
+                    &(manager
+                        .score_route_for_node(
+                            nodes[0].id,
+                            crate::group::ScoreSelectionContext::aggregate(
+                                SelectionNetwork::Tcp,
+                                ProbeDomain::Tcp,
+                                IpVersion::V4,
+                            ),
+                        )
+                        .unwrap()),
+                )
+                .unwrap();
                 seed.setup_succeeded();
                 seed.tx(1);
                 seed.rx(1);
@@ -100,15 +102,8 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 let result = serving.await?;
                 assert_eq!(result.is_err(), retirement_fails);
                 let counters = manager.score_budget_counters("score", SelectionNetwork::Tcp);
-                assert_eq!(counters.spent, 1, "fixture must execute a scored trial");
-                assert_eq!(
-                    (
-                        counters.trial_success,
-                        counters.trial_failure,
-                        counters.trial_cancelled
-                    ),
-                    (u64::from(!relay_fails), u64::from(relay_fails), 0),
-                );
+                assert_eq!(counters.business_starts, 2);
+                assert_eq!(counters.trial_starts, 0);
                 assert_eq!(
                     handle.stats.snapshot()["score"].errors,
                     u32::from(relay_fails)
@@ -139,68 +134,6 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
     .await?
 }
 
-#[test]
-fn pending_warm_refill_refunds_trial_without_starting_business() {
-    let nodes = [
-        Node::from_share_link("socks5://127.0.0.1:1080#a").unwrap(),
-        Node::from_share_link("socks5://127.0.0.1:1081#b").unwrap(),
-    ];
-    let group = honk_config::group::Group {
-        name: "score".into(),
-        policy: honk_config::group::GroupPolicy::Score,
-        nodes: nodes.iter().map(|node| node.id).collect(),
-        ..Default::default()
-    };
-    let manager = crate::group::GroupManager::new(&[group], &nodes);
-    // Trials only serve challengers trailing the selection's completions.
-    let seed = manager
-        .feedback_for_node(
-            nodes[0].id,
-            crate::group::ScoreSelectionContext::aggregate(
-                SelectionNetwork::Tcp,
-                ProbeDomain::Tcp,
-                IpVersion::V4,
-            ),
-        )
-        .unwrap()
-        .start();
-    seed.setup_succeeded();
-    seed.tx(1);
-    seed.rx(1);
-    seed.finish(crate::group::ScoreOutcome::Success);
-    let context = tcp_score_context("192.0.2.1:443".parse().unwrap(), None, IpVersion::V4);
-    let mut plan = manager.selection_plan_for_target("score", &context);
-    let attempt = plan.entries[0].feedback.take().unwrap();
-    drop(plan);
-    assert!(attempt.continuation().is_err());
-    assert_eq!(
-        manager
-            .score_budget_counters("score", SelectionNetwork::Tcp)
-            .reserved,
-        1
-    );
-    let warm = attempt.start_warmup(context.clone());
-    warm.setup_succeeded();
-    warm.tx(1);
-    warm.rx(1);
-    warm.finish(crate::group::ScoreOutcome::Success);
-    let refill = warm.start_warmup(context);
-    refill.setup_succeeded();
-    refill.finish_setup_only();
-    let counters = manager.score_budget_counters("score", SelectionNetwork::Tcp);
-    assert_eq!(
-        (
-            counters.business_starts,
-            counters.spent,
-            counters.reserved,
-            counters.refunded
-        ),
-        (0, 0, 0, 1)
-    );
-    assert_eq!(counters.cold_available, counters.cold_allowance);
-    assert_eq!(manager.score_state().root_business_starts(), 0);
-}
-
 #[tokio::test]
 async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_target() {
     use crate::group::{ScoreOutcome, ScoreVerificationState};
@@ -228,10 +161,16 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
             let manager = crate::group::GroupManager::new(&[group], std::slice::from_ref(&node));
             let address = "127.0.0.1:443".parse().unwrap();
             let context = tcp_score_context(address, None, IpVersion::V4);
-            let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-            feedback.start().finish(ScoreOutcome::Timeout);
+            let feedback = || {
+                manager
+                    .score_route_for_node(node.id, context.clone())
+                    .unwrap()
+            };
+            crate::observe::meter::CoreFlowMeter::admit(&feedback())
+                .unwrap()
+                .finish(ScoreOutcome::Timeout);
             for _ in 0..4 {
-                let seed = feedback.start();
+                let seed = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
                 seed.setup_succeeded();
                 seed.tx(1);
                 seed.rx(1);
@@ -254,16 +193,13 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 ),
                 (1, 0)
             );
-            let reporter = feedback.start();
+            let reporter = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
             reporter.setup_succeeded();
             let progress = relay::RelayProgress {
                 upload: Arc::new(AtomicU64::new(0)),
                 download: Arc::new(AtomicU64::new(0)),
                 outbound: None,
-                first_response: Some(Arc::new({
-                    let reporter = reporter.clone();
-                    move || reporter.first_response()
-                })),
+                first_response: None,
                 on_transfer: Some(Arc::new({
                     let reporter = reporter.clone();
                     move |up, down| {
@@ -318,8 +254,8 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                     after_counts.usable_selections - before_counts.usable_selections,
                     after_counts.provisional_selections - before_counts.provisional_selections,
                 ),
-                if client_reset { (1, 0) } else { (0, 1) },
-                "only an upstream reset revokes observed usability for the next target flow"
+                (1, 0),
+                "one target reset cannot invalidate factual node availability"
             );
         }
     })
@@ -430,7 +366,7 @@ fn unpack_tcp_score_plan_deduplicates_shared_leaf_metadata() {
         let attempt = &feedback[&key];
         assert_eq!(attempt.context(), &context);
         assert_eq!(
-            attempt.attributions(),
+            attempt.attributions().cloned().collect::<Vec<_>>(),
             [root, "leaf"].map(|group| ScoreAttribution {
                 group: group.into(),
                 node_id: node.id,
@@ -464,9 +400,21 @@ fn timeout_helper_finishes_started_reporter_before_abort_drop() {
     let manager = crate::group::GroupManager::new(&[group], &nodes);
     let context = tcp_score_context("192.0.2.1:443".parse().unwrap(), None, IpVersion::V4);
     let feedback = manager
-        .feedback_for_node(nodes[0].id, context.clone())
+        .score_route_for_node(nodes[0].id, context.clone())
         .unwrap();
-    let reporters = parking_lot::Mutex::new(vec![(feedback.start(), false)]);
+    let fresh = || {
+        manager
+            .score_route_for_node(nodes[0].id, context.clone())
+            .unwrap()
+    };
+    let reporters = parking_lot::Mutex::new(vec![(
+        crate::observe::meter::CoreFlowMeter::admit(&(feedback)).unwrap(),
+        false,
+    )]);
+    for _ in 0..2 {
+        let f = crate::observe::meter::CoreFlowMeter::admit(&fresh()).unwrap();
+        f.finish(crate::group::ScoreOutcome::Timeout);
+    }
     timeout_started_score_reporters(&reporters);
     drop(reporters);
 

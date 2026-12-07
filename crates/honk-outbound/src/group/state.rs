@@ -410,6 +410,13 @@ impl GroupManager {
                 .ok_or(SelectorError::RevisionExhausted)?;
             let mut pins = pins;
             for network in &changed_networks {
+                if let Some(shard) = self.shard(&group.name, *network) {
+                    let mut s = shard.lock();
+                    if s.current(&self.score_authority) {
+                        s.reset_epoch();
+                        s.pinned = member.is_some();
+                    }
+                }
                 pins[network.slot()] = member.cloned();
             }
             let state = state.make_mut();

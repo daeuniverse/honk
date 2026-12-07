@@ -187,21 +187,23 @@ impl Fixture {
         target: SocketAddr,
         original: SocketAddr,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
-        let reporter = self
-            .score
-            .feedback_for_group_node(
-                "score",
-                self.peer.node.id,
-                ScoreSelectionContext {
-                    network: SelectionNetwork::Udp,
-                    probe_domain: ProbeDomain::DataUdp,
-                    target_family: Some(self.family),
-                    health_family: self.family,
-                    target: Some(original.into()),
-                },
-            )
-            .unwrap()
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(self
+                .score
+                .score_route_for_group(
+                    "score",
+                    self.peer.node.id,
+                    ScoreSelectionContext {
+                        network: SelectionNetwork::Udp,
+                        probe_domain: ProbeDomain::DataUdp,
+                        target_family: Some(self.family),
+                        health_family: self.family,
+                        target: Some(original.into()),
+                    },
+                )
+                .unwrap()),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         let reply = Arc::new(
             self.pool

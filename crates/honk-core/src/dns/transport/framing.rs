@@ -1,6 +1,6 @@
 //! Shared DNS stream framing helpers (RFC 7766 length-prefix).
 
-use honk_outbound::group::ScoreReporter;
+use crate::observe::meter::CoreFlowMeter;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,7 +20,7 @@ pub(super) async fn exchange_length_prefixed_reported<S>(
     stream: &mut S,
     raw_query: &[u8],
     query_timeout: Duration,
-    reporter: Option<&ScoreReporter>,
+    reporter: Option<&CoreFlowMeter>,
     routed_id: Option<u16>,
 ) -> anyhow::Result<Vec<u8>>
 where
@@ -57,7 +57,6 @@ where
         if let Some(reporter) = reporter
             && super::is_valid_response(raw_query, &response)
         {
-            reporter.first_response();
             reporter.rx(response.len() as u64);
         }
         Ok::<_, anyhow::Error>(response)

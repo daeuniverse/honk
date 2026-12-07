@@ -10,12 +10,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::observe::meter::CoreFlowMeter;
 use honk_config::Config;
 use honk_config::types::NodeProtocol;
 use honk_outbound::alive::{IpVersion, ProbeDomain, RouteHealthRevision, RouteHealthStamp};
 use honk_outbound::group::{
-    GroupManager, OwnedTarget, ScoreAttempt, ScoreBusinessGuard, ScoreContinuation, ScoreOutcome,
-    ScoreSelectionContext, ScoreTarget, SelectionNetwork, SharedGroupManager, Target,
+    GroupManager, OwnedTarget, ScoreOutcome, ScoreRoute, ScoreSelectionContext, ScoreTarget,
+    SelectionNetwork, SharedGroupManager, Target,
 };
 use honk_outbound::proxy::{AsyncReadWrite, ProxyRegistry, TcpOutbound};
 use honk_outbound::runtime::{
@@ -71,12 +72,12 @@ pub(crate) struct NoUsableNode {
 /// Where the download goes.
 pub(crate) enum Route {
     Direct {
-        feedback: Option<ScoreAttempt>,
+        feedback: Option<ScoreRoute>,
     },
     Block,
     Proxy {
         proxy: Box<DownloadProxy>,
-        feedback: Option<ScoreAttempt>,
+        feedback: Option<ScoreRoute>,
     },
 }
 
@@ -140,7 +141,7 @@ impl Outbounds<'_> {
         setting: &str,
         purpose: &str,
         (host, port): (&str, u16),
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
         strict_resolver: Option<&str>,
     ) -> anyhow::Result<Decision> {
         let host_ip = parse_host_ip(host);
@@ -514,7 +515,7 @@ impl Outbounds<'_> {
         setting: &str,
         purpose: &str,
         request: &Request<'_>,
-        original: &mut Option<ScoreContinuation>,
+        original: &mut Option<ScoreRoute>,
     ) -> Result<(Reply, Option<String>, Option<Via>), Failed> {
         let (detour, strict_resolver) = match detour {
             Detour::Direct => return Ok((fetch_direct(request).await?, None, None)),
@@ -578,7 +579,7 @@ impl Outbounds<'_> {
         proxy: &DownloadProxy,
         purpose: &str,
         request: &Request<'_>,
-        business: Option<ScoreBusinessGuard>,
+        business: Option<CoreFlowMeter>,
     ) -> Result<Reply, &'static str> {
         let mut stamp = None;
         let reply = async {
@@ -602,7 +603,12 @@ impl Outbounds<'_> {
                     debug!(%error, node = %node.name, "{purpose} tunnel dial failed");
                     Err(marked_http::Error::caused("connection_failed", error))
                 }
-                Ok(Ok(stream)) => get(stream, request).await,
+                Ok(Ok(stream)) => {
+                    if let Some(m) = &business {
+                        m.setup_succeeded();
+                    }
+                    get(stream, request).await
+                }
             };
             if let Err(error) = tunnel.close().await {
                 debug!(%error, "{purpose} tunnel did not close cleanly");
@@ -643,21 +649,24 @@ impl Outbounds<'_> {
 /// has no usable node. The first admitted business of a chain becomes its
 /// `original`.
 pub(crate) fn admit(
-    feedback: Option<&ScoreAttempt>,
-    original: &mut Option<ScoreContinuation>,
+    feedback: Option<&ScoreRoute>,
+    original: &mut Option<ScoreRoute>,
     group: Option<&str>,
     purpose: &str,
-) -> Result<Option<ScoreBusinessGuard>, Failed> {
-    let business = feedback.map(ScoreAttempt::begin).transpose().map_err(|_| {
-        Failed::Route(
-            anyhow::Error::new(NoUsableNode {
-                outbound: group.unwrap_or_default().to_owned(),
-            })
-            .context(purpose.to_owned()),
-        )
-    })?;
+) -> Result<Option<CoreFlowMeter>, Failed> {
+    let business = feedback
+        .map(crate::observe::meter::CoreFlowMeter::admit)
+        .transpose()
+        .map_err(|_| {
+            Failed::Route(
+                anyhow::Error::new(NoUsableNode {
+                    outbound: group.unwrap_or_default().to_owned(),
+                })
+                .context(purpose.to_owned()),
+            )
+        })?;
     if let Some(business) = &business {
-        original.get_or_insert_with(|| business.continuation());
+        original.get_or_insert_with(|| business.origin());
     }
     Ok(business)
 }

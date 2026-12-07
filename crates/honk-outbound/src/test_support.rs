@@ -72,36 +72,38 @@ pub(crate) fn assert_score_failure_scope(
         target: Some("198.51.100.2:80".parse::<SocketAddr>().unwrap().into()),
         ..same_target.clone()
     };
-    let feedback = manager
-        .feedback_for_group_node("score", via.id, same_target.clone())
-        .unwrap();
-    let report = |outcome, completed| {
-        let reporter = feedback.start();
-        if completed {
-            reporter.setup_succeeded();
-        }
-        reporter.finish(outcome);
+    let now = std::time::Instant::now();
+    let report = |outcome, setup| {
+        manager
+            .score_route_for_group("score", via.id, same_target.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(outcome, setup, false, now)
     };
     for &outcome in outcomes {
         report(outcome, setup_completed);
     }
-
-    // First add exact-only failures, then calibrate aggregate failures using the
-    // other target. Neither check can cross the threshold via the other scope.
-    let exclusions = || manager.score_reason_snapshot()[0].tcp.fail_streak_excluded;
-    for (context, failures, calibration) in [
-        (&same_target, exact_failures, ScoreOutcome::TargetFailure),
-        (&other_target, aggregate_failures, ScoreOutcome::NodeFailure),
+    for (ctx, count, limit, calibration) in [
+        (
+            &same_target,
+            exact_failures.saturating_sub(aggregate_failures),
+            2,
+            ScoreOutcome::TargetFailure,
+        ),
+        (
+            &other_target,
+            aggregate_failures,
+            3,
+            ScoreOutcome::NodeFailure,
+        ),
     ] {
-        for added in 0..=3 {
-            let before = exclusions();
-            let plan = manager.selection_plan_for_target("score", context);
-            let excluded = failures + added >= 3;
-            assert_eq!(exclusions() - before, u64::from(excluded), "{context:?}");
-            if excluded {
-                assert_ne!(plan.entries[0].node.id, via.id);
-            }
-            if added != 3 {
+        for added in 0..=limit {
+            let id = manager.selection_plan_for_target("score", ctx).entries[0]
+                .node
+                .id;
+            assert_eq!(id != via.id, count + added >= limit, "{ctx:?}");
+            if added != limit && count + added < limit {
                 report(calibration, true);
             }
         }

@@ -30,6 +30,7 @@ pub enum HealthCheckError {
 /// callers must finish child/transport cleanup outside `run`.
 #[derive(Clone, Default)]
 pub struct ProbeCancellation {
+    pub(crate) score_wave: Option<Arc<crate::group::score::wave::Wave>>,
     mode: Option<tokio::sync::watch::Sender<HealthMode>>,
     resolver_tasks: Option<Arc<crate::runtime::TaskOwner>>,
     probe_semaphore: Option<Arc<tokio::sync::Semaphore>>,
@@ -174,6 +175,7 @@ impl AliveDialerSet {
         }
         control.active += 1;
         Ok(ProbeCancellation {
+            score_wave: None,
             mode: Some(self.health_mode.clone()),
             probe_semaphore: Some(Arc::clone(&self.probe_semaphore)),
             resolver_tasks: self.store.health_observations.read().is_some().then(|| {
@@ -386,7 +388,9 @@ impl AliveDialerSet {
             .iter()
             .map(|(id, node)| (*id, Arc::clone(node)))
             .collect();
-        let cancel = permit.cancellation();
+        let mut cancel = permit.cancellation();
+        let wave = self.open_score_wave(false, timeout);
+        cancel.score_wave = Some(wave.clone());
 
         // Suspended nodes only recover when an owning idle automatic group has
         // no alive recovery leaf left on `(Tcp, V4)` or `(DataUdp, V4)` (TC
@@ -403,36 +407,39 @@ impl AliveDialerSet {
                         && self.should_probe(id, ProbeDomain::Tcp, ipver)
                 })
             };
-            let udp_due = if suspended {
-                self.needs_idle_recovery(id, ProbeDomain::DataUdp)
-                    && !self
-                        .store
-                        .is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
-                    && self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
-            } else {
-                [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
-                    .into_iter()
-                    .any(|domain| {
-                        [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
-                            !self.store.is_alive_for(id, domain, ipver)
-                                && self.should_probe(id, domain, ipver)
+            let udp_due = wave.recovering(id)
+                || if suspended {
+                    self.needs_idle_recovery(id, ProbeDomain::DataUdp)
+                        && !self
+                            .store
+                            .is_alive_for(id, ProbeDomain::DataUdp, IpVersion::V4)
+                        && self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
+                } else {
+                    [ProbeDomain::DataUdp, ProbeDomain::DnsUdp]
+                        .into_iter()
+                        .any(|domain| {
+                            [IpVersion::V4, IpVersion::V6].into_iter().any(|ipver| {
+                                !self.store.is_alive_for(id, domain, ipver)
+                                    && self.should_probe(id, domain, ipver)
+                            })
                         })
-                    })
-            };
+                };
             if !tcp_due && !udp_due {
                 return None;
             }
             let this = self.clone();
+            let cancel = cancel.clone();
             Some(async move {
                 if tcp_due {
-                    this.probe_node(id, timeout).await;
+                    this.probe_node_in(id, timeout, &cancel).await;
                 }
                 if udp_due {
-                    this.probe_node_udp_registered(
+                    this.probe_udp_in(
                         id,
                         UdpProbeDomains::BOTH,
                         timeout,
                         Some(registration),
+                        cancel,
                     )
                     .await;
                 }
@@ -447,6 +454,9 @@ impl AliveDialerSet {
                 &cancel,
             )
             .await;
+        }
+        if !cancel.is_cancelled() {
+            wave.publish(&self.check_url.read(), Instant::now());
         }
     }
 
@@ -528,6 +538,15 @@ impl AliveDialerSet {
                 if cancel.is_cancelled() {
                     break;
                 }
+                if matches!(scope, CustomUrlSweep::FullCycle { .. })
+                    && cancel
+                        .score_wave
+                        .as_ref()
+                        .is_some_and(|w| !w.custom(&group, member.leaf))
+                    && !self.selected_nodes.read().contains(&member.leaf)
+                {
+                    continue;
+                }
                 if pinned
                     .as_ref()
                     .is_some_and(|pins| !pins.contains(&member.tag))
@@ -579,23 +598,26 @@ impl AliveDialerSet {
                     }
                     let this = Arc::clone(self);
                     let url = url.clone();
+                    let cancel = cancel.clone();
                     join_set.spawn(async move {
-                        this.probe_node_with_url(
+                        this.probe_url_in(
                             &member.tag,
                             member.leaf,
                             &url,
                             timeout,
                             member.native.zip(native_epoch),
+                            &cancel,
                         )
                         .await;
                     });
                 } else {
-                    self.probe_node_with_url(
+                    self.probe_url_in(
                         &member.tag,
                         member.leaf,
                         &url,
                         timeout,
                         member.native.zip(native_epoch),
+                        cancel,
                     )
                     .await;
                 }
@@ -628,7 +650,9 @@ impl AliveDialerSet {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
         };
-        let cancel = permit.cancellation();
+        let mut cancel = permit.cancellation();
+        let wave = self.open_score_wave(true, timeout);
+        cancel.score_wave = Some(wave.clone());
         // Refresh cached check URL IPs at start of each full cycle.
         // Matches Go's TcpCheckOptionRaw.Reset().
         self.refresh_check_ips().await;
@@ -643,29 +667,36 @@ impl AliveDialerSet {
         let has_registered_nodes = !nodes.is_empty();
 
         let due = nodes.into_iter().filter_map(|(id, registration)| {
-            if self.is_probe_suspended(id) {
+            if self.is_probe_suspended(id) && !wave.recovering(id) {
                 tracing::trace!("Skipping health check for '{}' (groups idle)", id);
                 return None;
             }
             // Stopped nodes are probed too — on their slow max_cooldown
             // cadence — so recovery stays reachable (see `should_probe`).
-            let tcp_due = self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4);
-            if !tcp_due && !self.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4) {
+            let fixed = self.selected_nodes.read().contains(&id);
+            let udp_due = fixed || wave.wants(id, crate::group::SelectionNetwork::Udp);
+            let tcp_due = (fixed || wave.wants(id, crate::group::SelectionNetwork::Tcp))
+                && self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4);
+            if !tcp_due && !udp_due {
                 return None;
             }
             let this = self.clone();
+            let cancel = cancel.clone();
+            let recovery = wave.recovering(id);
             Some(async move {
                 if tcp_due {
-                    this.probe_node(id, timeout).await;
+                    this.probe_node_in(id, timeout, &cancel).await;
                 }
                 // Keep UDP backoff independent of TCP, including after waiting
                 // for the TCP probe. Deep backoff retains its capped cadence.
-                if this.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4) {
-                    this.probe_node_udp_registered(
+                if recovery || udp_due && this.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4)
+                {
+                    this.probe_udp_in(
                         id,
                         UdpProbeDomains::BOTH,
                         timeout,
                         Some(registration),
+                        cancel,
                     )
                     .await;
                 }
@@ -684,6 +715,9 @@ impl AliveDialerSet {
         // so nested groups rank correctly even as sub-picks change.
         self.run_custom_url_sweep(CustomUrlSweep::FullCycle { concurrency }, timeout, &cancel)
             .await;
+        if !cancel.is_cancelled() {
+            wave.publish(&self.check_url.read(), Instant::now());
+        }
     }
     pub fn spawn_health_check_loop(
         self: &Arc<Self>,
@@ -779,6 +813,7 @@ impl AliveDialerSet {
                             });
                         }
                     }
+                    _ = this.score_wake.notified() => { this.run_health_check_cycle_concurrent(timeout,concurrency).await; }
                     _ = ticker.tick() => {
                         this.run_health_check_cycle_concurrent(timeout, concurrency).await;
                     }

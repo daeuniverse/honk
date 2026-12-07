@@ -476,28 +476,18 @@ async fn test_score_proxy_contract_and_put_rejection() {
     let manager = app.state.group_manager.read().clone();
     let first = manager.selection_plan_for_target("auto", &context);
     assert_eq!(first.entries[0].node.id, a.id);
-    first.entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Timeout);
+    for _ in 0..3 {
+        let now = std::time::Instant::now();
+        manager.selection_plan_for_target("auto", &context).entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::Timeout, false, false, now);
+    }
     let second = manager.selection_plan_for_target("auto", &context);
     assert_eq!(second.entries[0].node.id, b.id);
-    let reporter = second.entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-
     let client = http_client();
     let body: serde_json::Value = client
         .get(app.url("/proxies"))
@@ -1591,19 +1581,15 @@ async fn test_score_group_delay_returns_current_winner_latency() {
     let manager = app.state.group_manager.read().clone();
     let aggregate =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
-    manager
-        .feedback_for_group_node("auto-delay", unreachable.id, aggregate.clone())
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Timeout);
-    let reporter = manager
-        .feedback_for_group_node("auto-delay", direct.id, aggregate)
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
+    for _ in 0..3 {
+        let now = std::time::Instant::now();
+        manager
+            .score_route_for_group("auto-delay", unreachable.id, aggregate.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::Timeout, false, false, now);
+    }
     assert_eq!(
         manager.get_score_selection_for_network("auto-delay", SelectionNetwork::Tcp),
         Some(Config::BUILTIN_DIRECT_NODE.into())

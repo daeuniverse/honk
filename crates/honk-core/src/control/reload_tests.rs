@@ -1600,7 +1600,6 @@ fn score_reload_context() -> honk_outbound::group::ScoreSelectionContext {
 fn assert_stale_score_cannot_publish(
     stale: &crate::group::GroupManager,
     current: &crate::group::GroupManager,
-    pool_initialized: bool,
 ) {
     let snapshot = || {
         (
@@ -1611,20 +1610,7 @@ fn assert_stale_score_cannot_publish(
     };
     let before = snapshot();
     let plan = stale.selection_plan_for_target("score", &score_reload_context());
-    let admission = plan.entries[0].feedback.as_ref().unwrap().begin();
-    assert_eq!(admission.is_ok(), pool_initialized);
-    match admission {
-        Ok(business) => {
-            let reporter = business.start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.first_response();
-            reporter.rx(1);
-            reporter.finish(honk_outbound::group::ScoreOutcome::Success);
-        }
-        Err(honk_outbound::proxy::PacketRejection::Cancelled) => {}
-        Err(error) => panic!("unexpected stale admission result: {error}"),
-    }
+    assert!(plan.entries.is_empty());
     assert_eq!(
         snapshot(),
         before,
@@ -1724,18 +1710,16 @@ async fn reload_publishes_score_authority_before_dns_snapshot_is_reachable() {
         assert!(lock_at_hook.reload_lock.try_lock().is_err());
         let first = new_manager.selection_plan_for_target("score", &score_reload_context());
         let first_id = first.entries[0].node.id;
-        let reporter = first.entries[0]
-            .feedback
-            .as_ref()
-            .unwrap()
-            .begin()
-            .unwrap()
-            .start();
+        let before = new_manager.score_state().root_business_starts();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            first.entries[0].feedback.as_ref().unwrap(),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         reporter.tx(1);
         reporter.rx(1);
         reporter.finish(honk_outbound::group::ScoreOutcome::Success);
-        assert_ne!(
+        assert_eq!(
             new_manager
                 .selection_plan_for_target("score", &score_reload_context())
                 .entries[0]
@@ -1744,7 +1728,8 @@ async fn reload_publishes_score_authority_before_dns_snapshot_is_reachable() {
             first_id,
             "the published replacement authority must accept Score writes"
         );
-        assert_stale_score_cannot_publish(&old_manager, new_manager, true);
+        assert_eq!(new_manager.score_state().root_business_starts(), before + 1);
+        assert_stale_score_cannot_publish(&old_manager, new_manager);
         observed_at_hook.store(true, std::sync::atomic::Ordering::Release);
         println!("replacement Score authority accepted writes before DNS publication");
     });
@@ -1809,12 +1794,9 @@ async fn failed_reload_keeps_old_score_authority() {
         .clone();
     assert!(feedback.is_some());
     println!("rejected reload preserved DNS generation and old Score authority");
-    feedback
+    crate::observe::meter::CoreFlowMeter::admit(&(feedback.unwrap()))
         .unwrap()
-        .begin()
-        .unwrap()
-        .start()
-        .setup_failed(honk_outbound::group::ScoreOutcome::Timeout);
+        .finish(honk_outbound::group::ScoreOutcome::Timeout);
 }
 
 #[tokio::test]
@@ -1883,7 +1865,7 @@ async fn post_publication_datapath_failure_is_committed_degraded() {
         0
     );
     let current_manager = cp.group_manager.read().clone();
-    assert_stale_score_cannot_publish(&before_manager, &current_manager, false);
+    assert_stale_score_cannot_publish(&before_manager, &current_manager);
     assert!(
         cp.group_manager
             .read()
@@ -3755,7 +3737,6 @@ async fn changed_selector_bare_endpoint_is_purged_before_failed_replacement() {
     let resources = SelectorWarmResources {
         generation: Arc::clone(&generation),
         proxy_registry: cp.proxy_registry.clone(),
-        group_manager: cp.group_manager.clone(),
         connection_pool: cp.connection_pool.clone(),
         stats: cp.stats.clone(),
         selected_ids: cp.selector_warm_ids.clone(),

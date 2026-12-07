@@ -39,7 +39,7 @@ use terminal::{wait_for_close, write_sniff_prefix};
 
 struct SniffPrefix {
     bytes: Vec<u8>,
-    reporter: Option<crate::group::ScoreReporter>,
+    reporter: Option<crate::observe::meter::CoreFlowMeter>,
     flow: Option<Arc<crate::observe::flows::FlowGuard>>,
 }
 
@@ -819,7 +819,7 @@ impl ControlPlaneHandle {
                     // A deadline can expire before the primary begins any work.
                     score_feedback
                         .get(&candidates[0].key())
-                        .and_then(|attempt| attempt.continuation().ok())
+                        .and_then(|attempt| attempt.origin().ok())
                 } else {
                     None
                 };
@@ -840,6 +840,9 @@ impl ControlPlaneHandle {
                             )
                             && !runtime_generation.is_shutdown()
                         {
+                            if original.as_ref().is_some_and(|route| !route.is_current()) {
+                                return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                            }
                             // A Score retry excludes the failed route's leaf.
                             let failed_node = candidates[0].node.id;
                             let failed_key = candidates[0].key();
@@ -892,15 +895,9 @@ impl ControlPlaneHandle {
                                 retry_health_ipver,
                                 retry_route_revision,
                             ) = unpack_tcp_score_plan(plan);
-                            if retry_nodes.len() > 1
-                                || retry_nodes.first().is_some_and(|target| {
-                                    if urltest_retry {
-                                        target.key() != failed_key
-                                    } else {
-                                        target.node.id != failed_node
-                                    }
-                                })
-                            {
+                            let mut retry_nodes = retry_nodes;
+                            retry_nodes.retain(|target| target.key() != failed_key);
+                            if !retry_nodes.is_empty() {
                                 let nodes: Vec<_> = retry_nodes.iter().take(3).collect();
                                 retry_feedback.retain(|key, _| {
                                     nodes.iter().any(|target| target.key() == *key)
@@ -1091,7 +1088,6 @@ impl ControlPlaneHandle {
                     generation,
                     target: (original_dst, domain),
                     connect_timeout,
-                    health_ipver,
                 };
                 #[cfg(packet_datapath)]
                 let proxy_relay_node = if worker.is_some() && !handoff_direct {
@@ -1206,34 +1202,26 @@ impl ControlPlaneHandle {
                     flow: observation.flow().filter(|_| has_prefix).cloned(),
                 };
 
-                let first_response = if let Some(traffic) =
-                    route_traffic.filter(|traffic| !traffic.confirmed)
-                {
-                    let reporter = score_reporter.clone();
-                    let manager = Arc::clone(&generation_group_manager);
-                    let generation = Arc::clone(&runtime_generation);
-                    let group = outbound_name.clone();
-                    let key = target.key();
-                    Some(Arc::new(move || {
-                        if !generation.is_shutdown() {
-                            manager.report_route_response(
-                                &group,
-                                key,
-                                traffic.family,
-                                traffic.stamp,
-                                traffic.latency,
-                            );
-                        }
-                        if let Some(reporter) = &reporter {
-                            reporter.first_response();
-                        }
-                    }) as Arc<dyn Fn() + Send + Sync>)
-                } else {
-                    score_reporter.as_ref().map(|reporter| {
-                        let reporter = reporter.clone();
-                        Arc::new(move || reporter.first_response()) as Arc<dyn Fn() + Send + Sync>
-                    })
-                };
+                let first_response =
+                    if let Some(traffic) = route_traffic.filter(|traffic| !traffic.confirmed) {
+                        let manager = Arc::clone(&generation_group_manager);
+                        let generation = Arc::clone(&runtime_generation);
+                        let group = outbound_name.clone();
+                        let key = target.key();
+                        Some(Arc::new(move || {
+                            if !generation.is_shutdown() {
+                                manager.report_route_response(
+                                    &group,
+                                    key,
+                                    traffic.family,
+                                    traffic.stamp,
+                                    traffic.latency,
+                                );
+                            }
+                        }) as Arc<dyn Fn() + Send + Sync>)
+                    } else {
+                        None
+                    };
                 conn_progress.first_response = observation.first_response(first_response);
                 conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
@@ -1372,8 +1360,7 @@ impl ControlPlaneHandle {
                 );
 
                 if relay_succeeded && replenishes_pool(&outbound_name, &target) {
-                    pool_refill(target_domain, runtime_generation)
-                        .replenish_tcp_pool(target.node, score_reporter);
+                    pool_refill(target_domain, runtime_generation).replenish_tcp_pool(target.node);
                 }
 
                 Ok(())

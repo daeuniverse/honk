@@ -87,11 +87,13 @@ impl ScoreSourceFixture {
         )
         .await;
         let owner = attachment.owner();
-        let reporter = self
-            .manager
-            .feedback_for_group_node("score", self.node.id, score_context(target))
-            .unwrap()
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(self
+                .manager
+                .score_route_for_group("score", self.node.id, score_context(target))
+                .unwrap()),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         let endpoint = source_endpoint(
             &self.pool,
@@ -155,12 +157,12 @@ fn verification_state(manager: &GroupManager) -> ScoreVerificationState {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn replies_before_send_ack_qualify_four_live_source_flows() {
+async fn replies_before_send_ack_require_each_views_committed_send() {
     let mut fixture = ScoreSourceFixture::new().await;
     let mut replies = HashMap::new();
     let mut endpoints = Vec::new();
     let mut drivers = Vec::new();
-    for (index, target) in fixture.targets.into_iter().enumerate() {
+    for target in fixture.targets {
         let (endpoint, _, driver, mut ack_rx) = fixture.prepare_flow(target).await;
         let mut driver = Box::pin(driver);
         poll_once_pending(driver.as_mut()).await;
@@ -185,10 +187,7 @@ async fn replies_before_send_ack_qualify_four_live_source_flows() {
             ack_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        assert_eq!(
-            verification_state(&fixture.manager),
-            ScoreVerificationState::Provisional
-        );
+        assert!(!endpoint.score_reporter.as_ref().unwrap().confirmed_reply());
 
         // The source receiver runs independently while this driver waits at writer ACK.
         poll_once_pending(driver.as_mut()).await;
@@ -198,14 +197,9 @@ async fn replies_before_send_ack_qualify_four_live_source_flows() {
             .unwrap()
             .unwrap();
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4);
-        assert_eq!(
-            verification_state(&fixture.manager),
-            if index == 3 {
-                ScoreVerificationState::ObservedUsable
-            } else {
-                ScoreVerificationState::Provisional
-            },
-            "only the fourth distinct accepted flow may establish availability"
+        assert!(
+            endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+            "only successful send completion can reconcile the delivered reply"
         );
         endpoints.push(endpoint);
         drivers.push(driver);
@@ -235,7 +229,7 @@ async fn replies_before_send_ack_qualify_four_live_source_flows() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn reply_while_queued_for_source_gate_cannot_replace_fourth_flow() {
+async fn reply_while_queued_for_source_gate_cannot_qualify_that_view() {
     let mut fixture = ScoreSourceFixture::new().await;
     let mut replies = HashMap::new();
     let mut endpoints: Vec<Arc<UdpEndpoint>> = Vec::new();
@@ -294,8 +288,8 @@ async fn reply_while_queued_for_source_gate_cannot_replace_fourth_flow() {
             .unwrap();
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4);
         assert_eq!(
-            verification_state(&fixture.manager),
-            ScoreVerificationState::Provisional
+            endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+            index < 3
         );
         endpoints.push(endpoint);
         drivers.push(driver);
@@ -310,9 +304,12 @@ async fn reply_while_queued_for_source_gate_cannot_replace_fourth_flow() {
         endpoint.finish_score(ScoreOutcome::Success);
         endpoint.finish_score(ScoreOutcome::Cancelled);
     }
-    assert_eq!(
-        verification_state(&fixture.manager),
-        ScoreVerificationState::Provisional,
+    assert!(
+        !endpoints[3]
+            .score_reporter
+            .as_ref()
+            .unwrap()
+            .confirmed_reply(),
         "live progress and repeated Success/neutral settlement cannot credit the same flow twice"
     );
     replies[&connection]
@@ -322,9 +319,12 @@ async fn reply_while_queued_for_source_gate_cannot_replace_fourth_flow() {
         receive_reply(&fixture.client).await,
         (b"fresh".to_vec(), fixture.targets[3])
     );
-    assert_eq!(
-        verification_state(&fixture.manager),
-        ScoreVerificationState::ObservedUsable
+    assert!(
+        endpoints[3]
+            .score_reporter
+            .as_ref()
+            .unwrap()
+            .confirmed_reply()
     );
     drop(drivers);
     drop(endpoints);
@@ -403,12 +403,8 @@ async fn unaccepted_source_send_cannot_reconcile_delivered_reply() {
                 );
             }
             assert_eq!(
-                verification_state(&fixture.manager),
-                if index == 3 && disposition == "accepted" {
-                    ScoreVerificationState::ObservedUsable
-                } else {
-                    ScoreVerificationState::Provisional
-                },
+                endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+                index < 3 || disposition == "accepted",
                 "{disposition} send must only contribute credit after successful acceptance"
             );
             endpoints.push(endpoint);

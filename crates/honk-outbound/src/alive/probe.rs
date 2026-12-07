@@ -1,6 +1,48 @@
 use super::*;
 use tokio::time::Instant as Deadline;
 
+pub type ProbeCache<K, V> = Mutex<HashMap<K, Arc<tokio::sync::OnceCell<V>>>>;
+/// The wave retains completed measurements only through publication; overlapping sweeps share live I/O.
+#[derive(Debug)]
+pub struct ProbeFlights<K, V>(Mutex<HashMap<K, std::sync::Weak<tokio::sync::OnceCell<V>>>>);
+impl<K, V> Default for ProbeFlights<K, V> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<K: Clone + std::hash::Hash + Eq, V: Clone> ProbeFlights<K, V> {
+    pub async fn measure(
+        &self,
+        key: K,
+        cache: Option<&ProbeCache<K, V>>,
+        io: impl Future<Output = V>,
+    ) -> V {
+        let cell = {
+            let mut cache = cache.map(Mutex::lock);
+            let mut active = self.0.lock();
+            let cell = cache
+                .as_ref()
+                .and_then(|m| m.get(&key).cloned())
+                .or_else(|| active.get(&key).and_then(std::sync::Weak::upgrade))
+                .unwrap_or_default();
+            active.retain(|_, v| v.strong_count() != 0);
+            active.insert(key.clone(), Arc::downgrade(&cell));
+            if let Some(m) = cache.as_mut() {
+                m.insert(key.clone(), cell.clone());
+            }
+            cell
+        };
+        let result = cell.get_or_init(|| io).await.clone();
+        let mut active = self.0.lock();
+        if active
+            .get(&key)
+            .is_some_and(|v| v.ptr_eq(&Arc::downgrade(&cell)))
+        {
+            active.remove(&key);
+        }
+        result
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawProbeOutcome {
     Connected(Duration),
@@ -245,6 +287,14 @@ impl AliveDialerSet {
             return false;
         };
         let cancel = permit.cancellation();
+        self.probe_node_in(node_id, timeout, &cancel).await
+    }
+    pub(super) async fn probe_node_in(
+        &self,
+        node_id: Uuid,
+        timeout: Duration,
+        cancel: &ProbeCancellation,
+    ) -> bool {
         // block has no liveness to measure.
         if node_id == honk_config::config::BLOCK_NODE_ID {
             return true;
@@ -265,7 +315,7 @@ impl AliveDialerSet {
                     Some(&target),
                     timeout,
                     registration.as_ref(),
-                    &cancel,
+                    cancel,
                 )
                 .await;
         }
@@ -277,7 +327,7 @@ impl AliveDialerSet {
         // Clone the Arc out of the lock before awaiting (parking_lot guard is !Send).
         let prober = self.http_prober.read().clone();
         if let Some(prober) = &prober {
-            self.probe_node_http(node_id, &registered, timeout, prober, &cancel)
+            self.probe_node_http(node_id, &registered, timeout, prober, cancel)
                 .await
         } else {
             self.probe_node_tcp(
@@ -286,7 +336,7 @@ impl AliveDialerSet {
                 registered.raw_probe_address.as_deref(),
                 timeout,
                 Some(&registered),
-                &cancel,
+                cancel,
             )
             .await
         }
@@ -443,6 +493,7 @@ impl AliveDialerSet {
     /// path: try up to 3 resolved addresses (any family),
     /// first success wins. State is tracked per (tag, url) and never
     /// touches the global six domains.
+    #[cfg(test)]
     pub(super) async fn probe_node_with_url(
         &self,
         tag: &str,
@@ -455,6 +506,18 @@ impl AliveDialerSet {
             return false;
         };
         let cancel = permit.cancellation();
+        self.probe_url_in(tag, leaf, url, timeout, native, &cancel)
+            .await
+    }
+    pub(super) async fn probe_url_in(
+        &self,
+        tag: &str,
+        leaf: Uuid,
+        url: &str,
+        timeout: Duration,
+        native: Option<(GroupProbeContext, Uuid)>,
+        cancel: &ProbeCancellation,
+    ) -> bool {
         // direct/block exemption, same rationale as probe_node. The
         // vacuous success still advances the (tag, url) liveness machine:
         // the tag may carry failures earned by a previous non-builtin leaf,
@@ -501,7 +564,7 @@ impl AliveDialerSet {
                 addrs: selected,
                 url,
                 timeout,
-                cancel: &cancel,
+                cancel,
                 name: tag,
             },
             |observation| {
@@ -748,6 +811,23 @@ impl AliveDialerSet {
         let Ok(permit) = self.acquire_health_probe() else {
             return false;
         };
+        self.probe_udp_in(
+            node_id,
+            domains,
+            timeout,
+            registration,
+            permit.cancellation(),
+        )
+        .await
+    }
+    pub(super) async fn probe_udp_in(
+        &self,
+        node_id: Uuid,
+        domains: UdpProbeDomains,
+        timeout: Duration,
+        registration: Option<Arc<RegisteredNode>>,
+        cancel: ProbeCancellation,
+    ) -> bool {
         if !Self::same_registration(
             self.registered.read().nodes.get(&node_id),
             registration.as_ref(),
@@ -769,7 +849,6 @@ impl AliveDialerSet {
         let Some(prober) = &prober else {
             return false;
         };
-        let cancel = permit.cancellation();
 
         const IPVERS: [IpVersion; 2] = [IpVersion::V4, IpVersion::V6];
         let outcome = prober.probe_udp(node_id, domains, timeout, cancel).await;
@@ -839,26 +918,38 @@ async fn probe_http_addrs(
     let mut saw_failure = false;
     for &addr in request.addrs {
         let deadline = Deadline::now() + request.timeout;
-        let Ok(io) = request.cancel.acquire_io(deadline).await else {
-            return HttpProbeAttempt::Cancelled { saw_failure };
+        let key = crate::group::score::wave::HttpKey {
+            node: request.node_id,
+            addr,
+            url: request.url.to_owned(),
+            method: request.alive.check_method.read().clone(),
+            registration: request.registration.map_or(0, |r| Arc::as_ptr(r) as usize),
         };
-        if !AliveDialerSet::same_registration(
-            request.alive.registered.read().nodes.get(&request.node_id),
-            request.registration,
-        ) {
-            return HttpProbeAttempt::Cancelled { saw_failure };
-        }
         let outcome = request
-            .prober
-            .probe_http(
-                request.node_id,
-                addr,
-                request.url,
-                request.timeout,
-                request.cancel.clone(),
-            )
+            .alive
+            .http_flights
+            .http(request.cancel.score_wave.as_deref(), key, async {
+                let Ok(_io) = request.cancel.acquire_io(deadline).await else {
+                    return HttpProbeResult::Cancelled.into();
+                };
+                if !AliveDialerSet::same_registration(
+                    request.alive.registered.read().nodes.get(&request.node_id),
+                    request.registration,
+                ) {
+                    return HttpProbeResult::Cancelled.into();
+                }
+                request
+                    .prober
+                    .probe_http(
+                        request.node_id,
+                        addr,
+                        request.url,
+                        request.timeout,
+                        request.cancel.clone(),
+                    )
+                    .await
+            })
             .await;
-        drop(io);
         if let Some(observation) = outcome.observation {
             on_observation(observation);
         }

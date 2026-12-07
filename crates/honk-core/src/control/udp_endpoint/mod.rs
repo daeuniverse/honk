@@ -12,12 +12,13 @@ use self::driver::TRANSPORT_SEND_TIMEOUT;
 use crate::control::netstack::{AuxiliaryBindingRetired, AuxiliaryWork, SourceWork};
 use crate::control::task_registry::TaskRegistry;
 use crate::ebpf::UdpFlowOwner;
+use crate::observe::meter::CoreFlowMeter;
 use crate::stats::{ActiveConnectionGuard, OutboundTracker, StatsManager};
 use bytes::Bytes;
 use dashmap::DashMap;
 use honk_datapath::ScopeId;
 use honk_netstack::SourceContext;
-use honk_outbound::group::{ScoreOutcome, ScoreReporter};
+use honk_outbound::group::ScoreOutcome;
 use honk_outbound::proxy::NativeDatagrams;
 use parking_lot::Mutex;
 pub(in crate::control) use source::UplinkStall;
@@ -234,7 +235,7 @@ pub struct UdpEndpoint {
     /// Live byte counters shared with the clash-API tracker entry.
     upload: Arc<AtomicU64>,
     download: Arc<AtomicU64>,
-    score_reporter: Option<ScoreReporter>,
+    score_reporter: Option<CoreFlowMeter>,
     health_family: honk_outbound::alive::IpVersion,
     evidence: Option<Arc<UdpTrafficEvidence>>,
     #[cfg(test)]
@@ -266,7 +267,7 @@ impl UdpEndpoint {
         target_is_domain: bool,
         node_id: uuid::Uuid,
         health_family: honk_outbound::alive::IpVersion,
-        score_reporter: Option<ScoreReporter>,
+        score_reporter: Option<CoreFlowMeter>,
     ) -> Self {
         Self::new_inner(
             EndpointTransport::Flow(proxy_socket),
@@ -287,7 +288,7 @@ impl UdpEndpoint {
         flow_tracker: Arc<OutboundTracker>,
         node_id: uuid::Uuid,
         health_family: honk_outbound::alive::IpVersion,
-        score_reporter: Option<ScoreReporter>,
+        score_reporter: Option<CoreFlowMeter>,
     ) -> Self {
         Self::new_inner(
             EndpointTransport::Source(SourceEndpoint::new(
@@ -311,7 +312,7 @@ impl UdpEndpoint {
         target_is_domain: bool,
         node_id: uuid::Uuid,
         health_family: honk_outbound::alive::IpVersion,
-        score_reporter: Option<ScoreReporter>,
+        score_reporter: Option<CoreFlowMeter>,
     ) -> Self {
         let now = monotonic_nanos();
         Self {
@@ -355,7 +356,7 @@ impl UdpEndpoint {
         socket: Arc<direct::Socket>,
         node: uuid::Uuid,
         family: honk_outbound::alive::IpVersion,
-        score: Option<ScoreReporter>,
+        score: Option<CoreFlowMeter>,
     ) -> Self {
         let peer = socket.target();
         let endpoint = Self::new_inner(
@@ -452,12 +453,11 @@ impl UdpEndpoint {
 
     fn score_reply(&self, bytes: u64) {
         self.with_score(|reporter| {
-            reporter.first_response();
             reporter.rx(bytes);
         });
     }
 
-    fn with_score(&self, publish: impl FnOnce(&ScoreReporter)) {
+    fn with_score(&self, publish: impl FnOnce(&CoreFlowMeter)) {
         if let Some(reporter) = &self.score_reporter {
             UdpTrafficEvidence::publish_score(self.evidence.as_deref(), reporter, publish);
         }
@@ -698,7 +698,10 @@ impl UdpEndpoint {
                     transport.send_packet(data).await.map(|()| None)
                 }
                 EndpointTransport::Source(source) => {
-                    let record_start = self.score_reporter.is_some()
+                    let record_start = self
+                        .score_reporter
+                        .as_ref()
+                        .is_some_and(CoreFlowMeter::has_score)
                         && !data.is_empty()
                         && self.upload.load(Ordering::Relaxed) == 0;
                     source

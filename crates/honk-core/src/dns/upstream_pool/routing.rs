@@ -6,8 +6,7 @@ use honk_config::types::{DnsProtocol, NodeProtocol};
 use honk_outbound::alive::{IpVersion, ProbeDomain, RouteHealthRevision};
 use honk_outbound::group::GroupManager;
 use honk_outbound::group::{
-    OwnedTarget, ScoreAttempt, ScoreContinuation, ScoreSelectionContext, ScoreTarget,
-    SelectionNetwork, Target,
+    OwnedTarget, ScoreRoute, ScoreSelectionContext, ScoreTarget, SelectionNetwork, Target,
 };
 use honk_outbound::proxy::PacketRejection;
 use tracing::debug;
@@ -41,7 +40,7 @@ pub(super) struct DnsDialRoute {
     pub(super) target: SocketAddr,
     /// The selected node or route; `None` dials direct.
     pub(super) node: Option<OwnedTarget>,
-    pub(super) feedback: Option<ScoreAttempt>,
+    pub(super) feedback: Option<ScoreRoute>,
     pub(super) observation: Option<crate::observe::flows::record::OutboundAttempt>,
     health: Option<SelectedRouteHealth>,
 }
@@ -80,7 +79,7 @@ impl DnsDialRoute {
 #[derive(Default)]
 struct SelectedLeaf {
     node: Option<OwnedTarget>,
-    feedback: Option<ScoreAttempt>,
+    feedback: Option<ScoreRoute>,
     health: Option<SelectedRouteHealth>,
     path: crate::observe::flows::dns::SelectionPath,
 }
@@ -141,7 +140,7 @@ fn select_group_leaf_for_target(
     outbound: &str,
     entry: &UpstreamEntry,
     target: SocketAddr,
-    original: Option<&ScoreContinuation>,
+    original: Option<&ScoreRoute>,
 ) -> anyhow::Result<Option<SelectedLeaf>> {
     if group_manager.get_group_policy(outbound).is_none() {
         return Ok(None);
@@ -196,7 +195,7 @@ impl UpstreamPool {
         outbound: &str,
         entry: &UpstreamEntry,
         target: SocketAddr,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> anyhow::Result<SelectedLeaf> {
         if outbound.eq_ignore_ascii_case("direct") {
             return Ok(SelectedLeaf::default());
@@ -249,7 +248,7 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
         route: &DnsDialRoute,
-    ) -> anyhow::Result<Option<ScoreAttempt>> {
+    ) -> anyhow::Result<Option<ScoreRoute>> {
         route
             .feedback
             .clone()
@@ -258,7 +257,7 @@ impl UpstreamPool {
                 if let Some(health) = &route.health {
                     context.health_family = health.family;
                 }
-                feedback.with_context(context)
+                feedback.rebind(context)
             })
             .transpose()
             .map_err(Into::into)
@@ -277,7 +276,7 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
         target: SocketAddr,
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
     ) -> anyhow::Result<DnsDialRoute> {
         if let Some(tag) = entry.outbound.as_deref() {
             entry.check_explicit_block()?;

@@ -37,11 +37,10 @@ use state::{SelectorState, SelectorStorage, UrlTestSelections};
 
 pub use resolver::GroupSelection;
 pub use score::{
-    ScoreAttempt, ScoreAttribution, ScoreBudgetCounters, ScoreBusinessGuard, ScoreCacheSnapshot,
-    ScoreChallenger, ScoreContinuation, ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFeedback,
-    ScoreMemberCoverage, ScoreOutcome, ScorePolicyState, ScoreReasonCounters,
-    ScoreReasonGroupSnapshot, ScoreRelation, ScoreReporter, ScoreSelectionContext, ScoreSource,
-    ScoreTarget, ScoreTrialSource, ScoreValidationAction, ScoreVerificationCounters,
+    Score, ScoreAttribution, ScoreBudgetCounters, ScoreCacheSnapshot, ScoreChallenger,
+    ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFlow, ScoreMemberCoverage, ScoreOutcome,
+    ScoreReasonCounters, ScoreReasonGroupSnapshot, ScoreRegistry, ScoreRelation, ScoreRoute,
+    ScoreSelectionContext, ScoreTarget, ScoreValidationAction, ScoreVerificationCounters,
     ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
 };
 #[cfg(test)]
@@ -56,7 +55,6 @@ pub use state::{
 /// keeps the group graph acyclic; this bound (plus the per-resolution
 /// visited set) is defense in depth against pathological configs.
 pub use honk_config::group::MAX_GROUP_DEPTH;
-const _: () = assert!(MAX_GROUP_DEPTH <= u8::BITS as usize);
 
 /// Network dimension for independent group selections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,7 +109,7 @@ pub struct ScoreSelectionEntry<'a> {
     /// The route through group exits, when `node` dials as its leaf.
     pub route: Option<Box<honk_config::route::Route>>,
     pub collapse: ExitCollapse,
-    pub feedback: Option<ScoreAttempt>,
+    pub feedback: Option<ScoreRoute>,
     /// Selected groups from outermost to innermost, followed by the selected member name.
     pub selection_chain: Vec<String>,
     /// Owners of traversed group-valued finals and the node-valued final of a routed UDP plan.
@@ -205,15 +203,12 @@ struct Candidate<'a> {
     via: Option<&'a Group>,
     /// Leaf node that would actually be dialed.
     node: &'a Node,
-    attribution: Vec<&'a str>,
-    /// Pool obligations aligned with `attribution`, excluding each owner's explicit final or pin.
-    pool_bound: u8,
+    attribution: Vec<(&'a str, bool)>,
     selection_chain: Vec<&'a str>,
     /// Whether a group on `selection_chain` has an exit. Without one the
     /// candidate dials its leaf, and no exit check has to look it up.
     exit_on_path: bool,
     final_owners: Vec<&'a str>,
-    score_work: Vec<Arc<score::budget::Work>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -221,7 +216,6 @@ struct ScoreView<'a, 'node> {
     origins: &'a [Candidate<'node>],
     health_filtered: Option<&'a UniqueCandidateIds>,
     withdrawn: &'a [&'a str],
-    preview: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -311,6 +305,7 @@ fn removed_unique_candidates(
 /// whether selection from it can produce a route (`Exits::build`), and its
 /// lazily cached lock-free idle-activity slot.
 struct ManagedGroup {
+    score: Option<score::Shards>,
     group: Group,
     routes: bool,
     udp_chain: bool,
@@ -353,7 +348,7 @@ pub struct GroupManager {
     selector_change_callback: RwLock<Option<SelectorChangeCallback>>,
     /// Invoked on selection changes for groups with interrupt_connections.
     interrupt_callback: RwLock<Option<InterruptCallback>>,
-    score_state: Arc<ScorePolicyState>,
+    score_state: Arc<ScoreRegistry>,
     score_authority: Arc<score::ScoreAuthority>,
     transport_quality: RwLock<Vec<score::TransportQualitySource>>,
     /// Exit edges, only when some group has an `exit`.
@@ -363,21 +358,6 @@ pub struct GroupManager {
 }
 
 impl GroupManager {
-    pub fn score_reason_snapshot(&self) -> Vec<ScoreReasonGroupSnapshot> {
-        let mut group_names: Vec<_> = self
-            .groups
-            .values()
-            .filter(|entry| entry.group.policy == GroupPolicy::Score)
-            .map(|entry| entry.group.name.clone())
-            .collect();
-        group_names.sort_unstable();
-        self.score_state.reason_snapshot(group_names)
-    }
-
-    pub fn score_cache_snapshot(&self) -> ScoreCacheSnapshot {
-        self.score_state.cache_snapshot()
-    }
-
     pub fn new(groups: &[Group], nodes: &[Node]) -> Self {
         Self::with_alive_set(groups, nodes, None)
     }
@@ -387,7 +367,7 @@ impl GroupManager {
         nodes: &[Node],
         alive_set: Option<Arc<AliveDialerSet>>,
     ) -> Self {
-        let score_state = Arc::new(ScorePolicyState::default());
+        let score_state = Arc::new(ScoreRegistry::default());
         let manager = Self::with_alive_set_and_score_state(groups, nodes, alive_set, score_state);
         manager.publish_score_membership();
         manager
@@ -397,12 +377,14 @@ impl GroupManager {
         groups: &[Group],
         nodes: &[Node],
         alive_set: Option<Arc<AliveDialerSet>>,
-        score_state: Arc<ScorePolicyState>,
+        score_state: Arc<ScoreRegistry>,
     ) -> Self {
         let mut managed: HashMap<String, ManagedGroup> = groups
             .iter()
             .map(|group| {
                 let entry = ManagedGroup {
+                    score: (group.policy == GroupPolicy::Score)
+                        .then(|| score_state.shards(&group.name)),
                     group: group.clone(),
                     routes: false,
                     udp_chain: false,
@@ -450,7 +432,7 @@ impl GroupManager {
             selector_change_callback: RwLock::new(None),
             interrupt_callback: RwLock::new(None),
             score_state,
-            score_authority: Arc::new(score::ScoreAuthority),
+            score_authority: Arc::new(score::ScoreAuthority::default()),
             transport_quality: RwLock::new(Vec::new()),
         };
         if has_chains {
@@ -822,7 +804,7 @@ pub mod observation;
 use observation::GroupTrace;
 mod policy;
 mod resolver;
-mod score;
+pub(crate) mod score;
 mod state;
 mod target;
 

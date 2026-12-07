@@ -325,7 +325,7 @@ impl WorkerDirect {
                 *ipver,
             ));
         }
-        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
+        if let Some(score) = self.meter.as_ref() {
             score.finish(outcome);
         }
         let retired = self
@@ -351,7 +351,7 @@ impl WorkerDirect {
             && relay_succeeded
             && let Some((refill, node)) = self.refill
         {
-            refill.replenish_tcp_pool(node, self.meter.and_then(|m| m.score));
+            refill.replenish_tcp_pool(node);
         }
     }
 
@@ -448,11 +448,8 @@ impl WorkerDirect {
 
     fn copy_progress(&self) -> relay::RelayProgress {
         let meter = self.meter.as_ref();
-        let first = meter
-            .and_then(|m| m.score.clone())
-            .map(|score| Arc::new(move || score.first_response()) as Arc<dyn Fn() + Send + Sync>);
         let mut progress = self.observer.copy_progress();
-        progress.first_response = self.observation.first_response(first);
+        progress.first_response = self.observation.first_response(None);
         progress.on_transfer = super::accepted_transfer(meter);
         progress
     }
@@ -469,23 +466,21 @@ impl WorkerDirect {
         if let (Some(reply), Some(send)) = (first_response, first_upload)
             && reply < send
         {
-            self.report_first_reply(reply);
+            self.report_first_reply();
             first_response = None;
         }
         if let Some(at) = first_upload {
             // A coalesced update must preserve the first accepted send's time.
             if let Some(meter) = &self.meter {
-                if let Some(score) = &meter.score {
-                    score.transfer_at(1, 0, at);
-                }
+                meter.transfer_at(1, 0, at);
                 meter.accepted_send();
             }
             upload -= 1;
         }
-        if let Some(at) = first_response {
-            self.report_first_reply(at);
+        if first_response.is_some() {
+            self.report_first_reply();
         }
-        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
+        if let Some(score) = self.meter.as_ref() {
             let report_upload = || {
                 if upload != 0 {
                     score.transfer_at(upload, 0, update.last_upload.expect("accepted upload time"));
@@ -510,10 +505,7 @@ impl WorkerDirect {
         }
     }
 
-    fn report_first_reply(&self, at: std::time::Instant) {
-        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
-            score.first_response_at(at);
-        }
+    fn report_first_reply(&self) {
         self.observation.tcp_first_response();
     }
 }
@@ -729,10 +721,11 @@ mod tests {
             ProbeDomain::Tcp,
             IpVersion::V4,
         );
-        let reporter = gm
-            .feedback_for_node(node.id, ctx)
-            .expect("score feedback")
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(gm.score_route_for_node(node.id, ctx)
+                .expect("score feedback")),
+        )
+        .unwrap();
         let score_only = CoreFlowMeter::assemble(Some(reporter.clone()), None);
         assert!(score_only.is_some());
         assert!(RemoteCounters::for_relay(&progress, score_only.as_ref()).observe_live);

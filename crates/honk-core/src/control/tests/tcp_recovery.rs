@@ -109,7 +109,7 @@ async fn tcp_score_recovers_inside_previously_selected_nested_final() -> anyhow:
 }
 
 #[tokio::test]
-async fn cold_urltest_refunds_unscheduled_score_work_before_relay_closes() -> anyhow::Result<()> {
+async fn cold_urltest_does_not_admit_unscheduled_score_leaves() -> anyhow::Result<()> {
     use crate::group::SelectionNetwork;
     use honk_config::group::GroupPolicy;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -144,7 +144,6 @@ async fn cold_urltest_refunds_unscheduled_score_work_before_relay_closes() -> an
             groups: groups.iter().map(|group| group.name.clone()).collect(),
             ..Default::default()
         });
-        let selections: Vec<_> = nodes.iter().step_by(2).map(|node| node.id).collect();
         let mut config = udp_test_config("cold", nodes, groups);
         config.global.dial_mode = "ip".into();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -159,25 +158,6 @@ async fn cold_urltest_refunds_unscheduled_score_work_before_relay_closes() -> an
         );
         let retirement = support::TestRetirement::start(&handle);
         let manager = handle.group_manager.read().clone();
-        // Trials only serve challengers trailing the selection's completions, so each child's
-        // selection needs one before its sibling can hold cold work.
-        for leaf in selections {
-            let reporter = manager
-                .feedback_for_node(
-                    leaf,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .unwrap()
-                .start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.rx(1);
-            reporter.finish(crate::group::ScoreOutcome::Success);
-        }
         let counts = |group| manager.score_budget_counters(group, SelectionNetwork::Tcp);
         let mut client = TcpStream::connect(target).await?;
         let (accepted, client_addr) = listener.accept().await?;
@@ -189,10 +169,10 @@ async fn cold_urltest_refunds_unscheduled_score_work_before_relay_closes() -> an
         entered.notified().await;
         let (mut upstream, _) = listener.accept().await?;
         let truncated = counts("child-3");
-        assert_eq!((truncated.reserved, truncated.refunded), (0, 1));
+        assert_eq!((truncated.business_starts, truncated.refunded), (0, 0));
         assert_eq!(truncated.cold_available, truncated.cold_allowance);
         for group in ["child-1", "child-2"] {
-            assert_eq!(counts(group).reserved, 1);
+            assert_eq!(counts(group).reserved, 0);
             assert_eq!(counts(group).business_starts, 0);
         }
 
@@ -208,7 +188,7 @@ async fn cold_urltest_refunds_unscheduled_score_work_before_relay_closes() -> an
         assert_eq!(counts("child-0").business_starts, 1);
         for group in ["child-1", "child-2", "child-3"] {
             let refunded = counts(group);
-            assert_eq!((refunded.reserved, refunded.refunded), (0, 1), "{group}");
+            assert_eq!((refunded.reserved, refunded.refunded), (0, 0), "{group}");
             assert_eq!(
                 (refunded.business_starts, refunded.spent),
                 (0, 0),
@@ -416,12 +396,22 @@ async fn loopback_recovery(
         IpVersion::V4,
         Duration::from_millis(50),
     ));
-    let gm = handle.group_manager.read().clone();
-    if policy == honk_config::group::GroupPolicy::Score {
-        train_score_setup(&gm, &node_a, &node_b, target);
+    if !refuse_connect {
+        handle
+            .alive_set
+            .apply_signal(honk_outbound::alive::HealthSignal::DialFailureStrike(
+                node_a.id,
+                ProbeDomain::Tcp,
+                IpVersion::V4,
+            ));
+        assert!(
+            !handle
+                .alive_set
+                .is_failure_demoted(node_a.id, ProbeDomain::Tcp, IpVersion::V4)
+        );
     }
+    let gm = handle.group_manager.read().clone();
     {
-        let gm = handle.group_manager.read().clone();
         let plan = gm.selection_plan_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4);
         assert_eq!(plan.nodes.first().map(|n| n.name.as_str()), Some("a"));
     }
@@ -506,40 +496,6 @@ async fn loopback_recovery(
     );
     retirement.join(&handle).await?;
     Ok(())
-}
-
-fn train_score_setup(
-    manager: &honk_outbound::group::GroupManager,
-    preferred: &Node,
-    alternate: &Node,
-    target: SocketAddr,
-) {
-    use crate::group::{ScoreSelectionContext, ScoreSource, SelectionNetwork};
-    let context = ScoreSelectionContext {
-        target: Some(target.into()),
-        target_family: Some(IpVersion::V4),
-        ..ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4)
-    };
-    // The probe prefers `preferred`; the alternate's unanswered response question would take the
-    // first flow as a trial if its completions trailed the selection's.
-    for (node, successes, latency) in [(preferred, 1000, 1), (alternate, 1010, 500)] {
-        let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-        for _ in 0..successes {
-            let reporter = feedback.start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.rx(1);
-            reporter.finish(crate::group::ScoreOutcome::Success);
-        }
-        for _ in 0..4 {
-            let reporter = feedback
-                .clone()
-                .with_source(ScoreSource::HealthProbe)
-                .start();
-            reporter.probe_latency(Duration::from_millis(latency));
-            reporter.finish_setup_only();
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -662,14 +618,13 @@ fn held_score_handle(
 
 async fn start_held_flow(
     handle: &ControlPlaneHandle,
-    nodes: &[Node],
 ) -> anyhow::Result<(TcpStream, tokio::task::JoinHandle<anyhow::Result<()>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let target = listener.local_addr()?;
     let client = TcpStream::connect(target).await?;
     let (accepted, peer) = listener.accept().await?;
     store_active_tcp_flow(handle, target, peer).await?;
-    train_score_setup(&handle.group_manager.read(), &nodes[0], &nodes[1], target);
+
     let handle = handle.clone();
     Ok((
         client,
@@ -682,7 +637,7 @@ async fn tcp_score_alternate_shares_primary_absolute_deadline() -> anyhow::Resul
     use tokio::io::AsyncReadExt;
     let (handle, nodes, release, mut attempts) = held_score_handle(None, false, false);
     let retirement = support::TestRetirement::start(&handle);
-    let (mut client, mut serve) = start_held_flow(&handle, &nodes).await?;
+    let (mut client, mut serve) = start_held_flow(&handle).await?;
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(5), attempts.recv())
             .await
@@ -716,7 +671,7 @@ async fn tcp_score_refusal_and_retirement_do_not_retry() -> anyhow::Result<()> {
     ] {
         let (handle, nodes, release, mut attempts) = held_score_handle(refusal, false, false);
         let retirement = support::TestRetirement::start(&handle);
-        let (_client, serve) = start_held_flow(&handle, &nodes).await?;
+        let (_client, serve) = start_held_flow(&handle).await?;
         assert_eq!(attempts.recv().await, Some(nodes[0].id));
         if refusal.is_none() {
             handle.runtime_registry.read().begin_retirement();
@@ -747,7 +702,7 @@ async fn tcp_score_exhaustion_cannot_escape_selector_or_synthesize_final() -> an
     use tokio::io::AsyncReadExt;
     let (handle, nodes, release, mut attempts) = held_score_handle(None, true, false);
     let retirement = support::TestRetirement::start(&handle);
-    let (mut client, serve) = start_held_flow(&handle, &nodes).await?;
+    let (mut client, serve) = start_held_flow(&handle).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(1), serve).await???;
@@ -773,7 +728,7 @@ async fn tcp_urltest_retry_after_deadline_preserves_original_business() -> anyho
             Duration::from_millis(1 + index as u64 * 50),
         ));
     }
-    let (_client, serve) = start_held_flow(&handle, &nodes).await?;
+    let (_client, serve) = start_held_flow(&handle).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
     let manager = handle.group_manager.read().clone();
     let before = manager.score_budget_counters("proxy", SelectionNetwork::Tcp);
@@ -807,7 +762,7 @@ async fn tcp_urltest_retry_after_score_reload_requires_committed_pool() -> anyho
             Duration::from_millis(1 + index as u64 * 50),
         ));
     }
-    let (_client, serve) = start_held_flow(&handle, &nodes).await?;
+    let (_client, serve) = start_held_flow(&handle).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
     let manager = handle.group_manager.read().clone();
     let replacement = {

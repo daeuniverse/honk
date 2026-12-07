@@ -19,6 +19,7 @@ pub use observations::{
     ProbeTicket, UrlProbeMember,
 };
 use parking_lot::{Mutex, RwLock};
+pub use probe::{ProbeCache, ProbeFlights};
 pub use probe::{RawProbeFactory, RawProbeGuard, RawProbeOutcome, RouteHttpProber};
 pub use route_health::{
     RouteHealthRevision, RouteHealthStamp, RouteProbeTicket, UdpBareReply, UdpHealthNotifications,
@@ -87,7 +88,7 @@ pub enum HttpProbeResult {
     Cancelled,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HttpProbeOutcome {
     pub result: HttpProbeResult,
     pub observation: Option<HealthObservation>,
@@ -213,6 +214,10 @@ pub type ResolveHook = Arc<
 >;
 
 pub struct AliveDialerSet {
+    pub(crate) score_schedule: RwLock<crate::group::score::wave::Schedule>,
+    pub(crate) score_wake: tokio::sync::Notify,
+    http_flights: crate::group::score::wave::Flights,
+    check_method: RwLock<Arc<str>>,
     store: HealthStore,
     registered: RwLock<Registrations>,
     route_http_prober: RwLock<Option<Arc<dyn RouteHttpProber>>>,
@@ -284,6 +289,10 @@ impl AliveDialerSet {
         let (tx, rx) = tokio::sync::mpsc::channel(TRIGGER_QUEUE_CAPACITY);
         let (health_mode, _) = tokio::sync::watch::channel(runner::HealthMode::Running);
         Self {
+            score_schedule: Default::default(),
+            score_wake: Default::default(),
+            http_flights: Default::default(),
+            check_method: RwLock::new(Arc::from("HEAD")),
             store: HealthStore::new(),
             registered: RwLock::default(),
             route_http_prober: RwLock::default(),
@@ -356,6 +365,7 @@ impl AliveDialerSet {
         check_url: String,
         check_method: String,
     ) {
+        *self.check_method.write() = Arc::from(check_method.as_str());
         *self.http_prober.write() = Some(prober);
 
         let Ok(target) = honk_config::check::decode_health_http_target(&check_url) else {

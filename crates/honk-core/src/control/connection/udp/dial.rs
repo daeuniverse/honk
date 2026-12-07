@@ -8,7 +8,7 @@ use honk_outbound::proxy::{DialRef, PacketRejection, dial_failure_scope};
 
 pub(super) struct PreparedEndpoint {
     pub(super) transport: PreparedEndpointTransport,
-    pub(super) reporter: Option<crate::group::ScoreReporter>,
+    pub(super) reporter: Option<crate::observe::meter::CoreFlowMeter>,
     pub(super) chain: Vec<String>,
     pub(super) evidence: Option<Arc<UdpTrafficEvidence>>,
     pub(super) attempt: Option<super::super::observation::ConnectionAttempt>,
@@ -182,7 +182,7 @@ impl ControlPlaneHandle {
                     });
                     let reporter = feedback
                         .as_ref()
-                        .map(crate::group::ScoreAttempt::begin)
+                        .map(crate::observe::meter::CoreFlowMeter::admit)
                         .transpose()
                         .map_err(|error| {
                             let error: anyhow::Error = error.into();
@@ -190,8 +190,7 @@ impl ControlPlaneHandle {
                                 attempt.tcp_finished(Some(&error), node);
                             }
                             error
-                        })?
-                        .map(crate::group::ScoreBusinessGuard::start);
+                        })?;
                     let dial_started_at = std::time::Instant::now();
                     let flow_transport = async {
                         let generation = Arc::clone(&runtime_generation);
@@ -354,7 +353,7 @@ impl ControlPlaneHandle {
                                 UdpTrafficEvidence::publish_score(
                                     evidence.as_deref(),
                                     reporter,
-                                    |r| r.setup_failed(outcome),
+                                    |r| r.finish(outcome),
                                 );
                             }
                             if let Some(evidence) = &evidence {

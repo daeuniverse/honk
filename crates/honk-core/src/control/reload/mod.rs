@@ -52,7 +52,7 @@ pub(super) struct ResolvedScorePlan {
     pub(super) targets: Vec<OwnedTarget>,
     pub(super) health_family: IpVersion,
     pub(super) route_revision: RouteHealthRevision,
-    pub(super) feedback: Vec<Option<honk_outbound::group::ScoreAttempt>>,
+    pub(super) feedback: Vec<Option<honk_outbound::group::ScoreRoute>>,
     pub(super) selection_chains: Vec<Vec<String>>,
     pub(super) final_owners: Vec<Vec<String>>,
     pub(super) observation: Option<Arc<honk_outbound::group::observation::SelectionObservation>>,
@@ -98,7 +98,7 @@ pub(super) fn resolve_urltest_retry_plan_for_target(
     group_manager: &GroupManager,
     outbound_name: &str,
     context: &honk_outbound::group::ScoreSelectionContext,
-    original: Option<&honk_outbound::group::ScoreContinuation>,
+    original: Option<&honk_outbound::group::ScoreRoute>,
 ) -> ResolvedScorePlan {
     own_score_plan(
         group_manager,
@@ -112,7 +112,7 @@ pub(super) fn resolve_score_retry_plan_for_target(
     context: &honk_outbound::group::ScoreSelectionContext,
     failed_node: uuid::Uuid,
     final_owners: &[String],
-    original: &honk_outbound::group::ScoreContinuation,
+    original: &honk_outbound::group::ScoreRoute,
 ) -> ResolvedScorePlan {
     own_score_plan(
         group_manager,

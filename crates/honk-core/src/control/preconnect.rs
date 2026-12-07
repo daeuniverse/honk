@@ -59,10 +59,7 @@ impl ControlPlane {
         } else {
             count.min(8)
         };
-        let (nodes, manager) = {
-            let manager = self.group_manager.read().clone();
-            (preconnect_candidates(&config, &manager, count), manager)
-        };
+        let nodes = preconnect_candidates(&config, &self.group_manager.read(), count);
         drop(config);
 
         if !nodes.is_empty() {
@@ -72,14 +69,6 @@ impl ControlPlane {
             let generation = self.runtime_registry.read().clone();
             let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
             for node in nodes {
-                let feedback = manager.feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                );
                 let addr = format!("{}:{}", node.host(), node.port);
                 let pool = pool.clone();
                 let stats = stats.clone();
@@ -89,11 +78,6 @@ impl ControlPlane {
                 let epoch = honk_outbound::util::current_network_epoch();
                 let _ = task_owner.spawn_background(async move {
                     let _permit = sem.acquire_owned().await;
-                    let reporter = feedback.map(|feedback| {
-                        feedback
-                            .with_source(crate::group::ScoreSource::Warmup)
-                            .start()
-                    });
                     match generation
                         .scope_dials(honk_outbound::util::connect_outbound(
                             &addr,
@@ -103,28 +87,11 @@ impl ControlPlane {
                     {
                         Ok(stream) => {
                             if pool.deposit_tcp(epoch, &addr, stream).await {
-                                if let Some(reporter) = &reporter {
-                                    reporter.setup_succeeded();
-                                }
                                 stats.mark_warm(node.id, crate::stats::WarmReason::Preconnect);
-                                if let Some(reporter) = &reporter {
-                                    reporter.finish_setup_only();
-                                }
                                 debug!("Preconnect warmup: deposited connection to {}", addr);
-                            } else if let Some(reporter) = &reporter {
-                                reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                                    io::ErrorKind::ConnectionAborted,
-                                ));
                             }
                         }
                         Err(error) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_failed(if error.kind() == io::ErrorKind::TimedOut {
-                                    crate::group::ScoreOutcome::Timeout
-                                } else {
-                                    crate::group::ScoreOutcome::from_io_error(&error)
-                                });
-                            }
                             debug!("Preconnect warmup to {} failed: {}", addr, error);
                         }
                     }

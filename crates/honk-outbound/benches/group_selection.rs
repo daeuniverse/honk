@@ -104,6 +104,19 @@ fn bench_group_selection(c: &mut Criterion) {
             )
         });
     });
+    let ids: Vec<_> = (1..=100).map(Uuid::from_u128).collect();
+    let score = honk_outbound::group::Score::new(SelectionNetwork::Tcp, ids.iter().copied());
+    let context = honk_outbound::group::ScoreSelectionContext::aggregate(
+        SelectionNetwork::Tcp,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+    );
+    let hot = &ids[..12];
+    let now = std::time::Instant::now();
+    assert_eq!(score.rank(hot, &context, now), Some(ids[0]));
+    group.bench_function("score_v2_rank_100_12", |b| {
+        b.iter(|| black_box(score.rank(black_box(hot), black_box(&context), black_box(now))))
+    });
     group.bench_function("clean_health_success", |b| {
         b.iter(|| {
             alive.apply_signal(TrafficSuccess(

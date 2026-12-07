@@ -1608,11 +1608,9 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         via: None,
         node,
         attribution: Vec::new(),
-        pool_bound: 0,
         selection_chain: vec![name],
         exit_on_path: false,
         final_owners: Vec::new(),
-        score_work: Vec::new(),
     };
     for (group, members, ancestors) in [
         (

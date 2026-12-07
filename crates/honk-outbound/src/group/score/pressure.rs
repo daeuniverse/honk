@@ -59,101 +59,49 @@ impl GroupManager {
                 continue;
             };
             let observations = quality.snapshot();
-            self.score_state.observe_carrier_pressure(
-                &self.score_authority,
-                source.node_id,
-                &source.groups,
-                source.udp_carried,
-                observations,
-                now,
-            );
+            for group in &source.groups {
+                for net in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
+                    if net == SelectionNetwork::Udp && !source.udp_carried {
+                        continue;
+                    }
+                    let Some(shard) = self.shard(group, net) else {
+                        continue;
+                    };
+                    let wake = {
+                        let mut s = shard.lock();
+                        s.current(&self.score_authority)
+                            && accept(&mut s, source.node_id, observations, now)
+                    };
+                    if wake && let Some(alive) = &self.alive_set {
+                        alive.wake_score_wave();
+                    }
+                }
+            }
         }
     }
 }
 
-impl ScorePolicyState {
-    pub(super) fn observe_carrier_pressure(
-        &self,
-        authority: &Arc<ScoreAuthority>,
-        node_id: Uuid,
-        groups: &[String],
-        udp_carried: bool,
-        observations: [Option<TransportPressure>; 2],
-        now: Instant,
-    ) {
-        if !observations.iter().flatten().any(|pressure| {
-            pressure.observed_at <= now
-                && now.duration_since(pressure.observed_at) < CARRIER_PRESSURE_TTL
-        }) {
-            return;
-        }
-        let mut inner = self.inner.lock();
-        if !inner
-            .active_authority
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, authority))
+fn accept(s: &mut Score, id: Uuid, samples: [Option<TransportPressure>; 2], now: Instant) -> bool {
+    let Some(m) = s.members.get_mut(&id) else {
+        return false;
+    };
+    let mut accepted = false;
+    for (last, p) in m.pressure.iter_mut().zip(samples) {
+        let Some(p) = p else { continue };
+        let at = p.observed_at;
+        if at <= s.published
+            || at > now
+            || now - at >= Duration::from_secs(60)
+            || last.is_some_and(|old| old >= at)
         {
-            return;
+            continue;
         }
-        let Some(published_at) = inner.published_at else {
-            return;
-        };
-        for group in groups {
-            if !inner.valid.contains(&(group.clone(), node_id)) {
-                continue;
-            }
-            for network in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
-                if network == SelectionNetwork::Udp && !udp_carried {
-                    continue;
-                }
-                let key = AggregateKey {
-                    group: group.clone(),
-                    network,
-                    family: None,
-                    node_id,
-                };
-                let Some(stats) = inner.aggregate.peek_mut(&key) else {
-                    continue;
-                };
-                let mut accepted = 0_u64;
-                let mut rtt_episodes = 0_u64;
-                let mut loss_episodes = 0_u64;
-                for (family, observation) in observations.iter().enumerate() {
-                    let Some(observation) = observation else {
-                        continue;
-                    };
-                    let at = observation.observed_at;
-                    if at <= published_at
-                        || at > now
-                        || now.duration_since(at) >= CARRIER_PRESSURE_TTL
-                        || stats.carrier_pressure[family]
-                            .is_some_and(|previous| previous.observed_at >= at)
-                    {
-                        continue;
-                    }
-                    stats.carrier_pressure[family] = Some(*observation);
-                    accepted += 1;
-                    match observation.reason {
-                        crate::transport_quality::PressureReason::Rtt => rtt_episodes += 1,
-                        crate::transport_quality::PressureReason::Loss => loss_episodes += 1,
-                        crate::transport_quality::PressureReason::Both => {
-                            rtt_episodes += 1;
-                            loss_episodes += 1;
-                        }
-                    }
-                }
-                if accepted != 0 {
-                    let counts = inner
-                        .selection_reasons
-                        .entry(SelectionReasonKey::new(group, network))
-                        .or_default();
-                    counts.carrier_pressure = counts.carrier_pressure.saturating_add(accepted);
-                    counts.carrier_rtt_pressure =
-                        counts.carrier_rtt_pressure.saturating_add(rtt_episodes);
-                    counts.carrier_loss_pressure =
-                        counts.carrier_loss_pressure.saturating_add(loss_episodes);
-                }
-            }
-        }
+        *last = Some(at);
+        accepted = true;
+        s.counts.carrier_pressure += 1;
+        use crate::transport_quality::PressureReason::*;
+        s.counts.carrier_loss_pressure += u64::from(matches!(p.reason, Loss | Both));
+        s.counts.carrier_rtt_pressure += u64::from(matches!(p.reason, Rtt | Both));
     }
+    accepted && s.pressure(id, now)
 }

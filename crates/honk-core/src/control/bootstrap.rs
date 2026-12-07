@@ -131,24 +131,6 @@ impl ControlPlane {
         // they currently select, and the tag keeps the result. The cell
         // keeps working across reloads (the manager inside is swapped).
         let group_manager = group_manager.into_shared();
-        {
-            let group_manager = group_manager.clone();
-            let probe_interval = Duration::from_secs(config.global.check_interval_secs);
-            alive_set.set_raw_probe_observer(move |node_id, ipver| {
-                let context = honk_outbound::group::ScoreSelectionContext::aggregate(
-                    honk_outbound::group::SelectionNetwork::Tcp,
-                    honk_outbound::alive::ProbeDomain::Tcp,
-                    ipver,
-                );
-                let feedback = group_manager.read().feedback_for_node(node_id, context)?;
-                Some(Box::new(
-                    feedback
-                        .with_probe_interval(probe_interval)
-                        .with_source(honk_outbound::group::ScoreSource::HealthProbe)
-                        .start(),
-                ))
-            });
-        }
         // Per-node runtime registry (single owner of session-layer
         // resources, keyed by Node.id). Invalid node sets (nil/duplicate
         // UUIDs) are a fatal config error at startup.

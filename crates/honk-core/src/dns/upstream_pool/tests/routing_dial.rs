@@ -386,7 +386,6 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
     assert_eq!(
         feedback
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["parent", "child"]
@@ -417,17 +416,16 @@ async fn tcp_fallback_keeps_selected_score_group_chain() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["selected"]
     );
-    let _business = route.feedback.as_ref().unwrap().begin().unwrap();
+    let _business =
+        crate::observe::meter::CoreFlowMeter::admit(route.feedback.as_ref().unwrap()).unwrap();
     let feedback = pool.tcp_feedback_for_route(entry, &route).unwrap().unwrap();
     assert_eq!(
         feedback
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["selected"]
@@ -463,7 +461,10 @@ async fn implicit_score_route_keeps_target_and_attribution() {
         .unwrap();
     assert_eq!(route.target, "192.0.2.53:53".parse().unwrap());
     assert_eq!(route.node.unwrap().node.id, node.id);
-    assert_eq!(route.feedback.unwrap().attributions()[0].group, "proxy");
+    assert_eq!(
+        route.feedback.unwrap().attributions().next().unwrap().group,
+        "proxy"
+    );
 }
 
 #[tokio::test]

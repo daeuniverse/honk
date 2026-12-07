@@ -2,6 +2,7 @@ use super::http::ProxyHttpProber;
 use super::*;
 use crate::control::tests::support::{UdpTestHandler, UdpTestMode, udp_test_node};
 use honk_outbound::alive::{HttpProbeResult, HttpProber, UdpProber};
+use honk_outbound::group::{ScoreSelectionContext, SelectionNetwork};
 use honk_outbound::proxy::{ProtocolEntry, ProxyStream, TcpOutbound};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -61,7 +62,7 @@ fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid) {
 }
 
 #[tokio::test]
-async fn configured_http_measurements_update_score_quality_baseline() {
+async fn standalone_http_measurements_cannot_change_score_baseline() {
     async fn peer(delay: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -148,7 +149,7 @@ async fn configured_http_measurements_update_score_quality_baseline() {
     }
     assert_eq!(
         manager.get_score_selection_for_network("score", SelectionNetwork::Tcp),
-        Some("fast".into()),
+        Some("slow".into()),
     );
 }
 
@@ -1060,14 +1061,6 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
             }
         });
         let node = udp_test_node();
-        let group = Group {
-            name: "score".into(),
-            policy: GroupPolicy::Score,
-            nodes: vec![node.id],
-            ..Default::default()
-        };
-        let groups = GroupManager::new(&[group], std::slice::from_ref(&node));
-        let manager = Arc::new(parking_lot::RwLock::new(Arc::new(groups)));
         let generation = Arc::new(
             honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
                 .unwrap(),
@@ -1088,19 +1081,11 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
         };
         let mut observation = None;
         let timeout = Duration::from_secs(2);
-        let observer = ProbeObserver::capture(
-            &manager.read(),
-            node.id,
-            target.addr,
-            ProbeTarget::Quic(&target),
-            timeout,
-        );
         let sample = quic_data_probe(
             &handler,
             &generation,
             generation.get(&node.id).unwrap(),
             &target,
-            observer,
             timeout,
             timeout,
             &mut observation,
@@ -1110,7 +1095,7 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
         .unwrap()
         .unwrap();
         assert!(!sample.is_zero());
-        let observation = observation.unwrap();
+        let (observation, _) = observation.unwrap();
         assert_eq!(observation.measurement, HealthMeasurement::QuicHandshake);
         let handshake = observation.latency.unwrap();
         let before_cleanup = *timing.before_cleanup.get().unwrap();

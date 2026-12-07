@@ -48,13 +48,12 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
     let feedback = HashMap::from([(
         DialKey::Node(node.id),
         manager
-            .feedback_for_group_node(
+            .score_route_for_group(
                 "score",
                 node.id,
                 tcp_score_context(target, None, IpVersion::V4),
             )
-            .unwrap()
-            .business(),
+            .unwrap(),
     )]);
     let (result, ()) = tokio::join!(
         handle.race_candidates(
@@ -228,9 +227,11 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
     let handle = control.spawn_handle();
     let manager = handle.group_manager.read().clone();
     let context = tcp_score_context(target, None, IpVersion::V4);
-    let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
     for _ in 0..2 {
-        let feedback = HashMap::from([(DialKey::Node(node.id), feedback.business())]);
+        let route = manager
+            .score_route_for_node(node.id, context.clone())
+            .unwrap();
+        let feedback = HashMap::from([(DialKey::Node(node.id), route)]);
         let result = handle
             .race_candidates(
                 &[&OwnedTarget::node(node.clone())],

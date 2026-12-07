@@ -1,0 +1,771 @@
+use super::*;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+struct Sim {
+    manager: GroupManager,
+    ctx: ScoreSelectionContext,
+    nodes: Vec<Node>,
+    base: Instant,
+    queue: BinaryHeap<Reverse<(Duration, u64, usize)>>,
+    events: Vec<Option<Event>>,
+    now: Instant,
+}
+type Event = Box<dyn FnOnce(&mut Sim)>;
+impl Sim {
+    fn new(n: usize, network: SelectionNetwork) -> Self {
+        let nodes: Vec<_> = (0..n).map(|i| node(&i.to_string())).collect();
+        let group = group("g", &nodes);
+        Self::with_graph(
+            nodes,
+            &[group],
+            network,
+            Arc::new(crate::alive::AliveDialerSet::new()),
+        )
+    }
+    fn with_graph(
+        nodes: Vec<Node>,
+        groups: &[Group],
+        network: SelectionNetwork,
+        alive: Arc<crate::alive::AliveDialerSet>,
+    ) -> Self {
+        let manager = GroupManager::with_alive_set(groups, &nodes, Some(alive));
+        let ctx = ScoreSelectionContext {
+            network,
+            probe_domain: if network == SelectionNetwork::Tcp {
+                ProbeDomain::Tcp
+            } else {
+                ProbeDomain::DataUdp
+            },
+            ..context("target", IpVersion::V4)
+        };
+        manager.selection_plan_for_target("g", &ctx);
+        let base = Instant::now();
+        Self {
+            manager,
+            ctx,
+            nodes,
+            base,
+            queue: Default::default(),
+            events: vec![],
+            now: base,
+        }
+    }
+    fn at(&mut self, sec: u64, event: impl FnOnce(&mut Sim) + 'static) {
+        let index = self.events.len();
+        self.events.push(Some(Box::new(event)));
+        self.queue
+            .push(Reverse((Duration::from_secs(sec), index as u64, index)));
+    }
+    fn run(&mut self) {
+        while let Some(Reverse((time, _, i))) = self.queue.pop() {
+            self.now = self.base + time;
+            let f = self.events[i].take().unwrap();
+            f(self);
+        }
+    }
+    fn shard(&self) -> parking_lot::MutexGuard<'_, Score> {
+        self.manager.shard("g", self.ctx.network).unwrap().lock()
+    }
+    fn pick(&self) -> Option<Uuid> {
+        let s = self.shard();
+        let ids: Vec<_> = s.hot.iter().map(|h| h.node).collect();
+        s.rank(&ids, &self.ctx, self.now)
+    }
+    fn flow(&self, id: Uuid) -> ScoreFlow {
+        self.manager
+            .score_route_for_group("g", id, self.ctx.clone())
+            .unwrap()
+            .admit(self.now)
+            .unwrap()
+    }
+    fn fault(&self, id: Uuid) {
+        self.flow(id)
+            .finish(ScoreOutcome::NodeFailure, false, false, self.now);
+    }
+    fn trip(&self, id: Uuid) {
+        for _ in 0..3 {
+            self.fault(id);
+        }
+    }
+    fn sweep(&mut self, regular: bool, inject: impl FnOnce(&Self, &wave::Wave)) {
+        let alive = self.manager.alive_set.as_ref().unwrap();
+        let wave =
+            alive
+                .score_schedule
+                .read()
+                .open(self.now, Duration::from_secs(1), regular, |g| {
+                    alive.is_group_idle(g)
+                });
+        inject(self, &wave);
+        self.now += Duration::from_secs(1);
+        wave.publish("probe.test", self.now);
+    }
+    fn measured(
+        &self,
+        w: &wave::Wave,
+        id: Uuid,
+        domain: ProbeDomain,
+        addr: SocketAddr,
+        ms: Option<u64>,
+    ) {
+        assert!(w.wants(id, SelectionNetwork::from_probe_domain(domain)));
+        let elapsed = ms.map(Duration::from_millis);
+        w.record(
+            &self.manager,
+            id,
+            (domain, addr, "probe.test", "CHECK"),
+            self.now,
+            self.now + elapsed.unwrap_or(Duration::from_secs(1)),
+            elapsed,
+        );
+    }
+    fn wave(&self, id: Uuid, fast: u64, slow: u64) {
+        let mut s = self.shard();
+        let samples: Vec<_> = s
+            .hot
+            .iter()
+            .map(|slot| {
+                (
+                    slot.node,
+                    Duration::from_millis(if slot.node == id { fast } else { slow }),
+                )
+            })
+            .collect();
+        s.wave(&samples, self.now, self.now);
+    }
+}
+#[test]
+fn mature_winner_breaks_immediately_and_backoff_caps_at_six_hours() {
+    let mut s = Sim::new(4, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    s.at(0, move |s| {
+        s.trip(a);
+        assert_ne!(s.pick(), Some(a));
+    });
+    let mut elapsed = 0;
+    for interval in [300, 600, 1200, 2400, 4800, 9600, 19200, 21600, 21600] {
+        s.at(elapsed + interval - 1, move |s| {
+            assert_ne!(s.pick(), Some(a));
+            assert_eq!(
+                s.shard().recovery_order(a).1,
+                Some(s.now + Duration::from_secs(1))
+            );
+        });
+        elapsed += interval;
+        s.at(elapsed, move |s| {
+            assert_eq!(s.pick(), Some(a));
+            s.fault(a);
+        });
+    }
+    s.run();
+}
+#[test]
+fn probes_never_cure_a_business_fault_and_leases_are_owned() {
+    let mut s = Sim::new(3, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    s.trip(a);
+    for t in 1..=100 {
+        s.at(t, move |s| {
+            s.wave(a, 1, 10);
+            assert_eq!(s.shard().members[&a].failures, 3);
+        });
+    }
+    s.at(300, move |s| {
+        let old = s.flow(a);
+        assert_ne!(s.pick(), Some(a));
+        s.now += Duration::from_secs(60);
+        let replacement = s.flow(a);
+        drop(old);
+        assert_ne!(s.pick(), Some(a));
+        drop(replacement);
+        s.flow(a).finish(ScoreOutcome::Success, true, false, s.now);
+        assert_eq!(s.shard().members[&a].failures, 3);
+        s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+        assert_eq!(s.shard().members[&a].failures, 3);
+        s.fault(a);
+        assert_eq!(
+            s.shard().recovery_order(a).1,
+            Some(s.now + Duration::from_secs(600))
+        );
+    });
+    s.at(960, move |s| {
+        for count in [4, 0] {
+            s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+            assert_eq!(s.shard().members[&a].failures, count);
+        }
+    });
+    s.run();
+}
+#[test]
+fn udp_never_uses_live_flows_for_recovery() {
+    let mut s = Sim::new(2, SelectionNetwork::Udp);
+    let ids = s.nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    for &id in &ids {
+        s.trip(id);
+    }
+    let a = ids[0];
+    let addr = "192.0.2.1:53".parse().unwrap();
+    for (sec, ok, open) in [
+        (299, true, false),
+        (300, true, false),
+        (301, false, false),
+        (302, true, false),
+        (900, true, false),
+        (901, true, false),
+        (902, true, true),
+    ] {
+        s.at(sec, move |s| {
+            assert_eq!(s.pick(), None);
+            s.shard()
+                .udp_sample(a, ProbeDomain::DnsUdp, addr, "dns", ok, s.now);
+            if sec == 301 {
+                assert_eq!(
+                    s.shard().recovery_order(a),
+                    (3, Some(s.now + Duration::from_secs(600)))
+                );
+            }
+            if sec == 901 {
+                s.shard().udp_sample(
+                    a,
+                    ProbeDomain::DataUdp,
+                    addr,
+                    "different source",
+                    true,
+                    s.now,
+                );
+            }
+            assert_eq!(s.pick() == Some(a), open);
+        });
+    }
+    s.run();
+}
+#[test]
+fn mixed_target_ttfb_neither_changes_winner_nor_requests_a_wave() {
+    let mut s = Sim::new(4, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    for i in 1..100 {
+        s.at(i, move |s| {
+            let mut ctx = s.ctx.clone();
+            let ms = if i % 2 == 0 {
+                ctx.target = Some(ScoreTarget::domain("cdn", 443));
+                30
+            } else {
+                ctx.target = Some(ScoreTarget::domain("api", 443));
+                1500
+            };
+            let route = s.manager.score_route_for_group("g", a, ctx).unwrap();
+            let f = route.admit(s.now).unwrap();
+            let at = s.now + Duration::from_millis(ms);
+            f.replied(at);
+            f.finish(ScoreOutcome::Success, true, true, at);
+            assert_eq!(s.pick(), Some(a));
+            let state = s.shard();
+            assert_eq!(state.counts.ordinary_switch, 0);
+            assert_eq!(state.counts.carrier_validation, 0);
+            assert_eq!(state.canary_id(a, s.now), None);
+        });
+    }
+    s.run();
+}
+#[test]
+fn pressure_retests_without_penalizing_common_wan_latency() {
+    let mut s = Sim::new(3, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    s.at(1, move |s| s.wave(a, 20, 40));
+    s.at(2, move |s| {
+        assert!(s.shard().pressure(a, s.now));
+        s.wave(a, 120, 140);
+        assert_eq!(s.pick(), Some(a));
+    });
+    s.at(16, move |s| assert!(!s.shard().pressure(a, s.now)));
+    s.at(17, move |s| {
+        assert!(s.shard().pressure(a, s.now));
+        s.wave(b, 40, 180);
+        assert_eq!(s.pick(), Some(b));
+        assert_eq!(s.shard().counts.ordinary_switch, 1);
+    });
+    s.run();
+}
+#[test]
+fn two_distinct_slow_flows_allow_one_trial_then_cool_a_slow_source() {
+    for dir in 0..2 {
+        for slow_source in [false, true] {
+            let mut s = Sim::new(3, SelectionNetwork::Tcp);
+            let a = s.pick().unwrap();
+            s.at(1, move |s| s.wave(a, 1, 5));
+            s.at(2, move |s| {
+                let f = s.flow(a);
+                let mut rates = [None; 2];
+                rates[dir] = Some(200 * 1024);
+                for first in [true, false, false] {
+                    f.rate(rates, first, s.now);
+                    assert_eq!(s.pick(), Some(a));
+                }
+                s.flow(a).rate(rates, true, s.now);
+                let b = s.pick().unwrap();
+                assert_ne!(b, a);
+                if !slow_source {
+                    rates[dir] = Some(30 * 1024 * 1024);
+                }
+                for i in 0..20 {
+                    s.flow(b).rate(rates, true, s.now + Duration::from_secs(i));
+                    assert_eq!(s.pick(), Some(b));
+                }
+                assert_eq!(s.shard().counts.ordinary_switch, 1);
+            });
+            s.run();
+        }
+    }
+}
+#[test]
+fn shared_proxy_episode_settles_ten_flows_but_dns_close_is_neutral() {
+    for protocol in ["hy2", "tuic", "juicity"] {
+        let mut s = Sim::new(2, SelectionNetwork::Tcp);
+        let a = s.pick().unwrap();
+        s.at(0, move |s| {
+            let episode = crate::FaultOrigin::shared_node_failure().to_score_outcome();
+            let flows: Vec<_> = (0..10).map(|_| s.flow(a)).collect();
+            for flow in flows {
+                flow.finish(episode, true, false, s.now);
+            }
+            assert_eq!(s.shard().members[&a].failures, 1, "{protocol}");
+            for _ in ["DoQ", "DoH3"] {
+                s.flow(a)
+                    .finish(ScoreOutcome::RouteFailure, true, false, s.now);
+            }
+            assert_eq!(s.shard().members[&a].failures, 1);
+            s.fault(a);
+            assert_eq!(s.shard().members[&a].failures, 2);
+        });
+        s.run();
+    }
+}
+#[test]
+fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
+    for dead_prev in [false, true] {
+        let mut s = Sim::new(3, SelectionNetwork::Tcp);
+        let a = s.pick().unwrap();
+        let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+        s.at(1, move |s| s.wave(b, 1, 100));
+        s.at(2, move |s| {
+            s.wave(b, 1, 100);
+            assert_eq!(s.pick(), Some(b));
+            s.flow(b)
+                .finish(ScoreOutcome::TargetFailure, true, false, s.now);
+            assert_eq!(s.pick(), Some(b));
+            if dead_prev {
+                s.trip(a);
+            }
+            s.fault(b);
+            assert_ne!(s.pick(), Some(b));
+            assert_eq!(s.pick() == Some(a), !dead_prev);
+        });
+        for time in [3, 4, 300] {
+            s.at(time, move |s| {
+                s.wave(b, 1, 100);
+                assert_ne!(s.pick(), Some(b));
+            });
+        }
+        s.run();
+    }
+    let mut s = Sim::new(2, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    s.at(1, move |s| s.wave(b, 1, 100));
+    s.at(2, move |s| {
+        s.wave(b, 1, 100);
+        let stale = s.flow(b);
+        s.manager
+            .publish_override(
+                "g",
+                &crate::group::SelectorMember::Node(b),
+                crate::group::SelectorNetworks::Both,
+            )
+            .unwrap()
+            .run_callbacks();
+        assert!(s.shard().canary_id(b, s.now).is_none());
+        s.manager.publish_score_membership();
+        stale.finish(ScoreOutcome::NodeFailure, true, false, s.now);
+        assert_ne!(s.shard().winner, Some(a));
+    });
+    s.run();
+}
+#[test]
+fn target_avoid_is_per_family_port_and_shard_in_idle_mode() {
+    let mut s = Sim::new(3, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    let b = s.nodes.iter().find(|n| n.id != a).unwrap().id;
+    s.at(1, move |s| {
+        s.shard().dial_only = true;
+        s.flow(a).fresh_dial(Duration::from_millis(100), s.now);
+        s.flow(b).fresh_dial(Duration::from_millis(5), s.now);
+        assert_eq!(s.pick(), Some(b));
+        s.flow(b)
+            .finish(ScoreOutcome::RouteFailure, false, false, s.now);
+        assert_eq!(s.shard().members[&b].failures, 0);
+        for _ in 0..2 {
+            s.flow(b)
+                .finish(ScoreOutcome::TargetFailure, true, false, s.now);
+        }
+        assert_ne!(s.pick(), Some(b));
+        s.ctx.target_family = Some(IpVersion::V6);
+        assert_eq!(s.pick(), Some(b));
+        s.ctx.target_family = Some(IpVersion::V4);
+        s.ctx.target = Some(ScoreTarget::domain("target", 80));
+        assert_eq!(s.pick(), Some(b));
+        s.trip(b);
+        assert_ne!(s.pick(), Some(b));
+    });
+    s.run();
+}
+#[test]
+fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
+    let nodes: Vec<_> = (0..100).map(|i| node(&i.to_string())).collect();
+    let groups: Vec<_> = (0..10).map(|i| group(&i.to_string(), &nodes)).collect();
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let gm = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
+    let mut ctx = context("scan", IpVersion::V4);
+    let base = Instant::now();
+    for g in &groups {
+        gm.selection_plan_for_target(&g.name, &ctx);
+        let shard = gm.shard(&g.name, SelectionNetwork::Tcp).unwrap();
+        assert_eq!(shard.lock().hot.len(), 11);
+    }
+    let mut s = Sim::new(1, SelectionNetwork::Tcp);
+    s.at(0, move |_| {
+        for i in 0..1000 {
+            let now = base + Duration::from_millis(i);
+            let g = &groups[i as usize % 10];
+            let entry = gm.selection_plan_for_target(&g.name, &ctx);
+            entry.entries[0]
+                .feedback
+                .as_ref()
+                .unwrap()
+                .admit(now)
+                .unwrap()
+                .finish(ScoreOutcome::Success, true, true, now);
+        }
+        let wave = alive.open_score_wave(true, Duration::from_secs(2));
+        let physical = nodes
+            .iter()
+            .filter(|n| wave.wants(n.id, SelectionNetwork::Tcp))
+            .count();
+        assert!((11..=13).contains(&physical));
+        let flights = wave::Flights::default();
+        let mut calls = 0usize;
+        let mut logical = 0usize;
+        for g in &groups {
+            let ids: Vec<_> = gm
+                .shard(&g.name, SelectionNetwork::Tcp)
+                .unwrap()
+                .lock()
+                .hot
+                .iter()
+                .map(|s| s.node)
+                .collect();
+            for id in ids {
+                logical += 1;
+                let key = wave::HttpKey {
+                    node: id,
+                    addr: "192.0.2.1:443".parse().unwrap(),
+                    url: "https://probe.example/check".into(),
+                    method: Arc::from("GET"),
+                    registration: 1,
+                };
+                std::pin::pin!(flights.http(Some(&wave), key, async {
+                    calls += 1;
+                    crate::alive::HttpProbeResult::WarmSuccess(Duration::from_millis(15)).into()
+                }))
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_ready()
+                .then_some(())
+                .expect("immediate synthetic I/O");
+            }
+        }
+        assert_eq!((logical, calls), (110, 11));
+        assert!(logical >= 9 * calls);
+        for (i, g) in groups.iter().enumerate() {
+            let mut shard = gm.shard(&g.name, SelectionNetwork::Tcp).unwrap().lock();
+            let id = shard.hot[0].node;
+            for port in 1..=300 {
+                ctx.target = Some(ScoreTarget::domain("scan", port));
+                shard.target_fault(id, &ctx, base);
+            }
+            assert_eq!(shard.occupancy(), (256, 44), "{i}");
+        }
+    });
+    s.run();
+}
+
+#[test]
+fn udp_recovery_uses_one_real_result_per_wave() {
+    let dns = "192.0.2.1:53".parse().unwrap();
+    let data = "[2001:db8::1]:443".parse().unwrap();
+    for replies in [
+        vec![(true, false), (true, false)],
+        vec![(false, true), (false, true)],
+        vec![(true, true), (true, true)],
+        vec![(false, true), (true, true)],
+        vec![(false, true), (true, false), (true, false)],
+    ] {
+        let mut s = Sim::new(1, SelectionNetwork::Udp);
+        let id = s.nodes[0].id;
+        s.trip(id);
+        s.at(300, |s| s.sweep(false, |_, _| {})); // Missing data neither extends backoff nor earns a success.
+        let end = replies.len();
+        for (i, (dns_ok, data_ok)) in replies.into_iter().enumerate() {
+            s.at(302 + 2 * i as u64, move |s| {
+                assert_eq!(s.pick(), None);
+                s.sweep(false, |s, w| {
+                    assert!(w.recovering(id));
+                    s.measured(w, id, ProbeDomain::DataUdp, data, data_ok.then_some(5));
+                    s.measured(w, id, ProbeDomain::DnsUdp, dns, dns_ok.then_some(3));
+                });
+                assert_eq!(s.pick(), (i + 1 == end).then_some(id));
+            });
+        }
+        s.run();
+    }
+}
+
+#[test]
+fn earlier_broken_peer_must_not_starve_healthy_peer() {
+    let nodes = vec![node("a"), node("b")];
+    let (a, b) = (nodes[0].id, nodes[1].id);
+    let mut g = group("g", &nodes);
+    g.idle_timeout = Some(0);
+    let mut s = Sim::with_graph(
+        nodes,
+        &[g],
+        SelectionNetwork::Udp,
+        Arc::new(crate::alive::AliveDialerSet::new()),
+    );
+    let addr = "192.0.2.1:53".parse().unwrap();
+    s.trip(a);
+    s.at(1, move |s| s.trip(b));
+    for (time, expected, pick) in [
+        (301, a, None),
+        (306, b, None),
+        (311, b, Some(b)),
+        (901, a, Some(b)),
+    ] {
+        s.at(time, move |s| {
+            let before = s.now;
+            s.sweep(true, |s, w| {
+                let due: Vec<_> = [a, b].into_iter().filter(|&id| w.recovering(id)).collect();
+                assert_eq!(due, [expected]);
+                for id in due {
+                    s.measured(w, id, ProbeDomain::DnsUdp, addr, (id == b).then_some(8));
+                }
+            });
+            assert_eq!(s.pick(), pick);
+            assert_eq!(s.shard().members[&a].failures, 3);
+            if expected == a {
+                assert_eq!(
+                    s.shard().recovery_order(a).1,
+                    Some(before + Duration::from_secs(if time == 301 { 600 } else { 1200 }))
+                );
+            }
+        });
+    }
+    s.run();
+}
+
+#[test]
+fn slow_winner_returns_only_after_its_cooldown() {
+    for dial_only in [false, true] {
+        let mut s = Sim::new(2, SelectionNetwork::Tcp);
+        let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+        s.shard().dial_only = dial_only;
+        let observe = move |s: &Sim| {
+            if dial_only {
+                s.flow(a).fresh_dial(Duration::from_millis(4), s.now);
+                s.flow(b).fresh_dial(Duration::from_millis(40), s.now);
+            } else {
+                s.wave(a, 4, 40)
+            }
+        };
+        s.at(1, move |s| observe(s));
+        s.at(2, move |s| {
+            for _ in 0..2 {
+                s.flow(a).rate([Some(200 * 1024), None], true, s.now);
+            }
+            assert_eq!(s.pick(), Some(b));
+        });
+        for time in [3, 4, 600, 601, 602, 603] {
+            s.at(time, move |s| {
+                observe(s);
+                let promoted = time >= if dial_only { 602 } else { 603 };
+                assert_eq!(
+                    s.pick(),
+                    Some(if promoted { a } else { b }),
+                    "dial_only={dial_only} t={time}"
+                );
+            });
+        }
+        s.run();
+    }
+}
+
+#[test]
+fn sixth_admission_keeps_inflight_canaries_armed() {
+    for age in [29, 30] {
+        let mut s = Sim::new(2, SelectionNetwork::Tcp);
+        let (a, b) = (s.nodes[0].id, s.nodes[1].id);
+        s.at(1, move |s| s.wave(b, 1, 20));
+        s.at(2, move |s| {
+            s.wave(b, 1, 20);
+            assert_eq!(s.pick(), Some(b));
+            let mut flows: Vec<_> = (0..6).map(|_| s.flow(b)).collect();
+            flows
+                .pop()
+                .unwrap()
+                .finish(ScoreOutcome::NodeFailure, false, false, s.now);
+            assert_eq!(s.pick(), Some(b), "sixth flow is outside the canary");
+            s.at(2 + age, move |s| {
+                flows
+                    .remove(0)
+                    .finish(ScoreOutcome::NodeFailure, false, false, s.now);
+                assert_eq!(s.pick(), Some(if age < 30 { a } else { b }));
+            });
+        });
+        s.run();
+    }
+}
+
+#[test]
+fn nested_selector_mutates_only_the_serving_score_child() {
+    let nodes = [node("a"), node("b")];
+    let left = group("left", &nodes[..1]);
+    let right = group("right", &nodes[1..]);
+    let mut root = selector_with_children("root", &[], &["left", "right"]);
+    root.default = Some("right".into());
+    let gm = GroupManager::new(&[left, right, root], &nodes);
+    let ctx = context("site.example", IpVersion::V4);
+    let now = Instant::now();
+    let state = |name| {
+        let s = gm.shard(name, SelectionNetwork::Tcp).unwrap().lock();
+        (s.epoch, s.starts, s.winner, s.coverage, s.counts)
+    };
+    for (chosen, other, id) in [
+        ("right", "left", nodes[1].id),
+        ("left", "right", nodes[0].id),
+    ] {
+        gm.set_selector_choice("root", chosen, crate::group::SelectorNetworks::Both)
+            .unwrap();
+        let unchanged = state(other);
+        let before = state(chosen);
+        let plan = gm.selection_plan_for_target("root", &ctx);
+        assert_eq!(plan.entries[0].node.id, id);
+        plan.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::NodeFailure, false, false, now);
+        assert_eq!(state(chosen).1, before.1 + 1);
+        assert_eq!(state(other), unchanged);
+    }
+}
+
+#[test]
+fn partial_cohorts_and_direct_cold_rotation_preserve_hot_owners() {
+    use crate::alive::{
+        AliveDialerSet,
+        HealthSignal::{ForceDown, ProbeSuccess},
+    };
+    let ns: Vec<_> = (0..6).map(|i| node(&i.to_string())).collect();
+    let [a, b, c, via, quick, nested] = std::array::from_fn(|i| ns[i].id);
+    let child = selector_with_children("via", &[ns[3].clone(), ns[5].clone()], &[]);
+    let mut g = group_with_children("g", &ns[..3], &["via"]);
+    g.nodes.push(quick);
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.apply_signal(ForceDown(quick, ProbeDomain::Tcp, IpVersion::V4));
+    let mut s = Sim::with_graph(ns, &[g, child], SelectionNetwork::Tcp, alive.clone());
+    assert_eq!(
+        s.shard()
+            .hot
+            .iter()
+            .map(|slot| slot.node)
+            .collect::<Vec<_>>(),
+        [a, b, c, via]
+    );
+    for _ in 0..2 {
+        alive.apply_signal(ProbeSuccess(
+            quick,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(6),
+        ));
+    }
+    let v4 = "192.0.2.1:443".parse().unwrap();
+    let v6 = "[2001:db8::1]:443".parse().unwrap();
+    for t in [1, 3, 5, 297, 299, 301, 303, 305] {
+        s.at(t, move |s| {
+            s.sweep(true, |s, w| {
+                let tell = |id, addr, ms| s.measured(w, id, ProbeDomain::Tcp, addr, Some(ms));
+                if t == 1 {
+                    tell(a, v6, 1);
+                    tell(b, v4, 5);
+                    tell(c, v4, 6);
+                    return;
+                }
+                if t == 5 {
+                    tell(b, v4, 5);
+                    tell(c, v4, 6);
+                    return;
+                }
+                if t <= 299 {
+                    tell(a, v4, 1);
+                    tell(a, v6, 60);
+                    tell(b, v6, 10);
+                    tell(c, v6, 90);
+                    return;
+                }
+                if t == 301 {
+                    assert!(w.wants(quick, SelectionNetwork::Tcp));
+                    tell(a, v6, 800);
+                    tell(b, v6, 20);
+                    tell(c, v6, 50);
+                    tell(via, v6, 900);
+                    tell(quick, v6, 5);
+                    tell(nested, v6, 1);
+                    return;
+                }
+                tell(quick, v6, 5);
+                tell(b, v6, 20);
+            });
+            if t == 1 {
+                assert_eq!(
+                    s.shard().members[&b].rtt,
+                    None,
+                    "coverage without the incumbent must not win the cohort"
+                );
+            }
+            assert_eq!(
+                s.pick(),
+                Some(if t < 299 {
+                    a
+                } else if t < 305 {
+                    b
+                } else {
+                    quick
+                }),
+                "t={t}"
+            );
+            if t == 301 {
+                let shard = s.shard();
+                assert_eq!(shard.hot.len(), 4);
+                for id in [a, b, via, quick] {
+                    assert!(shard.contains(id));
+                }
+                assert!(!shard.contains(c) && !shard.contains(nested));
+                assert_eq!(shard.members[&quick].rtt, Some(Duration::from_millis(5)));
+            }
+        });
+    }
+    s.run();
+}

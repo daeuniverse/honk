@@ -898,6 +898,10 @@ impl ControlPlaneHandle {
         self.stats
             .record_udp_reply_ready_latency(reply_ready_started.elapsed());
 
+        let score_reporter = crate::observe::meter::CoreFlowMeter::assemble(
+            score_reporter,
+            observation.flow().cloned(),
+        );
         let mut endpoint = match transport {
             CommittedEndpointTransport::Flow(transport) => {
                 let relay_addr = transport.relay_addr();

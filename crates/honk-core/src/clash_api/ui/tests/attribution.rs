@@ -102,12 +102,14 @@ async fn completed_setup_header_stall_is_target_scoped_but_carrier_loss_is_node_
         };
         for (node, count) in nodes.iter().zip([8, 4]) {
             for _ in 0..count {
-                let seed = manager
-                    .feedback_for_group_node("ui-score", node.id, healthy.clone())
-                    .unwrap()
-                    .start();
+                let seed = crate::observe::meter::CoreFlowMeter::admit(
+                    &(manager
+                        .score_route_for_group("ui-score", node.id, healthy.clone())
+                        .unwrap()),
+                )
+                .unwrap();
                 seed.setup_succeeded();
-                seed.first_response();
+
                 seed.tx(1);
                 seed.rx(1);
                 seed.finish(ScoreOutcome::Success);
@@ -156,10 +158,12 @@ async fn completed_setup_header_stall_is_target_scoped_but_carrier_loss_is_node_
                 }
             });
             let reporter = Some(
-                manager
-                    .feedback_for_group_node("ui-score", nodes[0].id, failing.clone())
-                    .unwrap()
-                    .start(),
+                crate::observe::meter::CoreFlowMeter::admit(
+                    &(manager
+                        .score_route_for_group("ui-score", nodes[0].id, failing.clone())
+                        .unwrap()),
+                )
+                .unwrap(),
             );
             let mut archive = ArchiveFile::create(dir.path()).unwrap();
             let error = {

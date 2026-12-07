@@ -3462,10 +3462,20 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
                 .id,
             TEST_NODE_ID
         );
-        let reporter = manager
-            .feedback_for_node(TEST_NODE_ID, score_context.clone())
-            .unwrap()
-            .start();
+        for _ in 0..2 {
+            let route = manager
+                .score_route_for_node(TEST_NODE_ID, score_context.clone())
+                .unwrap();
+            crate::observe::meter::CoreFlowMeter::admit(&route)
+                .unwrap()
+                .finish(ScoreOutcome::NodeFailure);
+        }
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(manager
+                .score_route_for_node(TEST_NODE_ID, score_context.clone())
+                .unwrap()),
+        )
+        .unwrap();
         let transport = Arc::new(ScriptedPacketTransport::new(
             relay,
             [

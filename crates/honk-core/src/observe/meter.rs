@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
-use honk_outbound::group::ScoreReporter;
+use honk_outbound::group::{ScoreFlow, ScoreOutcome, ScoreRoute};
 use honk_outbound::proxy::PacketRejection;
 use honk_outbound::{AmbiguousKind, FaultOrigin, LocalRefusal};
+use parking_lot::Mutex;
+use std::time::{Duration, Instant};
 
 use super::flows::FlowGuard;
 use super::flows::record::FlowError;
@@ -29,37 +31,205 @@ pub(crate) const fn flow_error_from_origin(origin: FaultOrigin) -> Option<FlowEr
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct CoreFlowMeter {
-    pub(crate) score: Option<ScoreReporter>,
-    flow: Option<Arc<FlowGuard>>,
+#[derive(Debug, PartialEq, Eq)]
+struct DirectionalRate {
+    tx_bps: Option<u64>,
+    rx_bps: Option<u64>,
 }
 
+struct ByteWindow {
+    window_start: Instant,
+    tx: u64,
+    rx: u64,
+}
+
+impl ByteWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            tx: 0,
+            rx: 0,
+        }
+    }
+
+    fn record(&mut self, tx: u64, rx: u64, now: Instant) -> Option<DirectionalRate> {
+        self.tx = self.tx.saturating_add(tx);
+        self.rx = self.rx.saturating_add(rx);
+        self.try_flush(now)
+    }
+
+    fn try_flush(&mut self, now: Instant) -> Option<DirectionalRate> {
+        const MIN_THROUGHPUT_BYTES: u64 = 65_536;
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < Duration::from_secs(1) || self.tx.max(self.rx) < MIN_THROUGHPUT_BYTES {
+            return None;
+        }
+        let nanos = elapsed.as_nanos();
+        let rate = |bytes: u64| {
+            (bytes >= MIN_THROUGHPUT_BYTES).then(|| {
+                let bps = (u128::from(bytes) * 1_000_000_000) / nanos;
+                u64::try_from(bps).unwrap_or(u64::MAX)
+            })
+        };
+        let sample = DirectionalRate {
+            tx_bps: rate(self.tx),
+            rx_bps: rate(self.rx),
+        };
+        *self = Self::new(now);
+        Some(sample)
+    }
+}
+
+struct Progress {
+    flow: Option<ScoreFlow>,
+    setup: Option<Instant>,
+    first_tx: Option<Instant>,
+    last_rx: Option<Instant>,
+    had_reply: bool,
+    window: ByteWindow,
+    sampled: bool,
+}
+#[derive(Clone)]
+pub struct CoreFlowMeter {
+    score: Option<Arc<Mutex<Progress>>>,
+    flow: Option<Arc<FlowGuard>>,
+}
 impl CoreFlowMeter {
-    pub(crate) fn assemble(
-        score: Option<ScoreReporter>,
-        flow: Option<Arc<FlowGuard>>,
-    ) -> Option<Self> {
-        (score.is_some() || flow.is_some()).then_some(Self { score, flow })
+    pub(crate) fn admit(route: &ScoreRoute) -> Result<Self, PacketRejection> {
+        let now = Instant::now();
+        let flow = route.admit(now)?;
+        Ok(Self {
+            score: Some(Arc::new(Mutex::new(Progress {
+                flow: Some(flow),
+                setup: None,
+                first_tx: None,
+                last_rx: None,
+                had_reply: false,
+                window: ByteWindow::new(now),
+                sampled: false,
+            }))),
+            flow: None,
+        })
     }
-
+    pub(crate) fn assemble(score: Option<Self>, flow: Option<Arc<FlowGuard>>) -> Option<Self> {
+        if let Some(mut meter) = score {
+            meter.flow = flow;
+            Some(meter)
+        } else {
+            flow.map(|flow| Self {
+                score: None,
+                flow: Some(flow),
+            })
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn confirmed_reply(&self) -> bool {
+        self.score.as_ref().is_some_and(|p| p.lock().had_reply)
+    }
+    pub(crate) fn has_score(&self) -> bool {
+        self.score.is_some()
+    }
+    pub(crate) fn origin(&self) -> ScoreRoute {
+        self.score
+            .as_ref()
+            .unwrap()
+            .lock()
+            .flow
+            .as_ref()
+            .unwrap()
+            .origin()
+    }
     pub(crate) fn accepted_send(&self) {
-        if let Some(flow) = &self.flow {
-            flow.accepted_send();
+        if let Some(f) = &self.flow {
+            f.accepted_send();
         }
     }
-
-    pub(crate) fn transfer(&self, upload: u64, download: u64) {
-        if let Some(score) = &self.score {
-            if upload != 0 {
-                score.tx(upload);
-            }
-            if download != 0 {
-                score.rx(download);
-            }
+    pub(crate) fn setup_succeeded(&self) {
+        if let Some(p) = &self.score {
+            p.lock().setup.get_or_insert_with(Instant::now);
         }
-        if upload != 0 {
+    }
+    pub(crate) fn fresh_dial(&self, rtt: Duration) {
+        if let Some(p) = &self.score
+            && let Some(f) = &p.lock().flow
+        {
+            f.fresh_dial(rtt, Instant::now());
+        }
+    }
+    pub(crate) fn tx(&self, n: u64) {
+        self.transfer(n, 0);
+    }
+    pub(crate) fn rx(&self, n: u64) {
+        self.transfer(0, n);
+    }
+    pub(crate) fn transfer(&self, tx: u64, rx: u64) {
+        if self.has_score() && (tx != 0 || rx != 0) {
+            self.transfer_at(tx, rx, Instant::now());
+        }
+        if tx != 0 {
             self.accepted_send();
+        }
+    }
+    pub(crate) fn transfer_at(&self, tx: u64, rx: u64, now: Instant) {
+        if let Some(p) = &self.score {
+            p.lock().transfer(tx, rx, None, now);
+        }
+    }
+    pub(crate) fn tx_completed(&self, tx: u64, start: Instant) {
+        if let Some(p) = &self.score {
+            let mut p = p.lock();
+            p.transfer(tx, 0, Some(start), Instant::now());
+        }
+    }
+    pub(crate) fn finish(&self, outcome: ScoreOutcome) {
+        let Some(s) = &self.score else { return };
+        let mut p = s.lock();
+        let now = Instant::now();
+        p.flush(0, 0, now);
+        if let Some(f) = p.flow.take() {
+            f.finish(outcome, p.setup.is_some(), p.had_reply, now);
+        }
+    }
+    pub(crate) fn discard(&self) {
+        if let Some(s) = &self.score {
+            s.lock().flow.take();
+        }
+    }
+}
+impl Progress {
+    fn transfer(&mut self, tx: u64, rx: u64, start: Option<Instant>, now: Instant) {
+        let Some(f) = &self.flow else { return };
+        if rx > 0 {
+            self.last_rx = Some(now);
+        }
+        let first = tx > 0 && self.first_tx.is_none();
+        let valid_start = start.filter(|s| *s <= now);
+        if first {
+            self.first_tx = Some(valid_start.unwrap_or(now));
+        }
+        let reply = if rx > 0 && self.first_tx.is_some_and(|at| at <= now) {
+            Some(now)
+        } else if first {
+            valid_start.and_then(|s| self.last_rx.filter(|at| s <= *at && *at <= now))
+        } else {
+            None
+        };
+        if !self.had_reply
+            && let Some(at) = reply
+            && self.setup.is_some_and(|setup| setup <= at)
+        {
+            self.had_reply = true;
+            f.replied(at);
+        }
+        self.flush(tx, rx, now);
+    }
+    fn flush(&mut self, tx: u64, rx: u64, now: Instant) {
+        if let Some(f) = &self.flow
+            && self.setup.is_some()
+            && let Some(sample) = self.window.record(tx, rx, now)
+        {
+            f.rate([sample.tx_bps, sample.rx_bps], !self.sampled, now);
+            self.sampled = true;
         }
     }
 }
@@ -72,56 +242,6 @@ mod tests {
     use honk_outbound::proxy::DialFailureScope;
     use honk_outbound::{FaultPhase, HealthEffect};
     use std::time::{Duration, Instant};
-
-    // Kept off the relay path until an observer consumes directional samples.
-    #[derive(Debug, PartialEq, Eq)]
-    struct DirectionalRate {
-        tx_bps: Option<u64>,
-        rx_bps: Option<u64>,
-    }
-
-    struct ByteWindow {
-        window_start: Instant,
-        tx: u64,
-        rx: u64,
-    }
-
-    impl ByteWindow {
-        fn new(now: Instant) -> Self {
-            Self {
-                window_start: now,
-                tx: 0,
-                rx: 0,
-            }
-        }
-
-        fn record(&mut self, tx: u64, rx: u64, now: Instant) -> Option<DirectionalRate> {
-            self.tx = self.tx.saturating_add(tx);
-            self.rx = self.rx.saturating_add(rx);
-            self.try_flush(now)
-        }
-
-        fn try_flush(&mut self, now: Instant) -> Option<DirectionalRate> {
-            const MIN_THROUGHPUT_BYTES: u64 = 65_536;
-            let elapsed = now.saturating_duration_since(self.window_start);
-            if elapsed < Duration::from_secs(1) || self.tx.max(self.rx) < MIN_THROUGHPUT_BYTES {
-                return None;
-            }
-            let nanos = elapsed.as_nanos();
-            let rate = |bytes: u64| {
-                (bytes >= MIN_THROUGHPUT_BYTES).then(|| {
-                    let bps = (u128::from(bytes) * 1_000_000_000) / nanos;
-                    u64::try_from(bps).unwrap_or(u64::MAX)
-                })
-            };
-            let sample = DirectionalRate {
-                tx_bps: rate(self.tx),
-                rx_bps: rate(self.rx),
-            };
-            *self = Self::new(now);
-            Some(sample)
-        }
-    }
 
     #[test]
     fn byte_window_size_and_directional_thresholds() {

@@ -479,14 +479,14 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         target: Some(ScoreTarget::domain("evidence.example", 443)),
     };
     for _ in 0..8 {
+        let now = std::time::Instant::now();
         let flow = manager
-            .feedback_for_group_node("parent", trained, ctx.clone())
+            .score_route_for_group("parent", trained, ctx.clone())
             .unwrap()
-            .start();
-        flow.setup_succeeded();
-        flow.tx(1);
-        flow.rx(1);
-        flow.finish(ScoreOutcome::Success);
+            .admit(now)
+            .unwrap();
+        flow.replied(now);
+        flow.finish(ScoreOutcome::Success, true, true, now);
     }
     let path = format!("/api/v1/groups/{}", group_id("parent"));
     let detail = get(&path).await;
@@ -494,7 +494,7 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
     assert_eq!(score["connections_started"], "8");
     assert_eq!(
         score["coverage"],
-        json!({"candidates":3,"evaluated":3,"unevaluated":0,"pending":2})
+        json!({"candidates":3,"evaluated":3,"unevaluated":0,"pending":0})
     );
     let member = |id: &str| {
         &detail["members"]
@@ -504,7 +504,7 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
             .find(|m| m["id"] == id)
             .unwrap()["coverage"]
     };
-    let pending = json!({"state":"pending","usable":false,"question":"availability"});
+    let pending = json!({"state":"evaluated","usable":false,"question":"none"});
     assert_eq!(member(&first.to_string()), &pending);
     assert_eq!(
         member(&trained.to_string()),
@@ -525,7 +525,7 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
     alive.apply_signal(ForceDown(trained, ProbeDomain::DnsUdp, IpVersion::V4));
     assert_eq!(
         get(&path).await["runtime"]["score"]["coverage"],
-        json!({"candidates":1,"evaluated":1,"unevaluated":0,"pending":1})
+        json!({"candidates":1,"evaluated":1,"unevaluated":0,"pending":0})
     );
     alive.apply_signal(ForceDown(trained, ProbeDomain::DataUdp, IpVersion::V4));
     let empty = get(&path).await;

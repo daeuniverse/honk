@@ -472,11 +472,13 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     let manager = handle.group_manager.read().clone();
     let dst = "127.0.0.1:443".parse().unwrap();
     let context = tcp_score_context(dst, None, IpVersion::V4);
-    let source = manager
-        .feedback_for_node(front.id, context.clone())
-        .unwrap();
+    let source = || {
+        manager
+            .score_route_for_node(front.id, context.clone())
+            .unwrap()
+    };
     for _ in 0..4 {
-        let report = source.start();
+        let report = crate::observe::meter::CoreFlowMeter::admit(&source()).unwrap();
         report.setup_succeeded();
         report.tx(1);
         report.rx(1);
@@ -492,7 +494,7 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     assert_eq!(state(), ScoreVerificationState::ObservedUsable);
     let before = manager.score_state().root_business_starts();
     let generation = handle.runtime_registry.read().clone();
-    let feedback = HashMap::from([(path.key(), source.business())]);
+    let feedback = HashMap::from([(path.key(), source())]);
     let paths = [&path];
     let (chains, observer) = (HashMap::new(), ConnectionObservation::default());
     let dial = handle.race_candidates(
@@ -576,24 +578,17 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             let retirement = TestRetirement::start(&handle);
             let manager = handle.group_manager.read().clone();
             let context = tcp_score_context(dst, None, IpVersion::V4);
-            let feedback = manager
-                .feedback_for_node(front.id, context.clone())
-                .unwrap();
+            let feedback = || {
+                manager
+                    .score_route_for_node(front.id, context.clone())
+                    .unwrap()
+            };
             for _ in 0..4 {
-                let sample = feedback.start();
+                let sample = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
                 sample.setup_succeeded();
                 sample.tx(1);
                 sample.rx(1);
                 sample.finish(ScoreOutcome::Cancelled);
-            }
-            // Qualify the ordinary choice so the routed front gets a funded trial.
-            let seed = manager.feedback_for_node(exit.id, context.clone()).unwrap();
-            for _ in 0..5 {
-                let sample = seed.start();
-                sample.setup_succeeded();
-                sample.tx(1);
-                sample.rx(1);
-                sample.finish(ScoreOutcome::Success);
             }
             let usable_selections = || {
                 manager
@@ -646,16 +641,8 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             assert_eq!(manager.score_state().root_business_starts(), before + 1);
             assert_eq!(handle.stats.snapshot()["scored"].errors, 1);
             let budget = manager.score_budget_counters("scored", SelectionNetwork::Tcp);
-            assert_eq!(budget.spent, 1, "the routed front must run a funded trial");
-            assert_eq!(
-                (
-                    budget.trial_success,
-                    budget.trial_failure,
-                    budget.trial_cancelled,
-                ),
-                (0, u64::from(!reset_client), u64::from(reset_client)),
-                "upstream reset fails the business and client reset cancels it"
-            );
+            assert_eq!(budget.trial_starts, 0);
+            assert_eq!(budget.spent, 0);
             assert_eq!(usable_selections(), usable_before + 1);
             let next = manager.selection_plan_for_target("scored", &context);
             assert_eq!(next.entries[0].node.id, front.id);

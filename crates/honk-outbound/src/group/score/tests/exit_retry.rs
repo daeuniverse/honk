@@ -18,13 +18,18 @@ fn a_score_retry_excludes_the_leaf_of_the_failed_route() {
     let entry = &primary.entries[0];
     let failed = entry.route.as_deref().unwrap();
     assert_eq!((failed.leaf(), failed.exit()), (entry.node.id, nodes[2].id));
-    let business = entry.feedback.as_ref().unwrap().begin().unwrap();
+    let business = entry
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(Instant::now())
+        .unwrap();
     let retry = manager.score_retry_plan_for_target(
         "g",
         &context,
         entry.node.id,
         &entry.final_owners,
-        &business.continuation(),
+        &business.origin(),
     );
     assert_eq!(retry.entries.len(), 1);
     let other = retry.entries[0].route.as_deref().unwrap();

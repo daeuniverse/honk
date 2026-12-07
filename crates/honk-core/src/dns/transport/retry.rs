@@ -73,10 +73,10 @@ pub(super) async fn exchange_with_retry<Once, Fut, Reset, ResetFut>(
     raw_query: &[u8],
     once: Once,
     reset: Reset,
-    feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+    feedback: Option<crate::observe::meter::CoreFlowMeter>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<honk_outbound::group::ScoreReporter>) -> Fut,
+    Once: Fn(Option<crate::observe::meter::CoreFlowMeter>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
@@ -89,11 +89,11 @@ pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
     raw_query: &[u8],
     once: Once,
     reset: Reset,
-    feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+    feedback: Option<crate::observe::meter::CoreFlowMeter>,
     route: Option<RouteExchange<'_>>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<honk_outbound::group::ScoreReporter>) -> Fut,
+    Once: Fn(Option<crate::observe::meter::CoreFlowMeter>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
@@ -104,7 +104,7 @@ where
         None => (None, None),
     };
     let first_stamp = route.as_ref().map(|route| route.revision.admit());
-    let reporter = feedback.map(honk_outbound::group::ScoreBusinessGuard::start);
+    let reporter = feedback;
     let first_result = {
         let exchange = once(reporter.clone());
         let exchange = std::pin::pin!(exchange);
@@ -341,34 +341,12 @@ mod tests {
                 )),
             };
 
-            // The cold challenger can receive a trial once the ordinary leaf completes a flow.
-            let seed = manager
-                .feedback_for_node(
-                    nodes[0].id,
-                    ScoreSelectionContext::aggregate(
-                        context.network,
-                        context.probe_domain,
-                        context.health_family,
-                    ),
-                )
-                .expect("seed feedback")
-                .start();
-            seed.setup_succeeded();
-            seed.tx(1);
-            seed.rx(1);
-            seed.finish(ScoreOutcome::Success);
-
             let plan = manager.selection_plan_for_target("score", &context);
-            let guard = plan.entries[0]
-                .feedback
-                .as_ref()
-                .expect("planned Score trial")
-                .begin()
-                .expect("admitted Score trial");
-            let outcomes = || {
-                let c = manager.score_budget_counters("score", context.network);
-                (c.trial_success, c.trial_failure, c.trial_cancelled)
-            };
+            let guard = crate::observe::meter::CoreFlowMeter::admit(
+                plan.entries[0].feedback.as_ref().unwrap(),
+            )
+            .unwrap();
+            let starts = || manager.score_state().root_business_starts();
             let calls = Cell::new(0);
             let result = super::exchange_with_retry(
                 "test",
@@ -385,12 +363,15 @@ mod tests {
                         .into());
                     }
                     reporter.tx(query.len() as u64);
-                    reporter.first_response();
                     reporter.rx(response.len() as u64);
                     Ok(response.clone())
                 },
                 |_| async {
-                    assert_eq!(outcomes(), (0, 0, 0), "the first reset settled the trial");
+                    assert_eq!(
+                        starts(),
+                        1,
+                        "an address retry cannot start a second business"
+                    );
                 },
                 Some(guard),
             )
@@ -406,10 +387,13 @@ mod tests {
             } else {
                 assert_eq!(result.expect("retry succeeds"), response);
             }
+            assert_eq!(starts(), 1);
+            let (_, snapshot) = manager
+                .score_verification_for_network("score", context.network)
+                .unwrap();
             assert_eq!(
-                outcomes(),
-                (u64::from(!exhausted), u64::from(exhausted), 0),
-                "retry exhausted: {exhausted}",
+                snapshot.state == honk_outbound::group::ScoreVerificationState::ObservedUsable,
+                !exhausted
             );
         }
     }

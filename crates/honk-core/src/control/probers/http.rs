@@ -90,13 +90,6 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 .into();
             };
             let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
-            let probe_interval = Duration::from_secs(config.global.check_interval_secs);
-            let default_probe_url = config
-                .global
-                .tcp_check_url
-                .first()
-                .map_or("", String::as_str);
-
             let request = match honk_outbound::urltest::health_http_probe_request(
                 &check_url,
                 &check_method,
@@ -134,12 +127,6 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 }
             };
             let family = target_family(addr);
-            let requirement = honk_outbound::proxy::WarmRequirement::Session;
-            let needs_warm = !runtime.is_warm_or_stateless_for(requirement)
-                && honk_outbound::descriptor::descriptor(protocol).supports_warm(node, requirement);
-            let warm_observer = needs_warm.then(|| {
-                ProbeObserver::capture(&manager, node.id, addr, ProbeTarget::Warmup, probe_interval)
-            });
             let warm = cancel
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::warm_http_probe(
@@ -147,7 +134,6 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         entry.warmable.as_deref(),
                         connect_timeout,
                         timeout,
-                        None,
                     ),
                 )))
                 .await;
@@ -155,9 +141,6 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 close_ephemeral(ephemeral, &cancel).await;
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
-            if let Some(observer) = warm_observer {
-                observer.record(warm.as_ref().map(|()| None));
-            }
             if let Err(error) = warm {
                 close_ephemeral(ephemeral, &cancel).await;
                 if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
@@ -169,17 +152,8 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 .into();
             }
 
-            let observer = ProbeObserver::capture(
-                &manager,
-                node.id,
-                addr,
-                ProbeTarget::Http {
-                    request: &request,
-                    url: &check_url,
-                    default: default_probe_url,
-                },
-                probe_interval,
-            );
+            let mut qualified = None;
+            let opened = std::time::Instant::now();
             let result = cancel
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::measure_http_probe(
@@ -190,7 +164,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         target_domain.as_deref(),
                         connect_timeout,
                         timeout,
-                        None,
+                        Some(&mut qualified),
                     ),
                 )))
                 .await;
@@ -198,7 +172,20 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 close_ephemeral(ephemeral, &cancel).await;
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
-            observer.record(result.as_ref().map(|sample| Some(sample.latency)));
+            if let Some(rtt) = qualified {
+                cancel.measured(
+                    &manager,
+                    node.id,
+                    (
+                        ProbeDomain::Tcp,
+                        addr,
+                        &check_url,
+                        request.method().as_str(),
+                    ),
+                    opened,
+                    Some(rtt),
+                );
+            }
             let observation = if result
                 .as_ref()
                 .is_err_and(honk_outbound::proxy::is_packet_rejection)

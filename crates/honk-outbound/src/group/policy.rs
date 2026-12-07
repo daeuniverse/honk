@@ -149,34 +149,10 @@ impl GroupManager {
         view: ScoreView<'_, 'a>,
         group: &Group,
         context: &ScoreSelectionContext,
-        (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
-        allow_trials: bool,
+        (effects, trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> Option<Candidate<'a>> {
-        let unique = Self::unique_score_candidates(view.origins);
-        let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
-        let (index, work) = if effects.prepares_score() {
-            self.score_state.rank(
-                &self.score_authority,
-                &group.name,
-                context,
-                &nodes,
-                (view, trace.as_deref_mut()),
-                allow_trials,
-            )?
-        } else {
-            (
-                self.score_state
-                    .peek_rank(&group.name, context, &nodes, (view, trace))?,
-                None,
-            )
-        };
-        let mut candidate = unique[index].clone();
-        if let Some(work) = work {
-            candidate.score_work.push(work);
-        }
-        Some(candidate)
+        self.choose_hot(view.origins, view, group, context, effects, trace)
     }
-
     pub(super) fn pick_packet_score<'a>(
         &self,
         candidates: &[Candidate<'a>],
@@ -185,52 +161,87 @@ impl GroupManager {
         bootstrap: Option<(ScoreSelectionContext, Vec<Candidate<'a>>)>,
         (commit, trace): (bool, Option<&mut GroupTrace>),
     ) -> Option<Candidate<'a>> {
-        let unique = Self::unique_score_candidates(candidates);
-        let nodes: Vec<_> = unique.iter().map(|candidate| candidate.node).collect();
-        let full_nodes = bootstrap.as_ref().map(|(_, candidates)| {
-            Self::unique_score_candidates(candidates)
-                .into_iter()
-                .map(|candidate| candidate.node)
-                .collect::<Vec<_>>()
-        });
-        let bootstrap =
-            bootstrap
-                .as_ref()
-                .zip(full_nodes.as_deref())
-                .map(|((context, candidates), nodes)| {
-                    (
-                        context,
-                        nodes,
-                        ScoreView {
-                            origins: candidates,
-                            ..Default::default()
-                        },
-                    )
-                });
-        let index = self.score_state.rank_packet(
-            &self.score_authority,
-            &group.name,
+        let view = ScoreView {
+            origins: bootstrap.as_ref().map_or(candidates, |(_, rows)| rows),
+            ..Default::default()
+        };
+        self.choose_hot(
+            candidates,
+            view,
+            group,
             context,
-            &nodes,
-            bootstrap,
-            (commit, trace),
-        )?;
-        Some(unique[index].clone())
+            if commit && bootstrap.is_some() {
+                SelectionEffects::Apply
+            } else {
+                SelectionEffects::Peek
+            },
+            trace,
+        )
     }
-
-    fn unique_score_candidates<'view, 'node>(
-        candidates: &'view [Candidate<'node>],
-    ) -> Vec<&'view Candidate<'node>> {
-        let mut unique = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            if !unique
+    fn choose_hot<'a>(
+        &self,
+        rows: &[Candidate<'a>],
+        view: ScoreView<'_, 'a>,
+        group: &Group,
+        context: &ScoreSelectionContext,
+        effects: SelectionEffects,
+        trace: Option<&mut GroupTrace>,
+    ) -> Option<Candidate<'a>> {
+        use std::borrow::Cow;
+        let mut shard = self.shard(&group.name, context.network)?.lock();
+        if !shard.current(&self.score_authority) {
+            return None;
+        }
+        let now = Instant::now();
+        let mut slots = if effects.prepares_score() || shard.hot.is_empty() {
+            shard.pool(view.origins, view.withdrawn, view.health_filtered)
+        } else {
+            Cow::Borrowed(shard.hot.as_slice())
+        };
+        if effects.applies()
+            && let Cow::Owned(owned) = slots
+        {
+            shard.install(owned, now);
+            slots = Cow::Borrowed(&shard.hot);
+        }
+        let mut keys = [uuid::Uuid::nil(); score::HOT_MAX];
+        let mut len = 0;
+        for s in slots
+            .iter()
+            .filter(|s| rows.iter().any(|c| c.node.id == s.node))
+        {
+            keys[len] = s.node;
+            len += 1;
+        }
+        let id = shard.rank(&keys[..len], context, now);
+        if let Some(d) = trace.and_then(GroupTrace::row) {
+            d.previous_leaf_node_id = shard.winner;
+            d.metric = Some("score");
+            d.reason = "score_hot_pool";
+            d.scores(rows.iter().map(|c| {
+                let m = shard.members.get(&c.node.id);
+                (
+                    c.node.id,
+                    keys[..len].contains(&c.node.id) && m.is_some_and(|m| m.failures < 3),
+                    m.and_then(|m| m.rtt).map(|r| r.as_secs_f64() * 1000.0),
+                )
+            }));
+        }
+        if effects.applies() {
+            shard.counts.fail_streak_excluded += keys[..len]
                 .iter()
-                .any(|existing: &&Candidate<'node>| existing.node.id == candidate.node.id)
-            {
-                unique.push(candidate);
+                .filter(|id| shard.members[id].failures >= 3)
+                .count() as u64;
+            if let Some(id) = id {
+                if shard.members[&id].replied {
+                    shard.coverage.usable_selections += 1
+                } else {
+                    shard.coverage.provisional_selections += 1
+                }
             }
         }
-        unique
+        let id = id?;
+        rows.iter().find(|r| r.node.id == id).cloned()
     }
 
     /// URLTest policy: lowest-latency alive candidate with tolerance-based

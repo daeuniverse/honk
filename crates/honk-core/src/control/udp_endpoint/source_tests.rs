@@ -312,7 +312,7 @@ fn source_endpoint(
     target: SocketAddr,
     stats: &Arc<StatsManager>,
     node_id: uuid::Uuid,
-    reporter: Option<honk_outbound::group::ScoreReporter>,
+    reporter: Option<crate::observe::meter::CoreFlowMeter>,
 ) -> Arc<UdpEndpoint> {
     Arc::new(UdpEndpoint::new_source_scored(
         attachment,

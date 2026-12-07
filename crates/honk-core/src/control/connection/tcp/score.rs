@@ -14,7 +14,7 @@ pub(super) fn tcp_relay_score_outcome(error: &anyhow::Error) -> crate::group::Sc
 type UnpackedTcpScorePlan = (
     Vec<OwnedTarget>,
     SelectionPlanMode,
-    HashMap<DialKey, crate::group::ScoreAttempt>,
+    HashMap<DialKey, honk_outbound::group::ScoreRoute>,
     HashMap<DialKey, Vec<String>>,
     HashMap<DialKey, Vec<String>>,
     IpVersion,
@@ -83,10 +83,10 @@ pub(super) fn unpack_tcp_score_plan(
 }
 
 pub(super) fn timeout_started_score_reporters(
-    reporters: &parking_lot::Mutex<Vec<(crate::group::ScoreReporter, bool)>>,
+    reporters: &parking_lot::Mutex<Vec<(crate::observe::meter::CoreFlowMeter, bool)>>,
 ) {
     for (reporter, routed) in reporters.lock().iter() {
-        reporter.setup_failed(if *routed {
+        reporter.finish(if *routed {
             crate::group::ScoreOutcome::RouteFailure
         } else {
             crate::group::ScoreOutcome::Timeout
