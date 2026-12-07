@@ -376,11 +376,8 @@ impl AliveDialerSet {
         };
         let (changed, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
-            if let Some(ep) = episode {
-                if ep <= e.last_traffic_failure_episode {
-                    return None;
-                }
-                e.last_traffic_failure_episode = ep;
+            if episode.is_some_and(|id| !e.traffic_episodes.accept(id)) {
+                return None;
             }
             // Grace suppresses liveness penalties, not the first real dial's ranking evidence.
             if grace {

@@ -517,7 +517,7 @@ fn urltest_retry_caps_distinct_executable_routes_after_composition() {
         exit_group("fourth", vec![nid("c")], "far"),
     ];
     let manager = GroupManager::new(&groups, &nodes(&["a", "b", "c", "near", "far"]));
-    let plan = manager.urltest_retry_plan_for_target("g", &tcp_context(), None);
+    let plan = manager.urltest_retry_dial_plan("g", &tcp_context(), None).0;
     let expected = [
         ("first", &["a", "near", "far"][..]),
         ("second", &["a", "far"][..]),

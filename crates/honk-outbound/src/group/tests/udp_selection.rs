@@ -178,8 +178,7 @@ fn assert_udp_selection(manager: &GroupManager, group: &str, expected: Option<&s
                 target: Some(ScoreTarget::domain("selector.example", 443)),
                 ..ScoreSelectionContext::aggregate(SelectionNetwork::Udp, domain, ipver)
             };
-            let plan =
-                manager.selection_plan_for_target_with_health_fallback(group, &context, None);
+            let plan = manager.dial_plan_for_target(group, &context, None).0;
             assert_eq!(
                 plan.entries
                     .iter()
@@ -488,7 +487,7 @@ fn selector_udp_health_family_fallback_keeps_the_selected_member() {
             .entries
             .is_empty()
     );
-    let plan = manager.selection_plan_for_target_with_health_fallback("selector", &context, None);
+    let plan = manager.dial_plan_for_target("selector", &context, None).0;
     assert_eq!(plan.health_family, IpVersion::V4);
     assert_eq!(
         plan.entries
@@ -729,7 +728,7 @@ fn nested_final_waits_for_ipv4_proxy_health_before_direct() {
             IpVersion::V6,
         )
     };
-    let plan = manager.selection_plan_for_target_with_health_fallback("parent", &context, None);
+    let plan = manager.dial_plan_for_target("parent", &context, None).0;
     assert_eq!(plan.health_family, IpVersion::V4);
     assert_eq!(plan.entries[0].node.id, nodes[0].id);
     assert_eq!(
@@ -739,7 +738,7 @@ fn nested_final_waits_for_ipv4_proxy_health_before_direct() {
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
         alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V4));
     }
-    let plan = manager.selection_plan_for_target_with_health_fallback("parent", &context, None);
+    let plan = manager.dial_plan_for_target("parent", &context, None).0;
     assert_eq!(plan.entries[0].node.id, honk_config::config::DIRECT_NODE_ID);
     assert_eq!(
         plan.entries[0].selection_chain,

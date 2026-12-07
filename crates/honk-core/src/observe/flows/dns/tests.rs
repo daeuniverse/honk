@@ -580,17 +580,19 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
         .bind(Arc::downgrade(&api), Some(consumed.clone()))
         .scope(observer.scope(async {
             let plan = observer.sync_scope(|| {
-                manager.selection_plan_for_target_with_health_fallback(
-                    "dns-root",
-                    &ScoreSelectionContext {
-                        network: SelectionNetwork::Tcp,
-                        probe_domain: ProbeDomain::Tcp,
-                        target_family: Some(IpVersion::V4),
-                        health_family: IpVersion::V4,
-                        target: None,
-                    },
-                    None,
-                )
+                manager
+                    .dial_plan_for_target(
+                        "dns-root",
+                        &ScoreSelectionContext {
+                            network: SelectionNetwork::Tcp,
+                            probe_domain: ProbeDomain::Tcp,
+                            target_family: Some(IpVersion::V4),
+                            health_family: IpVersion::V4,
+                            target: None,
+                        },
+                        None,
+                    )
+                    .0
             });
             let rows = selection_evaluated(plan.observation.as_deref());
             assert_eq!(rows[0].group_id, consumed.groups["dns-root"]);
@@ -1321,17 +1323,19 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
     let evidence = DnsContext::default()
         .bind(Arc::downgrade(&api), None)
         .scope(observer.scope(async {
-            let plan = manager.selection_plan_for_target_with_health_fallback(
-                "dns-root",
-                &ScoreSelectionContext {
-                    network: SelectionNetwork::Tcp,
-                    probe_domain: ProbeDomain::Tcp,
-                    target_family: Some(IpVersion::V4),
-                    health_family: IpVersion::V4,
-                    target: None,
-                },
-                None,
-            );
+            let plan = manager
+                .dial_plan_for_target(
+                    "dns-root",
+                    &ScoreSelectionContext {
+                        network: SelectionNetwork::Tcp,
+                        probe_domain: ProbeDomain::Tcp,
+                        target_family: Some(IpVersion::V4),
+                        health_family: IpVersion::V4,
+                        target: None,
+                    },
+                    None,
+                )
+                .0;
             let picked = plan.entries.into_iter().next().unwrap();
             let dialed = manager.own_target(Target {
                 node: picked.node,

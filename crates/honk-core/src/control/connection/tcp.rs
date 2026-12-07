@@ -800,7 +800,7 @@ impl ControlPlaneHandle {
                                 plan.health_family,
                             );
                             let select = || {
-                                crate::control::reload::resolve_urltest_retry_plan_for_target(
+                                crate::control::reload::resolve_urltest_retry_dial_plan(
                                     generation_group_manager,
                                     &outbound_name,
                                     &context,

@@ -280,7 +280,7 @@ fn urltest_retry_plan_keeps_the_group_in_the_selection_chain() {
 
     let context = context("retry.example", IpVersion::V4);
     let ordinary = manager.selection_plan_for_target("auto", &context);
-    let retry = manager.urltest_retry_plan_for_target("auto", &context, None);
+    let retry = manager.urltest_retry_dial_plan("auto", &context, None).0;
 
     assert_eq!(ordinary.entries[0].selection_chain[0], "auto");
     for entry in &retry.entries {

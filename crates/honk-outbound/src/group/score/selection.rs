@@ -92,18 +92,6 @@ impl super::GroupManager {
         (plan, revision)
     }
 
-    /// Target-aware selection with IPv6-target/IPv4-proxy health fallback.
-    /// The target family remains unchanged in feedback keys; only the
-    /// candidate health filter retries with IPv4.
-    pub fn selection_plan_for_target_with_health_fallback(
-        &self,
-        group_name: &str,
-        context: &ScoreSelectionContext,
-        original: Option<&ScoreRoute>,
-    ) -> super::ScoreSelectionPlan<'_> {
-        self.dial_plan_for_target(group_name, context, original).0
-    }
-
     /// Each candidate and its health-family fallback use the Selector state named by the revision.
     pub fn dial_plan_for_target(
         &self,
@@ -171,18 +159,6 @@ impl super::GroupManager {
                 (rules, trace),
             )
         })
-    }
-    /// Return the latency-ordered URLTest alternatives for one target without
-    /// changing selection state. Each entry keeps the same Honk attribution
-    /// and selection chain as an ordinary target-aware plan.
-    pub fn urltest_retry_plan_for_target(
-        &self,
-        group_name: &str,
-        context: &ScoreSelectionContext,
-        original: Option<&ScoreRoute>,
-    ) -> super::ScoreSelectionPlan<'_> {
-        self.urltest_retry_dial_plan(group_name, context, original)
-            .0
     }
 
     /// URLTest alternatives and the revision used for this retry round.
@@ -554,18 +530,7 @@ impl super::GroupManager {
                 effects,
                 rules,
             );
-            let udp_tripped = || {
-                context.network == SelectionNetwork::Udp
-                    && self
-                        .shard(&group.name, context.network)
-                        .is_some_and(|shard| {
-                            let s = shard.lock();
-                            !s.hot.is_empty()
-                                && s.hot.iter().all(|h| s.members[&h.node].failures >= 3)
-                        })
-            };
             if candidates.is_empty()
-                && !udp_tripped()
                 && let Some(member) = self.final_member(group)
                 && rules.excluded.is_none_or(|excluded| {
                     matches!(member, GroupMember::Group(_))

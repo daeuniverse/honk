@@ -559,7 +559,8 @@ fn pinned_urltest_retry_never_reaches_an_unchosen_sibling() {
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
     let retry = || {
         manager
-            .urltest_retry_plan_for_target("auto", &tcp, None)
+            .urltest_retry_dial_plan("auto", &tcp, None)
+            .0
             .entries
             .into_iter()
             .map(|entry| entry.node.id)

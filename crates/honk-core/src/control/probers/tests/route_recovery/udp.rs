@@ -91,7 +91,7 @@ fn selection(plane: &ControlPlane, group: &str, family: IpVersion) -> Option<Own
     let manager = plane.published().load().group_manager.clone();
     let context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Udp, ProbeDomain::DataUdp, family);
-    let mut plan = manager.selection_plan_for_target_with_health_fallback(group, &context, None);
+    let mut plan = manager.dial_plan_for_target(group, &context, None).0;
     assert!(plan.entries.len() <= 1);
     let entry = plan.entries.pop()?;
     Some(manager.own_target(Target {

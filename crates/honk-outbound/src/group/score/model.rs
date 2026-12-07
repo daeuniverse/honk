@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared_error::{EpisodeFence, next_episode};
 
 const TRIP: u32 = 3;
 const BACKOFF: Duration = Duration::from_secs(300);
@@ -20,10 +21,11 @@ pub(in crate::group) struct Member {
     pub(in crate::group) failures: u32,
     round: u32,
     until: Option<Instant>,
+    pub(super) recovery_tried_at: Option<Instant>,
     lease: Option<(u64, Instant)>,
     recovered: u8,
     udp_source: Option<(ProbeDomain, SocketAddr, Arc<str>, Instant)>,
-    episode: Option<u64>,
+    episodes: EpisodeFence,
     pub(in crate::group) replied: bool,
     pub(in crate::group) rtt: Option<Duration>,
     dial_rtt: Option<Duration>,
@@ -63,18 +65,17 @@ impl Member {
             if self.recovered < 2 {
                 return;
             }
+            self.episodes.fence_recovery(next_episode());
         }
         self.failures = 0;
         self.round = 0;
         self.until = None;
+        self.recovery_tried_at = None;
         self.recovered = 0;
     }
     fn failure(&mut self, episode: Option<u64>, now: Instant) -> bool {
-        if let Some(id) = episode {
-            if self.episode.is_some_and(|seen| seen >= id) {
-                return false;
-            }
-            self.episode = Some(id);
+        if episode.is_some_and(|id| !self.episodes.accept(id)) {
+            return false;
         }
         self.failures = self.failures.saturating_add(1);
         self.replied = false;
@@ -109,6 +110,7 @@ pub struct Score {
     pub(in crate::group) winner: Option<Uuid>,
     pub(in crate::group) epoch: u64,
     pub(in crate::group) owner: Option<Arc<ScoreAuthority>>,
+    pub(in crate::group) retired: bool,
     pub(in crate::group) published: Instant,
     sequence: u64,
     canary: Option<Canary>,
@@ -124,6 +126,7 @@ pub struct Score {
     evictions: u64,
     pub(in crate::group) starts: u64,
     pub(in crate::group) retries: u64,
+    pub(in crate::group) recovery_starts: u64,
     pub(in crate::group) counts: ScoreReasonCounters,
     pub(in crate::group) coverage: ScoreVerificationCounters,
     pub(in crate::group) dial_only: bool,
@@ -137,6 +140,7 @@ impl Score {
         Self {
             network,
             owner: None,
+            retired: false,
             published: Instant::now(),
             members: nodes
                 .into_iter()
@@ -159,6 +163,7 @@ impl Score {
             evictions: 0,
             starts: 0,
             retries: 0,
+            recovery_starts: 0,
             counts: Default::default(),
             coverage: Default::default(),
             dial_only: false,
@@ -363,6 +368,15 @@ impl Score {
         }
         Some((lease, canary))
     }
+
+    pub(in crate::group) fn release_canary(&mut self, canary_id: u64) {
+        if let Some(c) = &mut self.canary
+            && c.id == canary_id
+        {
+            c.flows = c.flows.saturating_sub(1);
+        }
+    }
+
     pub(in crate::group) fn release(&mut self, id: Uuid, token: u64) {
         if let Some(m) = self.members.get_mut(&id)
             && m.lease.is_some_and(|(v, _)| v == token)
@@ -403,6 +417,7 @@ impl Score {
             self.record_winner(to, reason, now);
         }
         self.challenger = None;
+        self.slow_trial = None;
         self.canary = None;
     }
     fn escape(&mut self, now: Instant) {
@@ -489,10 +504,21 @@ impl Score {
     pub(in crate::group) fn udp_recovery_due(&self, id: Uuid, now: Instant) -> bool {
         self.network == SelectionNetwork::Udp && self.members.get(&id).is_some_and(|m| m.due(now))
     }
+
+    pub(super) fn udp_recovery_pick_key(
+        &self,
+        id: Uuid,
+    ) -> (Option<Instant>, u32, Option<Instant>, Uuid) {
+        let m = &self.members[&id];
+        (m.recovery_tried_at, m.failures, m.until, id)
+    }
+
+    #[cfg(test)]
     pub(in crate::group) fn recovery_order(&self, id: Uuid) -> (u32, Option<Instant>) {
         let m = &self.members[&id];
         (m.failures, m.until)
     }
+
     pub(in crate::group) fn udp_sample(
         &mut self,
         id: Uuid,
@@ -585,8 +611,8 @@ impl Score {
             .copied();
         let incumbent = self.winner.filter(|id| self.members[id].closed());
         match (incumbent, best) {
-            (_, _) if self.slow_until.is_some_and(|end| now < end) => self.challenger = None,
             (None, Some((best, _))) => self.switch(Some(best), ScoreSwitchReason::Failover, now),
+            (_, _) if self.slow_until.is_some_and(|end| now < end) => self.challenger = None,
             (Some(winner), Some((best, rtt)))
                 if samples
                     .iter()
@@ -747,7 +773,7 @@ impl Score {
     pub(super) fn budget_counters(&self) -> ScoreBudgetCounters {
         ScoreBudgetCounters {
             business_starts: self.starts,
-            recovery_starts: self.retries,
+            recovery_starts: self.recovery_starts,
             ..Default::default()
         }
     }
@@ -883,6 +909,43 @@ mod telemetry_tests {
         s.dial_only = false;
         s.wave(&[(id, Duration::from_millis(17))], now, now);
         assert_eq!(metrics(&s, now).probe_rtt, Some(Duration::from_millis(17)));
+    }
+
+    #[test]
+    fn slow_cooldown_allows_a_vacant_winner_to_recover() {
+        let [a, b] = [1, 2].map(Uuid::from_u128);
+        let start = Instant::now();
+        for finish_trial in [false, true] {
+            let mut s = Score::new(SelectionNetwork::Tcp, [a, b]);
+            s.install([a, b].map(|node| Slot { node, via: None }).into(), start);
+            s.wave(
+                &[(a, Duration::ZERO), (b, Duration::from_millis(2))],
+                start,
+                start,
+            );
+            let slow = [Some(1024), None];
+            for _ in 0..2 {
+                s.transfer(a, slow, true, start);
+            }
+            assert_eq!(s.slow_trial, Some(b));
+            if finish_trial {
+                s.transfer(b, slow, true, start + Duration::from_secs(10));
+                assert_eq!(
+                    s.slow_until,
+                    Some(start + Duration::from_secs(10) + SLOW_HOLD)
+                );
+            }
+            for _ in 0..TRIP {
+                s.hard_failure(b, None, None, None, start + CANARY);
+            }
+            assert_eq!(s.winner, None);
+            assert_eq!(s.slow_trial, None);
+            let at = start + SLOW_HOLD;
+            s.wave(&[(a, Duration::from_millis(4))], at, at);
+            assert_eq!(s.winner, Some(a));
+            let event = s.last_switch_event.unwrap();
+            assert_eq!((event.reason, event.at), (ScoreSwitchReason::Failover, at));
+        }
     }
 
     #[test]

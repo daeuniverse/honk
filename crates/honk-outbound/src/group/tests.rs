@@ -694,7 +694,8 @@ fn urltest_retry_plan_deduplicates_shared_nested_leaves_before_cap() {
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
 
     let retry_ids: Vec<_> = manager
-        .urltest_retry_plan_for_target("retry", &context, None)
+        .urltest_retry_dial_plan("retry", &context, None)
+        .0
         .entries
         .into_iter()
         .map(|entry| entry.node.id)

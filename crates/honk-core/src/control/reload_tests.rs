@@ -5224,11 +5224,17 @@ fn publication_and_selection_agree_on_udp_capability() {
                     "duplicate slot for {} {domain:?}",
                     group.name
                 );
-                let plan = manager.selection_plan_for_target_with_health_fallback(
-                    &group.name,
-                    &ScoreSelectionContext::aggregate(SelectionNetwork::Udp, domain, IpVersion::V4),
-                    None,
-                );
+                let plan = manager
+                    .dial_plan_for_target(
+                        &group.name,
+                        &ScoreSelectionContext::aggregate(
+                            SelectionNetwork::Udp,
+                            domain,
+                            IpVersion::V4,
+                        ),
+                        None,
+                    )
+                    .0;
                 assert_eq!(published, expected[index], "{} {domain:?}", group.name);
                 assert_eq!(
                     published,

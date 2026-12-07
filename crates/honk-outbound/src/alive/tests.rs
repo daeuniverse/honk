@@ -4377,45 +4377,43 @@ mod p23a_dial_admission_and_semaphore_tests {
         // Bypass startup grace window by clearing registration timestamp.
         alive.node_registered_at.write().remove(&node_id);
 
-        let ep1 = crate::shared_error::next_episode();
-        for _ in 0..10 {
+        let next = crate::shared_error::next_episode;
+        let [stale, earlier, later] = std::array::from_fn(|_| next());
+        let fail = |id| {
             alive.apply_signal(HealthSignal::TrafficFailureEpisode(
                 node_id,
                 ProbeDomain::DnsUdp,
                 IpVersion::V4,
-                ep1,
-            ));
+                id,
+            ))
+        };
+        let success = || {
+            alive.apply_signal(HealthSignal::TrafficSuccess(
+                node_id,
+                ProbeDomain::DnsUdp,
+                IpVersion::V4,
+            ))
+        };
+        let state = || {
+            let states = alive.store.states.read();
+            let entry = &states[&node_id][alive_index(ProbeDomain::DnsUdp, IpVersion::V4)];
+            (entry.traffic_failures, entry.alive)
+        };
+        for _ in 0..10 {
+            fail(later);
         }
-        // DnsUdp threshold is 3: 10 fanout flows with the same episode count as 1 (< 3), still alive.
-        assert!(
-            alive
-                .store
-                .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4)
-        );
-        let count_after_ep1 = alive.store.states.read().get(&node_id).unwrap()
-            [alive_index(ProbeDomain::DnsUdp, IpVersion::V4)]
-        .traffic_failures;
-        assert_eq!(count_after_ep1, 1);
-
-        // Two more distinct episodes reach threshold 3 and mark dead.
-        let ep2 = crate::shared_error::next_episode();
-        let ep3 = crate::shared_error::next_episode();
-        alive.apply_signal(HealthSignal::TrafficFailureEpisode(
-            node_id,
-            ProbeDomain::DnsUdp,
-            IpVersion::V4,
-            ep2,
-        ));
-        alive.apply_signal(HealthSignal::TrafficFailureEpisode(
-            node_id,
-            ProbeDomain::DnsUdp,
-            IpVersion::V4,
-            ep3,
-        ));
-        assert!(
-            !alive
-                .store
-                .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4)
-        );
+        assert_eq!(state(), (1, true));
+        fail(earlier);
+        assert_eq!(state(), (2, true));
+        fail(next());
+        assert_eq!(state(), (3, false));
+        success();
+        fail(stale);
+        assert_eq!(state(), (0, true));
+        let pending = next();
+        fail(next());
+        success();
+        fail(pending);
+        assert_eq!(state(), (1, true));
     }
 }

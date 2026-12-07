@@ -1817,7 +1817,7 @@ mod tests {
                 cost.cold_available,
                 cost.refunded
             ),
-            (1, 0, 3, 0, 0, 0)
+            (1, 0, 0, 0, 0, 0)
         );
         assert_eq!(manager.score_state().root_business_starts(), 1);
     }

@@ -329,26 +329,33 @@ fn two_distinct_slow_flows_allow_one_trial_then_cool_a_slow_source() {
 }
 #[test]
 fn shared_proxy_episode_settles_ten_flows_but_dns_close_is_neutral() {
-    for protocol in ["hy2", "tuic", "juicity"] {
-        let mut s = Sim::new(2, SelectionNetwork::Tcp);
-        let a = s.pick().unwrap();
-        s.at(0, move |s| {
-            let episode = crate::FaultOrigin::shared_node_failure().to_score_outcome();
-            let flows: Vec<_> = (0..10).map(|_| s.flow(a)).collect();
-            for flow in flows {
-                flow.finish(episode, true, false, s.now);
-            }
-            assert_eq!(s.shard().members[&a].failures, 1, "{protocol}");
-            for _ in ["DoQ", "DoH3"] {
-                s.flow(a)
-                    .finish(ScoreOutcome::RouteFailure, true, false, s.now);
-            }
-            assert_eq!(s.shard().members[&a].failures, 1);
-            s.fault(a);
-            assert_eq!(s.shard().members[&a].failures, 2);
-        });
-        s.run();
+    let mut s = Sim::new(2, SelectionNetwork::Tcp);
+    let a = s.pick().unwrap();
+    let episode = || crate::FaultOrigin::shared_node_failure().to_score_outcome();
+    let [stale, earlier, later] = std::array::from_fn(|_| episode());
+    let flows: Vec<_> = (0..10).map(|_| s.flow(a)).collect();
+    for flow in flows {
+        flow.finish(later, true, false, s.now);
     }
+    assert_eq!(s.shard().members[&a].failures, 1);
+    s.flow(a)
+        .finish(ScoreOutcome::RouteFailure, true, false, s.now);
+    assert_eq!(s.shard().members[&a].failures, 1);
+    s.flow(a).finish(earlier, true, false, s.now);
+    assert_eq!(s.shard().members[&a].failures, 2);
+    s.fault(a);
+    s.now += Duration::from_secs(300);
+    for failures in [3, 0] {
+        s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+        assert_eq!(s.shard().members[&a].failures, failures);
+    }
+    assert_eq!(s.shard().budget_counters().recovery_starts, 2);
+    s.flow(a).finish(stale, true, false, s.now);
+    assert_eq!(s.shard().members[&a].failures, 0);
+    let pending = episode();
+    s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+    s.flow(a).finish(pending, true, false, s.now);
+    assert_eq!(s.shard().members[&a].failures, 1);
 }
 #[test]
 fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
@@ -553,6 +560,68 @@ fn udp_recovery_uses_one_real_result_per_wave() {
 }
 
 #[test]
+fn udp_recovery_rotates_past_missing_samples() {
+    let mut s = Sim::new(2, SelectionNetwork::Udp);
+    let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+    s.trip(a);
+    let penalty = s.shard().recovery_order(a);
+    s.now += Duration::from_secs(1);
+    s.trip(b);
+    s.now += Duration::from_secs(300);
+    for (turn, expected) in [a, b, a, b, a].into_iter().enumerate() {
+        s.sweep(false, |s, w| {
+            assert_eq!(
+                [a, b].map(|id| w.recovering(id)),
+                [expected == a, expected == b]
+            );
+            if expected == b {
+                s.measured(
+                    w,
+                    b,
+                    ProbeDomain::DnsUdp,
+                    "192.0.2.1:53".parse().unwrap(),
+                    Some(2),
+                );
+            }
+        });
+        assert_eq!(s.pick(), (turn >= 3).then_some(b));
+        assert_eq!(s.shard().recovery_order(a), penalty);
+    }
+}
+
+#[test]
+fn tripped_udp_pool_admits_only_the_explicit_final() {
+    let nodes = vec![node("a"), node("b")];
+    let mut g = group("g", &nodes);
+    g.final_outbound = Some("direct".into());
+    let mut s = Sim::with_graph(nodes, &[g], SelectionNetwork::Udp, Arc::default());
+    let ids = [s.nodes[0].id, s.nodes[1].id];
+    for id in ids {
+        s.trip(id);
+    }
+    s.now += Duration::from_secs(300);
+    assert_eq!(s.pick(), None);
+    for id in ids {
+        assert!(s.shard().udp_recovery_due(id, s.now));
+        assert!(
+            s.manager
+                .score_route_for_group("g", id, s.ctx.clone())
+                .unwrap()
+                .admit(s.now)
+                .is_err()
+        );
+    }
+    let plan = s.manager.selection_plan_for_target("g", &s.ctx);
+    let [entry] = &plan.entries[..] else {
+        panic!("expected only the configured final")
+    };
+    assert_eq!(entry.node.id, honk_config::config::DIRECT_NODE_ID);
+    assert_eq!(entry.selection_chain, ["g", "direct"]);
+    entry.feedback.as_ref().unwrap().admit(s.now).unwrap();
+    assert_eq!(s.shard().budget_counters().recovery_starts, 0);
+}
+
+#[test]
 fn earlier_broken_peer_must_not_starve_healthy_peer() {
     let nodes = vec![node("a"), node("b")];
     let (a, b) = (nodes[0].id, nodes[1].id);
@@ -655,6 +724,127 @@ fn sixth_admission_keeps_inflight_canaries_armed() {
         });
         s.run();
     }
+}
+
+#[test]
+fn pre_setup_refusal_rolls_back_the_first_canary() {
+    let s = Sim::new(2, SelectionNetwork::Tcp);
+    let (a, b) = (s.nodes[0].id, s.nodes[1].id);
+    assert!(s.shard().pressure(a, s.now));
+    s.wave(b, 1, 20);
+    assert_eq!(s.pick(), Some(b));
+    s.flow(b).finish(
+        ScoreOutcome::Io(io::ErrorKind::ConnectionRefused),
+        false,
+        false,
+        s.now,
+    );
+    assert_eq!(s.pick(), Some(a));
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .canary_rollbacks,
+        1
+    );
+}
+
+#[test]
+fn nested_rejections_preserve_the_parent_canary() {
+    let nodes = vec![node("a"), node("b")];
+    let (a, b) = (nodes[0].id, nodes[1].id);
+    let groups = [
+        group_with_children("g", &nodes[..1], &["child"]),
+        group("child", &nodes[1..]),
+    ];
+    let s = Sim::with_graph(nodes, &groups, SelectionNetwork::Tcp, Arc::default());
+    assert!(s.shard().pressure(a, s.now));
+    s.wave(b, 1, 20);
+    let select = || {
+        let entry = s
+            .manager
+            .selection_plan_for_target("g", &s.ctx)
+            .entries
+            .pop()
+            .unwrap();
+        assert_eq!(entry.selection_chain, ["g", "child", "b"]);
+        entry.feedback.unwrap()
+    };
+    let routes: [_; 5] = std::array::from_fn(|_| select());
+    s.manager
+        .shard("child", s.ctx.network)
+        .unwrap()
+        .lock()
+        .install(Vec::new(), s.now);
+    for route in routes {
+        assert!(matches!(
+            route.admit(s.now),
+            Err(crate::proxy::PacketRejection::Cancelled)
+        ));
+        assert!(route.origin().is_err());
+    }
+    assert_eq!(s.manager.score_state().root_business_starts(), 0);
+    let route = select();
+    let flow = route.admit(s.now).unwrap();
+    assert!(route.admit(s.now).is_err());
+    flow.finish(ScoreOutcome::NodeFailure, false, false, s.now);
+    assert_eq!(s.shard().winner, Some(a));
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .canary_rollbacks,
+        1
+    );
+}
+
+#[test]
+fn reload_window_settles_only_retained_incarnations() {
+    let nodes = [node("kept"), node("changed"), node("removed")];
+    let groups = [
+        group("g", &nodes),
+        group("gone", &nodes),
+        group("selector", &nodes),
+    ];
+    let old = GroupManager::new(&groups, &nodes);
+    let now = Instant::now();
+    let ctx = context("reload", IpVersion::V4);
+    let cases = [("g", 0), ("g", 1), ("g", 2), ("gone", 0), ("selector", 0)];
+    let flows = cases.map(|(g, i)| {
+        old.score_route_for_group(g, nodes[i].id, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+    });
+    let mut next_nodes = nodes[..2].to_vec();
+    next_nodes[1].port = 8443;
+    let mut selector = groups[2].clone();
+    selector.policy = GroupPolicy::Selector;
+    let new = GroupManager::with_alive_set_and_score_state(
+        &[group("g", &next_nodes), selector],
+        &next_nodes,
+        None,
+        old.score_state(),
+    );
+    let mut current = old.score_state.current.lock();
+    *current = Some(new.stage_score_membership(current.as_ref()));
+    for manager in [&old, &new] {
+        let route = manager
+            .score_route_for_group("g", nodes[0].id, ctx.clone())
+            .unwrap();
+        assert!(!route.is_current());
+        assert!(route.admit(now).is_err());
+    }
+    for flow in flows {
+        flow.finish(ScoreOutcome::NodeFailure, false, false, now);
+    }
+    let failures = cases.map(|(g, i)| {
+        old.shard(g, ctx.network)
+            .unwrap()
+            .lock()
+            .members
+            .get(&nodes[i].id)
+            .map(|m| m.failures)
+    });
+    assert_eq!(failures, [Some(1), Some(0), None, Some(0), Some(0)]);
 }
 
 #[test]

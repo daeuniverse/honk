@@ -13,12 +13,18 @@ struct Path {
     original: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct Admission {
+    claimed: AtomicBool,
+    complete: AtomicBool,
+}
+
 /// A selected route captures actual subgroup edges; a retry shares only the original business identity.
 #[derive(Clone)]
 pub struct ScoreRoute {
     path: Arc<Path>,
     context: ScoreSelectionContext,
-    admitted: Arc<AtomicBool>,
+    admission: Arc<Admission>,
 }
 impl std::fmt::Debug for ScoreRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,7 +63,7 @@ impl GroupManager {
                     .clone(),
             }),
             context: context.clone(),
-            admitted: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
         })
     }
     pub fn score_route_for_node(
@@ -95,7 +101,8 @@ impl ScoreRoute {
         self.path.scopes.iter().map(|s| &s.attribution)
     }
     pub fn origin(&self) -> Result<Self, PacketRejection> {
-        self.admitted
+        self.admission
+            .complete
             .load(Ordering::Acquire)
             .then(|| self.clone())
             .ok_or(PacketRejection::Cancelled)
@@ -108,15 +115,14 @@ impl ScoreRoute {
         Ok(Self {
             path: self.path.clone(),
             context,
-            admitted: Arc::new(AtomicBool::new(false)),
+            admission: Arc::default(),
         })
     }
     pub fn admit(&self, now: Instant) -> Result<ScoreFlow, PacketRejection> {
-        let mut flow = ScoreFlow {
-            route: self.clone(),
-            started: now,
-            scopes: Vec::with_capacity(self.path.scopes.len()),
-        };
+        if self.admission.claimed.swap(true, Ordering::AcqRel) {
+            return Err(PacketRejection::Cancelled);
+        }
+        let mut reservations = CanaryReservations(Vec::with_capacity(self.path.scopes.len()));
         for scope in &self.path.scopes {
             let shard = &scope.shards[self.context.network.slot()];
             let mut s = shard.lock();
@@ -125,7 +131,7 @@ impl ScoreRoute {
                 return Err(PacketRejection::Cancelled);
             }
             let (lease, canary) = s.admit(node, now).ok_or(PacketRejection::Cancelled)?;
-            flow.scopes.push(Admitted {
+            reservations.0.push(Admitted {
                 shard: shard.clone(),
                 node,
                 incarnation: s.members[&node].incarnation,
@@ -137,23 +143,47 @@ impl ScoreRoute {
                 canary,
             });
         }
-        if self.admitted.swap(true, Ordering::AcqRel) {
-            return Err(PacketRejection::Cancelled);
-        }
+        let flow = ScoreFlow {
+            route: self.clone(),
+            started: now,
+            scopes: reservations.disarm(),
+        };
         let first = !self.path.original.swap(true, Ordering::AcqRel);
         if first {
             self.path.registry.starts.fetch_add(1, Ordering::Relaxed);
         }
-        flow.each(|s, _, _| {
+        flow.each(|s, _, scope| {
+            s.recovery_starts += u64::from(scope.lease.is_some());
             if first {
                 s.starts += 1;
             } else {
                 s.retries += 1;
             }
         });
+        self.admission.complete.store(true, Ordering::Release);
         Ok(flow)
     }
 }
+
+// Borrow the eventual flow's slots for rollback; admission takes one shard lock at a time.
+struct CanaryReservations(Vec<Admitted>);
+
+impl CanaryReservations {
+    fn disarm(mut self) -> Vec<Admitted> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for CanaryReservations {
+    fn drop(&mut self) {
+        for scope in &self.0 {
+            if let Some(id) = scope.canary {
+                scope.shard.lock().release_canary(id);
+            }
+        }
+    }
+}
+
 struct HalfOpenLease {
     shard: Arc<Mutex<Score>>,
     node: Uuid,
@@ -182,9 +212,7 @@ impl ScoreFlow {
     fn each(&self, mut f: impl FnMut(&mut Score, Uuid, &Admitted)) {
         for scope in &self.scopes {
             let mut s = scope.shard.lock();
-            if s.owner
-                .as_ref()
-                .is_some_and(|a| a.0.load(Ordering::Acquire))
+            if !s.retired
                 && s.members
                     .get(&scope.node)
                     .is_some_and(|m| m.incarnation == scope.incarnation)
@@ -222,18 +250,9 @@ impl ScoreFlow {
                     scope.canary,
                     now,
                 ),
-                ScoreOutcome::Timeout | ScoreOutcome::Io(_) | ScoreOutcome::Other if !setup => s
-                    .hard_failure(
-                        id,
-                        None,
-                        lease,
-                        if outcome == ScoreOutcome::Timeout {
-                            scope.canary
-                        } else {
-                            None
-                        },
-                        now,
-                    ),
+                ScoreOutcome::Timeout | ScoreOutcome::Io(_) | ScoreOutcome::Other if !setup => {
+                    s.hard_failure(id, None, lease, scope.canary, now);
+                }
                 ScoreOutcome::TargetFailure
                 | ScoreOutcome::Timeout
                 | ScoreOutcome::Io(_)

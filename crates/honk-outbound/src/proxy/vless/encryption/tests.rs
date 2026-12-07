@@ -503,26 +503,53 @@ async fn auth_failures_keep_typed_node_failure_across_handshake_and_record_layer
     let err = client.read(&mut out).await.unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(crate::proxy::io_node_failure(&err));
+}
 
-    // 4. Bad frame header is NOT mislabeled as peer authentication NodeFailure.
-    let (client_io, mut server_io) = tokio::io::duplex(4096);
-    let mut client = EncryptedStream::new(
-        Box::new(client_io),
-        key.clone(),
-        true,
-        StreamAead::new(b"client", &key, true).unwrap(),
-        Some(StreamAead::new(b"server", &key, true).unwrap()),
-        None,
-        None,
-        None,
-        PeerInit::Ready,
-        None,
-        false,
-    );
-    server_io.write_all(&[0, 0, 0, 0, 1]).await.unwrap();
-    let err = client.read(&mut out).await.unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(!crate::proxy::io_node_failure(&err));
+#[tokio::test]
+async fn invalid_peer_lengths_are_node_faults_but_truncation_is_ambiguous() {
+    use crate::{AmbiguousKind, FaultOrigin, FaultPhase};
+
+    for (wire, kind) in [
+        (&[0, 0, 0, 0, 1][..], io::ErrorKind::InvalidData),
+        (&[23, 3, 3, 0, 0][..], io::ErrorKind::InvalidData),
+        (&[23, 3][..], io::ErrorKind::UnexpectedEof),
+    ] {
+        let (io, mut peer) = tokio::io::duplex(32);
+        peer.write_all(wire).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let error = ready_stream(io, None).read_u8().await.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let phase = FaultPhase::PostSetupNoReply;
+        let origin = FaultOrigin::from_error(&error.into(), phase);
+        assert_eq!(
+            origin,
+            if kind == io::ErrorKind::InvalidData {
+                FaultOrigin::NodeFault { episode: None }
+            } else {
+                FaultOrigin::Ambiguous {
+                    phase,
+                    kind: AmbiguousKind::Io(kind),
+                }
+            }
+        );
+    }
+
+    let aead = || StreamAead::new(b"padding", &[7; 32], true).unwrap();
+    for padding in [0, TAG_LEN - 1, TAG_LEN] {
+        let mut wire = Vec::new();
+        aead()
+            .seal(&encode_length(padding), b"", &mut wire)
+            .unwrap();
+        let result = aead().read_peer_padding_len(&mut wire.as_slice()).await;
+        if padding == TAG_LEN {
+            assert_eq!(result.unwrap(), padding);
+        } else {
+            assert_eq!(
+                FaultOrigin::from_error(&result.unwrap_err(), FaultPhase::PreSetup),
+                FaultOrigin::NodeFault { episode: None }
+            );
+        }
+    }
 }
 
 #[tokio::test]

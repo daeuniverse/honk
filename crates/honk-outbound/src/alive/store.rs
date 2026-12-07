@@ -4,6 +4,7 @@ use super::collection::DialerCollection;
 use super::{
     ALIVE_STATES_PER_NODE, IpVersion, ProbeDomain, alive_index, observations, route_health,
 };
+use crate::shared_error::{EpisodeFence, next_episode};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -72,8 +73,7 @@ pub(super) struct PerProtocolState {
     pub(super) traffic_failures: u32,
     /// Confirmed TCP traffic down edge from the routed outcome owner; zero otherwise.
     pub(super) route_down_at: u64,
-    /// Highest shared traffic-failure episode already applied to this slot.
-    pub(super) last_traffic_failure_episode: u64,
+    pub(super) traffic_episodes: EpisodeFence,
     pub(super) cooldown_until: Instant,
     /// Deep backoff flag: probes continue on `max_cooldown` cadence until revival.
     pub(super) stopped: bool,
@@ -81,6 +81,9 @@ pub(super) struct PerProtocolState {
 
 impl PerProtocolState {
     pub(super) fn reset_on_success(&mut self) {
+        if !self.alive {
+            self.traffic_episodes.fence_recovery(next_episode());
+        }
         self.alive = true;
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
@@ -105,7 +108,7 @@ impl PerProtocolState {
             consecutive_successes: 0,
             traffic_failures: 0,
             route_down_at: 0,
-            last_traffic_failure_episode: 0,
+            traffic_episodes: EpisodeFence::default(),
             cooldown_until: Instant::now(),
             stopped: false,
         }

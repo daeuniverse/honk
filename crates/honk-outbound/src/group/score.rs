@@ -176,8 +176,24 @@ impl GroupManager {
     }
     pub fn publish_score_membership(&self) {
         let mut current = self.score_state.current.lock();
-        if let Some(old) = current.as_ref() {
-            old.owner.0.store(false, Ordering::Release);
+        *current = Some(self.stage_score_membership(current.as_ref()));
+        self.score_authority.0.store(true, Ordering::Release);
+        drop(current);
+        self.publish_probe_pools();
+    }
+
+    fn stage_score_membership(&self, current: Option<&Published>) -> Published {
+        self.score_authority.0.store(false, Ordering::Release);
+        if let Some(old) = current {
+            for (name, (shards, _)) in &old.groups {
+                if self.groups.get(name).is_none_or(|g| g.score.is_none()) {
+                    for shard in shards {
+                        let mut s = shard.lock();
+                        s.owner = None;
+                        s.retired = true;
+                    }
+                }
+            }
         }
         let now = Instant::now();
         let mut groups = HashMap::new();
@@ -206,32 +222,33 @@ impl GroupManager {
                 }
             }
             let unchanged = |id: &Uuid| {
-                current.as_ref().is_some_and(|old| {
+                current.is_some_and(|old| {
                     old.nodes
                         .get(id)
                         .zip(self.nodes.get(id))
                         .is_some_and(|(a, b)| a.semantic_eq(b))
                 })
             };
-            let same_routes = current
-                .as_ref()
-                .and_then(|old| old.groups.get(name))
-                .is_some_and(|(_, old)| {
-                    old == &shape
-                        && shape.iter().all(|path| {
-                            path.exit.as_ref().is_none_or(|exit| {
-                                unchanged(exit)
-                                    && self.nodes[exit]
-                                        .resolved_chain_hops()
-                                        .is_none_or(|hops| hops.iter().all(unchanged))
+            let same_routes =
+                current
+                    .and_then(|old| old.groups.get(name))
+                    .is_some_and(|(_, old)| {
+                        old == &shape
+                            && shape.iter().all(|path| {
+                                path.exit.as_ref().is_none_or(|exit| {
+                                    unchanged(exit)
+                                        && self.nodes[exit]
+                                            .resolved_chain_hops()
+                                            .is_none_or(|hops| hops.iter().all(unchanged))
+                                })
                             })
-                        })
-                });
+                    });
             for shard in shards {
                 let mut s = shard.lock();
                 s.reset_epoch();
                 s.published = now;
                 s.owner = Some(self.score_authority.clone());
+                s.retired = false;
                 s.dial_only = g.group.idle_timeout == Some(0);
                 s.reload(
                     leaves.iter().map(|n| {
@@ -248,15 +265,17 @@ impl GroupManager {
             }
             groups.insert(name.clone(), (shards.clone(), shape));
         }
-        *current = Some(Published {
+        // All old scopes now have their final incarnation or retirement verdict before cutover.
+        if let Some(old) = current {
+            old.owner.0.store(false, Ordering::Release);
+        }
+        Published {
             owner: self.score_authority.clone(),
             groups,
             nodes: self.nodes.clone(),
-        });
-        self.score_authority.0.store(true, Ordering::Release);
-        drop(current);
-        self.publish_probe_pools();
+        }
     }
+
     pub fn score_reason_snapshot(&self) -> Vec<ScoreReasonGroupSnapshot> {
         let mut rows: Vec<_> = self
             .groups

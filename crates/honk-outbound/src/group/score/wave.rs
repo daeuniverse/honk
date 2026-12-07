@@ -167,8 +167,9 @@ impl Schedule {
                         .iter()
                         .copied()
                         .filter(|id| s.udp_recovery_due(*id, now))
-                        .min_by_key(|id| s.recovery_order(*id))
+                        .min_by_key(|id| s.udp_recovery_pick_key(*id))
                 {
+                    s.members.get_mut(&id).unwrap().recovery_tried_at = Some(now);
                     w.recovery.insert(id);
                     extra.push(id);
                 }

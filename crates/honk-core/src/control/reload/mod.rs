@@ -107,7 +107,7 @@ fn own_score_plan(
     }
 }
 
-pub(super) fn resolve_urltest_retry_plan_for_target(
+pub(super) fn resolve_urltest_retry_dial_plan(
     group_manager: &GroupManager,
     outbound_name: &str,
     context: &honk_outbound::group::ScoreSelectionContext,
