@@ -27,7 +27,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | GET | `/api/v1/version` | 回傳原生契約身分、引擎建置版本、建置提交與目標平台；`built_at` 一律為 `null`。 |
 | GET | `/api/v1/capabilities` | 回傳已實作的資源與請求上限。 |
 | GET | `/api/v1/runtime?detail=summary\|full` | 回傳引擎階段、已接受的 generation，以及帶獨立時間戳記的使用者態流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal，可選的 `mac` 是來源 MAC 位址。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 確認精確的傳輸 owner 已關閉。批次關閉要帶過濾器，或明確指定 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出使用中與保留的終態使用者態決策。詳情會帶追蹤，證據按來源記錄。 |
 | GET | `/api/v1/nodes` | 回傳穩定的節點 ID、目前的直接成員或來源，以及符合資格要求的測量。 |
@@ -85,7 +85,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 `GET /connections?detail=full` 回傳以下結構：
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":null,"dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
 `total_tcp` 與 `total_udp` 是套用上限之前的匹配數。`src`、`dst`、`domain` 只在 `detail=full` 時出現。位元組計數以十進位字串表示。
@@ -93,6 +93,8 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 過濾發生在總量統計與合計上限檢查之前，總量包含所有匹配的可見記錄。記錄依註冊的觀測時間由新到舊排列；時間相同時，依 ID 字典序由低到高排列。
 
 IPv4 對映的 IPv6 來源依 IPv4 位址比較。
+
+`src_mac` 在兩種 `detail` 下都會出現，值是用戶端 MAC 位址的小寫冒號格式；未取得時為 null。該值取自該流第一個乙太網路訊框的來源位址：LAN 用戶端的位址，或路由器本機送出流量時其介面的位址。非乙太網路介面，以及沒有 eBPF handoff 的流（例如 LAN 上走 `must` 群組的 UDP/53）為 null。`mac` 過濾器接受路由條件 [`mac(...)`](routing.md#條件函式) 支援的寫法，不區分大小寫，只匹配 `src_mac` 相同的記錄；與 `src` 同時使用時兩者都要匹配。
 
 連線中的 `outbound` 是選路當時的群組或動作，既不是目前的葉節點，也不是依現狀重建的選擇。開啟記錄後，`flow_id`、擷取的 root-first 群組與葉 ID、首次觀測的 UTC 時間、網域名稱來源與使用者態 rule ID 都會關聯到保留的證據。缺少證據或證據已被淘汰時保持 unknown。
 
@@ -1347,7 +1349,7 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 同一個 owner 還在連線追蹤記錄中時，並行或重複的關閉會共用同一個真實完成訊號，也就是 `Pending`，並繼承成功或 `Failed` 的結果。處於 `Closing` 或 `Failed` 狀態的 owner 不會被回報成 `Gone` 或 404。ID 不存在，或擷取的 owner 已被別的 incarnation 替換時，仍然回傳 `Gone` 或 404；不可關閉的非使用者態 owner 回傳 409；無法確認退役回傳 503。
 
-批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all` 與不帶連接埠的 `src`。既沒限制網路也沒限制來源時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
+批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all`、不帶連接埠的 `src` 與來源 MAC 位址 `mac`。網路、來源 IP 與 MAC 都沒限制時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
 
 成功時回傳實際的 `closed/skipped`。關閉選定集合之後新出現的連線不受影響。批次關閉中只要有一項退役無法確認，就等所有選定的連線處理完，再回傳 503，`error.details` 帶上 `closed/skipped` 計數；這些連線不會復原。
 

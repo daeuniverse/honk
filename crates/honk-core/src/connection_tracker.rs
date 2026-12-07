@@ -135,13 +135,25 @@ impl CloseRequest {
     }
 }
 
-pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConnectionFilter<'a> {
+    pub network: Option<&'a str>,
+    pub source: Option<IpAddr>,
+    pub mac: Option<[u8; 6]>,
+}
+
+impl ConnectionFilter<'_> {
+    pub(crate) fn matches(&self, entry: &ConnectionEntry) -> bool {
+        self.network.is_none_or(|network| entry.network == network)
+            && self.source.is_none_or(|source| {
+                let source = source.to_canonical();
+                entry
+                    .source
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .is_some_and(|addr| addr.ip().to_canonical() == source)
+            })
+            && self.mac.is_none_or(|mac| entry.src_mac == Some(mac))
     }
 }
 
@@ -203,6 +215,8 @@ pub struct ConnectionSnapshot {
 pub struct ConnectionEntry {
     pub id: String,
     pub source: String,
+    /// Source MAC of the flow's first Ethernet frame; None when none was captured.
+    pub src_mac: Option<[u8; 6]>,
     pub destination: String,
     pub proxy: String,
     #[cfg(feature = "native-api")]
@@ -355,23 +369,13 @@ impl ConnectionTracker {
 
     pub(crate) fn snapshot_close(
         &self,
-        network: Option<&str>,
-        source: Option<IpAddr>,
+        filter: &ConnectionFilter<'_>,
         maximum: usize,
     ) -> Result<Vec<SelectedConnection>, ()> {
-        let source = source.map(normalize_ip);
         let mut selected = Vec::new();
         for tracked in &self.entries {
             let entry = &tracked.entry;
-            if network.is_some_and(|network| entry.network != network)
-                || source.is_some_and(|source| {
-                    entry
-                        .source
-                        .parse::<SocketAddr>()
-                        .ok()
-                        .is_none_or(|addr| normalize_ip(addr.ip()) != source)
-                })
-            {
+            if !filter.matches(entry) {
                 continue;
             }
             if selected.len() == maximum {
@@ -388,14 +392,13 @@ impl ConnectionTracker {
     /// Closes every connection `snapshot_close` selects and tallies the outcomes.
     pub(crate) async fn close_matching(
         &self,
-        network: Option<&str>,
-        source: Option<IpAddr>,
+        filter: &ConnectionFilter<'_>,
         maximum: usize,
     ) -> Result<CloseSummary, ()> {
         use futures::StreamExt;
         // All claims precede the first wait; caller cancellation cannot abandon a suffix.
         let mut pending: futures::stream::FuturesUnordered<_> = self
-            .snapshot_close(network, source, maximum)?
+            .snapshot_close(filter, maximum)?
             .into_iter()
             .map(|selected| self.start_close(selected).wait())
             .collect();
@@ -571,6 +574,7 @@ mod tests {
             ConnectionEntry {
                 id: id.into(),
                 source: "127.0.0.1:1".into(),
+                src_mac: None,
                 destination: "127.0.0.1:2".into(),
                 proxy: "direct".into(),
                 routed_outbound: Some("direct".into()),

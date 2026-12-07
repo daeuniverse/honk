@@ -30,7 +30,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/runtime/outbounds` | Full-width per-kind outbound counters from the shared statistics lifetime. |
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
 | GET | `/api/v1/runtime/traffic/history`, `/api/v1/runtime/memory/history` | Bounded samples; optional `window_seconds` and `max_points`, each 1–600 and default 600. |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port, `mac` an optional source MAC address. |
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source node from `{name,link}`; 201 only after activation. |
@@ -84,7 +84,7 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 `GET /connections?detail=full` returns this shape:
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":null,"dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
 `total_tcp` and `total_udp` count matching rows before the limit. `src`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
@@ -92,6 +92,8 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 Filters apply before totals and the combined limit, so totals include every matching visible row. Rows appear newest registered first, with lexical ID order breaking ties.
 
 IPv4-mapped IPv6 sources compare as IPv4.
+
+`src_mac` appears with either detail: the client's MAC address in lower-case colon form, or null when none was captured. It is the source address of the flow's first Ethernet frame: a LAN client's address, or the router's own interface address for traffic the router sends. Non-Ethernet interfaces and flows without an eBPF handoff, such as LAN UDP/53 routed to a `must` group, report null. The `mac` filter accepts the forms of the routing [`mac(...)`](routing.md#condition-functions) condition in any case and matches only rows whose `src_mac` is equal; with `src` both must match.
 
 `outbound` reports the group or action chosen at routing time. It is not the current leaf, and honk does not rebuild it from later state. With recording enabled, `flow_id`, the captured root-first group and leaf IDs, the first-observation UTC time and the domain provenance point to retained evidence. Missing or evicted evidence remains unknown.
 
@@ -1452,7 +1454,7 @@ A closing or failed close is not reported as a fabricated gone state or 404. Abs
 
 Unconfirmed retirement returns 503. Closing one shared XUDP view does not kill its carrier or siblings.
 
-Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, and `all=true|false`. Without a narrowing type or source filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
+Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, optional source MAC `mac`, and `all=true|false`. Without a narrowing type, source or MAC filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
 
 Success returns `{closed,skipped}`. Vanished rows do not count as closed, and non-closable rows are skipped. A retirement failure returns 503 after every selected close has finished, with the `{closed,skipped}` counts in `error.details`.
 

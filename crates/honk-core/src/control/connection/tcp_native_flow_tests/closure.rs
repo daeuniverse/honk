@@ -78,16 +78,12 @@ async fn tcp_close_claims_share_guard_retirement() -> anyhow::Result<()> {
         let tracker = &fixture.handle.connection_tracker;
         let connection = tracker.snapshot().pop().unwrap();
         let backend = fixture.handle.ebpf.write().await;
-        let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
-        let disappeared = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let tcp = crate::connection_tracker::ConnectionFilter {
+            network: Some("tcp"),
+            ..Default::default()
+        };
+        let selected = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
+        let disappeared = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
         let completion = tracker.start_close(selected);
         let mut duplicate = Box::pin(tracker.close_id(&connection.id));
         assert!(futures::poll!(&mut duplicate).is_pending());
@@ -125,6 +121,7 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
             tracker.register(crate::connection_tracker::ConnectionEntry {
                 id: format!("observed-{index}"),
                 source: format!("[::ffff:127.0.0.1]:{}", index + 1),
+                src_mac: None,
                 destination: "192.0.2.1:443".into(),
                 proxy: "direct".into(),
                 routed_outbound: None,
@@ -203,20 +200,14 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
                 .iter()
                 .any(|step| step["data"]["milestone"] == "terminal")
         );
-        let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
-            .unwrap()
-            .pop()
-            .unwrap();
+        let tcp = crate::connection_tracker::ConnectionFilter {
+            network: Some("tcp"),
+            ..Default::default()
+        };
+        let selected = tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap();
         let completion = tracker.start_close(selected);
         let mut duplicate = Box::pin(
-            tracker.close_selected(
-                tracker
-                    .snapshot_close(Some("tcp"), None, 1000)
-                    .unwrap()
-                    .pop()
-                    .unwrap(),
-            ),
+            tracker.close_selected(tracker.snapshot_close(&tcp, 1000).unwrap().pop().unwrap()),
         );
         assert!(futures::poll!(&mut duplicate).is_pending());
         fixture.task.abort();
@@ -235,6 +226,87 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
         assert_eq!(terminals[0]["data"]["reason"], "cancelled");
         fixture.finish_removals().await?;
         fixture.server.shutdown().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn native_tcp_handoff_mac_propagates_and_bulk_closes() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for handoff_mac in [
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            Some([0; 6]),
+            None,
+        ] {
+            let mut fixture = Fixture::with_handoff_mac("direct", "ip", false, handoff_mac).await?;
+            let (mut upstream, _) = fixture.listener.accept().await?;
+            fixture.client.write_all(b"mac").await?;
+            let mut bytes = [0; 3];
+            upstream.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"mac");
+            let base = format!("{}/connections", fixture.api);
+            let expected = handoff_mac
+                .filter(|mac| *mac != [0; 6])
+                .map(|_| serde_json::json!("aa:bb:cc:dd:ee:ff"))
+                .unwrap_or(Value::Null);
+            let full: Value = fixture
+                .http
+                .get(format!("{base}?detail=full"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(full["total_tcp"], 1);
+            assert_eq!(full["tcp"][0]["src_mac"], expected);
+            if expected.is_string() {
+                let filtered: Value = fixture
+                    .http
+                    .get(format!("{base}?mac=AA-BB-CC-DD-EE-FF"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert_eq!(filtered["total_tcp"], 1);
+                assert_eq!(filtered["tcp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+                let closed: Value = fixture
+                    .http
+                    .delete(format!("{base}?mac=aabb.ccdd.eeff"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert_eq!(closed, serde_json::json!({"closed": 1, "skipped": 0}));
+            } else {
+                let zero: Value = fixture
+                    .http
+                    .get(format!("{base}?mac=00:00:00:00:00:00"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert_eq!(zero["total_tcp"], 0);
+                let closed: Value = fixture
+                    .http
+                    .delete(format!("{base}?type=tcp"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                assert_eq!(closed, serde_json::json!({"closed": 1, "skipped": 0}));
+            }
+            assert_eq!(fixture.client.read(&mut bytes).await?, 0);
+            assert_eq!(upstream.read(&mut bytes).await?, 0);
+            (&mut fixture.task).await??;
+            assert!(fixture.handle.connection_tracker.snapshot().is_empty());
+            fixture.finish_removals().await?;
+            fixture.server.shutdown().await;
+        }
         Ok::<_, anyhow::Error>(())
     })
     .await?

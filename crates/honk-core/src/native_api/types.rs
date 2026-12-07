@@ -355,6 +355,7 @@ pub(super) struct Connection {
     pub(super) state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) src: Option<String>,
+    pub(super) src_mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dst: Option<String>,
     // Outer None omits summary data; Some(None) retains full-detail unknowns.

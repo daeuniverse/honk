@@ -6,15 +6,42 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use super::{
     NativeState, error, invalid_query, parse_query,
     types::{ApiError, ErrorCode, RequestId},
 };
-use crate::connection_tracker::{CloseOutcome, CloseSummary};
+use crate::connection_tracker::{CloseOutcome, CloseSummary, ConnectionFilter};
 
 pub(super) const MAX_BULK_CLOSE: usize = 1000;
+
+pub(super) fn parse_filter(
+    query: &HashMap<String, String>,
+    id: &RequestId,
+) -> Result<ConnectionFilter<'static>, ApiError> {
+    let network = match query.get("type").map(String::as_str).unwrap_or("all") {
+        "all" => None,
+        "tcp" => Some("tcp"),
+        "udp" => Some("udp"),
+        _ => return Err(invalid_query(id)),
+    };
+    let source = query
+        .get("src")
+        .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
+        .transpose()
+        .map_err(|_| invalid_query(id))?;
+    let mac = query
+        .get("mac")
+        .map(|value| crate::routing::normalize_mac_bytes(value).ok_or_else(|| invalid_query(id)))
+        .transpose()?;
+    Ok(ConnectionFilter {
+        network,
+        source,
+        mac,
+    })
+}
 
 async fn admit(request: Request, id: &RequestId) -> Result<(), ApiError> {
     if super::config::request_header(&request, "idempotency-key")
@@ -71,30 +98,20 @@ pub(super) async fn close_bulk(
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let query = parse_query(request.uri(), &["type", "src", "all"], id)?;
-    let network = match query.get("type").map(String::as_str).unwrap_or("all") {
-        "all" => None,
-        "tcp" => Some("tcp"),
-        "udp" => Some("udp"),
-        _ => return Err(invalid_query(id)),
-    };
-    let source = query
-        .get("src")
-        .map(|value| value.parse::<IpAddr>())
-        .transpose()
-        .map_err(|_| invalid_query(id))?;
+    let query = parse_query(request.uri(), &["type", "src", "mac", "all"], id)?;
+    let filter = parse_filter(&query, id)?;
     let all = match query.get("all").map(String::as_str).unwrap_or("false") {
         "true" => true,
         "false" => false,
         _ => return Err(invalid_query(id)),
     };
-    if network.is_none() && source.is_none() && !all {
+    if filter == ConnectionFilter::default() && !all {
         return Err(invalid_query(id));
     }
     admit(request, id).await?;
     let summary = state
         .tracker
-        .close_matching(network, source, MAX_BULK_CLOSE)
+        .close_matching(&filter, MAX_BULK_CLOSE)
         .await
         .map_err(|()| {
             error(

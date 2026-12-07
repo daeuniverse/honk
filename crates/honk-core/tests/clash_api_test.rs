@@ -1298,6 +1298,7 @@ async fn test_connections_snapshot_and_delete() {
     let id = app.state.connection_tracker.register(ConnectionEntry {
         id: "conn-1".into(),
         source: "10.0.0.2:12345".into(),
+        src_mac: None,
         destination: "142.250.72.14:443".into(),
         proxy: "proxy".into(),
         #[cfg(feature = "native-api")]
@@ -1319,6 +1320,7 @@ async fn test_connections_snapshot_and_delete() {
     app.state.connection_tracker.register(ConnectionEntry {
         id: "conn-2".into(),
         source: "[2001:db8::10]:4321".into(),
+        src_mac: None,
         destination: "[2001:db8::20]:443".into(),
         proxy: "proxy".into(),
         #[cfg(feature = "native-api")]
@@ -2017,6 +2019,7 @@ async fn test_connections_ws_stream() {
     app.state.connection_tracker.register(ConnectionEntry {
         id: "ws-conn".into(),
         source: "10.0.0.3:5555".into(),
+        src_mac: None,
         destination: "1.1.1.1:443".into(),
         proxy: "proxy".into(),
         #[cfg(feature = "native-api")]

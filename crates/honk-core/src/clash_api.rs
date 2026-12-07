@@ -1388,7 +1388,10 @@ fn spawn_connection_sampler(
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
     let summary = s
         .connection_tracker
-        .close_matching(None, None, usize::MAX)
+        .close_matching(
+            &crate::connection_tracker::ConnectionFilter::default(),
+            usize::MAX,
+        )
         .await
         .expect("all current tracked entries fit usize");
     if summary.failed {

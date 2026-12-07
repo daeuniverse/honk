@@ -45,6 +45,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     for key in [
         "flow_id",
         "pname",
+        "src_mac",
         "rule_id",
         "rule_expression",
         "ingress",
@@ -112,6 +113,127 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     .await;
     assert_eq!(removed["total_udp"], 0);
     assert_eq!(removed["udp"], json!([]));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_filter_by_source_mac_across_address_families() {
+    let app = TestApp::new(|_| {}).await;
+    let tracker = app.control.connection_tracker();
+    let now = Instant::now();
+    let with_mac = |row: ConnectionEntry, mac: [u8; 6]| ConnectionEntry {
+        src_mac: Some(mac),
+        ..row
+    };
+    for row in [
+        with_mac(
+            entry("v4", "tcp", "192.0.2.1:4000", now),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        ),
+        with_mac(
+            entry("v6", "udp", "[2001:db8::1]:4001", now),
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        ),
+        with_mac(
+            entry("other", "tcp", "192.0.2.1:4002", now),
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        ),
+        entry("local", "tcp", "192.0.2.1:4003", now),
+    ] {
+        tracker.register(row);
+    }
+    let device = response_json(
+        app.get("/api/v1/connections?mac=AA:BB:CC:DD:EE:FF")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (device["total_tcp"].as_u64(), device["total_udp"].as_u64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(device["tcp"][0]["id"], "v4");
+    assert_eq!(device["udp"][0]["id"], "v6");
+    assert_eq!(device["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    assert!(device["udp"][0].get("src").is_none());
+    let full = response_json(
+        app.get("/api/v1/connections?mac=AA-BB-CC-DD-EE-FF&detail=full")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(full["tcp"][0]["src"], "192.0.2.1:4000");
+    assert_eq!(full["tcp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    assert_eq!(full["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    for alt in ["aabb.ccdd.eeff", "AABBCCDDEEFF"] {
+        let limited = response_json(
+            app.get(&format!("/api/v1/connections?mac={alt}&limit=1"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (limited["total_tcp"].as_u64(), limited["total_udp"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(
+            limited["tcp"].as_array().unwrap().len() + limited["udp"].as_array().unwrap().len(),
+            1
+        );
+    }
+    let both = response_json(
+        app.get("/api/v1/connections?src=2001:db8::1&mac=aa:bb:cc:dd:ee:ff")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (both["total_tcp"].as_u64(), both["total_udp"].as_u64()),
+        (Some(0), Some(1))
+    );
+    let all = response_json(app.get("/api/v1/connections").send().await.unwrap()).await;
+    let local = all["tcp"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "local")
+        .unwrap();
+    assert_eq!(local.get("src_mac"), Some(&Value::Null));
+    let delete = |query: &str| {
+        app.client
+            .request(
+                Method::DELETE,
+                app.url(&format!("/api/v1/connections?{query}")),
+            )
+            .bearer_auth(SECRET)
+    };
+    for invalid in [
+        "mac=aa:bb:cc:dd:ee",
+        "mac=%2Ba:bb:cc:dd:ee:ff",
+        "mac=:::aabbccddeeff:::",
+        "mac=aa:bb:cc:dd:ee:ff&mac=aa:bb:cc:dd:ee:ff",
+        "mac=aa:bb:cc:dd:ee:ff&limit=1",
+    ] {
+        error_response(
+            delete(invalid).send().await.unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    for (query, skipped) in [
+        ("type=tcp&mac=aa:bb:cc:dd:ee:ff", 1),
+        ("src=2001:db8::1&mac=aa-bb-cc-dd-ee-ff", 1),
+        ("mac=aa:bb:cc:dd:ee:ff", 2),
+    ] {
+        let closed = response_json(delete(query).send().await.unwrap()).await;
+        assert_eq!(closed, json!({"closed": 0, "skipped": skipped}), "{query}");
+    }
     app.shutdown().await;
 }
 

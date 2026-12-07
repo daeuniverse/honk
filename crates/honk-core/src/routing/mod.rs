@@ -773,36 +773,49 @@ fn protocol_value(protocol: &str) -> u8 {
     }
 }
 
-/// Normalize MAC to canonical `aa:bb:cc:dd:ee:ff` form.
-/// Accepts `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff`, `aabbccddeeff`.
-fn normalize_mac(s: &str) -> Option<String> {
-    let stripped: String = s
-        .chars()
-        .filter(|&c| c != ':' && c != '-' && c != '.')
-        .collect();
-    if stripped.len() != 12 {
-        return None;
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
-    let bytes: Vec<u8> = (0..12)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&stripped[i..i + 2], 16).ok())
-        .collect::<Option<Vec<_>>>()?;
-    Some(
-        bytes
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<Vec<_>>()
-            .join(":"),
-    )
 }
 
-fn normalize_mac_bytes(s: &str) -> Option<[u8; 6]> {
-    let canonical = normalize_mac(s)?;
-    let mut bytes = [0_u8; 6];
-    for (index, value) in canonical.split(':').enumerate() {
-        bytes[index] = u8::from_str_radix(value, 16).ok()?;
+/// Format a 6-byte MAC address in lower-case colon form.
+pub(crate) fn format_mac(mac: [u8; 6]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(17);
+    let _ = write!(
+        out,
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    out
+}
+
+/// Parse a MAC address in `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
+/// `aabb.ccdd.eeff`, or `aabbccddeeff` form (case-insensitive).
+pub(crate) fn normalize_mac_bytes(s: &str) -> Option<[u8; 6]> {
+    let bytes = s.as_bytes();
+    let offsets = match bytes.len() {
+        12 => [0, 2, 4, 6, 8, 10],
+        14 if bytes[4] == b'.' && bytes[9] == b'.' => [0, 2, 5, 7, 10, 12],
+        17 if matches!(bytes[2], b':' | b'-')
+            && [5, 8, 11, 14].iter().all(|&i| bytes[i] == bytes[2]) =>
+        {
+            [0, 3, 6, 9, 12, 15]
+        }
+        _ => return None,
+    };
+    let mut out = [0_u8; 6];
+    for (slot, offset) in out.iter_mut().zip(offsets) {
+        let hi = hex_nibble(bytes[offset])?;
+        let lo = hex_nibble(bytes[offset + 1])?;
+        *slot = (hi << 4) | lo;
     }
-    Some(bytes)
+    Some(out)
 }
 
 fn parse_ip_version(s: &str) -> Option<u8> {

@@ -505,6 +505,16 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
         "limit=1&limit=2",
         "type=tcp&type=udp",
         "src=192.0.2.1&src=192.0.2.2",
+        "mac=aa:bb:cc:dd:ee",
+        "mac=aa:bb:cc:dd:ee:gg",
+        "mac=%2Ba:bb:cc:dd:ee:ff",
+        "mac=%2Da:bb:cc:dd:ee:ff",
+        "mac=%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC",
+        "mac=:::aabbccddeeff:::",
+        "mac=a:b:c:d:e:f:0:1:2:3:4:5",
+        "mac=aa-bb:cc.dd:ee-ff",
+        "mac=aa:bb:cc:dd:ee:ff:",
+        "mac=aa:bb:cc:dd:ee:ff&mac=aa:bb:cc:dd:ee:ff",
         "detail=summary&detail=full",
     ] {
         error_response(
@@ -536,6 +546,7 @@ fn entry(id: &str, network: &str, source: &str, observed: Instant) -> Connection
     ConnectionEntry {
         id: id.into(),
         source: source.into(),
+        src_mac: None,
         destination: "198.51.100.10:443".into(),
         proxy: "current-leaf-must-not-be-used".into(),
         routed_outbound: Some("routed-group".into()),

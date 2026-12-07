@@ -3991,10 +3991,11 @@ paths:
             default: all
         - name: src
           in: query
-          description: Exact source IP literal, without a port; applied with type before limit. Totals and truncated describe only matching visible entries.
+          description: Exact source IP literal, without a port; applied with type and mac before limit. Totals and truncated describe only matching visible entries.
           schema:
             $ref: '#/components/schemas/IpAddress'
           example: 192.168.1.100
+        - $ref: '#/components/parameters/Mac'
         - $ref: '#/components/parameters/Limit1000'
         - $ref: '#/components/parameters/Detail'
       responses:
@@ -4022,6 +4023,7 @@ paths:
                         pname: curl
                         state: active
                         src: 192.168.1.100:12345
+                        src_mac: aa:bb:cc:dd:ee:ff
                         dst: 1.2.3.4:443
                         domain: example.com
                         outbound: proxy
@@ -4046,6 +4048,7 @@ paths:
                         pname: null
                         state: unknown
                         src: 192.168.1.100:5353
+                        src_mac: null
                         dst: 8.8.8.8:53
                         domain: null
                         outbound: direct
@@ -4088,9 +4091,10 @@ paths:
         resources.connections.can_close; unavailable closing returns 404
         capability_not_supported.
 
-        Combine type and exact source-IP src filters with AND. Missing type and
-        type=all do not restrict the set. Without type=tcp, type=udp, or src,
-        require all=true or return 400 invalid_request before closing anything.
+        Combine type, exact source-IP src and source-MAC mac filters with AND.
+        Missing type and type=all do not restrict the set. Without type=tcp,
+        type=udp, src or mac, require all=true or return 400 invalid_request
+        before closing anything.
         all=true does not override supplied filters. Reject limit and detail,
         which apply only to listing.
 
@@ -4123,9 +4127,10 @@ paths:
       parameters:
         - $ref: '#/components/parameters/0'
         - $ref: '#/components/parameters/1'
+        - $ref: '#/components/parameters/Mac'
         - name: all
           in: query
-          description: Explicitly permit an unfiltered close; does not override type or src.
+          description: Explicitly permit an unfiltered close; does not override type, src or mac.
           schema:
             type: boolean
             default: false
@@ -4166,7 +4171,7 @@ paths:
                   value:
                     error:
                       code: invalid_request
-                      message: Supply type=tcp, type=udp, or src, or explicitly pass all=true.
+                      message: Supply type=tcp, type=udp, src or mac, or explicitly pass all=true.
                       details: null
                     request_id: request-close-1
                   x-headers:
@@ -6710,10 +6715,18 @@ components:
     '1':
       name: src
       in: query
-      description: Exact source IP literal, without a port; applied with type before limit. Totals and truncated describe only matching visible entries.
+      description: Exact source IP literal, without a port; applied with type and mac.
       schema:
         $ref: '#/components/schemas/IpAddress'
       example: 192.168.1.100
+    Mac:
+      name: mac
+      in: query
+      description: Source MAC address in colon, hyphen, dot or bare hex form (case-insensitive); applied with type and src (before limit on GET). Connections with a null src_mac never match.
+      schema:
+        type: string
+        minLength: 1
+      example: aa:bb:cc:dd:ee:ff
     Detail:
       name: detail
       in: query
@@ -11020,6 +11033,7 @@ components:
         - flow_id
         - pname
         - state
+        - src_mac
         - outbound
         - chain
         - chain_source
@@ -11051,6 +11065,11 @@ components:
         src:
           type: string
           minLength: 1
+        src_mac:
+          type:
+            - string
+            - 'null'
+          description: Client source MAC in lower-case colon form, or null when none was captured; the router's own interface address for traffic the router sends.
         dst:
           type: string
           minLength: 1
@@ -11139,7 +11158,7 @@ components:
           $ref: '#/components/schemas/Visibility'
         truncated:
           type: boolean
-          description: Whether limit omitted visible entries matching type and src.
+          description: Whether limit omitted visible entries matching type, src and mac.
         tcp:
           type: array
           items:
@@ -11150,10 +11169,10 @@ components:
             $ref: '#/components/schemas/Connection'
         total_tcp:
           $ref: '#/components/schemas/SafeUInt'
-          description: Visible live TCP entries matching type and src before limit; zero when type excludes TCP.
+          description: Visible live TCP entries matching type, src and mac before limit; zero when type excludes TCP.
         total_udp:
           $ref: '#/components/schemas/SafeUInt'
-          description: Visible live UDP entries matching type and src before limit; zero when type excludes UDP.
+          description: Visible live UDP entries matching type, src and mac before limit; zero when type excludes UDP.
     BulkCloseResult:
       type: object
       required:
