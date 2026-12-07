@@ -168,8 +168,7 @@ impl NativeRuntime {
         log_binding: &LogBinding,
     ) -> anyhow::Result<Self> {
         let listener = {
-            let config = control_plane.config_handle();
-            let config = config.read().await;
+            let config = control_plane.published().load().config.clone();
             bind_listener(&config).context("native API listener bind failed")?
         };
         let listen = listener.local_addr()?;
@@ -224,10 +223,9 @@ impl NativeRuntime {
                 store,
                 sources,
                 honk_config::paths::data_dir().to_path_buf(),
-                control_plane.config_handle(),
+                control_plane.published(),
                 control_plane.log_files(),
                 control_plane.startup_downgrades(),
-                control_plane.diagnostics_handle(),
                 commands,
                 subscriptions,
             )

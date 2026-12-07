@@ -4,7 +4,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 /// Diagnostics retained for the active configuration, grouped by provenance.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagnosticBuckets {
     pub static_diagnostics: Vec<DetailedDiagnostic>,
     pub providers: Vec<(Uuid, Vec<DetailedDiagnostic>)>,
@@ -108,21 +108,6 @@ pub(crate) fn declare_diagnostics(source: &SourceRef, diagnostics: &mut [Detaile
         diagnostic.byte_column = None;
     }
 }
-
-/// Active diagnostics and the datapath generation they describe.
-#[derive(Clone, Debug, Default)]
-pub struct ActiveDiagnostics {
-    pub generation: u64,
-    pub buckets: DiagnosticBuckets,
-}
-
-impl ActiveDiagnostics {
-    pub fn snapshot(&self, subscriptions: &[Subscription]) -> DiagnosticSnapshot {
-        self.buckets.snapshot(self.generation, subscriptions)
-    }
-}
-
-pub type SharedDiagnostics = std::sync::Arc<parking_lot::RwLock<ActiveDiagnostics>>;
 
 /// Public, metadata-only diagnostics for one active configuration generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

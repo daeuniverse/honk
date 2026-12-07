@@ -212,15 +212,14 @@ async fn spawn_clash(config: Config) -> (Arc<ControlPlane>, SocketAddr, JoinHand
         .unwrap();
     let control = Arc::new(control);
     let state = Arc::new(ClashState {
-        config: control.config_handle(),
-        diagnostics: control.diagnostics_handle(),
+        published: control.published(),
         stats: control.stats_handle(),
         alive_set: control.alive_set(),
-        group_manager: control.group_manager(),
+
         cache_db: None,
         connection_tracker: control.connection_tracker(),
         proxy_registry: control.proxy_registry(),
-        runtime_registry: control.runtime_registry(),
+
         mode_state,
         datapath_flags: control.datapath_flags_handle().unwrap(),
         control: None,
@@ -228,7 +227,7 @@ async fn spawn_clash(config: Config) -> (Arc<ControlPlane>, SocketAddr, JoinHand
         secret: String::new(),
         connection_pool: control.connection_pool(),
         external_ui: String::new(),
-        router: control.traffic_router(),
+
         log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
         dns_service: control.dns_service(),
         stream_samplers: Arc::new(clash_api::StreamSamplers::new()),
@@ -258,14 +257,14 @@ async fn publish_while_warm_blocked(
     config: Config,
     after_publication: impl FnOnce(),
 ) -> JoinHandle<bool> {
-    let generation = control.runtime_registry.read().generation();
+    let generation = control.published.load().runtime_registry.generation();
     let plane = Arc::clone(control);
     let reload = tokio::spawn(async move {
         plane
             .reload_runtime_config(config, Default::default())
             .await
     });
-    while control.runtime_registry.read().generation() == generation {
+    while control.published.load().runtime_registry.generation() == generation {
         assert!(!reload.is_finished(), "reload ended before publication");
         tokio::task::yield_now().await;
     }
@@ -307,13 +306,13 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     };
     let force_dead = || alive.apply_signal(ForceDown(a, ProbeDomain::Tcp, IpVersion::V4));
 
-    let prior = control.runtime_registry.read().clone();
+    let prior = control.published.load().runtime_registry.clone();
     let mut unrelated = config_a.clone();
     unrelated.nodes.push(Config::builtin_block_node());
     let (response, ()) = delay
         .measure("204 No Content", async {
             reload(&control, unrelated).await;
-            let successor = control.runtime_registry.read();
+            let successor = control.published.load().runtime_registry.clone();
             assert!(!Arc::ptr_eq(
                 &prior.get(&a).unwrap(),
                 &successor.get(&a).unwrap()
@@ -338,7 +337,7 @@ async fn delay_is_registration_scoped(path: &'static str, result_name: &'static 
     let (response, ()) = delay
         .measure("204 No Content", async {
             reload(&control, replaced_exit).await;
-            let successor = control.runtime_registry.read();
+            let successor = control.published.load().runtime_registry.clone();
             let exit = config_a.nodes[2].id;
             assert!(!Arc::ptr_eq(
                 &prior.get(&exit).unwrap(),
@@ -518,7 +517,7 @@ async fn clash_node_delay_keeps_only_retained_physical_health() {
     let mut config = urltest_config(vec![node]);
     let (control, api, server) = spawn_clash(config.clone()).await;
     let delay = ClashDelay::new(api, Some(exit), "/proxies/steady/delay", "delay");
-    let runtime = || control.runtime_registry.read().get(&id).unwrap();
+    let runtime = || control.published.load().runtime_registry.get(&id).unwrap();
     let has_sample = || {
         control
             .alive_set
@@ -652,7 +651,11 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
         );
     }));
     let average = alive.store().get_moving_average(id, domain, family);
-    let score = control.group_manager.read().score_cache_snapshot();
+    let score = control
+        .published
+        .load()
+        .group_manager
+        .score_cache_snapshot();
     assert_eq!(delay.visible_delay("measured").await, None);
 
     let mut measured = 0;
@@ -681,7 +684,14 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
     assert!(alive.store().has_probe_sample(id, domain, family));
     assert_eq!(alive.store().latency_sample_count(id, domain, family), 0);
     assert!(alive.store().failure_counts(id, domain, family).0 > 0);
-    assert_eq!(control.group_manager.read().score_cache_snapshot(), score);
+    assert_eq!(
+        control
+            .published
+            .load()
+            .group_manager
+            .score_cache_snapshot(),
+        score
+    );
 
     let (response, successor) = delay
         .measure("204 No Content", async {
@@ -747,17 +757,23 @@ async fn clash_ungrouped_delay_survives_publications_that_retain_its_physical_le
 
     for full_reload in [false, true] {
         let before = delay.document("/proxies/measured").await;
-        let generation = control.runtime_registry.read().generation();
+        let generation = control.published.load().runtime_registry.generation();
         let (response, ()) = delay
             .measure("204 No Content", async {
                 if full_reload {
                     config.nodes.push(Config::builtin_direct_node());
                     reload(&control, config.clone()).await;
                 } else {
-                    control.reload_group_manager().await.unwrap();
+                    control
+                        .reload_group_manager(
+                            &control.published().load().config,
+                            control.published().load().config.clone(),
+                        )
+                        .await
+                        .unwrap();
                 }
                 assert_eq!(
-                    control.runtime_registry.read().generation() != generation,
+                    control.published.load().runtime_registry.generation() != generation,
                     full_reload
                 );
                 assert!(!control.alive_set.registered_nodes().contains_key(&id));
@@ -817,10 +833,14 @@ async fn clash_ungrouped_delay_cannot_credit_a_replaced_or_removed_leaf() {
         .measure("204 No Content", async {
             let mut absent = config.clone();
             absent.nodes.retain(|node| node.id != id);
-            *control.config.write().await = Arc::new(absent);
-            control.reload_group_manager().await.unwrap();
-            *control.config.write().await = Arc::new(config.clone());
-            control.reload_group_manager().await.unwrap();
+            control
+                .reload_group_manager(&control.published().load().config, Arc::new(absent))
+                .await
+                .unwrap();
+            control
+                .reload_group_manager(&control.published().load().config, Arc::new(config.clone()))
+                .await
+                .unwrap();
         })
         .await;
     delay.success(response);
@@ -863,22 +883,32 @@ async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild(
     config.nodes.push(new);
     let (control, api, server) = spawn_clash(config).await;
     let mut delay = ClashDelay::new(api, Some(old_exit), "/group/pool/delay", "old");
-    let generation = control.runtime_registry.read().generation();
+    let generation = control.published.load().runtime_registry.generation();
     let (unlocked, resume_tx) = pause_after_publication(&control);
     let (response, (rebuild, resume_tx)) = delay
         .measure("204 No Content", async {
-            Arc::make_mut(&mut *control.config.write().await).groups[0].nodes = vec![new_id];
+            control
+                .published
+                .update_for_test(|g| Arc::make_mut(&mut g.config).groups[0].nodes = vec![new_id]);
             let runtime = tokio::runtime::Handle::current();
             let plane = Arc::clone(&control);
             let rebuild = tokio::task::spawn_blocking(move || {
-                runtime.block_on(plane.reload_group_manager()).unwrap();
+                runtime
+                    .block_on(plane.reload_group_manager(
+                        &plane.published().load().config,
+                        plane.published().load().config.clone(),
+                    ))
+                    .unwrap();
             });
             unlocked.notified().await;
             (rebuild, resume_tx)
         })
         .await;
     delay.success(response);
-    assert_eq!(control.runtime_registry.read().generation(), generation);
+    assert_eq!(
+        control.published.load().runtime_registry.generation(),
+        generation
+    );
     assert_eq!(delay.visible_delay("old").await, None);
     assert!(
         !control
@@ -887,7 +917,11 @@ async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild(
             .has_probe_sample(old_id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert_eq!(
-        control.group_manager.read().get_urltest_selection("pool"),
+        control
+            .published
+            .load()
+            .group_manager
+            .get_urltest_selection("pool"),
         None
     );
     assert!(control.alive_set.is_group_idle("pool"));
@@ -901,8 +935,9 @@ async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild(
     assert_eq!(delay.visible_delay("new").await, Some(measured));
     assert_eq!(
         control
+            .published
+            .load()
             .group_manager
-            .read()
             .get_urltest_selection("pool")
             .as_deref(),
         Some("new")
@@ -919,7 +954,7 @@ async fn clash_unregistered_direct_delay_survives_reload_but_not_registration_ab
     config.nodes.push(direct);
     let (control, api, server) = spawn_clash(config.clone()).await;
     let delay = ClashDelay::new(api, None, "/proxies/direct/delay", "delay");
-    let runtime = || control.runtime_registry.read().get(&id).unwrap();
+    let runtime = || control.published.load().runtime_registry.get(&id).unwrap();
     let retained = runtime();
     let registered = || control.alive_set.registered_nodes().contains_key(&id);
     assert!(!registered());
@@ -963,7 +998,7 @@ async fn clash_unregistered_direct_delay_survives_reload_but_not_registration_ab
     let (response, ()) = delay
         .measure("204 No Content", async {
             reload(&control, without_direct).await;
-            assert!(control.runtime_registry.read().get(&id).is_none());
+            assert!(control.published.load().runtime_registry.get(&id).is_none());
             reload(&control, config).await;
             assert!(!registered());
             assert!(!Arc::ptr_eq(&runtime(), &retained));
@@ -1002,7 +1037,13 @@ async fn delay_cannot_select_a_successor(
     let (control, api, server) = spawn_clash(urltest_config(vec![old_node])).await;
     let mut delay = ClashDelay::new(api, Some(old), path, old_key);
     let successor = urltest_config(vec![peer_node("new", &new), Config::builtin_block_node()]);
-    let choice = || control.group_manager.read().get_urltest_selection("pool");
+    let choice = || {
+        control
+            .published
+            .load()
+            .group_manager
+            .get_urltest_selection("pool")
+    };
     let idle = || control.alive_set.is_group_idle("pool");
 
     let warm = control.udp_warm_task.lock().await;

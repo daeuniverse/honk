@@ -44,7 +44,7 @@ impl Meter {
             plane.connection_tracker().enable_native();
             (plane, None)
         };
-        let rule_gen = plane.diagnostics_handle().read().generation;
+        let rule_gen = plane.published().load().generation;
         let id = pool
             .register_ready_tracker(
                 scope,
@@ -95,8 +95,8 @@ impl Meter {
             http.check(self.id, live, rule).await;
         }
         let tracker = self.plane.connection_tracker();
-        let generation = self.plane.diagnostics_handle().read().generation;
-        let slots = self.plane.traffic_router().read().await.route_count() + 1;
+        let generation = self.plane.published().load().generation;
+        let slots = self.plane.published().load().router.route_count() + 1;
         let rules = tracker
             .rule_traffic_snapshot(generation, slots, Instant::now() + Duration::from_secs(1))
             .unwrap();
@@ -116,14 +116,14 @@ impl Meter {
             Some(http) => Some(http.generation().await),
             None => None,
         };
-        let before = self.plane.diagnostics_handle().read().generation;
+        let before = self.plane.published().load().generation;
         self.config.routing.default_outbound = "block".into();
         assert!(
             self.plane
                 .reload_runtime_config(self.config.clone(), Default::default())
                 .await
         );
-        assert_ne!(self.plane.diagnostics_handle().read().generation, before);
+        assert_ne!(self.plane.published().load().generation, before);
         if let (Some(http), Some(before)) = (&self.http, api_before) {
             assert_ne!(http.generation().await, before);
         }

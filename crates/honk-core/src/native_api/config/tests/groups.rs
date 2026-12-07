@@ -876,7 +876,7 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
             "resource_not_found",
         )
         .await;
-        let active = fixture.active.read().await;
+        let active = fixture.active.load().config.clone();
         assert!(active.groups.iter().all(|g| g.name != "Old"));
         assert_eq!(active.groups.iter().filter(|g| g.name == "New").count(), 2);
         assert_eq!(active.routing.default_outbound, "New");

@@ -97,7 +97,7 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
     let phase = plane.phase.as_ref().unwrap().clone();
     let healthy = plane.datapath_health_handle();
     let commands = plane.command_sender();
-    let config = plane.config_handle();
+    let publication = plane.published();
     let backend = plane.policy_backend_handle();
     let rule = || put(json!({"mode":"rule"}));
     assert_eq!(
@@ -192,7 +192,7 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
             published
         );
         assert_eq!(response(runtime(), 200).await["mode"], "global");
-        let active = Arc::clone(&*config.read().await);
+        let active = publication.load().config.clone();
         let identity = catalog.snapshot();
         let snapshot = flags.snapshot();
         let packet = |name: &str, must| {
@@ -208,9 +208,11 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
                 must,
                 ..Default::default()
             };
-            let handoff = handle
-                .apply_mode_override(&mut route, OutboundConstraint::Any)
-                .await;
+            let handoff = handle.apply_mode_override(
+                &handle.published.load(),
+                &mut route,
+                OutboundConstraint::Any,
+            );
             for routed in [packet(name, must), handoff] {
                 assert_eq!(
                     routed.name, expected,
@@ -224,7 +226,7 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
                     );
                     let plan = resolve_outbound_plan_for_target(
                         &active,
-                        &handle.group_manager.read(),
+                        &handle.published.load().group_manager.clone(),
                         &routed.name,
                         &context,
                         routed.constraint,
@@ -258,10 +260,10 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
         .unwrap();
     refused(rule(), 503, "temporarily_unavailable").await;
     assert_eq!(response(get_mode(), 200).await, pinned);
-    let accepted = Arc::clone(&*config.read().await);
-    {
-        let mut active = config.write().await;
-        let active = Arc::make_mut(&mut *active);
+    let accepted = publication.load().config.clone();
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
+        let active = Arc::make_mut(active);
         active.experimental.clash_api.secret = "active-only-mode-key".into();
         active
             .nodes
@@ -269,27 +271,29 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
             .find(|member| member.id == node.id)
             .unwrap()
             .name = "node-active-only-mode-key".into();
-    }
+    });
     assert_eq!(
         response(get_mode(), 200).await["target"]["name"],
         "node-<redacted>"
     );
-    {
-        let mut active = config.write().await;
-        Arc::make_mut(&mut *active)
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
+        Arc::make_mut(active)
             .nodes
             .retain(|member| member.id != node.id);
-        catalog.install(&active);
-    }
+        catalog.install(active);
+        g.catalog = Some(catalog.snapshot());
+    });
     let missing = response(get_mode(), 200).await;
     assert_eq!(missing["target"]["available"], false);
     assert_eq!(missing["target"]["name"], "<redacted>");
     refused(put(json!({"mode":"global"})), 422, "unsupported_value").await;
-    {
-        let mut active = config.write().await;
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
         *active = Arc::clone(&accepted);
-        catalog.install(&active);
-    }
+        catalog.install(active);
+        g.catalog = Some(catalog.snapshot());
+    });
     let runtime_rule = response(rule(), 200).await;
     assert_eq!(runtime_rule["mode"], "rule");
     assert_eq!(runtime_rule["source"], "runtime");

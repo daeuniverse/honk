@@ -101,9 +101,7 @@ async fn check_udp_proxy_refusal(cached: bool, failures_before_refusal: usize) {
         NodeProtocol::Socks5,
         Arc::clone(&handler),
     ));
-    let traffic = Arc::new(tokio::sync::RwLock::new(
-        Router::new(&[], "direct").unwrap(),
-    ));
+    let traffic = Arc::new(Router::new(&[], "direct").unwrap());
     let pool = UpstreamPool::new_with_proxy(
         &[upstream],
         make_router(),
@@ -112,7 +110,7 @@ async fn check_udp_proxy_refusal(cached: bool, failures_before_refusal: usize) {
         vec![],
     )
     .unwrap()
-    .with_traffic_router(Arc::clone(&traffic));
+    .with_traffic_router_snapshot(traffic);
     let query = mock_dns_query(0x1234);
     if cached {
         let reply = tokio::spawn(async move {
@@ -127,7 +125,7 @@ async fn check_udp_proxy_refusal(cached: bool, failures_before_refusal: usize) {
         );
         reply.await.unwrap();
     }
-    *traffic.write().await = Router::new(&[], &node.name).unwrap();
+    pool.set_traffic_router_snapshot(Arc::new(Router::new(&[], &node.name).unwrap()));
     let error = pool.query("refusal", &query).await.unwrap_err();
     assert_eq!(
         honk_outbound::proxy::packet_rejection(&error),
@@ -300,7 +298,7 @@ async fn udp_cold_retry_rechecks_route_for_alternate_address() {
         ),
         ..test_node("retry-proxy")
     };
-    let traffic = Arc::new(tokio::sync::RwLock::new(
+    let traffic = Arc::new(
         Router::new(
             &[RoutingRule {
                 name: "alternate-proxy".into(),
@@ -316,7 +314,7 @@ async fn udp_cold_retry_rechecks_route_for_alternate_address() {
             "direct",
         )
         .unwrap(),
-    ));
+    );
     let upstream = make_upstream(
         "route-diff",
         &format!("route-diff.test:{upstream_port}"),
@@ -334,7 +332,7 @@ async fn udp_cold_retry_rechecks_route_for_alternate_address() {
         DnsStrategy::PreferIpv4,
     )
     .unwrap()
-    .with_traffic_router(traffic)
+    .with_traffic_router_snapshot(traffic)
     .with_timeouts(Duration::from_millis(50), Duration::from_secs(1))
     .with_client_subnet(Some("203.0.113.0/24".parse().unwrap()));
 
@@ -391,7 +389,7 @@ async fn doh3_explicit_udp443_refusal_stops_resolved_route_fallback() {
         must: false,
         mark: None,
     };
-    let traffic = Arc::new(tokio::sync::RwLock::new(
+    let traffic = Arc::new(
         Router::new(
             &[
                 route("127.0.0.1/32", &denied.name),
@@ -400,7 +398,7 @@ async fn doh3_explicit_udp443_refusal_stops_resolved_route_fallback() {
             "direct",
         )
         .unwrap(),
-    ));
+    );
     let packet_dials = Arc::new(AtomicUsize::new(0));
     let handler = Arc::new(CountingVlessHandler {
         packet_dials: Arc::clone(&packet_dials),
@@ -424,7 +422,7 @@ async fn doh3_explicit_udp443_refusal_stops_resolved_route_fallback() {
         DnsStrategy::PreferIpv4,
     )
     .unwrap()
-    .with_traffic_router(traffic);
+    .with_traffic_router_snapshot(traffic);
     pool.set_runtime_generation(generation).unwrap();
 
     let error = pool

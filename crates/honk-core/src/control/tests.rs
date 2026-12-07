@@ -102,14 +102,16 @@ async fn health_push_re_resolves_after_reload_writer() {
         ],
     );
     let old_config = Arc::new(old_config);
-    let config = Arc::new(RwLock::new(Arc::clone(&old_config)));
-    let group_manager: SharedGroupManager = Arc::new(parking_lot::RwLock::new(Arc::new(
-        GroupManager::new(&old_config.groups, &old_config.nodes),
-    )));
+    let published = PublishedGenerationHandle::for_config((*old_config).clone());
+    let group_manager: Arc<parking_lot::RwLock<Arc<GroupManager>>> =
+        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &old_config.groups,
+            &old_config.nodes,
+        ))));
     let compile = |config: &Arc<Config>, generation| {
         let router = Router::from_config(&config.routing).unwrap();
         let plan = Arc::new(ControlPlane::compile_routing_plan(config, &router).unwrap());
-        routing_matcher::ActiveRoutingPlan::new(plan, &group_manager.read(), generation, config)
+        routing_matcher::ActiveRoutingPlan::new(plan, &group_manager.read(), generation)
     };
     let routing_plan = Arc::new(parking_lot::RwLock::new(compile(&old_config, 1)));
     let alive_set = Arc::new(AliveDialerSet::new());
@@ -118,24 +120,25 @@ async fn health_push_re_resolves_after_reload_writer() {
     )));
     let health_publisher = Arc::new(runtime::OutboundHealthPublisher::new(
         Arc::clone(&ebpf),
-        Arc::clone(&config),
+        published.downgrade(),
         Arc::clone(&routing_plan),
-        Arc::clone(&group_manager),
         Arc::clone(&alive_set),
     ));
 
-    let mut config_writer = config.write().await;
     let mut backend_writer = ebpf.write().await;
     backend_writer.set_outbound_alive(2, 1, 0, false).unwrap();
     backend_writer.set_outbound_alive(3, 1, 0, false).unwrap();
-    *config_writer = Arc::new(new_config.clone());
     *group_manager.write() = Arc::new(GroupManager::new(&new_config.groups, &new_config.nodes));
-    *routing_plan.write() = compile(&config_writer, 2);
+    let new_config = Arc::new(new_config);
+    *routing_plan.write() = compile(&new_config, 2);
 
     let update = tokio::spawn(Arc::clone(&health_publisher).publish(Some(node.id), Some((1, 0))));
     tokio::task::yield_now().await;
     assert!(!update.is_finished());
-    drop(config_writer);
+    published.update_for_test(|g| {
+        g.config = new_config;
+        g.group_manager = group_manager.read().clone();
+    });
     tokio::task::yield_now().await;
     assert!(!update.is_finished());
     drop(backend_writer);
@@ -211,7 +214,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
         .await;
 
     assert!(!enabled);
-    assert!(!control.config_handle().read().await.global.nfqueue_enable);
+    assert!(!control.published().load().config.global.nfqueue_enable);
     control
         .datapath_flags_handle()
         .expect("datapath flags coordinator")
@@ -224,7 +227,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
         0
     );
 
-    let current = control.config_handle().read().await.clone();
+    let current = control.published().load().config.clone();
     let mut candidate = current.as_ref().clone();
     candidate.global.nfqueue_enable = true;
     candidate.global.check_tolerance_ms += 1;
@@ -242,7 +245,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
             .reload_runtime_config(candidate.clone(), Default::default())
             .await
     );
-    let active = control.config_handle().read().await.clone();
+    let active = control.published().load().config.clone();
     assert!(!active.global.nfqueue_enable);
     assert_eq!(
         active.global.check_tolerance_ms,
@@ -495,7 +498,7 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     config.global.nfqueue_enable = false;
     config.global.tcp_check_url = vec!["https://quic.example.test:9443/generate_204".into()];
     let cp = control_plane(config.clone());
-    let manager = cp.group_manager();
+    let manager = cp.published().load().group_manager.clone();
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler = Arc::new(UdpTestHandler {
         mode: UdpTestMode::DnsResponse {
@@ -507,7 +510,6 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         honk_outbound::proxy::ProtocolEntry::new(node.protocol(), handler.clone())
             .with_packet(handler),
     );
-    let runtime = cp.runtime_registry();
     let resolver: crate::outbound::ResolveHook = Arc::new(|_host, port| {
         Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
     });
@@ -523,17 +525,13 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         target.identity,
         ScoreTarget::domain("quic.example.test", 9443)
     );
-    let budget_before = manager
-        .read()
-        .score_budget_counters("score", SelectionNetwork::Udp);
+    let budget_before = manager.score_budget_counters("score", SelectionNetwork::Udp);
     let prober = probers::ProxyUdpProber::new(
-        cp.config_handle(),
+        cp.published().downgrade(),
         Arc::new(registry),
-        runtime,
         cp.stats_handle(),
         probers::UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
         Some(Arc::new(quic_target)),
-        manager.clone(),
     );
     let mut candidate = config.clone();
     candidate.global.tcp_check_url = vec!["https://changed.example.test:9444/new".into()];
@@ -559,14 +557,12 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     );
     assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(
-        manager
-            .read()
-            .score_budget_counters("score", SelectionNetwork::Udp),
+        manager.score_budget_counters("score", SelectionNetwork::Udp),
         budget_before,
         "configured probes must not become business outcomes or fund trials",
     );
     assert!(!accepted);
-    assert_eq!(cp.config_handle().read().await.as_ref(), &config);
+    assert_eq!(cp.published().load().config.as_ref(), &config);
 }
 
 #[tokio::test]
@@ -587,9 +583,9 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         groups: vec![group.clone()],
         ..Config::default()
     };
-    let manager: SharedGroupManager = Arc::new(parking_lot::RwLock::new(Arc::new(
-        GroupManager::new(&[group], std::slice::from_ref(&node)),
-    )));
+    let manager: Arc<parking_lot::RwLock<Arc<GroupManager>>> = Arc::new(parking_lot::RwLock::new(
+        Arc::new(GroupManager::new(&[group], std::slice::from_ref(&node))),
+    ));
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler = Arc::new(UdpTestHandler {
         mode: UdpTestMode::CountDialError {
@@ -619,10 +615,15 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         Arc::default(),
         true,
     );
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        manager.clone().read().clone(),
+        runtime.read().clone(),
+    );
     let prober = probers::ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
+        published.downgrade(),
         Arc::new(registry),
-        runtime,
         Arc::new(StatsManager::new()),
         probers::UdpDnsProbeTarget::new(
             vec!["denied.example:53".into()],
@@ -639,7 +640,6 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
             })),
         ),
         Some(Arc::new(quic_target)),
-        manager.clone(),
     );
 
     let result = honk_outbound::alive::UdpProber::probe_udp(
@@ -1846,8 +1846,9 @@ async fn tcp_flow_over_a_chain_crosses_every_hop() -> anyhow::Result<()> {
         udp_test_forwarder(),
     )?;
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice("G", "via", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
     let handle = plane.spawn_handle();
@@ -1905,8 +1906,9 @@ async fn tcp_accounting_updates_before_close_without_a_listener() -> anyhow::Res
         udp_test_forwarder(),
     )?;
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
     let handle = plane.spawn_handle();
@@ -2289,7 +2291,7 @@ async fn tcp_setup_timeout_releases_admitted_candidate() -> anyhow::Result<()> {
     task.await??;
 
     assert!(handle.connection_tracker.snapshot().is_empty());
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let permit =
         tokio::time::timeout(Duration::from_millis(100), generation.acquire_dial_permit()).await?;
     drop(permit);
@@ -2384,12 +2386,17 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         }
     }
     assert_eq!(
-        handle.group_manager.read().selection_chain("devops"),
+        handle
+            .published
+            .load()
+            .group_manager
+            .selection_chain("devops"),
         vec!["devops", "hk-140"]
     );
     handle
+        .published
+        .load()
         .group_manager
-        .read()
         .set_selector_choice(
             "devops",
             "us-163",
@@ -2397,7 +2404,11 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         )
         .unwrap();
     assert_eq!(
-        handle.group_manager.read().selection_chain("devops"),
+        handle
+            .published
+            .load()
+            .group_manager
+            .selection_chain("devops"),
         vec!["devops", "us-163"]
     );
 
@@ -2484,8 +2495,9 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
     ));
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .select_node_for_domain("traffic", ProbeDomain::Tcp, IpVersion::V4)
             .expect("TCP selection")
             .name,
@@ -2493,8 +2505,9 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .select_node_for_domain("traffic", ProbeDomain::DataUdp, IpVersion::V4)
             .expect("UDP selection")
             .name,
@@ -2502,15 +2515,17 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .selection_chain_for_network("traffic", crate::group::SelectionNetwork::Tcp),
         vec!["traffic", "tcp-node"]
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .selection_chain_for_network("traffic", crate::group::SelectionNetwork::Udp),
         vec!["traffic", "udp-node"]
     );
@@ -4552,9 +4567,11 @@ async fn shutdown_detaches_hooks_and_stays_bounded_with_stuck_flow() {
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
     let detach = backend.detach_calls.clone();
     let mut cp = link_lifecycle_cp(backend);
-    Arc::make_mut(&mut *cp.config.write().await)
-        .global
-        .shutdown_wait_connections = true;
+    cp.published.update_for_test(|g| {
+        Arc::make_mut(&mut g.config)
+            .global
+            .shutdown_wait_connections = true
+    });
 
     cp.drain_tracker.increment();
 

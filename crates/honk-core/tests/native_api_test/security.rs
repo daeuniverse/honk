@@ -499,15 +499,12 @@ async fn native_and_clash_tokens_do_not_cross_authorize() {
     app.control.set_mode_state(mode.clone());
     app.control.start_datapath_flags_coordinator().unwrap();
     let state = Arc::new(ClashState {
-        config: app.control.config_handle(),
-        diagnostics: app.control.diagnostics_handle(),
+        published: app.control.published(),
         stats: app.control.stats_handle(),
         alive_set: app.control.alive_set(),
-        group_manager: app.control.group_manager(),
         cache_db: None,
         connection_tracker: app.control.connection_tracker(),
         proxy_registry: app.control.proxy_registry(),
-        runtime_registry: app.control.runtime_registry(),
         mode_state: mode,
         datapath_flags: app.control.datapath_flags_handle().unwrap(),
         control: Some(app.control.control_client()),
@@ -515,7 +512,6 @@ async fn native_and_clash_tokens_do_not_cross_authorize() {
         secret: "clash-test-only-secret".into(),
         connection_pool: app.control.connection_pool(),
         external_ui: String::new(),
-        router: app.control.traffic_router(),
         log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
         dns_service: app.control.dns_service(),
         stream_samplers: Arc::new(clash_api::StreamSamplers::new()),

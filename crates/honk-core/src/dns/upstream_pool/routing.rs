@@ -193,32 +193,19 @@ impl UpstreamPool {
         entry: &UpstreamEntry,
         target: SocketAddr,
         original: Option<&ScoreRoute>,
+        manager: Option<&Arc<GroupManager>>,
     ) -> anyhow::Result<SelectedLeaf> {
         if outbound.eq_ignore_ascii_case("direct") {
             return Ok(SelectedLeaf::default());
         }
 
-        if let Some(group_manager) = self.group_manager_snapshot.read().as_ref() {
+        if let Some(group_manager) = manager {
             if let Some(selected) =
                 select_group_leaf_for_target(group_manager, outbound, entry, target, original)?
             {
                 return Ok(selected);
             }
             if group_manager.get_group_policy(outbound).is_some() {
-                return Ok(SelectedLeaf::default());
-            }
-        } else if let Some(cell) = self.group_manager.read().as_ref() {
-            let group_manager = cell.read();
-            if group_manager.get_group_policy(outbound).is_some() {
-                if let Some(selected) =
-                    select_group_leaf_for_target(&group_manager, outbound, entry, target, original)?
-                {
-                    return Ok(selected);
-                }
-                debug!(
-                    "DNS outbound group '{}' has no available node (GroupManager)",
-                    outbound
-                );
                 return Ok(SelectedLeaf::default());
             }
         }
@@ -228,7 +215,7 @@ impl UpstreamPool {
         }
         // Only a GroupManager routes through an exit, so without one an exit
         // group resolves to no node rather than to its bare first member.
-        if self.group_manager.read().is_none()
+        if self.published.get().is_none()
             && let Some(group) = self.groups.iter().find(|group| group.name == outbound)
             && group.exit.is_none()
             && let Some(node) = group
@@ -275,9 +262,36 @@ impl UpstreamPool {
         target: SocketAddr,
         original: Option<&ScoreRoute>,
     ) -> anyhow::Result<DnsDialRoute> {
+        entry.check_explicit_block()?;
+        let pinned_groups = self.group_manager_snapshot.read().clone();
+        let pinned_router = entry
+            .outbound
+            .is_none()
+            .then(|| self.traffic_router_snapshot.read().clone())
+            .flatten();
+        let live = self
+            .published
+            .get()
+            .filter(|_| {
+                (entry.outbound.is_none() && pinned_router.is_none())
+                    || (pinned_groups.is_none()
+                        && !entry
+                            .outbound
+                            .as_deref()
+                            .is_some_and(|tag| tag.eq_ignore_ascii_case("direct")))
+            })
+            .map(|handle| {
+                handle
+                    .upgrade()
+                    .ok_or(honk_outbound::proxy::PacketRejection::Cancelled)
+            })
+            .transpose()?;
+        let manager = pinned_groups
+            .as_ref()
+            .or_else(|| live.as_ref().map(|g| &g.group_manager));
         if let Some(tag) = entry.outbound.as_deref() {
-            entry.check_explicit_block()?;
-            let selected = self.resolve_outbound_for_target(tag, entry, target, original)?;
+            let selected =
+                self.resolve_outbound_for_target(tag, entry, target, original, manager)?;
             if selected.node.is_none() && !tag.eq_ignore_ascii_case("direct") {
                 crate::observe::flows::dns::decision("rejected", Some("no_available_outbound"));
                 anyhow::bail!("DNS upstream outbound '{tag}' has no available node");
@@ -322,31 +336,36 @@ impl UpstreamPool {
             mac: None,
             dscp: None,
         };
-        let (outbound_name, evaluation_id) =
-            if let Some(router) = self.traffic_router_snapshot.read().as_ref() {
-                crate::observe::flows::dns::route_upstream(router, &connection)
-            } else {
-                let router_cell = self.traffic_router.read().clone();
-                let Some(router) = router_cell else {
-                    debug!("DNS dial leaf (no traffic router): direct");
-                    return Ok(DnsDialRoute {
-                        observation: crate::observe::flows::dns::outbound_evidence(
-                            "direct",
-                            crate::observe::vocab::RoutingSource::Builtin,
-                            None,
-                            None,
-                            target,
-                            Default::default(),
-                        ),
-                        target,
-                        node: None,
-                        feedback: None,
-                        health: None,
-                    });
-                };
-                let router = router.read().await;
-                crate::observe::flows::dns::route_upstream(&router, &connection)
-            };
+        #[cfg(test)]
+        {
+            let pause = self.routing_pause.lock().take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        let router = pinned_router
+            .as_ref()
+            .or_else(|| live.as_ref().map(|g| &g.router));
+        let (outbound_name, evaluation_id) = if let Some(router) = router {
+            crate::observe::flows::dns::route_upstream(router, &connection)
+        } else {
+            debug!("DNS dial leaf (no traffic router): direct");
+            return Ok(DnsDialRoute {
+                observation: crate::observe::flows::dns::outbound_evidence(
+                    "direct",
+                    crate::observe::vocab::RoutingSource::Builtin,
+                    None,
+                    None,
+                    target,
+                    Default::default(),
+                ),
+                target,
+                node: None,
+                feedback: None,
+                health: None,
+            });
+        };
         debug!(
             "DNS dial route: {} {}:{} (host={}) l4={} → outbound '{}'",
             entry.endpoint.host,
@@ -375,7 +394,8 @@ impl UpstreamPool {
                 health: None,
             });
         }
-        let selected = self.resolve_outbound_for_target(&outbound_name, entry, target, original)?;
+        let selected =
+            self.resolve_outbound_for_target(&outbound_name, entry, target, original, manager)?;
         if selected.node.is_none() {
             crate::observe::flows::dns::decision("rejected", Some("no_available_outbound"));
             anyhow::bail!(

@@ -215,7 +215,7 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
         )
         .await
         .unwrap();
-    let original = first_snapshot.config.clone();
+    let original = first_snapshot.published.config.clone();
     let mut first_admission = Some(EndpointAdmission::new(first_snapshot, &budget).unwrap());
     let now = Instant::now();
     let (received, first_receive) = scope.receive_admitted_with_source(
@@ -233,7 +233,9 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
     assert!(first_admission.is_none());
     let mut next = (*original).clone();
     next.global.connect_timeout_ms += 1;
-    *handle.config.write().await = Arc::new(next);
+    handle
+        .published
+        .update_for_test(|g| g.config = Arc::new(next));
     let second_snapshot = handle
         .prepare_packet_routing_snapshot(
             scope.scope(),
@@ -247,7 +249,7 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
         )
         .await
         .unwrap();
-    let newer = second_snapshot.config.clone();
+    let newer = second_snapshot.published.config.clone();
     let mut second_admission = Some(EndpointAdmission::new(second_snapshot, &budget).unwrap());
     scope.receive_admitted_with_source(&syn(first), now, &mut second_admission, false, |_, _| true);
     assert!(
@@ -274,11 +276,11 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
         (first, second)
     );
     assert!(Arc::ptr_eq(
-        &first_flow.take_routing().unwrap().config,
+        &first_flow.take_routing().unwrap().published.config,
         &original
     ));
     assert!(Arc::ptr_eq(
-        &second_flow.take_routing().unwrap().config,
+        &second_flow.take_routing().unwrap().published.config,
         &newer
     ));
     scope.shutdown(true);
@@ -658,7 +660,7 @@ async fn startup_failure_waits_for_owned_output_and_supervisor_cleanup() {
         let (scope, scope_owner) = scope(&budget);
         let (plane, _health) = local_plane().await;
         let stopped = Arc::clone(&plane.shutdown_requested);
-        let config = Arc::clone(&plane.config);
+        let config = plane.policy_backend_handle();
         let config_guard = config.write().await;
         let opening = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1);
         let mut opening = Box::pin(opening);

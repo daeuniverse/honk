@@ -239,9 +239,9 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "old")
@@ -255,9 +255,9 @@ async fn refresh_replays_before_busy_and_success_waits_for_real_runtime_publicat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "new")
@@ -306,9 +306,9 @@ async fn failed_fetch_and_failed_merge_preserve_previously_accepted_nodes() {
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .any(|node| node.name == "old" && node.subscription_id == Some(subscription.id))
@@ -406,7 +406,7 @@ async fn removed_provider_late_fetch_is_rejected_and_retained_replay_remains_ava
         .await
         .unwrap();
     let socket = origin.next().await;
-    let mut replacement = fixture.state.config.read().await.as_ref().clone();
+    let mut replacement = fixture.state.published.load().config.as_ref().clone();
     replacement.subscriptions.clear();
     fixture.reload(replacement).await;
     respond(socket, NEW).await;
@@ -415,9 +415,9 @@ async fn removed_provider_late_fetch_is_rejected_and_retained_replay_remains_ava
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .all(|node| node.subscription_id != Some(subscription.id))
@@ -495,7 +495,7 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
         .await
         .unwrap();
     let socket = origin.next().await;
-    let mut replacement = fixture.state.config.read().await.as_ref().clone();
+    let mut replacement = fixture.state.published.load().config.as_ref().clone();
     replacement.subscriptions[0].url = replacement_origin.subscription().url;
     fixture.reload(replacement).await;
     respond(socket, NEW).await;
@@ -504,9 +504,9 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
     assert!(
         fixture
             .state
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .all(|node| node.name != "new")
@@ -521,9 +521,9 @@ async fn same_uuid_replacement_cannot_publish_old_fetch_or_borrow_new_authorizat
         loop {
             if fixture
                 .state
+                .published
+                .load()
                 .config
-                .read()
-                .await
                 .nodes
                 .iter()
                 .any(|node| node.name == "replacement")
@@ -590,9 +590,12 @@ async fn provider_snapshot_is_immutable_and_unknown_cursor_is_expired() {
         resumed["providers"],
         json!(&all["providers"].as_array().unwrap()[2..])
     );
-    let mut changed = fixture.state.config.read().await.as_ref().clone();
+    let mut changed = fixture.state.published.load().config.as_ref().clone();
     changed.subscriptions.clear();
-    *fixture.state.config.write().await = Arc::new(changed);
+    fixture
+        .state
+        .published
+        .update_for_test(|g| g.config = Arc::new(changed));
     let mut rest = Vec::new();
     let mut next = cursor.to_owned();
     loop {
@@ -854,9 +857,11 @@ async fn refresh_without_subscription_owner_is_unsupported_not_retryable() {
         url: "http://127.0.0.1:9/provider".into(),
         ..Default::default()
     };
-    Arc::make_mut(&mut *state.config.write().await)
-        .subscriptions
-        .push(subscription.clone());
+    state.published.update_for_test(|g| {
+        Arc::make_mut(&mut g.config)
+            .subscriptions
+            .push(subscription.clone())
+    });
     let request = Request::post(format!("/api/v1/providers/{}/refresh", subscription.id))
         .body(axum::body::Body::empty())
         .unwrap();

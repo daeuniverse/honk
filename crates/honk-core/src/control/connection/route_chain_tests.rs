@@ -45,7 +45,7 @@ async fn race_rows(
     target: SocketAddr,
     connect: Duration,
 ) -> anyhow::Result<Option<dial::TcpDialWinner>> {
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     handle
         .race_candidates(
             rows,
@@ -133,7 +133,7 @@ async fn a_first_hop_failure_counts_against_the_leaf_only() {
     }
     assert!(!demoted(&handle, &front) && !demoted(&handle, &land));
 
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..2 {
         race(&handle, &route, &generation).await;
     }
@@ -168,10 +168,10 @@ async fn a_collapsed_exit_counts_only_its_proxy_socket_refusal() {
             config.ensure_builtin_nodes();
             let plane = crate::control::tests::support::control_plane(config);
             let handle = plane.spawn_handle();
-            let manager = handle.group_manager.read().clone();
-            let generation = handle.runtime_registry.read().clone();
+            let manager = handle.published.load().group_manager.clone();
+            let generation = handle.published.load().runtime_registry.clone();
             let selected = crate::control::reload::resolve_outbound_plan_for_target(
-                handle.config.read().await.as_ref(),
+                handle.published.load().config.as_ref(),
                 &manager,
                 "proxy",
                 &tcp_score_context(destination, None, IpVersion::V4),
@@ -244,7 +244,7 @@ async fn downstream_eof_without_a_typed_cause_does_not_demote_either_hop() {
     let front = socks5("front", relay.addr.port());
     let route = route(&front, &land);
     let (_control, handle) = control(&[&front, &land], &[&front], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..2 {
         race(&handle, &route, &generation).await;
     }
@@ -280,7 +280,7 @@ async fn a_front_refusal_does_not_demote_the_exit_for_another_front() {
     let good = socks5("good", good_relay.addr.port());
     let bad_route = route(&front, &land);
     let (_control, handle) = control(&[&front, &good, &land], &[&front, &good], &land);
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let select = |family| {
         let context = crate::group::ScoreSelectionContext::aggregate(
             crate::group::SelectionNetwork::Tcp,
@@ -290,7 +290,7 @@ async fn a_front_refusal_does_not_demote_the_exit_for_another_front() {
         manager.selection_plan_for_target("proxy", &context)
     };
     assert_eq!(select(IpVersion::V4).entries[0].node.id, front.id);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..10 {
         race(&handle, &bad_route, &generation).await;
     }
@@ -349,7 +349,7 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     };
     let plane = crate::control::tests::support::control_plane(config.clone());
     let handle = plane.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let set_pin = |member| {
         manager
             .set_selector_choice("pin", member, SelectorNetworks::Tcp)
@@ -380,7 +380,7 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     assert_eq!(immediate.target.node.id, first.id);
     assert_eq!(delayed.target.route().unwrap().hops(), [a.id, land.id]);
 
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let observation = ConnectionObservation::default();
     tokio::time::pause();
     let race = handle.race_candidates(
@@ -444,7 +444,7 @@ async fn a_write_only_exit_does_not_clear_failure_streaks_at_open() {
     exit.id = exit.derive_id();
     let path = route(&front, &exit);
     let (_control, handle) = control(&[&front, &exit], &[&front], &exit);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let strike = || {
         handle
             .alive_set
@@ -485,7 +485,7 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
         ..Default::default()
     });
     let handle = plane.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let dst = "127.0.0.1:443".parse().unwrap();
     let context = tcp_score_context(dst, None, IpVersion::V4);
     let source = || {
@@ -509,7 +509,7 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     };
     assert_eq!(state(), ScoreVerificationState::ObservedUsable);
     let before = manager.score_state().root_business_starts();
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let paths = [ResolvedCandidate {
         feedback: Some(source()),
         ..ResolvedCandidate::unscored(path)
@@ -592,7 +592,7 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             )?;
             let handle = plane.spawn_handle();
             let retirement = TestRetirement::start(&handle);
-            let manager = handle.group_manager.read().clone();
+            let manager = handle.published.load().group_manager.clone();
             let context = tcp_score_context(dst, None, IpVersion::V4);
             let feedback = || {
                 manager
@@ -693,7 +693,7 @@ async fn a_route_success_clears_the_leaf_failure_streak() {
     let land = socks5("land", land_relay.addr.port());
     let route = route(&front, &land);
     let (_control, handle) = control(&[&front, &land], &[&front], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let fail = |node: &Node| {
         super::super::report_dial_failure_origin_if_current(
             &generation,
@@ -748,7 +748,7 @@ async fn a_chain_leaf_ending_at_the_exit_reports_its_success() {
         collapse: crate::group::ExitCollapse::None,
     };
     let (_control, handle) = control(&[&front, &land, &chain], &[&chain], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let fail = |node: &Node| {
         super::super::report_dial_failure_origin_if_current(
             &generation,
@@ -833,7 +833,7 @@ async fn a_losing_route_deposits_nothing_for_its_leaf() -> anyhow::Result<()> {
         let exit = socks5("exit", exit_addr.port());
         let route = route(&leaf, &exit);
         let (_control, handle) = control(&[&win, &leaf, &exit], &[&leaf], &exit);
-        let generation = handle.runtime_registry.read().clone();
+        let generation = handle.published.load().runtime_registry.clone();
         let tasks_before = tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks();
@@ -932,7 +932,7 @@ async fn a_route_relay_replenishes_no_pool() -> anyhow::Result<()> {
             )?;
             let handle = control.spawn_handle();
             let retirement = TestRetirement::start(&handle);
-            let generation = handle.runtime_registry.read().clone();
+            let generation = handle.published.load().runtime_registry.clone();
             assert_eq!(generation.dial_limit(), 1);
             let pool = &handle.connection_pool;
             let generation_id = generation.generation();

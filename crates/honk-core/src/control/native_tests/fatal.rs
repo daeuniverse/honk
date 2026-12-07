@@ -31,7 +31,7 @@ async fn fatal_selector_releases_real_config_and_subscription_shutdown_before_cq
         let native = crate::native_api::observation::NativeObservation::attach(&mut plane).await;
         let mut phase = plane.observe_phase();
         let commands = plane.command_sender();
-        let active_config = Arc::clone(&plane.config);
+        let active_config = plane.published();
         let tracker = Arc::clone(&plane.connection_tracker);
         tracker.enable();
         let mut subscriptions = SubscriptionSupervisor::prepare(&mut honk_config::Config::default(), None, Vec::new()).await.unwrap();
@@ -44,9 +44,9 @@ async fn fatal_selector_releases_real_config_and_subscription_shutdown_before_cq
         service.attach_phase(phase.clone());
         let coordinator = service.start(
             crate::native_api::store::SourceStore::File(entry.into()), None,
-            directory.path().to_path_buf(), Arc::clone(&active_config), plane.log_files(),
+            directory.path().to_path_buf(), active_config.clone(), plane.log_files(),
             plane.startup_downgrades(),
-            plane.diagnostics_handle(), commands.clone(), subscription_handle.clone(),
+            commands.clone(), subscription_handle.clone(),
         ).await;
         let (endpoints, mut owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 4).await.unwrap();
         endpoints.capture_ready().unwrap();
@@ -100,7 +100,7 @@ async fn fatal_selector_releases_real_config_and_subscription_shutdown_before_cq
         coordinator.shutdown().await;
         assert_eq!(subscriptions.shutdown().await.unwrap(), 0);
         assert!(futures::poll!(&mut failed).is_pending(), "pre-close permit still owns a possible acknowledgement");
-        let (late_command, late_reply) = reload((**active_config.read().await).clone());
+        let (late_command, late_reply) = reload((*active_config.load().config).clone());
         late_permit.send(late_command);
         assert!(late_reply.await.is_err());
         assert!(failed.await.is_err());

@@ -425,9 +425,9 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         IpVersion::V4,
     );
     let check = async |generation| -> anyhow::Result<()> {
-        let manager = handle.group_manager.read().clone();
+        let manager = handle.published.load().group_manager.clone();
         let name = {
-            let owned = handle.config.read().await;
+            let owned = handle.published.load().config.clone();
             let backend = handle.ebpf.read().await;
             assert_eq!(backend.routing_policy_generation(), generation);
             assert_eq!(
@@ -468,20 +468,21 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 },
                 ..Default::default()
             });
-            let (mut route, _) = handle
-                .prepare_routing(
-                    DialMode::Ip,
-                    &info,
-                    false,
-                    Some(&handoff),
-                    Some(name.as_str()),
-                    false,
-                )
-                .await;
-            let decision = handle
-                .apply_mode_override(&mut route, OutboundConstraint::Group)
-                .await;
-            let active = handle.config.read().await;
+            let (mut route, _) = handle.prepare_routing(
+                &handle.published.load(),
+                DialMode::Ip,
+                &info,
+                false,
+                Some(&handoff),
+                Some(name.as_str()),
+                false,
+            );
+            let decision = handle.apply_mode_override(
+                &handle.published.load(),
+                &mut route,
+                OutboundConstraint::Group,
+            );
+            let active = handle.published.load().config.clone();
             let plan = resolve_outbound_plan_for_target(
                 &active,
                 &manager,
@@ -511,12 +512,12 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         name: "third".into(),
         ..Default::default()
     });
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await?;
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await?;
     check(generation).await?;
     assert_udp_handoff_generations(&handle, base + 2, "third", &[], &[generation]).await;
     {
-        let manager = cp.group_manager.read();
+        let manager = cp.published.load().group_manager.clone();
         assert!(
             handle
                 .staged_udp_outbound(&config, &manager, "third", OutboundConstraint::Group)
@@ -534,10 +535,10 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
     );
     check(generation + 1).await?;
     config.groups.retain(|group| group.name != "north");
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await?;
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await?;
     assert_udp_handoff_generations(&handle, base, "north", &[], &[generation + 1]).await;
-    let manager = cp.group_manager.read();
+    let manager = cp.published.load().group_manager.clone();
     assert!(
         handle
             .staged_udp_outbound(&config, &manager, "north", OutboundConstraint::Group)
@@ -598,8 +599,8 @@ async fn apply_udp_slot_config(cp: &ControlPlane, config: &Config) {
 }
 
 async fn reload_udp_slot_manager(cp: &ControlPlane, config: &Config) -> anyhow::Result<()> {
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await
 }
 
 async fn assert_udp_handoff_generations(
@@ -679,7 +680,8 @@ async fn udp_handoff_full_capability_flips_publish_fresh_roots() -> anyhow::Resu
     let (root, initial) = udp_routing_root(&handle).await;
     let mut chained = flat.clone();
     chained.groups[1].nodes[0] = chain;
-    *cp.config.write().await = Arc::new(chained.clone());
+    cp.published
+        .update_for_test(|g| g.config = Arc::new(chained.clone()));
     apply_udp_slot_config(&cp, &chained).await;
     let (chain_root, chain_floor) = udp_routing_root(&handle).await;
     assert_eq!((chain_root, chain_floor), (root ^ 1, initial + 2));
@@ -978,7 +980,8 @@ async fn udp_handoff_revalidates_the_original_group_after_a_mode_replacement() -
         let backend = handle.ebpf.read().await;
         handle.capture_udp_group(OWNER_SLOT, generation, backend.routing_policy_generation())
     };
-    let revalidate = |proof| handle.revalidate_udp_group(&handle.group_manager.read(), proof);
+    let revalidate =
+        |proof| handle.revalidate_udp_group(&handle.published.load().group_manager.clone(), proof);
     let choose = async |proof: &UdpGroupProof| {
         let mut route = RoutingDecision {
             outbound: proof.name().to_owned(),
@@ -986,9 +989,11 @@ async fn udp_handoff_revalidates_the_original_group_after_a_mode_replacement() -
             mark: None,
             ..Default::default()
         };
-        handle
-            .apply_mode_override(&mut route, OutboundConstraint::Group)
-            .await
+        handle.apply_mode_override(
+            &handle.published.load(),
+            &mut route,
+            OutboundConstraint::Group,
+        )
     };
 
     let original = capture(0).await?;
@@ -1039,7 +1044,7 @@ impl RouteFixture {
             groups,
             ..Default::default()
         });
-        let generation = control.runtime_registry.read().clone();
+        let generation = control.published.load().runtime_registry.clone();
         Self {
             control,
             generation,
@@ -1051,8 +1056,8 @@ impl RouteFixture {
         handle: &ControlPlaneHandle,
         root: &str,
     ) -> (Arc<GroupManager>, crate::control::reload::ResolvedScorePlan) {
-        let config = handle.config.read().await;
-        let manager = handle.group_manager.read().clone();
+        let config = handle.published.load().config.clone();
+        let manager = handle.published.load().group_manager.clone();
         let plan = crate::control::reload::resolve_outbound_plan_for_target(
             &config,
             &manager,
@@ -1125,7 +1130,7 @@ async fn fifty_front_connection_refusals_disable_only_its_udp_carrier_role() {
     let handle = fixture.control.spawn_handle();
     // This fixture models an exit-only physical hop without a periodic probe registration.
     handle.alive_set.remove_node(hops[0]);
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     for _ in 0..50 {
         assert!(manager.udp_route_path_available(
             hops[0],
@@ -1357,8 +1362,9 @@ async fn selected_block_after_ready_prevents_the_first_trojan_datagram() {
     driver.wait_ready().await.unwrap();
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     handle
+        .published
+        .load()
         .group_manager
-        .read()
         .set_selector_choice("g", "block", crate::group::SelectorNetworks::Udp)
         .unwrap();
     driver.start(lease.take_first().unwrap()).unwrap();

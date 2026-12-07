@@ -53,7 +53,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     };
     let control = crate::control::tests::support::control_plane(config);
     let mut handle = control.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let generation = Arc::new(
         honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
             &nodes, 1, 4, 0, false, None,

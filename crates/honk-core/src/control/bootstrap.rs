@@ -125,15 +125,7 @@ impl ControlPlane {
             })));
         }
         group_manager.publish_selected_probe_nodes();
-        // Custom-URL member resolution: a group's members are probed via
-        // their current picks (delay_test_members = tag → representative
-        // leaf), so sub-group members are measured through whatever leaf
-        // they currently select, and the tag keeps the result. The cell
-        // keeps working across reloads (the manager inside is swapped).
-        let group_manager = group_manager.into_shared();
-        // Per-node runtime registry (single owner of session-layer
-        // resources, keyed by Node.id). Invalid node sets (nil/duplicate
-        // UUIDs) are a fatal config error at startup.
+        let group_manager = Arc::new(group_manager);
         let dial_limit = resource_budget.clamp_dials(config.global.max_concurrent_dials);
         let (runtime_registry, _) =
             honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
@@ -145,12 +137,9 @@ impl ControlPlane {
                 None,
             )
             .map_err(|e| anyhow::anyhow!("invalid node set: {}", e))?;
-        group_manager
-            .read()
-            .bind_transport_quality(&runtime_registry);
+        let runtime_registry = Arc::new(runtime_registry);
+        group_manager.bind_transport_quality(&runtime_registry);
         runtime_registry.activate_background_dial_admission();
-        let runtime_registry = runtime_registry.into_shared();
-        alive_set.set_runtime_registry(&runtime_registry);
         info!(
             nofile = resource_budget.effective_nofile,
             fixed = resource_budget.fixed_reserve,
@@ -166,27 +155,21 @@ impl ControlPlane {
             dns_udp_queries = resource_budget.dns_udp_queries,
             "Control-plane descriptor budget"
         );
-        let outbound_runtime = runtime_registry.read().clone();
-        dns_upstream_pool.set_runtime_generation(Arc::clone(&outbound_runtime))?;
-        install_url_member_resolver(&alive_set, group_manager.clone(), None);
+        dns_upstream_pool.set_runtime_generation(Arc::clone(&runtime_registry))?;
 
         let (dns_audit, dns_audit_worker) = crate::audit::DnsAuditWorker::start(&config.global)?;
-        let pinned_router = Arc::new(router.clone());
-        let pinned_groups = group_manager.read().clone();
-        dns_upstream_pool.set_group_manager_snapshot(Arc::clone(&pinned_groups));
+        let pinned_router = Arc::new(router);
+        dns_upstream_pool.set_group_manager_snapshot(Arc::clone(&group_manager));
         dns_upstream_pool.set_traffic_router_snapshot(Arc::clone(&pinned_router));
-        let initial_routing_plan = Arc::new(Self::compile_routing_plan(&config, &router)?);
+        let initial_routing_plan = Arc::new(Self::compile_routing_plan(&config, &pinned_router)?);
         ebpf.publish_routing_plan(&initial_routing_plan, &[])
             .map_err(|error| anyhow::anyhow!("publish initial routing policy: {error:#}"))?;
-        pinned_groups.publish_route_health_with_udp(config.global.udp_check_dns.as_deref());
-        let snapshot = initial_route_connectivity(&initial_routing_plan, &pinned_groups);
+        group_manager.publish_route_health_with_udp(config.global.udp_check_dns.as_deref());
+        let snapshot = initial_route_connectivity(&initial_routing_plan, &group_manager);
         publish_group_connectivity(ebpf.as_mut(), &snapshot)?;
         let initial_generation = ebpf.routing_policy_generation();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
-        let diagnostics = crate::config_diagnostics::ActiveDiagnostics::default();
         let connection_tracker = host.tracker();
-        let router_arc = Arc::new(RwLock::new(router));
-        let interrupt_groups = config.groups.clone();
         #[cfg(target_os = "linux")]
         let polling = config
             .datapath
@@ -196,9 +179,8 @@ impl ControlPlane {
         let config = Arc::new(config);
         let initial_routing_plan = routing_matcher::ActiveRoutingPlan::new(
             initial_routing_plan,
-            &pinned_groups,
+            &group_manager,
             initial_generation,
-            &config,
         );
         let initial_runtime =
             crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
@@ -206,9 +188,9 @@ impl ControlPlane {
                 forwarder: dns_forwarder.clone(),
                 routing_projection: Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
                     0,
-                    pinned_router,
+                    Arc::clone(&pinned_router),
                 )),
-                outbound_runtime: Some(outbound_runtime),
+                outbound_runtime: Some(Arc::clone(&runtime_registry)),
                 transport: dns_upstream_pool,
             });
         let runtime_provider = Arc::new(crate::dns::runtime::DnsServiceProvider::new(
@@ -231,10 +213,13 @@ impl ControlPlane {
         // stays for node hostnames and startup. The same hook backs the
         // urltest (clash delay) measurements.
         let resolver: crate::outbound::ResolveHook = {
-            let service = dns_controller.dns_service();
+            let dns = Arc::downgrade(&dns_controller);
             Arc::new(move |host: String, port: u16| {
-                let service = service.clone();
+                let dns = dns.upgrade();
                 Box::pin(async move {
+                    let service = dns
+                        .ok_or(honk_outbound::proxy::PacketRejection::Cancelled)?
+                        .dns_service();
                     service.resolve_name(&host).await.map(|addresses| {
                         addresses
                             .ipv4
@@ -256,11 +241,23 @@ impl ControlPlane {
                 super::probers::needs_quic_probe(&config),
             ))
         });
-        let config_arc = Arc::new(RwLock::new(config));
+        let published = PublishedGenerationHandle::new(PublishedGeneration {
+            generation: 0,
+            config,
+            router: pinned_router,
+            group_manager: Arc::clone(&group_manager),
+            runtime_registry,
+            diagnostics: Arc::default(),
+            catalog: None,
+        });
+        let weak = published.downgrade();
+        alive_set.set_runtime_registry(Arc::new(move || {
+            weak.upgrade().map(|g| Arc::clone(&g.runtime_registry))
+        }));
+        install_url_member_resolver(&alive_set, published.downgrade(), None);
         let control_plane = Self {
             dns_audit: dns_audit_worker,
-            config: config_arc,
-            diagnostics: Arc::new(parking_lot::RwLock::new(diagnostics)),
+            published,
             reload_lock: tokio::sync::Mutex::new(()),
             log_files: LogFiles {
                 cli_override: None,
@@ -269,12 +266,9 @@ impl ControlPlane {
             startup_downgrades: StartupDowngrades::default(),
             ebpf: ebpf_arc,
             tc_kernel,
-            router: router_arc,
             proxy_registry,
             dns_resolver,
             dns_controller,
-            group_manager,
-            runtime_registry,
             stats: Arc::new(StatsManager::with_tcp_flow_limit(
                 resource_budget.active_tcp_flows,
             )),
@@ -344,6 +338,10 @@ impl ControlPlane {
             reload_slow_path_entries: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             pre_dns_publication_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_root: None,
+            #[cfg(test)]
+            routing_pause: None,
             #[cfg(all(test, feature = "clash-api"))]
             clash_publication_pause: parking_lot::Mutex::new(None),
             #[cfg(feature = "legacy-tc")]
@@ -353,15 +351,15 @@ impl ControlPlane {
         // interrupt_connections: when a group's selected node changes, close
         // its tracked connections so they re-dial through the new node.
         install_interrupt_callback(
-            &control_plane.group_manager.read(),
-            &interrupt_groups,
+            &group_manager,
+            &control_plane.published.load().config.groups,
             &control_plane.connection_tracker,
-            &control_plane.diagnostics,
+            &control_plane.published,
             0,
             None,
         );
         install_selector_warm_callback(
-            &control_plane.group_manager.read(),
+            &group_manager,
             &control_plane.selector_warm_notify,
             &control_plane.alive_set,
         );
@@ -467,21 +465,25 @@ impl ControlPlane {
     pub(super) fn install_node_death_callback(&self) {
         let pool = self.connection_pool.clone();
         let udp_pool = Arc::downgrade(&self.udp_pool);
-        let config_for_purge = self.config.clone();
-        let runtime_registry = self.runtime_registry.clone();
+        let published = self.published.downgrade();
         self.alive_set.set_death_callback(Some(Box::new(
             move |node_id: uuid::Uuid, _name: &str| {
                 if let Some(udp_pool) = udp_pool.upgrade() {
                     udp_pool.remove_by_node(node_id);
                 }
-                let generation = runtime_registry.read().generation();
-                let node_addr = config_for_purge.try_read().ok().and_then(|c| {
-                    c.nodes
+                if let Some(current) = published.upgrade() {
+                    let node_addr = current
+                        .config
+                        .nodes
                         .iter()
                         .find(|n| n.id == node_id)
-                        .map(|n| format!("{}:{}", n.host(), n.port))
-                });
-                pool.purge_node(node_addr.as_deref(), generation, node_id);
+                        .map(|n| format!("{}:{}", n.host(), n.port));
+                    pool.purge_node(
+                        node_addr.as_deref(),
+                        current.runtime_registry.generation(),
+                        node_id,
+                    );
+                }
             },
         )));
         let routed_pool = Arc::downgrade(&self.udp_pool);
@@ -497,11 +499,14 @@ impl ControlPlane {
 
 pub(super) fn install_url_member_resolver(
     alive_set: &crate::outbound::AliveDialerSet,
-    group_manager: SharedGroupManager,
+    published: WeakPublishedGeneration,
     native: Option<Arc<crate::observe::Observation>>,
 ) {
     alive_set.set_url_member_resolver(Some(Arc::new(move |group: &str| {
-        let manager = group_manager.read();
+        let Some(current) = published.upgrade() else {
+            return Vec::new();
+        };
+        let manager = &current.group_manager;
         if let Some(native) = &native {
             let identity = native.catalog.snapshot();
             let group_id = identity

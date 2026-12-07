@@ -4301,7 +4301,7 @@ mod p23a_dial_admission_and_semaphore_tests {
         );
         let shared_registry = Arc::new(parking_lot::RwLock::new(Arc::clone(&generation)));
         let alive = AliveDialerSet::new();
-        alive.set_runtime_registry(&shared_registry);
+        alive.bind_test_registry(&shared_registry);
         let node_id = Uuid::new_v4();
         alive.register_node(node_id, "raw-tcp-node".to_string(), Some(addr.to_string()));
 

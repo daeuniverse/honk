@@ -241,7 +241,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
     handle.connection_tracker.enable();
     handle.connection_tracker.enable_native();
     let plan = crate::control::reload::resolve_group_outbound_plan_for_target(
-        &handle.group_manager.read(),
+        &handle.published.load().group_manager.clone(),
         MEASURED_SELECTOR,
         &tcp_score_context(destination, None, IpVersion::V4),
     );
@@ -261,7 +261,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
     assert_eq!(
         handle
             .proxy_registry
-            .can_handoff_packet_direct(&handle.runtime_registry.read(), selected),
+            .can_handoff_packet_direct(&handle.published.load().runtime_registry.clone(), selected),
         exits.is_none(),
         "validate Direct authorization before establishing the packet flow"
     );

@@ -759,27 +759,23 @@ async fn query_paused_in_leaf_routing_cannot_publish_after_close() {
         )
         .expect("pool"),
     );
-    let traffic = Arc::new(tokio::sync::RwLock::new(
+    pool.set_traffic_router_snapshot(Arc::new(
         Router::new(&[], "direct").expect("traffic router"),
     ));
-    pool.set_traffic_router(Some(Arc::clone(&traffic)));
-    let baseline_refs = Arc::strong_count(&traffic);
-    let write_guard = traffic.write().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *pool.routing_pause.lock() = Some((entered.clone(), release.clone()));
     let query_pool = Arc::clone(&pool);
     let query = tokio::spawn(async move { query_pool.query("tcp", &[0_u8; 12]).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while Arc::strong_count(&traffic) == baseline_refs {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("query paused in leaf routing");
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("query paused in leaf routing");
 
     // When
     tokio::time::timeout(Duration::from_secs(1), pool.close())
         .await
         .expect("leaf routing must not hold a query-admission permit");
-    drop(write_guard);
+    release.notify_one();
     let result = query.await.expect("query task");
     server.abort();
     let _ = server.await;

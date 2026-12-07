@@ -291,38 +291,32 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
                 Some(Arc::clone(&alive)),
             ))
         };
-        let (groups, proxy, runtimes, config) = if let Some(plane) = &plane {
-            (
-                plane.group_manager(),
-                plane.proxy_registry(),
-                plane.runtime_registry(),
-                plane.config_handle(),
-            )
+        let (published, proxy) = if let Some(plane) = &plane {
+            (plane.published(), plane.proxy_registry())
         } else {
             let manager = make_manager(&config);
             manager.publish_route_health();
-            let groups = Arc::new(parking_lot::RwLock::new(manager));
-            let proxy = Arc::new(ProxyRegistry::default_resolver().unwrap());
             let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
-            let runtimes = Arc::new(parking_lot::RwLock::new(generation));
             (
-                groups,
-                proxy,
-                runtimes,
-                Arc::new(RwLock::new(Arc::new(config))),
+                PublishedGenerationHandle::fixture(
+                    Arc::new(config),
+                    Arc::new(Router::new(&[], "direct").unwrap()),
+                    manager,
+                    generation,
+                ),
+                Arc::new(ProxyRegistry::default_resolver().unwrap()),
             )
         };
-        let manager = groups.read().clone();
-        let generation = runtimes.read().clone();
+        let initial = published.load();
+        let manager = initial.group_manager.clone();
+        let generation = initial.runtime_registry.clone();
         let target = selected_route(&manager);
         let route = *target.route().unwrap();
         assert_eq!(route.hops(), [leaf_id, exit_id]);
         alive.set_route_http_probe(Arc::new(ProxyHttpProber::new(
-            Arc::clone(&config),
+            published.downgrade(),
             Arc::clone(&proxy),
-            Arc::clone(&runtimes),
             "HEAD".into(),
-            Arc::clone(&groups),
         )));
 
         let revision = manager.route_health_revision("root");
@@ -381,7 +375,7 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
             let dns = plane.dns_controller.runtime_provider();
             let before = dns.current_generation().get();
             let retired_receipt = revision.admit();
-            let mut candidate = config.read().await.as_ref().clone();
+            let mut candidate = published.load().config.as_ref().clone();
             candidate.groups[0].final_outbound = None;
             assert!(
                 plane
@@ -389,14 +383,14 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
                     .await
             );
             assert_eq!(dns.current_generation().get(), before + 1);
-            let active = runtimes.read().clone();
+            let active = published.load().runtime_registry.clone();
             for id in [leaf_id, exit_id] {
                 assert!(Arc::ptr_eq(
                     &generation.get(&id).unwrap(),
                     &active.get(&id).unwrap(),
                 ));
             }
-            let current = groups.read().clone();
+            let current = published.load().group_manager.clone();
             assert!(!Arc::ptr_eq(&manager, &current));
             assert!(!manager.report_route_failure(
                 "root",
@@ -499,16 +493,14 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
         assert!(request.contains(&format!("\r\nHost: check.invalid:{}\r\n", addr.port())));
         assert!(!manager.route_prefix_available(&route, IpVersion::V4));
         if matches!(response, Reply::Replace) {
-            let mut accepted = config.write().await;
-            let mut published = groups.write();
-            let mut runtime = runtimes.write();
-            let mut replacement = (**accepted).clone();
-            replacement.groups[0].check_url = Some("http://replacement.invalid/health".into());
-            let manager = make_manager(&replacement);
-            *runtime = Arc::new(OutboundRuntimeRegistry::build(&replacement.nodes).unwrap());
-            *accepted = Arc::new(replacement);
-            manager.publish_route_health();
-            *published = manager;
+            published.update_for_test(|g| {
+                let config = Arc::make_mut(&mut g.config);
+                config.groups[0].check_url = Some("http://replacement.invalid/health".into());
+                g.runtime_registry =
+                    Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+                g.group_manager = make_manager(config);
+                g.group_manager.publish_route_health();
+            });
         }
         let reply: &[u8] = match response {
             Reply::Valid | Reply::ValidWithSibling | Reply::Replace => {
@@ -541,7 +533,7 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
             expected_exit_requests,
             "{response:?}"
         );
-        let manager = groups.read();
+        let manager = published.load().group_manager.clone();
         assert_eq!(
             manager.route_prefix_available(&route, IpVersion::V4),
             recovered,

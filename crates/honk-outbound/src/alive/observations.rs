@@ -1,5 +1,5 @@
 use super::{AliveDialerSet, IpVersion, ManualDelay, ProbeDomain, RegisteredNode, Registrations};
-use crate::runtime::{NodeRuntime, OutboundRuntimeRegistry, SharedRuntimeRegistry};
+use crate::runtime::{NodeRuntime, OutboundRuntimeRegistry};
 use honk_config::{node::Node, types::NodeProtocol};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -340,9 +340,8 @@ impl AliveDialerSet {
     pub fn clash_node_ticket(
         &self,
         node: &Node,
-        published: &SharedRuntimeRegistry,
-    ) -> (Arc<OutboundRuntimeRegistry>, ProbeTicket) {
-        let current = published.read();
+        current: &Arc<OutboundRuntimeRegistry>,
+    ) -> ProbeTicket {
         let ticket = self.probe_ticket(node.id);
         if ticket.registration.is_some()
             || matches!(
@@ -350,13 +349,21 @@ impl AliveDialerSet {
                 NodeProtocol::Direct | NodeProtocol::Block | NodeProtocol::Chain
             )
         {
-            return (Arc::clone(&current), ticket);
+            return ticket;
         }
         let Some(runtime) = current.get_ref(&node.id).filter(|r| r.matches_config(node)) else {
-            return (Arc::clone(&current), ticket);
+            return ticket;
         };
         let mut registered = self.registered.write();
         let mut ticket = self.probe_ticket_locked(node.id, &registered);
+        if self
+            .runtime_registry
+            .get()
+            .and_then(|load| load())
+            .is_none_or(|r| !r.retains_dial_path(current, &node.id))
+        {
+            return ticket;
+        }
         if ticket.registration.is_none() {
             let slot = registered
                 .manual_delays
@@ -367,7 +374,7 @@ impl AliveDialerSet {
             }
             ticket.manual_delay = Some(Arc::clone(&slot.ticket));
         }
-        (Arc::clone(&current), ticket)
+        ticket
     }
 
     /// The scalar Clash history may also contain a restored or traffic sample.
@@ -395,14 +402,15 @@ impl AliveDialerSet {
     /// Both its physical dial path and its health registration must still match.
     pub fn record_urltest_latency(
         &self,
-        published: &crate::runtime::SharedRuntimeRegistry,
         generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
         ticket: &ProbeTicket,
         measurement: ProbeMeasurement,
     ) {
         if let Some(captured) = &ticket.manual_delay {
-            let current = published.read();
             let mut registered = self.registered.write();
+            let Some(current) = self.runtime_registry.get().and_then(|load| load()) else {
+                return;
+            };
             if let Some(slot) = registered.manual_delays.get_mut(&ticket.node)
                 && Arc::ptr_eq(captured, &slot.ticket)
                 && let Some(runtime) = current.get_ref(&ticket.node)
@@ -415,18 +423,18 @@ impl AliveDialerSet {
             return;
         }
         let current = || {
-            let runtime = published.read();
+            let registered =
+                self.lock_probe_registration(ticket.node, ticket.registration.as_ref())?;
+            let runtime = self.runtime_registry.get()?()?;
             if !runtime.retains_dial_path(generation, &ticket.node) {
                 return None;
             }
-            let registered =
-                self.lock_probe_registration(ticket.node, ticket.registration.as_ref())?;
             if ticket.node == honk_config::config::DIRECT_NODE_ID
                 && self.direct_removals.load(Ordering::Relaxed) != ticket.direct_removals
             {
                 return None;
             }
-            Some((runtime, registered))
+            Some(registered)
         };
         let Some(authority) = current() else {
             return;
@@ -656,7 +664,9 @@ mod tests {
         let published = OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
             .unwrap()
             .into_shared();
-        let (generation, ticket) = set.clash_node_ticket(&node, &published);
+        set.bind_test_registry(&published);
+        let generation = published.read().clone();
+        let ticket = set.clash_node_ticket(&node, &generation);
         let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let ms = Duration::from_millis;
         set.store().restore_latency(node.id, ms(394), at(20));
@@ -679,7 +689,7 @@ mod tests {
             latency: ms(19),
             observed_at: at(12),
         };
-        set.record_urltest_latency(&published, &generation, &ticket, later);
+        set.record_urltest_latency(&generation, &ticket, later);
         assert_eq!(displayed(), Some((ms(19), at(12))));
 
         // A different real sample may legitimately have the same wall time.
@@ -698,12 +708,14 @@ mod tests {
         let mut changed = node.clone();
         changed.tags.push("other-owner".into());
         for unadmitted in [missing, changed] {
-            let (_, ticket) = set.clash_node_ticket(&unadmitted, &published);
+            let ticket = set.clash_node_ticket(&unadmitted, &published.read());
             assert!(ticket.manual_delay.is_none());
         }
         assert!(set.registered.read().manual_delays.is_empty());
 
-        let (generation, ticket) = set.clash_node_ticket(&node, &published);
+        set.bind_test_registry(&published);
+        let generation = published.read().clone();
+        let ticket = set.clash_node_ticket(&node, &generation);
         let newer = ProbeMeasurement {
             latency: Duration::from_millis(17),
             observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(2),
@@ -712,8 +724,8 @@ mod tests {
             latency: Duration::from_millis(31),
             observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
         };
-        set.record_urltest_latency(&published, &generation, &ticket, newer);
-        set.record_urltest_latency(&published, &generation, &ticket, older);
+        set.record_urltest_latency(&generation, &ticket, newer);
+        set.record_urltest_latency(&generation, &ticket, older);
         let first = (newer.latency, newer.observed_at);
         assert_eq!(
             set.clash_node_latency(node.id, &published.read()),
@@ -725,13 +737,13 @@ mod tests {
             observed_at: SystemTime::now(),
             ..older
         };
-        set.record_urltest_latency(&published, &generation, &ticket, after_swap);
+        set.record_urltest_latency(&generation, &ticket, after_swap);
         let kept = set.registered.read().manual_delays[&node.id]
             .sample
             .unwrap();
         assert_eq!((kept.latency, kept.observed_at), first);
 
-        let (_, pending) = set.clash_node_ticket(&node, &published);
+        let pending = set.clash_node_ticket(&node, &published.read());
         assert!(pending.manual_delay.is_some());
         set.sync_registrations_retaining_delays(HashMap::new(), |_| false);
         assert!(set.registered.read().manual_delays.is_empty());

@@ -866,7 +866,7 @@ fn owned_packet_direct_leaf_uses_both_group_exits_on_the_shared_relay() -> anyho
             let plane = plane(config)?;
             let handle = plane.spawn_handle();
             let plan = crate::control::reload::resolve_group_outbound_plan_for_target(
-                &handle.group_manager.read(),
+                &handle.published.load().group_manager.clone(),
                 MEASURED_SELECTOR,
                 &tcp_score_context(destination, None, IpVersion::V4),
             );
@@ -882,11 +882,10 @@ fn owned_packet_direct_leaf_uses_both_group_exits_on_the_shared_relay() -> anyho
                 selected.node.protocol(),
                 honk_config::types::NodeProtocol::Direct
             );
-            assert!(
-                !handle
-                    .proxy_registry
-                    .can_handoff_packet_direct(&handle.runtime_registry.read(), selected)
-            );
+            assert!(!handle.proxy_registry.can_handoff_packet_direct(
+                &handle.published.load().runtime_registry.clone(),
+                selected
+            ));
             let (abort, registration) = futures::future::AbortHandle::new_pair();
             let target = wire.relay_owner(owner.handle())?;
             let serving = tokio::spawn(async move {
@@ -951,7 +950,10 @@ async fn packet_tcp_refuses_reserved_mark_before_legacy_socket_dial() -> anyhow:
     let mut routing = honk_config::routing::RoutingConfig::default();
     routing.default_outbound = "direct".into();
     routing.default_mark = Some(honk_ebpf_common::CLASSIFIED_MARK);
-    *handle.router.write().await = Router::from_config(&routing)?;
+    {
+        let replacement = Arc::new(Router::from_config(&routing)?);
+        handle.published.update_for_test(|g| g.router = replacement);
+    }
     let serving = tokio::spawn(async move { handle.serve_packet_connection(flow).await });
     wire.settle(&serving).await?;
     assert!(serving.await?.is_err());
@@ -1066,8 +1068,13 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         ));
         let mut next = config();
         next.routing.default_outbound = "block".into();
-        *handle.router.write().await = Router::from_config(&next.routing)?;
-        *handle.config.write().await = Arc::new(next);
+        {
+            let replacement = Arc::new(Router::from_config(&next.routing)?);
+            handle.published.update_for_test(|g| g.router = replacement);
+        }
+        handle
+            .published
+            .update_for_test(|g| g.config = Arc::new(next));
         *mode.write() = crate::mode::ModeState::new("Global", "block");
         let worker = handle.clone();
         let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });

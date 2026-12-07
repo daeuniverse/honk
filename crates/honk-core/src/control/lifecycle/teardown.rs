@@ -90,7 +90,7 @@ impl ControlPlane {
             }
             epoch.dns.take();
         }
-        let registry = self.runtime_registry.read().clone();
+        let registry = self.published.load().runtime_registry.clone();
         registry.begin_retirement();
         if let Some(epoch) = epoch.as_mut() {
             retain_error(&mut error, epoch.maintenance.abort_and_join().await);
@@ -279,7 +279,12 @@ impl ControlPlane {
             slot.take();
         }
         if fatal.is_none() && self.is_datapath_healthy() && epoch.is_some() {
-            let wait_for_connections = self.config.read().await.global.shutdown_wait_connections;
+            let wait_for_connections = self
+                .published
+                .load()
+                .config
+                .global
+                .shutdown_wait_connections;
             if wait_for_connections {
                 retain_error(&mut fatal, self.drain_tracker.drain().await.map(|_| ()));
             }
@@ -288,7 +293,7 @@ impl ControlPlane {
         // Terminal only: tunnels are shared by the plane's generations, so a candidate-epoch
         // cleanup must not end the running generation's. Every runtime is closed by now; this
         // joins the owner tasks of this plane's tunnels and leaves any other plane's alone.
-        let registry = self.runtime_registry.read().clone();
+        let registry = self.published.load().runtime_registry.clone();
         retain_error(
             &mut fatal,
             cleanup_stage(async {
@@ -357,12 +362,12 @@ mod tests {
                 queue: None,
             };
             let guard = ConnectionGuard::new(plane.drain_tracker.clone());
-            let config = plane.config.clone();
+            let published = plane.published();
             epoch.tcp.spawn(async move {
                 let _guard = guard;
                 tokio::time::sleep(Duration::from_secs(finish_after)).await;
                 // Connection completion must not be blocked by shutdown's config read.
-                drop(config.write().await);
+                published.update_for_test(|g| g.config = Arc::new((*g.config).clone()));
                 server.write_all(b"finished").await.unwrap();
             });
             let started = tokio::time::Instant::now();

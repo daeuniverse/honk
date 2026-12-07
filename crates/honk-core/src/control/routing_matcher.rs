@@ -197,8 +197,6 @@ pub(crate) struct ActiveRoutingPlan {
     pub(crate) plan: Arc<RoutingPushPlan>,
     slots: Box<[ColdUdpSlot; USER_SLOTS]>,
     rebind_requires_commit: bool,
-    // A weak pointer retains allocation identity without holding old config content.
-    manager_config: std::sync::Weak<honk_config::Config>,
 }
 
 pub(crate) type SharedRoutingPlan = Arc<parking_lot::RwLock<ActiveRoutingPlan>>;
@@ -208,7 +206,6 @@ impl ActiveRoutingPlan {
         plan: Arc<RoutingPushPlan>,
         manager: &honk_outbound::group::GroupManager,
         generation: u64,
-        config: &Arc<honk_config::Config>,
     ) -> Self {
         let mut slots = Box::new([ColdUdpSlot::default(); USER_SLOTS]);
         for (slot, (_, name)) in slots.iter_mut().zip(&plan.group_slots) {
@@ -219,16 +216,7 @@ impl ActiveRoutingPlan {
             plan,
             slots,
             rebind_requires_commit: false,
-            manager_config: Arc::downgrade(config),
         }
-    }
-
-    pub(super) fn manager_matches(&self, config: &Arc<honk_config::Config>) -> bool {
-        std::ptr::eq(self.manager_config.as_ptr(), Arc::as_ptr(config))
-    }
-
-    pub(super) fn note_manager_config(&mut self, config: &Arc<honk_config::Config>) {
-        self.manager_config = Arc::downgrade(config);
     }
 
     pub(super) fn rebind_requires_commit(&self) -> bool {
@@ -248,7 +236,6 @@ impl ActiveRoutingPlan {
         &mut self,
         old: &honk_outbound::group::GroupManager,
         new: &honk_outbound::group::GroupManager,
-        config: &Arc<honk_config::Config>,
     ) {
         self.rebind_requires_commit = false;
         for (slot, (_, name)) in self.slots.iter_mut().zip(&self.plan.group_slots) {
@@ -266,7 +253,6 @@ impl ActiveRoutingPlan {
             slot.rebound = after != slot.composed;
             self.rebind_requires_commit |= slot.pending || slot.rebound;
         }
-        self.note_manager_config(config);
     }
 
     pub(super) fn composition(
@@ -292,7 +278,6 @@ impl ActiveRoutingPlan {
         published_plan: Option<&Arc<RoutingPushPlan>>,
         capable: &[bool; USER_SLOTS],
         generation: u64,
-        config: &Arc<honk_config::Config>,
     ) {
         if let Some(next) = published_plan {
             let count = self.plan.group_slots.len().max(next.group_slots.len());
@@ -317,7 +302,6 @@ impl ActiveRoutingPlan {
             self.plan = Arc::clone(next);
         }
         self.rebind_requires_commit = false;
-        self.note_manager_config(config);
     }
 }
 

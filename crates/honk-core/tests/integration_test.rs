@@ -335,8 +335,9 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
     .unwrap();
 
     // Runtime selector choice made before the reload.
-    cp.group_manager()
-        .read()
+    cp.published()
+        .load()
+        .group_manager
         .set_selector_choice("proxy", "b", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
 
@@ -349,12 +350,12 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         groups: vec![selector("proxy", &[&a, &b]), selector("extra", &[&c]), ut],
         ..Default::default()
     };
-    *cp.config_handle().write().await = Arc::new(config_v2);
-    cp.reload_group_manager().await.unwrap();
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config_v2))
+        .await
+        .unwrap();
 
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         // The old runtime choice migrated to the rebuilt manager.
         assert_eq!(
             gm.get_selector_choice("proxy", honk_outbound::group::SelectionNetwork::Tcp),
@@ -380,12 +381,12 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         groups: vec![selector("proxy", &[&a])],
         ..Default::default()
     };
-    *cp.config_handle().write().await = Arc::new(config_v3);
-    cp.reload_group_manager().await.unwrap();
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config_v3))
+        .await
+        .unwrap();
 
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         assert_eq!(
             gm.get_selector_choice("proxy", honk_outbound::group::SelectionNetwork::Tcp),
             None
@@ -495,8 +496,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
 
     // The merged config replaces only this subscription's nodes.
     {
-        let config = cp.config_handle();
-        let config = config.read().await;
+        let config = cp.published().load().config.clone();
         let names: Vec<&str> = config.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["static", "other-sub", "sub-new-1", "sub-new-2"]);
         // Group membership was pruned of dangling UUIDs and re-resolved:
@@ -514,8 +514,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
     // The rebuilt group manager sees the new nodes and no longer selects
     // the replaced ones.
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         let mut members = gm.node_names_in_group("proxy");
         members.sort();
         assert_eq!(
@@ -545,8 +544,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
     cp.merge_subscription_nodes(sub_id, vec![refresh1, refresh2], Vec::new())
         .await;
     {
-        let config = cp.config_handle();
-        let config = config.read().await;
+        let config = cp.published().load().config.clone();
         assert_eq!(config.nodes.len(), 4);
         assert_eq!(config.groups[0].nodes.len(), 4);
     }

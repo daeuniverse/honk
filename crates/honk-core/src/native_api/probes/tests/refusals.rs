@@ -15,9 +15,9 @@ async fn refusals_name_the_request_field_or_setting_but_not_the_target() {
     config.global.udp_check_dns = Some(Vec::new());
     let state = state(config).await;
     let direct = state
+        .published
+        .load()
         .config
-        .read()
-        .await
         .nodes
         .iter()
         .find(|node| node.protocol() == honk_config::types::NodeProtocol::Direct)

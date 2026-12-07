@@ -92,7 +92,7 @@ async fn group_patch_revision_rejects_same_named_provider_replacement_before_act
     );
     assert_eq!(applied.await.unwrap().outcome, ReloadOutcome::Rejected);
     assert_eq!(native.configuration.snapshot().unwrap(), before);
-    let current = cp.config.read().await;
+    let current = cp.published.load().config.clone();
     assert_eq!(current.groups[0].default, None);
     assert!(current.nodes.iter().any(|node| node.id == replacement.id));
     assert!(!current.nodes.iter().any(|node| node.id == first.id));
@@ -101,7 +101,7 @@ async fn group_patch_revision_rejects_same_named_provider_replacement_before_act
 #[tokio::test]
 async fn accepted_sources_follow_noop_rejection_and_derived_updates() {
     let mut cp = test_cp().await;
-    let config = cp.config.read().await.as_ref().clone();
+    let config = cp.published.load().config.as_ref().clone();
     let native = Arc::new(crate::native_api::observation::NativeObservation::new(
         &config,
     ));
@@ -187,7 +187,7 @@ async fn accepted_sources_follow_noop_rejection_and_derived_updates() {
             .get()
             > generation
     );
-    let mut network_config = cp.config.read().await.as_ref().clone();
+    let mut network_config = cp.published.load().config.as_ref().clone();
     network_config.dns.resolved_client_subnet = Some("192.0.2.0/24".parse().unwrap());
     let _reload = cp.reload_lock.lock().await;
     let outcome = cp
@@ -207,7 +207,7 @@ async fn accepted_sources_follow_noop_rejection_and_derived_updates() {
     );
     drop(_reload);
 
-    let programmatic = cp.config.read().await.as_ref().clone();
+    let programmatic = cp.published.load().config.as_ref().clone();
     assert!(
         cp.reload_runtime_config(programmatic, Default::default())
             .await
@@ -218,13 +218,13 @@ async fn accepted_sources_follow_noop_rejection_and_derived_updates() {
 #[tokio::test]
 async fn first_subscription_publication_invalidates_source_revision() {
     let mut cp = test_cp().await;
-    let mut config = cp.config.read().await.as_ref().clone();
+    let mut config = cp.published.load().config.as_ref().clone();
     config.groups.push(honk_config::group::Group {
         name: "observed".into(),
         ..Default::default()
     });
     assert!(cp.reload_runtime_config(config, Default::default()).await);
-    let mut config = cp.config.read().await.as_ref().clone();
+    let mut config = cp.published.load().config.as_ref().clone();
     let native = Arc::new(crate::native_api::observation::NativeObservation::new(
         &config,
     ));
@@ -244,10 +244,9 @@ async fn first_subscription_publication_invalidates_source_revision() {
             crate::native_api::store::SourceStore::File(initial.sources[0].path.clone().into()),
             Some(initial),
             honk_config::paths::data_dir().to_path_buf(),
-            cp.config_handle(),
+            cp.published(),
             cp.log_files(),
             cp.startup_downgrades(),
-            cp.diagnostics_handle(),
             cp.command_sender(),
             subscriptions.handle(),
         )
@@ -259,9 +258,9 @@ async fn first_subscription_publication_invalidates_source_revision() {
     cp.merge_subscription_nodes(provider, vec![node], Vec::new())
         .await;
     assert!(
-        cp.config
-            .read()
-            .await
+        cp.published
+            .load()
+            .config
             .groups
             .iter()
             .any(|group| group.name == "observed" && group.nodes.contains(&node_id))

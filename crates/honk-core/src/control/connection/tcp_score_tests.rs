@@ -48,7 +48,7 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                     Arc::clone(&handle.tcp_flow_pins),
                     Arc::clone(&handle.retirement),
                 );
-                let manager = handle.group_manager.read().clone();
+                let manager = handle.published.load().group_manager.clone();
                 let seed = crate::observe::meter::CoreFlowMeter::admit(
                     &(manager
                         .score_route_for_node(
@@ -121,7 +121,7 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                         "failed retirement must not replenish the pool"
                     );
                 }
-                let runtime = handle.runtime_registry.read().clone();
+                let runtime = handle.published.load().runtime_registry.clone();
                 runtime.shutdown().await;
                 plane.udp_pool.shutdown().await;
                 handle.retirement.sink.lock().take();

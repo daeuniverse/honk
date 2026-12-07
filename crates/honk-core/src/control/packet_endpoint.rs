@@ -1656,7 +1656,7 @@ impl EndpointRuntime {
         let mut buffered_tun_scope = None;
         let (configured_packet, egress_mark, mut authorizations, endpoint) =
             if failure.is_none() && !self.shared.is_closing() {
-                let config = self.plane.config.read().await;
+                let config = self.plane.published.load().config.clone();
                 let backend = config.datapath.as_ref().map(|datapath| datapath.backend);
                 let configured_packet = matches!(
                     backend,
@@ -1779,7 +1779,7 @@ impl EndpointRuntime {
                     Arc::clone(&self.plane.stats),
                     Arc::clone(&self.plane.drain_tracker),
                     self.plane.native.clone(),
-                    Arc::clone(&self.plane.diagnostics),
+                    self.plane.published(),
                     fact_scope,
                 ) {
                     Ok(listener) => dns_listener = Some(listener),
@@ -1852,7 +1852,7 @@ impl EndpointRuntime {
                 break;
             }
             if !running_published && self.shared.capture_ready.load(Ordering::Acquire) {
-                let router = self.plane.router.read().await;
+                let router = self.plane.published.load().router.clone();
                 let backend = self.plane.ebpf.read().await;
                 crate::ebpf::record_pname_routing(&router, &**backend, &self.plane.degradations);
                 drop((backend, router));
@@ -2273,7 +2273,7 @@ impl EndpointRuntime {
                     return;
                 }
                 let observer = flow.as_ref().and_then(|f| {
-                    f.observer(handle.diagnostics.read().generation, None, "client_dns")
+                    f.observer(handle.published.load().generation, None, "client_dns")
                 });
                 let audit = dns.dns_audit().begin(&bytes, validated.ingress(), source);
                 match admission {

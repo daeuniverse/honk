@@ -67,7 +67,9 @@ async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip
         configure(&mut cfg);
         let routing = cfg.routing.clone();
         let mut plane = control_plane(cfg);
-        *plane.router.write().await = crate::routing::Router::from_config(&routing).unwrap();
+        plane.published.update_for_test(|g| {
+            g.router = Arc::new(crate::routing::Router::from_config(&routing).unwrap())
+        });
         let obs = attach(&mut plane).await;
         let mode_state = Arc::new(parking_lot::RwLock::new(ModeState::native()));
         plane.set_mode_state(Arc::clone(&mode_state));
@@ -135,7 +137,8 @@ async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip
         check_packet_mark(&handle, expected_builtin, expected_mark).await;
     }
 
-    let _reload_writer = plane.config.write().await;
+    let pinned = plane.published.load();
+    let _reload_writer = plane.reload_lock.lock().await;
     for (mode_name, initial_outbound, expected_outbound, expected_mark) in [
         ("Rule", "direct", "direct", Some(0x20)),
         ("Direct", "proxy", "direct", None),
@@ -146,16 +149,7 @@ async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip
             mark: (initial_outbound == "direct").then_some(0x20),
             ..Default::default()
         };
-        let decision = {
-            let mut fut =
-                std::pin::pin!(handle.apply_mode_override(&mut route, OutboundConstraint::Any));
-            match futures::poll!(&mut fut) {
-                std::task::Poll::Ready(decision) => decision,
-                std::task::Poll::Pending => {
-                    panic!("{mode_name} mode_override blocked on config lock")
-                }
-            }
-        };
+        let decision = handle.apply_mode_override(&pinned, &mut route, OutboundConstraint::Any);
         assert_eq!(decision.name, expected_outbound);
         assert_eq!(route.outbound, expected_outbound);
         assert_eq!(route.mark, expected_mark);

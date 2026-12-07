@@ -30,9 +30,10 @@ struct Fixture {
     owner: PacketEndpointOwner,
     config: Config,
     commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    published: crate::control::PublishedGenerationHandle,
+    #[cfg(feature = "packet-ebpf")]
+    before_root: Arc<tokio::sync::RwLock<()>>,
     backend: Arc<tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    router: Arc<tokio::sync::RwLock<crate::routing::Router>>,
     shutdown: Arc<crate::control::ShutdownIntent>,
 }
 
@@ -86,10 +87,14 @@ impl Fixture {
         )));
         plane.start_datapath_flags_coordinator()?;
         let commands = plane.command_sender();
-        let diagnostics = plane.diagnostics_handle();
         let backend = plane.policy_backend_handle();
         let shutdown = plane.shutdown_intent();
-        let router = plane.traffic_router();
+        #[cfg(feature = "packet-ebpf")]
+        let before_root = plane
+            .before_root
+            .get_or_insert_with(Default::default)
+            .clone();
+        let published = plane.published();
         let (runtime, owner) =
             start_runtime(plane, &config, &artifacts, admission, pname, defer_gateway).await?;
         Ok(Self {
@@ -97,9 +102,10 @@ impl Fixture {
             owner,
             config,
             commands,
-            diagnostics,
+            published,
+            #[cfg(feature = "packet-ebpf")]
+            before_root,
             backend,
-            router,
             shutdown,
         })
     }
@@ -277,7 +283,7 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
         let device = fixture.runtime.devices.iter().find(|device| device.info.name == "dut0").context("dut0")?;
         let ifindex = device.info.ifindex;
         let old_program = honk_xsk::xdp_state(ifindex)?.prog_id;
-        let old_generation = fixture.diagnostics.read().generation;
+        let old_generation = fixture.published.load().generation;
         let baseline_time = timestamp();
         let mut child = Command::new("python3")
             .args(["-u", "-c", PUBLICATION_PEER])
@@ -291,7 +297,7 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
         ensure!(output.next_line().await?.as_deref() == Some("READY"));
         input.write_all(b"GO\n").await?;
         let mut packets = fixture.drive(observations(&mut output, "BASELINE ")).await?;
-        let diagnostics = Arc::clone(&fixture.diagnostics);
+        let diagnostics = fixture.published.clone();
         let sampling = Arc::new(AtomicBool::new(true));
         let running = Arc::clone(&sampling);
         let sampler = std::thread::spawn(move || {
@@ -299,9 +305,9 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
             let deadline = Instant::now() + Duration::from_secs(10);
             while running.load(Ordering::Acquire) && Instant::now() < deadline {
                 let before_ns = timestamp();
-                let before_generation = diagnostics.read().generation;
+                let before_generation = diagnostics.load().generation;
                 let state = honk_xsk::xdp_state(ifindex);
-                let after_generation = diagnostics.read().generation;
+                let after_generation = diagnostics.load().generation;
                 let after_ns = timestamp();
                 if let Ok(state) = state {
                     samples.push((before_ns, after_ns, state.prog_id, before_generation, after_generation));
@@ -330,7 +336,7 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
         let reply = result?;
         ensure!(matches!(reply.outcome, crate::control::ReloadOutcome::Committed { .. }), "real policy publication failed: {:?}", reply.outcome);
         let new_program = honk_xsk::xdp_state(ifindex)?.prog_id;
-        let new_generation = fixture.diagnostics.read().generation;
+        let new_generation = fixture.published.load().generation;
         let committed_time = timestamp();
         samples.push((committed_time, committed_time, new_program, new_generation, new_generation));
         packets.extend(fixture.drive(observations(&mut output, "OBSERVATIONS ")).await?);
@@ -533,7 +539,7 @@ async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
         {
             return Err(io::Error::last_os_error().into());
         }
-        let _writer = f.router.write().await;
+        let _writer = f.backend.write().await;
         let timer = None;
         let notification = f.runtime.polling.notification();
         tokio::pin!(timer, notification);
@@ -709,7 +715,7 @@ async fn kernel_gateway_auxiliary_mixed_rollback() -> anyhow::Result<()> {
     assert_eq!(publisher.fingerprint(), old_fingerprint);
 
     // Commit a real configuration, then change the program ID on the owned TCX FD during the final readback.
-    let before = fixture.diagnostics.read().generation;
+    let before = fixture.published.load().generation;
     publisher
         .replace_tcx_before_final
         .store(true, Ordering::Release);
@@ -732,7 +738,7 @@ async fn kernel_gateway_auxiliary_mixed_rollback() -> anyhow::Result<()> {
             generation: before + 1
         }
     );
-    assert_eq!(fixture.diagnostics.read().generation, before + 1);
+    assert_eq!(fixture.published.load().generation, before + 1);
     assert_eq!(
         publisher
             .capture_error()

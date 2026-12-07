@@ -78,7 +78,7 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
     config.experimental.native_api.secret = "bound-flow-test".into();
     config.ensure_builtin_nodes();
     let mut plane = crate::control::tests::support::control_plane(config);
-    plane.diagnostics.write().generation = 17;
+    plane.published.update_for_test(|g| g.generation = 17);
     let state = Arc::new(
         crate::native_api::NativeState::new(
             &mut plane,
@@ -111,7 +111,7 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
             Arc::new(StatsManager::new()),
             Arc::clone(&drain),
             Some(Arc::clone(&native.core)),
-            plane.diagnostics.clone(),
+            plane.published(),
             ScopeId::HOST,
         )
         .unwrap();
@@ -144,7 +144,7 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
             Arc::new(StatsManager::new()),
             Arc::clone(&drain),
             Some(Arc::clone(&native.core)),
-            plane.diagnostics.clone(),
+            plane.published(),
             ScopeId::HOST,
         )
         .unwrap();

@@ -112,7 +112,7 @@ fn start_listener_with_connection_limit(
             Arc::new(StatsManager::new()),
             Arc::clone(&drain),
             None,
-            Default::default(),
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
             ScopeId::HOST,
         )
         .expect("spawn standalone DNS");
@@ -395,7 +395,7 @@ async fn listener_start_is_not_logged_when_socket_adoption_fails() {
             Arc::new(StatsManager::new()),
             Arc::new(DrainTracker::new()),
             None,
-            Default::default(),
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
             ScopeId::HOST,
         )
     });
@@ -842,7 +842,7 @@ async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
                 Arc::new(StatsManager::new()),
                 Arc::clone(&drain),
                 None,
-                Default::default(),
+                crate::control::PublishedGenerationHandle::for_config(Default::default()),
                 fact_scope,
             )
             .unwrap();
@@ -978,7 +978,7 @@ async fn host_bound_dns_serves_offline_and_learns_live_loopback_queries() {
             Arc::new(StatsManager::new()),
             Arc::clone(&drain),
             None,
-            Default::default(),
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
             standalone,
         )
         .unwrap();

@@ -1135,11 +1135,11 @@ async fn run_capture(
     primary_relay: &mut Option<tokio::runtime::Runtime>,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
     *pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
-    let config = plane.config_handle().read().await.as_ref().clone();
+    let config = plane.published().load().config.as_ref().clone();
     let shutdown = plane.shutdown_intent();
     let backend = plane.policy_backend_handle();
     let active_routing_plan = plane.active_routing_plan_handle();
-    let diagnostics_generation = plane.diagnostics_handle();
+    let diagnostics_generation = plane.published();
     let (polling_publication, process_polling) = plane
         .polling_runtime()
         .expect("validated XDP polling consumer");
@@ -1396,7 +1396,7 @@ async fn run_capture(
                 backend.activate_gateway_start(
                     &runtime.gateway,
                     active_routing_plan.read().plan.fingerprint,
-                    diagnostics_generation.read().generation,
+                    diagnostics_generation.load().generation,
                 )?;
             }
             runtime.activate_auxiliary(aux_startup, &shutdown).await?;

@@ -203,7 +203,7 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Committed { .. },
     ));
-    let live_assets = cp.router.read().await.geo().as_ref().to_vec();
+    let live_assets = cp.published.load().router.geo().as_ref().to_vec();
     assert_eq!(live_assets[0].sha256, crate::configuration::digest(new));
     let service = crate::dns::DnsService::with_provider(cp.dns_controller.runtime_provider());
     assert_eq!(
@@ -234,7 +234,7 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Rejected,
     );
-    assert_eq!(cp.router.read().await.geo().as_ref(), live_assets);
+    assert_eq!(cp.published.load().router.geo().as_ref(), live_assets);
     assert_eq!(
         service.forwarder().routing_snapshot().geo().as_ref(),
         live_assets
@@ -311,7 +311,7 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
         .unwrap()
     };
     let live = async |cp: &ControlPlane| {
-        let router = cp.router.read().await.clone();
+        let router = cp.published.load().router.clone();
         let dns = cp.dns_controller.forwarder().routing_snapshot();
         let routed = router.compiled_routes()[0].conditions[0].predicate.clone();
         let CompiledPredicate::DestinationIp(routed) = routed else {
@@ -464,7 +464,7 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
         .unwrap()
     };
     let live = async |cp: &ControlPlane| {
-        let router = cp.router.read().await.clone();
+        let router = cp.published.load().router.clone();
         let dns = cp.dns_controller.forwarder().routing_snapshot();
         let routed = Arc::clone(router.geosite_matchers()[0]);
         let answered = Arc::clone(dns.geosite_matchers()[0]);

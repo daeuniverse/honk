@@ -88,8 +88,7 @@ fn routing_rule(name: &str, address: SocketAddr) -> RoutingRule {
 }
 
 fn selection(plane: &ControlPlane, group: &str, family: IpVersion) -> Option<OwnedTarget> {
-    let managers = plane.group_manager();
-    let manager = managers.read();
+    let manager = plane.published().load().group_manager.clone();
     let context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Udp, ProbeDomain::DataUdp, family);
     let mut plan = manager.selection_plan_for_target_with_health_fallback(group, &context, None);
@@ -347,11 +346,9 @@ async fn check_recovery(response: Recovery) {
         })
     });
     let prober = ProxyHttpProber::new(
-        plane.config_handle(),
+        plane.published().downgrade(),
         plane.proxy_registry(),
-        plane.runtime_registry(),
         "HEAD".into(),
-        plane.group_manager(),
     )
     .with_udp_recovery_resolver(resolver);
     alive.set_route_http_probe(Arc::new(prober));
@@ -359,9 +356,8 @@ async fn check_recovery(response: Recovery) {
     // listener epoch. Slot writes still come from the admitted routing plan.
     let publisher = Arc::new(OutboundHealthPublisher::new(
         plane.policy_backend_handle(),
-        plane.config_handle(),
+        plane.published().downgrade(),
         Arc::clone(&plane.active_routing_plan),
-        plane.group_manager(),
         Arc::clone(&alive),
     ));
     let (changed, mut updates) = mpsc::unbounded_channel();
@@ -381,10 +377,10 @@ async fn check_recovery(response: Recovery) {
     let mut clients = Vec::with_capacity(STRIKES);
     for strike in 1..=STRIKES {
         if late != 0 && strike == STRIKES {
-            let manager = plane.group_manager().read().clone();
+            let manager = plane.published().load().group_manager.clone();
             let (target, token) = capture_in_flight(&manager);
             let proxy = plane.proxy_registry();
-            let generation = plane.runtime_registry().read().clone();
+            let generation = plane.published().load().runtime_registry.clone();
             delayed = Some(tokio::spawn(async move {
                 let error = proxy
                     .dial_udp_route(
@@ -470,16 +466,20 @@ async fn check_recovery(response: Recovery) {
         match response {
             Recovery::OtherGeneration => {
                 // Leave the manager and ticket valid. Only the registry identity changes.
-                let runtimes = plane.runtime_registry();
+                let published = plane.published();
                 let replacement = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
-                let current_manager = plane.group_manager().read().clone();
-                let original = std::mem::replace(&mut *runtimes.write(), replacement);
+                let current_manager = plane.published().load().group_manager.clone();
+                let original = published
+                    .update_for_test(|g| std::mem::replace(&mut g.runtime_registry, replacement));
                 assert!(!original.is_shutdown());
-                assert!(Arc::ptr_eq(&current_manager, &plane.group_manager().read()));
+                assert!(Arc::ptr_eq(
+                    &current_manager,
+                    &plane.published().load().group_manager.clone()
+                ));
                 replaced_registry = Some(original);
             }
             Recovery::OtherSelector => {
-                let manager = plane.group_manager().read().clone();
+                let manager = plane.published().load().group_manager.clone();
                 manager
                     .set_selector_choice("only-a", &b.name, SelectorNetworks::Udp)
                     .unwrap();
@@ -517,13 +517,16 @@ async fn check_recovery(response: Recovery) {
     }
     cycle.await.unwrap();
     if let Some(original) = replaced_registry {
-        let replacement = std::mem::replace(&mut *plane.runtime_registry().write(), original);
+        let replacement = plane
+            .published()
+            .update_for_test(|g| std::mem::replace(&mut g.runtime_registry, original));
         replacement.shutdown().await;
     }
     if response == Recovery::OtherSelector {
         plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .set_selector_choice("only-a", &a.name, SelectorNetworks::Udp)
             .unwrap();
     }
@@ -671,13 +674,13 @@ async fn collapsed_udp_recovery_rechecks_a_pending_native_send() {
         let mut registry = ProxyRegistry::new();
         registry.register(ProtocolEntry::new(node.protocol(), native.clone()).with_packet(native));
         let generation = OutboundRuntimeRegistry::build(&config.nodes).unwrap();
-        let prober = ProxyHttpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
-            Arc::new(registry),
-            Arc::new(parking_lot::RwLock::new(Arc::new(generation))),
-            "HEAD".into(),
-            Arc::new(parking_lot::RwLock::new(Arc::clone(&manager))),
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            Arc::clone(&manager),
+            Arc::new(generation),
         );
+        let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let probe = prober.probe_route_udp(&alive, &ticket, deadline, ProbeCancellation::default());
         let control = async {

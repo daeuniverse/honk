@@ -52,23 +52,12 @@ pub(in crate::control) struct PacketRoutingSnapshot {
     pub(in crate::control) mode_state: Option<crate::mode::ModeState>,
     pub(in crate::control) admission_final: bool,
     pub(in crate::control) decision: RoutingDecision,
-    pub(in crate::control) config: Arc<Config>,
-    pub(in crate::control) group_manager: Arc<honk_outbound::group::GroupManager>,
-    pub(in crate::control) runtime: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-    pub(in crate::control) generation: u64,
+    pub(in crate::control) published: Arc<PublishedGeneration>,
     pub(in crate::control) catalog: Option<Arc<crate::observe::catalog::CatalogIdentity>>,
     pub(in crate::control) memory: Option<honk_netstack::MemoryReservation>,
 }
 
 impl PacketRoutingSnapshot {
-    pub(in crate::control) fn native(
-        &self,
-    ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
-        self.catalog
-            .as_ref()
-            .map(|catalog| (self.generation, Arc::clone(catalog)))
-    }
-
     pub(in crate::control) fn final_before_sniff(&self) -> bool {
         self.admission_final
             || self.decision.must
@@ -264,13 +253,12 @@ impl ControlPlaneHandle {
     /// `domain(keyword: m-team) → direct`.
     pub(super) async fn verify_domain_reality(
         &self,
+        config: &Config,
         domain: &str,
         expected: std::net::IpAddr,
         source: std::net::SocketAddr,
     ) -> RealityOutcome {
-        let dns_timeout = std::time::Duration::from_millis(
-            self.config.read().await.global.dns_resolve_timeout_ms,
-        );
+        let dns_timeout = std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms);
         let resolution = self.dns_resolver.resolve_for_source(domain, source);
         let resolution = std::pin::pin!(resolution);
         let resolution =
@@ -311,6 +299,7 @@ impl ControlPlaneHandle {
 
     pub(super) async fn apply_domain_reality_check(
         &self,
+        config: &Config,
         dial_mode: DialMode,
         domain: Option<String>,
         original_dst: std::net::IpAddr,
@@ -319,7 +308,7 @@ impl ControlPlaneHandle {
         match (dial_mode, domain) {
             (DialMode::Domain, Some(domain)) => {
                 match self
-                    .verify_domain_reality(&domain, original_dst, client_addr)
+                    .verify_domain_reality(config, &domain, original_dst, client_addr)
                     .await
                 {
                     RealityOutcome::ExactMatch => (Some(domain), true, "matched"),
@@ -394,7 +383,11 @@ impl ControlPlaneHandle {
         gateway_process: Option<crate::control::netstack::ProcessMeta>,
         (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
     ) -> anyhow::Result<PacketRoutingSnapshot> {
-        let config = Arc::clone(&*self.config.read().await);
+        #[cfg(test)]
+        if let Some(pause) = &self.routing_pause {
+            drop(pause.read().await);
+        }
+        let published = self.published.load();
         let mut input = build_connection_info(None, destination, client, protocol, None);
         input.dscp = Some(dscp);
         let process = gateway_process.or_else(|| {
@@ -407,22 +400,21 @@ impl ControlPlaneHandle {
         {
             input.mac = packet_source.and_then(crate::control::netstack::SourceWork::source_mac);
         }
-        let (decision, facts, generation) = {
-            let router = self.router.read().await;
-            let current = self.config.read().await;
+        let (decision, facts) = {
             anyhow::ensure!(
-                Arc::ptr_eq(&config, &current),
+                Arc::ptr_eq(&published, &self.published.load()),
                 "packet routing generation changed"
             );
-            let generation = self.diagnostics.read().generation;
+            let router = &published.router;
+            let generation = published.generation;
             let facts = self.dns_controller.packet_domain_bitmap(
                 scope,
                 destination.ip(),
-                &router,
+                router,
                 generation,
             )?;
             let decision = RoutingDecision::from_router(
-                &router,
+                router,
                 &input,
                 facts.bitmap.as_ref(),
                 self.native
@@ -430,7 +422,7 @@ impl ControlPlaneHandle {
                     .filter(|_| record_route)
                     .map(|native| (native, generation)),
             );
-            (decision, facts, generation)
+            (decision, facts)
         };
         let (decision, memory) = {
             let mut decision = decision;
@@ -441,14 +433,13 @@ impl ControlPlaneHandle {
             (decision, memory)
         };
         self.dns_controller.hot_fill_packet_domain(facts);
-        let current = self.config.read().await;
         anyhow::ensure!(
-            Arc::ptr_eq(&config, &current),
+            Arc::ptr_eq(&published, &self.published.load()),
             "packet routing generation changed"
         );
         let mode_state = self.mode_state.as_ref().map(|state| state.read().clone());
-        let catalog = self
-            .native
+        let catalog = published
+            .catalog
             .as_ref()
             .filter(|_| {
                 record_route
@@ -457,10 +448,10 @@ impl ControlPlaneHandle {
                         .as_ref()
                         .is_some_and(|mode| mode.is_native() && mode.is_global())
             })
-            .map(|native| native.catalog.snapshot());
+            .cloned();
         let mode = super::handoff::mode_decision(
             mode_state.as_ref(),
-            &config,
+            &published.config,
             catalog.as_deref(),
             decision.outbound.clone(),
             decision.must,
@@ -474,10 +465,7 @@ impl ControlPlaneHandle {
             admission_final: false,
             memory,
             decision,
-            config,
-            group_manager: self.group_manager.read().clone(),
-            runtime: self.runtime_registry.read().clone(),
-            generation,
+            published,
             catalog,
         })
     }
@@ -502,19 +490,15 @@ impl ControlPlaneHandle {
         let mut conn_info = conn_info.clone();
         conn_info.mac = snapshot.source_mac;
         conn_info.process_name = snapshot.process.and_then(|process| process.name());
-        let (decision, generation) = self
-            .prepare_routing(
-                dial_mode,
-                &conn_info,
-                domain_verified,
-                None,
-                None,
-                record_route && !snapshot.decision.trace_overflow,
-            )
-            .await;
-        {
-            snapshot.generation = generation;
-        }
+        let (decision, _) = self.prepare_routing(
+            &snapshot.published,
+            dial_mode,
+            &conn_info,
+            domain_verified,
+            None,
+            None,
+            record_route && !snapshot.decision.trace_overflow,
+        );
         {
             let fixed = snapshot.memory.as_ref().map_or(0, |m| {
                 m.bytes().saturating_sub(
@@ -532,12 +516,12 @@ impl ControlPlaneHandle {
             }
         }
         anyhow::ensure!(
-            Arc::ptr_eq(&snapshot.config, &*self.config.read().await),
+            Arc::ptr_eq(&snapshot.published.config, &self.published.load().config),
             "packet routing generation changed during sniffing"
         );
         snapshot.mode = super::handoff::mode_decision(
             snapshot.mode_state.as_ref(),
-            &snapshot.config,
+            &snapshot.published.config,
             snapshot.catalog.as_deref(),
             snapshot.decision.outbound.clone(),
             snapshot.decision.must,
@@ -545,8 +529,10 @@ impl ControlPlaneHandle {
         Ok(())
     }
 
-    pub(super) async fn prepare_routing(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_routing(
         &self,
+        published: &PublishedGeneration,
         dial_mode: DialMode,
         conn_info: &ConnectionInfo,
         domain_verified: bool,
@@ -560,11 +546,11 @@ impl ControlPlaneHandle {
             domain_verified,
             handoff,
         );
-        let handoff_name = |index| async move {
-            match handoff_group {
-                Some(name) => name.to_owned(),
-                None => self.outbound_index_to_name(index).await,
-            }
+        let handoff_name = |index| {
+            handoff_group.map_or_else(
+                || Self::outbound_index_to_name(&published.config, index),
+                str::to_owned,
+            )
         };
         let kernel_route = handoff.filter(|handoff| {
             handoff.outbound != OutboundIndex::ControlPlaneRouting as u8
@@ -574,7 +560,7 @@ impl ControlPlaneHandle {
             && !self.connection_tracker.needs_rule_details()
         {
             let decision = RoutingDecision {
-                outbound: handoff_name(handoff.outbound).await,
+                outbound: handoff_name(handoff.outbound),
                 must: handoff.must != 0,
                 mark: (handoff.mark != 0).then_some(handoff.mark),
                 native_route: RouteTraceSlot::kernel(record_route),
@@ -591,29 +577,16 @@ impl ControlPlaneHandle {
         if !route_with_domain {
             routing_conn_info.domain = None;
         }
-        let (mut decision, rule_generation) = {
-            let router = self.router.read().await;
-            let native = self
-                .native
+        let rule_generation = self.native.as_ref().map_or(0, |_| published.generation);
+        let mut decision = RoutingDecision::from_router(
+            &published.router,
+            &routing_conn_info,
+            None,
+            self.native
                 .as_deref()
-                .filter(|_| record_route && kernel_route.is_none());
-            let _config = if native.is_some() {
-                Some(self.config.read().await)
-            } else {
-                None
-            };
-            let rule_generation = self
-                .native
-                .as_ref()
-                .map_or(0, |_| self.diagnostics.read().generation);
-            let decision = RoutingDecision::from_router(
-                &router,
-                &routing_conn_info,
-                None,
-                native.map(|native| (native, rule_generation)),
-            );
-            (decision, rule_generation)
-        };
+                .filter(|_| record_route && kernel_route.is_none())
+                .map(|n| (n, rule_generation)),
+        );
         if let Some(ho) = handoff {
             debug!(
                 outbound = ho.outbound,
@@ -627,7 +600,7 @@ impl ControlPlaneHandle {
         if let Some(ho) = kernel_route {
             // A repeat for Clash display is not the decision that forwarded these bytes.
             decision.matched_rule_index = UNATTRIBUTED_RULE;
-            decision.outbound = handoff_name(ho.outbound).await;
+            decision.outbound = handoff_name(ho.outbound);
             decision.must = ho.must != 0;
             decision.mark = (ho.mark != 0).then_some(ho.mark);
             decision.native_route = RouteTraceSlot::kernel(record_route);
@@ -639,14 +612,18 @@ impl ControlPlaneHandle {
     /// Publish all matching domain predicates, independently of the flow's
     /// non-domain conditions. Publication failure remains health-neutral.
     pub(super) async fn push_sniffed_domain_bitmap(&self, domain: &str, dst_ip: std::net::IpAddr) {
-        // Keep the same router generation until the backend write completes;
-        // reload acquires these locks in this order before replacing either.
-        let router = self.router.read().await;
-        let Some(bitmap) = router.domain_bitmap(domain) else {
+        let published = self.published.load();
+        let Some(bitmap) = published.router.domain_bitmap(domain) else {
             return;
         };
         let lpm_key = crate::ebpf::maps::ip_addr_to_lpm_key(dst_ip);
         let mut ebpf = self.ebpf.write().await;
+        let current = self.published.load();
+        if current.generation != published.generation
+            || !Arc::ptr_eq(&current.router, &published.router)
+        {
+            return;
+        }
         match ebpf.add_domain_ip_bitmap(&lpm_key, &bitmap) {
             Ok(()) => debug!(%domain, %dst_ip, "sniffed domain facts published"),
             Err(error) => {
@@ -764,6 +741,46 @@ mod native_tests {
     use super::*;
 
     #[tokio::test]
+    async fn sniff_bitmap_rechecks_software_generation_under_backend_ownership() {
+        use crate::control::tests::support::test_dns_forwarder;
+        let config = honk_config::parser::parse_dae_config(
+            "routing {
+ domain(full:bitmap.test) -> direct
+ fallback: direct
+}",
+        )
+        .unwrap();
+        let router = Router::from_config(&config.routing).unwrap();
+        assert!(router.domain_bitmap("bitmap.test").is_some());
+        let backend = crate::ebpf::mock::MockEbpfBackend::new();
+        let writes = backend.routing_map_write_counter();
+        let cp = ControlPlane::new(
+            config,
+            Box::new(backend),
+            router,
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            DnsResolver::new(&Default::default()).unwrap(),
+            test_dns_forwarder(),
+        )
+        .unwrap();
+        let handle = cp.spawn_handle();
+        let ip = "192.0.2.1".parse().unwrap();
+        let guard = cp.ebpf.write().await;
+        let mut stale = std::pin::pin!(handle.push_sniffed_domain_bitmap("bitmap.test", ip));
+        assert!(futures::poll!(&mut stale).is_pending());
+        cp.published.update_for_test(|g| g.generation += 1);
+        let before = writes.load(std::sync::atomic::Ordering::Relaxed);
+        drop(guard);
+        stale.await;
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), before);
+        handle.push_sniffed_domain_bitmap("bitmap.test", ip).await;
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+    }
+
+    #[tokio::test]
     async fn native_final_handoff_does_not_wait_for_router_evidence() {
         let mut config = Config::default();
         config.ensure_builtin_nodes();
@@ -785,13 +802,17 @@ mod native_tests {
             "tcp",
             Some(&handoff),
         );
-        let _router = handle.router.write().await;
-        let (decision, _) = tokio::time::timeout(
-            Duration::from_millis(100),
-            handle.prepare_routing(DialMode::Ip, &info, false, Some(&handoff), None, false),
-        )
-        .await
-        .expect("native observation must not repeat routing");
+        let published = handle.published.load();
+        let _backend = handle.ebpf.write().await;
+        let (decision, _) = handle.prepare_routing(
+            &published,
+            DialMode::Ip,
+            &info,
+            false,
+            Some(&handoff),
+            None,
+            false,
+        );
         assert_eq!(decision.outbound, "direct");
         assert!(decision.matched_rule.is_none());
         assert_eq!(decision.matched_rule_index, UNATTRIBUTED_RULE);

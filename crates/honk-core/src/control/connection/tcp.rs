@@ -1,6 +1,6 @@
 use super::handoff::RetireAck;
 use super::overall_dial_timeout;
-use super::routing::{PacketRoutingSnapshot, build_connection_info, connection_chains};
+use super::routing::{PacketRoutingSnapshot, build_connection_info};
 use crate::control::dns_control::PacketDnsScopeRetired;
 use crate::control::netstack::{AuxiliaryWork, FlowIo};
 use crate::control::packet_endpoint::run_until_auxiliary_pause;
@@ -115,7 +115,7 @@ impl ControlPlaneHandle {
     /// leaves (sub-group tags carry no probe state) and its exit, whose death
     /// empties the group too.
     pub(super) fn probe_unavailable_group(&self, group: &str) {
-        let group_manager = self.group_manager.read().clone();
+        let group_manager = self.published.load().group_manager.clone();
         for node in group_manager.leaf_nodes_in_group(group) {
             self.alive_set.notify_check_tcp(node.id);
         }
@@ -131,8 +131,9 @@ impl ControlPlaneHandle {
         handoff: &super::handoff::HandoffResult,
         record_route: bool,
     ) -> anyhow::Result<PacketRoutingSnapshot> {
-        let config = self.config.read().await;
         let backend = self.ebpf.read().await;
+        let published = self.published.load();
+        let config = &published.config;
         anyhow::ensure!(
             handoff.routing_generation != 0
                 && handoff.routing_generation == backend.routing_policy_generation(),
@@ -171,18 +172,8 @@ impl ControlPlaneHandle {
             admission_final: true,
             memory: None,
             decision,
-            config: Arc::clone(&config),
-            group_manager: self.group_manager.read().clone(),
-            runtime: self.runtime_registry.read().clone(),
-            generation: self
-                .native
-                .as_ref()
-                .map_or(0, |_| self.diagnostics.read().generation),
-            catalog: self
-                .native
-                .as_ref()
-                .filter(|_| record_route)
-                .map(|native| native.catalog.snapshot()),
+            catalog: published.catalog.clone().filter(|_| record_route),
+            published,
         })
     }
 
@@ -366,9 +357,9 @@ impl ControlPlaneHandle {
                 TcpInput::Kernel(_) => None,
             },
         );
-        let native_observer = observation.flow().and_then(|flow| {
-            flow.observer(self.diagnostics.read().generation, None, "dial_target")
-        });
+        let native_observer = observation
+            .flow()
+            .and_then(|flow| flow.observer(self.published.load().generation, None, "dial_target"));
         let mut terminal = None;
         let mut close = self
             .connection_tracker
@@ -490,23 +481,17 @@ impl ControlPlaneHandle {
                     return Ok(());
                 }
 
+                let published = pinned_route.as_ref().map_or_else(
+                    || self.published.load(),
+                    |route| Arc::clone(&route.published),
+                );
                 let (dial_mode, connect_timeout, overall_dial_timeout) = {
-                    let current_config;
-                    let config = if let Some(snapshot) = &pinned_route {
-                        &snapshot.config
+                    let config = &published.config;
+                    observation.pin_dial_mode(if let Some(snapshot) = &pinned_route {
+                        snapshot.catalog.as_ref().map(|_| published.generation)
                     } else {
-                        current_config = self.config.read().await;
-                        &*current_config
-                    };
-                    {
-                        observation.pin_dial_mode(if let Some(snapshot) = &pinned_route {
-                            snapshot.catalog.as_ref().map(|_| snapshot.generation)
-                        } else {
-                            observation
-                                .is_recording()
-                                .then(|| self.diagnostics.read().generation)
-                        });
-                    }
+                        observation.is_recording().then_some(published.generation)
+                    });
                     let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
                     (
                         config
@@ -563,6 +548,7 @@ impl ControlPlaneHandle {
                 observation.tcp_sniffed(&sniff_result, handoff.as_ref());
                 let (domain, domain_verified, domain_verification) = self
                     .apply_domain_reality_check(
+                        &published.config,
                         dial_mode,
                         sniffed_domain,
                         original_dst.ip(),
@@ -590,44 +576,33 @@ impl ControlPlaneHandle {
                 if let Some(dscp) = packet_dscp {
                     conn_info.dscp = Some(dscp);
                 }
-                let mut pinned_native = pinned_route
-                    .as_ref()
-                    .and_then(PacketRoutingSnapshot::native);
                 let mut admitted_mode = None;
                 let mut _routing_memory = None;
-                let (mut route, rule_generation, pinned_generation) =
-                    if let Some(mut snapshot) = pinned_route {
-                        if !flow.is_kernel() {
-                            self.route_packet_with_sniffed(
-                                &mut snapshot,
-                                dial_mode,
-                                &conn_info,
-                                domain_verified,
-                                (observation.is_recording(), flow.packet_memory_budget()),
-                            )
-                            .await?;
-                        }
-                        let rule_generation = snapshot.generation;
-                        admitted_mode = Some(snapshot.mode);
-                        _routing_memory = snapshot.memory;
-                        (
-                            snapshot.decision,
-                            rule_generation,
-                            Some((snapshot.config, snapshot.group_manager, snapshot.runtime)),
+                let (mut route, rule_generation) = if let Some(mut snapshot) = pinned_route {
+                    if !flow.is_kernel() {
+                        self.route_packet_with_sniffed(
+                            &mut snapshot,
+                            dial_mode,
+                            &conn_info,
+                            domain_verified,
+                            (observation.is_recording(), flow.packet_memory_budget()),
                         )
-                    } else {
-                        let (decision, rule_generation) = self
-                            .prepare_routing(
-                                dial_mode,
-                                &conn_info,
-                                domain_verified,
-                                handoff.as_ref(),
-                                None,
-                                observation.is_recording(),
-                            )
-                            .await;
-                        (decision, rule_generation, None)
-                    };
+                        .await?;
+                    }
+                    admitted_mode = Some(snapshot.mode);
+                    _routing_memory = snapshot.memory;
+                    (snapshot.decision, published.generation)
+                } else {
+                    self.prepare_routing(
+                        &published,
+                        dial_mode,
+                        &conn_info,
+                        domain_verified,
+                        handoff.as_ref(),
+                        None,
+                        observation.is_recording(),
+                    )
+                };
                 let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
@@ -636,8 +611,7 @@ impl ControlPlaneHandle {
                     route.apply_mode_decision(&mode);
                     mode
                 } else {
-                    self.apply_mode_override(&mut route, OutboundConstraint::Any)
-                        .await
+                    self.apply_mode_override(&published, &mut route, OutboundConstraint::Any)
                 };
                 anyhow::ensure!(
                     route
@@ -667,24 +641,18 @@ impl ControlPlaneHandle {
                 } else {
                     IpVersion::V4
                 };
-                let (generation_config, generation_group_manager, runtime_generation) =
-                    if let Some(snapshot) = pinned_generation {
-                        snapshot
-                    } else {
-                        // Config's publication guard pins the group and runtime handles.
-                        let config = self.config.read().await;
-                        if observation.is_recording()
+                let generation_config = &published.config;
+                let generation_group_manager = &published.group_manager;
+                let runtime_generation = Arc::clone(&published.runtime_registry);
+                let pinned_native = published
+                    .catalog
+                    .as_ref()
+                    .filter(|_| {
+                        observation.is_recording()
                             || close.is_some()
                             || mode_decision.group_id.is_some()
-                        {
-                            pinned_native = self.native_catalog_generation();
-                        }
-                        (
-                            Arc::clone(&config),
-                            self.group_manager.read().clone(),
-                            self.runtime_registry.read().clone(),
-                        )
-                    };
+                    })
+                    .map(|catalog| (published.generation, Arc::clone(catalog)));
                 let mode_constraint = if mode_decision.group_id.as_ref().is_some_and(|expected| {
                     pinned_native
                         .as_ref()
@@ -696,24 +664,24 @@ impl ControlPlaneHandle {
                     mode_constraint
                 };
                 let outbound_kind =
-                    crate::stats::OutboundKind::routed(&generation_group_manager, &outbound_name);
-                let mut outbound_guard =
-                    Some(self.stats.track_connection(&outbound_name, outbound_kind));
+                    crate::stats::OutboundKind::routed(generation_group_manager, &outbound_name);
+                let outbound = self.stats.outbound_tracker(&outbound_name, outbound_kind);
+                let mut outbound_guard = Some(self.stats.track_outbound(Arc::clone(&outbound)));
                 let observed_id = observation.flow().map(|flow| flow.key);
                 flow.hold_packet_completion(&mut close, &mut outbound_guard, observed_id, credit)?;
                 let close_catalog = pinned_native
                     .as_ref()
                     .map(|(_, catalog)| Arc::clone(catalog));
                 if let Some((generation, catalog)) = &pinned_native {
-                    observation.pin_selection(*generation, catalog, &generation_config);
+                    observation.pin_selection(*generation, catalog, generation_config);
                 }
                 let selection_observer = observation.selection_observer();
                 let mut plan = {
                     let context = tcp_score_context(original_dst, domain.as_deref(), ipver);
                     let select = || {
                         crate::control::reload::resolve_outbound_plan_for_target(
-                            &generation_config,
-                            &generation_group_manager,
+                            generation_config,
+                            generation_group_manager,
                             &outbound_name,
                             &context,
                             mode_constraint,
@@ -788,7 +756,7 @@ impl ControlPlaneHandle {
                         connect_timeout,
                         deadline,
                         &runtime_generation,
-                        &generation_group_manager,
+                        generation_group_manager,
                         plan.health_family,
                         plan.route_revision,
                         cold,
@@ -833,7 +801,7 @@ impl ControlPlaneHandle {
                             );
                             let select = || {
                                 crate::control::reload::resolve_urltest_retry_plan_for_target(
-                                    &generation_group_manager,
+                                    generation_group_manager,
                                     &outbound_name,
                                     &context,
                                     original.as_ref(),
@@ -851,7 +819,7 @@ impl ControlPlaneHandle {
                             {
                                 let select = || {
                                     crate::control::reload::resolve_score_retry_plan_for_target(
-                                        &generation_group_manager,
+                                        generation_group_manager,
                                         &outbound_name,
                                         &context,
                                         failed_node,
@@ -937,51 +905,36 @@ impl ControlPlaneHandle {
 
                 let conn_upload = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let outbound = self.stats.outbound_tracker(&outbound_name, outbound_kind);
+                let registration = super::context::FlowRegistration {
+                    endpoints: (client_addr, original_dst),
+                    network: "tcp",
+                    flow: observation.flow(),
+                    tracker: &self.connection_tracker,
+                };
                 let tracker_id = if let Some(close) = &close_signal {
                     let groups = captured_groups(
                         &selection_chain,
                         target.selected_member().1,
-                        &generation_config,
+                        generation_config,
                         close_catalog.as_ref().map(|catalog| &catalog.groups),
                     );
                     flow.track_if_enabled(
                         observed_id,
                         |id| {
-                            let (rule, rule_payload) = matched_rule
-                                .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-                            crate::connection_tracker::ConnectionEntry {
+                            registration.entry(
                                 id,
-                                owner_uid: crate::connection_tracker::NO_UID.into(),
-                                source: client_addr,
-                                destination: original_dst,
-                                proxy: node.name.clone(),
-                                routed_outbound: self
-                                    .connection_tracker
-                                    .native_enabled()
-                                    .then(|| outbound_name.clone()),
-                                has_flow: observed_id.is_some(),
+                                &target,
+                                selection_chain,
+                                matched_rule,
                                 rule_traffic,
-                                rule,
-                                rule_payload,
-                                chains: connection_chains(
-                                    selection_chain,
-                                    node,
-                                    target.hop_names(),
-                                    target.collapse == crate::group::ExitCollapse::Direct,
-                                ),
-                                upload: conn_upload.clone(),
-                                download: conn_download.clone(),
-                                start_time: std::time::Instant::now(),
-                                started_at: std::time::SystemTime::now(),
-                                domain: target_domain.clone(),
-                                network: "tcp",
-                                process: match packet_input {
+                                &outbound_name,
+                                target_domain.clone(),
+                                match packet_input {
                                     Some((process, _)) => process.name(),
                                     None => handoff.as_ref().and_then(|ho| ho.process_name()),
                                 },
-                                process_path: None,
-                            }
+                                (Arc::clone(&conn_upload), Arc::clone(&conn_download)),
+                            )
                         },
                         ConnectionOwner {
                             signal: Arc::clone(close),
@@ -992,14 +945,9 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
-                if let Some(conn_id) = tracker_id {
-                    if let Some(native) = observation.flow() {
-                        native.attach_connection();
-                    }
-                    self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
-                }
-                if let Some(uid) = &self.uid {
-                    uid.submit(tracker_id, observation.flow(), 6, client_addr, original_dst);
+                registration.registered(tracker_id, self.uid.as_ref(), 6);
+                if let Some(id) = tracker_id {
+                    self.spawn_process_path_enrichment(id, handoff.as_ref());
                 }
 
                 debug!(
@@ -1142,7 +1090,7 @@ impl ControlPlaneHandle {
 
                 let first_response =
                     if let Some(traffic) = route_traffic.filter(|traffic| !traffic.confirmed) {
-                        let manager = Arc::clone(&generation_group_manager);
+                        let manager = Arc::clone(generation_group_manager);
                         let generation = Arc::clone(&runtime_generation);
                         let group = outbound_name.clone();
                         let key = target.key();

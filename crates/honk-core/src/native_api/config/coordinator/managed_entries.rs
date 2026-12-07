@@ -295,17 +295,17 @@ impl Worker {
         &mut self,
         mutation: Mutation,
         catalog: &crate::observe::catalog::Catalog,
-        group_manager: &honk_outbound::group::SharedGroupManager,
+
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         let accepted = self.service.manage_admission()?;
         let edit = match plan_manage(&active, &accepted.update.sources[0], catalog, mutation)? {
             Plan::AlreadyDeleted => return Ok(Completion::Deleted(0)),
             Plan::Apply(edit) => edit,
         };
         drop(active);
-        self.activate_managed(accepted, edit, catalog, group_manager, alive_set)
+        self.activate_managed(accepted, edit, catalog, alive_set)
             .await
     }
 
@@ -314,7 +314,7 @@ impl Worker {
         accepted: Accepted,
         edit: PlannedEdit,
         catalog: &crate::observe::catalog::Catalog,
-        group_manager: &honk_outbound::group::SharedGroupManager,
+
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
         let main = &accepted.update.sources[0];
@@ -352,8 +352,7 @@ impl Worker {
             })?;
         completion
             .map_err(|failure| failure.management_error(stored, &self.service.instance_id))?;
-        self.project_managed(prepared, catalog, group_manager, alive_set)
-            .await
+        self.project_managed(prepared, catalog, alive_set).await
     }
 
     fn project_provider(
@@ -376,20 +375,21 @@ impl Worker {
         &self,
         outcome: PreparedOutcome,
         catalog: &crate::observe::catalog::Catalog,
-        group_manager: &honk_outbound::group::SharedGroupManager,
+
         alive_set: &honk_outbound::alive::AliveDialerSet,
     ) -> Result<Completion, ApiError> {
         match outcome {
             PreparedOutcome::Delete => Ok(Completion::Deleted(1)),
             PreparedOutcome::CreateNode(id) => {
                 // Capture under the publication barrier before the queue can delete this resource.
-                let active = self.active.read().await;
+                let current = self.active.load();
+                let active = &current.config;
                 let id = id.ok_or_else(unavailable_resource)?;
-                let secrets = self.service.secrets_with(&active);
+                let secrets = self.service.secrets_with(active);
                 let value = super::super::super::catalog::node_value(
-                    &active,
+                    active,
                     &catalog.snapshot(),
-                    &group_manager.read(),
+                    &current.group_manager,
                     alive_set,
                     id,
                     &secrets,
@@ -402,9 +402,10 @@ impl Worker {
                 })
             }
             PreparedOutcome::CreateProvider(id) => {
-                let active = self.active.read().await;
+                let current = self.active.load();
+                let active = &current.config;
                 let id = id.ok_or_else(unavailable_resource)?;
-                let value = self.project_provider(&active, id, catalog)?;
+                let value = self.project_provider(active, id, catalog)?;
                 Ok(Completion::Created {
                     collection: "providers",
                     id,
@@ -415,7 +416,7 @@ impl Worker {
                 target,
                 had_replaced_nodes,
             } => {
-                let active = self.active.read().await;
+                let active = self.active.load().config.clone();
                 let id = active
                     .subscriptions
                     .iter()

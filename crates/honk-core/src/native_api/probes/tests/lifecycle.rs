@@ -287,7 +287,7 @@ async fn pause_cancels_reserved_capture_without_late_enqueue() {
     let service = &state.observation.probes;
     let (stop, receiver) = watch::channel(false);
     let worker = service.start(Arc::clone(&state), receiver);
-    let router = state.traffic_router.write().await;
+    let router = state.backend.write().await;
     let input = request(
         json!({"type":"node","node_id":honk_config::config::DIRECT_NODE_ID.to_string()}),
         "http",

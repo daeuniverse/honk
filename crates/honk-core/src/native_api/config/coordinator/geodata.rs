@@ -135,7 +135,7 @@ impl Worker {
         activated: &mut bool,
     ) -> Result<geodata::GeoData, Value> {
         let writes = unwritten(&plan.assets);
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         let accepted = self
             .service
             .sources
@@ -145,7 +145,7 @@ impl Worker {
             .ok_or_else(|| failure("source_authority_lost", &writes))?;
         if accepted.revision != plan.revision
             || !self.service.writable()
-            || geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
+            || geodata::capture_assets(&self.active, &plan.dns)
                 .await
                 .map_err(|_| failure("loaded_assets_unavailable", &writes))?
                 .0
@@ -159,11 +159,8 @@ impl Worker {
             bootstrap: &active.global.bootstrap_resolver,
             route: &plan.route,
             outbounds: Outbounds {
-                router: &plan.traffic_router,
-                config: &self.active,
-                group_manager: &plan.group_manager,
+                published: &self.active,
                 proxy_registry: &plan.proxy_registry,
-                runtime_registry: &plan.runtime_registry,
             },
         };
         let mut stopping = self.stopping.clone();
@@ -231,10 +228,9 @@ impl Worker {
             if let Some(sources) = &plan.sources {
                 sources.record(Ok((fetched, false)));
             }
-            let (assets, published) =
-                geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
-                    .await
-                    .map_err(|_| failure("loaded_assets_unavailable", &writes))?;
+            let (assets, published) = geodata::capture_assets(&self.active, &plan.dns)
+                .await
+                .map_err(|_| failure("loaded_assets_unavailable", &writes))?;
             return Ok(self.project(plan, assets, &published));
         };
         *activated = true;
@@ -254,17 +250,16 @@ impl Worker {
                 );
                 details
             })?;
-        let (assets, published) =
-            geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
-                .await
-                .map_err(|_| {
-                    let mut details = failure(
-                        "published_assets_unavailable",
-                        prepared.iter().map(|asset| &asset.receipt),
-                    );
-                    details["committed"] = json!(true);
-                    details
-                })?;
+        let (assets, published) = geodata::capture_assets(&self.active, &plan.dns)
+            .await
+            .map_err(|_| {
+                let mut details = failure(
+                    "published_assets_unavailable",
+                    prepared.iter().map(|asset| &asset.receipt),
+                );
+                details["committed"] = json!(true);
+                details
+            })?;
         // A kept file may still be published under the path its unchanged router recorded.
         if assets.len() != prepared.len()
             || assets.iter().zip(&prepared).any(|(actual, prepared)| {

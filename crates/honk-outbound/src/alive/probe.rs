@@ -628,12 +628,10 @@ impl AliveDialerSet {
         };
         let registry = self.runtime_registry.get();
         let generation = match registry {
-            Some(weak) => {
-                let Some(published) = weak.upgrade() else {
-                    return false;
-                };
-                Some(Arc::clone(&published.read()))
-            }
+            Some(load) => match load() {
+                Some(current) => Some(current),
+                None => return false,
+            },
             None => None,
         };
         let current = || {
@@ -642,8 +640,8 @@ impl AliveDialerSet {
                 && generation.as_ref().is_none_or(|g| {
                     !g.is_shutdown()
                         && registry
-                            .and_then(std::sync::Weak::upgrade)
-                            .is_some_and(|r| Arc::ptr_eq(&r.read(), g))
+                            .and_then(|load| load())
+                            .is_some_and(|r| Arc::ptr_eq(&r, g))
                 })
         };
         if !current() {

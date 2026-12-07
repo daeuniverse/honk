@@ -101,7 +101,7 @@ impl ControlPlane {
         &mut self,
         hooks: crate::embed::ThreadHooks,
     ) -> anyhow::Result<Background> {
-        let auth = SubscriptionAuthorizations::new(&self.config.read().await.subscriptions)?;
+        let auth = SubscriptionAuthorizations::new(&self.published.load().config.subscriptions)?;
         self.embedded = Some(Session {
             authorizations: Some(auth),
             standby_udp: self.udp_pool.clone(),
@@ -124,10 +124,16 @@ impl ControlPlane {
                 let _ = reply.send(());
             }
             Command::Flush(reply) => {
-                let out =
-                    honk_outbound::runtime::OutboundRuntimeRegistry::invalidate_network_state(
-                        &self.runtime_registry,
-                    )
+                let _reload = self.reload_lock.lock().await;
+                let current = self.published.load();
+                let out = current
+                    .runtime_registry
+                    .invalidate_network_state(|runtime_registry| {
+                        self.published.publish(super::PublishedGeneration {
+                            runtime_registry,
+                            ..(*current).clone()
+                        });
+                    })
                     .await;
                 self.connection_pool.clear();
                 let dns = self.dns_service().invalidate_for_network_change().await;

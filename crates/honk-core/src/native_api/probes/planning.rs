@@ -86,23 +86,20 @@ pub(super) fn validate(request: &ProbeRequest) -> Result<(), ApiError> {
 }
 
 pub(super) async fn capture(state: &NativeState, request: ProbeRequest) -> Result<Plan, ApiError> {
-    // Publication holds router before config; all later owner snapshots are synchronous.
-    let router = state.traffic_router.read().await;
-    let config_guard = state.config.read().await;
-    let config = Arc::clone(&config_guard);
-    let manager = state.group_manager.read().clone();
-    let registry = state.runtime_registry.read().clone();
-    let identity = state.observation.core.catalog.snapshot();
+    // Pin DNS admission under the same backend fence as software publication.
+    let _backend = state.backend.read().await;
+    let current = state.published.load();
+    let config = Arc::clone(&current.config);
+    let manager = Arc::clone(&current.group_manager);
+    let registry = Arc::clone(&current.runtime_registry);
+    let identity = current.catalog.clone().expect("attached observation");
     let dns = state
         .dns
         .pin_name_resolution(honk_outbound::bootstrap::BootstrapResolver::parse(
             &config.global.bootstrap_resolver,
         ))
         .map_err(|_| state.require_running().err().unwrap_or_else(unavailable))?;
-    let result = plan(state, request, config, manager, registry, identity, dns);
-    drop(config_guard);
-    drop(router);
-    result
+    plan(state, request, config, manager, registry, identity, dns)
 }
 
 fn plan(

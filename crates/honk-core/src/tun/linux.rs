@@ -456,7 +456,7 @@ async fn run_owned(
     pname_support: crate::ebpf::PnameSupportCell,
     budget: Arc<MemoryBudget>,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
-    let config = plane.config_handle().read().await.as_ref().clone();
+    let config = plane.published().load().config.as_ref().clone();
     let shutdown = plane.shutdown_intent();
     let prepared = (|| -> anyhow::Result<_> {
         validate_config(&config)?;

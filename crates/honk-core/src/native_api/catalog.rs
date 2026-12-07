@@ -332,11 +332,12 @@ pub(super) async fn nodes(
         );
     }
     let (config, identity, manager, secrets) = {
-        let config = state.config.read().await;
+        let current = state.published.load();
+        let config = &current.config;
         (
-            Arc::clone(&config),
-            state.observation.core.catalog.snapshot(),
-            state.group_manager.read().clone(),
+            Arc::clone(config),
+            current.catalog.clone().expect("attached observation"),
+            current.group_manager.clone(),
             listener_secrets(state),
         )
     };
@@ -359,14 +360,15 @@ pub(super) async fn node(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let config = state.config.read().await;
-    let identity = state.observation.core.catalog.snapshot();
-    let manager = state.group_manager.read().clone();
+    let current = state.published.load();
+    let config = &current.config;
+    let identity = current.catalog.clone().expect("attached observation");
+    let manager = current.group_manager.clone();
     Uuid::parse_str(node_id)
         .ok()
         .and_then(|node_id| {
             node_value(
-                &config,
+                config,
                 &identity,
                 &manager,
                 &state.alive_set,
@@ -393,8 +395,9 @@ pub(super) async fn node_share_link(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     let (config, secrets) = {
-        let config = state.config.read().await;
-        (Arc::clone(&config), listener_secrets(state))
+        let current = state.published.load();
+        let config = &current.config;
+        (Arc::clone(config), listener_secrets(state))
     };
     let node = Uuid::parse_str(node_id)
         .ok()
@@ -735,9 +738,10 @@ pub(super) async fn groups(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let config = state.config.read().await;
-    let identity = state.observation.core.catalog.snapshot();
-    let manager = state.group_manager.read().clone();
+    let current = state.published.load();
+    let config = &current.config;
+    let identity = current.catalog.clone().expect("attached observation");
+    let manager = current.group_manager.clone();
     // Declaration order; a redefined group sits where its winning last definition is.
     let mut seen = HashSet::new();
     let mut names: Vec<_> = config
@@ -806,9 +810,9 @@ async fn group_document(
     view: GroupView,
 ) -> Result<(Value, String), ApiError> {
     parse_query(uri, &[], id)?;
-    let _config = state.config.read().await;
-    let identity = state.observation.core.catalog.snapshot();
-    let manager = state.group_manager.read().clone();
+    let current = state.published.load();
+    let identity = current.catalog.clone().expect("attached observation");
+    let manager = current.group_manager.clone();
     let name = identity
         .group_name(group_id)
         .ok_or_else(|| group_not_found(id))?;

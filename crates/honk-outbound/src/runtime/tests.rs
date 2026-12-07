@@ -815,7 +815,8 @@ async fn network_transition_retires_quic_and_replaces_mutable_node_sessions() {
         .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
         .await
         .unwrap();
-    OutboundRuntimeRegistry::invalidate_network_state(&cell)
+    previous
+        .invalidate_network_state(|fresh| *cell.write() = fresh)
         .await
         .unwrap();
     let next = cell.read().clone();

@@ -146,9 +146,8 @@ pub(super) fn disable_nfqueue_for_startup(config: &mut Config, enabled: &mut boo
 
 pub(super) struct OutboundHealthPublisher {
     ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    config: Arc<RwLock<Arc<Config>>>,
+    published: WeakPublishedGeneration,
     routing_plan: routing_matcher::SharedRoutingPlan,
-    group_manager: SharedGroupManager,
     alive_set: Arc<AliveDialerSet>,
     /// Per-group bitmask of datapath slots last computed as not alive, so only
     /// transitions are logged. Reloads republish connectivity without this
@@ -182,16 +181,14 @@ fn group_slot_flipped(
 impl OutboundHealthPublisher {
     pub(super) fn new(
         ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-        config: Arc<RwLock<Arc<Config>>>,
+        published: WeakPublishedGeneration,
         routing_plan: routing_matcher::SharedRoutingPlan,
-        group_manager: SharedGroupManager,
         alive_set: Arc<AliveDialerSet>,
     ) -> Self {
         Self {
             ebpf,
-            config,
+            published,
             routing_plan,
-            group_manager,
             alive_set,
             dead_slots: parking_lot::Mutex::default(),
         }
@@ -202,23 +199,22 @@ impl OutboundHealthPublisher {
         dependency: Option<uuid::Uuid>,
         raw_slot: Option<(u32, u32)>,
     ) {
-        if raw_slot.is_none() {
-            let manager = self.group_manager.read();
-            if !manager.has_exits() && !manager.has_udp_route_health() {
-                return;
-            }
-        }
-        // The same fence publishes the manager and the compiled numeric slots.
-        // Manager-only reloads may reorder config without changing those slots.
-        let config = self.config.read().await;
         let mut backend = self.ebpf.write().await;
-        let group_manager = self.group_manager.read().clone();
         let routing_plan = self.routing_plan.read();
+        let Some(current) = self.published.upgrade() else {
+            return;
+        };
+        let config = &current.config;
+        let group_manager = &current.group_manager;
+        if raw_slot.is_none() && !group_manager.has_exits() && !group_manager.has_udp_route_health()
+        {
+            return;
+        }
         let mut slots = self.dead_slots.lock();
         let (generation, dead_slots) = &mut *slots;
         // The held Weak keeps the old allocation, so its address cannot be reused.
-        if !std::ptr::eq(generation.as_ptr(), Arc::as_ptr(&*config)) {
-            *generation = Arc::downgrade(&*config);
+        if !std::ptr::eq(generation.as_ptr(), Arc::as_ptr(config)) {
+            *generation = Arc::downgrade(config);
             dead_slots.clear();
         }
         for &(outbound_idx, ref name) in &routing_plan.plan.group_slots {
@@ -239,7 +235,7 @@ impl OutboundHealthPublisher {
                     let alive = if raw_slot == Some((domain, ipver)) {
                         reload::group_datapath_alive(
                             group,
-                            &group_manager,
+                            group_manager,
                             &self.alive_set,
                             probe_domain,
                             ip_version,
@@ -299,8 +295,11 @@ impl ControlPlane {
         );
         self.pending_udp_verdicts = None;
         self.startup_downgrades.record_nfqueue_unavailable();
-        let mut config = self.config.write().await;
-        disable_nfqueue_for_startup(Arc::make_mut(&mut config), enabled);
+        let _reload = self.reload_lock.lock().await;
+        let current = self.published.load();
+        let mut next = (*current).clone();
+        disable_nfqueue_for_startup(Arc::make_mut(&mut next.config), enabled);
+        self.published.publish(next);
     }
 
     pub(in crate::control) async fn apply_runtime_mode(
@@ -323,7 +322,7 @@ impl ControlPlane {
             .native
             .as_ref()
             .ok_or(client::ControlError::Unavailable)?;
-        let config = self.config.read().await;
+        let config = self.published.load().config.clone();
         crate::mode::apply_mode_request(&config, &native.catalog.snapshot().groups, flags, request)
             .await
     }
@@ -370,7 +369,7 @@ impl ControlPlane {
                 };
                 let authorized = if outcome.accepted() {
                     info!(?outcome, "SIGHUP reload request {request_id} applied");
-                    let config = self.config.read().await;
+                    let config = self.published.load().config.clone();
                     subscription_authorizations.committed(&config.subscriptions)
                 } else {
                     info!("SIGHUP reload request {request_id} rejected");
@@ -426,7 +425,7 @@ impl ControlPlane {
                         (ReloadOutcome::Rejected, Some(error.diagnostic.code))
                     }
                 };
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 let _ = result.send(crate::subscription::SubscriptionMergeReply {
                     outcome,
                     node_count: config
@@ -442,7 +441,7 @@ impl ControlPlane {
             ControlCommand::Embedded(command) => self.embedded_command(command).await,
             ControlCommand::NetworkChanged => {
                 let _reload = self.reload_lock.lock().await;
-                let current = self.config.read().await.clone();
+                let current = self.published.load().config.clone();
                 let client_subnet_auto = matches!(
                     current.dns.client_subnet_mode(),
                     Ok(Some(honk_config::dns::DnsClientSubnet::Auto { .. }))
@@ -504,16 +503,14 @@ impl ControlPlane {
         #[cfg(test)]
         self.connection_tracker.enable();
         ControlPlaneHandle {
-            config: self.config.clone(),
+            published: self.published(),
+            #[cfg(test)]
+            routing_pause: self.routing_pause.clone(),
             #[cfg(target_os = "linux")]
             buffered_tun_scope: None,
-            diagnostics: self.diagnostics.clone(),
             native: self.native.clone(),
-            router: self.router.clone(),
             proxy_registry: self.proxy_registry.clone(),
-            runtime_registry: self.runtime_registry.clone(),
             dns_resolver: self.dns_resolver.clone(),
-            group_manager: self.group_manager.clone(),
             stats: self.stats.clone(),
             ebpf: self.ebpf.clone(),
             tc_kernel: self.tc_kernel.clone(),

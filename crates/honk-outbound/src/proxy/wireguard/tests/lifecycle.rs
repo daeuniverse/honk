@@ -962,7 +962,7 @@ async fn network_epoch_rebinds_one_wireguard_peer_and_never_swallows_refusal() {
     echo_roundtrip(&mut first, b"before").await;
     let original = runtime.wireguard().unwrap().cached().unwrap();
     drop(first);
-    OutboundRuntimeRegistry::invalidate_network_state(&slot)
+    old.invalidate_network_state(|fresh| *slot.write() = fresh)
         .await
         .unwrap();
     assert!(old.is_shutdown() && original.is_dead());

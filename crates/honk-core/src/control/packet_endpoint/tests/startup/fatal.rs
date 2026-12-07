@@ -29,11 +29,11 @@ async fn normal_close_preserves_an_active_reload_result_but_fatal_close_is_indet
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
             let (plane, _health) = xdp_plane("Rule", "block").await;
-            let config = Arc::clone(&plane.config);
-            let router = Arc::clone(&plane.router);
+            let config = plane.published();
+            let router = plane.policy_backend_handle();
             let commands = plane.command_sender();
             let shutdown = plane.shutdown_intent();
-            let mut candidate = (**config.read().await).clone();
+            let mut candidate = (*config.load().config).clone();
             candidate.global.connect_timeout_ms += 1;
             let expected = candidate.global.connect_timeout_ms;
             let (endpoints, mut owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1).await.unwrap();
@@ -43,7 +43,7 @@ async fn normal_close_preserves_an_active_reload_result_but_fatal_close_is_indet
             let (command, reply) = reload(candidate);
             commands.send(command).await.unwrap();
             while commands.capacity() != commands.max_capacity() { tokio::task::yield_now().await; }
-            let (queued, queued_reply) = reload((**config.read().await).clone());
+            let (queued, queued_reply) = reload((*config.load().config).clone());
             commands.send(queued).await.unwrap();
             let (merge_result, merge_reply) = tokio::sync::oneshot::channel();
             commands.send(ControlCommand::MergeSubscription {
@@ -85,7 +85,7 @@ async fn normal_close_preserves_an_active_reload_result_but_fatal_close_is_indet
                 assert_eq!(queued_reply.await.unwrap().outcome, ReloadOutcome::Rejected);
                 assert_eq!(merge_reply.await.unwrap().outcome, ReloadOutcome::Rejected);
             }
-            while config.read().await.global.connect_timeout_ms != expected { tokio::task::yield_now().await; }
+            while config.load().config.global.connect_timeout_ms != expected { tokio::task::yield_now().await; }
             assert!(output.packet().ends_with(b"retained"));
             output.release();
             endpoints.shutdown().await.unwrap();
@@ -101,7 +101,7 @@ async fn supervisor_panic_releases_command_waiters_without_claiming_clean_quiesc
         let (scope, scope_owner) = scope(&budget);
         let (plane, _health) = xdp_plane("Rule", "block").await;
         let commands = plane.command_sender();
-        let mut candidate = (**plane.config.read().await).clone();
+        let mut candidate = (*plane.published.load().config.clone()).clone();
         candidate.global.connect_timeout_ms += 1;
         *plane.pre_dns_publication_hook.lock() = Some(Box::new(|_| panic!("command owner failure")));
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1).await.unwrap();

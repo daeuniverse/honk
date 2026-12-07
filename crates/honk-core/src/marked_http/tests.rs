@@ -150,17 +150,22 @@ fn direct_routing() -> crate::download_route::SharedOutbounds {
     use std::sync::Arc;
     let config = honk_config::Config::default();
     crate::download_route::SharedOutbounds {
-        router: Arc::new(tokio::sync::RwLock::new(
-            crate::routing::Router::new(&[], "direct").unwrap(),
-        )),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::group::GroupManager::new(&config.groups, &config.nodes),
-        ))),
-        config: Arc::new(tokio::sync::RwLock::new(Arc::new(config))),
+        published: {
+            let router = Arc::new(crate::routing::Router::new(&[], "direct").unwrap());
+            let groups = Arc::new(honk_outbound::group::GroupManager::new(
+                &config.groups,
+                &config.nodes,
+            ));
+            let runtime =
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap());
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                router,
+                groups,
+                runtime,
+            )
+        },
         proxy_registry: Arc::new(honk_outbound::proxy::ProxyRegistry::new()),
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
     }
 }
 

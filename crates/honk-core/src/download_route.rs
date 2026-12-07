@@ -10,53 +10,42 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::control::PublishedGenerationHandle;
 use crate::observe::meter::CoreFlowMeter;
 use honk_config::Config;
 use honk_config::types::NodeProtocol;
 use honk_outbound::alive::{IpVersion, ProbeDomain, RouteHealthRevision, RouteHealthStamp};
 use honk_outbound::group::{
     GroupManager, OwnedTarget, ScoreOutcome, ScoreRoute, ScoreSelectionContext, ScoreTarget,
-    SelectionNetwork, SharedGroupManager, Target,
+    SelectionNetwork, Target,
 };
 use honk_outbound::proxy::{AsyncReadWrite, ProxyRegistry, TcpOutbound};
-use honk_outbound::runtime::{
-    EphemeralRuntimeGuard, NodeRuntime, OutboundRuntimeRegistry, SharedRuntimeRegistry,
-};
-use tokio::sync::RwLock;
+use honk_outbound::runtime::{EphemeralRuntimeGuard, NodeRuntime, OutboundRuntimeRegistry};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
 use crate::marked_http::{self, Deadline, Reply};
-use crate::routing::{ConnectionInfo, Router};
+use crate::routing::ConnectionInfo;
 
 /// What a download needs to be routed like user traffic.
 #[derive(Clone, Copy)]
 pub(crate) struct Outbounds<'a> {
-    pub(crate) router: &'a RwLock<Router>,
-    pub(crate) config: &'a RwLock<std::sync::Arc<Config>>,
-    pub(crate) group_manager: &'a SharedGroupManager,
+    pub(crate) published: &'a PublishedGenerationHandle,
     pub(crate) proxy_registry: &'a ProxyRegistry,
-    pub(crate) runtime_registry: &'a SharedRuntimeRegistry,
 }
 
 /// The owned handles behind [`Outbounds`], for a download that outlives one borrow.
 #[derive(Clone)]
 pub(crate) struct SharedOutbounds {
-    pub(crate) router: std::sync::Arc<RwLock<Router>>,
-    pub(crate) config: std::sync::Arc<RwLock<std::sync::Arc<Config>>>,
-    pub(crate) group_manager: SharedGroupManager,
+    pub(crate) published: PublishedGenerationHandle,
     pub(crate) proxy_registry: std::sync::Arc<ProxyRegistry>,
-    pub(crate) runtime_registry: SharedRuntimeRegistry,
 }
 
 impl SharedOutbounds {
     pub(crate) fn outbounds(&self) -> Outbounds<'_> {
         Outbounds {
-            router: &self.router,
-            config: &self.config,
-            group_manager: &self.group_manager,
+            published: &self.published,
             proxy_registry: &self.proxy_registry,
-            runtime_registry: &self.runtime_registry,
         }
     }
 }
@@ -171,12 +160,11 @@ impl Outbounds<'_> {
             mac: None,
             dscp: None,
         };
-        // Reload publishes router, config, groups and runtimes under these locks, in this order.
-        let router = self.router.read().await;
-        let config = self.config.read().await;
+        let published = self.published.load();
+        let config = &published.config;
         let (outbound, rule) = match detour {
             None => {
-                let (action, matched) = router.route_action(&info);
+                let (action, matched) = published.router.route_action(&info);
                 let rule = matched.map(|m| format!("{}:{}", m.rule_type, m.rule_payload));
                 (action.outbound.clone(), rule)
             }
@@ -194,7 +182,7 @@ impl Outbounds<'_> {
                 IpVersion::V4
             }
         });
-        let group_manager = self.group_manager.read().clone();
+        let group_manager = &published.group_manager;
         let (node, feedback, group, health_family, revision) = {
             let group = config
                 .groups
@@ -266,13 +254,13 @@ impl Outbounds<'_> {
                         .as_ref()
                         .filter(|_| node.uses_route_evidence())
                         .map(|group| DownloadHealthRoute {
-                            manager: group_manager,
+                            manager: std::sync::Arc::clone(group_manager),
                             group: group.clone(),
                             family: health_family,
                             revision,
                         }),
                     target: node,
-                    generation: self.runtime_registry.read().clone(),
+                    generation: published.runtime_registry.clone(),
                     connect_timeout: Duration::from_millis(config.global.connect_timeout_ms),
                 }),
                 feedback,

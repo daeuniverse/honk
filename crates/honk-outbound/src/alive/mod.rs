@@ -265,10 +265,11 @@ pub struct AliveDialerSet {
     url_check_ips: RwLock<HashMap<String, Vec<SocketAddr>>>,
     probe_limit: usize,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
-    runtime_registry: std::sync::OnceLock<std::sync::Weak<PublishedRuntime>>,
+    runtime_registry: std::sync::OnceLock<PublishedRuntime>,
 }
 
-type PublishedRuntime = RwLock<Arc<crate::runtime::OutboundRuntimeRegistry>>;
+type PublishedRuntime =
+    Arc<dyn Fn() -> Option<Arc<crate::runtime::OutboundRuntimeRegistry>> + Send + Sync>;
 
 pub const DEFAULT_DIRECT_CHECK_ADDR: &str = "223.5.5.5:53";
 
@@ -352,9 +353,15 @@ impl AliveDialerSet {
 
     /// Bind raw TCP health probes to the control plane's live runtime registry
     /// so `probe_node_tcp` obeys generation and process dial permits.
-    pub fn set_runtime_registry(&self, registry: &crate::runtime::SharedRuntimeRegistry) {
+    #[cfg(test)]
+    pub(crate) fn bind_test_registry(&self, registry: &crate::runtime::SharedRuntimeRegistry) {
+        let weak = Arc::downgrade(registry);
+        self.set_runtime_registry(Arc::new(move || Some(Arc::clone(&weak.upgrade()?.read()))));
+    }
+
+    pub fn set_runtime_registry(&self, registry: PublishedRuntime) {
         assert!(
-            self.runtime_registry.set(Arc::downgrade(registry)).is_ok(),
+            self.runtime_registry.set(registry).is_ok(),
             "runtime registry bound twice"
         );
     }

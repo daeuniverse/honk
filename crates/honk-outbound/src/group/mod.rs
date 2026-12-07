@@ -163,15 +163,6 @@ impl SelectionEffects {
     }
 }
 
-/// Shared, hot-swappable handle to the current [`GroupManager`].
-///
-/// The outer cell is stable and cloned into the control plane, per-
-/// connection handles, and the clash API; a config reload swaps the inner
-/// `Arc` so every holder sees the rebuilt manager at once. Reads are
-/// effectively uncontended (reloads are rare), so a `parking_lot` RwLock
-/// keeps the hot path cheap.
-pub type SharedGroupManager = Arc<parking_lot::RwLock<Arc<GroupManager>>>;
-
 /// Display tags may be shared by distinct nodes; retain the concrete member.
 #[derive(Clone, Copy)]
 pub enum GroupMember<'a> {
@@ -665,12 +656,6 @@ impl GroupManager {
             .iter()
             .filter_map(|id| self.nodes.get(id))
             .find(|node| node.name == name)
-    }
-
-    /// Wrap this manager into a [`SharedGroupManager`] cell (see the type's
-    /// docs for the hot-swap semantics).
-    pub fn into_shared(self) -> SharedGroupManager {
-        Arc::new(parking_lot::RwLock::new(Arc::new(self)))
     }
 
     /// Alive UDP leaves of a group ordered by latency (best first), capped at

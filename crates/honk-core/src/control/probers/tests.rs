@@ -27,7 +27,7 @@ impl TcpOutbound for LoopbackOutbound {
     }
 }
 
-fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid) {
+fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid, PublishedGenerationHandle) {
     let mut node = Node {
         name: "http-probe-test".into(),
         address: "127.0.0.1:1".into(),
@@ -55,9 +55,16 @@ fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid) {
         &[],
         std::slice::from_ref(&node),
     ))));
+    let published = PublishedGenerationHandle::fixture(
+        config.try_read().unwrap().clone(),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        groups.read().clone(),
+        runtimes.read().clone(),
+    );
     (
-        ProxyHttpProber::new(config, Arc::new(registry), runtimes, method.into(), groups),
+        ProxyHttpProber::new(published.downgrade(), Arc::new(registry), method.into()),
         node_id,
+        published,
     )
 }
 
@@ -120,13 +127,13 @@ async fn standalone_http_measurements_cannot_change_score_baseline() {
     ));
     let generation =
         Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
-    let prober = ProxyHttpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
-        Arc::new(registry),
-        Arc::new(parking_lot::RwLock::new(generation)),
-        "HEAD".into(),
-        Arc::new(parking_lot::RwLock::new(Arc::clone(&manager))),
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::clone(&manager),
+        generation,
     );
+    let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
     for (node, delay) in nodes
         .iter()
         .zip([Duration::from_millis(100), Duration::ZERO])
@@ -190,7 +197,7 @@ async fn rejected_first_response_cannot_become_fallback_success() {
             .await
             .unwrap();
     });
-    let (prober, node_id) = test_prober("GET");
+    let (prober, node_id, _published) = test_prober("GET");
 
     let result = prober
         .probe_http(
@@ -242,7 +249,7 @@ async fn c25_health_sends_authority_and_path_query_without_credentials() {
             }
         });
         let url = format!("http://user:PRIVATE@{url_host}:{}{suffix}", addr.port());
-        let (prober, node_id) = test_prober("HEAD");
+        let (prober, node_id, _published) = test_prober("HEAD");
         let result = prober
             .probe_http(
                 node_id,
@@ -278,7 +285,7 @@ async fn configured_target_and_method_reach_the_server() {
             .unwrap();
         [first, second]
     });
-    let (prober, node_id) = test_prober("POST");
+    let (prober, node_id, _published) = test_prober("POST");
 
     let result = prober
         .probe_http(
@@ -327,7 +334,7 @@ async fn https_probe_starts_with_tls() {
         stream.read_exact(&mut content_type).await.unwrap();
         content_type[0]
     });
-    let (prober, node_id) = test_prober("HEAD");
+    let (prober, node_id, _published) = test_prober("HEAD");
 
     let result = prober
         .probe_http(
@@ -381,13 +388,13 @@ async fn c27_http_rejects_invalid_nodes_before_dial() {
             &[],
             &[],
         ))));
-        let prober = ProxyHttpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
-            Arc::new(registry),
-            generation,
-            "HEAD".into(),
-            manager,
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
         );
+        let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
         let result = prober
             .probe_http(
                 node.id,
@@ -429,14 +436,18 @@ async fn c27_udp_rejects_invalid_nodes_without_data_path() {
             &[],
         ))));
         let target: SocketAddr = "127.0.0.1:5301".parse().unwrap();
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
         let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec![target.to_string()], None),
             None,
-            manager,
         );
         let result = prober
             .probe_udp(
@@ -500,10 +511,15 @@ async fn udp_capability_and_policy_gates_skip_target_resolution_and_health_feedb
         let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
             panic!("policy-denied DNS target must not be resolved");
         });
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
         let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec!["denied.example:443".into()], Some(resolver.clone())),
             Some(Arc::new(QuicScoreProbeTarget::new(
@@ -512,7 +528,6 @@ async fn udp_capability_and_policy_gates_skip_target_resolution_and_health_feedb
                 Arc::default(),
                 true,
             ))),
-            manager,
         );
 
         let outcome = prober
@@ -559,10 +574,15 @@ async fn a_chain_whose_exit_cannot_carry_udp_is_not_probed_for_udp() {
     let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
         panic!("a chain without UDP must not resolve a probe target");
     });
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        manager.read().clone(),
+        generation.read().clone(),
+    );
     let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
+        published.downgrade(),
         Arc::new(registry),
-        generation,
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec!["probe.example:53".into()], Some(resolver.clone())),
         Some(Arc::new(QuicScoreProbeTarget::new(
@@ -571,7 +591,6 @@ async fn a_chain_whose_exit_cannot_carry_udp_is_not_probed_for_udp() {
             Arc::default(),
             true,
         ))),
-        manager,
     );
 
     let outcome = prober
@@ -596,10 +615,10 @@ async fn missing_udp_probe_handler_skips_resolution_and_health_samples() {
         node.protocol(),
         Arc::new(LoopbackOutbound),
     ));
-    let generation =
+    let generation = Arc::new(
         honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
-            .unwrap()
-            .into_shared();
+            .unwrap(),
+    );
     let config = Config {
         nodes: vec![node.clone()],
         ..Default::default()
@@ -607,14 +626,18 @@ async fn missing_udp_probe_handler_skips_resolution_and_health_samples() {
     let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
         panic!("a missing packet handler must refuse before target resolution");
     });
-    let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
-        Arc::new(registry),
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::new(GroupManager::new(&[], std::slice::from_ref(&node))),
         generation,
+    );
+    let prober = ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec!["probe.example:53".into()], Some(resolver)),
         None,
-        GroupManager::new(&[], std::slice::from_ref(&node)).into_shared(),
     );
     let outcome = prober
         .probe_udp(
@@ -712,18 +735,22 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
         );
         let error = target.resolve().await.err().expect("initial refusal");
         assert!(honk_outbound::proxy::is_packet_rejection(&error));
-        let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(Config {
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(Config {
                 nodes: vec![node.clone()],
                 groups: vec![group],
                 ..Default::default()
-            }))),
+            }),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
+        let prober = ProxyUdpProber::new(
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
             Some(Arc::new(target)),
-            manager,
         );
 
         let first = prober
@@ -779,8 +806,8 @@ async fn native_health_distinguishes_connect_and_http_for_duplicate_names() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut prober, _) = test_prober("HEAD");
-    let mut node = prober.config.read().await.nodes[0].clone();
+    let (mut prober, _, published) = test_prober("HEAD");
+    let mut node = prober.published.upgrade().unwrap().config.clone().nodes[0].clone();
     node.address = addr.to_string();
     node.port = addr.port();
     node.id = node.derive_id();
@@ -789,13 +816,14 @@ async fn native_health_distinguishes_connect_and_http_for_duplicate_names() {
     duplicate.address = other.local_addr().unwrap().to_string();
     duplicate.id = duplicate.derive_id();
     let nodes = vec![duplicate, node.clone()];
-    prober.runtime_registry = Arc::new(parking_lot::RwLock::new(Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap(),
-    )));
-    prober.config = Arc::new(RwLock::new(Arc::new(Config {
-        nodes,
-        ..Config::default()
-    })));
+    published.update_for_test(|g| {
+        g.runtime_registry =
+            Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+        g.config = Arc::new(Config {
+            nodes,
+            ..Default::default()
+        });
+    });
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), Arc::new(NodeEndpoint)));
     prober.proxy_registry = Arc::new(registry);
@@ -864,23 +892,24 @@ async fn native_udp_dns_records_only_the_actual_target_family() {
     let handler = Arc::new(honk_outbound::proxy::direct::DirectHandler::new());
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), handler.clone()).with_packet(handler));
-    let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(Config {
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(Config {
             nodes: vec![node.clone()],
             ..Config::default()
-        }))),
-        Arc::new(registry),
-        Arc::new(parking_lot::RwLock::new(Arc::new(
+        }),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::new(GroupManager::new(&[], std::slice::from_ref(&node))),
+        Arc::new(
             honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
                 .unwrap(),
-        ))),
+        ),
+    );
+    let prober = ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec![target.to_string()], None),
         None,
-        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &[],
-            std::slice::from_ref(&node),
-        )))),
     );
     let before = std::time::SystemTime::now();
     let result = prober
@@ -905,7 +934,7 @@ async fn health_shutdown_closes_real_http_probe_without_failure_evidence() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (prober, node) = test_prober("HEAD");
+        let (prober, node, _published) = test_prober("HEAD");
         let alive = Arc::new(AliveDialerSet::new());
         alive.enable_health_history();
         alive.register_node(node, "probe".into(), Some(addr.to_string()));
@@ -1151,10 +1180,15 @@ async fn split_udp_probe_domains_run_independently_without_score_observer() {
             ))
         })
     });
+    let published = PublishedGenerationHandle::fixture(
+        config.try_read().unwrap().clone(),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        groups.read().clone(),
+        generation.read().clone(),
+    );
     let prober = ProxyUdpProber::new(
-        config,
+        published.downgrade(),
         Arc::new(registry),
-        generation,
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec!["dns.example:53".into()], Some(dns_resolver)),
         Some(Arc::new(QuicScoreProbeTarget::new(
@@ -1163,7 +1197,6 @@ async fn split_udp_probe_domains_run_independently_without_score_observer() {
             Arc::default(),
             true,
         ))),
-        groups,
     );
     let outcome = prober
         .probe_udp(

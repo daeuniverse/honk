@@ -168,7 +168,7 @@ impl Stub {
 
 struct Fixture {
     ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    config: crate::control::PublishedGenerationHandle,
     commits: Arc<AtomicU64>,
     degradations: Arc<Degradations>,
     stub: Stub,
@@ -182,7 +182,7 @@ fn fixture(lan: &[&str], wan: &[&str]) -> Fixture {
     config.global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
     Fixture {
         ebpf: Arc::new(RwLock::new(Box::new(backend))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        config: crate::control::PublishedGenerationHandle::for_config(config),
         commits,
         degradations: Arc::default(),
         stub: Stub::default(),
@@ -228,10 +228,11 @@ impl Fixture {
     }
 
     async fn set_interfaces(&self, lan: &[&str], wan: &[&str]) {
-        let mut config = self.config.write().await;
-        let global = &mut Arc::make_mut(&mut config).global;
-        global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
-        global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        self.config.update_for_test(|g| {
+            let global = &mut Arc::make_mut(&mut g.config).global;
+            global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
+            global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        });
     }
 }
 

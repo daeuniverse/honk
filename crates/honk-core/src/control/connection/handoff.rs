@@ -545,16 +545,6 @@ impl ModeDecision {
 }
 
 impl ControlPlaneHandle {
-    pub(super) fn native_catalog_generation(
-        &self,
-    ) -> Option<(u64, Arc<crate::observe::catalog::CatalogIdentity>)> {
-        let native = self.native.as_ref()?;
-        Some((
-            self.diagnostics.read().generation,
-            native.catalog.snapshot(),
-        ))
-    }
-
     /// `/proc/<pid>/exe` is display-only enrichment. Never hold first-packet
     /// delivery behind the blocking pool used to resolve it.
     pub(super) fn spawn_process_path_enrichment(
@@ -601,12 +591,12 @@ impl ControlPlaneHandle {
         generation: u64,
         published: u64,
     ) -> anyhow::Result<UdpGroupProof> {
-        let manager = self.group_manager.read();
         let routing = self.active_routing_plan.read();
+        let current = self.published.load();
         if generation > published {
             return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
         }
-        check_udp_group(&manager, &routing, slot, generation, None)?;
+        check_udp_group(&current.group_manager, &routing, slot, generation, None)?;
         Ok(UdpGroupProof {
             slot,
             generation,
@@ -710,16 +700,13 @@ impl ControlPlaneHandle {
             .await
     }
 
-    pub(super) async fn outbound_index_to_name(&self, index: u8) -> String {
+    pub(super) fn outbound_index_to_name(config: &Config, index: u8) -> String {
         match OutboundIndex::from_user(index as u32) {
             OutboundIndex::Direct => "direct".into(),
             OutboundIndex::Block => "block".into(),
             OutboundIndex::MustRules => "must_rules".into(),
             OutboundIndex::ControlPlaneRouting => "control_plane_routing".into(),
             _ => {
-                let config = self.config.read().await;
-                // Map user index back to the group name (same order as
-                // outbound_name_to_id above).
                 let user_idx = index.saturating_sub(OutboundIndex::UserBase as u8);
                 config
                     .groups
@@ -736,58 +723,23 @@ impl ControlPlaneHandle {
     ///
     /// The route's rule mark survives only on a routed `direct` flow that
     /// remains `direct`.
-    pub(super) async fn apply_mode_override(
+    pub(super) fn apply_mode_override(
         &self,
+        published: &PublishedGeneration,
         route: &mut RoutingDecision,
         constraint: OutboundConstraint,
     ) -> ModeDecision {
-        let decision = self
-            .mode_override(route.outbound.clone(), route.must, constraint)
-            .await;
+        let state = self.mode_state.as_ref().map(|state| state.read());
+        let decision = resolve_mode_decision(
+            state.as_deref(),
+            &published.config,
+            published.catalog.as_deref(),
+            route.outbound.clone(),
+            route.must,
+            constraint,
+        );
         route.apply_mode_decision(&decision);
         decision
-    }
-
-    /// Preserve exact native target identity until the selected generation is pinned.
-    async fn mode_override(
-        &self,
-        outbound_name: String,
-        must: bool,
-        constraint: OutboundConstraint,
-    ) -> ModeDecision {
-        let Some(mode_state) = self
-            .mode_state
-            .as_ref()
-            .filter(|_| !must && outbound_name != "block")
-        else {
-            return ModeDecision::passthrough(outbound_name, constraint);
-        };
-        {
-            let state = mode_state.read();
-            if state.is_rule() {
-                return ModeDecision::passthrough(outbound_name, constraint);
-            }
-            if state.is_direct() {
-                return ModeDecision::passthrough("direct".into(), OutboundConstraint::Any);
-            }
-            if !state.is_global() {
-                return ModeDecision::passthrough(outbound_name, constraint);
-            }
-        }
-        let config = self.config.read().await;
-        let state = mode_state.read().clone();
-        let catalog = state
-            .is_native()
-            .then(|| self.native.as_ref().map(|native| native.catalog.snapshot()))
-            .flatten();
-        resolve_mode_decision(
-            Some(&state),
-            &config,
-            catalog.as_deref(),
-            outbound_name,
-            must,
-            constraint,
-        )
     }
 }
 

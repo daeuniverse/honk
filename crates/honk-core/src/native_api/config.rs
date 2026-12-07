@@ -128,7 +128,7 @@ enum Work {
     Manage {
         mutation: super::management::Mutation,
         catalog: Arc<crate::observe::catalog::Catalog>,
-        group_manager: honk_outbound::group::SharedGroupManager,
+
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         response: oneshot::Sender<Result<super::management::Completion, ApiError>>,
     },
@@ -296,14 +296,14 @@ impl ConfigService {
         &self,
         mutation: super::management::Mutation,
         catalog: Arc<crate::observe::catalog::Catalog>,
-        group_manager: honk_outbound::group::SharedGroupManager,
+
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
     ) -> Result<super::management::Completion, ApiError> {
         let (response, wait) = oneshot::channel();
         self.enqueue(Work::Manage {
             mutation,
             catalog,
-            group_manager,
+
             alive_set,
             response,
         })?;

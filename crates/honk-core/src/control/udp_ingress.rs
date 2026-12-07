@@ -344,13 +344,6 @@ impl UdpLoopState {
             return UdpSlowPathWork::Done;
         }
         let expected_epoch = self.udp_pool.initialization_epoch();
-        // Match reload's router -> config -> backend publication order.
-        let router = if route.direct_mark_index().is_some() {
-            Some(self.handle.router.read().await)
-        } else {
-            None
-        };
-        let config = self.handle.config.read().await;
         let backend = match self.handle.udp_admission().await {
             Ok(guard) => guard,
             Err(error) => {
@@ -363,9 +356,10 @@ impl UdpLoopState {
                 "Dropping UDP/53 from a stale routing generation");
             return UdpSlowPathWork::Done;
         }
-        let group_manager;
+        let current = self.handle.published.load();
+        let config = &current.config;
         let raw_dns_route = if let Some(index) = route.direct_mark_index() {
-            let Some(mark) = router.as_ref().and_then(|router| router.direct_mark(index)) else {
+            let Some(mark) = current.router.direct_mark(index) else {
                 debug!(%src_addr, %original_dst, index, "Dropping UDP/53 with no direct mark owner");
                 return UdpSlowPathWork::Done;
             };
@@ -373,10 +367,9 @@ impl UdpLoopState {
         } else if route.outbound() == OutboundIndex::ControlPlaneRouting as u8 {
             None
         } else {
-            group_manager = self.handle.group_manager.read();
             let Some(group) = self
                 .handle
-                .committed_udp_group(&group_manager, route.outbound())
+                .committed_udp_group(&current.group_manager, route.outbound())
             else {
                 debug!(%src_addr, %original_dst, outbound = route.outbound(),
                     "Dropping UDP/53 with no current route owner");
@@ -487,9 +480,8 @@ impl UdpLoopState {
             #[cfg(all(test, not(feature = "legacy-tc")))]
             DatagramPayload::Owned(_) => unreachable!("queued DNS requires NFQUEUE"),
         };
-        let work = work.with_packet_route(packet_route);
-        drop(config);
-        work
+
+        work.with_packet_route(packet_route)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -638,8 +630,8 @@ impl UdpLoopState {
                     None,
                 );
                 observation.packet_route(packet_route);
-                let observer = observation
-                    .observer(|| self.handle.diagnostics.read().generation, "client_dns");
+                let observer =
+                    observation.observer(|| self.handle.published.load().generation, "client_dns");
                 let operation = async move {
                     dns_controller
                         .handle_udp_dns_admitted(
@@ -685,8 +677,8 @@ impl UdpLoopState {
                     None,
                 );
                 observation.packet_route(packet_route);
-                let observer = observation
-                    .observer(|| self.handle.diagnostics.read().generation, "client_dns");
+                let observer =
+                    observation.observer(|| self.handle.published.load().generation, "client_dns");
                 if let Some(audit) = audit {
                     audit.finish(&response, None);
                 }

@@ -226,8 +226,8 @@ enum Request {
 struct Ready {
     requests: mpsc::Sender<Request>,
     commands: mpsc::Sender<ControlCommand>,
-    router: Arc<tokio::sync::RwLock<crate::routing::Router>>,
-    publication: Arc<tokio::sync::RwLock<Arc<Config>>>,
+    router: Arc<tokio::sync::RwLock<()>>,
+    publication: Arc<tokio::sync::RwLock<()>>,
     control: Arc<Control>,
     fairness: watch::Sender<bool>,
 }
@@ -865,8 +865,8 @@ async fn serve(
     )));
     plane.start_datapath_flags_coordinator()?;
     let commands = plane.command_sender();
-    let router = plane.traffic_router();
-    let publication = plane.config_handle();
+    let router = plane.pause_routing_for_test();
+    let publication = router.clone();
     let shutdown = plane.shutdown_intent();
     let backend = plane.policy_backend_handle();
     let (mut runtime, mut owner) =

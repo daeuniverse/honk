@@ -88,15 +88,19 @@ async fn a_fetch_through_a_chain_crosses_every_hop() {
             ..Default::default()
         };
         let routing = SharedOutbounds {
-            router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
-            ))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            published: {
+                let router = Arc::new(Router::new(&[], "direct").unwrap());
+                let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+                let runtime = Arc::new(
+                    honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
+                );
+                crate::control::PublishedGenerationHandle::fixture(
+                    Arc::new(config),
+                    router,
+                    groups,
+                    runtime,
+                )
+            },
             proxy_registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
         };
         let fetched = manager(routing)
@@ -176,10 +180,17 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
         let registry = Arc::new(ProxyRegistry::default_resolver().unwrap());
         let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
         let routing = SharedOutbounds {
-            router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(publish())),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::clone(&generation))),
-            config: Arc::new(RwLock::new(Arc::clone(&config))),
+            published: {
+                let router = Arc::new(Router::new(&[], "direct").unwrap());
+                let groups = publish();
+                let runtime = Arc::clone(&generation);
+                crate::control::PublishedGenerationHandle::fixture(
+                    Arc::clone(&config),
+                    router,
+                    groups,
+                    runtime,
+                )
+            },
             proxy_registry: Arc::clone(&registry),
         };
         let client = manager(routing.clone());
@@ -196,7 +207,9 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
                 drop(fetch);
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
             } else {
-                *routing.group_manager.write() = publish();
+                routing
+                    .published
+                    .update_for_test(|g| g.group_manager = publish());
                 peer.write_all(&REFUSED).await.unwrap();
                 assert!(
                     fetch
@@ -223,7 +236,7 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
             config.groups.clone(),
         )
         .unwrap()
-        .with_group_manager_snapshot(routing.group_manager.read().clone());
+        .with_group_manager_snapshot(routing.published.load().group_manager.clone().clone());
         dns.set_runtime_generation(generation).unwrap();
         let query = build_dns_query("control.example", 1);
         let (answer, ()) = tokio::join!(dns.query("dns", &query), async {
@@ -305,16 +318,19 @@ fn scored_routing() -> (SharedOutbounds, Arc<AtomicUsize>, [Node; 2]) {
         }),
     ));
     let routing = SharedOutbounds {
-        router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &config.groups,
-            &config.nodes,
-        )))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        published: {
+            let router = Arc::new(Router::new(&[], "direct").unwrap());
+            let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+            let runtime =
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap());
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                router,
+                groups,
+                runtime,
+            )
+        },
         proxy_registry: Arc::new(proxy_registry),
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
     };
     (routing, dials, nodes)
 }
@@ -360,8 +376,9 @@ async fn a_score_group_fetch_is_admitted_and_rotates_the_next_selection() {
     );
     let starts = || {
         routing
+            .published
+            .load()
             .group_manager
-            .read()
             .score_state()
             .root_business_starts()
     };
@@ -396,8 +413,9 @@ async fn a_redirect_chain_is_one_score_business() {
     assert_eq!(dials.load(Ordering::SeqCst), 2);
     assert_eq!(
         routing
+            .published
+            .load()
             .group_manager
-            .read()
             .score_state()
             .root_business_starts(),
         1

@@ -157,7 +157,7 @@ async fn cold_urltest_does_not_admit_unscheduled_score_leaves() -> anyhow::Resul
             1,
         );
         let retirement = support::TestRetirement::start(&handle);
-        let manager = handle.group_manager.read().clone();
+        let manager = handle.published.load().group_manager.clone();
         let counts = |group| manager.score_budget_counters(group, SelectionNetwork::Tcp);
         let mut client = TcpStream::connect(target).await?;
         let (accepted, client_addr) = listener.accept().await?;
@@ -200,7 +200,7 @@ async fn cold_urltest_does_not_admit_unscheduled_score_leaves() -> anyhow::Resul
         drop(client);
         serving.await??;
         retirement.join(&handle).await?;
-        let generation = handle.runtime_registry.read().clone();
+        let generation = handle.published.load().runtime_registry.clone();
         generation.shutdown().await;
         Ok::<_, anyhow::Error>(())
     })
@@ -410,7 +410,7 @@ async fn loopback_recovery(
                 .is_failure_demoted(node_a.id, ProbeDomain::Tcp, IpVersion::V4)
         );
     }
-    let gm = handle.group_manager.read().clone();
+    let gm = handle.published.load().group_manager.clone();
     {
         let plan = gm.selection_plan_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4);
         assert_eq!(plan.nodes.first().map(|n| n.name.as_str()), Some("a"));
@@ -484,7 +484,7 @@ async fn loopback_recovery(
     tokio::time::timeout(Duration::from_secs(5), serve)
         .await
         .context("replacement flow did not close")???;
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let permit =
         tokio::time::timeout(Duration::from_millis(100), generation.acquire_dial_permit()).await?;
     drop(permit);
@@ -674,7 +674,7 @@ async fn tcp_score_refusal_and_retirement_do_not_retry() -> anyhow::Result<()> {
         let (_client, serve) = start_held_flow(&handle).await?;
         assert_eq!(attempts.recv().await, Some(nodes[0].id));
         if refusal.is_none() {
-            handle.runtime_registry.read().begin_retirement();
+            handle.published.load().runtime_registry.begin_retirement();
         }
         release.notify_one();
         let error = tokio::time::timeout(Duration::from_secs(1), serve)
@@ -730,7 +730,7 @@ async fn tcp_urltest_retry_after_deadline_preserves_original_business() -> anyho
     }
     let (_client, serve) = start_held_flow(&handle).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let before = manager.score_budget_counters("proxy", SelectionNetwork::Tcp);
     let root_before = manager.score_state().root_business_starts();
     // Jump past the absolute deadline without polling the earlier per-dial timer.
@@ -764,9 +764,9 @@ async fn tcp_urltest_retry_after_score_reload_requires_committed_pool() -> anyho
     }
     let (_client, serve) = start_held_flow(&handle).await?;
     assert_eq!(attempts.recv().await, Some(nodes[0].id));
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let replacement = {
-        let config = handle.config.read().await;
+        let config = handle.published.load().config.clone();
         GroupManager::with_alive_set_and_score_state(
             &config.groups,
             &config.nodes,

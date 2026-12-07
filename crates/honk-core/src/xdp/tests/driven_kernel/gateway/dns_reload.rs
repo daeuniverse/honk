@@ -232,7 +232,7 @@ async fn begin_reload(
     config: Config,
 ) -> anyhow::Result<oneshot::Receiver<ReloadReply>> {
     let (result, reply) = oneshot::channel();
-    let request_id = fixture.diagnostics.read().generation + 1;
+    let request_id = fixture.published.load().generation + 1;
     fixture
         .commands
         .send(ControlCommand::ReloadConfig {
@@ -248,7 +248,7 @@ async fn begin_reload(
 }
 
 async fn reload(fixture: &mut Fixture, config: Config) -> anyhow::Result<()> {
-    let generation = fixture.diagnostics.read().generation;
+    let generation = fixture.published.load().generation;
     let reply = begin_reload(fixture, config).await?;
     let outcome = fixture.drive(async { Ok(reply.await?.outcome) }).await?;
     assert_eq!(
@@ -257,7 +257,7 @@ async fn reload(fixture: &mut Fixture, config: Config) -> anyhow::Result<()> {
             generation: generation + 1
         }
     );
-    assert_eq!(fixture.diagnostics.read().generation, generation + 1);
+    assert_eq!(fixture.published.load().generation, generation + 1);
     Ok(())
 }
 
@@ -347,7 +347,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
             .bank
             .context("domain reload must attach a shadow bank")?;
         let old_epoch = assert_fact(&mut fixture, old_bank, lan, OLD_IP).await?;
-        let old_generation = fixture.diagnostics.read().generation;
+        let old_generation = fixture.published.load().generation;
         let old_fingerprint = publisher.fingerprint();
         let old_plan = ControlPlane::compile_routing_plan(
             &domain_config,
@@ -381,7 +381,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         assert_ne!(staged_bank.epochs, old_bank.epochs);
         assert_ne!(staged_bank.facts, old_bank.facts);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
-        assert_eq!(fixture.diagnostics.read().generation, old_generation);
+        assert_eq!(fixture.published.load().generation, old_generation);
         assert_eq!(old_bank.epoch(lan)?, 0);
         assert_eq!(staged_bank.epoch(lan)?, 0);
         assert_eq!(staged_bank.epoch(wan)?, 0);
@@ -393,7 +393,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         publisher.rollback()?;
         assert_eq!(Attached::read(&fixture)?, old);
         assert_eq!(publisher.fingerprint(), old_fingerprint);
-        assert_eq!(fixture.diagnostics.read().generation, old_generation);
+        assert_eq!(fixture.published.load().generation, old_generation);
         assert_eq!(
             budget.used(),
             old_used,
@@ -530,13 +530,13 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
         let before = Attached::read(&fixture)?;
         let bank = before.bank.context("startup must attach a shadow bank")?;
         assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
-        let generation = fixture.diagnostics.read().generation;
+        let generation = fixture.published.load().generation;
 
         // Freezing before the queued router writer would reject preflight.
-        let router = fixture.router.clone();
+        let router = fixture.before_root.clone();
         let backend = fixture.backend.clone();
         let router_read = router.read().await;
-        let diagnostics = fixture.diagnostics.clone();
+        let diagnostics = fixture.published.clone();
         write_hosts(&hosts, NEW_IP)?;
         let mut reply = begin_reload(&fixture, fixture.config.clone()).await?;
         let outcome = fixture
@@ -554,7 +554,7 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
                 assert!(futures::poll!(postcommit.as_mut()).is_pending());
                 drop(precommit);
                 let postcommit = postcommit.await;
-                assert_eq!(diagnostics.read().generation, generation + 1);
+                assert_eq!(diagnostics.load().generation, generation + 1);
                 assert_eq!(bank.epoch(lan)?, 0);
                 drop(postcommit);
                 Ok(reply.await?.outcome)
@@ -566,7 +566,7 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
                 generation: generation + 1
             }
         );
-        assert_eq!(fixture.diagnostics.read().generation, generation + 1);
+        assert_eq!(fixture.published.load().generation, generation + 1);
         assert_eq!(Attached::read(&fixture)?, before);
         assert_eq!(bank.epoch(lan)?, 0);
         assert_eq!(bank.epoch(wan)?, 0);
@@ -620,12 +620,12 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             let wan = realm(&fixture, "dut1")?;
             let publisher = &fixture.runtime.gateway;
             let plan = compile(&fixture.config)?;
-            let generation = fixture.diagnostics.read().generation + 1;
+            let generation = fixture.published.load().generation + 1;
 
-            let router_read = fixture.router.read().await;
+            let router_read = fixture.before_root.read().await;
             write_hosts(&hosts, NEW_IP)?;
             let mut reply = begin_reload(&fixture, fixture.config.clone()).await?;
-            wait_for_queued_writer(&fixture.router, &mut reply).await?;
+            wait_for_queued_writer(&fixture.before_root, &mut reply).await?;
             let precommit = fixture.backend.read().await;
             drop(router_read);
             wait_for_queued_writer(&fixture.backend, &mut reply).await?;
@@ -639,7 +639,7 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
                 postcommit.await
             };
             assert!(writer.userspace_mut()?.gateway().is_none());
-            assert_eq!(fixture.diagnostics.read().generation, generation);
+            assert_eq!(fixture.published.load().generation, generation);
             publisher.prepare_start(&plan)?;
             writer.install_gateway(Some(publisher.clone()))?;
             publisher.commit();
@@ -732,7 +732,7 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
                 &fixture,
                 writer.as_mut(),
                 &initial,
-                fixture.diagnostics.read().generation,
+                fixture.published.load().generation,
             )?;
         }
         assert_eq!(
@@ -768,13 +768,13 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
         // The same rule now precedes the domain barrier and is required in static D1.
         candidate.routing.rules[long_rule_index].priority = candidate.routing.rules[0].priority;
         candidate.routing.rules.swap(0, long_rule_index);
-        let generation = fixture.diagnostics.read().generation;
+        let generation = fixture.published.load().generation;
         let reply = begin_reload(&fixture, candidate).await?;
         assert_eq!(
             fixture.drive(async { Ok(reply.await?.outcome) }).await?,
             ReloadOutcome::Rejected
         );
-        assert_eq!(fixture.diagnostics.read().generation, generation);
+        assert_eq!(fixture.published.load().generation, generation);
         assert_eq!(Attached::read(&fixture)?, reloaded);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
         fixture.finish().await

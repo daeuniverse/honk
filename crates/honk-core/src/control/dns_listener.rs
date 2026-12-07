@@ -173,7 +173,7 @@ impl BoundDnsListener {
         stats: Arc<StatsManager>,
         drain: Arc<DrainTracker>,
         native: Option<Arc<crate::observe::Observation>>,
-        diagnostics: crate::config_diagnostics::SharedDiagnostics,
+        diagnostics: crate::control::PublishedGenerationHandle,
         fact_scope: ScopeId,
     ) -> io::Result<DnsListener> {
         let Self { tcp, udp, .. } = self;
@@ -441,7 +441,7 @@ async fn run_udp_supervisor(
     drain: Arc<DrainTracker>,
     mut phase: watch::Receiver<ListenerPhase>,
     native: Option<Arc<crate::observe::Observation>>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    diagnostics: crate::control::PublishedGenerationHandle,
     fact_scope: ScopeId,
 ) -> anyhow::Result<()> {
     let mut batch = super::sockets::UdpRecvBatch::new()?;
@@ -509,7 +509,7 @@ async fn run_udp_supervisor(
                     let started = std::time::Instant::now();
                     let observation = crate::control::connection::observation::ConnectionObservation::begin_in(
                         native.as_deref(), crate::observe::vocab::Network::Udp, client_addr, SocketAddr::new(response_source.0, local_addr.port()), None);
-                    let observer = observation.observer(|| diagnostics.read().generation, "client_dns");
+                    let observer = observation.observer(|| diagnostics.load().generation, "client_dns");
 
                     let error_facts = || crate::observe::DnsTelemetry::new(query, crate::dns::query::IngressProfile::Udp { advertised_size: 512 }, observer.is_some() || controller.dns_service().observer.recording());
                     if drain.should_reject() {
@@ -714,7 +714,7 @@ async fn run_tcp_supervisor(
     drain: Arc<DrainTracker>,
     mut phase: watch::Receiver<ListenerPhase>,
     native: Option<Arc<crate::observe::Observation>>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    diagnostics: crate::control::PublishedGenerationHandle,
     fact_scope: ScopeId,
 ) -> anyhow::Result<()> {
     let mut children = JoinSet::new();
@@ -774,7 +774,7 @@ async fn run_tcp_supervisor(
                         native.as_deref(), crate::observe::vocab::Network::Tcp, client_addr, destination, None)
                 });
                 let observer = observation.as_ref().and_then(|observation|
-                    observation.observer(|| diagnostics.read().generation, "client_dns"));
+                    observation.observer(|| diagnostics.load().generation, "client_dns"));
                 children.spawn(async move {
                     let _permit = permit;
                     let _standalone_permit = standalone_permit;

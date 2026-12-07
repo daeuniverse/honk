@@ -145,10 +145,10 @@ async fn dispatch_charge(
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (realm, owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
     let scope = realm.owner(0).unwrap().clone();
-    let (plane, _health) = local_plane_with(|config| config.groups.clear()).await;
+    let (mut plane, _health) = local_plane_with(|config| config.groups.clear()).await;
     assert!(plane.proxy_registry.has_stock_direct());
     assert!(!plane.connection_tracker.is_enabled());
-    let router = Arc::clone(&plane.router);
+    let router = plane.pause_routing_for_test();
     let draining = Arc::clone(&plane.drain_tracker);
     let permit_target = Arc::clone(&plane.tcp_admission_target);
     let (endpoints, mut supervisor, mut drivers) =
@@ -355,8 +355,8 @@ async fn auxiliary_pause_cancels_active_tcp_and_dns_and_drains_late_ingress() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let budget = MemoryBudget::new(32 << 20);
         let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
-        let (plane, _health) = local_plane().await;
-        let router = Arc::clone(&plane.router);
+        let (mut plane, _health) = local_plane().await;
+        let router = plane.pause_routing_for_test();
         let (endpoints, mut supervisor, mut drivers) = PacketEndpoints::start_driven(
             plane,
             vec![(scope.clone(), owner)],

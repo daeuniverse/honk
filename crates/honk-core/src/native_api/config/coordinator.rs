@@ -31,10 +31,9 @@ struct Worker {
     store: SourceStore,
     data_dir: PathBuf,
     source_managed: bool,
-    active: Arc<tokio::sync::RwLock<Arc<Config>>>,
+    active: crate::control::PublishedGenerationHandle,
     log_files: LogFiles,
     startup_downgrades: StartupDowngrades,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
     subscriptions: SubscriptionSupervisorHandle,
     activation: Activation,
     stopping: watch::Receiver<bool>,
@@ -47,22 +46,22 @@ impl ConfigService {
         store: SourceStore,
         initial: Option<SourceUpdate>,
         data_dir: PathBuf,
-        active: Arc<tokio::sync::RwLock<Arc<Config>>>,
+        active: crate::control::PublishedGenerationHandle,
         log_files: LogFiles,
         startup_downgrades: StartupDowngrades,
-        diagnostics: crate::config_diagnostics::SharedDiagnostics,
         commands: mpsc::Sender<ControlCommand>,
         subscriptions: SubscriptionSupervisorHandle,
     ) -> ConfigCoordinator {
         *self.store.write() = Some(store.clone());
         if let Some(initial) = &initial {
-            let config = active.read().await;
-            let generation = diagnostics.read().generation;
+            let current = active.load();
+            let config = &current.config;
+            let generation = current.generation;
             self.sources
                 .accept(self.sources.prepare_accept(initial), generation);
             self.sources.generation_committed(
                 &crate::observe::catalog::config_revision(
-                    &config,
+                    config,
                     &honk_outbound::group::GroupManager::effective_groups(&config.groups),
                 ),
                 generation,
@@ -82,7 +81,6 @@ impl ConfigService {
                 active,
                 log_files,
                 startup_downgrades,
-                diagnostics,
                 activation: Activation::new(commands, subscriptions.clone()),
                 subscriptions,
                 stopping: stopping.clone(),
@@ -150,13 +148,11 @@ impl Worker {
             Work::Manage {
                 mutation,
                 catalog,
-                group_manager,
+
                 alive_set,
                 response,
             } => {
-                let result = self
-                    .manage(mutation, &catalog, &group_manager, &alive_set)
-                    .await;
+                let result = self.manage(mutation, &catalog, &alive_set).await;
                 let _ = response.send(result);
             }
             Work::GroupPatch {
@@ -275,7 +271,7 @@ impl Worker {
                 if current && !blocked {
                     self.service.operations.accept(&id);
                     self.service.operations.running(&id);
-                    let generation = self.diagnostics.read().generation;
+                    let generation = self.active.load().generation;
                     self.service.operations.succeed(
                         &id,
                         super::super::operations::OperationResult::Reload {
@@ -415,7 +411,7 @@ impl Worker {
             });
         let profile = self.service.profile;
         let capture = if accepted.as_ref().is_some_and(|(_, _, captured)| *captured) {
-            let active = self.active.read().await.clone();
+            let active = self.active.load().config.clone();
             let deferred = self
                 .subscriptions
                 .deferred_subscriptions()

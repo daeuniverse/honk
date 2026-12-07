@@ -53,7 +53,9 @@ use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use honk_config::{Config, experimental::NativeApiConfig};
+#[cfg(any(test, all(feature = "embedded", packet_datapath)))]
+use honk_config::Config;
+use honk_config::experimental::NativeApiConfig;
 use tokio::sync::{RwLock, watch};
 
 use crate::connection_tracker::{ConnectionEntry, ConnectionTracker};
@@ -118,20 +120,16 @@ pub struct NativeState {
     instance_id: String,
     started_at: SystemTime,
     started: Instant,
-    config: Arc<RwLock<Arc<Config>>>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    published: crate::control::PublishedGenerationHandle,
     stats: Arc<StatsManager>,
     tracker: Arc<ConnectionTracker>,
     pub(crate) observation: Arc<observation::NativeObservation>,
     alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
-    group_manager: honk_outbound::group::SharedGroupManager,
     dns: crate::dns::DnsService,
-    traffic_router: Arc<RwLock<crate::routing::Router>>,
     backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
     shutdown: Arc<crate::control::ShutdownIntent>,
     control_tx: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     proxy_registry: Arc<crate::proxy::ProxyRegistry>,
     phase: watch::Receiver<EnginePhase>,
     healthy: Arc<AtomicBool>,
@@ -159,9 +157,10 @@ impl NativeState {
         started_at: SystemTime,
         started: Instant,
     ) -> anyhow::Result<Self> {
-        let config = control.config_handle();
+        let published = control.published();
         let (settings, geodata_file, clash_secret, data_dir) = {
-            let config = config.read().await;
+            let current = published.load();
+            let config = &current.config;
             (
                 config.experimental.native_api.clone(),
                 config.assets.geodata.clone(),
@@ -268,19 +267,15 @@ impl NativeState {
             instance_id: observation.core.instance_id().to_owned(),
             observation,
             alive_set: control.alive_set(),
-            group_manager: control.group_manager(),
             dns: control.dns_service(),
-            traffic_router: control.traffic_router(),
             backend: control.policy_backend_handle(),
             datapath_flags: Arc::clone(&control.datapath_flags),
             shutdown: control.shutdown_intent(),
             control_tx: control.command_sender(),
-            runtime_registry: control.runtime_registry(),
             proxy_registry: control.proxy_registry(),
             started_at,
             started,
-            config,
-            diagnostics: control.diagnostics_handle(),
+            published,
             stats,
             tracker: control.connection_tracker(),
             phase,
@@ -294,7 +289,7 @@ impl NativeState {
 
     #[cfg(all(feature = "embedded", packet_datapath))]
     pub(crate) async fn active_config(&self) -> Arc<Config> {
-        self.config.read().await.clone()
+        self.published.load().config.clone()
     }
 
     /// Enable tracking without starting an HTTP listener. Each caller owns an independent guard.
@@ -540,8 +535,8 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         datapath_observation,
         degradations,
     ) = {
-        let _config = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
+        let backend = state.backend.read().await;
+        let generation = state.published.load().generation;
         #[cfg(test)]
         {
             let hook = state.after_generation.lock().take();
@@ -562,8 +557,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
             state.observation.core.activated_at(generation),
             state.observation.configuration.sources.revision(),
             state.observation.configuration.last_reload(),
-            state.backend.read().await.observe_datapath(),
-            // Reload updates these under the config writer, like the generation.
+            backend.observe_datapath(),
             state.observation.degradations.snapshot(),
         )
     };
@@ -883,8 +877,8 @@ mod tests {
         assert_eq!(during["generation"]["activated_at"], started.as_str());
         drop(reloading);
         {
-            let _writer = state.config.write().await;
-            state.diagnostics.write().generation = 1;
+            let _writer = state.backend.write().await;
+            state.published.update_for_test(|g| g.generation = 1);
         }
         let uncommitted = runtime_body(&state).await;
         assert!(uncommitted["generation"]["activated_at"].is_null());
@@ -966,8 +960,8 @@ mod tests {
         let reader = tokio::spawn(async move { runtime_body(&read_state).await });
         entered_rx.await.unwrap();
         let commit = async {
-            let writer = state.config.write().await;
-            state.diagnostics.write().generation = 1;
+            let writer = state.backend.write().await;
+            state.published.update_for_test(|g| g.generation = 1);
             drop(writer);
             state.healthy.store(false, Ordering::Release);
         };

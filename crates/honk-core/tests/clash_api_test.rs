@@ -135,7 +135,16 @@ async fn spawn_app(secret: &str, external_ui: &str) -> TestApp {
     spawn_app_with_config(test_config(), secret, external_ui).await
 }
 
-async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &str) -> TestApp {
+async fn spawn_app_with_config(config: Config, secret: &str, external_ui: &str) -> TestApp {
+    spawn_app_with_diagnostics(config, secret, external_ui, None).await
+}
+
+async fn spawn_app_with_diagnostics(
+    mut config: Config,
+    secret: &str,
+    external_ui: &str,
+    diagnostics: Option<honk_core::config_diagnostics::DiagnosticBuckets>,
+) -> TestApp {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().to_path_buf();
     config.experimental.cache_file.enabled = Some(true);
@@ -171,25 +180,37 @@ async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &s
     control.start_datapath_flags_coordinator().unwrap();
     let datapath_flags = control.datapath_flags_handle().unwrap();
     datapath_flags.initialize(false, false).await.unwrap();
+    if let Some(buckets) = diagnostics {
+        for generation in 1..=7 {
+            let mut candidate = control.published().load().config.as_ref().clone();
+            candidate.global.check_tolerance_ms += 1;
+            assert!(
+                control
+                    .reload_runtime_config(candidate, buckets.clone())
+                    .await
+            );
+            assert_eq!(control.published().load().generation, generation);
+        }
+    }
     let stats = control.stats_handle();
     let connection_tracker = control.connection_tracker();
     let state = Arc::new(ClashState {
-        config: control.config_handle(),
+        published: control.published(),
         stats: Arc::clone(&stats),
         alive_set: control.alive_set(),
-        group_manager: control.group_manager(),
+
         cache_db: control.cache_db(),
         connection_tracker: Arc::clone(&connection_tracker),
         proxy_registry: control.proxy_registry(),
-        runtime_registry: control.runtime_registry(),
+
         mode_state,
         datapath_flags,
         control: Some(control.control_client()),
         ui_download: control.ui_download_handle(),
-        diagnostics: control.diagnostics_handle(),
+
         secret: secret.to_string(),
         external_ui: external_ui.to_string(),
-        router: control.traffic_router(),
+
         log_handle,
         dns_service: control.dns_service(),
         connection_pool: control.connection_pool(),
@@ -347,12 +368,12 @@ async fn test_selector_switch_releases_the_group_manager_lock() {
     let app = spawn_app("", "").await;
     let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let manager = app.state.group_manager.read().clone();
-        let cell = Arc::clone(&app.state.group_manager);
+        let manager = app.state.published.load().group_manager.clone();
+        let cell = app.state.published.downgrade();
         let observed = Arc::clone(&observed);
         manager.set_selector_change_callback(Some(Arc::new(move || {
             observed.store(
-                cell.try_write().is_some(),
+                cell.upgrade().is_some(),
                 std::sync::atomic::Ordering::SeqCst,
             );
         })));
@@ -473,7 +494,7 @@ async fn test_score_proxy_contract_and_put_rejection() {
         health_family: IpVersion::V4,
         target: Some(ScoreTarget::domain("seed.example", 443)),
     };
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let first = manager.selection_plan_for_target("auto", &context);
     assert_eq!(first.entries[0].node.id, a.id);
     for _ in 0..3 {
@@ -578,7 +599,7 @@ async fn test_automatic_group_pin_is_reported_as_now() {
             single["now"].clone()
         };
         let before = now().await;
-        let manager = app.state.group_manager.read().clone();
+        let manager = app.state.published.load().group_manager.clone();
         manager
             .publish_override("auto", &SelectorMember::Node(b.id), SelectorNetworks::Both)
             .unwrap()
@@ -710,7 +731,7 @@ async fn score_stats_are_authenticated_deterministic_and_private() {
         health_family: IpVersion::V4,
         target: Some(ScoreTarget::domain("private-target.example", 443)),
     };
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     for group in ["z-score", "a-score"] {
         assert!(
             !manager
@@ -975,7 +996,26 @@ async fn test_put_and_patch_without_content_type() {
 
 #[tokio::test]
 async fn test_configs_reports_accepted_tun_device_and_address_families() {
-    let app = spawn_app("", "").await;
+    // Required socket-mark enforcement is fixed for the process at startup.
+    const CHILD: &str = "HONK_CLASH_TUN_CONFIG_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_configs_reports_accepted_tun_device_and_address_families",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     for (addresses, capture, ipv6) in [
         ("address4: 198.18.0.1/32", "0.0.0.0/0", false),
         ("address6: fd00:686f:6e6b:100::1/128", "::/0", true),
@@ -991,10 +1031,10 @@ async fn test_configs_reports_accepted_tun_device_and_address_families() {
              rule_priority: 10000\n capture {{\n {capture}\n }}\n }}\n }}"
         ))
         .unwrap();
-        let mut config = app.state.config.read().await.as_ref().clone();
+        let mut config = test_config();
         config.datapath = parsed.datapath;
         config.validate_assembled().unwrap();
-        *app.state.config.write().await = Arc::new(config);
+        let app = spawn_app_with_config(config, "", "").await;
 
         let body: serde_json::Value = http_client()
             .get(app.url("/configs"))
@@ -1015,8 +1055,12 @@ async fn test_configs_reports_accepted_tun_device_and_address_families() {
         );
         assert_eq!(body["ipv6"], ipv6);
     }
+}
+
+#[tokio::test]
+async fn test_configs_reports_no_tun_on_other_backends() {
     for backend in [None, Some("tc"), Some("xdp")] {
-        let mut config = app.state.config.read().await.as_ref().clone();
+        let mut config = test_config();
         config.datapath = backend.map(|backend| {
             let fields = if backend == "xdp" {
                 "direct: endpoint\n interface { eth-test: wan }"
@@ -1031,7 +1075,7 @@ async fn test_configs_reports_accepted_tun_device_and_address_families() {
             .unwrap()
         });
         config.validate_assembled().unwrap();
-        *app.state.config.write().await = Arc::new(config);
+        let app = spawn_app_with_config(config, "", "").await;
         let body: serde_json::Value = http_client()
             .get(app.url("/configs"))
             .send()
@@ -1071,16 +1115,12 @@ async fn test_configs_additive_safe_diagnostics_snapshot() {
     )
     .unwrap();
     config.subscriptions.push(provider.clone());
-    let app = spawn_app_with_config(config, "", "").await;
-    {
-        let _config = app.state.config.read().await;
-        let mut active = app.state.diagnostics.write();
-        active.generation = 7;
-        active.buckets.static_diagnostics = file_diagnostics;
-        active
-            .buckets
-            .replace_provider(provider.id, provider_diagnostics);
-    }
+    let mut buckets = honk_core::config_diagnostics::DiagnosticBuckets {
+        static_diagnostics: file_diagnostics,
+        ..Default::default()
+    };
+    buckets.replace_provider(provider.id, provider_diagnostics);
+    let app = spawn_app_with_diagnostics(config, "", "", Some(buckets)).await;
 
     let body: serde_json::Value = http_client()
         .get(app.url("/configs"))
@@ -1176,7 +1216,11 @@ async fn test_nested_group_selector_via_api() {
     assert_eq!(body["now"], "sub");
     // The chain resolves through the sub-group to its own selection.
     assert_eq!(
-        app.state.group_manager.read().selection_chain("parent"),
+        app.state
+            .published
+            .load()
+            .group_manager
+            .selection_chain("parent"),
         vec!["parent", "sub", "node-b"]
     );
 
@@ -1578,7 +1622,7 @@ async fn test_score_group_delay_returns_current_winner_latency() {
         "",
     )
     .await;
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let aggregate =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
     for _ in 0..3 {
@@ -2183,22 +2227,22 @@ async fn test_dns_query_upstream_and_nxdomain() {
         nxdomain_response(),
     )));
     let state = Arc::new(ClashState {
-        config: app.state.config.clone(),
+        published: app.state.published.clone(),
         stats: app.state.stats.clone(),
         alive_set: app.state.alive_set.clone(),
-        group_manager: app.state.group_manager.clone(),
+
         cache_db: app.state.cache_db.clone(),
         connection_tracker: app.state.connection_tracker.clone(),
         proxy_registry: app.state.proxy_registry.clone(),
-        runtime_registry: app.state.runtime_registry.clone(),
+
         mode_state: app.state.mode_state.clone(),
         datapath_flags: app.state.datapath_flags.clone(),
         control: app.state.control.clone(),
         ui_download: app.state.ui_download.clone(),
-        diagnostics: app.state.diagnostics.clone(),
+
         secret: String::new(),
         external_ui: String::new(),
-        router: app.state.router.clone(),
+
         log_handle: app.state.log_handle.clone(),
         dns_service: nx_service,
         connection_pool: app.state.connection_pool.clone(),

@@ -8,28 +8,22 @@ use tokio::time::Instant as Deadline;
 /// Adapts health configuration, generation ownership, and Score feedback
 /// to the shared outbound HTTP measurement.
 pub(in crate::control) struct ProxyHttpProber {
-    pub(super) config: Arc<RwLock<Arc<Config>>>,
+    pub(super) published: WeakPublishedGeneration,
     pub(super) proxy_registry: Arc<ProxyRegistry>,
-    pub(super) runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     check_method: String,
-    group_manager: SharedGroupManager,
     udp_recovery_resolver: Option<crate::outbound::ResolveHook>,
 }
 
 impl ProxyHttpProber {
     pub(in crate::control) fn new(
-        config: Arc<RwLock<Arc<Config>>>,
+        published: WeakPublishedGeneration,
         proxy_registry: Arc<ProxyRegistry>,
-        runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
         check_method: String,
-        group_manager: SharedGroupManager,
     ) -> Self {
         Self {
-            config,
+            published,
             proxy_registry,
-            runtime_registry,
             check_method,
-            group_manager,
             udp_recovery_resolver: None,
         }
     }
@@ -54,8 +48,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
     ) -> std::pin::Pin<
         Box<dyn Future<Output = honk_outbound::alive::HttpProbeOutcome> + Send + 'static>,
     > {
-        let binding =
-            ProbeBinding::capture(&self.config, &self.group_manager, &self.runtime_registry);
+        let binding = self.published.upgrade();
         let registry = self.proxy_registry.clone();
         let check_url = url.to_string();
         let check_method = self.check_method.clone();
@@ -64,14 +57,14 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             if cancel.is_cancelled() {
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             }
-            let Some(ProbeBinding {
-                config,
-                manager,
-                generation,
-            }) = binding
-            else {
+            let Some(binding) = binding else {
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
+            let (config, manager, generation) = (
+                &binding.config,
+                &binding.group_manager,
+                &binding.runtime_registry,
+            );
             if generation.is_shutdown() {
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             }
@@ -114,7 +107,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                     Some(host.to_string())
                 };
             let (runtime, ephemeral) = match honk_outbound::urltest::try_probe_runtime(
-                &generation,
+                generation,
                 node,
                 honk_outbound::proxy::WarmRequirement::Session,
             ) {
@@ -174,7 +167,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             };
             if let Some(rtt) = qualified {
                 cancel.measured(
-                    &manager,
+                    manager,
                     node.id,
                     (
                         ProbeDomain::Tcp,
@@ -228,11 +221,11 @@ impl ProxyHttpProber {
         ticket: &RouteProbeTicket,
         generation: &Arc<OutboundRuntimeRegistry>,
     ) -> bool {
-        let manager = self.group_manager.read();
-        let active = self.runtime_registry.read();
-        Arc::ptr_eq(&active, generation)
-            && !generation.is_shutdown()
-            && ticket.is_current_for(&manager)
+        self.published.upgrade().is_some_and(|active| {
+            Arc::ptr_eq(&active.runtime_registry, generation)
+                && !generation.is_shutdown()
+                && ticket.is_current_for(&active.group_manager)
+        })
     }
 }
 
@@ -245,19 +238,13 @@ impl RouteHttpProber for ProxyHttpProber {
         deadline: Deadline,
         cancel: &honk_outbound::alive::ProbeCancellation,
     ) -> anyhow::Result<Option<ProbeMeasurement>> {
-        // Capture the registry and HTTP method under the accepted publication
-        // order. The ticket already owns the root's effective URL and witness.
-        let (generation, config) = {
-            let Ok(config) = self.config.try_read() else {
-                return Ok(None);
-            };
-            let manager = self.group_manager.read();
-            let generation = self.runtime_registry.read();
-            if !ticket.is_current_for(&manager) || generation.is_shutdown() {
-                return Ok(None);
-            }
-            (Arc::clone(&generation), Arc::clone(&config))
+        let Some(current) = self.published.upgrade() else {
+            return Ok(None);
         };
+        let (generation, config) = (Arc::clone(&current.runtime_registry), &current.config);
+        if !ticket.is_current_for(&current.group_manager) || generation.is_shutdown() {
+            return Ok(None);
+        }
         let Ok(request) = honk_outbound::urltest::health_http_probe_request(
             ticket.url(),
             &config.global.tcp_check_http_method,
@@ -328,20 +315,14 @@ impl RouteHttpProber for ProxyHttpProber {
         deadline: Deadline,
         cancel: honk_outbound::alive::ProbeCancellation,
     ) -> anyhow::Result<()> {
-        let (generation, connect_timeout) = {
-            let Ok(config) = self.config.try_read() else {
-                return Ok(());
-            };
-            let manager = self.group_manager.read();
-            let generation = self.runtime_registry.read();
-            if !ticket.is_current_for(&manager) || generation.is_shutdown() {
-                return Ok(());
-            }
-            (
-                Arc::clone(&generation),
-                Duration::from_millis(config.global.connect_timeout_ms),
-            )
+        let Some(current) = self.published.upgrade() else {
+            return Ok(());
         };
+        let generation = Arc::clone(&current.runtime_registry);
+        if !ticket.is_current_for(&current.group_manager) || generation.is_shutdown() {
+            return Ok(());
+        }
+        let connect_timeout = Duration::from_millis(current.config.global.connect_timeout_ms);
         let current = || {
             !cancel.is_cancelled()
                 && Deadline::now() < deadline
@@ -407,12 +388,7 @@ impl RouteHttpProber for ProxyHttpProber {
             Err(_) => false,
         };
         let notifications = {
-            let manager = self.group_manager.read();
-            let active = self.runtime_registry.read();
-            if !Arc::ptr_eq(&active, &generation)
-                || generation.is_shutdown()
-                || !ticket.is_current_for(&manager)
-            {
+            if !self.route_probe_is_current(ticket, &generation) {
                 return Ok(());
             }
             ticket.settle_udp(success, deadline, &cancel)

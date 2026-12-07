@@ -29,7 +29,7 @@ pub(in crate::native_api) async fn export(
         Some("archive") => ExportKind::Archive,
         Some(_) => return Err(super::super::invalid_query(id)),
     };
-    let config = state.config.read().await;
+    let config = state.published.load().config.clone();
     let service = &state.observation.configuration;
     let accepted = service.sources.accepted.read().clone().ok_or_else(|| {
         error(

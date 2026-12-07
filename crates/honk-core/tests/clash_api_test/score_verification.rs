@@ -45,7 +45,7 @@ async fn score_stats_count_only_committed_switches_and_distinguish_ineligible_in
         "",
     )
     .await;
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let initial = get_json(&app, "/stats").await;
     let groups = initial["score"]["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 2);
@@ -196,7 +196,7 @@ async fn score_verification_is_private_readonly_and_uses_canonical_candidates() 
             .alive_set
             .apply_signal(ForceDown(b.id, domain, IpVersion::V4));
     }
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let private_context = ScoreSelectionContext {
         target: Some(ScoreTarget::domain("private-target.example", 6543)),
         target_family: Some(IpVersion::V6),

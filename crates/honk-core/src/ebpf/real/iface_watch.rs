@@ -87,7 +87,7 @@ impl IfaceWatcher {
     /// no subscription the watcher reconciles on its ticker alone.
     pub(crate) fn spawn(
         ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
-        config: Arc<RwLock<Arc<honk_config::Config>>>,
+        config: crate::control::PublishedGenerationHandle,
         commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
         degradations: Arc<crate::degradations::Degradations>,
         handoff: InterfaceHandoff,
@@ -214,7 +214,7 @@ fn drain_with(
 async fn run(
     subscription: Option<OwnedFd>,
     ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    config: crate::control::PublishedGenerationHandle,
     commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
     mut stop: watch::Receiver<bool>,
     degradations: Arc<crate::degradations::Degradations>,
@@ -323,8 +323,8 @@ async fn readable<'a>(
     async_fd.readable().await
 }
 
-async fn read_network_state(config: &Arc<RwLock<Arc<honk_config::Config>>>) -> NetworkState {
-    let config = config.read().await.clone();
+async fn read_network_state(config: &crate::control::PublishedGenerationHandle) -> NetworkState {
+    let config = config.load().config.clone();
     tokio::task::spawn_blocking(move || NetworkState {
         default_interface: crate::detect_default_interface(),
         local_cidrs: config.local_direct_cidrs(),
@@ -334,7 +334,7 @@ async fn read_network_state(config: &Arc<RwLock<Arc<honk_config::Config>>>) -> N
 }
 
 async fn update_network_state(
-    config: &Arc<RwLock<Arc<honk_config::Config>>>,
+    config: &crate::control::PublishedGenerationHandle,
     current: &mut NetworkState,
 ) -> bool {
     let next = read_network_state(config).await;
@@ -347,7 +347,7 @@ async fn update_network_state(
 
 pub(super) struct Watch {
     ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    config: crate::control::PublishedGenerationHandle,
     commands: mpsc::Sender<crate::control::ControlCommand>,
     reconciler: Reconciler,
     degradations: Arc<crate::degradations::Degradations>,
@@ -358,7 +358,7 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn new(
         ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
-        config: Arc<RwLock<Arc<honk_config::Config>>>,
+        config: crate::control::PublishedGenerationHandle,
         commands: mpsc::Sender<crate::control::ControlCommand>,
         reconciler: Reconciler,
         degradations: Arc<crate::degradations::Degradations>,
@@ -408,7 +408,7 @@ impl Watch {
     /// re-proves retained links against the kernel chain.
     pub(super) async fn reconcile(&mut self, verify: bool) -> anyhow::Result<bool> {
         let (lan, wan) = {
-            let config = self.config.read().await;
+            let config = &self.config.load().config;
             (
                 config.global.lan_interface.clone(),
                 config.global.wan_interface.clone(),

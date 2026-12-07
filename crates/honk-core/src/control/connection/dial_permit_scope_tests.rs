@@ -239,7 +239,7 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
         ..Default::default()
     });
     let handle = control.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let context = tcp_score_context(target, None, IpVersion::V4);
     for _ in 0..2 {
         let route = manager
@@ -553,8 +553,8 @@ async fn direct_race_preserves_per_flow_marks() {
         .clone();
     let control = crate::control::tests::support::control_plane(config);
     let handle = control.spawn_handle();
-    let generation = handle.runtime_registry.read().clone();
-    let manager = handle.group_manager.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
+    let manager = handle.published.load().group_manager.clone();
     for ip in ["127.0.0.1", "::1"] {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip.parse().unwrap(), 0))
             .await

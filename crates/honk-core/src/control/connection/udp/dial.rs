@@ -332,7 +332,7 @@ impl ControlPlaneHandle {
             },
             is_eligible: |row: &ResolvedCandidate| {
                 !runtime_generation.is_shutdown()
-                    && self.group_manager.read().target_selectable(
+                    && self.published.load().group_manager.target_selectable(
                         &row.target,
                         ProbeDomain::DataUdp,
                         scheduler_ipver,

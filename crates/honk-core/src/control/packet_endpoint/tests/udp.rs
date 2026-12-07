@@ -1525,10 +1525,14 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
         }
         snapshot.admission_final = true;
         let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
-        let mut next = (**handle.config.read().await).clone();
+        let mut next = (*handle.published.load().config.clone()).clone();
         next.routing.default_outbound = "block".into();
-        *handle.router.write().await = crate::routing::Router::from_config(&next.routing).unwrap();
-        *handle.config.write().await = Arc::new(next);
+        handle.published.update_for_test(|g| {
+            g.router = Arc::new(crate::routing::Router::from_config(&next.routing).unwrap())
+        });
+        handle
+            .published
+            .update_for_test(|g| g.config = Arc::new(next));
         *mode.write() = crate::mode::ModeState::new("Global", "block");
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1)
             .await
@@ -1629,13 +1633,12 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
         let (plane, _health) = local_plane_with(|current| current.routing = config.routing).await;
         let projection = plane.dns_controller.routing_projection();
         let current = {
-            let router = plane.router.write().await;
-            let generation = plane.diagnostics.read().generation.checked_add(1).unwrap();
-            let current = Arc::new(RoutingProjectionSnapshot::new(
-                generation,
-                Arc::new(router.clone()),
-            ));
-            plane.diagnostics.write().generation = generation;
+            let router = plane.published.load().router.clone();
+            let generation = plane.published.load().generation.checked_add(1).unwrap();
+            let current = Arc::new(RoutingProjectionSnapshot::new(generation, router));
+            plane
+                .published
+                .update_for_test(|g| g.generation = generation);
             plane
                 .dns_controller
                 .prepare_projection_publication()

@@ -31,8 +31,7 @@ pub(in crate::control) struct SelectorWarmResources {
 }
 
 pub(super) struct SelectorWarmCoordinator {
-    pub(super) config: Arc<tokio::sync::RwLock<Arc<Config>>>,
-    pub(super) group_manager: crate::group::SharedGroupManager,
+    pub(super) published: PublishedGenerationHandle,
     pub(super) notify: Arc<tokio::sync::Notify>,
     pub(super) resources: SelectorWarmResources,
     pub(super) stop: tokio::sync::watch::Receiver<bool>,
@@ -72,8 +71,7 @@ pub(in crate::control) fn selector_warm_candidates(
 
 pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinator) {
     let SelectorWarmCoordinator {
-        config,
-        group_manager,
+        published,
         notify,
         resources,
         mut stop,
@@ -86,11 +84,12 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
             return;
         }
         let (connect_timeout, candidates) = {
-            let config = config.read().await;
-            let manager = group_manager.read().clone();
+            let current = published.load();
+            let config = &current.config;
+            let manager = &current.group_manager;
             (
                 Duration::from_millis(config.global.connect_timeout_ms),
-                selector_warm_candidates(&config, &manager, &resources.generation),
+                selector_warm_candidates(config, manager, &resources.generation),
             )
         };
         reconcile_selector_warm(candidates, &resources, connect_timeout, &mut stop).await;
@@ -368,8 +367,7 @@ pub(super) async fn reconcile_udp_warm_retention(
 /// disabled or the generation turns terminal (reload/shutdown replaces it).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_warm_coordinator<F, Fut>(
-    config: Arc<tokio::sync::RwLock<Arc<Config>>>,
-    group_manager: crate::group::SharedGroupManager,
+    published: PublishedGenerationHandle,
     generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     stats: Arc<StatsManager>,
     dispatch: Arc<F>,
@@ -391,11 +389,11 @@ pub(super) async fn run_udp_warm_coordinator<F, Fut>(
             return;
         }
         let (interval, has_work, candidates) = {
-            let cfg = config.read().await.clone();
+            let current = published.load();
+            let cfg = &current.config;
             let count = cfg.global.udp_warm_node_count;
             let interval = Duration::from_secs(cfg.global.check_interval_secs.max(10));
-            let manager = group_manager.read().clone();
-            let candidates = udp_warm_candidates(&cfg, &manager, &generation, count);
+            let candidates = udp_warm_candidates(cfg, &current.group_manager, &generation, count);
             (interval, count != 0, candidates)
         };
         tokio::select! {
@@ -514,13 +512,13 @@ impl ControlPlane {
         if generation.is_shutdown() {
             return;
         }
-        let has_work = self.config.read().await.global.udp_warm_node_count != 0;
+        let has_work = self.published.load().config.global.udp_warm_node_count != 0;
         if !has_work {
             reconcile_udp_warm_retention(&[], &generation, &self.stats, &self.udp_warm_ids).await;
             return;
         }
         let connect_timeout = {
-            let config = self.config.read().await;
+            let config = self.published.load().config.clone();
             Duration::from_millis(config.global.connect_timeout_ms)
         };
         let proxy_registry = self.proxy_registry.clone();
@@ -537,8 +535,7 @@ impl ControlPlane {
         );
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(run_udp_warm_coordinator(
-            self.config.clone(),
-            self.group_manager.clone(),
+            self.published(),
             generation,
             self.stats.clone(),
             dispatch,
@@ -574,8 +571,7 @@ impl ControlPlane {
         }
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(run_selector_warm_coordinator(SelectorWarmCoordinator {
-            config: self.config.clone(),
-            group_manager: self.group_manager.clone(),
+            published: self.published(),
             notify: self.selector_warm_notify.clone(),
             stop: stopping,
             resources: SelectorWarmResources {

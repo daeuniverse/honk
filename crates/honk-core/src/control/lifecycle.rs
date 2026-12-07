@@ -83,9 +83,8 @@ impl HealthUpdates {
             }));
         let publisher = Arc::new(OutboundHealthPublisher::new(
             plane.ebpf.clone(),
-            plane.config.clone(),
+            plane.published().downgrade(),
             plane.active_routing_plan.clone(),
-            plane.group_manager.clone(),
             plane.alive_set.clone(),
         ));
         let task_pending = Arc::clone(&pending);
@@ -126,20 +125,20 @@ impl ControlPlane {
     pub(in crate::control) async fn configure_health_loop(&mut self) {
         let alive_set = self.alive_set.clone();
         let interval_secs = {
-            let c = self.config.read().await;
+            let c = self.published.load().config.clone();
             c.global.check_interval_secs
         };
         let check_timeout = std::time::Duration::from_secs(5);
 
         {
-            let c = self.config.read().await;
+            let c = self.published.load().config.clone();
             honk_outbound::tls::set_tls_mode(&c.global.tls_implementation);
             honk_outbound::tls::set_utls_imitate(&c.global.utls_imitate);
         }
 
         // Configure HTTP-based health checks from config (Go: TcpCheckOption).
         {
-            let c = self.config.read().await;
+            let c = self.published.load().config.clone();
             let check_url = c.global.tcp_check_url.first().cloned().unwrap_or_default();
             let check_method = if c.global.tcp_check_http_method.is_empty() {
                 "HEAD".to_string()
@@ -161,11 +160,9 @@ impl ControlPlane {
             });
             let prober = Arc::new(
                 super::probers::http::ProxyHttpProber::new(
-                    self.config.clone(),
+                    self.published().downgrade(),
                     self.proxy_registry.clone(),
-                    self.runtime_registry.clone(),
                     check_method.clone(),
-                    self.group_manager.clone(),
                 )
                 .with_udp_recovery_resolver(recovery_resolver),
             );
@@ -188,7 +185,7 @@ impl ControlPlane {
         // domains and excluded from UDP selection.
         {
             let dns_raw = {
-                let c = self.config.read().await;
+                let c = self.published.load().config.clone();
                 c.global.effective_udp_check_dns().to_vec()
             };
             let resolver: crate::outbound::ResolveHook = {
@@ -213,13 +210,11 @@ impl ControlPlane {
                 _ => info!("UDP DNS health target initialization deferred to later health checks"),
             }
             alive_set.set_udp_probe(Arc::new(ProxyUdpProber::new(
-                self.config.clone(),
+                self.published().downgrade(),
                 self.proxy_registry.clone(),
-                self.runtime_registry.clone(),
                 self.stats.clone(),
                 dns_probe,
                 self.quic_score_target.clone(),
-                self.group_manager.clone(),
             )));
         }
 
@@ -238,9 +233,9 @@ impl ControlPlane {
 
     pub(in crate::control) async fn start_userspace_maintenance(&self) -> OwnedTasks {
         let mut maintenance = OwnedTasks::default();
-        let registry = self.runtime_registry.clone();
+        let runtimes = self.published();
         let dns = self.dns_controller.runtime_provider();
-        let groups = self.group_manager.clone();
+        let groups = self.published();
         let tasks = &mut maintenance.0;
         tasks.push(self.udp_pool.spawn_janitor());
         tasks.push(self.sniffer_pool.spawn_janitor());
@@ -259,7 +254,7 @@ impl ControlPlane {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                registry.read().reap_idle_resources();
+                runtimes.load().runtime_registry.reap_idle_resources();
                 dns.current().reap_idle_resources();
             }
         }));
@@ -268,12 +263,11 @@ impl ControlPlane {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let manager = groups.read().clone();
-                manager.observe_transport_quality();
+                groups.load().group_manager.observe_transport_quality();
             }
         }));
         self.start_preconnect().await;
-        let generation = self.runtime_registry.read().clone();
+        let generation = self.published.load().runtime_registry.clone();
         self.start_udp_warm_coordinator(generation.clone()).await;
         self.start_selector_warm_coordinator(generation).await;
         maintenance
@@ -450,7 +444,7 @@ impl ControlPlane {
             .take()
             .expect("control command receiver already taken");
         let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(
-            &self.config.read().await.subscriptions,
+            &self.published.load().config.subscriptions,
         )?;
         let mut epoch = None;
         let startup = async {
@@ -631,8 +625,8 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
             ));
     }
     let mut updates = HealthUpdates::start(&cp);
-    let manager = cp.group_manager.read().clone();
-    let generation = cp.runtime_registry.read().clone();
+    let manager = cp.published.load().group_manager.clone();
+    let generation = cp.published.load().runtime_registry.clone();
     let root = OutboundIndex::UserBase as u8;
     let slot = async |index, domain, family, expected| -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -812,7 +806,7 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     slot(root, 2, 0, true).await?;
     let provider = cp.dns_controller.runtime_provider();
     let before = provider.current_generation();
-    let mut successor = (**cp.config.read().await).clone();
+    let mut successor = (*cp.published.load().config.clone()).clone();
     successor.groups[6].name = "gated-successor".into();
     assert!(
         cp.reload_runtime_config(successor, Default::default())
@@ -820,8 +814,9 @@ async fn nested_exit_failures_and_selector_changes_republish_effective_slots() -
     );
     assert_ne!(provider.current_generation(), before);
     assert!(
-        cp.group_manager
-            .read()
+        cp.published
+            .load()
+            .group_manager
             .dial_plan_for_target("gated-successor", &context, None)
             .0
             .entries
@@ -877,15 +872,19 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
     let cp = control_plane(config.clone());
     let compiled = cp.active_routing_plan.read().plan.clone();
     assert_eq!(compiled.group_slots[0].1, "chosen");
-    let baseline = group_connectivity_snapshot(&config, &cp.group_manager.read(), &cp.alive_set);
+    let baseline = group_connectivity_snapshot(
+        &config,
+        &cp.published.load().group_manager.clone(),
+        &cp.alive_set,
+    );
     publish_group_connectivity(cp.ebpf.write().await.as_mut(), &baseline)?;
     assert!(!cp.outbound_id_map.read().contains_key(&land_id));
     let mut updates = HealthUpdates::start(&cp);
 
     config.groups[0].nodes[0] = chain_id;
     config.groups.swap(0, 1);
-    *cp.config.write().await = Arc::new(config);
-    cp.reload_group_manager().await?;
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config))
+        .await?;
     assert!(Arc::ptr_eq(&cp.active_routing_plan.read().plan, &compiled));
     assert!(!cp.outbound_id_map.read().contains_key(&land_id));
     assert!(!cp.alive_set.is_registered(land_id));
@@ -918,8 +917,8 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
         .await?
     };
     wait_slot(true).await?;
-    let manager = cp.group_manager.read().clone();
-    let config = cp.config.read().await.clone();
+    let manager = cp.published.load().group_manager.clone();
+    let config = cp.published.load().config.clone();
     let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, domain, family);
     let plan = || {
         resolve_outbound_plan_for_target(
@@ -970,7 +969,10 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
         ReloadOutcome::Rejected
     );
     assert!(Arc::ptr_eq(&cp.active_routing_plan.read().plan, &compiled));
-    assert!(Arc::ptr_eq(&cp.group_manager.read(), &manager));
+    assert!(Arc::ptr_eq(
+        &cp.published.load().group_manager.clone(),
+        &manager
+    ));
     wait_slot(false).await?;
 
     let front_peer = Peer::start(entry, move |stream, _| {
@@ -980,11 +982,9 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
         trojan_peer(stream, &[dns], dns).await
     });
     let prober = crate::control::probers::http::ProxyHttpProber::new(
-        cp.config_handle(),
+        cp.published().downgrade(),
         cp.proxy_registry(),
-        cp.runtime_registry(),
         "HEAD".into(),
-        cp.group_manager(),
     );
     let ticket = cp
         .alive_set
@@ -1085,7 +1085,10 @@ mod policy_capability_tests {
                 .await
         );
         assert!(plane.ebpf.read().await.routing_policy_generation() > generation);
-        assert_eq!(plane.config.read().await.routing.default_outbound, "block");
+        assert_eq!(
+            plane.published.load().config.routing.default_outbound,
+            "block"
+        );
         plane.stop_packet_epoch().await?;
         plane.finalize_shutdown().await?;
         assert!(!admission.load(Ordering::Acquire));

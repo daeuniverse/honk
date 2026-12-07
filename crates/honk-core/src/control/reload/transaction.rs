@@ -128,7 +128,8 @@ impl ControlPlane {
     ) -> ReloadOutcome {
         let _reload = self.reload_lock.lock().await;
         // The previous subnet only lets ECS log a change rather than every re-resolution.
-        new_config.dns.resolved_client_subnet = self.config.read().await.dns.resolved_client_subnet;
+        new_config.dns.resolved_client_subnet =
+            self.published.load().config.dns.resolved_client_subnet;
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
         let update = DiagnosticUpdate::Replace(diagnostics);
         match self
@@ -162,7 +163,7 @@ impl ControlPlane {
         {
             return Ok(ReloadOutcome::Rejected);
         }
-        let current_guard = self.config.read().await;
+        let current_guard = self.published.load().config.clone();
         let current = Arc::clone(&current_guard);
         let retained_providers = rebase_subscription_nodes(&current, &mut new_config);
         drop(current_guard);
@@ -208,7 +209,7 @@ impl ControlPlane {
         // A candidate equal to the admitted active configuration has already
         // passed exactly these checks; re-deriving 512 node identities on an
         // identical SIGHUP is the cost the reload benchmark guards against.
-        let unchanged = *self.config.read().await.as_ref() == new_config;
+        let unchanged = *self.published.load().config.as_ref() == new_config;
         if !unchanged && let Err(error) = new_config.validate_detailed() {
             crate::report_runtime_admission_error(&error);
             return false;
@@ -256,8 +257,9 @@ impl ControlPlane {
             return Ok(ReloadOutcome::Rejected);
         }
         self.startup_downgrades.apply(&mut new_config);
-        let current_router = self.router.read().await.clone();
-        let current_config = self.config.read().await.clone();
+        let current = self.published.load();
+        let current_router = &current.router;
+        let current_config = &current.config;
         #[cfg(target_os = "linux")]
         let gateway_auxiliary = current_config.datapath.as_ref().is_some_and(|datapath| {
             datapath
@@ -339,17 +341,8 @@ impl ControlPlane {
             return Ok(ReloadOutcome::Rejected);
         }
         // Equality covers the private chain binding as well as the public node ID.
-        let (old_plan, manager_matches_config) = {
-            let active = self.active_routing_plan.read();
-            (
-                Arc::clone(&active.plan),
-                active.manager_matches(&current_config),
-            )
-        };
-        if new_config != *current_config.as_ref()
-            || !udp_recovery_unchanged
-            || !manager_matches_config
-        {
+        let old_plan = Arc::clone(&self.active_routing_plan.read().plan);
+        if new_config != *current_config.as_ref() || !udp_recovery_unchanged {
             match &diagnostic_update {
                 DiagnosticUpdate::Rebase { .. } => {
                     new_config = new_config.assemble(honk_config::parser::resolve_group_filters)?;
@@ -378,27 +371,6 @@ impl ControlPlane {
 
         let config_unchanged = effective_config_unchanged(current_config.as_ref(), &mut new_config);
         let group_slots_reusable = old_plan.matches_group_slots(&new_config.groups);
-        let prepare_manager = |config: &Config| {
-            let score = self.group_manager.read().score_state();
-            Arc::new(GroupManager::with_alive_set_and_score_state(
-                &config.groups,
-                &config.nodes,
-                Some(Arc::clone(&self.alive_set)),
-                score,
-            ))
-        };
-        let mut prewritten_manager = None;
-        let mut uncommitted_composition = false;
-        if config_unchanged && group_slots_reusable && !manager_matches_config {
-            // The public config handle may have been edited without rebuilding a manager.
-            let manager = prepare_manager(&new_config);
-            let capable = routing_matcher::ActiveRoutingPlan::composition(&old_plan, &manager);
-            uncommitted_composition = self
-                .active_routing_plan
-                .read()
-                .needs_udp_publication(&capable);
-            prewritten_manager = Some(manager);
-        }
         let prepared_catalog = self
             .native
             .as_ref()
@@ -409,7 +381,6 @@ impl ControlPlane {
         if config_unchanged
             && udp_recovery_unchanged
             && group_slots_reusable
-            && !uncommitted_composition
             && self.is_datapath_healthy()
         {
             let traffic_geo = &current_router.geo().requirements;
@@ -434,8 +405,7 @@ impl ControlPlane {
                         return Ok(ReloadOutcome::Rejected);
                     }
                 };
-            let mut config = self.config.write().await;
-            if Arc::ptr_eq(&config, &current_config)
+            if Arc::ptr_eq(&self.published.load().config, current_config)
                 && current_router.geo().fingerprint == traffic_geo_fingerprint
                 && current_dns_router.geo().fingerprint == dns_geo_fingerprint
                 && current_dns_forwarder.policy_id().is_some_and(|policy| {
@@ -451,7 +421,7 @@ impl ControlPlane {
                 {
                     return Ok(ReloadOutcome::Rejected);
                 }
-                let generation = self.diagnostics.read().generation;
+                let generation = current.generation;
                 let reset = self.datapath_flags.get().filter(|_| replaces_sources);
                 let needs_datapath = reset.is_some() || gateway_auxiliary;
                 if needs_datapath {
@@ -482,13 +452,27 @@ impl ControlPlane {
                         return Ok(ReloadOutcome::Rejected);
                     }
                 }
-                if !matches!(&diagnostic_update, DiagnosticUpdate::Preserve) {
-                    self.diagnostics.write().buckets.apply(diagnostic_update);
-                    if let Some(native) = &self.native {
-                        native
-                            .catalog
-                            .install_prepared(prepared_catalog.expect("native candidate catalog"));
-                    }
+                let sources_replaced =
+                    declaring_sources_replaced(current_config.as_ref(), &new_config);
+                let diagnostics = current.updated_diagnostics(diagnostic_update);
+                let catalog_changed = prepared_catalog.as_ref().is_some_and(|new| {
+                    current
+                        .catalog
+                        .as_ref()
+                        .is_none_or(|old| !Arc::ptr_eq(old, new))
+                });
+                let changes = sources_replaced
+                    || catalog_changed
+                    || !Arc::ptr_eq(&diagnostics, &current.diagnostics);
+                let _backend = if changes || replaces_sources {
+                    Some(self.ebpf.write().await)
+                } else {
+                    None
+                };
+                if catalog_changed
+                    && let (Some(native), Some(catalog)) = (&self.native, &prepared_catalog)
+                {
+                    native.catalog.install_prepared(Arc::clone(catalog));
                 }
                 if let Some(configuration) = &self.configuration {
                     if let Some(prepared) = prepared_sources {
@@ -504,18 +488,21 @@ impl ControlPlane {
                 }
                 #[cfg(target_os = "linux")]
                 self.publish_polling_config(&new_config);
-                let sources_replaced =
-                    declaring_sources_replaced(current_config.as_ref(), &new_config);
-                if sources_replaced {
-                    *config = Arc::new(new_config);
+                if changes {
+                    self.published.publish(PublishedGeneration {
+                        config: if sources_replaced {
+                            Arc::new(new_config)
+                        } else {
+                            Arc::clone(current_config)
+                        },
+                        diagnostics,
+                        catalog: prepared_catalog,
+                        ..(*current).clone()
+                    });
                 }
-                if sources_replaced || !manager_matches_config {
-                    self.active_routing_plan
-                        .write()
-                        .note_manager_config(&config);
-                }
-                let group_manager = self.group_manager.read().clone();
-                let cleared: Vec<_> = config
+                drop(_backend);
+                let group_manager = &current.group_manager;
+                let cleared: Vec<_> = current_config
                     .groups
                     .iter()
                     // An unpinned group needs no write lock or update; this keeps the
@@ -537,7 +524,6 @@ impl ControlPlane {
                             .ok()
                     })
                     .collect();
-                drop(config);
                 for update in cleared {
                     update.run_callbacks_without_interrupt();
                 }
@@ -548,7 +534,7 @@ impl ControlPlane {
         let restart_required =
             if current_config.global.udp_check_dns.as_deref() == admitted_udp_check_dns {
                 restart_required_fields(
-                    &current_config,
+                    current_config,
                     &new_config,
                     &self.log_files,
                     &self.startup_downgrades,
@@ -557,7 +543,7 @@ impl ControlPlane {
                 // A caller may prewrite Config before a manager-only rebind. The
                 // effective ordinary probe target still belongs to the accepted runtime.
                 super::policy::restart_required_fields_with_udp_dns(
-                    &current_config,
+                    current_config,
                     &new_config,
                     &self.log_files,
                     &self.startup_downgrades,
@@ -597,7 +583,7 @@ impl ControlPlane {
         };
         let old_has_direct_marks = current_router.has_direct_marks();
         let reuse_routing_state = group_slots_reusable
-            && routing_state_reusable(&current_config, &new_config)
+            && routing_state_reusable(current_config, &new_config)
             && current_router.geo().fingerprint == traffic_geo_fingerprint;
         // Build the candidate completely before mutating live state. Network lists
         // the live traffic router already holds keep its matchers, even when only
@@ -608,7 +594,7 @@ impl ControlPlane {
             current_router.clone()
         } else {
             match Router::from_config_sharing(&new_config.routing, geo_sources, &mut shared) {
-                Ok(router) => router,
+                Ok(router) => Arc::new(router),
                 Err(error) => {
                     warn!(%error, "Failed to build new router");
                     self.stop_reload_rejection_if_healthy(drain);
@@ -616,11 +602,14 @@ impl ControlPlane {
                 }
             }
         };
-        let pinned_router = Arc::new(new_router.clone());
         let new_has_direct_marks = new_router.has_direct_marks();
-        let old_group_manager = self.group_manager.read().clone();
-        let new_group_manager = prewritten_manager.unwrap_or_else(|| prepare_manager(&new_config));
-        new_group_manager.migrate_selector_choices_from(&old_group_manager);
+        let new_group_manager = Arc::new(GroupManager::with_alive_set_and_score_state(
+            &new_config.groups,
+            &new_config.nodes,
+            Some(Arc::clone(&self.alive_set)),
+            current.group_manager.score_state(),
+        ));
+        new_group_manager.migrate_selector_choices_from(&current.group_manager);
         // Build the outbound generation before DNS so every new runtime
         // snapshot captures its own immutable node/session ownership.
         // Nodes whose config survived the reload unchanged reuse the
@@ -637,7 +626,7 @@ impl ControlPlane {
                 self.resource_budget.transient_dials,
                 self.resource_budget.vless_carriers,
                 new_config.experimental.native_api.enabled || self.reversible_capture(),
-                Some(&self.runtime_registry.read()),
+                Some(&current.runtime_registry),
             ) {
                 Ok((registry, reused)) => (Arc::new(registry), reused),
                 Err(e) => {
@@ -648,7 +637,7 @@ impl ControlPlane {
             };
         new_group_manager.bind_transport_quality(&new_runtime_registry);
         let Some(dns_router) = super::dns::reuse_or_build_dns_router(
-            &current_config,
+            current_config,
             &new_config,
             current_dns_router,
             dns_geo_fingerprint,
@@ -667,7 +656,7 @@ impl ControlPlane {
         let (new_dns_forwarder, new_upstream_pool) = match self
             .build_dns_forwarder(
                 &new_config,
-                Arc::clone(&pinned_router),
+                Arc::clone(&new_router),
                 Arc::clone(&new_group_manager),
                 Arc::clone(&new_runtime_registry),
                 candidate_dns_policy,
@@ -727,7 +716,7 @@ impl ControlPlane {
         };
         let projection_snapshot = Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
             generation.get(),
-            Arc::clone(&pinned_router),
+            Arc::clone(&new_router),
         ));
         let new_runtime =
             crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
@@ -829,19 +818,17 @@ impl ControlPlane {
         let old_registry_result = {
             #[cfg(all(test, feature = "clash-api"))]
             let _after_unlock = self.clash_publication_pause.lock().take();
-            let mut router_guard = self.router.write().await;
-            let mut config_guard = self.config.write().await;
-            let mut mode_publication = if replaces_sources {
-                Some(datapath_flags.publication().await)
-            } else {
-                None
+            #[cfg(test)]
+            let _before_root = match &self.before_root {
+                Some(gate) => Some(gate.write().await),
+                None => None,
             };
+            let mut mode_guard = datapath_flags.publication().await;
+            let mut mode_publication = replaces_sources.then_some(&mut mode_guard);
             let mut ebpf = self.ebpf.write().await;
             let projection_publication = self.dns_controller.prepare_projection_publication();
-            let mut group_guard = self.group_manager.write();
             let mut outbound_guard = self.outbound_id_map.write();
             let mut plan_guard = self.active_routing_plan.write();
-            let mut runtime_guard = self.runtime_registry.write();
             'publication: {
                 if let Some(prepared) = &prepared_sources
                     && self
@@ -892,8 +879,7 @@ impl ControlPlane {
                 // Fence DNS admission for authority changes, not the preceding map staging.
                 let provider = self.dns_controller.runtime_provider();
                 let publication = provider.prepare_publication(new_runtime);
-                let old_registry =
-                    std::mem::replace(&mut *runtime_guard, Arc::clone(&new_runtime_registry));
+                let old_registry = Arc::clone(&current.runtime_registry);
                 new_runtime_registry.activate_background_dial_admission();
                 // A node can retain its runtime while leaving all health-checked groups.
                 // Publish its idle/probe state and registration under the same fence as
@@ -920,7 +906,7 @@ impl ControlPlane {
                     &new_group_manager,
                     &new_config.groups,
                     &self.connection_tracker,
-                    &self.diagnostics,
+                    &self.published,
                     generation.get(),
                     self.native.as_ref(),
                 );
@@ -952,27 +938,22 @@ impl ControlPlane {
                 } {
                     hook(&new_group_manager);
                 }
-                publication.commit();
-                *router_guard = new_router;
                 if self.native.is_some() {
                     self.connection_tracker
                         .reset_rule_traffic(generation.get(), route_count + 1);
                 }
                 crate::ebpf::record_pname_routing(
-                    &router_guard,
+                    &new_router,
                     datapath.backend,
                     &self.degradations,
                 );
-                *config_guard = Arc::new(new_config);
+                let config_guard = Arc::new(new_config);
                 #[cfg(target_os = "linux")]
                 self.publish_polling_config(&config_guard);
                 if let Some(target) = &self.quic_score_target {
                     target.set_needed(crate::control::probers::needs_quic_probe(&config_guard));
                 }
                 {
-                    let mut active_diagnostics = self.diagnostics.write();
-                    let previous_generation = active_diagnostics.generation;
-                    active_diagnostics.generation = generation.get();
                     if let Some(configuration) = &self.configuration {
                         if let Some(prepared) = prepared_sources {
                             configuration.accept(prepared, generation.get());
@@ -980,15 +961,16 @@ impl ControlPlane {
                             configuration.invalidate();
                         }
                     }
-                    active_diagnostics.buckets.apply(diagnostic_update);
                     if let Some(native) = &self.native {
                         self.alive_set.invalidate_group_health_observations();
                         if replaces_sources && let Some(owner) = &self.native_owner {
                             owner.activate(&config_guard);
                         }
                         native.committed(
-                            prepared_catalog.expect("native candidate catalog"),
-                            previous_generation,
+                            Arc::clone(
+                                prepared_catalog.as_ref().expect("native candidate catalog"),
+                            ),
+                            current.generation,
                             generation.get(),
                         );
                     }
@@ -997,14 +979,22 @@ impl ControlPlane {
                     authorizations
                         .publish(&current_config.subscriptions, &config_guard.subscriptions);
                 }
-                *group_guard = Arc::clone(&new_group_manager);
                 *outbound_guard = new_outbound_id_map;
                 plan_guard.publish(
                     published_projection.is_some().then_some(&new_plan),
                     &new_composition,
                     datapath.backend.routing_policy_generation(),
-                    &config_guard,
                 );
+                self.published.publish(PublishedGeneration {
+                    generation: generation.get(),
+                    config: config_guard,
+                    router: new_router,
+                    group_manager: new_group_manager,
+                    runtime_registry: Arc::clone(&new_runtime_registry),
+                    diagnostics: current.updated_diagnostics(diagnostic_update),
+                    catalog: prepared_catalog,
+                });
+                publication.commit();
                 datapath.commit_projection(
                     projection_publication,
                     projection_snapshot,
@@ -1160,7 +1150,7 @@ impl ControlPlane {
         #[cfg(target_os = "linux")]
         if gateway_auxiliary {
             let mut ebpf = self.ebpf.write().await;
-            let generation = self.diagnostics.read().generation;
+            let generation = self.published.load().generation;
             let fingerprint = self.active_routing_plan.read().plan.fingerprint;
             let mut datapath = DatapathReloadTx {
                 backend: ebpf.as_mut(),

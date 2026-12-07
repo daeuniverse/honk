@@ -91,8 +91,8 @@ impl ControlPlane {
                 node.subscription_id = Some(subscription_id);
             }
         }
-        let config_guard = self.config.read().await;
-        let current = Arc::clone(&config_guard);
+        let published = self.published.load();
+        let current = &published.config;
         crate::subscription::drop_nodes_published_elsewhere(
             &current.nodes,
             &current.subscriptions,
@@ -101,15 +101,11 @@ impl ControlPlane {
         );
         if nodes.is_empty() {
             return Ok(ReloadOutcome::Noop {
-                generation: self
-                    .dns_controller
-                    .runtime_provider()
-                    .current_generation()
-                    .get(),
+                generation: published.generation,
             });
         }
         let incoming_len = nodes.len();
-        let mut new_config = config_with_subscription_nodes(&current, subscription_id, nodes)?;
+        let mut new_config = config_with_subscription_nodes(current, subscription_id, nodes)?;
         if let Some(subscription) = current
             .subscriptions
             .iter()
@@ -123,22 +119,25 @@ impl ControlPlane {
         };
         let candidate_start = new_config.nodes.len() - incoming_len;
         if subscription_nodes_unchanged(
-            &current,
+            current,
             subscription_id,
             &mut new_config.nodes[candidate_start..],
         ) {
-            drop(config_guard);
-            let _config = self.config.write().await;
-            self.diagnostics.write().buckets.apply(diagnostic_update);
+            let diagnostics = published.updated_diagnostics(diagnostic_update);
+            if !Arc::ptr_eq(&diagnostics, &published.diagnostics) {
+                self.published.publish(PublishedGeneration {
+                    diagnostics,
+                    ..(*published).clone()
+                });
+            }
             debug!(
                 subscription_id = %subscription_id,
                 "subscription unchanged; skipping runtime rebuild"
             );
             return Ok(ReloadOutcome::Noop {
-                generation: self.diagnostics.read().generation,
+                generation: published.generation,
             });
         }
-        drop(config_guard);
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
         self.apply_resolved_runtime_config_locked(new_config, drain, diagnostic_update, None, None)
             .await

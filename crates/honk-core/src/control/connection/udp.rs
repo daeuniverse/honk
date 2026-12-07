@@ -1,5 +1,5 @@
 use super::overall_dial_timeout;
-use super::routing::{RoutingDecision, build_connection_info, connection_chains};
+use super::routing::{RoutingDecision, build_connection_info};
 use crate::control::udp_endpoint::EndpointObservation;
 use crate::control::udp_endpoint::{
     RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal, UdpTrafficEvidence,
@@ -80,7 +80,7 @@ impl ControlPlaneHandle {
             .as_ref()
             .map(|terminal| terminal.initializer());
         let cancellation = lease.wait_cancellation();
-        let observer = observation.observer(|| self.diagnostics.read().generation, "dial_target");
+        let observer = observation.observer(|| self.published.load().generation, "dial_target");
         let operation = async {
             tokio::select! {
                 _ = cancellation => {
@@ -230,17 +230,18 @@ impl ControlPlaneHandle {
                 "packet fallback identity requires captured routing"
             );
         }
+        #[cfg(test)]
+        if let Some(pause) = &self.routing_pause {
+            drop(pause.read().await);
+        }
+        let published = packet_routing
+            .as_ref()
+            .map_or_else(|| self.published.load(), |r| Arc::clone(&r.published));
         let dial_mode = if raw_dns_route.as_ref().is_some_and(RawDnsRoute::is_final) {
             DialMode::Ip
         } else {
-            let current_config;
-            let config = if let Some(snapshot) = &packet_routing {
-                &snapshot.config
-            } else {
-                current_config = self.config.read().await;
-                &*current_config
-            };
-            config
+            published
+                .config
                 .global
                 .dial_mode
                 .parse::<DialMode>()
@@ -349,7 +350,13 @@ impl ControlPlaneHandle {
         };
         observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref());
         let (quic_domain, domain_verified, domain_verification) = self
-            .apply_domain_reality_check(dial_mode, quic_domain, original_dst.ip(), client_addr)
+            .apply_domain_reality_check(
+                &published.config,
+                dial_mode,
+                quic_domain,
+                original_dst.ip(),
+                client_addr,
+            )
             .await;
 
         let route_started_at = std::time::Instant::now();
@@ -372,7 +379,7 @@ impl ControlPlaneHandle {
                 (observation.is_recording(), packet_route_budget.as_ref()),
             )
             .await?;
-            let rule_generation = snapshot.generation;
+            let rule_generation = snapshot.published.generation;
             (std::mem::take(&mut snapshot.decision), rule_generation)
         } else if let Some(raw_dns_route) = &raw_dns_route {
             let (outbound, mark) = match raw_dns_route {
@@ -399,17 +406,15 @@ impl ControlPlaneHandle {
                 "udp",
                 handoff.as_ref(),
             );
-            {
-                self.prepare_routing(
-                    dial_mode,
-                    &conn_info,
-                    domain_verified,
-                    handoff.as_ref(),
-                    handoff_group,
-                    observation.is_recording(),
-                )
-                .await
-            }
+            self.prepare_routing(
+                &published,
+                dial_mode,
+                &conn_info,
+                domain_verified,
+                handoff.as_ref(),
+                handoff_group,
+                observation.is_recording(),
+            )
         };
         let rule_traffic = route.rule_traffic(rule_generation);
         observation.routed(&mut route);
@@ -426,8 +431,7 @@ impl ControlPlaneHandle {
             route.apply_mode_decision(&mode);
             mode
         } else {
-            self.apply_mode_override(&mut route, routed_constraint)
-                .await
+            self.apply_mode_override(&published, &mut route, routed_constraint)
         };
         let mode_builtin = mode_decision.builtin_outbound();
         let outbound_name = mode_decision.name;
@@ -457,7 +461,10 @@ impl ControlPlaneHandle {
             match mode_builtin {
                 Some(honk_ebpf_common::OutboundIndex::Direct) => {
                     if let Some(owner) = original_group {
-                        self.revalidate_udp_group(&self.group_manager.read(), &owner)?;
+                        self.revalidate_udp_group(
+                            &self.published.load().group_manager.clone(),
+                            &owner,
+                        )?;
                     }
                     verdicts
                         .activate_direct(
@@ -531,23 +538,15 @@ impl ControlPlaneHandle {
             runtime_generation,
             connect_timeout,
         ) = {
-            let current_config;
-            let config = if let Some(snapshot) = &packet_routing {
-                &snapshot.config
-            } else {
-                current_config = self.config.read().await;
-                &*current_config
-            };
+            let config = &published.config;
             let tracking = self.connection_tracker.is_enabled();
-            let pinned_native =
-                if observation.is_recording() || mode_decision.group_id.is_some() || tracking {
-                    match &packet_routing {
-                        Some(snapshot) => snapshot.native(),
-                        None => self.native_catalog_generation(),
-                    }
-                } else {
-                    None
-                };
+            let pinned_native = published
+                .catalog
+                .as_ref()
+                .filter(|_| {
+                    observation.is_recording() || mode_decision.group_id.is_some() || tracking
+                })
+                .map(|catalog| (published.generation, Arc::clone(catalog)));
             let mode_constraint = if let Some(expected) = &mode_decision.group_id {
                 if pinned_native
                     .as_ref()
@@ -566,12 +565,9 @@ impl ControlPlaneHandle {
             {
                 observation.pin_selection(*generation, catalog, config);
             }
-            let gm = match &packet_routing {
-                Some(snapshot) => Arc::clone(&snapshot.group_manager),
-                None => self.group_manager.read().clone(),
-            };
+            let gm = &published.group_manager;
             if let Some(owner) = &original_group {
-                self.revalidate_udp_group(&gm, owner)?;
+                self.revalidate_udp_group(gm, owner)?;
             }
             if matches!(mode_constraint, OutboundConstraint::Group)
                 && gm.group(&outbound_name).is_none()
@@ -582,7 +578,7 @@ impl ControlPlaneHandle {
             {
                 staged_outbound = pending
                     .as_ref()
-                    .map(|_| self.staged_udp_outbound(config, &gm, &outbound_name, mode_constraint))
+                    .map(|_| self.staged_udp_outbound(config, gm, &outbound_name, mode_constraint))
                     .transpose()?;
             }
             let select = || {
@@ -600,17 +596,16 @@ impl ControlPlaneHandle {
                 };
                 resolve_outbound_plan_for_target(
                     config,
-                    &gm,
+                    gm,
                     &outbound_name,
                     &context,
                     mode_constraint,
                 )
             };
-            let plan =
-                match observation.observer(|| self.diagnostics.read().generation, "dial_target") {
-                    Some(observer) => observer.sync_scope(select),
-                    None => select(),
-                };
+            let plan = match observation.observer(|| published.generation, "dial_target") {
+                Some(observer) => observer.sync_scope(select),
+                None => select(),
+            };
             observation.selection_observed(plan.observation.as_ref(), plan.health_family);
             let close_group_id = tracking.then_some({
                 move |name: &str, manager: &crate::group::GroupManager| {
@@ -620,16 +615,13 @@ impl ControlPlaneHandle {
                     manager.group(name).map(|group| group.id.to_string())
                 }
             });
-            let kind = crate::stats::OutboundKind::routed(&gm, &outbound_name);
+            let kind = crate::stats::OutboundKind::routed(gm, &outbound_name);
             (
                 plan,
                 close_group_id,
                 kind,
                 gm,
-                packet_routing
-                    .as_ref()
-                    .map(|snapshot| Arc::clone(&snapshot.runtime))
-                    .unwrap_or_else(|| self.runtime_registry.read().clone()),
+                Arc::clone(&published.runtime_registry),
                 Duration::from_millis(config.global.connect_timeout_ms),
             )
         };
@@ -700,7 +692,7 @@ impl ControlPlaneHandle {
                 connect_timeout,
                 transport_deadline,
                 &runtime_generation,
-                &selection_manager,
+                selection_manager,
                 observation,
             )
             .await?
@@ -765,7 +757,7 @@ impl ControlPlaneHandle {
                 && if requires_route_evidence {
                     evidence.as_ref().is_some_and(|evidence| evidence.current())
                 } else {
-                    self.group_manager.read().target_selectable(
+                    self.published.load().group_manager.target_selectable(
                         &target,
                         ProbeDomain::DataUdp,
                         scheduler_ipver,
@@ -1003,10 +995,16 @@ impl ControlPlaneHandle {
             .map(|id| {
                 selection_chain[..selection_chain.len().saturating_sub(1)]
                     .iter()
-                    .filter_map(|name| id(name, &selection_manager))
+                    .filter_map(|name| id(name, selection_manager))
                     .collect()
             })
             .unwrap_or_default();
+        let registration = super::context::FlowRegistration {
+            endpoints: (client_addr, original_dst),
+            network: "udp",
+            flow: endpoint.native.flow(),
+            tracker: &self.connection_tracker,
+        };
         let tracker_id = self
             .udp_pool
             .register_ready_tracker(
@@ -1019,59 +1017,24 @@ impl ControlPlaneHandle {
                 &self.connection_tracker,
                 groups,
                 || {
-                    let observed = endpoint.native.flow();
-                    let (rule, rule_payload) =
-                        matched_rule.unwrap_or_else(|| ("Fallback".to_string(), String::new()));
-                    let (upload, download) = endpoint.byte_counters();
-                    crate::connection_tracker::ConnectionEntry {
-                        id: observed.map_or_else(uuid::Uuid::new_v4, |flow| flow.key),
-                        owner_uid: crate::connection_tracker::NO_UID.into(),
-                        source: client_addr,
-                        destination: original_dst,
-                        proxy: node.name.clone(),
-                        routed_outbound: self
-                            .connection_tracker
-                            .native_enabled()
-                            .then(|| outbound_name.clone()),
+                    registration.entry(
+                        registration.flow.map_or_else(uuid::Uuid::new_v4, |f| f.key),
+                        &target,
+                        selection_chain,
+                        matched_rule,
                         rule_traffic,
-                        has_flow: observed.is_some(),
-                        rule,
-                        rule_payload,
-                        chains: connection_chains(
-                            selection_chain,
-                            node,
-                            target.hop_names(),
-                            target.collapse == honk_outbound::group::ExitCollapse::Direct,
-                        ),
-                        upload,
-                        download,
-                        start_time: std::time::Instant::now(),
-                        started_at: std::time::SystemTime::now(),
-                        domain: quic_domain.clone(),
-                        network: "udp",
-                        process: match packet_input {
+                        &outbound_name,
+                        quic_domain.clone(),
+                        match packet_input {
                             Some((process, _)) => process.name(),
                             None => handoff.as_ref().and_then(|ho| ho.process_name()),
                         },
-                        process_path: None,
-                    }
+                        endpoint.byte_counters(),
+                    )
                 },
             )
             .map_err(|()| anyhow::anyhow!("UDP endpoint retired before tracker publication"))?;
-        if tracker_id.is_some()
-            && let Some(flow) = endpoint.native.flow()
-        {
-            flow.attach_connection();
-        }
-        if let Some(uid) = &self.uid {
-            uid.submit(
-                tracker_id,
-                endpoint.native.flow(),
-                17,
-                client_addr,
-                original_dst,
-            );
-        }
+        registration.registered(tracker_id, self.uid.as_ref(), 17);
         let first = lease.take_first().ok_or_else(|| {
             if let Some(terminal) = &native_terminal {
                 terminal.outcome(UdpTerminal::InitializerFirstPacketMissing);

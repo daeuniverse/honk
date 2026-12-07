@@ -375,10 +375,10 @@ pub(super) async fn list(
         );
     }
     let (config, identity, supervisor) = {
-        let config = state.config.read().await;
+        let current = state.published.load();
         (
-            Arc::clone(&config),
-            state.observation.core.catalog.snapshot(),
+            Arc::clone(&current.config),
+            current.catalog.clone().expect("attached observation"),
             service
                 .supervisor
                 .read()
@@ -453,7 +453,7 @@ pub(super) async fn detail(
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
     if provider_id == "inline" {
-        let config = state.config.read().await;
+        let config = state.published.load().config.clone();
         let count = config
             .nodes
             .iter()
@@ -462,9 +462,9 @@ pub(super) async fn detail(
         return Ok(Json(Provider::inline(count)).into_response());
     }
     let provider_id = Uuid::parse_str(provider_id).map_err(|_| not_found())?;
-    let config = state.config.read().await;
+    let current = state.published.load();
     provider_value(
-        &config,
+        &current.config,
         state
             .observation
             .providers
@@ -474,7 +474,7 @@ pub(super) async fn detail(
             .map(|attached| &attached.commands),
         provider_id,
         Some(&state.observation.configuration),
-        |name| super::geodata::group_id(&state.observation.core.catalog, name),
+        |name| current.catalog.as_ref()?.groups.get(name).cloned(),
     )
     .map(|value| Json(value).into_response())
     .ok_or_else(not_found)
@@ -522,9 +522,9 @@ pub(super) async fn refresh(
     }
     let uuid = Uuid::parse_str(provider_id).map_err(|_| not_found())?;
     let subscription = state
+        .published
+        .load()
         .config
-        .read()
-        .await
         .subscriptions
         .iter()
         .find(|subscription| subscription.id == uuid)
@@ -551,7 +551,7 @@ pub(super) async fn refresh(
     if reservation.fresh {
         let prepared = async {
             state.require_running()?;
-            let config = state.config.read().await;
+            let config = state.published.load().config.clone();
             state.require_running()?;
             if !subscription.enabled {
                 return Err(not_refreshable());

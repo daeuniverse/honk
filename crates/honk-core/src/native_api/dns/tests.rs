@@ -473,9 +473,11 @@ async fn rule_limit_never_hides_a_running_list() {
         conditions: Vec::new(),
         action: honk_config::dns::DnsResponseAction::Accept,
     };
-    let mut config = (**state.config.read().await).clone();
+    let mut config = (*state.published.load().config.clone()).clone();
     config.dns.routing.response.rules = vec![rule; 4096];
-    *state.config.write().await = std::sync::Arc::new(config);
+    state
+        .published
+        .update_for_test(|g| g.config = std::sync::Arc::new(config));
     let list = rules::snapshot(
         &state,
         std::time::Instant::now() + Duration::from_secs(5),
@@ -484,14 +486,14 @@ async fn rule_limit_never_hides_a_running_list() {
     .await
     .unwrap();
     assert_eq!(json!(list)["response"].as_array().unwrap().len(), 4097);
-    let routing = &state.config.read().await.dns.routing;
+    let routing = &state.published.load().config.dns.routing;
     assert_eq!(rules_capability(routing)["max_rules"], 4097);
 }
 
 #[tokio::test]
 async fn rules_lock_wait_past_deadline_is_retryable_snapshot_unavailable() {
     let state = crate::native_api::tests::state().await;
-    let _reload = state.config.write().await;
+    let _reload = state.backend.write().await;
     let error = rules::snapshot(
         &state,
         std::time::Instant::now() + Duration::from_millis(20),

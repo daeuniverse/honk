@@ -258,7 +258,7 @@ async fn check_routed_tcp_health() {
             .unwrap()
     };
     let alive = plane.alive_set();
-    let manager = plane.group_manager().read().clone();
+    let manager = plane.published().load().group_manager.clone();
     let context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
     let plan = |name| manager.dial_plan_for_target(name, &context, None);
@@ -303,7 +303,7 @@ async fn check_routed_tcp_health() {
     let route = attempt.route().unwrap();
     assert_eq!(route.hops(), [first_id, exit_id]);
     let registry = plane.proxy_registry();
-    let generation = plane.runtime_registry().read().clone();
+    let generation = plane.published().load().runtime_registry.clone();
     for _ in 0..FAILURE_COUNT {
         let stamp = revision.admit();
         let Err(error) = registry
@@ -583,7 +583,7 @@ async fn check_routed_udp_health() {
             "initial UDPv4 slot {id} for {group}"
         );
     }
-    let manager = plane.group_manager().read().clone();
+    let manager = plane.published().load().group_manager.clone();
     manager
         .set_selector_choice("gated", "second", SelectorNetworks::Tcp)
         .unwrap();
@@ -592,7 +592,7 @@ async fn check_routed_udp_health() {
         .unwrap();
     let alive = plane.alive_set();
     let registry = plane.proxy_registry();
-    let generation = plane.runtime_registry().read().clone();
+    let generation = plane.published().load().runtime_registry.clone();
     let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, DOMAIN, FAMILY);
     let plan = |group| manager.dial_plan_for_target(group, &context, None);
     let src = "192.0.2.84".parse().unwrap();

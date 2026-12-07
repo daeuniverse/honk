@@ -299,7 +299,7 @@ async fn start_runtime(
     let shutdown = plane.shutdown_intent();
     let backend = plane.policy_backend_handle();
     let active_plan = plane.active_routing_plan_handle();
-    let diagnostics_generation = plane.diagnostics_handle();
+    let diagnostics_generation = plane.published();
     let prepared = prepare(&plane, config, Arc::clone(&admission), CapturePoll::Driven).await?;
     let PreparedRuntime {
         devices,
@@ -504,7 +504,7 @@ async fn start_runtime(
             backend.activate_gateway_start(
                 publisher,
                 active_plan.read().plan.fingerprint,
-                diagnostics_generation.read().generation,
+                diagnostics_generation.load().generation,
             )?;
             publisher.validate_programs(|programs| {
                 for &(ifindex, id) in programs {
@@ -692,8 +692,8 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         )?;
         plane.set_mode_state(Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new("Rule", "direct"))));
         plane.start_datapath_flags_coordinator()?;
-        let router = plane.traffic_router();
-        let publication = plane.config_handle();
+        let router = plane.pause_routing_for_test();
+        let publication = router.clone();
         let backend = plane.policy_backend_handle();
         let shutdown = plane.shutdown_intent();
         let (mut runtime, mut owner) =

@@ -221,9 +221,11 @@ async fn configured_nondefault_http_port_survives_request_drop_and_replay() {
     .await;
     waiting.await.unwrap();
     // Removing today's catalog target cannot invalidate retained idempotent replay.
-    let mut config = (**state.config.read().await).clone();
+    let mut config = (*state.published.load().config.clone()).clone();
     config.nodes.clear();
-    *state.config.write().await = Arc::new(config);
+    state
+        .published
+        .update_for_test(|g| g.config = Arc::new(config));
     let replay = body(
         create(
             &state,
@@ -386,7 +388,7 @@ async fn native_udp_probe_cannot_measure_a_tcp_only_leaf_via_group_exit() {
     config.global.udp_check_dns = Some(vec!["127.0.0.1:53".into()]);
     let state = state(config).await;
     {
-        let manager = state.group_manager.read();
+        let manager = state.published.load().group_manager.clone();
         let routes = manager.selection_plan_for_target(
             "child",
             &ScoreSelectionContext::aggregate(

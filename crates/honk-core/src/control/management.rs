@@ -12,24 +12,24 @@ impl ControlPlane {
         self.alive_set.enable_health_history();
         super::bootstrap::install_url_member_resolver(
             &self.alive_set,
-            self.group_manager.clone(),
+            self.published.downgrade(),
             Some(Arc::clone(&native)),
         );
-        let config = Arc::clone(&*self.config.read().await);
+        let _reload = self.reload_lock.lock().await;
+        let current = self.published.load();
+        let config = &current.config;
         let provider = self.dns_controller.runtime_provider();
         let dictionary = {
-            let router = self.router.read().await;
+            let router = &current.router;
             if self.native.is_none() {
-                self.connection_tracker.reset_rule_traffic(
-                    self.diagnostics.read().generation,
-                    router.route_count() + 1,
-                );
+                self.connection_tracker
+                    .reset_rule_traffic(current.generation, router.route_count() + 1);
             }
             crate::observe::flows::kernel::KernelTraceDictionary::prepare(
                 native.instance_id(),
                 provider.current_generation().get(),
-                &router,
-                &config,
+                router,
+                config,
                 &self.active_routing_plan.read().plan,
             )
         };
@@ -47,14 +47,18 @@ impl ControlPlane {
             .observer
             .attach(&native.dns);
         install_interrupt_callback(
-            &self.group_manager.read(),
+            &current.group_manager,
             &config.groups,
             &self.connection_tracker,
-            &self.diagnostics,
-            self.diagnostics.read().generation,
+            &self.published,
+            current.generation,
             Some(&native),
         );
         self.configuration = Some(Arc::clone(&native.sources));
+        self.published.publish(PublishedGeneration {
+            catalog: Some(native.catalog.snapshot()),
+            ..(*current).clone()
+        });
         self.native = Some(native);
         self.native_owner = owner;
     }

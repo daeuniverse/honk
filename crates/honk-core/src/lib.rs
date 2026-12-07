@@ -855,8 +855,6 @@ async fn build_policy_plane(
         &mut shared,
     )?);
     drop((geo_sources, shared));
-    // Keep a concrete Arc so we can attach SharedGroupManager after the
-    // control plane builds it (same cell traffic dials use).
     let dns_upstream_pool = std::sync::Arc::new(
         dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
             &config.dns.upstream,
@@ -1548,17 +1546,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     control_plane.set_iface_watcher(interface_handoff.map(|handoff| {
         ebpf::real::IfaceWatcher::spawn(
             control_plane.policy_backend_handle(),
-            control_plane.config_handle(),
+            control_plane.published(),
             control_plane.command_sender(),
             Arc::clone(&degradations),
             handoff,
         )
     }));
 
-    // Wire GroupManager into DNS outbound selection (Selector/URLTest/…).
-    dns_upstream_pool.set_group_manager(Some(control_plane.group_manager()));
-    dns_upstream_pool.set_traffic_router(Some(control_plane.traffic_router()));
-    info!("DNS upstream pool attached to SharedGroupManager + traffic Router");
+    dns_upstream_pool.set_published(control_plane.published().downgrade());
     // The initial runtime owns the pool now; keeping this handle would pin the
     // startup traffic router snapshot after that runtime retires.
     drop(dns_upstream_pool);
@@ -1572,9 +1567,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
 
     #[cfg(feature = "clash-api")]
     let clash_cfg = control_plane
-        .config_handle()
-        .read()
-        .await
+        .published()
+        .load()
+        .config
         .experimental
         .clash_api
         .clone();
@@ -1586,8 +1581,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let db = control_plane.mode_db();
             let mode = startup_clash_mode(db.as_deref(), &clash_cfg.default_mode);
             let cached = db.as_ref().and_then(|db| db.load_clash_global());
-            let config = control_plane.config_handle();
-            let config = config.read().await;
+            let config = control_plane.published().load().config.clone();
             let names = config
                 .groups
                 .iter()
@@ -1640,15 +1634,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 let stream_samplers = std::sync::Arc::new(clash_api::StreamSamplers::new());
                 let connection_tracker = control_plane.connection_tracker();
                 let state = std::sync::Arc::new(clash_api::ClashState {
-                    diagnostics: control_plane.diagnostics_handle(),
-                    config: control_plane.config_handle(),
+                    published: control_plane.published(),
                     stats: control_plane.stats_handle(),
                     alive_set: control_plane.alive_set(),
-                    group_manager: control_plane.group_manager(),
+
                     cache_db: control_plane.cache_db(),
                     connection_tracker,
                     proxy_registry: control_plane.proxy_registry(),
-                    runtime_registry: control_plane.runtime_registry(),
+
                     mode_state,
                     datapath_flags: control_plane
                         .datapath_flags_handle()
@@ -1658,7 +1651,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     secret: clash_cfg.secret.clone(),
                     connection_pool: control_plane.connection_pool(),
                     external_ui,
-                    router: control_plane.traffic_router(),
+
                     log_handle: clash_log_handle.clone(),
                     dns_service: control_plane.dns_service(),
                     stream_samplers,
@@ -1684,11 +1677,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let cmd_tx = control_plane.command_sender();
 
     subscription_supervisor.route_through(download_route::SharedOutbounds {
-        router: control_plane.traffic_router(),
-        config: control_plane.config_handle(),
-        group_manager: control_plane.group_manager(),
+        published: control_plane.published(),
         proxy_registry: control_plane.proxy_registry(),
-        runtime_registry: control_plane.runtime_registry(),
     });
     let provider_cache = subscription_supervisor.start(cmd_tx.clone());
     control_plane.attach_subscriptions(subscription_supervisor.handle());

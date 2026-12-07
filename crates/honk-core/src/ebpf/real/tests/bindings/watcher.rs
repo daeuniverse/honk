@@ -53,7 +53,7 @@ fn watcher_reconcile_binds_reprograms_writes_accept_ra_and_releases() {
         let (commands, _commands_rx) = mpsc::channel(4);
         let mut watch = Watch::new(
             ebpf.clone(),
-            Arc::new(RwLock::new(Arc::new(config))),
+            crate::control::PublishedGenerationHandle::for_config(config),
             commands,
             Reconciler::default(),
             Arc::default(),

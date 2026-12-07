@@ -20,7 +20,6 @@
 use crate::alive::{AliveDialerSet, ProbeCancellation, ProbeMeasurement, ProbeTicket};
 use crate::group::GroupManager;
 use crate::proxy::{AsyncReadWrite, ProxyRegistry, ProxyStream, TcpOutbound};
-use crate::runtime::SharedRuntimeRegistry;
 use anyhow::{Context, anyhow};
 use honk_config::check::{HttpCheckTarget, decode_health_http_target, decode_http_check_target};
 use honk_config::node::Node;
@@ -533,7 +532,6 @@ fn https_connector() -> anyhow::Result<crate::tls::TlsConnector> {
 pub async fn urltest_group_with_feedback(
     members: &[(&Node, ProbeTicket)],
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
-    published: &SharedRuntimeRegistry,
     registry: &Arc<ProxyRegistry>,
     alive_set: &Arc<AliveDialerSet>,
     url: &str,
@@ -544,7 +542,6 @@ pub async fn urltest_group_with_feedback(
     urltest_group_impl(
         members,
         generation,
-        published,
         registry,
         alive_set,
         url,
@@ -559,7 +556,6 @@ pub async fn urltest_group_with_feedback(
 async fn urltest_group_impl(
     members: &[(&Node, ProbeTicket)],
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
-    published: &SharedRuntimeRegistry,
     registry: &Arc<ProxyRegistry>,
     alive_set: &Arc<AliveDialerSet>,
     url: &str,
@@ -575,7 +571,6 @@ async fn urltest_group_impl(
         let node = (*node).clone();
         let ticket = ticket.clone();
         let generation = Arc::clone(generation);
-        let published = Arc::clone(published);
         let registry = registry.clone();
         let alive_set = alive_set.clone();
         let url = url.clone();
@@ -606,7 +601,7 @@ async fn urltest_group_impl(
                 None => Err(anyhow!("no handler for protocol {:?}", node.protocol())),
             };
             let result = result.map(|measurement| {
-                alive_set.record_urltest_latency(&published, &generation, &ticket, measurement);
+                alive_set.record_urltest_latency(&generation, &ticket, measurement);
                 measurement.latency
             });
             (node.name.clone(), result)

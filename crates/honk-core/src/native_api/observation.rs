@@ -52,7 +52,7 @@ impl NativeObservation {
         control: &ControlPlane,
         profile: super::AdmissionProfile,
     ) -> Arc<Self> {
-        let config = Arc::clone(&*control.config_handle().read().await);
+        let config = Arc::clone(&control.published().load().config);
         Arc::new(Self::with_degradations(
             &config,
             control.degradations_handle(),

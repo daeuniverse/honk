@@ -346,7 +346,7 @@ async fn split_probe(warmth: &str, cancelled: bool, test: &str) {
         trusted,
         None,
     ));
-    let registry = state.runtime_registry.read().clone();
+    let registry = state.published.load().runtime_registry.clone();
     let live = registry.get(&front_id).unwrap();
     let warmable = state
         .proxy_registry
@@ -506,7 +506,7 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
             let input = request(json!({"type":"node","node_id":node.to_string()}), kind, json!(["tcp"]), "ipv4");
             plans.push(capture(&state, serde_json::from_value(input).unwrap()).await.unwrap());
         }
-        let mut replacement = state.config.read().await.as_ref().clone();
+        let mut replacement = state.published.load().config.as_ref().clone();
         replacement.global.bootstrap_resolver = new_resolver;
         assert!(control.reload_runtime_config(replacement, Default::default()).await);
 

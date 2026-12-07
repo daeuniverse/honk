@@ -519,7 +519,7 @@ pub(super) async fn prepare(
             auxiliary.push(aux);
         }
     }
-    let config_generation = plane.diagnostics_handle().read().generation;
+    let config_generation = plane.published().load().generation;
     let policy = GatewayPolicy::prepare(
         &plane.active_routing_plan_handle().read().plan,
         false,

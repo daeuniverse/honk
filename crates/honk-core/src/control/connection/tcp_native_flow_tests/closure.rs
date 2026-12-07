@@ -24,8 +24,9 @@ async fn native_tcp_delete_closes_both_peers_without_recording() -> anyhow::Resu
         );
         fixture
             .handle
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice(
                 "inner",
                 "block",

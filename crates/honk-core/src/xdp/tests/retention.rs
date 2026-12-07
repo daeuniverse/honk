@@ -1366,8 +1366,8 @@ async fn realm_capacity_fallback_and_pending_head_never_export_a_suffix() {
 #[tokio::test]
 async fn held_policy_publication_never_suspends_the_driven_scope_timer_owner() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (scope, owner, _budget, plane, _slots) = fixture_parts();
-        let config = plane.config_handle();
+        let (scope, owner, _budget, mut plane, _slots) = fixture_parts();
+        let config = plane.pause_routing_for_test();
         let (endpoints, owner, mut driver) = driven(scope.clone(), owner, plane).await;
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.1:443".parse().unwrap();

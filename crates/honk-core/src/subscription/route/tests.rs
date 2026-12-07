@@ -13,7 +13,6 @@ use honk_outbound::group::GroupManager;
 use honk_outbound::proxy::{ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 use crate::download_route::SharedOutbounds;
 use crate::routing::Router;
@@ -148,16 +147,19 @@ fn routing_via(target: &str, refuse: bool) -> (SharedOutbounds, Arc<AtomicUsize>
         }),
     ));
     let routing = SharedOutbounds {
-        router: Arc::new(RwLock::new(Router::new(&rules, "direct").unwrap())),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &config.groups,
-            &config.nodes,
-        )))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        published: {
+            let router = Arc::new(Router::new(&rules, "direct").unwrap());
+            let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+            let runtime =
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap());
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                router,
+                groups,
+                runtime,
+            )
+        },
         proxy_registry: Arc::new(proxy_registry),
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
     };
     (routing, dials)
 }

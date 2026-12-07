@@ -205,11 +205,11 @@ async fn evaluate_current(
     id: &RequestId,
 ) -> Result<(RoutingEvaluation, u64), ApiError> {
     tokio::time::timeout_at(deadline.into(), async {
-        let router = state.traffic_router.read().await;
-        let _publication = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
-        let mut evaluation =
-            evaluate(&router, &state.instance_id, generation, input, deadline, id)?;
+        let _backend = state.backend.read().await;
+        let published = state.published.load();
+        let router = &published.router;
+        let generation = published.generation;
+        let mut evaluation = evaluate(router, &state.instance_id, generation, input, deadline, id)?;
         for (evaluated, compiled) in evaluation.rules.iter_mut().zip(router.compiled_routes()) {
             check_deadline(deadline, id)?;
             if let Some((_, _, source)) = state
@@ -277,12 +277,13 @@ pub(super) async fn rules(
     parse_query(uri, &[], id)?;
     let deadline = Instant::now() + TIMEOUT;
     let (mut result, generation, slot_count) = tokio::time::timeout_at(deadline.into(), async {
-        let router = state.traffic_router.read().await;
-        let _publication = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
+        let _backend = state.backend.read().await;
+        let published = state.published.load();
+        let router = &published.router;
+        let generation = published.generation;
         let slot_count = router.route_count() + 1;
         let result = dictionary(
-            &router,
+            router,
             &state.instance_id,
             generation,
             deadline,

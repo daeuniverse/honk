@@ -105,8 +105,6 @@ impl ControlPlane {
                 std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
                 std::time::Duration::from_millis(config.global.connect_timeout_ms),
             )
-            // Same SharedGroupManager + traffic Router cells as the data path
-            // (dae: Route DNS server IP; explicit `-> tag` still forces a group).
             .with_group_manager_snapshot(group_manager)
             .with_traffic_router_snapshot(router),
         );

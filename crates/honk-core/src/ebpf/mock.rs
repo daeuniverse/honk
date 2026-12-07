@@ -146,7 +146,7 @@ pub struct MockEbpfBackend {
     #[cfg(feature = "legacy-tc")]
     pub(crate) bound_interfaces: Vec<(crate::ebpf::interface::Binding, u32, std::os::fd::OwnedFd)>,
     pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
-    #[cfg(feature = "reload-bench-counters")]
+    #[cfg(any(test, feature = "reload-bench-counters"))]
     routing_map_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "reload-bench-counters")]
     outbound_alive_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -205,7 +205,7 @@ impl MockEbpfBackend {
         id
     }
 
-    #[cfg(feature = "reload-bench-counters")]
+    #[cfg(any(test, feature = "reload-bench-counters"))]
     pub fn routing_map_write_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.routing_map_writes)
     }
@@ -217,7 +217,7 @@ impl MockEbpfBackend {
 
     #[inline]
     fn count_routing_writes(&self, count: u64) {
-        #[cfg(feature = "reload-bench-counters")]
+        #[cfg(any(test, feature = "reload-bench-counters"))]
         self.routing_map_writes
             .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(feature = "reload-bench-counters"))]

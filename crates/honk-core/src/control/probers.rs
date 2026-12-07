@@ -6,28 +6,6 @@ use honk_outbound::group::ScoreTarget;
 
 pub(super) mod http;
 
-struct ProbeBinding {
-    config: Arc<Config>,
-    manager: Arc<GroupManager>,
-    generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
-}
-
-impl ProbeBinding {
-    fn capture(
-        config: &RwLock<Arc<Config>>,
-        manager: &SharedGroupManager,
-        registry: &honk_outbound::runtime::SharedRuntimeRegistry,
-    ) -> Option<Self> {
-        let config = config.try_read().ok()?;
-        let manager = manager.read();
-        Some(Self {
-            config: Arc::clone(&config),
-            manager: Arc::clone(&manager),
-            generation: Arc::clone(&registry.read()),
-        })
-    }
-}
-
 fn udp_probe_local_refusal(error: &anyhow::Error) -> bool {
     use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 
@@ -247,33 +225,27 @@ type UdpKey = (u64, uuid::Uuid, ProbeDomain, SocketAddr, ScoreTarget);
 /// Runs only the requested, protocol-eligible UDP measurements.
 pub(super) struct ProxyUdpProber {
     flights: Arc<honk_outbound::alive::ProbeFlights<UdpKey, UdpSample>>,
-    config: Arc<RwLock<Arc<Config>>>,
+    published: WeakPublishedGeneration,
     proxy_registry: Arc<ProxyRegistry>,
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     stats: Arc<StatsManager>,
     dns_probe: Arc<UdpDnsProbeTarget>,
-    group_manager: SharedGroupManager,
     quic_score_target: Option<Arc<QuicScoreProbeTarget>>,
 }
 
 impl ProxyUdpProber {
     pub(super) fn new(
-        config: Arc<RwLock<Arc<Config>>>,
+        published: WeakPublishedGeneration,
         proxy_registry: Arc<ProxyRegistry>,
-        runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
         stats: Arc<StatsManager>,
         dns_probe: UdpDnsProbeTarget,
         quic_score_target: Option<Arc<QuicScoreProbeTarget>>,
-        group_manager: SharedGroupManager,
     ) -> Self {
         Self {
-            config,
+            published,
             proxy_registry,
-            runtime_registry,
             stats,
             flights: Default::default(),
             dns_probe: Arc::new(dns_probe),
-            group_manager,
             quic_score_target,
         }
     }
@@ -293,8 +265,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 + 'static,
         >,
     > {
-        let binding =
-            ProbeBinding::capture(&self.config, &self.group_manager, &self.runtime_registry);
+        let binding = self.published.upgrade();
         let registry = self.proxy_registry.clone();
         let stats = self.stats.clone();
         let dns_probe = self.dns_probe.clone();
@@ -310,18 +281,18 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
             if cancel.is_cancelled() || (!domains.dns && !domains.data) {
                 return skipped();
             }
-            let Some(ProbeBinding {
-                config,
-                manager,
-                generation,
-            }) = binding
-            else {
+            let Some(binding) = binding else {
                 return skipped();
             };
+            let (config, manager, generation) = (
+                &binding.config,
+                &binding.group_manager,
+                &binding.runtime_registry,
+            );
             let Some(node) = config.nodes.iter().find(|node| node.id == node_id) else {
                 return skipped();
             };
-            let Ok((packet, terminal)) = registry.udp_probe_target(&generation, node) else {
+            let Ok((packet, terminal)) = registry.udp_probe_target(generation, node) else {
                 return skipped();
             };
             let allows_port = |port| honk_outbound::descriptor::udp_target_allowed(terminal, port);
@@ -341,7 +312,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
             }
             let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
             let (runtime, ephemeral) = match honk_outbound::urltest::try_probe_runtime(
-                &generation,
+                generation,
                 node,
                 honk_outbound::proxy::WarmRequirement::Udp,
             ) {
@@ -446,7 +417,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                         ScoreTarget::Socket(_) => "",
                     };
                     cancel.measured(
-                        &manager,
+                        manager,
                         node.id,
                         (ProbeDomain::DnsUdp, *dns_target, host, "DNS"),
                         at,
@@ -480,7 +451,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                                 let mut observation = None;
                                 let result = quic_data_probe(
                                     packet,
-                                    &generation,
+                                    generation,
                                     Arc::clone(&runtime),
                                     target,
                                     connect_timeout,
@@ -494,7 +465,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             .await;
                         if let Some((o, at)) = sample.observation {
                             cancel.measured(
-                                &manager,
+                                manager,
                                 node.id,
                                 (ProbeDomain::DataUdp, target.addr, &target.host, "QUIC"),
                                 at,

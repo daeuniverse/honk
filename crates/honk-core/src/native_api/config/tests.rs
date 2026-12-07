@@ -88,7 +88,7 @@ struct Fixture {
     /// A [`ReloadBehavior`] stored as `u8`.
     reject_reloads: Arc<AtomicU8>,
     startup_downgrades: StartupDowngrades,
-    active: Arc<tokio::sync::RwLock<Arc<honk_config::Config>>>,
+    active: crate::control::PublishedGenerationHandle,
 }
 
 impl Fixture {
@@ -248,11 +248,8 @@ impl Fixture {
         let service = Arc::clone(&state.observation.configuration);
         let commands = control_plane.command_sender();
         subscriptions.route_through(crate::download_route::SharedOutbounds {
-            router: control_plane.traffic_router(),
-            config: control_plane.config_handle(),
-            group_manager: control_plane.group_manager(),
+            published: control_plane.published(),
             proxy_registry: control_plane.proxy_registry(),
-            runtime_registry: control_plane.runtime_registry(),
         });
         let caches = subscriptions.start(commands.clone());
         state
@@ -265,10 +262,9 @@ impl Fixture {
                 store,
                 Some(initial),
                 directory.path().join("state"),
-                control_plane.config_handle(),
+                control_plane.published(),
                 control_plane.log_files(),
                 control_plane.startup_downgrades(),
-                control_plane.diagnostics_handle(),
                 commands.clone(),
                 subscriptions.handle(),
             )
@@ -284,7 +280,7 @@ impl Fixture {
             (None, None)
         };
         let startup_downgrades = control_plane.startup_downgrades();
-        let active = control_plane.config_handle();
+        let active = control_plane.published();
         let mut control = JoinSet::new();
         control.spawn(async move {
             control_plane
@@ -607,9 +603,9 @@ async fn route(fixture: &Fixture, domain: &str, ip: &str) -> String {
         .state
         .upgrade()
         .unwrap()
-        .traffic_router
-        .read()
-        .await
+        .published
+        .load()
+        .router
         .route(&crate::routing::ConnectionInfo {
             domain: Some(domain.into()),
             dst_ip: ip.parse().unwrap(),

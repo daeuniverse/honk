@@ -355,16 +355,12 @@ async fn loaded_snapshot_waits_for_router_without_holding_config() {
     let fixture = Fixture::new(Access::Admin, false).await;
     let state = fixture.state.upgrade().unwrap();
     {
-        let router = state.traffic_router.write().await;
+        let backend = state.backend.write().await;
         let capture = crate::native_api::geodata::capture(&state);
         tokio::pin!(capture);
         assert!(capture.as_mut().now_or_never().is_none());
-        let config = state
-            .config
-            .try_write()
-            .expect("snapshot must follow reload's router-before-config order");
-        drop(config);
-        drop(router);
+        assert!(state.published.leaf_unlocked_for_test());
+        drop(backend);
         capture.await.unwrap();
     }
     drop(state);
@@ -426,7 +422,7 @@ async fn cached_subscription_rows_are_fenced_without_filesystem_guards() {
     })
     .await;
     let state = fixture.state.upgrade().unwrap();
-    let subscription = state.config.read().await.subscriptions[0].clone();
+    let subscription = state.published.load().config.subscriptions[0].clone();
     drop(state);
     let store = crate::subscription::SubscriptionStore::in_dir(&fixture.path("state"));
 
@@ -488,14 +484,14 @@ async fn concurrent_geodata_rejections_share_the_original_admission_error() {
                 .body(axum::body::Body::empty())
                 .unwrap()
         };
-        let router = state.traffic_router.write().await;
+        let backend = state.backend.write().await;
         let first = crate::native_api::geodata::update(&state, request(), &id);
         tokio::pin!(first);
         assert!(futures::poll!(first.as_mut()).is_pending());
         let second = crate::native_api::geodata::update(&state, request(), &id);
         tokio::pin!(second);
         assert!(futures::poll!(second.as_mut()).is_pending());
-        drop(router);
+        drop(backend);
         assert_eq!(
             first.await.unwrap_err().into_response().status(),
             StatusCode::NOT_FOUND

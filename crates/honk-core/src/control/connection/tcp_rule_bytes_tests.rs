@@ -87,8 +87,10 @@ async fn udp_admit(
             )
             .await?;
         assert_eq!(
-            snapshot.decision.rule_traffic(snapshot.generation),
-            Some((handle.diagnostics.read().generation, slot))
+            snapshot
+                .decision
+                .rule_traffic(snapshot.published.generation),
+            Some((handle.published.load().generation, slot))
         );
         lease.packet_routing = Some(Box::new(snapshot));
         lease.packet_dscp = Some(0);
@@ -178,6 +180,58 @@ fn counts(document: &Value) -> Vec<(u64, u64)> {
             )
         })
         .collect()
+}
+
+#[tokio::test]
+async fn tcp_selection_uses_the_generation_captured_before_sniff() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dst = listener.local_addr()?;
+    let mut client = TcpStream::connect(dst).await?;
+    let (accepted, src) = listener.accept().await?;
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    config.global.nfqueue_enable = false;
+    config.global.dial_mode = "domain++".into();
+    config.routing.default_outbound = "captured".into();
+    config.groups.push(Group {
+        name: "captured".into(),
+        nodes: vec![honk_config::config::DIRECT_NODE_ID],
+        ..Default::default()
+    });
+    let cp = ControlPlane::new(
+        config.clone(),
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        Router::from_config(&config.routing)?,
+        Arc::new(ProxyRegistry::default_resolver()?),
+        DnsResolver::new(&config.dns)?,
+        test_dns_forwarder(),
+    )?;
+    let handle = cp.spawn_handle();
+    let retirement = TestRetirement::start(&handle);
+    store_active_tcp_flow(&handle, dst, src).await?;
+    let mut serve = Box::pin(handle.serve_connection(accepted, src));
+    assert!(futures::poll!(&mut serve).is_pending());
+    config.groups[0].nodes = vec![honk_config::config::BLOCK_NODE_ID];
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config))
+        .await?;
+    let exchange = async {
+        client
+            .write_all(b"GET / HTTP/1.0\r\nHost: coherent.test\r\n\r\n")
+            .await?;
+        let (mut peer, _) = listener.accept().await?;
+        let mut prefix = [0; 3];
+        peer.read_exact(&mut prefix).await?;
+        assert_eq!(&prefix, b"GET");
+        drop(peer);
+        drop(client);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(serve, exchange)
+    })
+    .await??;
+    retirement.join(&handle).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -321,7 +375,10 @@ async fn rule_bytes_count_final_sniffed_route_once_across_close_and_reload() -> 
             ..Default::default()
         });
         let fixed = handle.pin_tcp_dns_route(&fixed, false).await?;
-        assert_eq!(fixed.decision.rule_traffic(fixed.generation), None);
+        assert_eq!(
+            fixed.decision.rule_traffic(fixed.published.generation),
+            None
+        );
         let dns_client = UdpSocket::bind("127.0.0.1:0").await?;
         fixed_dns_exchange(&handle, &dns_client, None).await?;
         let expected = [
@@ -355,7 +412,7 @@ async fn rule_bytes_count_final_sniffed_route_once_across_close_and_reload() -> 
         tracker.remove(&sniffed_id);
         assert_eq!(counts(&rules().await?), expected);
 
-        let mut next = (**handle.config.read().await).clone();
+        let mut next = (*handle.published.load().config.clone()).clone();
         let rule = &mut next.routing.rules[0];
         rule.condition = honk_config::routing::RoutingCondition {
             port: vec!["53".into()],
@@ -406,7 +463,7 @@ async fn rule_bytes_count_final_sniffed_route_once_across_close_and_reload() -> 
         assert_eq!(fresh.recv(&mut bytes).await?, 7);
         assert_eq!(&bytes, b"another");
         assert_eq!(wait_bytes(tracker, fresh.local_addr()?, (8, 10)).await, id);
-        let generation = handle.diagnostics.read().generation;
+        let generation = handle.published.load().generation;
         let expected = [dns_bytes, (0, 0), (0, 0), (8, 10)];
         let snapshot = || {
             tracker

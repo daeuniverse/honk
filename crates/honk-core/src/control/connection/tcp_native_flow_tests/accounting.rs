@@ -41,8 +41,9 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         udp_test_forwarder(),
     )?;
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
     let mut plane = plane;
@@ -123,8 +124,9 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         let before: serde_json::Value = http.get(&url).send().await?.json().await?;
         assert_eq!(before["tcp"][0]["outbound"], "G");
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice("G", "block", honk_outbound::group::SelectorNetworks::Both)
             .unwrap();
         let after: serde_json::Value = http.get(&url).send().await?.json().await?;
@@ -146,8 +148,9 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         assert_eq!(body["traffic"]["rates"]["download_bytes_per_second"], "0");
         assert_eq!(body["traffic"]["bytes"]["upload"], "6");
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
             .unwrap();
         let echo = UdpSocket::bind("127.0.0.1:0").await?;

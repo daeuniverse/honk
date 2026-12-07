@@ -51,7 +51,7 @@ impl ControlPlane {
         state: Option<Arc<StateDb>>,
         legacy: Option<crate::state::import::LegacyCache>,
     ) {
-        let cache_cfg = self.config.read().await.experimental.cache_file.clone();
+        let cache_cfg = self.published.load().config.experimental.cache_file.clone();
         let Some(state) = state else {
             return;
         };
@@ -62,7 +62,7 @@ impl ControlPlane {
         }
         if let Some(legacy) = legacy {
             let scope = {
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 crate::state::import::ImportScope {
                     selector_groups: config
                         .groups
@@ -96,8 +96,9 @@ impl ControlPlane {
         // Restore persisted selector choices before wiring the persist
         // callback so restoration does not rewrite the same values.
         {
-            let groups = self.config.read().await.groups.clone();
-            let group_manager = self.group_manager.read().clone();
+            let current = self.published.load();
+            let groups = &current.config.groups;
+            let group_manager = &current.group_manager;
             for group in groups
                 .iter()
                 .filter(|group| group.policy == GroupPolicy::Selector)
@@ -122,8 +123,9 @@ impl ControlPlane {
         }
 
         let db_cb = db.clone();
-        self.group_manager
-            .read()
+        self.published
+            .load()
+            .group_manager
             .set_persist_callback(Some(Arc::new(move |group, network, member| {
                 db_cb.save_network_selector(group, network, member);
             })));
@@ -140,7 +142,7 @@ impl ControlPlane {
             // generation's NodeIds — samples for nodes no longer configured
             // are dropped.
             let id_by_name: std::collections::HashMap<String, uuid::Uuid> = {
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 config
                     .nodes
                     .iter()
@@ -198,7 +200,7 @@ impl ControlPlane {
 
     fn start_state_tick(&mut self, state: Arc<StateDb>, db: Option<Arc<CacheDb>>) {
         let alive = self.alive_set.clone();
-        let config = self.config.clone();
+        let published = self.published();
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut missing = Missing::default();
@@ -206,9 +208,9 @@ impl ControlPlane {
             interval.tick().await;
             loop {
                 let (live, owners, names) = {
-                    let config = config.read().await;
+                    let config = &published.load().config;
                     (
-                        Live::of(&config),
+                        Live::of(config),
                         TickOwners {
                             store_dns: config.experimental.cache_file.stores_dns(),
                             store_subscribe: config.global.store_subscribe,
@@ -364,16 +366,18 @@ mod tests {
         };
         let selected = |plane: &ControlPlane| {
             plane
+                .published
+                .load()
                 .group_manager
-                .read()
                 .select_node("proxy")
                 .map(|node| node.name.clone())
         };
 
         let plane = restart(config(&[("a", 9), ("b", 10)])).await;
         plane
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice("proxy", "b", honk_outbound::group::SelectorNetworks::Both)
             .unwrap();
         stop(plane);

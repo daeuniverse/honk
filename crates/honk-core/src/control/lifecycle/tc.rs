@@ -5,7 +5,7 @@ use super::*;
 impl ControlPlane {
     pub(super) async fn bind_runtime_listeners(&self) -> anyhow::Result<BoundListeners> {
         TcKernelController::require(&self.tc_kernel)?;
-        let config = self.config.read().await;
+        let config = self.published.load().config.clone();
         let tproxy_port = config.global.tproxy_port;
         let tproxy_mark = config.global.tproxy_mark;
         let udp_nfqueue_enabled = config.global.nfqueue_enable
@@ -157,16 +157,16 @@ impl ControlPlane {
                     self.stats.clone(),
                     self.drain_tracker.clone(),
                     self.native.clone(),
-                    self.diagnostics.clone(),
+                    self.published.clone(),
                     honk_datapath::ScopeId::HOST,
                 )?);
             }
             #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
             let record_flows = self.native.is_some()
                 && self
+                    .published
+                    .load()
                     .config
-                    .read()
-                    .await
                     .experimental
                     .native_api
                     .record_flows;
@@ -243,9 +243,9 @@ impl ControlPlane {
             // Persisted Selector choices can change after ControlPlane construction.
             // Publish their slots before the candidate epoch opens admission.
             {
-                let _config = self.config.read().await;
+                let _config = self.published.load().config.clone();
                 let mut ebpf = self.ebpf.write().await;
-                let manager = self.group_manager.read();
+                let manager = self.published.load().group_manager.clone();
                 let snapshot =
                     initial_route_connectivity(&self.active_routing_plan.read().plan, &manager);
                 publish_group_connectivity(ebpf.as_mut(), &snapshot)?;
@@ -326,7 +326,7 @@ impl ControlPlane {
             return;
         }
         // The caller holds reload_lock; never retain Config's guard while awaiting Router.
-        let config = self.config.read().await.clone();
+        let config = self.published.load().config.clone();
         let planned_config = Arc::clone(&config);
         let interfaces = match tokio::task::spawn_blocking(move || {
             crate::ebpf::interface::read_and_plan(
@@ -350,7 +350,7 @@ impl ControlPlane {
             return;
         }
         let addresses = config.local_direct_cidrs();
-        let router = self.router.read().await;
+        let router = self.published.load().router.clone();
         let unconfirmed: Vec<_> = addresses
             .into_iter()
             .filter(|cidr| {

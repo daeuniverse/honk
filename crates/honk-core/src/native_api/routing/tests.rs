@@ -706,7 +706,7 @@ fn observed_route_budget_only_truncates_evidence_never_decisions() {
 #[tokio::test]
 async fn lock_wait_past_deadline_is_retryable_unavailable() {
     let state = crate::native_api::tests::state().await;
-    let _reload = state.traffic_router.write().await;
+    let _reload = state.backend.write().await;
     let error = evaluate_current(
         &state,
         &destination(),

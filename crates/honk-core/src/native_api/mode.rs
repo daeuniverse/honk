@@ -74,13 +74,14 @@ async fn document(
     published: Option<ModeState>,
 ) -> Response {
     let writable = write_ready(state, flags).await.is_ok();
-    let config = state.config.read().await;
+    let generation = state.published.load();
+    let config = &generation.config;
     let mode = published.unwrap_or_else(|| flags.snapshot());
     let target = match &mode.selection {
         Selection::Target(Some(target)) => {
-            let catalog = state.observation.core.catalog.snapshot();
-            let name = target.current_name(&config, &catalog.groups);
-            let secrets = state.observation.configuration.secrets_with(&config);
+            let catalog = generation.catalog.as_ref().expect("attached observation");
+            let name = target.current_name(config, &catalog.groups);
+            let secrets = state.observation.configuration.secrets_with(config);
             let (kind, id) = match target {
                 ModeTarget::Node { id, .. } => ("node", json!(id)),
                 ModeTarget::Group { id, .. } => ("group", json!(id)),

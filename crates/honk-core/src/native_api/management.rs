@@ -416,7 +416,6 @@ pub(super) async fn mutate(
             .manage(
                 mutation,
                 Arc::clone(&state.observation.core.catalog),
-                Arc::clone(&state.group_manager),
                 Arc::clone(&state.alive_set),
             )
             .await?;

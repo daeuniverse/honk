@@ -263,7 +263,7 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     )));
     state.dns = DnsService::with_provider(Arc::clone(&probe_dns));
     honk_outbound::bootstrap::set_node_host_resolver(Some(Arc::new(LiveBootstrap)));
-    let registry = state.runtime_registry.read().clone();
+    let registry = state.published.load().runtime_registry.clone();
     let live_front = registry.get(&front_id).unwrap();
     let warm = state
         .proxy_registry
@@ -350,7 +350,7 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
                         break;
                     }
                     Completion::Obsolete => {
-                        let mut updated = state.config.read().await.as_ref().clone();
+                        let mut updated = state.published.load().config.as_ref().clone();
                         let land = updated.nodes.iter_mut().find(|node| node.id == land_id);
                         *land.unwrap() = replacement_land.clone();
                         assert!(
@@ -400,11 +400,11 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     tokio::time::timeout(TIMEOUT, old_control_dns.wait_closed())
         .await
         .unwrap();
-    let current = state.runtime_registry.read().clone();
+    let current = state.published.load().runtime_registry.clone();
     let current_id = state
+        .published
+        .load()
         .config
-        .read()
-        .await
         .nodes
         .iter()
         .find(|node| node.name == "via")

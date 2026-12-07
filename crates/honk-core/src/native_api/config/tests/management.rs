@@ -411,7 +411,7 @@ async fn managed_chain_create_delete_and_exit_patch_use_assembled_identity() {
     let path = format!("{NODES}/{}", chain["id"].as_str().unwrap());
     assert_eq!(fixture.get(&path).await, chain);
     assert_eq!(chain["hops"], json!(hops));
-    let active = fixture.active.read().await.clone();
+    let active = fixture.active.load().config.clone();
     let via = active.nodes.iter().find(|node| node.name == "via").unwrap();
     let bound = via.resolved_chain_hops().unwrap();
     assert!(!via.id.is_nil());
@@ -511,7 +511,7 @@ async fn queued_delete_cannot_change_committed_creation_response() {
                 .enqueue(super::super::Work::Manage {
                     mutation,
                     catalog: Arc::clone(&state.observation.core.catalog),
-                    group_manager: Arc::clone(&state.group_manager),
+
                     alive_set: Arc::clone(&state.alive_set),
                     response,
                 })
@@ -848,7 +848,7 @@ async fn delete_request_errors_and_source_drift_are_not_retryable() {
             let work = super::super::Work::Manage {
                 mutation: crate::native_api::management::Mutation::DeleteNode("unknown".into()),
                 catalog: Arc::clone(&state.observation.core.catalog),
-                group_manager: Arc::clone(&state.group_manager),
+
                 alive_set: Arc::clone(&state.alive_set),
                 response,
             };

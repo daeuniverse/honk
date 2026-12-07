@@ -46,7 +46,7 @@ pub(crate) fn observation(config: &Config) -> Arc<Observation> {
 }
 
 pub(crate) async fn attach(plane: &mut crate::control::ControlPlane) -> Arc<Observation> {
-    let config = plane.config_handle().read().await.clone();
+    let config = plane.published().load().config.clone();
     let observation = observation(&config);
     plane.attach_observation(observation.clone(), None).await;
     observation

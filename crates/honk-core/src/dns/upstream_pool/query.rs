@@ -503,7 +503,7 @@ impl UpstreamPool {
         let mut route_failures = RouteFailures::default();
         let current = { entry.udp.lock().current_address() };
         let has_traffic_router =
-            self.traffic_router_snapshot.read().is_some() || self.traffic_router.read().is_some();
+            self.traffic_router_snapshot.read().is_some() || self.published.get().is_some();
         let initial_route = if current.is_none() && entry.outbound.is_none() && has_traffic_router {
             let (targets, witness) = self.resolve_observed_addrs(entry).await;
             let target = targets?

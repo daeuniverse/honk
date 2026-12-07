@@ -127,7 +127,7 @@ pub(super) async fn handle_command(
             result,
             ..
         } => {
-            let config = plane.config.read().await;
+            let config = plane.published.load().config.clone();
             tracing::warn!(%subscription_id, "packet endpoint subscription merge requires an unavailable backend publication owner; retaining configuration");
             let _ = result.send(crate::subscription::SubscriptionMergeReply {
                 outcome: ReloadOutcome::Rejected,
@@ -244,7 +244,7 @@ pub(super) async fn shutdown(
         )
         .await,
     );
-    let registry = plane.runtime_registry.read().clone();
+    let registry = plane.published.load().runtime_registry.clone();
     wait_owned(
         std::pin::pin!(registry.shutdown_wireguard_tunnels()),
         "WireGuard owners",
@@ -334,7 +334,7 @@ mod tests {
         );
         config.nodes.push(node);
         let mut plane = control_plane(config);
-        let old = plane.config.read().await.clone();
+        let old = plane.published.load().config.clone();
         let backend = Arc::clone(&plane.ebpf);
         let _backend = backend.write().await;
         let (result, response) = oneshot::channel();
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(reply.outcome, ReloadOutcome::Rejected);
         assert_eq!(reply.node_count, 1);
         assert_eq!(reply.rejection, Some("packet_endpoint_unsupported"));
-        assert!(Arc::ptr_eq(&old, &*plane.config.read().await));
+        assert!(Arc::ptr_eq(&old, &plane.published.load().config));
         let client = plane.control_client();
         let mut receiver = plane.command_rx.take().unwrap();
         client.shutdown().await.unwrap();
@@ -515,7 +515,7 @@ mod tests {
             .unwrap();
         assert!(plane.health_task.is_none());
         assert!(alive.acquire_health_probe().is_err());
-        assert!(plane.runtime_registry.read().is_shutdown());
+        assert!(plane.published.load().runtime_registry.is_shutdown());
         assert!(plane.dns_controller.try_admit_query(false).is_err());
     }
 

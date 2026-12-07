@@ -124,7 +124,7 @@ impl Worker {
             }
         };
         let _publication = if group.is_some() {
-            Some(self.active.read().await)
+            Some(self.active.load().config.clone())
         } else {
             None
         };

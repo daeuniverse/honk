@@ -91,8 +91,7 @@ impl Live {
             crate::control::PlaneHost::Embedded(tracker),
         )
         .await?;
-        dns.set_group_manager(Some(plane.group_manager()));
-        dns.set_traffic_router(Some(plane.traffic_router()));
+        dns.set_published(plane.published().downgrade());
         drop(dns);
         let attach = async {
             plane.init_cache_db(Some(db), None).await;
@@ -135,11 +134,8 @@ impl Live {
             &plane.dns_service(),
         )));
         subscriptions.route_through(crate::download_route::SharedOutbounds {
-            router: plane.traffic_router(),
-            config: plane.config_handle(),
-            group_manager: plane.group_manager(),
+            published: plane.published(),
             proxy_registry: plane.proxy_registry(),
-            runtime_registry: plane.runtime_registry(),
         });
         let commands = plane.command_sender();
         let caches = subscriptions.start(commands.clone());
@@ -152,10 +148,9 @@ impl Live {
                 SourceStore::Db(database.store.clone()),
                 Some(database.sources),
                 options.data_dir.clone(),
-                plane.config_handle(),
+                plane.published(),
                 plane.log_files(),
                 plane.startup_downgrades(),
-                plane.diagnostics_handle(),
                 commands.clone(),
                 handle,
             )
@@ -370,16 +365,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let opts = crate::embed::tests::options(dir.path());
         let rt = EmbeddedRuntime::open(opts).unwrap();
-        rt.handle().block_on(async { let engine=rt.engine();let (pool,dns,registry,config,store)={let mut slot=engine.inner.life.lock().await;let crate::embed::Mode::Live(l)=&mut slot.mode else{panic!()};let Some(Capture::Standby(s))=l.capture.take() else {panic!()};let plane=s.reclaim().await.unwrap();let h=(plane.connection_pool(),plane.dns_service(),plane.runtime_registry(),plane.config_handle(),l.store.clone());l.capture=Some(Capture::Standby(Standby::start(plane)));h};
-            let p=crate::embed::tests::Protect::new();let r=engine.api_router();crate::embed::tests::update(&r,"before bad runtime").await;let orig=config.read().await.clone();let mut bad=(*orig).clone();bad.routing.default_mark=Some(7);*config.write().await=Arc::new(bad);let (cfg,mut peer)=crate::embed::tests::pair(p.clone());let error=engine.start_tunnel(cfg).await.unwrap_err();assert!(matches!(error,EmbedStartError::ConfigInvalid{ref diagnostics,..} if diagnostics.iter().any(|d|d.code=="unsupported-embedded-tun-setting")));assert_eq!(peer.read(&mut [0;1]).unwrap(),0);assert_eq!(engine.state().await,"standby");
-            assert_ne!(store.cached_head().unwrap().0,1);let op=crate::embed::tests::ok(&r,axum::http::Method::POST,"/api/v1/x-honk/config/revisions/1/activate",None).await;crate::embed::tests::terminal(&r,op).await;assert_eq!(config.read().await.routing.default_mark.unwrap_or(0),0);
+        rt.handle().block_on(async { let engine=rt.engine();let (pool,dns,published,store)={let mut slot=engine.inner.life.lock().await;let crate::embed::Mode::Live(l)=&mut slot.mode else{panic!()};let Some(Capture::Standby(s))=l.capture.take() else {panic!()};let plane=s.reclaim().await.unwrap();let h=(plane.connection_pool(),plane.dns_service(),plane.published(),l.store.clone());l.capture=Some(Capture::Standby(Standby::start(plane)));h};
+            let p=crate::embed::tests::Protect::new();let r=engine.api_router();crate::embed::tests::update(&r,"before bad runtime").await;let orig=published.load().config.clone();let mut bad=(*orig).clone();bad.routing.default_mark=Some(7);published.update_for_test(|g| g.config=Arc::new(bad));let (cfg,mut peer)=crate::embed::tests::pair(p.clone());let error=engine.start_tunnel(cfg).await.unwrap_err();assert!(matches!(error,EmbedStartError::ConfigInvalid{ref diagnostics,..} if diagnostics.iter().any(|d|d.code=="unsupported-embedded-tun-setting")));assert_eq!(peer.read(&mut [0;1]).unwrap(),0);assert_eq!(engine.state().await,"standby");
+            assert_ne!(store.cached_head().unwrap().0,1);let op=crate::embed::tests::ok(&r,axum::http::Method::POST,"/api/v1/x-honk/config/revisions/1/activate",None).await;crate::embed::tests::terminal(&r,op).await;assert_eq!(published.load().config.routing.default_mark.unwrap_or(0),0);
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let address=listener.local_addr().unwrap();let cache=dns.cache();let (cfg,_peer)=crate::embed::tests::pair(p);
             let mut cfg=Some(cfg);
             for octet in 1..=2 {
                 let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let next=vec![socket.local_addr().unwrap()];
                 let (client,accepted)=tokio::join!(tokio::net::TcpStream::connect(address),listener.accept());let _server=accepted.unwrap();assert!(pool.deposit_tcp(honk_outbound::util::current_network_epoch(),"idle",client.unwrap()).await);
-                cache.lock().await.put("before".into(),vec![0;12],60);assert!(cache.lock().await.get("before").is_some());let old=registry.read().clone();
+                cache.lock().await.put("before".into(),vec![0;12],60);assert!(cache.lock().await.get("before").is_some());let old=published.load().runtime_registry.clone();
                 if let Some(mut cfg) = cfg.take() {
                     cfg.fallback_dns = next;
                     engine.start_tunnel(cfg).await.unwrap();
@@ -388,20 +383,20 @@ mod tests {
                     let mut change = std::pin::pin!(engine.network_changed(next));
                     assert!(futures::poll!(&mut change).is_pending());
                     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        while Arc::ptr_eq(&old, &registry.read()) { tokio::task::yield_now().await; }
+                        while Arc::ptr_eq(&old, &published.load().runtime_registry) { tokio::task::yield_now().await; }
                     }).await.expect("traffic generation waited for DNS cache cleanup");
                     drop(held);
                     change.await.unwrap();
                 }
                 resolve_at(socket,octet).await;assert!(old.is_shutdown());
-                assert!(pool.acquire_tcp("idle").await.is_none());assert!(cache.lock().await.get("before").is_none());assert!(!Arc::ptr_eq(&old,&registry.read()));
+                assert!(pool.acquire_tcp("idle").await.is_none());assert!(cache.lock().await.get("before").is_none());assert!(!Arc::ptr_eq(&old,&published.load().runtime_registry));
             }
             let held = cache.lock().await;
-            let old = registry.read().clone();
+            let old = published.load().runtime_registry.clone();
             let mut stop = std::pin::pin!(engine.stop_tunnel());
             assert!(futures::poll!(&mut stop).is_pending());
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while Arc::ptr_eq(&old, &registry.read()) { tokio::task::yield_now().await; }
+                while Arc::ptr_eq(&old, &published.load().runtime_registry) { tokio::task::yield_now().await; }
             }).await.expect("stop failed to reach the network flush");
             let (_, next) = honk_outbound::util::open_outbound_socket(None, socket2::Domain::IPV4, socket2::Type::DGRAM, None).await.unwrap();
             assert!(!next.uses_protector(), "stop kept protecting sockets during DNS cleanup");

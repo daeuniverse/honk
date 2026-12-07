@@ -75,10 +75,10 @@ pub(super) async fn snapshot(
     id: &RequestId,
 ) -> Result<DnsRuleList, ApiError> {
     tokio::time::timeout_at(deadline.into(), async {
-        // Reload publishes the config, its generation and the accepted
-        // sources under the config write lock, so this read pins all three.
-        let config = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
+        let _backend = state.backend.read().await;
+        let current = state.published.load();
+        let config = &current.config;
+        let generation = current.generation;
         list(state, &config.dns.routing, generation)
     })
     .await

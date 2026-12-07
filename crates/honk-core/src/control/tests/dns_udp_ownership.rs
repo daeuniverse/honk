@@ -299,7 +299,7 @@ async fn marked_udp_dns_rechecks_initializer_epoch_after_config_validation() {
     let alpha = UdpDnsRoute::new(OutboundIndex::UserBase as u8, generation).unwrap();
     let client = super::addr("10.0.0.8:53000");
     let metadata = recv_meta(Some(alpha));
-    let config_writer = state.handle.config.write().await;
+    let config_writer = state.handle.ebpf.write().await;
     let mut dispatch_future = std::pin::pin!(state.dispatch_datagram_at(
         b"crossed reload",
         client,
@@ -637,7 +637,7 @@ async fn queued_dns_config_wait_obeys_receipt_deadline_and_admission_drain() {
     let client = super::addr("10.0.0.24:53000");
     let mut packet = queued_dns_packet(client, b"blocked on config", alpha.to_nfqueue_mark());
     packet.received_at -= nfqueue::HARD_HOLD_TIMEOUT - Duration::from_millis(100);
-    let writer = state.handle.config.write().await;
+    let writer = state.handle.ebpf.write().await;
     let mut ingest = std::pin::pin!(dispatch_queued_dns(
         &state,
         &pending,

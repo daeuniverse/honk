@@ -304,10 +304,9 @@ use std::time::Duration;
 
 use honk_config::dns::{DnsStrategy, DnsUpstream};
 use honk_config::node::{Group, Node};
-use honk_outbound::group::{GroupManager, SharedGroupManager};
+use honk_outbound::group::GroupManager;
 #[cfg(test)]
 use tokio::sync::Notify;
-use tokio::sync::RwLock as AsyncRwLock;
 
 use self::admission::AdmissionGate;
 use self::entries::{UpstreamEntry, build_entries};
@@ -379,9 +378,8 @@ pub struct UpstreamPool {
     runtime_generation: std::sync::OnceLock<Fork>,
     nodes: Vec<Node>,
     groups: Vec<Group>,
-    group_manager: parking_lot::RwLock<Option<SharedGroupManager>>,
+    published: std::sync::OnceLock<crate::control::WeakPublishedGeneration>,
     group_manager_snapshot: parking_lot::RwLock<Option<Arc<GroupManager>>>,
-    traffic_router: parking_lot::RwLock<Option<Arc<AsyncRwLock<Router>>>>,
     traffic_router_snapshot: parking_lot::RwLock<Option<Arc<Router>>>,
     dns_query_timeout: Duration,
     dns_dial_timeout: Duration,
@@ -393,6 +391,8 @@ pub struct UpstreamPool {
     idle_resources: Arc<DnsIdleResources>,
     #[cfg(test)]
     admission_pause: parking_lot::Mutex<Option<AdmissionPause>>,
+    #[cfg(test)]
+    pub(crate) routing_pause: parking_lot::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 #[cfg(test)]
@@ -452,9 +452,8 @@ impl UpstreamPool {
             runtime_generation: std::sync::OnceLock::new(),
             nodes,
             groups,
-            group_manager: parking_lot::RwLock::new(None),
+            published: Default::default(),
             group_manager_snapshot: parking_lot::RwLock::new(None),
-            traffic_router: parking_lot::RwLock::new(None),
             traffic_router_snapshot: parking_lot::RwLock::new(None),
             dns_query_timeout: Duration::from_secs(3),
             dns_dial_timeout: Duration::from_secs(10),
@@ -466,6 +465,8 @@ impl UpstreamPool {
             idle_resources,
             #[cfg(test)]
             admission_pause: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            routing_pause: Default::default(),
         };
         pool.socket_budget.register_idle_owner(&pool.idle_resources);
         Ok(pool)
@@ -600,30 +601,15 @@ impl UpstreamPool {
                 .unwrap_or(false)
     }
 
-    pub fn set_group_manager(&self, group_manager: Option<SharedGroupManager>) {
-        *self.group_manager.write() = group_manager;
+    pub fn set_published(&self, published: crate::control::WeakPublishedGeneration) {
+        assert!(self.published.set(published).is_ok());
     }
-
-    pub fn with_group_manager(self, group_manager: SharedGroupManager) -> Self {
-        *self.group_manager.write() = Some(group_manager);
-        self
-    }
-
     pub fn set_group_manager_snapshot(&self, group_manager: Arc<GroupManager>) {
         *self.group_manager_snapshot.write() = Some(group_manager);
     }
 
     pub fn with_group_manager_snapshot(self, group_manager: Arc<GroupManager>) -> Self {
         self.set_group_manager_snapshot(group_manager);
-        self
-    }
-
-    pub fn set_traffic_router(&self, router: Option<Arc<AsyncRwLock<Router>>>) {
-        *self.traffic_router.write() = router;
-    }
-
-    pub fn with_traffic_router(self, router: Arc<AsyncRwLock<Router>>) -> Self {
-        *self.traffic_router.write() = Some(router);
         self
     }
 

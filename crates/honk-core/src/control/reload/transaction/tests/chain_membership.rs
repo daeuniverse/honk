@@ -6,8 +6,9 @@ fn named_node<'a>(config: &'a Config, name: &str) -> &'a Node {
 }
 
 fn selected_tcp_v4(cp: &ControlPlane, group: &str) -> uuid::Uuid {
-    cp.group_manager
-        .read()
+    cp.published
+        .load()
+        .group_manager
         .select_nodes_in_order_for_domain(group, ProbeDomain::Tcp, IpVersion::V4)[0]
         .id
 }
@@ -37,7 +38,7 @@ async fn programmatic_startup_with_unrelated_chain_keeps_empty_group_blocking() 
         .nodes
         .push(Node::chain("via", vec!["front".into(), "land".into()]));
     let cp = crate::control::tests::support::control_plane(config);
-    let active = cp.config.read().await;
+    let active = cp.published.load().config.clone();
     assert_eq!(selected_tcp_v4(&cp, "quarantine"), BLOCK_NODE_ID);
     assert!(active.groups[0].nodes.is_empty());
     assert!(named_node(&active, "via").resolved_chain_hops().is_some());
@@ -53,7 +54,7 @@ async fn public_reload_with_unrelated_chain_keeps_empty_group_blocking() {
         .nodes
         .push(Node::chain("via", vec!["front".into(), "land".into()]));
     assert!(cp.reload_runtime_config(config, Default::default()).await);
-    let active = cp.config.read().await;
+    let active = cp.published.load().config.clone();
     assert_eq!(selected_tcp_v4(&cp, "quarantine"), BLOCK_NODE_ID);
     assert!(active.groups[0].nodes.is_empty());
     assert!(named_node(&active, "via").resolved_chain_hops().is_some());
@@ -77,7 +78,7 @@ async fn parsed_dae_implicit_group_keeps_all_eligible_nodes_after_chain_binding(
     assert!(parsed.groups[0].nodes.is_empty());
     parsed.ensure_builtin_nodes();
     let cp = crate::control::tests::support::control_plane(parsed);
-    let initial = cp.config.read().await.clone();
+    let initial = cp.published.load().config.clone();
     let expected = ["front", "land", "via"].map(|name| named_node(&initial, name).id);
     assert_eq!(initial.groups[0].nodes, expected);
     assert_eq!(selected_tcp_v4(&cp, "pool"), expected[0]);
@@ -90,7 +91,7 @@ async fn parsed_dae_implicit_group_keeps_all_eligible_nodes_after_chain_binding(
         cp.reload_runtime_config(candidate, Default::default())
             .await
     );
-    let active = cp.config.read().await;
+    let active = cp.published.load().config.clone();
     assert_eq!(
         active.groups[0].nodes,
         [expected[0], expected[1], expected[2], spare_id]
@@ -132,7 +133,7 @@ async fn provider_refresh_keeps_legacy_membership_only_between_chain_free_snapsh
     ] {
         cp.merge_subscription_nodes(provider, nodes, Vec::new())
             .await;
-        let active = cp.config.read().await;
+        let active = cp.published.load().config.clone();
         for (group, names) in [("explicit", explicit), ("source", source)] {
             let expected: Vec<_> = names
                 .iter()
@@ -161,7 +162,7 @@ async fn provider_refresh_keeps_explicit_empty_group_with_exit_blocking() {
     cp.merge_subscription_nodes(provider, vec![supplied], Vec::new())
         .await;
 
-    let active = cp.config.read().await;
+    let active = cp.published.load().config.clone();
     assert_eq!(named_node(&active, "supplied").id, supplied_id);
     assert!(active.groups[0].nodes.is_empty());
     assert_eq!(selected_tcp_v4(&cp, "quarantine"), BLOCK_NODE_ID);
@@ -188,12 +189,12 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     };
 
     let cp = control_plane(candidate("front", land.addr));
-    let initial = cp.config.read().await.clone();
+    let initial = cp.published.load().config.clone();
     let id = named_node(&initial, "via").id;
     let front_id = named_node(&initial, "front").id;
     let land_id = named_node(&initial, "land").id;
     assert_eq!(initial.groups[0].nodes, [id]);
-    let old_generation = cp.runtime_registry.read().clone();
+    let old_generation = cp.published.load().runtime_registry.clone();
     let mut old = cp
         .proxy_registry
         .dial_runtime(Arc::clone(&old_generation), id, target, None, deadline)
@@ -211,7 +212,7 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
         cp.reload_runtime_config(candidate("renamed", land.addr), Default::default())
             .await
     );
-    let renamed = cp.config.read().await.clone();
+    let renamed = cp.published.load().config.clone();
     assert_eq!(named_node(&renamed, "renamed").id, front_id);
     assert_eq!(named_node(&renamed, "via").id, id);
     assert_eq!(
@@ -239,7 +240,7 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     changed.nodes[land_index] = new_land;
     assert!(cp.reload_runtime_config(changed, Default::default()).await);
 
-    let current = cp.config.read().await.clone();
+    let current = cp.published.load().config.clone();
     let via = named_node(&current, "via");
     assert_ne!(via.id, id);
     assert_ne!(new_land_id, land_id);
@@ -255,13 +256,14 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     );
 
     let selected = cp
+        .published
+        .load()
         .group_manager
-        .read()
         .select_nodes_in_order_for_domain("pool", ProbeDomain::Tcp, IpVersion::V4)
         .first()
         .unwrap()
         .id;
-    let generation = cp.runtime_registry.read().clone();
+    let generation = cp.published.load().runtime_registry.clone();
     assert_eq!(selected, via.id);
     assert!(generation.get(&id).is_none());
     let mut new = cp
@@ -319,7 +321,7 @@ async fn provider_chain_indexes_only_physical_hostnames_for_subtag() {
         .await
         .unwrap();
     assert!(matches!(outcome, ReloadOutcome::Committed { .. }));
-    let mut merged = cp.config.read().await.as_ref().clone();
+    let mut merged = cp.published.load().config.as_ref().clone();
     assert_eq!(
         named_node(&merged, "via").resolved_chain_hops().unwrap(),
         hop_ids
@@ -357,7 +359,7 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
         ..Default::default()
     });
     let cp = control_plane(config);
-    let previous = cp.config.read().await.clone();
+    let previous = cp.published.load().config.clone();
     let old_chain_id = named_node(&previous, "via").id;
     let front_id = named_node(&previous, "front").id;
     let old_land_id = named_node(&previous, "land").id;
@@ -390,7 +392,7 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
         .unwrap();
     assert!(matches!(refreshed, ReloadOutcome::Committed { .. }));
 
-    let active = cp.config.read().await.clone();
+    let active = cp.published.load().config.clone();
     let active_chain = named_node(&active, "via");
     assert_ne!(old_land_id, new_land_id);
     assert_ne!(old_chain_id, active_chain.id);
@@ -413,7 +415,7 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
         [new_land_id, front_id]
     );
     let exit_id = active_chain.resolved_chain_hops().unwrap().last().unwrap();
-    let exit = cp.runtime_registry.read().get(exit_id).unwrap();
+    let exit = cp.published.load().runtime_registry.get(exit_id).unwrap();
     assert_eq!(exit.node.id, new_land_id);
     assert_eq!(exit.node.socks5().unwrap().username.as_deref(), Some("new"));
 
@@ -432,12 +434,12 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
         }
     );
     assert_eq!(
-        named_node(cp.config.read().await.as_ref(), "via").id,
+        named_node(cp.published.load().config.as_ref(), "via").id,
         active_chain.id
     );
 
-    let accepted = cp.config.read().await.clone();
-    let generation = cp.runtime_registry.read().clone();
+    let accepted = cp.published.load().config.clone();
+    let generation = cp.published.load().runtime_registry.clone();
     for (body, code) in [
         (
             "socks5://127.0.0.1:1084#unrelated",
@@ -460,8 +462,11 @@ async fn chain_provider_refresh_rebinds_before_rebase_and_rejects_a_missing_hop(
             .await
             .unwrap_err();
         assert_eq!(rejection.diagnostic.code, code);
-        assert!(Arc::ptr_eq(&*cp.config.read().await, &accepted));
-        assert!(Arc::ptr_eq(&cp.runtime_registry.read(), &generation));
+        assert!(Arc::ptr_eq(&cp.published.load().config, &accepted));
+        assert!(Arc::ptr_eq(
+            &cp.published.load().runtime_registry.clone(),
+            &generation
+        ));
     }
 }
 
@@ -536,7 +541,7 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
     )
     .await;
 
-    let active = cp.config.read().await.clone();
+    let active = cp.published.load().config.clone();
     let new_id = named_node(&active, "via").id;
     assert_ne!(new_id, old_id);
     let selected = selected_tcp_v4(&cp, "pool");
@@ -554,7 +559,7 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
     assert!(!has_sample(old_id));
     assert!(!has_sample(new_id));
 
-    let generation = cp.runtime_registry.read().clone();
+    let generation = cp.published.load().runtime_registry.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let target = listener.local_addr()?;
     let deadline = Duration::from_secs(5);
@@ -597,8 +602,11 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
             .await
             .unwrap_err();
         assert_eq!(error.diagnostic.code, code);
-        assert!(Arc::ptr_eq(&*cp.config.read().await, &active));
-        assert!(Arc::ptr_eq(&cp.runtime_registry.read(), &generation));
+        assert!(Arc::ptr_eq(&cp.published.load().config, &active));
+        assert!(Arc::ptr_eq(
+            &cp.published.load().runtime_registry.clone(),
+            &generation
+        ));
         assert_eq!(selected_tcp_v4(&cp, "pool"), new_id);
     }
     Ok(())
@@ -656,7 +664,7 @@ async fn public_provider_refresh_ignores_foreign_and_physical_membership_aliases
         cp.merge_subscription_nodes(provider_id, vec![chain], Vec::new())
             .await;
 
-        let active = cp.config.read().await;
+        let active = cp.published.load().config.clone();
         assert_ne!(named_node(&active, name).id, claimed_id);
         assert_eq!(active.groups[0].nodes, [foreign_id]);
         assert!(active.groups[1].nodes.is_empty());

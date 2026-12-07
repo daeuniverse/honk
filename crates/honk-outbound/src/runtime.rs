@@ -862,8 +862,7 @@ pub struct OutboundRuntimeRegistry {
     routes: route::RouteRuntimes,
 }
 
-/// Shared cell swapped atomically on reload (same pattern as
-/// `SharedGroupManager`).
+#[cfg(test)]
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
@@ -1004,27 +1003,27 @@ impl OutboundRuntimeRegistry {
         Ok(fork)
     }
 
-    /// Replace the traffic generation without transferring any old-network sessions. Existing
-    /// streams keep their handles. The plane's shared registry cell and dial ceilings survive.
+    /// The traffic owner serializes this publication with reload. DNS follows without advancing the epoch again.
     #[cfg(feature = "socket-protect")]
     pub async fn invalidate_network_state(
-        shared: &parking_lot::RwLock<Arc<Self>>,
+        &self,
+        publish: impl FnOnce(Arc<Self>),
     ) -> anyhow::Result<()> {
-        Self::replace_network_sessions(shared, true).await
+        let fresh = Arc::new(self.fresh_sessions()?);
+        anyhow::ensure!(
+            !self.is_shutdown(),
+            "outbound generation changed during network transition"
+        );
+        crate::util::advance_network_epoch();
+        self.begin_retirement();
+        publish(fresh);
+        self.retire_network_sessions().await;
+        Ok(())
     }
 
-    /// A DNS fork follows the traffic network transition; it must not advance the epoch twice.
     #[cfg(feature = "socket-protect")]
     pub async fn invalidate_dns_sessions(
         shared: &parking_lot::RwLock<Arc<Self>>,
-    ) -> anyhow::Result<()> {
-        Self::replace_network_sessions(shared, false).await
-    }
-
-    #[cfg(feature = "socket-protect")]
-    async fn replace_network_sessions(
-        shared: &parking_lot::RwLock<Arc<Self>>,
-        advance: bool,
     ) -> anyhow::Result<()> {
         let previous = shared.read().clone();
         let fresh = Arc::new(previous.fresh_sessions()?);
@@ -1034,18 +1033,20 @@ impl OutboundRuntimeRegistry {
                 Arc::ptr_eq(&previous, &slot) && !previous.is_shutdown(),
                 "outbound generation changed during network transition"
             );
-            if advance {
-                crate::util::advance_network_epoch();
-            }
             previous.begin_retirement();
             *slot = fresh;
         }
-        previous.wireguard.invalidate_network_state().await;
-        for runtime in previous.nodes.values() {
+        previous.retire_network_sessions().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "socket-protect")]
+    async fn retire_network_sessions(&self) {
+        self.wireguard.invalidate_network_state().await;
+        for runtime in self.nodes.values() {
             runtime.release_network_holds().await;
         }
-        previous.retire_reusable_state().await;
-        Ok(())
+        self.retire_reusable_state().await;
     }
 
     /// Build while sharing immutable process-wide dial and VLESS carrier ceilings
@@ -1215,8 +1216,8 @@ impl OutboundRuntimeRegistry {
         owner.spawn(future)
     }
 
-    /// Wrap into the shared cell used by the control plane.
-    pub fn into_shared(self) -> SharedRuntimeRegistry {
+    #[cfg(test)]
+    pub(crate) fn into_shared(self) -> SharedRuntimeRegistry {
         Arc::new(parking_lot::RwLock::new(Arc::new(self)))
     }
 

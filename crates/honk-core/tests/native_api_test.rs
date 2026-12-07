@@ -181,7 +181,7 @@ async fn response_json(response: Response) -> Value {
 #[tokio::test]
 async fn routing_reads_that_cannot_pin_the_router_are_retryable_snapshot_unavailable() {
     let app = TestApp::new(|_| {}).await;
-    let router = app.control.traffic_router();
+    let router = app.control.policy_backend_handle();
     let reload = router.write().await;
     let wait = Duration::from_secs(10);
     let (rules, trace) = tokio::join!(

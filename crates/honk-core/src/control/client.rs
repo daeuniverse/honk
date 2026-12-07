@@ -132,7 +132,7 @@ impl super::ControlPlane {
             .take()
             .ok_or_else(|| anyhow::anyhow!("control command receiver is already owned"))?;
         let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(
-            &self.config.read().await.subscriptions,
+            &self.published.load().config.subscriptions,
         )?;
         let drain = Arc::clone(&self.drain_tracker);
         while let Some(command) = receiver.recv().await {
@@ -156,8 +156,9 @@ impl super::ControlPlane {
                 _ => return Err(ControlError::Unavailable),
             }
         }
-        let config = self.config.read().await;
-        let manager = self.group_manager.read().clone();
+        let current = self.published.load();
+        let config = &current.config;
+        let manager = &current.group_manager;
         let (name, member, networks) = match request {
             #[cfg(feature = "clash-api")]
             SelectionRequest::Name { group, member } => {
@@ -238,14 +239,13 @@ impl super::ControlPlane {
         let revision = update.revision;
         let selection = match (&member, &self.native) {
             (None, Some(native)) => Some(crate::observe::catalog::runtime_selection(
-                &manager,
+                manager,
                 &native.catalog.snapshot(),
                 &name,
             )),
             _ => None,
         };
         let changed = update.changed_networks.clone();
-        drop(config);
         update.run_callbacks_without_interrupt();
         use futures::StreamExt;
         let mut pending: futures::stream::FuturesUnordered<_> = selected

@@ -29,11 +29,9 @@ impl ControlPlane {
         if udp_recovery {
             plane.alive_set.set_route_http_probe(Arc::new(
                 crate::control::probers::http::ProxyHttpProber::new(
-                    plane.config.clone(),
+                    plane.published().downgrade(),
                     plane.proxy_registry.clone(),
-                    plane.runtime_registry.clone(),
                     "HEAD".into(),
-                    plane.group_manager.clone(),
                 ),
             ));
         }
@@ -498,7 +496,9 @@ async fn plane_warming_a_tunnel(
     let generation = Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(
         std::slice::from_ref(node),
     )?);
-    *plane.runtime_registry.write() = Arc::clone(&generation);
+    plane
+        .published
+        .update_for_test(|g| g.runtime_registry = Arc::clone(&generation));
     let proxy = ProxyRegistry::default_resolver()?;
     let id = node.id;
     let warm = tokio::spawn(async move { proxy.warm_session(generation, id, WAIT).await });

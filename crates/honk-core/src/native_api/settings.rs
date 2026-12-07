@@ -559,7 +559,7 @@ pub(super) async fn get(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let active = state.config.read().await;
+    let active = state.published.load().config.clone();
     Ok(Json(with_stored_settings(
         state,
         state.observation.settings.snapshot(),
@@ -726,7 +726,7 @@ pub(super) async fn patch(
     })
     .await
     .map_err(|_| unavailable(id))??;
-    let active = state.config.read().await;
+    let active = state.published.load().config.clone();
     Ok(Json(with_stored_settings(state, settings, &active)).into_response())
 }
 

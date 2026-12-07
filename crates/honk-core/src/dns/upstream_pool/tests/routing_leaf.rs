@@ -49,9 +49,8 @@ async fn resolve_dial_route_group_uses_group_manager_selector() {
     let beta = test_node("beta");
     let mut group = test_group("proxy", GroupPolicy::Selector, vec![alpha.id, beta.id]);
     group.default = Some("beta".into());
-    let group_manager = GroupManager::new(&[group], &[alpha.clone(), beta.clone()]).into_shared();
+    let group_manager = Arc::new(GroupManager::new(&[group], &[alpha.clone(), beta.clone()]));
     group_manager
-        .read()
         .set_selector_choice(
             "proxy",
             "alpha",
@@ -65,7 +64,7 @@ async fn resolve_dial_route_group_uses_group_manager_selector() {
     let pool =
         UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![alpha, beta], vec![])
             .unwrap()
-            .with_group_manager(group_manager);
+            .with_group_manager_snapshot(group_manager);
 
     assert_eq!(
         pool.resolve_dial_route(&pool.entries["google"])
@@ -77,11 +76,10 @@ async fn resolve_dial_route_group_uses_group_manager_selector() {
             .name,
         "alpha"
     );
-    pool.group_manager
+    pool.group_manager_snapshot
         .read()
         .as_ref()
         .unwrap()
-        .read()
         .set_selector_choice(
             "proxy",
             "beta",

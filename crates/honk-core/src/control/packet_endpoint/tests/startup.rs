@@ -20,8 +20,7 @@ async fn packet_plane_with(
     let (plane, health) = xdp_plane_with(mode, selection, configure).await;
     if backend == Backend::Tun {
         // Supervisor fixtures share ordinary process mark initialization; real TUN startup is VM-only.
-        let mut accepted = plane.config.write().await;
-        let mut config = (**accepted).clone();
+        let mut config = (*plane.published.load().config).clone();
         config.datapath = Some(honk_config::datapath::DatapathConfig {
             backend,
             direct: Some(honk_config::datapath::DirectProfile::Endpoint),
@@ -39,7 +38,9 @@ async fn packet_plane_with(
             ..Default::default()
         });
         config.validate_assembled().unwrap();
-        *accepted = Arc::new(config);
+        plane
+            .published
+            .update_for_test(|g| g.config = Arc::new(config));
     }
     (plane, health)
 }
@@ -49,9 +50,9 @@ async fn start_packet(
     capacity: usize,
 ) -> anyhow::Result<(PacketEndpoints, PacketEndpointOwner, Vec<PacketDriver>)> {
     let tun = plane
+        .published
+        .load()
         .config
-        .read()
-        .await
         .datapath
         .as_ref()
         .is_some_and(|datapath| datapath.backend == Backend::Tun);
@@ -214,9 +215,9 @@ async fn cancelled_startup_never_activates_and_retains_exported_output() {
             let (mut plane, _health) = local_plane().await;
             let projection = plane.dns_controller.routing_projection();
             let native = crate::observe::test_support::attach(&mut plane).await;
-            let generation = plane.diagnostics.read().generation;
+            let generation = plane.published.load().generation;
             let stopped = Arc::clone(&plane.shutdown_requested);
-            let config = Arc::clone(&plane.config);
+            let config = plane.policy_backend_handle();
             let config_guard = if maintenance_waiting {
                 None
             } else {
@@ -454,9 +455,10 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
             let (plane, _health) = xdp_plane("Rule", "block").await;
-            let config = Arc::clone(&plane.config);
+            let config = plane.published();
+            let backend_publication = plane.policy_backend_handle();
             let commands = plane.command_sender();
-            let mut candidate = (**config.read().await).clone();
+            let mut candidate = (*config.load().config).clone();
             candidate.routing.rules.push(RoutingRule {
                 name: "reload-dscp-block".into(),
                 condition: RoutingCondition {
@@ -525,7 +527,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                 EndpointReservation::Initializing(lease) => lease,
                 _ => panic!("expected a new UDP initializer reservation"),
             };
-            let config_guard = config.write().await;
+            let config_guard = backend_publication.write().await;
             let (result, applied) = tokio::sync::oneshot::channel();
             let mut applied = Some(applied);
             commands
@@ -588,7 +590,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                 match applied {
                     Some(applied) => Some(applied.await.unwrap().outcome),
                     None => {
-                        while config.read().await.routing.rules.len() != 1 {
+                        while config.load().config.clone().routing.rules.len() != 1 {
                             tokio::task::yield_now().await;
                         }
                         None
@@ -603,7 +605,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
                     "{outcome:?}"
                 );
             }
-            assert_eq!(config.read().await.routing.rules.len(), 1);
+            assert_eq!(config.load().config.clone().routing.rules.len(), 1);
             assert_eq!(endpoints.shared.stats.udp_snapshot().slow_permit_closed, 2);
             for source in [source, late_source] {
                 assert!(!endpoints.retains(scope.scope(), source, destination, 17));
@@ -848,10 +850,10 @@ async fn embedded_packet_reload_authorizes_only_current_subscription_revision() 
             )),
         ));
         plane.tc_kernel = None;
-        let config = plane.config_handle();
+        let config = plane.published();
         let commands = plane.command_sender();
         let phase = plane.observe_phase();
-        let mut candidate = (**config.read().await).clone();
+        let mut candidate = (*config.load().config).clone();
         assert!(candidate.datapath.is_none() && candidate.global.nfqueue_enable);
         let (endpoints, owner) =
             PacketEndpoints::new(plane, vec![scope(&MemoryBudget::new(32 << 20))], 1)
@@ -894,7 +896,10 @@ async fn embedded_packet_reload_authorizes_only_current_subscription_revision() 
         candidate.subscriptions[0].update_interval = 60;
         let current = reload(candidate).await;
         assert_ne!(previous, current);
-        assert_eq!(config.read().await.subscriptions[0].update_interval, 60);
+        assert_eq!(
+            config.load().config.clone().subscriptions[0].update_interval,
+            60
+        );
 
         let node = canonical_socks5("embedded-node", "127.0.0.1", 1080, Some(id));
         let merge = |revision| {
@@ -916,7 +921,13 @@ async fn embedded_packet_reload_authorizes_only_current_subscription_revision() 
             let accepted = revision == current;
             assert_eq!(reply.await.unwrap().outcome.accepted(), accepted);
             assert_eq!(
-                config.read().await.nodes.iter().any(|n| n.id == node.id),
+                config
+                    .load()
+                    .config
+                    .clone()
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == node.id),
                 accepted
             );
         }
@@ -956,9 +967,9 @@ async fn configured_packet_reload_authorizes_subscription_workers() {
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
             let (plane, _health) = packet_plane(backend, "Rule", "block").await;
-            let config = plane.config_handle();
+            let config = plane.published();
             let commands = plane.command_sender();
-            let mut candidate = (**config.read().await).clone();
+            let mut candidate = (*config.load().config).clone();
             let subscription = honk_config::subscription::Subscription {
                 name: "packet-provider".into(),
                 url: "http://127.0.0.1:9".into(),
@@ -987,7 +998,7 @@ async fn configured_packet_reload_authorizes_subscription_workers() {
             assert_eq!(reply.authorized.len(), 1);
             assert_eq!(reply.authorized[0].subscription.id, id);
             let revision = reply.authorized[0].revision;
-            assert_eq!(config.read().await.subscriptions[0].id, id);
+            assert_eq!(config.load().config.clone().subscriptions[0].id, id);
             for worker_revision in [revision.wrapping_sub(1), revision] {
                 let (result, reply) = tokio::sync::oneshot::channel();
                 commands
@@ -1035,8 +1046,7 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
         let dns_scope = plain.0.scope();
         let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
         {
-            let mut accepted = plane.config.write().await;
-            let mut config = (**accepted).clone();
+            let mut config = (*plane.published.load().config).clone();
             config
                 .datapath
                 .as_mut()
@@ -1045,7 +1055,9 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
                 .as_mut()
                 .unwrap()
                 .host_facts = true;
-            *accepted = Arc::new(config);
+            plane
+                .published
+                .update_for_test(|g| g.config = Arc::new(config));
         }
         let projection = plane.dns_controller.routing_projection();
         let capacity = plane.packet_udp_capacity();
@@ -1179,8 +1191,8 @@ async fn tun_driven_startup_enforces_configured_multiqueue_plain_realm() {
             Layout::Plain | Layout::WrongDns => {}
         }
         let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
-        {
-            let mut config = plane.config.write().await;
+        plane.published.update_for_test(|g| {
+            let config = &mut g.config;
             let tun = Arc::make_mut(&mut *config)
                 .datapath
                 .as_mut()
@@ -1190,7 +1202,7 @@ async fn tun_driven_startup_enforces_configured_multiqueue_plain_realm() {
                 .unwrap();
             tun.queues = queues;
             tun.host_facts = matches!(layout, Layout::HostFacts);
-        }
+        });
         let (endpoints, mut supervisor, mut drivers) =
             PacketEndpoints::start_driven(plane, plans, 1, None, dns_scope)
                 .await
@@ -1246,8 +1258,7 @@ async fn tun_driven_startup_requires_configured_host_and_plain_dns_identity() {
             };
             let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
             {
-                let mut accepted = plane.config.write().await;
-                let mut config = (**accepted).clone();
+                let mut config = (*plane.published.load().config).clone();
                 config
                     .datapath
                     .as_mut()
@@ -1256,7 +1267,9 @@ async fn tun_driven_startup_requires_configured_host_and_plain_dns_identity() {
                     .as_mut()
                     .unwrap()
                     .host_facts = host_facts;
-                *accepted = Arc::new(config);
+                plane
+                    .published
+                    .update_for_test(|g| g.config = Arc::new(config));
             }
             let mut scopes = vec![(plain, plain_owner)];
             if include_host {
@@ -1343,7 +1356,7 @@ async fn configured_dns_startup(backend: Backend) {
     })
     .await;
     let prepared = if backend == Backend::Tun {
-        PacketEndpoints::prepare_dns_bind(plane.config.read().await.as_ref()).unwrap()
+        PacketEndpoints::prepare_dns_bind(plane.published.load().config.as_ref()).unwrap()
     } else {
         None
     };

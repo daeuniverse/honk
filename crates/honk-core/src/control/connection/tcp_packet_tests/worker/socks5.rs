@@ -128,7 +128,7 @@ impl Fixture {
         handle.connection_tracker.enable();
         handle.connection_tracker.enable_native();
         let plan = crate::control::reload::resolve_group_outbound_plan_for_target(
-            &handle.group_manager.read(),
+            &handle.published.load().group_manager.clone(),
             MEASURED_SELECTOR,
             &tcp_score_context(destination, None, IpVersion::V4),
         );
@@ -356,7 +356,7 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
         for (plain, path) in [(true, Path::Scored), (false, Path::Sniffed)] {
             let mut f = Fixture::new(plain, path).await?;
             let key = ConnectionPool::ready_key(
-                f.handle.runtime_registry.read().generation(),
+                f.handle.published.load().runtime_registry.generation(),
                 f.node,
                 f.destination,
                 f.domain(),
@@ -409,7 +409,7 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
             warm.read_exact(&mut bytes).await?;
             assert_eq!(&bytes, b"ready");
             if path == Path::Scored {
-                let manager = f.handle.group_manager.read();
+                let manager = f.handle.published.load().group_manager.clone();
                 assert_eq!(
                     manager.score_state().root_business_starts(),
                     1,
@@ -490,7 +490,7 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
     tokio::time::timeout(RELAY_WAIT, async {
         let mut f = Fixture::new(true, Path::Single).await?;
         let key = ConnectionPool::ready_key(
-            f.handle.runtime_registry.read().generation(),
+            f.handle.published.load().runtime_registry.generation(),
             f.node,
             f.destination,
             None,
@@ -543,7 +543,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
     tokio::time::timeout(Duration::from_secs(12), async {
         for (cancel, failed_handshake) in [(false, false), (true, false), (false, true)] {
             let mut f = Fixture::new(true, Path::Single).await?;
-            let generation = f.handle.runtime_registry.read().generation();
+            let generation = f.handle.published.load().runtime_registry.generation();
             let key = ConnectionPool::ready_key(generation, f.node, f.destination, None);
             if failed_handshake {
                 let id = f.start_client().await?;
@@ -576,7 +576,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                         .pop()
                         .unwrap();
                     let close = f.handle.connection_tracker.start_close(selected);
-                    let mut candidate = (**f.handle.config.read().await).clone();
+                    let mut candidate = (*f.handle.published.load().config.clone()).clone();
                     candidate.groups[0].nodes = vec![honk_config::config::DIRECT_NODE_ID];
                     candidate.nodes.retain(|n| n.id != f.node);
                     let (result, reply) = tokio::sync::oneshot::channel();
@@ -599,7 +599,10 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                         f.wire.driving(reply).await??.outcome,
                         ReloadOutcome::Committed { .. }
                     ));
-                    assert_ne!(generation, f.handle.runtime_registry.read().generation());
+                    assert_ne!(
+                        generation,
+                        f.handle.published.load().runtime_registry.generation()
+                    );
                 } else {
                     // The packet client must finish its half for the original flow to retire.
                     f.wire.client.tcp_shutdown(s.id).unwrap();

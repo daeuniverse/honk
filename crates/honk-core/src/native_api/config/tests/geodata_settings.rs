@@ -628,7 +628,7 @@ async fn a_blocked_geodata_commit_does_not_hold_the_config_lock() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let state = fixture.state.upgrade().unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(2), state.config.write())
+        tokio::time::timeout(Duration::from_secs(2), state.backend.write())
             .await
             .is_ok(),
         "a reload writer queued behind the commit"
@@ -733,7 +733,7 @@ async fn persisted_auto_update_off_skips_startup_reconcile_and_tick_but_allows_m
     )
     .unwrap();
     reload(&fixture).await;
-    let subscription = fixture.active.read().await.subscriptions[0].clone();
+    let subscription = fixture.active.load().config.clone().subscriptions[0].clone();
     tokio::time::sleep(Duration::from_millis(2150)).await;
     assert_eq!(
         origin.requests.load(Ordering::SeqCst),

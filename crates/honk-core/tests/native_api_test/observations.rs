@@ -214,7 +214,7 @@ async fn native_events_replay_actual_commits_after_ready_and_reject_changed_filt
     let mut pending = String::new();
     let (kind, cursor, initial) = next_event(&mut fresh, &mut pending).await;
     assert_eq!(kind, "stream.ready");
-    let mut config = app.control.config_handle().read().await.as_ref().clone();
+    let mut config = app.control.published().load().config.as_ref().clone();
     config.routing.default_outbound = "block".into();
     assert!(
         app.control
@@ -335,7 +335,7 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
     };
     check(["disabled", "unknown"], None).await;
 
-    let original = app.control.config_handle().read().await.as_ref().clone();
+    let original = app.control.published().load().config.as_ref().clone();
     let mut candidate = original.clone();
     candidate.routing.default_outbound = "block".into();
     assert!(
@@ -470,7 +470,7 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         child["runtime"].get("score").is_none() && child["members"][0].get("coverage").is_none()
     );
 
-    let manager = app.control.group_manager().read().clone();
+    let manager = app.control.published().load().group_manager.clone();
     let ctx = ScoreSelectionContext {
         network: SelectionNetwork::Tcp,
         probe_domain: ProbeDomain::Tcp,

@@ -894,13 +894,13 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
     let published = crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&member))
         .unwrap()
         .into_shared();
+    alive_set.bind_test_registry(&published);
     let runtime = published.read().clone();
 
     for _ in 0..2 {
         let results = urltest_group_impl(
             &members,
             &runtime,
-            &published,
             &registry,
             &alive_set,
             "https://rejected.invalid/",
@@ -947,6 +947,7 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
     let published = crate::runtime::OutboundRuntimeRegistry::build(&members)
         .unwrap()
         .into_shared();
+    alive_set.bind_test_registry(&published);
     let runtime = published.read().clone();
     let tickets: Vec<_> = members
         .iter()
@@ -956,7 +957,6 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         let results = urltest_group_impl(
             &tickets,
             &runtime,
-            &published,
             &registry,
             &alive_set,
             &url,

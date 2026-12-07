@@ -725,8 +725,9 @@ pub(super) async fn patch(
     let admission = reservation.admission();
     if reservation.fresh {
         let captured = async {
-            let config = state.config.read().await;
-            let identity = state.observation.core.catalog.snapshot();
+            let current = state.published.load();
+            let config = &current.config;
+            let identity = current.catalog.clone().expect("attached observation");
             let name = identity.group_name(group_id).ok_or_else(|| {
                 ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -735,7 +736,7 @@ pub(super) async fn patch(
                     None,
                 )
             })?;
-            let manager = state.group_manager.read().clone();
+            let manager = current.group_manager.clone();
             let group = manager.group(name).ok_or_else(invalid)?.clone();
             let members = manager
                 .group_members(name)
@@ -755,7 +756,7 @@ pub(super) async fn patch(
                 expected,
                 group,
                 members,
-                active: Arc::clone(&config),
+                active: Arc::clone(config),
                 identity,
                 operations: operation_list(operations),
             })

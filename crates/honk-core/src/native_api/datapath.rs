@@ -308,7 +308,6 @@ pub(super) async fn get(
 ) -> Result<Response, ApiError> {
     let full = full_detail(&parse_query(uri, &["detail"], id)?, id)?;
     let (observation, healthy) = {
-        let _config = state.config.read().await;
         let backend = state.backend.read().await;
         (
             backend.observe_datapath(),

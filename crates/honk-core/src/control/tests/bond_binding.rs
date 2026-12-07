@@ -404,7 +404,7 @@ fn run_child(case: &str) -> anyhow::Result<()> {
             let ebpf = control.policy_backend_handle();
             control.set_iface_watcher(Some(IfaceWatcher::spawn(
                 ebpf.clone(),
-                control.config_handle(),
+                control.published(),
                 control.command_sender(),
                 degradations,
                 handoff,

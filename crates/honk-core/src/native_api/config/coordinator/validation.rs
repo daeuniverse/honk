@@ -3,10 +3,10 @@ use honk_config::parser::{check_dae_source, parse_dae_sources};
 
 impl Worker {
     pub(super) async fn validate(&self, request: ValidationRequest) -> Result<Value, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         let log_files = self.log_files.clone();
         let startup_downgrades = self.startup_downgrades.clone();
-        let generation = self.diagnostics.read().generation;
+        let generation = self.active.load().generation;
         let instance = self.service.instance_id.clone();
         let store = self.store.clone();
         let profile = self.service.profile;
@@ -65,7 +65,7 @@ impl Worker {
     }
 
     pub(super) async fn candidate_check(&self) -> Result<CandidateCheck, ApiError> {
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         Ok(CandidateCheck {
             profile: self.service.profile,
             store: self.store.clone(),

@@ -185,7 +185,7 @@ async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
         .await
         .unwrap();
     assert!(first.decision.trace_overflow);
-    assert_eq!(first.generation, degraded.generation);
+    assert_eq!(first.published.generation, degraded.published.generation);
     assert_eq!(
         (
             first.mode.name.as_str(),

@@ -1,6 +1,8 @@
 //! Control plane: TPROXY accept loop, routing, proxy dial, relay, graceful shutdown.
 
 mod bootstrap;
+mod published;
+pub use published::{PublishedGeneration, PublishedGenerationHandle, WeakPublishedGeneration};
 mod cache;
 pub(crate) mod client;
 mod connection;
@@ -71,7 +73,7 @@ use crate::dns::DnsResolver;
 use crate::dns::query::{ValidatedDnsQuery, validate_exact_dns_query};
 #[cfg(test)]
 use crate::ebpf::{EbpfBackend, PolicyBackend};
-use crate::group::{GroupManager, SharedGroupManager};
+use crate::group::GroupManager;
 use crate::pool::ConnectionPool;
 use crate::proxy::ProxyRegistry;
 use crate::relay;
@@ -275,21 +277,16 @@ impl PlaneHost {
 /// The main control plane.
 pub struct ControlPlane {
     dns_audit: Option<crate::audit::DnsAuditWorker>,
-    config: Arc<RwLock<Arc<Config>>>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    published: PublishedGenerationHandle,
     /// Reuse decisions must observe the generation they eventually replace.
     reload_lock: tokio::sync::Mutex<()>,
     pub(crate) log_files: LogFiles,
     startup_downgrades: StartupDowngrades,
     ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     tc_kernel: Option<Arc<TcKernelController>>,
-    router: Arc<RwLock<Router>>,
     proxy_registry: Arc<ProxyRegistry>,
     dns_resolver: Arc<DnsResolver>,
     dns_controller: Arc<crate::control::dns_control::DnsController>,
-    group_manager: SharedGroupManager,
-    /// Traffic runtimes; DNS generations own separate session registries.
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     stats: Arc<StatsManager>,
     drain_tracker: Arc<DrainTracker>,
     udp_pool: Arc<UdpEndpointPool>,
@@ -370,6 +367,10 @@ pub struct ControlPlane {
     reload_slow_path_entries: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     pre_dns_publication_hook: parking_lot::Mutex<Option<PreDnsPublicationHook>>,
+    #[cfg(test)]
+    pub(crate) before_root: Option<Arc<tokio::sync::RwLock<()>>>,
+    #[cfg(test)]
+    pub(crate) routing_pause: Option<Arc<tokio::sync::RwLock<()>>>,
     #[cfg(all(test, feature = "clash-api"))]
     clash_publication_pause: parking_lot::Mutex<Option<ClashPublicationPause>>,
     /// Interface watcher, stopped and joined before `detach_hooks` during
@@ -385,7 +386,7 @@ impl ControlPlane {
         if let Some(native) = &self.native
             && phase == EnginePhase::Running
         {
-            native.started(self.diagnostics.read().generation);
+            native.started(self.published.load().generation);
         }
         if let Some(sender) = &self.phase {
             sender.send_replace(phase);
@@ -463,12 +464,17 @@ impl ControlPlane {
             .await
     }
 
-    pub fn diagnostics_handle(&self) -> crate::config_diagnostics::SharedDiagnostics {
-        self.diagnostics.clone()
+    #[cfg(test)]
+    pub(crate) fn pause_routing_for_test(&mut self) -> Arc<tokio::sync::RwLock<()>> {
+        self.routing_pause
+            .get_or_insert_with(Default::default)
+            .clone()
     }
-    pub fn config_handle(&self) -> Arc<RwLock<Arc<Config>>> {
-        self.config.clone()
+
+    pub fn published(&self) -> PublishedGenerationHandle {
+        self.published.clone()
     }
+
     fn reversible_capture(&self) -> bool {
         #[cfg(all(feature = "embedded", packet_datapath))]
         {
@@ -498,8 +504,12 @@ impl ControlPlane {
         &self,
         buckets: crate::config_diagnostics::DiagnosticBuckets,
     ) {
-        let _config = self.config.write().await;
-        self.diagnostics.write().buckets = buckets;
+        let _reload = self.reload_lock.lock().await;
+        let current = self.published.load();
+        self.published.publish(PublishedGeneration {
+            diagnostics: Arc::new(buckets),
+            ..(*current).clone()
+        });
     }
 
     #[cfg(feature = "reload-bench-counters")]
@@ -534,16 +544,6 @@ impl ControlPlane {
         self.alive_set.clone()
     }
 
-    pub fn group_manager(&self) -> SharedGroupManager {
-        self.group_manager.clone()
-    }
-
-    /// Shared traffic router cell (same handle DNS dial uses for dae-style
-    /// "route the DNS server IP" selection).
-    pub fn traffic_router(&self) -> Arc<RwLock<Router>> {
-        self.router.clone()
-    }
-
     pub fn connection_tracker(&self) -> Arc<ConnectionTracker> {
         self.connection_tracker.clone()
     }
@@ -570,11 +570,6 @@ impl ControlPlane {
 
     pub fn proxy_registry(&self) -> Arc<ProxyRegistry> {
         self.proxy_registry.clone()
-    }
-
-    /// Shared per-node runtime registry (session-layer ownership).
-    pub fn runtime_registry(&self) -> honk_outbound::runtime::SharedRuntimeRegistry {
-        self.runtime_registry.clone()
     }
 
     pub fn dns_service(&self) -> crate::dns::DnsService {
