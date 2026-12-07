@@ -609,7 +609,7 @@ fn split_download_exports() -> (String, String) {
             "xhttpSettings":{"path":"/down","mode":"auto","host":null}});
         let extra = serde_json::json!({"xmux":serde_json::from_str::<serde_json::Value>(XMUX_FILLED).unwrap(),
             "noSSEHeader":false,"scMaxBufferedPosts":60,"scStreamUpServerSecs":"5-10","downloadSettings":download});
-        let mut link = reqwest::Url::parse(&format!("vless://{uuid}@{up}:443")).unwrap();
+        let mut link = url::Url::parse(&format!("vless://{uuid}@{up}:443")).unwrap();
         link.set_fragment(Some(name));
         link.query_pairs_mut()
             .append_pair("encryption", "mlkem768x25519plus.test")
@@ -764,7 +764,7 @@ fn ignored_xhttp_options_are_type_checked_alike_in_both_spellings() {
         assert!(!clash_accepts(bad), "{clash}");
         let Some(uri) = uri else { continue };
         let uri_accepts = |value: &str| {
-            let mut url = reqwest::Url::parse("http://x/").unwrap();
+            let mut url = url::Url::parse("http://x/").unwrap();
             url.query_pairs_mut()
                 .append_pair("type", "xhttp")
                 .append_pair("security", "tls")

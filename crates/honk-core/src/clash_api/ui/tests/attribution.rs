@@ -122,7 +122,7 @@ async fn completed_setup_header_stall_is_target_scoped_but_carrier_loss_is_node_
                 .0,
             "primary"
         );
-        let url = reqwest::Url::parse(if https {
+        let url = url::Url::parse(if https {
             "https://localhost/ui.zip"
         } else {
             "http://localhost/ui.zip"
@@ -228,7 +228,7 @@ async fn download_tls_keeps_san_validation() {
     let server = tokio::spawn(async move {
         assert!(acceptor.accept(peer).await.is_err());
     });
-    let url = reqwest::Url::parse("https://wrong.example/ui.zip").unwrap();
+    let url = url::Url::parse("https://wrong.example/ui.zip").unwrap();
     let by = tokio::time::Instant::now() + Duration::from_secs(5);
     let error = client
         .prepare_over(Box::new(stream), &url, &http::HeaderMap::new(), by)

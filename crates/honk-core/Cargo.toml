@@ -53,7 +53,7 @@ clap.workspace = true
 toml.workspace = true
 
 # Networking
-reqwest.workspace = true
+url.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tokio-rustls.workspace = true
@@ -167,6 +167,7 @@ md-5.workspace = true
 sha1.workspace = true
 nix = { workspace = true, features = ["signal"] }
 # Test utilities
+reqwest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
@@ -176,9 +177,8 @@ rustls-pemfile.workspace = true
 webpki-root-certs.workspace = true
 webpki-roots.workspace = true
 brotli.workspace = true
-criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
-futures-util = "0.3"
-stats_alloc = "0.1.10"
+criterion = { workspace = true, features = ["async_tokio"] }
+stats_alloc.workspace = true
 jsonschema = { version = "0.59", default-features = false }
 
 
@@ -190,6 +190,7 @@ required-features = ["dns-bench"]
 [[bench]]
 name = "udp"
 harness = false
+required-features = ["udp-bench"]
 
 [[bench]]
 name = "udp_io"

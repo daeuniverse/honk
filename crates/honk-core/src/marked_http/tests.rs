@@ -135,7 +135,7 @@ fn marked_downloads_netns() {
                 let sub = honk_config::subscription::Subscription { download_detour: String::new(), ..sub };
                 assert_eq!(manager.fetch(&sub).await.unwrap()[0].name, "marked");
             }
-            let url = reqwest::Url::parse(&format!("http://{target}/archive")).unwrap();
+            let url = url::Url::parse(&format!("http://{target}/archive")).unwrap();
             let response = super::Client::new().unwrap().get(&url, &http::HeaderMap::new(), Duration::from_secs(1)).await.unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let reply = super::read(response, |_, _| true, deadline.into(), 64).await.unwrap();
@@ -187,7 +187,7 @@ async fn credential_request(headers: &http::HeaderMap) -> String {
             .unwrap();
         String::from_utf8(request).unwrap()
     });
-    let url = reqwest::Url::parse(&format!("http://us%40er:p%3Ass@127.0.0.1:{port}/sub")).unwrap();
+    let url = url::Url::parse(&format!("http://us%40er:p%3Ass@127.0.0.1:{port}/sub")).unwrap();
     let response = super::Client::new()
         .unwrap()
         .get(&url, headers, Duration::from_secs(5))
@@ -246,7 +246,7 @@ async fn capped(response: &'static [u8]) -> Result<std::sync::Arc<[u8]>, &'stati
         }
         let _ = server.write_all(response).await;
     });
-    let url = reqwest::Url::parse("http://capped.example/file").unwrap();
+    let url = url::Url::parse("http://capped.example/file").unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let prepared = super::Client::new()
         .unwrap()

@@ -26,16 +26,8 @@ thiserror.workspace = true
 [dev-dependencies]
 # Pinned: the Phase 0 baseline must keep measuring the same implementation. `std` supplies the owned
 # socket buffers; CUBIC is compiled in so the baseline is not Reno-by-default.
-smoltcp = { version = "=0.14.0", default-features = false, features = [
-    "std",
-    "proto-ipv4",
-    "proto-ipv6",
-    "medium-ip",
-    "socket-tcp",
-    "socket-tcp-cubic",
-    "socket-udp",
-] }
-criterion = { version = "0.8", features = ["html_reports"] }
+smoltcp.workspace = true
+criterion.workspace = true
 
 [[bench]]
 name = "stack"

@@ -569,7 +569,7 @@ async fn provider_snapshot_is_immutable_and_unknown_cursor_is_expired() {
         (format!("{snapshot}:1"), 1, StatusCode::BAD_REQUEST),
         (format!("{snapshot}:4"), 1, StatusCode::GONE),
     ] {
-        let mut url = reqwest::Url::parse(&fixture.url("/api/v1/providers")).unwrap();
+        let mut url = url::Url::parse(&fixture.url("/api/v1/providers")).unwrap();
         url.query_pairs_mut()
             .extend_pairs([("limit", limit.to_string()), ("cursor", cursor)]);
         let response = fixture.client.get(url).send().await.unwrap();

@@ -3,7 +3,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
-use futures_util::future::join_all;
+use futures::future::join_all;
 use honk_config::dns::{
     DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsRequestRouting, DnsRequestRule,
     DnsRouting, DnsStrategy,

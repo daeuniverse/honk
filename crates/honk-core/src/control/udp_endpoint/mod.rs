@@ -139,6 +139,7 @@ use retirement::{EndpointIoGuard, RetirementIo};
 pub(crate) use retirement::{EndpointRemoval, RemovalReason};
 pub(in crate::control) use source::{SourceAttachment, SourcePath, SourcePreparation};
 use source::{SourceEndpoint, SourceOwner, SourceRetirement, SourceScope};
+#[cfg(feature = "udp-bench")]
 #[doc(hidden)]
 pub mod bench_support;
 #[cfg(feature = "legacy-tc")]

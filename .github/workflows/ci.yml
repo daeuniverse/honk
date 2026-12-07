@@ -1405,7 +1405,7 @@ jobs:
       - name: Prepare eBPF objects
         run: sh ci/ebpf-objects.sh build legacy-tc
       - run: cargo check -p honk-core --no-default-features
-      - run: cargo check -p honk-core --no-default-features --features udp-bench --bench udp_io
+      - run: cargo check -p honk-core --no-default-features --features udp-bench --bench udp --bench udp_io
       - run: cargo check -p honk-core --no-default-features --features dns-syslog
       - run: cargo check -p honk-core --no-default-features --features clash-api
       - run: cargo check -p honk-core --no-default-features --features native-api

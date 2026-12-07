@@ -647,7 +647,7 @@ async fn copy_errors_preserve_endpoint_origin_original_error_and_accepted_bytes(
 
 #[tokio::test(start_paused = true)]
 async fn websocket_copy_drains_after_client_eof_but_not_after_client_error() {
-    use futures_util::StreamExt;
+    use futures::StreamExt;
     use honk_config::node::{Node, OutboundConfig, TrojanConfig};
     use honk_outbound::proxy::{TcpOutbound, TunnelDialOptions, trojan::TrojanHandler};
     use honk_outbound::runtime::NodeRuntime;

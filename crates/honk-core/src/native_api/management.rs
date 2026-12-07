@@ -114,7 +114,7 @@ fn validate_provider_options(
             ));
         }
         if !(url.starts_with("http://") || url.starts_with("https://"))
-            || reqwest::Url::parse(url)
+            || url::Url::parse(url)
                 .ok()
                 .is_none_or(|parsed| parsed.host_str().is_none())
         {

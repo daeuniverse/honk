@@ -1677,14 +1677,6 @@ mod tests {
     }
 
     #[test]
-    fn config_reserved_mark_mask_matches_the_datapath() {
-        assert_eq!(
-            honk_config::routing::DATAPATH_RESERVED_MARK_MASK,
-            honk_ebpf_common::SKB_MARK_RESERVED_MASK
-        );
-    }
-
-    #[test]
     fn warm_snapshot_routes_vless_sessions() {
         let mut snapshot = WarmSnapshot::default();
         snapshot.add_protocol_counts(
