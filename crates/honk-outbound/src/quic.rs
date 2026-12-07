@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, LazyLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::anyhow;
 use parking_lot::Mutex as SyncMutex;
@@ -18,6 +18,7 @@ use tracing::warn;
 use crate::transport_quality::TransportQuality;
 
 pub mod boring;
+mod brutal;
 mod client;
 mod endpoint;
 mod flow_control;
@@ -27,6 +28,8 @@ mod stream;
 
 use metrics::QuicClientConnectionMonitor;
 
+pub(crate) use brutal::Brutal;
+pub use brutal::BrutalConfig;
 pub(crate) use endpoint::{
     MAX_QUIC_GSO_SEGMENTS, clamp_quic_payload_size, endpoint_config_with_mtu,
 };
@@ -115,108 +118,6 @@ pub fn hkdf_expand_label<H: hkdf::HmacImpl>(
     )
 }
 
-/// Fixed-rate "brutal" sender (hysteria2 parity): paces at a constant rate
-/// and ignores loss entirely. The pacer releases packets at `rate`, and the
-/// window of `rate × RTT` bounds the data in flight — the same shape as
-/// apernet's brutal sender, whose congestion window is `SendBPS × RTT`.
-#[derive(Debug)]
-pub struct BrutalConfig {
-    /// Target send rate in bytes per second.
-    bytes_per_second: u64,
-}
-
-impl BrutalConfig {
-    /// Build a factory for a target rate in bits per second (hysteria2
-    /// bandwidth configs are in bps; 1 Mbps = 1e6 bps).
-    pub fn from_bps(bps: u64) -> Self {
-        Self {
-            bytes_per_second: bps / 8,
-        }
-    }
-}
-
-impl congestion::ControllerFactory for BrutalConfig {
-    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn congestion::Controller> {
-        Box::new(Brutal {
-            rate: self.bytes_per_second,
-            // RFC 9002 initial RTT; refined by the first ACK.
-            rtt: Duration::from_millis(333),
-            mtu: current_mtu,
-        })
-    }
-}
-struct Brutal {
-    /// Target send rate, bytes per second.
-    rate: u64,
-    /// Latest smoothed RTT estimate.
-    rtt: Duration,
-    mtu: u16,
-}
-
-impl Brutal {
-    fn bdp(&self) -> u64 {
-        (u128::from(self.rate).saturating_mul(self.rtt.as_micros()) / 1_000_000)
-            .min(u128::from(u64::MAX)) as u64
-    }
-}
-
-impl congestion::Controller for Brutal {
-    fn on_ack(
-        &mut self,
-        _now: Instant,
-        _sent: Instant,
-        _bytes: u64,
-        _app_limited: bool,
-        rtt: &quinn_proto::RttEstimator,
-    ) {
-        self.rtt = rtt.get();
-    }
-
-    /// Brutal never slows down for loss or ECN — that is its entire point.
-    fn on_congestion_event(
-        &mut self,
-        _now: Instant,
-        _sent: Instant,
-        _is_persistent_congestion: bool,
-        _lost_bytes: u64,
-    ) {
-    }
-
-    fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.mtu = new_mtu;
-    }
-
-    fn window(&self) -> u64 {
-        self.bdp().max(self.initial_window())
-    }
-
-    fn metrics(&self) -> congestion::ControllerMetrics {
-        // ControllerMetrics is #[non_exhaustive]: no struct literals outside
-        // the crate, mutate a default value instead.
-        let mut metrics = congestion::ControllerMetrics::default();
-        metrics.congestion_window = self.window();
-        metrics.pacing_rate = Some(self.rate.saturating_mul(8));
-        metrics.pacer_rate = Some(self.rate);
-        metrics
-    }
-
-    fn clone_box(&self) -> Box<dyn congestion::Controller> {
-        Box::new(Brutal {
-            rate: self.rate,
-            rtt: self.rtt,
-            mtu: self.mtu,
-        })
-    }
-
-    fn initial_window(&self) -> u64 {
-        10 * u64::from(self.mtu)
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-        self
-    }
-}
-
 const QUIC_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Connection-wide QUIC delivery progress. Quinn statistics are sampled at
 /// most once per second, shared by packet sends, completions and the
@@ -299,7 +200,7 @@ struct QuicMetricTracker {
 #[derive(Clone, Default)]
 pub struct QuicClientOptions {
     /// Congestion controller; `None` = cubic. Use [`congestion_factory`] for
-    /// named algorithms or [`BrutalConfig`] for hysteria2's fixed-rate sender.
+    /// named algorithms or [`BrutalConfig`] for a loss-compensated sender.
     pub congestion: Option<Arc<dyn congestion::ControllerFactory + Send + Sync>>,
     /// QUIC keep-alive interval.
     pub keep_alive: Option<Duration>,
@@ -513,11 +414,9 @@ pub struct QuicClient<C> {
     state: Arc<Mutex<State<C>>>,
     task_scope: crate::runtime::TaskScope,
 }
-#[cfg(test)]
-pub(crate) mod testutil;
 
 #[cfg(test)]
-mod brutal_tests;
+pub(crate) mod testutil;
 
 #[cfg(test)]
 mod client_tests;

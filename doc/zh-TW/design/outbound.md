@@ -764,7 +764,7 @@ TUIC、Juicity 和 Hysteria2 使用 quinn 0.11。`src/quic.rs` 負責 transport 
 帶 mark endpoint、連線 single-flight、rotation、stream wrapper 和共享分片支援。
 協定 handler 把節點設定轉換成 `QuicClientOptions`，共享層不讀取協定特有欄位。
 
-非同步的 `client_config(node, alpn, QuicClientOptions)` 可以發現 ECH，並用 BoringSSL crypto backend 建置 quinn ClientConfig。選項包括 `congestion_factory`、keep-alive、stream 和 conn 接收視窗，以及 MTU discovery；`congestion_factory` 可取 cubic/new_reno/bbr，hy2 定速時用 `BrutalConfig`。client `Endpoint` 使用帶 `SO_MARK` 的 UDP socket。本模組還提供 `QuicBiStream`，以及 `#[cfg(test)] testutil` 中基於 rustls 的行程內互通伺服器。
+非同步的 `client_config(node, alpn, QuicClientOptions)` 可以發現 ECH，並用 BoringSSL crypto backend 建置 quinn ClientConfig。選項包括 `congestion_factory`、keep-alive、stream 和 conn 接收視窗，以及 MTU discovery；`congestion_factory` 可選 cubic/new_reno/bbr，或由通訊協定指定。client `Endpoint` 使用帶 `SO_MARK` 的 UDP socket。本模組還提供 `QuicBiStream`，以及 `#[cfg(test)] testutil` 中基於 rustls 的行程內互通伺服器。
 
 ### BoringSSL crypto backend
 
@@ -823,7 +823,7 @@ replacement，現有流可以在舊 clone 上完成。移除最後一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 認證；每個流一條 TCP bi stream | QUIC datagram、分片，以及沒有 datagram 時的 uni-stream fallback | 10 秒 heartbeat；預設 8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB，可由節點覆蓋 |
 | Juicity（`src/proxy/juicity.rs`，已驗證與 juicity-rs 伺服器互通） | ALPN `h3`；TLS-exporter 認證；bi-stream header `[network][trojanc metadata]` | 每個用戶端來源一條 bi stream；開啟時寫一次 `[network=3][metadata]`，之後雙向均為 `[metadata][u16 length][payload]` record，每條各自標明目的地或來源 | 上游 juicity/juicity-rs 預設 BBR；8 MiB stream 與 8 MiB connection 接收視窗，後者自動調整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 正值 `hy2_up_mbps` 選擇 `quic::BrutalConfig`（視窗 = max(速率×RTT, 10×MTU)，忽略丟包），否則 BBR；`hy2_down_mbps` 按 bytes/s 寫入 `Hysteria-CC-RX`；同樣預設 8/8 MiB 接收視窗，connection 視窗同樣自動調整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功狀態 `233` | Native Hysteria2 QUIC datagram 與分片 | 驗證階段用 BBR；僅在本機上傳速率為正且伺服器未傳回 `auto` 時啟用 Brutal。採用雙方非零速率中較小者為基準；Brutal 最多提高速率 25% 以補償封包遺失，視窗為 `max(2 × 傳送速率 × RTT, 10 × MTU)`；`hy2_down_mbps` 按 bytes/s 寫入 `Hysteria-CC-RX`；同樣預設 8/8 MiB 接收視窗，connection 視窗同樣自動調整 |
 
 Go 版 `juicity-server` v0.4.3 有一個實作層面的 UDP relay 限制。它申請 1,500 位元組
 buffer，池會把它擴成 2,048 位元組，於是伺服器會截斷更大的分幀封包。互通實測中，

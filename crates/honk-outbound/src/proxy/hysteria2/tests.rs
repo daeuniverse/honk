@@ -16,7 +16,7 @@ mod chain_failure;
 
 const TEST_PASSWORD: &str = "hy2-test-password";
 
-fn test_node(port: u16, password: &str) -> Node {
+pub(super) fn test_node(port: u16, password: &str) -> Node {
     Node {
         name: "hy2-test".to_string(),
         host: "127.0.0.1".to_string(),
@@ -255,7 +255,15 @@ async fn handle_server_stream(
     };
     match frame_type {
         H3_FRAME_HEADERS => {
-            handle_auth_request(&mut send, &mut recv, authenticated, password, udp_enabled).await
+            handle_auth_request(
+                &mut send,
+                &mut recv,
+                authenticated,
+                password,
+                udp_enabled,
+                Some("0"),
+            )
+            .await
         }
         FRAME_TYPE_TCP_REQUEST if authenticated.load(Ordering::Relaxed) => {
             handle_tcp_request(&mut send, &mut recv, response_delay, response_status).await
@@ -264,12 +272,13 @@ async fn handle_server_stream(
     }
 }
 
-async fn handle_auth_request(
+pub(super) async fn handle_auth_request(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     server_udp_enabled: bool,
+    server_rx: Option<&str>,
 ) {
     let Ok(len) = read_varint_stream(recv).await else {
         return;
@@ -304,13 +313,14 @@ async fn handle_auth_request(
     }
     let padding = random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX);
     let status_str = status.to_string();
-    let section = qpack_test_encode(&[
+    let mut fields = vec![
         (":status", status_str.as_str()),
         (HEADER_UDP, if udp_enabled { "true" } else { "false" }),
-        (HEADER_CC_RX, "0"),
         (HEADER_PADDING, padding.as_str()),
         ("content-length", "0"),
-    ]);
+    ];
+    fields.extend(server_rx.map(|rate| (HEADER_CC_RX, rate)));
+    let section = qpack_test_encode(&fields);
     if send.write_all(&h3_headers_frame(&section)).await.is_err() {
         return;
     }

@@ -30,10 +30,9 @@
 //!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`) that also applies
 //!   per-batch port hopping and Linux GSO `sendmsg`/`recvmmsg` batching with
 //!   automatic single-packet fallback.
-//! - **Congestion control**: without bandwidth hints the connection runs BBR
-//!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
-//!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in
-//!   `Hysteria-CC-RX` so the server can pace its sender.
+//! - **Congestion control**: use BBR through authentication. A positive
+//!   `hy2_up_mbps` enables Brutal subject to the server's `Hysteria-CC-RX`
+//!   response. `hy2_down_mbps` is advertised in bytes/s in the request.
 //!
 //! ## HTTP/3 layer
 //!
@@ -78,6 +77,7 @@ const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Close the shared QUIC connection after this long without open streams.
 const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+mod congestion;
 mod h3;
 mod salamander;
 #[cfg(test)]
@@ -446,6 +446,7 @@ struct Hy2Client {
     password: String,
     /// Receive bandwidth advertised in the auth exchange, bytes/s (0 = unset).
     rx_bytes_per_second: u64,
+    tx_bytes_per_second: u64,
 }
 
 #[async_trait]
@@ -473,10 +474,16 @@ impl Hy2Client {
         connect_timeout: Duration,
     ) -> anyhow::Result<(quinn::Connection, Arc<Hy2ConnState>)> {
         let password = &self.password;
-        let rx_bytes_per_second = self.rx_bytes_per_second;
         self.quic
             .connection_with_metrics(connect_timeout, move |conn| async move {
-                authenticate(&conn, password, rx_bytes_per_second, connect_timeout).await
+                authenticate(
+                    &conn,
+                    password,
+                    self.rx_bytes_per_second,
+                    self.tx_bytes_per_second,
+                    connect_timeout,
+                )
+                .await
             })
             .await
     }
@@ -489,6 +496,7 @@ async fn authenticate(
     conn: &quinn::Connection,
     password: &str,
     rx_bytes_per_second: u64,
+    tx_bytes_per_second: u64,
     timeout: Duration,
 ) -> anyhow::Result<Hy2ConnState> {
     tokio::time::timeout(timeout, async {
@@ -541,6 +549,7 @@ async fn authenticate(
         if status != STATUS_AUTH_OK {
             anyhow::bail!("Hysteria2: authentication failed, status code: {status}");
         }
+        congestion::apply_server_rx(conn, tx_bytes_per_second, header(HEADER_CC_RX))?;
         let udp_enabled = header(HEADER_UDP) == Some("true");
         // Dropping the receive half issues STOP_SENDING for the unread
         // response body — what quic-go's http3 client does on
@@ -591,6 +600,7 @@ impl Hysteria2Handler {
         }
         // Hysteria-CC-RX is bytes/s; configuration uses decimal Mbit/s.
         let rx_bytes_per_second = u64::from(hy2.down_mbps.unwrap_or(0)) * 125_000;
+        let tx_bytes_per_second = u64::from(hy2.up_mbps.unwrap_or(0)) * 125_000;
         // Port hopping (`mport`/`mhop`): destination port rotates among the
         // list every interval (default 30s, official client parity).
         let hop = hy2
@@ -606,19 +616,18 @@ impl Hysteria2Handler {
             })
             .transpose()?;
         let server_name = node.tls_server_name().into_owned();
-        // A positive upload hint selects the fixed-rate sender; no hint uses BBR.
-        let factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match hy2.up_mbps
-        {
-            Some(mbps) if mbps > 0 => Arc::new(crate::quic::BrutalConfig::from_bps(
-                u64::from(mbps) * 1_000_000,
-            )),
-            _ => crate::quic::congestion_factory(Some("bbr")),
-        };
+        let adaptive = crate::quic::congestion_factory(Some("bbr"));
+        let congestion: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
+            if tx_bytes_per_second != 0 {
+                Arc::new(congestion::NegotiatedFactory::new(adaptive))
+            } else {
+                adaptive
+            };
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
-                congestion: Some(factory),
+                congestion: Some(congestion),
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
                 // Download throughput is capped by our advertised receive
                 // windows (window/RTT): quinn's 1.25 MiB stream default
@@ -647,6 +656,7 @@ impl Hysteria2Handler {
             quic,
             password: password.to_string(),
             rx_bytes_per_second,
+            tx_bytes_per_second,
         }))
     }
 
