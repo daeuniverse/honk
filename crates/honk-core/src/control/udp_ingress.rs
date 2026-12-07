@@ -639,7 +639,7 @@ impl UdpLoopState {
                             &data,
                             (src_addr, original_dst),
                             validated,
-                            super::dns_control::DnsUdpReply::Kernel,
+                            send_udp_reply_from_orig_dst,
                             audit,
                         )
                         .await;
@@ -694,7 +694,7 @@ impl UdpLoopState {
                         .await;
                     crate::observe::flows::dns::reply_delivery(
                         &result,
-                        |length| *length == response.len(),
+                        response.len(),
                         "client_send_failed",
                     );
                 };

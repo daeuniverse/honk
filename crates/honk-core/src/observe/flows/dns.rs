@@ -312,15 +312,14 @@ pub(crate) fn delivery(status: &'static str, error: Option<&'static str>) {
     });
 }
 
-/// Records how a reply guarded by runtime retirement left: delivered when the
-/// send finished and `complete` accepts what it reports, else `failure`.
-pub(crate) fn reply_delivery<T, E, C>(
+/// A reply is delivered only if the transport completed the entire write.
+pub(crate) fn reply_delivery<T: PartialEq, E, C>(
     result: &Result<Result<T, E>, C>,
-    complete: impl FnOnce(&T) -> bool,
+    expected: T,
     failure: &'static str,
 ) {
     let (status, error) = match result {
-        Ok(Ok(sent)) if complete(sent) => ("delivered", None),
+        Ok(Ok(sent)) if *sent == expected => ("delivered", None),
         Ok(_) => ("delivery_failed", Some(failure)),
         Err(_) => ("cancelled", Some("runtime_retired")),
     };
@@ -413,12 +412,10 @@ impl RuleCapture {
             recording_rule: false,
         }
     }
+}
 
-    pub(crate) fn begin_rule(
-        &mut self,
-        index: Option<usize>,
-        conditions: &[honk_config::dns::DnsCond],
-    ) {
+impl crate::routing::eval::TraceSink<honk_config::dns::DnsCond> for RuleCapture {
+    fn begin_rule(&mut self, index: Option<usize>, conditions: &[honk_config::dns::DnsCond]) {
         self.recording_rule = self.remaining != 0;
         if self.remaining == 0 {
             self.overflow = true;
@@ -477,7 +474,7 @@ impl RuleCapture {
         });
     }
 
-    pub(crate) fn condition(&mut self, index: usize, matched: bool) {
+    fn condition(&mut self, _rule: usize, index: usize, matched: Option<bool>) {
         if !self.recording_rule {
             return;
         }
@@ -486,19 +483,29 @@ impl RuleCapture {
             .last_mut()
             .and_then(|rule| rule.conditions.get_mut(index))
         {
-            condition.result = if matched { "matched" } else { "not_matched" };
+            condition.result = if matched == Some(true) {
+                "matched"
+            } else {
+                "not_matched"
+            };
         }
     }
 
-    pub(crate) fn rule_result(&mut self, matched: bool) {
+    fn rule_result(&mut self, _index: usize, matched: Option<bool>) {
         if !self.recording_rule {
             return;
         }
         if let Some(rule) = self.rules.last_mut() {
-            rule.result = if matched { "matched" } else { "not_matched" };
+            rule.result = if matched == Some(true) {
+                "matched"
+            } else {
+                "not_matched"
+            };
         }
     }
+}
 
+impl RuleCapture {
     pub(crate) fn finish(self, action: &'static str, outbound: Option<&str>) {
         let context = self.observer.context();
         if self.overflow {

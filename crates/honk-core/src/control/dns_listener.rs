@@ -3,7 +3,7 @@
 //! Required bypass marks follow the packet backend's listener setup.
 
 use super::ConnectionGuard;
-use crate::control::dns_control::DnsController;
+use crate::control::dns_control::{DnsController, DnsDatagramSession};
 use crate::control::drain::DrainTracker;
 use crate::dns::projection::QueryScope;
 use crate::dns::query::{DnsRequestMeta, validate_exact_dns_query};
@@ -562,45 +562,19 @@ async fn run_udp_supervisor(
                     // All bounded admission is owned before the datagram copy and
                     // child allocation. Register the drain guard before spawn so a
                     // simultaneous shutdown cannot observe an untracked query.
-                    let ingress = validated.ingress();
                     let query = query.to_vec();
                     let guard = ConnectionGuard::new(Arc::clone(&drain));
                     let child_socket = Arc::clone(&socket);
                     let child_controller = Arc::clone(&controller);
                     let child = Box::pin(async move {
                         let _guard = guard;
-                        let metadata = DnsRequestMeta::new(Some(client_addr.ip()), None);
-                        let telemetry = crate::observe::DnsTelemetry::new(&query, ingress, observer.is_some() || child_controller.dns_service().observer.recording());
-                        let operation = async {
-                        let response = child_controller
-                            .answer_query(&admission, &telemetry, metadata)
-                            .await;
-                        if let Some(audit) = audit { audit.finish(response.wire(), response.outcome()); }
-                        match admission
-                            .run_reply(send_bound_udp_response(
-                                child_socket.as_ref(),
-                                response.wire(),
-                                response_source,
-                                client_addr,
-                            ))
-                            .await
-                        {
-                            Ok(Err(error)) => {
-                                crate::observe::flows::dns::delivery("delivery_failed", Some("client_send_failed"));
-                                debug!(error_kind = ?error.kind(), %client_addr, "standalone UDP DNS response send failed");
-                            }
-                            Err(_) => {
-                                crate::observe::flows::dns::delivery("cancelled", Some("runtime_retired"));
-                                debug!(%client_addr, "standalone UDP DNS response cancelled with runtime retirement");
-                            }
-                            Ok(Ok(_)) => {
-                                crate::observe::flows::dns::delivery("delivered", None);
-                            }
-                        }
-                        child_controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), response.outcome(), response.wire(), started.elapsed());
+                        let session = DnsDatagramSession {
+                            data: &query, validated, client: client_addr, original_dst: None, started, audit,
                         };
-                        let operation = std::pin::pin!(operation);
-                        let operation = crate::observe::flows::dns::client_scope(&telemetry, metadata, operation);
+                        // A bound socket can still reply after losing its projection authority.
+                        let operation = session.complete(&child_controller, &admission, || false,
+                            async |wire| send_bound_udp_response(&child_socket, wire, response_source, client_addr).await,
+                        );
                         match observer {
                             Some(observer) => observer.scope(operation).await,
                             None => operation.await,
@@ -681,11 +655,7 @@ async fn observe_bound_error(
     let operation = async {
         crate::observe::flows::dns::decision("rejected", Some(reason));
         let result = operation.await;
-        crate::observe::flows::dns::reply_delivery(
-            &result,
-            |length| *length == 12,
-            "client_send_failed",
-        );
+        crate::observe::flows::dns::reply_delivery(&result, 12, "client_send_failed");
         result
     };
     let operation = std::pin::pin!(operation);

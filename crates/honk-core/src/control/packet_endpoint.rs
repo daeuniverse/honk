@@ -5,7 +5,6 @@
 
 use super::ControlPlane;
 use super::connection::{ConnectionGuard, ControlPlaneHandle};
-use super::dns_control::DnsUdpReply;
 use super::dns_listener::{BoundDnsListener, PreparedDnsBind};
 use super::netstack::{
     AuxiliaryWork, FlowIo, HostIngress, PacketDriver, PacketOwner, PacketRealm, PacketRealmPlan,
@@ -2292,7 +2291,7 @@ impl EndpointRuntime {
                                     &bytes,
                                     (source, destination),
                                     validated,
-                                    DnsUdpReply::Packet(&sender),
+                                    async |wire, client, _| sender.send_to(wire, client).await,
                                     audit,
                                 );
                                 match observer {
@@ -2343,7 +2342,7 @@ impl EndpointRuntime {
                                         } else {
                                             crate::observe::flows::dns::reply_delivery(
                                                 &delivery,
-                                                |length| *length == response.len(),
+                                                response.len(),
                                                 "client_send_failed",
                                             );
                                         }

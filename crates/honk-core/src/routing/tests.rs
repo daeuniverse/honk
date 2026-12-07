@@ -127,6 +127,13 @@ fn test_domain_suffix_route() {
     };
 
     assert_eq!(router.route(&conn), "proxy");
+    assert_eq!(
+        router.route(&ConnectionInfo {
+            domain: Some("notgoogle.com".into()),
+            ..conn
+        }),
+        "proxy"
+    );
 }
 
 #[test]
@@ -1245,7 +1252,7 @@ fn geosite_matchers_intern_on_exact_expansions() {
     let mut registry = DomainRegistry::default();
     let mut intern = |domains: Vec<GeositeDomain>| {
         registry
-            .intern(DomainMatcher::new(&[], &[], &[], &[], &domains, Vec::new()).unwrap())
+            .intern(DomainSet::new(&[], &[], &[], &[], &domains, Vec::new()).unwrap())
             .unwrap()
     };
     let base = intern(vec![Domain("Example.COM".into()), Keyword("Tube".into())]);
@@ -1281,7 +1288,7 @@ fn geosite_policy_fingerprint_covers_the_exact_expansion() {
     let sources = GeoSourceSet::load(&requirements);
     let expanded = GeoAssets::from_sources(&requirements, &sources).geosite_domains(&["cn".into()]);
     assert!(!expanded.is_empty());
-    let (exact, _) = DomainMatcher::new(&[], &[], &[], &[], &expanded, Vec::new()).unwrap();
+    let (exact, _) = DomainSet::new(&[], &[], &[], &[], &expanded, Vec::new()).unwrap();
     assert_eq!(
         router.policy_fingerprint(),
         fingerprint::policy(

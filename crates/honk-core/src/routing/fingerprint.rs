@@ -158,7 +158,7 @@ mod tests {
     use super::*;
     use crate::routing::{
         IpMatcher, PortRange,
-        domain::{DomainMatcher, GeositeDomain},
+        domain::{DomainSet, GeositeDomain},
     };
     use std::sync::Arc;
 
@@ -239,12 +239,12 @@ mod tests {
     #[test]
     fn semantic_encoder_preserves_domain_class_tags_and_registry_order() {
         let geosite = |domain| {
-            DomainMatcher::new(&[], &[], &[], &[], &[domain], Vec::new())
+            DomainSet::new(&[], &[], &[], &[], &[domain], Vec::new())
                 .unwrap()
                 .0
         };
         let (ordinary, _) =
-            DomainMatcher::new(&[], &[], &["example.com".into()], &[], &[], Vec::new()).unwrap();
+            DomainSet::new(&[], &[], &["example.com".into()], &[], &[], Vec::new()).unwrap();
         let keyword = geosite(GeositeDomain::Keyword("example.com".into()));
         assert_ne!(
             digest(&[], std::slice::from_ref(&ordinary)),

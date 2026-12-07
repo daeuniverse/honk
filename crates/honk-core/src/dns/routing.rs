@@ -9,26 +9,21 @@ mod compiler {
         DnsResponseRouting, DnsTagMatcher,
     };
 
-    use super::matcher::{CompiledCond, CompiledDomainMatcher};
-    use crate::routing::{GeoAssets, GeoRequirements, SharedMatchers, parse_ip_net_str};
+    use super::matcher::CompiledCond;
+    use crate::routing::{
+        DomainPattern, DomainSet, GeoAssets, GeoRequirements, SharedMatchers, parse_ip_net_str,
+    };
 
     #[derive(Clone)]
-    pub(super) struct CompiledRequestRule {
+    pub(super) struct CompiledRule<A> {
         pub(super) conditions: Vec<CompiledCond>,
-        pub(super) action: DnsRequestAction,
-        pub(super) source_conditions: Vec<honk_config::dns::DnsCond>,
-    }
-
-    #[derive(Clone)]
-    pub(super) struct CompiledResponseRule {
-        pub(super) conditions: Vec<CompiledCond>,
-        pub(super) action: DnsResponseAction,
+        pub(super) action: A,
         pub(super) source_conditions: Vec<honk_config::dns::DnsCond>,
     }
 
     pub(super) struct CompiledRouting {
-        pub(super) request_rules: Vec<CompiledRequestRule>,
-        pub(super) response_rules: Vec<CompiledResponseRule>,
+        pub(super) request_rules: Vec<CompiledRule<DnsRequestAction>>,
+        pub(super) response_rules: Vec<CompiledRule<DnsResponseAction>>,
     }
 
     pub(super) fn requirements(
@@ -57,7 +52,7 @@ mod compiler {
             .rules
             .iter()
             .map(|rule| {
-                Ok(CompiledRequestRule {
+                Ok(CompiledRule {
                     conditions: compile_conditions(&rule.conditions, assets, shared, true)?,
                     action: rule.action.clone(),
                     source_conditions: rule.conditions.clone(),
@@ -68,7 +63,7 @@ mod compiler {
             .rules
             .iter()
             .map(|rule| {
-                Ok(CompiledResponseRule {
+                Ok(CompiledRule {
                     conditions: compile_conditions(&rule.conditions, assets, shared, false)?,
                     action: rule.action.clone(),
                     source_conditions: rule.conditions.clone(),
@@ -115,10 +110,12 @@ mod compiler {
             .map(|condition| match condition {
                 DnsCond::Qname { not, matchers } => Ok(CompiledCond::Qname {
                     not: *not,
-                    matchers: matchers
-                        .iter()
-                        .map(|matcher| compile_domain_matcher(matcher, assets, shared))
-                        .collect::<anyhow::Result<_>>()?,
+                    set: DomainSet(
+                        matchers
+                            .iter()
+                            .map(|matcher| compile_domain_matcher(matcher, assets, shared))
+                            .collect::<anyhow::Result<_>>()?,
+                    ),
                 }),
                 DnsCond::Qtype { not, types } => Ok(CompiledCond::Qtype {
                     not: *not,
@@ -138,7 +135,10 @@ mod compiler {
                                 .ok_or_else(|| anyhow::anyhow!("invalid DNS source IP or CIDR"))
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
-                    Ok(CompiledCond::Sip { not: *not, nets })
+                    Ok(CompiledCond::Sip {
+                        not: *not,
+                        trie: shared.trie(nets),
+                    })
                 }
                 DnsCond::Subtag { not, tags } => {
                     if !allow_sip {
@@ -175,21 +175,19 @@ mod compiler {
         matcher: &DnsDomainMatcher,
         assets: &GeoAssets,
         shared: &mut SharedMatchers,
-    ) -> anyhow::Result<CompiledDomainMatcher> {
+    ) -> anyhow::Result<DomainPattern> {
         Ok(match matcher {
-            DnsDomainMatcher::Full(value) => CompiledDomainMatcher::Full(value.to_lowercase()),
+            DnsDomainMatcher::Full(value) => DomainPattern::Literal(value.to_lowercase()),
             DnsDomainMatcher::Suffix(value) => {
-                CompiledDomainMatcher::Suffix(value.trim_start_matches('.').to_lowercase())
+                DomainPattern::LabelSuffix(value.trim_start_matches('.').to_lowercase())
             }
-            DnsDomainMatcher::Keyword(value) => CompiledDomainMatcher::Keyword(value.clone()),
+            DnsDomainMatcher::Keyword(value) => DomainPattern::Keyword(value.clone()),
             DnsDomainMatcher::Regex(pattern) => {
-                CompiledDomainMatcher::Regex(regex::Regex::new(pattern).map_err(|error| {
+                DomainPattern::Regex(regex::Regex::new(pattern).map_err(|error| {
                     anyhow::anyhow!("Invalid DNS regex '{}': {}", pattern, error)
                 })?)
             }
-            DnsDomainMatcher::Geosite(code) => {
-                CompiledDomainMatcher::Geosite(shared.geosite(code, assets))
-            }
+            DnsDomainMatcher::Geosite(code) => DomainPattern::Geosite(shared.geosite(code, assets)),
         })
     }
 
@@ -229,63 +227,16 @@ mod matcher {
     use std::net::IpAddr;
     use std::sync::Arc;
 
-    use crate::routing::{BinaryLpmTrie, GeositeMatcher};
-
-    #[derive(Clone)]
-    pub(super) enum CompiledDomainMatcher {
-        Full(String),
-        Suffix(String),
-        Keyword(String),
-        Regex(regex::Regex),
-        Geosite(Arc<GeositeMatcher>),
-    }
-
-    impl CompiledDomainMatcher {
-        fn matches(&self, domain: &str) -> bool {
-            match self {
-                Self::Full(pattern) => domain == pattern,
-                Self::Suffix(suffix) => {
-                    domain == suffix
-                        || domain
-                            .as_bytes()
-                            .get(domain.len().saturating_sub(suffix.len() + 1))
-                            .copied()
-                            == Some(b'.')
-                            && domain.ends_with(suffix)
-                }
-                Self::Keyword(keyword) => domain.contains(keyword),
-                Self::Regex(regex) => regex.is_match(domain),
-                Self::Geosite(matcher) => matcher.matches(domain),
-            }
-        }
-    }
+    use crate::routing::{BinaryLpmTrie, DomainSet};
 
     #[derive(Clone)]
     pub(super) enum CompiledCond {
-        Qname {
-            not: bool,
-            matchers: Vec<CompiledDomainMatcher>,
-        },
-        Qtype {
-            not: bool,
-            types: Vec<u16>,
-        },
-        Sip {
-            not: bool,
-            nets: Vec<ipnet::IpNet>,
-        },
-        Upstream {
-            not: bool,
-            names: Vec<String>,
-        },
-        Subtag {
-            not: bool,
-            pattern: regex::Regex,
-        },
-        Ip {
-            not: bool,
-            trie: Arc<BinaryLpmTrie>,
-        },
+        Qname { not: bool, set: DomainSet },
+        Qtype { not: bool, types: Vec<u16> },
+        Sip { not: bool, trie: Arc<BinaryLpmTrie> },
+        Upstream { not: bool, names: Vec<String> },
+        Subtag { not: bool, pattern: regex::Regex },
+        Ip { not: bool, trie: Arc<BinaryLpmTrie> },
     }
 
     pub(super) struct Evaluation<'a> {
@@ -295,11 +246,6 @@ mod matcher {
         subscriptions: Option<&'a [String]>,
         answer_ips: &'a [IpAddr],
         from_upstream: &'a str,
-    }
-
-    pub(super) struct ResponseContext<'a> {
-        pub(super) answer_ips: &'a [IpAddr],
-        pub(super) from_upstream: &'a str,
     }
 
     impl<'a> Evaluation<'a> {
@@ -327,59 +273,42 @@ mod matcher {
             }
         }
 
-        pub(super) fn response(domain: &'a str, qtype: u16, context: ResponseContext<'a>) -> Self {
+        pub(super) fn response(
+            domain: &'a str,
+            qtype: u16,
+            answer_ips: &'a [IpAddr],
+            from_upstream: &'a str,
+        ) -> Self {
             Self {
                 domain,
                 qtype,
                 source_ip: None,
                 subscriptions: None,
-                answer_ips: context.answer_ips,
-                from_upstream: context.from_upstream,
+                answer_ips,
+                from_upstream,
             }
         }
     }
 
-    pub(super) fn eval_conditions(conditions: &[CompiledCond], value: &Evaluation<'_>) -> bool {
-        eval_conditions_observed(conditions, value, |_, _| {})
-    }
-
-    pub(super) fn eval_conditions_observed(
-        conditions: &[CompiledCond],
-        value: &Evaluation<'_>,
-        mut observe: impl FnMut(usize, bool),
-    ) -> bool {
-        conditions.iter().enumerate().all(|(index, condition)| {
-            let (matched, negated) = match condition {
-                CompiledCond::Qname { not, matchers } => (
-                    matchers.iter().any(|matcher| matcher.matches(value.domain)),
-                    *not,
-                ),
-                CompiledCond::Qtype { not, types } => (types.contains(&value.qtype), *not),
-                CompiledCond::Sip { not, nets } => {
-                    let Some(source_ip) = value.source_ip else {
-                        observe(index, false);
-                        return false;
-                    };
-                    (nets.iter().any(|net| net.contains(&source_ip)), *not)
+    impl CompiledCond {
+        pub(super) fn matches(&self, value: &Evaluation<'_>) -> bool {
+            match self {
+                Self::Qname { not, set } => set.matches(value.domain) != *not,
+                Self::Qtype { not, types } => types.contains(&value.qtype) != *not,
+                Self::Sip { not, trie } => {
+                    value.source_ip.is_some_and(|ip| trie.matches(&ip) != *not)
                 }
-                CompiledCond::Subtag { not, pattern } => {
-                    let Some(subscriptions) = value.subscriptions else {
-                        observe(index, false);
-                        return false;
-                    };
-                    (subscriptions.iter().any(|tag| pattern.is_match(tag)), *not)
+                Self::Subtag { not, pattern } => value
+                    .subscriptions
+                    .is_some_and(|tags| tags.iter().any(|tag| pattern.is_match(tag)) != *not),
+                Self::Upstream { not, names } => {
+                    names.iter().any(|name| name == value.from_upstream) != *not
                 }
-                CompiledCond::Upstream { not, names } => {
-                    (names.iter().any(|name| name == value.from_upstream), *not)
+                Self::Ip { not, trie } => {
+                    value.answer_ips.iter().any(|ip| trie.matches(ip)) != *not
                 }
-                CompiledCond::Ip { not, trie } => {
-                    (value.answer_ips.iter().any(|ip| trie.matches(ip)), *not)
-                }
-            };
-            let result = matched != negated;
-            observe(index, result);
-            result
-        })
+            }
+        }
     }
 }
 
@@ -394,9 +323,12 @@ use honk_config::dns::{
 };
 use tracing::debug;
 
-use self::compiler::{CompiledRequestRule, CompiledResponseRule, compile, requirements};
+use self::compiler::{CompiledRule, compile, requirements};
 use self::config::{request_upstream, response_upstream};
-use self::matcher::{Evaluation, ResponseContext, eval_conditions};
+use self::matcher::Evaluation;
+use crate::dns::outcome::RouteSource;
+use crate::observe::flows::dns::RuleCapture;
+use crate::routing::eval::{NoopTraceSink, TraceSink, eval_table};
 use crate::routing::{GeoAssets, GeoRequirements, GeoSourceSet, SharedMatchers};
 
 /// Output of request routing.
@@ -418,13 +350,54 @@ pub enum DnsResponseDecision {
 /// DNS router that selects upstreams based on domain, qtype, logical client source, and response metadata.
 #[derive(Clone)]
 pub struct DnsRouter {
-    request_rules: Vec<CompiledRequestRule>,
+    request_rules: Vec<CompiledRule<DnsRequestAction>>,
     request_fallback: DnsRequestAction,
-    response_rules: Vec<CompiledResponseRule>,
+    response_rules: Vec<CompiledRule<DnsResponseAction>>,
     response_fallback: DnsResponseAction,
     fixed_domain_ttl: HashMap<String, u32>,
     rule_count: usize,
     geo: crate::routing::geo::GeoSnapshot,
+}
+
+fn eval_dns_table<'a, A>(
+    rules: &'a [CompiledRule<A>],
+    fallback: &'a A,
+    value: &Evaluation<'_>,
+    sink: &mut impl TraceSink<honk_config::dns::DnsCond>,
+) -> (&'a A, RouteSource) {
+    let Ok(hit) = eval_table(
+        rules,
+        sink,
+        |index, rule, sink| {
+            sink.begin_rule(Some(index), &rule.source_conditions);
+            let matched = rule.conditions.iter().enumerate().all(|(i, cond)| {
+                let matched = cond.matches(value);
+                sink.condition(index, i, Some(matched));
+                matched
+            });
+            Ok::<_, std::convert::Infallible>(Some(matched))
+        },
+        |_| {},
+    );
+    hit.map_or((fallback, RouteSource::Default), |rule| {
+        (&rule.action, RouteSource::Routing)
+    })
+}
+
+fn select_action<'a, A>(
+    rules: &'a [CompiledRule<A>],
+    fallback: &'a A,
+    value: Evaluation<'_>,
+    capture: Option<RuleCapture>,
+    evidence: impl FnOnce(&A) -> (&'static str, Option<&str>),
+) -> (&'a A, RouteSource) {
+    let Some(mut capture) = capture else {
+        return eval_dns_table(rules, fallback, &value, &mut NoopTraceSink);
+    };
+    let (action, source) = eval_dns_table(rules, fallback, &value, &mut capture);
+    let (kind, upstream) = evidence(action);
+    capture.finish(kind, upstream);
+    (action, source)
 }
 
 impl DnsRouter {
@@ -533,49 +506,21 @@ impl DnsRouter {
         domain: &str,
         qtype: u16,
         source_ip: Option<IpAddr>,
-    ) -> (DnsRequestDecision, crate::dns::outcome::RouteSource) {
-        let evaluation = Evaluation::request(domain, qtype, source_ip);
-        let mut capture =
-            crate::observe::flows::dns::RuleCapture::request(domain, qtype, source_ip);
-        for (_index, rule) in self.request_rules.iter().enumerate() {
-            if let Some(capture) = &mut capture {
-                capture.begin_rule(Some(_index), &rule.source_conditions);
-            }
-            let matched = matcher::eval_conditions_observed(
-                &rule.conditions,
-                &evaluation,
-                |index, matched| {
-                    if let Some(capture) = &mut capture {
-                        capture.condition(index, matched);
-                    }
-                },
-            );
-            if let Some(capture) = &mut capture {
-                capture.rule_result(matched);
-            }
-            if matched {
-                if let Some(capture) = capture {
-                    let (action, upstream) = request_evidence(&rule.action);
-                    capture.finish(action, upstream);
-                }
-                debug!(qtype, action = ?rule.action, "DNS request route selected");
-                return (
-                    map_request_action(&rule.action),
-                    crate::dns::outcome::RouteSource::Routing,
-                );
-            }
-        }
-        if let Some(mut capture) = capture {
-            capture.begin_rule(None, &[]);
-            capture.rule_result(true);
-            let (action, upstream) = request_evidence(&self.request_fallback);
-            capture.finish(action, upstream);
-        }
-        debug!(qtype, action = ?self.request_fallback, fallback = true, "DNS request route selected");
-        (
-            map_request_action(&self.request_fallback),
-            crate::dns::outcome::RouteSource::Default,
-        )
+    ) -> (DnsRequestDecision, RouteSource) {
+        let (action, source) = select_action(
+            &self.request_rules,
+            &self.request_fallback,
+            Evaluation::request(domain, qtype, source_ip),
+            RuleCapture::request(domain, qtype, source_ip),
+            request_evidence,
+        );
+        debug!(
+            qtype,
+            ?action,
+            fallback = (source == RouteSource::Default),
+            "DNS request route selected"
+        );
+        (map_request_action(action), source)
     }
 
     pub fn select_request(&self, domain: &str, qtype: u16) -> DnsRequestDecision {
@@ -591,53 +536,21 @@ impl DnsRouter {
         answer_ips: &[IpAddr],
         from_upstream: &str,
     ) -> DnsResponseDecision {
-        let evaluation = Evaluation::response(
-            domain,
-            qtype,
-            ResponseContext {
-                answer_ips,
-                from_upstream,
-            },
+        let (action, source) = select_action(
+            &self.response_rules,
+            &self.response_fallback,
+            Evaluation::response(domain, qtype, answer_ips, from_upstream),
+            RuleCapture::response(domain, qtype, answer_ips, from_upstream),
+            response_evidence,
         );
-        let mut capture = crate::observe::flows::dns::RuleCapture::response(
-            domain,
+        debug!(
             qtype,
-            answer_ips,
-            from_upstream,
+            upstream = from_upstream,
+            ?action,
+            fallback = (source == RouteSource::Default),
+            "DNS response route selected"
         );
-        for (_index, rule) in self.response_rules.iter().enumerate() {
-            if let Some(capture) = &mut capture {
-                capture.begin_rule(Some(_index), &rule.source_conditions);
-            }
-            let matched = matcher::eval_conditions_observed(
-                &rule.conditions,
-                &evaluation,
-                |index, matched| {
-                    if let Some(capture) = &mut capture {
-                        capture.condition(index, matched);
-                    }
-                },
-            );
-            if let Some(capture) = &mut capture {
-                capture.rule_result(matched);
-            }
-            if matched {
-                if let Some(capture) = capture {
-                    let (action, upstream) = response_evidence(&rule.action);
-                    capture.finish(action, upstream);
-                }
-                debug!(qtype, upstream = from_upstream, action = ?rule.action, "DNS response route selected");
-                return map_response_action(&rule.action);
-            }
-        }
-        if let Some(mut capture) = capture {
-            capture.begin_rule(None, &[]);
-            capture.rule_result(true);
-            let (action, upstream) = response_evidence(&self.response_fallback);
-            capture.finish(action, upstream);
-        }
-        debug!(qtype, action = ?self.response_fallback, fallback = true, "DNS response route selected");
-        map_response_action(&self.response_fallback)
+        map_response_action(action)
     }
 
     pub fn select_response(
@@ -684,6 +597,7 @@ impl DnsRouter {
     pub(crate) fn geo(&self) -> &crate::routing::geo::GeoSnapshot {
         &self.geo
     }
+
     #[cfg(test)]
     pub(crate) fn geosite_matchers(&self) -> Vec<&std::sync::Arc<crate::routing::GeositeMatcher>> {
         self.request_rules
@@ -691,14 +605,10 @@ impl DnsRouter {
             .flat_map(|rule| &rule.conditions)
             .chain(self.response_rules.iter().flat_map(|rule| &rule.conditions))
             .filter_map(|condition| match condition {
-                matcher::CompiledCond::Qname { matchers, .. } => Some(matchers),
+                matcher::CompiledCond::Qname { set, .. } => Some(set),
                 _ => None,
             })
-            .flatten()
-            .filter_map(|matcher| match matcher {
-                matcher::CompiledDomainMatcher::Geosite(matcher) => Some(matcher),
-                _ => None,
-            })
+            .flat_map(crate::routing::DomainSet::geosites)
             .collect()
     }
 
@@ -716,12 +626,13 @@ impl DnsRouter {
 
     pub(crate) fn select_upstream_normalized(&self, domain: &str) -> &str {
         let evaluation = Evaluation::request(domain, 1, None);
-        for rule in &self.request_rules {
-            if eval_conditions(&rule.conditions, &evaluation) {
-                return request_action_name(&rule.action, false);
-            }
-        }
-        request_action_name(&self.request_fallback, true)
+        let (action, source) = eval_dns_table(
+            &self.request_rules,
+            &self.request_fallback,
+            &evaluation,
+            &mut NoopTraceSink,
+        );
+        request_action_name(action, source == RouteSource::Default)
     }
 
     pub fn select_upstream(&self, domain: &str) -> &str {
@@ -752,7 +663,11 @@ impl DnsRouter {
                     .iter()
                     .any(|condition| matches!(condition, matcher::CompiledCond::Subtag { .. }))
             })
-            .find(|rule| eval_conditions(&rule.conditions, &evaluation))
+            .find(|rule| {
+                rule.conditions
+                    .iter()
+                    .all(|condition| condition.matches(&evaluation))
+            })
             .and_then(|rule| request_upstream(&rule.action))
     }
 }

@@ -3440,7 +3440,7 @@ async fn udp_dns_with_ready_endpoint_uses_controller_not_queue() {
                 &data,
                 (client, dst),
                 validated,
-                super::dns_control::DnsUdpReply::Kernel,
+                super::send_udp_reply_from_orig_dst,
                 None,
             )
             .await;
@@ -3519,7 +3519,7 @@ async fn udp_dns_with_initializing_endpoint_uses_controller_not_queue() {
                 &data,
                 (client, dst),
                 validated,
-                super::dns_control::DnsUdpReply::Kernel,
+                super::send_udp_reply_from_orig_dst,
                 None,
             )
             .await;

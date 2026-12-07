@@ -21,7 +21,7 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, TryAcquireError};
 use tracing::warn;
 
 mod transport;
-pub(in crate::control) use transport::{DnsUdpReply, PacketDnsScopeRetired};
+pub(in crate::control) use transport::{DnsDatagramSession, PacketDnsScopeRetired};
 
 #[cfg(test)]
 mod tests;

@@ -47,6 +47,26 @@ fn qname_matchers_preserve_semantics() {
             "google.com",
         ),
         (
+            DnsDomainMatcher::Suffix(".Example.COM".into()),
+            "EXAMPLE.com",
+            "notexample.com",
+        ),
+        (
+            DnsDomainMatcher::Full("*.test".into()),
+            "*.TEST",
+            "www.test",
+        ),
+        (
+            DnsDomainMatcher::Keyword("trail.".into()),
+            "trail.test",
+            "trail",
+        ),
+        (
+            DnsDomainMatcher::Regex("^trail\\.".into()),
+            "trail.test",
+            "trail",
+        ),
+        (
             DnsDomainMatcher::Full("example.com".into()),
             "example.com",
             "sub.example.com",
@@ -301,6 +321,28 @@ fn sip_matches_hosts_and_mixed_family_cidrs() {
         router.select_request_normalized("example.test", 1, Some("192.168.50.2".parse().unwrap())),
         DnsRequestDecision::Upstream("default".into())
     );
+}
+
+#[test]
+fn sip_default_prefix_matches_its_address_family_only() {
+    for (net, v4) in [("0.0.0.0/0", true), ("::/0", false)] {
+        let router = router_from_request(request(vec![rule(
+            DnsCond::Sip {
+                not: false,
+                cidrs: vec![net.into()],
+            },
+            DnsRequestAction::Reject,
+        )]));
+        for ip in [
+            IpAddr::from([198, 51, 100, 1]),
+            "2001:db8::1".parse().unwrap(),
+        ] {
+            assert_eq!(
+                router.select_request_normalized("test", 1, Some(ip)) == DnsRequestDecision::Reject,
+                ip.is_ipv4() == v4
+            );
+        }
+    }
 }
 
 #[test]

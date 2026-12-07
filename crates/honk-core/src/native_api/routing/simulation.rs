@@ -1,8 +1,5 @@
 use crate::routing::PredicateInput;
-use crate::routing::{
-    Router,
-    native::{EvaluatedRule, MatchResult},
-};
+use crate::routing::{Router, native::EvaluatedRule};
 use std::time::Instant;
 
 pub(crate) struct Evaluation<'a> {
@@ -41,61 +38,19 @@ impl Router {
                 .and_then(|n| n.checked_sub(route.conditions.len()))
                 .ok_or(TraceError::Steps)?;
         }
-        let mut rules = Vec::with_capacity(self.compiled_routes().len() + 1);
-        let mut stopped = false;
+        let (mut rules, _) = self.trace_slots(max_steps);
         let mut candidate = None;
         let mut disagreement = false;
-        for route in self.compiled_routes().iter() {
-            check_deadline(deadline)?;
-            let mut result = if stopped {
-                MatchResult::Skipped
-            } else if route.conditions.is_empty() {
-                MatchResult::NotMatched
-            } else {
-                MatchResult::Matched
-            };
-            let mut conditions = Vec::with_capacity(route.conditions.len());
-            for condition in &route.conditions {
+        let winner = self.evaluate_routes(
+            rules.as_mut_slice(),
+            |predicate| {
                 check_deadline(deadline)?;
-                let next = if matches!(result, MatchResult::NotMatched | MatchResult::Skipped) {
-                    MatchResult::Skipped
-                } else {
-                    match self.evaluate_predicate::<true>(
-                        &condition.predicate,
-                        input,
-                        None,
-                        Some(deadline),
-                    ) {
-                        Some(value) if value != condition.not => MatchResult::Matched,
-                        Some(_) => MatchResult::NotMatched,
-                        None => MatchResult::Indeterminate,
-                    }
-                };
-                check_deadline(deadline)?;
-                conditions.push(next);
-                match next {
-                    MatchResult::NotMatched => result = MatchResult::NotMatched,
-                    MatchResult::Indeterminate => result = MatchResult::Indeterminate,
-                    MatchResult::Matched | MatchResult::Skipped => {}
-                }
-            }
-            if matches!(result, MatchResult::Matched | MatchResult::Indeterminate) {
-                add_candidate(&mut candidate, &mut disagreement, &route.action.outbound);
-            }
-            stopped |= result == MatchResult::Matched;
-            rules.push(EvaluatedRule { result, conditions });
-        }
-        if !stopped {
-            add_candidate(&mut candidate, &mut disagreement, &self.fallback().outbound);
-        }
-        rules.push(EvaluatedRule {
-            result: if stopped {
-                MatchResult::Skipped
-            } else {
-                MatchResult::Matched
+                Ok(self.evaluate_predicate::<true>(predicate, input, None, Some(deadline)))
             },
-            conditions: Vec::new(),
-        });
+            |route| add_candidate(&mut candidate, &mut disagreement, &route.action.outbound),
+        )?;
+        let terminal = winner.map_or_else(|| self.fallback(), |route| &route.action);
+        add_candidate(&mut candidate, &mut disagreement, &terminal.outbound);
         check_deadline(deadline)?;
         Ok(Evaluation {
             outbound: if disagreement { None } else { candidate },

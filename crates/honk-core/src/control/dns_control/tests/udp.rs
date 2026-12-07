@@ -64,7 +64,7 @@ async fn native_log_captures_transparent_udp_completion_with_full_source() {
             &query,
             (source, "[::1]:53".parse().unwrap()),
             crate::dns::query::validate_exact_dns_query(&query).unwrap(),
-            crate::control::dns_control::DnsUdpReply::Kernel,
+            crate::control::send_udp_reply_from_orig_dst,
             None,
         )
         .await;
@@ -78,6 +78,43 @@ async fn native_log_captures_transparent_udp_completion_with_full_source() {
         crate::dns::forwarder::extract_answer_ips(&log[log.len() - 1].response)[0].to_string(),
         "192.0.2.5"
     );
+}
+
+#[tokio::test]
+async fn bound_datagram_reports_only_full_writes_as_delivered() {
+    let query = query_with_txid("example.com", 7);
+    let (dns, _) = test_controller(a_response(&query, [192, 0, 2, 7]), Duration::ZERO);
+    for (short, status) in [(true, "delivery_failed"), (false, "delivered")] {
+        let (observer, rows) = dns_flow_observer();
+        let admission = dns.try_admit_query(true).unwrap();
+        let session = DnsDatagramSession {
+            data: &query,
+            validated: crate::dns::query::validate_exact_dns_query(&query).unwrap(),
+            client: "127.0.0.1:53000".parse().unwrap(),
+            original_dst: None,
+            started: std::time::Instant::now(),
+            audit: None,
+        };
+        observer
+            .scope(session.complete(
+                &dns,
+                &admission,
+                || false,
+                async |wire| {
+                    assert!(wire.ends_with(&[192, 0, 2, 7]));
+                    Ok(wire.len() - usize::from(short))
+                },
+            ))
+            .await;
+        let rows = rows.lock();
+        let root = rows
+            .iter()
+            .rev()
+            .find(|row| row.parent_lookup_id.is_none())
+            .unwrap();
+        assert_eq!(root.status, status);
+        assert_eq!(root.error, short.then_some("client_send_failed"));
+    }
 }
 
 #[cfg(feature = "dns-syslog")]
@@ -96,7 +133,7 @@ async fn transparent_udp_completion_is_exported_to_dns_syslog() {
             &query,
             (source, "127.0.0.1:53".parse().unwrap()),
             validated,
-            crate::control::dns_control::DnsUdpReply::Kernel,
+            crate::control::send_udp_reply_from_orig_dst,
             pending,
         )
         .await;
@@ -155,7 +192,7 @@ async fn admitted_transparent_udp_routes_by_client_source() {
                 &query,
                 (client_addr.parse().expect("client"), original_dst),
                 validated,
-                crate::control::dns_control::DnsUdpReply::Kernel,
+                crate::control::send_udp_reply_from_orig_dst,
                 None,
             )
             .await;

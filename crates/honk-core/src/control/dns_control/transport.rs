@@ -5,15 +5,62 @@ use crate::dns::response::build_dns_refused;
 use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
 use crate::observe::DnsTelemetry;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tracing::debug;
 
 pub(super) const TCP_DNS_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(in crate::control) enum DnsUdpReply<'a> {
-    Kernel,
-    Packet(&'a crate::control::netstack::DatagramSender),
+pub(in crate::control) struct DnsDatagramSession<'a> {
+    pub data: &'a [u8],
+    pub validated: ValidatedDnsQuery,
+    pub client: SocketAddr,
+    pub original_dst: Option<SocketAddr>,
+    pub started: Instant,
+    pub audit: Option<crate::audit::DnsAuditQuery>,
+}
+
+impl DnsDatagramSession<'_> {
+    pub(in crate::control) async fn complete(
+        self,
+        dns: &DnsController,
+        admission: &super::AdmittedDnsQuery,
+        retired: impl Fn() -> bool,
+        send: impl AsyncFnOnce(&[u8]) -> std::io::Result<usize>,
+    ) {
+        let query = DnsTelemetry::new(
+            self.data,
+            self.validated.ingress(),
+            dns.dns_service.observer.recording(),
+        );
+        let metadata = DnsRequestMeta::new(Some(self.client.ip()), self.original_dst);
+        let operation = std::pin::pin!(async {
+            let response = dns.answer_query(admission, &query, metadata).await;
+            if retired() {
+                return;
+            }
+            let wire = response.wire();
+            if let Some(audit) = self.audit {
+                audit.finish(wire, response.outcome());
+            }
+            let delivery = admission.run_reply(send(wire)).await;
+            if matches!(delivery, Ok(Err(_))) && retired() {
+                return;
+            }
+            if let Ok(Err(error)) = &delivery {
+                debug!(error_kind = ?error.kind(), client = %self.client, "UDP DNS response send failed");
+            }
+            crate::observe::flows::dns::reply_delivery(&delivery, wire.len(), "client_send_failed");
+            dns.dns_service.observer.observe_client(
+                &query,
+                Some(self.client),
+                response.outcome(),
+                wire,
+                self.started.elapsed(),
+            );
+        });
+        crate::observe::flows::dns::client_scope(&query, metadata, operation).await;
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,76 +86,25 @@ impl DnsController {
         data: &[u8],
         (client_addr, original_dst): (SocketAddr, SocketAddr),
         validated: ValidatedDnsQuery,
-        reply: DnsUdpReply<'_>,
+        send: impl AsyncFnOnce(&[u8], SocketAddr, SocketAddr) -> std::io::Result<usize>,
         audit: Option<crate::audit::DnsAuditQuery>,
     ) {
-        let query = DnsTelemetry::new(
-            data,
-            validated.ingress(),
-            self.dns_service.observer.recording(),
-        );
-        let metadata = DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst));
-        let operation = std::pin::pin!(self.handle_udp_dns_admitted_inner(
-            admission,
-            &query,
-            (client_addr, original_dst),
-            metadata,
-            reply,
-            audit
-        ));
-        crate::observe::flows::dns::client_scope(&query, metadata, operation).await;
-    }
-
-    async fn handle_udp_dns_admitted_inner(
-        &self,
-        admission: &super::AdmittedDnsQuery,
-        query: &DnsTelemetry<'_>,
-        (client_addr, original_dst): (SocketAddr, SocketAddr),
-        metadata: DnsRequestMeta,
-        reply: DnsUdpReply<'_>,
-        audit: Option<crate::audit::DnsAuditQuery>,
-    ) {
-        let started = std::time::Instant::now();
         debug!(%client_addr, "DNS controller (UDP): forwarding query");
-        let response = self.answer_query(admission, query, metadata).await;
-        if self.retired_dns_delivery(admission.projection_scope) {
-            return;
+        DnsDatagramSession {
+            data,
+            validated,
+            client: client_addr,
+            original_dst: Some(original_dst),
+            started: Instant::now(),
+            audit,
         }
-        if let Some(audit) = audit {
-            audit.finish(response.wire(), response.outcome());
-        }
-        let delivery = admission
-            .run_reply(async {
-                match reply {
-                    DnsUdpReply::Kernel => {
-                        super::super::send_udp_reply_from_orig_dst(
-                            response.wire(),
-                            client_addr,
-                            original_dst,
-                        )
-                        .await
-                    }
-                    DnsUdpReply::Packet(sender) => {
-                        sender.send_to(response.wire(), client_addr).await
-                    }
-                }
-            })
-            .await;
-        if matches!(delivery, Ok(Err(_))) && self.retired_dns_delivery(admission.projection_scope) {
-            return;
-        }
-        crate::observe::flows::dns::reply_delivery(
-            &delivery,
-            |length| *length == response.wire().len(),
-            "client_send_failed",
-        );
-        self.dns_service.observer.observe_client(
-            query,
-            Some(client_addr),
-            response.outcome(),
-            response.wire(),
-            started.elapsed(),
-        );
+        .complete(
+            self,
+            admission,
+            || self.retired_dns_delivery(admission.projection_scope),
+            async |wire| send(wire, client_addr, original_dst).await,
+        )
+        .await;
     }
 
     /// Handle a transparent DNS-over-TCP stream after traffic-policy admission.
@@ -290,7 +286,7 @@ impl DnsController {
         if !matches!(result, Ok(Ok(()))) && self.retired_dns_delivery(scope) {
             return Err(PacketDnsScopeRetired.into());
         }
-        crate::observe::flows::dns::reply_delivery(&result, |_| true, "client_write_failed");
+        crate::observe::flows::dns::reply_delivery(&result, (), "client_write_failed");
         self.dns_service.observer.observe_client(
             query,
             Some(client_addr),

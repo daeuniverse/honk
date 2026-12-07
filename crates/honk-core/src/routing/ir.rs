@@ -5,8 +5,8 @@ use std::sync::Arc;
 use ipnet::IpNet;
 
 use super::{
-    BinaryLpmTrie, GeoAssets,
-    domain::{DomainMatcherDigest, GeositeMatcher, lowercase},
+    BinaryLpmTrie, GeoAssets, GeositeMatcher,
+    domain::{DomainMatcherDigest, lowercase},
 };
 
 /// One canonical condition in a compiled routing rule.
@@ -147,7 +147,7 @@ impl SharedMatchers {
         visit(cached)
     }
 
-    /// DNS answer matching needs only the trie; the nets stay in this build-local registry.
+    /// DNS address matching needs only the trie; the nets stay in this build-local registry.
     pub(crate) fn trie(&mut self, nets: Vec<IpNet>) -> Arc<BinaryLpmTrie> {
         Arc::clone(self.ip(nets).trie())
     }

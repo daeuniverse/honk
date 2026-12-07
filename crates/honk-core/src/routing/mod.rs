@@ -6,6 +6,7 @@ use regex::Regex;
 use std::{net::IpAddr, sync::Arc};
 
 mod domain;
+pub(crate) mod eval;
 mod fingerprint;
 pub(crate) mod geo;
 mod ir;
@@ -14,8 +15,8 @@ mod lan_protection;
 mod lpm;
 
 pub(crate) mod native;
-pub(crate) use domain::GeositeMatcher;
-use domain::{DomainMatcher, DomainRegistry};
+use domain::DomainRegistry;
+pub(crate) use domain::{DomainPattern, DomainSet, GeositeMatcher};
 pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
 pub(crate) use ir::SharedMatchers;
 pub use ir::{CompiledCondition, CompiledPredicate, IpMatcher, PortRange};
@@ -151,7 +152,7 @@ impl AsRef<[CompiledRoute]> for CompiledRoutes {
 pub struct Router {
     routes: CompiledRoutes,
     fallback: RouteAction,
-    domain_matchers: Arc<[DomainMatcher]>,
+    domain_matchers: Arc<[DomainSet]>,
     direct_marks: Arc<[u32]>,
     policy_fingerprint: [u8; 32],
 }
@@ -333,7 +334,7 @@ impl Router {
     pub(crate) fn geosite_matchers(&self) -> Vec<&Arc<GeositeMatcher>> {
         self.domain_matchers
             .iter()
-            .flat_map(|matcher| &matcher.geosite)
+            .flat_map(DomainSet::geosites)
             .collect()
     }
 
@@ -386,15 +387,15 @@ impl Router {
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
     ) -> Option<RouteMatch<'a>> {
-        self.route_full_with_observer(conn, domain_bitmap, |_, _, _| {})
+        self.route_with_sink(conn, domain_bitmap, &mut eval::NoopTraceSink)
     }
 
     #[inline]
-    fn route_full_with_observer<'a>(
+    fn route_with_sink<'a>(
         &'a self,
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
-        mut observe: impl FnMut(usize, Option<usize>, bool),
+        sink: &mut (impl eval::TraceSink + ?Sized),
     ) -> Option<RouteMatch<'a>> {
         let input = PredicateInput {
             domain: conn.domain.as_deref(),
@@ -407,14 +408,18 @@ impl Router {
             mac: conn.mac,
             dscp: conn.dscp,
         };
-        self.routes.iter().enumerate().find_map(|(index, route)| {
-            let matched = self.matches_input(route, input, domain_bitmap, |condition, matched| {
-                observe(index, Some(condition), matched);
-            });
-            observe(index, None, matched);
-            if !matched {
-                return None;
-            }
+        let Ok(winner) = self.evaluate_routes(
+            sink,
+            |predicate| {
+                // Production absence is false before negation; simulation preserves unknown.
+                Ok::<_, std::convert::Infallible>(Some(
+                    self.evaluate_predicate::<false>(predicate, input, domain_bitmap, None)
+                        .unwrap_or(false),
+                ))
+            },
+            |_| {},
+        );
+        winner.map(|route| {
             tracing::debug!(
                 "Connection {} matched rule '{}' → '{}' (must={}, mark={})",
                 conn_log_id(conn),
@@ -423,42 +428,40 @@ impl Router {
                 route.action.must,
                 route.action.mark.unwrap_or(0)
             );
-            Some(RouteMatch {
+            RouteMatch {
                 rule_id: route.id,
                 action: &route.action,
                 rule_name: &route.name,
                 rule_type: &route.rule_type,
                 rule_payload: &route.rule_payload,
-            })
+            }
         })
     }
 
-    fn matches_input(
-        &self,
-        route: &CompiledRoute,
-        input: PredicateInput<'_>,
-        domain_bitmap: Option<&DomainRouting>,
-        mut observe: impl FnMut(usize, bool),
-    ) -> bool {
-        !route.conditions.is_empty()
-            && route
-                .conditions
-                .iter()
-                .enumerate()
-                .all(|(index, condition)| {
-                    // Production absence is a miss before negation; simulations retain unknown.
-                    let matched = self
-                        .evaluate_predicate::<false>(
-                            &condition.predicate,
-                            input,
-                            domain_bitmap,
-                            None,
-                        )
-                        .unwrap_or(false);
-                    let matched = if condition.not { !matched } else { matched };
-                    observe(index, matched);
-                    matched
-                })
+    #[inline]
+    pub(crate) fn evaluate_routes<'a, E>(
+        &'a self,
+        sink: &mut (impl eval::TraceSink + ?Sized),
+        mut predicate: impl FnMut(&CompiledPredicate) -> Result<Option<bool>, E>,
+        unknown: impl FnMut(&'a CompiledRoute),
+    ) -> Result<Option<&'a CompiledRoute>, E> {
+        eval::eval_table(
+            &self.routes,
+            sink,
+            |rule_index, route, sink| {
+                if route.conditions.is_empty() {
+                    return Ok(Some(false));
+                }
+                eval::kleene::<false, E>(route.conditions.iter().enumerate().map(
+                    |(index, cond)| {
+                        let value = predicate(&cond.predicate)?.map(|v| v != cond.not);
+                        sink.condition(rule_index, index, value);
+                        Ok(value)
+                    },
+                ))
+            },
+            unknown,
+        )
     }
 
     pub(crate) fn evaluate_predicate<const BOUNDED: bool>(
@@ -589,7 +592,7 @@ fn append_conditions(
         let id = if let Some((digest, matcher)) = single {
             registry.intern_single(digest, matcher)?
         } else {
-            registry.intern(DomainMatcher::from_selectors(
+            registry.intern(DomainSet::from_selectors(
                 domains,
                 domain_suffixes,
                 domain_keywords,

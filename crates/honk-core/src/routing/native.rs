@@ -12,10 +12,34 @@ pub(crate) enum MatchResult {
     Skipped,
 }
 
+impl From<Option<bool>> for MatchResult {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Matched,
+            Some(false) => Self::NotMatched,
+            None => Self::Indeterminate,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EvaluatedRule {
     pub(crate) result: MatchResult,
     pub(crate) conditions: Vec<MatchResult>,
+}
+
+impl super::eval::TraceSink for [EvaluatedRule] {
+    fn condition(&mut self, rule: usize, index: usize, value: Option<bool>) {
+        if let Some(slot) = self.get_mut(rule).and_then(|r| r.conditions.get_mut(index)) {
+            *slot = value.into();
+        }
+    }
+
+    fn rule_result(&mut self, rule: usize, value: Option<bool>) {
+        if let Some(row) = self.get_mut(rule) {
+            row.result = value.into();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -32,8 +56,17 @@ impl Router {
         bitmap: Option<&DomainRouting>,
         max_steps: usize,
     ) -> ObservedRoute<'_> {
-        // Reserve only evidence slots, never evaluate predicates here. Budget exhaustion
-        // omits a suffix but cannot short-circuit the production decision below.
+        let (mut rules, truncated) = self.trace_slots(max_steps);
+        let matched = self.route_with_sink(conn, bitmap, rules.as_mut_slice());
+        ObservedRoute {
+            matched,
+            rules,
+            truncated,
+        }
+    }
+
+    // Budgets bound evidence slots, not the routing decision.
+    pub(crate) fn trace_slots(&self, max_steps: usize) -> (Vec<EvaluatedRule>, bool) {
         let mut remaining = max_steps;
         let mut rules = Vec::with_capacity(max_steps.min(self.routes.len().saturating_add(1)));
         let mut truncated = false;
@@ -65,33 +98,7 @@ impl Router {
             }
         }
 
-        let matched = self.route_full_with_observer(conn, bitmap, |rule, condition, matched| {
-            let Some(evaluated) = rules.get_mut(rule) else {
-                return;
-            };
-            let result = if matched {
-                MatchResult::Matched
-            } else {
-                MatchResult::NotMatched
-            };
-            if let Some(condition) = condition {
-                if let Some(recorded) = evaluated.conditions.get_mut(condition) {
-                    *recorded = result;
-                }
-            } else {
-                evaluated.result = result;
-            }
-        });
-        if matched.is_none()
-            && let Some(fallback) = rules.get_mut(self.routes.len())
-        {
-            fallback.result = MatchResult::Matched;
-        }
-        ObservedRoute {
-            matched,
-            rules,
-            truncated,
-        }
+        (rules, truncated)
     }
 }
 

@@ -57,6 +57,7 @@ impl GeositeMatcher {
         matcher
     }
 
+    #[cfg(test)]
     pub(crate) fn matches(&self, domain: &str) -> bool {
         self.matches_bounded::<false>(domain, &lowercase(domain), None)
     }
@@ -130,18 +131,21 @@ impl GeositeDomain {
     }
 }
 
-/// One `domain(...)` call. Every entry, including expanded geosite codes, is
-/// an alternative: dae ORs the arguments of a single call.
-#[derive(Debug, Clone, Default)]
-pub(super) struct DomainMatcher {
-    patterns: Vec<Regex>,
-    suffixes: Vec<String>,
-    keywords: Vec<String>,
-    /// One matcher per configured selector, matched as their union.
-    pub(super) geosite: Vec<Arc<GeositeMatcher>>,
+#[derive(Debug, Clone)]
+pub(crate) enum DomainPattern {
+    Literal(String),
+    LabelSuffix(String),
+    RawSuffix(String),
+    Keyword(String),
+    Regex(Regex),
+    Geosite(Arc<GeositeMatcher>),
 }
 
-impl DomainMatcher {
+/// Alternatives lowered by each syntax before lookup; no dialect is needed at runtime.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DomainSet(pub(crate) Vec<DomainPattern>);
+
+impl DomainSet {
     pub(super) fn from_selectors(
         domains: &[String],
         suffixes: &[String],
@@ -170,46 +174,38 @@ impl DomainMatcher {
 
     pub(super) fn new<'a>(
         domains: &[String],
-        suffixes: &[String],
-        keywords: &[String],
-        regexes: &[String],
+        suffixes: &'a [String],
+        keywords: &'a [String],
+        regexes: &'a [String],
         geosite: impl IntoIterator<Item = &'a GeositeDomain>,
         matchers: Vec<Arc<GeositeMatcher>>,
     ) -> anyhow::Result<(DomainMatcherDigest, Self)> {
-        let mut patterns = Vec::with_capacity(regexes.len() + domains.len());
+        let explicit = domains.len() + regexes.len() + suffixes.len() + keywords.len();
+        let mut patterns = Vec::with_capacity(explicit + matchers.len());
+        let mut entries = Vec::with_capacity(explicit);
         for pattern in regexes {
-            patterns.push(
-                Regex::new(pattern)
-                    .map_err(|error| anyhow::anyhow!("Invalid regex '{}': {}", pattern, error))?,
-            );
+            let re = Regex::new(pattern)
+                .map_err(|error| anyhow::anyhow!("Invalid regex '{}': {}", pattern, error))?;
+            patterns.push(DomainPattern::Regex(re));
+            entries.push((0, Cow::Borrowed(pattern.as_str())));
         }
         for wildcard in domains {
-            patterns.push(
-                Regex::new(&glob_to_regex(wildcard)).map_err(|error| {
-                    anyhow::anyhow!("Invalid pattern '{}': {}", wildcard, error)
-                })?,
-            );
+            let pattern = glob_to_regex(wildcard);
+            let re = Regex::new(&pattern)
+                .map_err(|error| anyhow::anyhow!("Invalid pattern '{}': {}", wildcard, error))?;
+            patterns.push(DomainPattern::Regex(re));
+            entries.push((0, Cow::Owned(pattern)));
         }
-        let mut entries = Vec::with_capacity(patterns.len() + suffixes.len() + keywords.len());
-        entries.extend(patterns.iter().map(|p| (0, Cow::Borrowed(p.as_str()))));
+        patterns.extend(suffixes.iter().cloned().map(DomainPattern::RawSuffix));
+        patterns.extend(keywords.iter().cloned().map(DomainPattern::Keyword));
+        patterns.extend(matchers.into_iter().map(DomainPattern::Geosite));
         entries.extend(suffixes.iter().map(|s| (1, Cow::Borrowed(s.as_str()))));
         entries.extend(keywords.iter().map(|s| (2, Cow::Borrowed(s.as_str()))));
-        for domain in geosite {
-            entries.push(domain.alternative());
-        }
-        let key = DomainMatcherDigest::from_entries(entries);
-        Ok((
-            key,
-            Self {
-                patterns,
-                suffixes: suffixes.to_vec(),
-                keywords: keywords.to_vec(),
-                geosite: matchers,
-            },
-        ))
+        entries.extend(geosite.into_iter().map(GeositeDomain::alternative));
+        Ok((DomainMatcherDigest::from_entries(entries), Self(patterns)))
     }
 
-    pub(super) fn matches(&self, domain: &str) -> bool {
+    pub(crate) fn matches(&self, domain: &str) -> bool {
         self.matches_bounded::<false>(domain, None)
     }
 
@@ -218,19 +214,29 @@ impl DomainMatcher {
         domain: &str,
         deadline: Option<std::time::Instant>,
     ) -> bool {
-        bounded_any::<BOUNDED, _>(&self.patterns, deadline, |pattern| pattern.is_match(domain))
-            || bounded_any::<BOUNDED, _>(&self.suffixes, deadline, |suffix| {
-                domain.ends_with(suffix)
-            })
-            || bounded_any::<BOUNDED, _>(&self.keywords, deadline, |keyword| {
-                domain.contains(keyword)
-            })
-            || (!self.geosite.is_empty() && {
-                let lower = lowercase(domain);
-                bounded_any::<BOUNDED, _>(&self.geosite, deadline, |matcher| {
-                    matcher.matches_bounded::<BOUNDED>(domain, &lower, deadline)
-                })
-            })
+        let mut lower = None;
+        bounded_any::<BOUNDED, _>(&self.0, deadline, |pattern| match pattern {
+            DomainPattern::Literal(text) => domain == text,
+            DomainPattern::LabelSuffix(suffix) => domain
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.')),
+            DomainPattern::RawSuffix(suffix) => domain.ends_with(suffix),
+            DomainPattern::Keyword(keyword) => domain.contains(keyword),
+            DomainPattern::Regex(re) => re.is_match(domain),
+            DomainPattern::Geosite(matcher) => matcher.matches_bounded::<BOUNDED>(
+                domain,
+                lower.get_or_insert_with(|| lowercase(domain)),
+                deadline,
+            ),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn geosites(&self) -> impl Iterator<Item = &Arc<GeositeMatcher>> {
+        self.0.iter().filter_map(|pattern| match pattern {
+            DomainPattern::Geosite(matcher) => Some(matcher),
+            _ => None,
+        })
     }
 }
 
@@ -251,7 +257,7 @@ pub(super) fn lowercase(domain: &str) -> std::borrow::Cow<'_, str> {
 pub(super) struct DomainRegistry {
     pub(super) keys: Vec<DomainMatcherDigest>,
     by_digest: HashMap<DomainMatcherDigest, u32>,
-    pub(super) matchers: Vec<DomainMatcher>,
+    pub(super) matchers: Vec<DomainSet>,
 }
 
 impl DomainRegistry {
@@ -260,15 +266,12 @@ impl DomainRegistry {
         digest: DomainMatcherDigest,
         matcher: Arc<GeositeMatcher>,
     ) -> anyhow::Result<u32> {
-        self.insert(digest, || DomainMatcher {
-            geosite: vec![matcher],
-            ..Default::default()
-        })
+        self.insert(digest, || DomainSet(vec![DomainPattern::Geosite(matcher)]))
     }
 
     pub(super) fn intern(
         &mut self,
-        (digest, matcher): (DomainMatcherDigest, DomainMatcher),
+        (digest, matcher): (DomainMatcherDigest, DomainSet),
     ) -> anyhow::Result<u32> {
         self.insert(digest, || matcher)
     }
@@ -276,7 +279,7 @@ impl DomainRegistry {
     fn insert(
         &mut self,
         key: DomainMatcherDigest,
-        build: impl FnOnce() -> DomainMatcher,
+        build: impl FnOnce() -> DomainSet,
     ) -> anyhow::Result<u32> {
         let slot = match self.by_digest.entry(key) {
             std::collections::hash_map::Entry::Occupied(slot) => return Ok(*slot.get()),
