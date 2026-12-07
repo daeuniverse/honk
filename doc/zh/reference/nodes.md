@@ -588,7 +588,7 @@ Clash 导入会比较 `servername`、`server-name` 和 `sni`；记录格式还�
 | --- | --- |
 | userinfo secret | `hy2_auth`；保留完整 `user:password`，而不是只取 password |
 | `obfs=salamander&obfs-password=...` | 小写 `salamander` 配合非空密码设置 `hy2_obfs`。混淆名称缺失或为空，或密码缺失或为空时关闭混淆。未知混淆名称使链接被拒绝。 |
-| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；以 Mbps 为单位的整数，不带单位。上传值为正时启用 Brutal，否则使用 BBR；下载值按 bytes/s 通告。 |
+| `upmbps` / `downmbps` | `hy2_up_mbps` / `hy2_down_mbps`；以 Mbps 为单位的整数，不带单位。未配置上传速率、上传速率为零或服务端返回 `auto` 时使用 BBR。否则 Brutal 取本地配置和服务端响应的较小非零速率作为基准，并可最多提速 25% 补偿丢包；下载速率按 bytes/s 通告。 |
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`；见 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `pinSHA256` | `tls_pin_sha256`，替代 PKI/主机名校验 |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC 接收窗口覆盖值，单位为字节 |

@@ -942,7 +942,7 @@ shared fragmentation support. Protocol handlers translate node settings into
 
 The async `client_config(node, alpn, QuicClientOptions)` may discover ECH. It
 builds a quinn ClientConfig over the BoringSSL crypto backend. Options include
-`congestion_factory` for cubic/new_reno/bbr or hy2 fixed-rate `BrutalConfig`,
+`congestion_factory` for cubic/new_reno/bbr or a protocol-specific controller,
 keep-alive, stream/conn receive windows, and MTU discovery. Client `Endpoint`
 uses `SO_MARK`'ed UDP sockets. The module also owns `QuicBiStream` and
 `#[cfg(test)] testutil` rustls in-process interop servers.
@@ -1036,7 +1036,7 @@ its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 | --- | --- | --- | --- |
 | TUIC v5 (`src/proxy/tuic.rs`) | TLS-exporter authentication on a uni stream; one TCP bi stream per flow | QUIC datagrams, fragmentation, and uni-stream fallback when datagrams are unavailable | 10 s heartbeat; default 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB, with node overrides |
 | Juicity (`src/proxy/juicity.rs`, verified juicity-rs server interop) | ALPN `h3`; TLS-exporter auth; bi-stream header `[network][trojanc metadata]` | One bi stream per client source; opened once with `[network=3][metadata]`, then `[metadata][u16 length][payload]` records in both directions, each naming its own destination or source | Upstream juicity/juicity-rs default BBR; 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB |
-| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects `quic::BrutalConfig` (window = max(rate×RTT, 10×MTU), ignores loss), otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
+| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | BBR through authentication; use Brutal only when the client sets a positive upload rate and the server does not reply `auto`. Use the smaller nonzero bandwidth as the base rate; Brutal compensates for loss by up to 25% and uses a window of `max(2 × paced rate × RTT, 10 × MTU)`; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
 
 The Go `juicity-server` v0.4.3 has an implementation-specific UDP relay limit.
 Its 1,500-byte requested buffer is rounded to 2,048 bytes, and the server
