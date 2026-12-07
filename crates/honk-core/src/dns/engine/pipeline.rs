@@ -8,8 +8,9 @@ use crate::dns::forwarder::{
 };
 use crate::dns::outcome::{DnsOutcome, OutcomeStatus};
 use crate::dns::planner::{RequestPlan, RequestScope, UpstreamTag};
-use crate::dns::query::{DnsRequestMeta, IngressProfile};
+use crate::dns::query::DnsRequestMeta;
 use crate::dns::singleflight::{FlightKey, FlightLeader, FlightRole};
+use crate::observe::DnsTelemetry;
 
 mod cache;
 mod flight {
@@ -92,9 +93,9 @@ mod plan {
     use crate::dns::outcome::{DnsOutcome, EffectiveExpiry, OutcomeStatus, Provenance};
     use crate::dns::planner::{RequestPlan, RequestScope, UpstreamTag};
 
-    pub(super) fn request_exchange(
-        prepared: &PreparedQuery,
-    ) -> Result<(UpstreamTag, &RequestScope), DnsForwardError> {
+    pub(super) fn request_exchange<'a>(
+        prepared: &'a PreparedQuery<'_>,
+    ) -> Result<(UpstreamTag, &'a RequestScope), DnsForwardError> {
         match prepared.plan() {
             RequestPlan::Exchange(scope @ RequestScope::AsIs(_)) => {
                 Ok((UpstreamTag::new("asis").map_err(EngineError::from)?, scope))
@@ -141,7 +142,7 @@ pub(crate) struct ResolveExecution {
 pub(super) struct ExecutionContext<'a> {
     pub(super) forwarder: &'a DnsForwarder,
     pub(super) engine: &'a DnsEngine,
-    pub(super) prepared: &'a PreparedQuery,
+    pub(super) prepared: &'a PreparedQuery<'a>,
     pub(super) raw_query: &'a [u8],
     pub(super) metadata: DnsRequestMeta,
     pub(super) cache_key: CacheKey,
@@ -178,35 +179,10 @@ impl ResolveExecution {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve(
-    forwarder: &DnsForwarder,
-    raw_query: &[u8],
-    metadata: DnsRequestMeta,
-    ingress: IngressProfile,
-    options: &ResolveOptions,
-    mode: ResolveMode,
-    publication_epoch: PublicationEpoch,
-    evidence: Option<&mut crate::dns::outcome::RouteSource>,
-) -> Result<DnsOutcome, DnsForwardError> {
-    resolve_with_owner(
-        forwarder,
-        raw_query,
-        metadata,
-        ingress,
-        options,
-        mode,
-        ResolveExecution::foreground(publication_epoch),
-        evidence,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_with_owner(
     forwarder: &DnsForwarder,
-    raw_query: &[u8],
+    telemetry: &DnsTelemetry<'_>,
     metadata: DnsRequestMeta,
-    ingress: IngressProfile,
     options: &ResolveOptions,
     mode: ResolveMode,
     execution: ResolveExecution,
@@ -217,9 +193,12 @@ pub(crate) async fn resolve_with_owner(
         publication_epoch,
         refreshing,
     } = execution;
+    let raw_query = telemetry.wire;
+    let ingress = telemetry.ingress;
     debug!("DNS forwarder: resolving {} bytes", raw_query.len());
     let engine = forwarder.engine().await?;
-    let parsed = DnsEngine::parse_query(raw_query, ingress)?;
+    let fact = telemetry.fact();
+    let parsed = super::ParsedQuery::new(&fact)?;
     let qtype = parsed.qtype();
     if !is_filtered_qtype(qtype, &forwarder.strategy)
         && let Some(hosts) = forwarder.resolve_hosts(engine, &parsed, raw_query, mode)?

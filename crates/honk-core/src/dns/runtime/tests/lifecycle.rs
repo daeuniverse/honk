@@ -104,9 +104,12 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
         let result = query_service
             .resolve_client_outcome_with_runtime(
                 &lease,
-                &build_dns_query("blocked.example", 1),
+                &crate::observe::DnsTelemetry::new(
+                    &build_dns_query("blocked.example", 1),
+                    IngressProfile::Api,
+                    false,
+                ),
                 crate::dns::query::DnsRequestMeta::EMPTY,
-                IngressProfile::Api,
                 None,
             )
             .await;

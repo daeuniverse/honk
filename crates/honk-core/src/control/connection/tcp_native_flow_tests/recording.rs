@@ -180,6 +180,7 @@ async fn native_tcp_success_keeps_decision_path_after_selector_change() -> anyho
             .json()
             .await?;
         assert_eq!(connections["tcp"][0]["flow_id"], before["id"]);
+        assert_eq!(connections["tcp"][0]["id"], before["id"]);
         assert_eq!(connections["tcp"][0]["rule_id"], rule_id);
         assert_eq!(connections["tcp"][0]["rule_source"], "recomputed");
         fixture.client.shutdown().await?;

@@ -64,7 +64,7 @@ impl Meter {
                         destination: dst,
                         proxy: "direct".into(),
                         routed_outbound: Some("direct".into()),
-                        native_flow_id: None,
+                        has_flow: false,
                         rule_traffic: Some((rule_gen, 0)),
                         rule: "Fallback".into(),
                         rule_payload: String::new(),

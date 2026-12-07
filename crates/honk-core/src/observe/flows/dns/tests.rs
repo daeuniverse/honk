@@ -508,19 +508,22 @@ async fn suppressed_resolution_cannot_mutate_the_parent_lookup() {
     let query = build_dns_query("parent.example", 1);
     gate.add_permits(1);
     observer
-        .scope(client_scope(
-            &query,
-            IngressProfile::Internal,
-            DnsRequestMeta::EMPTY,
-            std::pin::pin!(async {
-                flow_observation::without(service.resolve(
-                    &build_dns_query("background.example", 1),
-                    IngressProfile::Internal,
-                ))
-                .await
-                .unwrap();
-            }),
-        ))
+        .scope(async {
+            let query = crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false);
+            client_scope(
+                &query,
+                DnsRequestMeta::EMPTY,
+                std::pin::pin!(async {
+                    flow_observation::without(service.resolve(
+                        &build_dns_query("background.example", 1),
+                        IngressProfile::Internal,
+                    ))
+                    .await
+                    .unwrap();
+                }),
+            )
+            .await
+        })
         .await;
     calls.recv().await.unwrap();
     let view = detail(&store, &flow);
@@ -573,38 +576,33 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
     ));
     let api = recorder(instance, &store);
     let (flow, observer) = observer(&store);
-    scope_api(
-        Arc::downgrade(&api),
-        scope_catalog(
-            Some(consumed.clone()),
-            observer.scope(async {
-                let plan = observer.sync_scope(|| {
-                    manager.selection_plan_for_target_with_health_fallback(
-                        "dns-root",
-                        &ScoreSelectionContext {
-                            network: SelectionNetwork::Tcp,
-                            probe_domain: ProbeDomain::Tcp,
-                            target_family: Some(IpVersion::V4),
-                            health_family: IpVersion::V4,
-                            target: None,
-                        },
-                        None,
-                    )
-                });
-                let rows = selection_evaluated(plan.observation.as_deref());
-                assert_eq!(rows[0].group_id, consumed.groups["dns-root"]);
-                let picked = plan.entries.first().unwrap();
-                let dialed = honk_outbound::group::OwnedTarget::node(picked.node.clone());
-                let path =
-                    selection_path(&rows, &picked.selection_chain, &dialed, plan.health_family);
-                assert_eq!(
-                    path[0].member_id.as_deref(),
-                    Some(picked.node.id.to_string().as_str())
-                );
-            }),
-        ),
-    )
-    .await;
+    DnsContext::default()
+        .bind(Arc::downgrade(&api), Some(consumed.clone()))
+        .scope(observer.scope(async {
+            let plan = observer.sync_scope(|| {
+                manager.selection_plan_for_target_with_health_fallback(
+                    "dns-root",
+                    &ScoreSelectionContext {
+                        network: SelectionNetwork::Tcp,
+                        probe_domain: ProbeDomain::Tcp,
+                        target_family: Some(IpVersion::V4),
+                        health_family: IpVersion::V4,
+                        target: None,
+                    },
+                    None,
+                )
+            });
+            let rows = selection_evaluated(plan.observation.as_deref());
+            assert_eq!(rows[0].group_id, consumed.groups["dns-root"]);
+            let picked = plan.entries.first().unwrap();
+            let dialed = honk_outbound::group::OwnedTarget::node(picked.node.clone());
+            let path = selection_path(&rows, &picked.selection_chain, &dialed, plan.health_family);
+            assert_eq!(
+                path[0].member_id.as_deref(),
+                Some(picked.node.id.to_string().as_str())
+            );
+        }))
+        .await;
     let view = detail(&store, &flow);
     let decision = view["trace"]["steps"]
         .as_array()
@@ -775,6 +773,90 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
 }
 
 #[tokio::test]
+async fn history_retains_the_lookup_question_even_without_a_business_name() {
+    let config = honk_config::Config::default();
+    let plane = crate::observe::test_support::observation(&config);
+    plane.dns.set_recording(true);
+    plane.flows.set_recording(true);
+    let service = crate::observe::DnsObserver::default();
+    service.attach(&plane.dns);
+    let mut wire = build_dns_query("a.example", 1);
+    let profile = IngressProfile::Udp {
+        advertised_size: 512,
+    };
+    for label in [b'a', 0xff] {
+        wire[13] = label;
+        let response = crate::dns::response::build_dns_refused(&wire);
+        let (_flow, observer) = observer(&plane.flows);
+        observer
+            .scope(async {
+                let query = crate::observe::DnsTelemetry::new(&wire, profile, true);
+                let fact = query.shared.as_ref().unwrap();
+                let was_recorded = client_scope(
+                    &query,
+                    DnsRequestMeta::EMPTY,
+                    std::pin::pin!(async {
+                        let recorded =
+                            with_lookup(|lookup| Arc::ptr_eq(&lookup.fact, fact)).unwrap_or(false);
+                        service.observe_client(
+                            &query,
+                            Some("127.0.0.1:5300".parse().unwrap()),
+                            None,
+                            &response,
+                            Duration::ZERO,
+                        );
+                        recorded
+                    }),
+                )
+                .await;
+                let view = plane.dns.view();
+                let row = view.back().unwrap();
+                assert!(Arc::ptr_eq(&row.fact, fact));
+                assert_eq!(was_recorded, label == b'a');
+                assert_eq!(
+                    row.question.name,
+                    if label == b'a' {
+                        "a.example."
+                    } else {
+                        "\\255.example."
+                    }
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn headless_dns_skips_observation_storage() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_DNS_FACT_ALLOCATION_CHILD",
+        "observe::flows::dns::tests::headless_dns_skips_observation_storage",
+    ) {
+        return;
+    }
+    let wire = build_dns_query("unobserved.example", 1);
+    let observer = crate::observe::DnsObserver::default();
+    observer
+        .run(
+            None,
+            std::pin::pin!(async {
+                let measure = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+                let query = crate::observe::DnsTelemetry::new(
+                    &wire,
+                    IngressProfile::Internal,
+                    observer.recording(),
+                );
+                let cost = measure.change();
+                assert_eq!((cost.allocations, cost.bytes_allocated), (0, 0));
+                assert!(LOOKUP.try_with(|_| ()).is_err());
+                assert!(query.shared.is_none());
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn non_utf8_query_cannot_claim_complete_trace() {
     let (service, store, _api, _gate, mut calls, server) = fixture().await;
     let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -929,10 +1011,9 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             let query = build_dns_query(name, 1);
             let response = tokio::time::timeout(
                 Duration::from_secs(3),
-                scope_catalog(
-                    Some(catalog.clone()),
-                    observation.scope(service.resolve(&query, IngressProfile::Internal)),
-                ),
+                DnsContext::default()
+                    .bind(Arc::downgrade(&api), Some(catalog.clone()))
+                    .scope(observation.scope(service.resolve(&query, IngressProfile::Internal))),
             )
             .await
             .unwrap()
@@ -1237,9 +1318,9 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
     let api = recorder(instance, &store);
     let (_flow, observer) = observer(&store);
     let target: SocketAddr = "192.0.2.53:53".parse().unwrap();
-    let evidence = scope_api(
-        Arc::downgrade(&api),
-        observer.scope(async {
+    let evidence = DnsContext::default()
+        .bind(Arc::downgrade(&api), None)
+        .scope(observer.scope(async {
             let plan = manager.selection_plan_for_target_with_health_fallback(
                 "dns-root",
                 &ScoreSelectionContext {
@@ -1265,10 +1346,9 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
                 target,
                 Default::default(),
             )
-        }),
-    )
-    .await
-    .unwrap();
+        }))
+        .await
+        .unwrap();
     assert_eq!(
         evidence.leaf_node_id.as_deref(),
         Some(honk_config::config::DIRECT_NODE_ID.to_string().as_str())

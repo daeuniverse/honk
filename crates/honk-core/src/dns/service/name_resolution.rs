@@ -6,7 +6,7 @@ use honk_config::dns::DnsStrategy;
 use honk_outbound::bootstrap::{self, BootstrapResolver};
 use tracing::debug;
 
-use super::{DnsService, DnsServiceBackend, OperationToken};
+use super::{DnsService, OperationToken};
 use crate::dns::forwarder::{
     CacheAccess, DnsForwarder, NodeHostAlias, ResolveMode, ResolveOptions, build_dns_query,
 };
@@ -196,10 +196,9 @@ impl DnsService {
             );
             Ok(resolved)
         };
-        match lease {
-            Some(lease) => lease.run(std::pin::pin!(resolve)).await?,
-            None => resolve.await,
-        }
+        self.observer
+            .run(lease.as_ref(), std::pin::pin!(resolve))
+            .await?
     }
 
     async fn resolve_name_families(
@@ -208,32 +207,20 @@ impl DnsService {
         metadata: Option<(DnsRequestMeta, SocketAddr)>,
     ) -> anyhow::Result<FamilyResponses> {
         let mut operation = self.operation();
-        let responses = match self.backend.as_ref() {
-            DnsServiceBackend::Runtime(provider) => {
-                let lease = provider.try_acquire()?;
-                lease
-                    .run(std::pin::pin!(resolve_with_forwarder(
-                        self,
-                        &mut operation,
-                        lease.runtime().forwarder(),
-                        domain,
-                        metadata,
-                        &ResolveOptions::default(),
-                    )))
-                    .await??
-            }
-            DnsServiceBackend::Standalone(forwarder) => {
-                resolve_with_forwarder(
-                    self,
-                    &mut operation,
-                    forwarder,
-                    domain,
-                    metadata,
-                    &ResolveOptions::default(),
-                )
-                .await?
-            }
-        };
+        let lease = self.provider().map(|p| p.try_acquire()).transpose()?;
+        let forwarder = lease
+            .as_ref()
+            .map_or_else(|| self.forwarder(), |l| Arc::clone(l.runtime().forwarder()));
+        let options = ResolveOptions::default();
+        let resolve = std::pin::pin!(resolve_with_forwarder(
+            self,
+            &mut operation,
+            &forwarder,
+            domain,
+            metadata,
+            &options
+        ));
+        let responses = self.observer.run(lease.as_ref(), resolve).await??;
         responses.fail_on_packet_rejection()
     }
 
@@ -280,11 +267,9 @@ impl DnsService {
                 None => Ok(None),
             }
         };
-        match lease {
-            Some(Ok(lease)) => lease.run(std::pin::pin!(resolve)).await?,
-            Some(Err(unavailable)) => Err(unavailable.into()),
-            None => resolve.await,
-        }
+        self.observer
+            .run(lease.transpose()?.as_ref(), std::pin::pin!(resolve))
+            .await?
     }
 
     /// Whether the current generation's hosts aliases or `subtag()` rules
@@ -461,7 +446,7 @@ async fn exchange_families(
 }
 
 fn resolve_family<'a>(
-    _service: &'a DnsService,
+    service: &'a DnsService,
     forwarder: &'a DnsForwarder,
     query: &'a [u8],
     metadata: Option<(DnsRequestMeta, SocketAddr)>,
@@ -469,64 +454,53 @@ fn resolve_family<'a>(
 ) -> impl Future<Output = anyhow::Result<Vec<u8>>> + Send + 'a {
     // Family futures otherwise multiply through join and cancellation scopes.
     Box::pin(async move {
-        match metadata {
-            Some((metadata, _source)) => {
-                let started = std::time::Instant::now();
-                let mut route = crate::dns::outcome::RouteSource::Default;
-                let evidence = _service.observer.recording().then_some(&mut route);
-                let result = forwarder
-                    .resolve_inner(
-                        query,
-                        metadata,
-                        IngressProfile::Internal,
-                        options,
-                        crate::dns::forwarder::ResolveMode::Strict,
-                        evidence,
+        let history = metadata.is_some() && service.observer.recording();
+        let telemetry = crate::observe::DnsTelemetry::new(query, IngressProfile::Internal, history);
+        let started = metadata.map(|(_, source)| (source, std::time::Instant::now()));
+        let mut route = crate::dns::outcome::RouteSource::Default;
+        let mode = if metadata.is_some() {
+            ResolveMode::Strict
+        } else {
+            ResolveMode::Compatibility
+        };
+        let result = forwarder
+            .resolve_inner(
+                &telemetry,
+                metadata.map_or(DnsRequestMeta::EMPTY, |(meta, _)| meta),
+                options,
+                mode,
+                history.then_some(&mut route),
+            )
+            .await;
+        if let Some((source, started)) = started
+            && service.observer.recording()
+        {
+            let failed;
+            let outcome = match &result {
+                Ok(outcome) => Some(outcome),
+                Err(_) => {
+                    failed = crate::dns::outcome::DnsOutcome::client_error(
+                        &telemetry,
+                        crate::dns::response::build_dns_servfail(query),
+                        route,
                     )
-                    .await;
-                if _service.observer.recording() {
-                    let failed;
-                    let outcome = match &result {
-                        Ok(outcome) => Some(outcome),
-                        Err(_) => {
-                            failed = crate::dns::outcome::DnsOutcome::client_error(
-                                query,
-                                IngressProfile::Internal,
-                                crate::dns::response::build_dns_servfail(query),
-                                route,
-                            )
-                            .ok();
-                            failed.as_ref()
-                        }
-                    };
-                    if let Some(outcome) = outcome {
-                        _service.observer.observe_client(
-                            query,
-                            IngressProfile::Internal,
-                            Some(_source),
-                            Some(outcome),
-                            outcome.rendered(),
-                            started.elapsed(),
-                        );
-                    }
+                    .ok();
+                    failed.as_ref()
                 }
-                result
-                    .map(|outcome| outcome.into_rendered())
-                    .map_err(Into::into)
+            };
+            if let Some(outcome) = outcome {
+                service.observer.observe_client(
+                    &telemetry,
+                    Some(source),
+                    Some(outcome),
+                    outcome.rendered(),
+                    started.elapsed(),
+                );
             }
-            None => forwarder
-                .resolve_inner(
-                    query,
-                    DnsRequestMeta::EMPTY,
-                    IngressProfile::Internal,
-                    options,
-                    ResolveMode::Compatibility,
-                    None,
-                )
-                .await
-                .map(|outcome| outcome.into_rendered())
-                .map_err(Into::into),
         }
+        result
+            .map(|outcome| outcome.into_rendered())
+            .map_err(Into::into)
     })
 }
 

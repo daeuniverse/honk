@@ -385,7 +385,7 @@ pub struct QueryContext {
     cacheable: bool,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum QueryError {
     #[error("DNS message is shorter than its header")]
     HeaderTruncated,
@@ -397,6 +397,50 @@ pub enum QueryError {
     MalformedEdnsOption,
     #[error("DNS message has trailing bytes")]
     TrailingBytes,
+}
+
+#[derive(Clone)]
+pub(crate) struct DnsQueryFact {
+    pub(crate) context: Result<QueryContext, QueryError>,
+    pub(crate) domain: Option<Arc<str>>,
+}
+
+impl DnsQueryFact {
+    pub(crate) fn parse(wire: &[u8], ingress: IngressProfile) -> Self {
+        let context = QueryContext::parse_with_profile(wire, ingress);
+        let domain = context
+            .as_ref()
+            .ok()
+            .and_then(QueryContext::qname)
+            .and_then(DnsName::to_domain_name)
+            .map(Into::into);
+        Self { context, domain }
+    }
+
+    pub(crate) fn retained_bytes(&self, query: &QueryContext) -> usize {
+        size_of::<Self>()
+            + 6 * size_of::<usize>()
+            + query.canonical_wire.len()
+            + self.domain.as_ref().map_or(0, |s| s.len())
+            + query.questions.capacity() * size_of::<Question>()
+            + query
+                .questions
+                .iter()
+                .map(|q| q.name.0.len())
+                .sum::<usize>()
+            + query
+                .edns
+                .as_ref()
+                .map_or(0, |e| e.option_codes.capacity() * size_of::<u16>())
+    }
+
+    pub(crate) fn matches(&self, wire: &[u8], ingress: IngressProfile) -> bool {
+        self.context.as_ref().is_ok_and(|q| {
+            q.ingress == ingress
+                && wire.get(..2) == Some(&q.txid.get().to_be_bytes())
+                && wire[2..] == q.canonical_wire[2..]
+        })
+    }
 }
 
 impl QueryContext {

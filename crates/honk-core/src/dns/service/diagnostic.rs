@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
+use super::super::DnsServiceBackend;
 use super::{
-    DnsService, DnsServiceBackend, FamilyResponses, NameResolutionError, OperationToken,
-    claimed_upstream, normalize_domain, resolve_alias, resolve_bootstrap, resolve_claimed,
+    DnsService, FamilyResponses, NameResolutionError, OperationToken, claimed_upstream,
+    normalize_domain, resolve_alias, resolve_bootstrap, resolve_claimed,
 };
 use crate::dns::forwarder::NodeHostAlias;
 use crate::dns::{
@@ -129,9 +130,9 @@ impl PinnedNameResolver {
                             TryAcquireError::NoPermits => PacketRejection::Capacity,
                             TryAcquireError::Closed => PacketRejection::Cancelled,
                         })?;
-                runtime.run(resolve).await??
+                self.service.observer.run(Some(runtime), resolve).await??
             }
-            None => resolve.await?,
+            None => self.service.observer.run(None, resolve).await??,
         }
     }
 
@@ -222,21 +223,36 @@ impl DnsService {
                     .runtime()
                     .try_acquire_query()
                     .map_err(|_| DiagnosticError::Unavailable)?;
-                lease
-                    .run(std::pin::pin!(run(
-                        &mut operation,
-                        lease.runtime().forwarder(),
-                        domain,
-                        types,
-                        options,
-                        deadline,
-                    )))
+                self.observer
+                    .run(
+                        Some(&lease),
+                        std::pin::pin!(run(
+                            &mut operation,
+                            lease.runtime().forwarder(),
+                            domain,
+                            types,
+                            options,
+                            deadline,
+                        )),
+                    )
                     .await
                     .map_err(|_| DiagnosticError::Unavailable)?
             }
-            DnsServiceBackend::Standalone(forwarder) => {
-                run(&mut operation, forwarder, domain, types, options, deadline).await
-            }
+            DnsServiceBackend::Standalone(forwarder) => self
+                .observer
+                .run(
+                    None,
+                    std::pin::pin!(run(
+                        &mut operation,
+                        forwarder,
+                        domain,
+                        types,
+                        options,
+                        deadline
+                    )),
+                )
+                .await
+                .map_err(|_| DiagnosticError::Unavailable)?,
         }
     }
 }
@@ -269,9 +285,8 @@ async fn run(
                     match tokio::time::timeout_at(
                         deadline,
                         forwarder.resolve_inner(
-                            &query,
+                            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
                             DnsRequestMeta::EMPTY,
-                            IngressProfile::Api,
                             options,
                             ResolveMode::Strict,
                             Some(&mut route),

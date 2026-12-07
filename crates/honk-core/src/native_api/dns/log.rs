@@ -123,9 +123,8 @@ fn page(
             }
         }
         let Some(answers) = records::page_row(
-            &entry.query,
+            entry.fact.context.as_ref().map_err(|_| unavailable(id))?,
             &entry.response,
-            entry.ingress,
             &mut budget,
             first,
         )
@@ -308,10 +307,13 @@ mod tests {
         let query = crate::dns::forwarder::build_dns_query(name, 1);
         let response = crate::dns::response::build_dns_refused(&query);
         store.capture(
-            &query,
-            IngressProfile::Udp {
-                advertised_size: 512,
-            },
+            &crate::observe::DnsTelemetry::new(
+                &query,
+                IngressProfile::Udp {
+                    advertised_size: 512,
+                },
+                false,
+            ),
             source,
             None,
             &response,
@@ -418,16 +420,14 @@ mod tests {
         let response = crate::dns::response::build_dns_refused(&query);
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:53000".parse().unwrap();
         store.capture(
-            &query,
-            IngressProfile::Api,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
             Some(mapped),
             None,
             &response,
             Duration::ZERO,
         );
         store.capture(
-            &query,
-            IngressProfile::Internal,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             None,
             None,
             &response,
@@ -435,8 +435,7 @@ mod tests {
         );
         assert_eq!(value(page_for_test(store)).await["total"], 0);
         store.capture(
-            &query,
-            IngressProfile::Internal,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             Some(mapped),
             None,
             &response,
@@ -499,8 +498,7 @@ mod tests {
         response.resize(response.len() + 60000, 0xab);
         for _ in 0..150 {
             store.capture(
-                &query,
-                IngressProfile::Tcp,
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
                 None,
                 &response,
@@ -530,8 +528,7 @@ mod tests {
         response.resize(response.len() + 60000, 0xab);
         for _ in 0..7 {
             store.capture(
-                &query,
-                IngressProfile::Tcp,
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
                 None,
                 &response,
@@ -592,8 +589,7 @@ mod tests {
         }
         capture(&store, "older.example", None);
         store.capture(
-            &query,
-            IngressProfile::Tcp,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
             None,
             None,
             &response,

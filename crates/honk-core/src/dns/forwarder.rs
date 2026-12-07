@@ -702,10 +702,11 @@ mod strategy {
             // Boxed: breaks the async recursion cycle through resolve_with_context
             // (the sibling uses the preferred qtype, so it never re-enters here).
             let sibling_options = options.sibling();
+            let sibling_query =
+                crate::observe::DnsTelemetry::new(&sibling_query, query.ingress(), false);
             let sibling = Box::pin(self.resolve_inner(
                 &sibling_query,
                 metadata,
-                query.ingress(),
                 &sibling_options,
                 mode,
                 None,

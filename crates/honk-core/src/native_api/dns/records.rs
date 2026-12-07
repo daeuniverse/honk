@@ -1,4 +1,4 @@
-use crate::dns::query::IngressProfile;
+use crate::dns::query::QueryContext;
 pub(crate) use crate::dns::response::presentation::{
     DnsAnswer, DnsQuestion, ProjectionError,
     answers::{project, status},
@@ -27,18 +27,18 @@ pub(crate) fn parse_type(value: &str) -> Option<u16> {
 /// always served, past the budget if it must, because its 65535-byte wire bounds the expansion and refusing it
 /// would strand every row after it. The budget is then spent, so the page ends with that row.
 pub(super) fn page_row(
-    query: &[u8],
+    query: &QueryContext,
     response: &[u8],
-    ingress: IngressProfile,
     budget: &mut usize,
     first: bool,
 ) -> Result<Option<Vec<DnsAnswer>>, ProjectionError> {
-    match project(query, response, ingress, budget) {
+    use crate::dns::response::presentation::answers::project_parsed;
+    match project_parsed(query, response, budget) {
         Ok(answers) => Ok(Some(answers)),
         Err(ProjectionError::Budget) if first => {
             *budget = 0;
             let mut unbounded = usize::MAX;
-            project(query, response, ingress, &mut unbounded).map(Some)
+            project_parsed(query, response, &mut unbounded).map(Some)
         }
         Err(ProjectionError::Budget) => Ok(None),
         Err(error) => Err(error),

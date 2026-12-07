@@ -51,7 +51,7 @@ pub(crate) struct Summary {
     pub network: Network,
     pub state: ConnectionState,
     pub pname: Option<String>,
-    pub connection_id: Option<String>,
+    pub connection_id: Option<uuid::Uuid>,
     pub outbound: Option<String>,
     pub chain: Vec<String>,
     pub chain_source: &'static str,
@@ -74,7 +74,6 @@ impl Summary {
             + self.started_at.capacity()
             + optional_bytes([
                 &self.pname,
-                &self.connection_id,
                 &self.outbound,
                 &self.rule_id,
                 &self.rule_generation_id,

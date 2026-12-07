@@ -1015,12 +1015,12 @@ impl ControlPlaneHandle {
                 &self.connection_tracker,
                 groups,
                 || {
-                    let id = uuid::Uuid::new_v4();
+                    let observed = endpoint.native.flow();
                     let (rule, rule_payload) =
                         matched_rule.unwrap_or_else(|| ("Fallback".to_string(), String::new()));
                     let (upload, download) = endpoint.byte_counters();
                     crate::connection_tracker::ConnectionEntry {
-                        id,
+                        id: observed.map_or_else(uuid::Uuid::new_v4, |flow| flow.key),
                         owner_uid: crate::connection_tracker::NO_UID.into(),
                         source: client_addr,
                         destination: original_dst,
@@ -1030,7 +1030,7 @@ impl ControlPlaneHandle {
                             .native_enabled()
                             .then(|| outbound_name.clone()),
                         rule_traffic,
-                        native_flow_id: endpoint.native.flow().map(|flow| flow.id().to_owned()),
+                        has_flow: observed.is_some(),
                         rule,
                         rule_payload,
                         chains: connection_chains(
@@ -1054,11 +1054,10 @@ impl ControlPlaneHandle {
                 },
             )
             .map_err(|()| anyhow::anyhow!("UDP endpoint retired before tracker publication"))?;
-        if let (Some(flow), Some(id)) = (endpoint.native.flow(), tracker_id) {
-            flow.attach_connection(
-                id.as_hyphenated()
-                    .encode_lower(&mut uuid::Uuid::encode_buffer()),
-            );
+        if tracker_id.is_some()
+            && let Some(flow) = endpoint.native.flow()
+        {
+            flow.attach_connection();
         }
         if let Some(uid) = &self.uid {
             uid.submit(

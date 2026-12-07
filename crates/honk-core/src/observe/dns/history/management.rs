@@ -2,8 +2,7 @@ use super::*;
 use parking_lot::MutexGuard;
 use std::ops::Deref;
 
-use crate::dns::outcome::RouteSource;
-use std::collections::VecDeque;
+use std::time::SystemTime;
 
 pub(crate) struct Entry {
     pub(crate) sequence: u64,
@@ -11,12 +10,11 @@ pub(crate) struct Entry {
     pub(crate) source: Option<SocketAddr>,
     pub(crate) question: DnsQuestion,
     pub(crate) qtype: u16,
-    pub(crate) query: Box<[u8]>,
+    pub(crate) fact: Arc<DnsQueryFact>,
     pub(crate) response: Box<[u8]>,
-    pub(crate) ingress: IngressProfile,
     pub(crate) cached: bool,
     pub(crate) upstream: Option<Box<str>>,
-    pub(crate) route: RouteSource,
+    pub(crate) route: crate::dns::outcome::RouteSource,
     pub(crate) elapsed: Duration,
     bytes: usize,
 }
@@ -28,17 +26,13 @@ impl RetainedRows for VecDeque<Entry> {
     fn evict(&mut self) -> Option<usize> {
         self.pop_front().map(|row| row.bytes)
     }
-    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         sequence: u64,
-        observed_at: SystemTime,
         source: Option<SocketAddr>,
-        question: DnsQuestion,
-        qtype: u16,
-        query: &[u8],
+        (question, qtype): (DnsQuestion, u16),
+        fact: Arc<DnsQueryFact>,
         response: &[u8],
-        ingress: IngressProfile,
         outcome: Option<&DnsOutcome>,
         elapsed: Duration,
         bytes: usize,
@@ -46,19 +40,20 @@ impl RetainedRows for VecDeque<Entry> {
         let cached = outcome.is_some_and(DnsOutcome::is_cached);
         self.push_back(Entry {
             sequence,
-            observed_at,
+            observed_at: SystemTime::now(),
             source,
             question,
             qtype,
-            query: query.into(),
+            fact,
             response: response.into(),
-            ingress,
             cached,
             upstream: outcome
                 .filter(|_| !cached)
                 .and_then(DnsOutcome::final_upstream)
                 .map(Into::into),
-            route: outcome.map_or(RouteSource::Default, |o| o.request_source),
+            route: outcome.map_or(crate::dns::outcome::RouteSource::Default, |o| {
+                o.request_source
+            }),
             elapsed,
             bytes,
         });
@@ -79,8 +74,8 @@ impl DnsRecorder {
         Self {
             instance,
             trace,
-            flows,
             row_bytes: size_of::<Entry>(),
+            flows,
             epoch: AtomicU64::new(0),
             inner: Mutex::new(Ring {
                 entries: Box::new(VecDeque::new()),

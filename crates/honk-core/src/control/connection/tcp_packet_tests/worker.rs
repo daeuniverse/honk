@@ -341,7 +341,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         let mut id = None;
         handle
             .connection_tracker
-            .visit(|entry| id = entry.native_flow_id.clone());
+            .visit(|entry| id = entry.has_flow.then(|| entry.id.to_string()));
         id.expect("recorded worker flow")
     };
     wire.endpoints.close();

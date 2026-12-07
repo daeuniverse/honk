@@ -699,7 +699,8 @@ impl ControlPlaneHandle {
                     crate::stats::OutboundKind::routed(&generation_group_manager, &outbound_name);
                 let mut outbound_guard =
                     Some(self.stats.track_connection(&outbound_name, outbound_kind));
-                flow.hold_packet_completion(&mut close, &mut outbound_guard, credit)?;
+                let observed_id = observation.flow().map(|flow| flow.key);
+                flow.hold_packet_completion(&mut close, &mut outbound_guard, observed_id, credit)?;
                 let close_catalog = pinned_native
                     .as_ref()
                     .map(|(_, catalog)| Arc::clone(catalog));
@@ -1005,6 +1006,7 @@ impl ControlPlaneHandle {
                         close_catalog.as_ref().map(|catalog| &catalog.groups),
                     );
                     flow.track_if_enabled(
+                        observed_id,
                         |id| {
                             let (rule, rule_payload) = matched_rule
                                 .unwrap_or_else(|| ("Fallback".to_string(), String::new()));
@@ -1018,7 +1020,7 @@ impl ControlPlaneHandle {
                                     .connection_tracker
                                     .native_enabled()
                                     .then(|| outbound_name.clone()),
-                                native_flow_id: observation.flow().map(|flow| flow.id().to_owned()),
+                                has_flow: observed_id.is_some(),
                                 rule_traffic,
                                 rule,
                                 rule_payload,
@@ -1052,11 +1054,7 @@ impl ControlPlaneHandle {
                 };
                 if let Some(conn_id) = tracker_id {
                     if let Some(native) = observation.flow() {
-                        native.attach_connection(
-                            conn_id
-                                .as_hyphenated()
-                                .encode_lower(&mut uuid::Uuid::encode_buffer()),
-                        );
+                        native.attach_connection();
                     }
                     self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
                 }

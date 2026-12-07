@@ -243,6 +243,7 @@ impl FlowGuard {
 }
 
 impl FlowGuard {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -489,20 +490,12 @@ impl FlowGuard {
         });
     }
 
-    pub(crate) fn attach_connection(&self, id: &str) {
-        let Some(store) = self.store.upgrade() else {
-            return;
-        };
-        store.mutate(&self.key, |record| {
-            if !safe_text(id) {
-                return !std::mem::replace(&mut record.redacted, true);
-            }
-            if record.summary.connection_id.as_deref() == Some(id) {
-                return false;
-            }
-            record.summary.connection_id = Some(id.to_owned());
-            true
-        });
+    pub(crate) fn attach_connection(&self) {
+        if let Some(store) = self.store.upgrade() {
+            store.mutate(&self.key, |record| {
+                record.summary.connection_id.replace(self.key).is_none()
+            });
+        }
     }
 
     pub(crate) fn transition(

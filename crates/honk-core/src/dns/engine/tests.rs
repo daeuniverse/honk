@@ -462,9 +462,8 @@ async fn stale_outcome_covers_upstream_error_and_servfail_without_sleeping() {
     let cache = Arc::new(Mutex::new(DnsCache::new(8)));
     let routing = router("first", Vec::new(), None);
     let engine = super::DnsEngine::from_router(&routing, None).expect("engine");
-    let prepared = engine
-        .prepare(&query, DnsRequestMeta::EMPTY, IngressProfile::Internal)
-        .expect("prepared");
+    let fact = crate::dns::query::DnsQueryFact::parse(&query, IngressProfile::Internal);
+    let prepared = engine.prepare(&fact).expect("prepared");
     let RequestPlan::Exchange(scope) = prepared.plan() else {
         panic!("exchange plan");
     };
@@ -525,9 +524,8 @@ async fn packet_rejection_does_not_serve_expired_positive() {
     let cache = Arc::new(Mutex::new(DnsCache::new(8)));
     let routing = router("first", Vec::new(), None);
     let engine = DnsEngine::from_router(&routing, None).expect("engine");
-    let prepared = engine
-        .prepare(&query, DnsRequestMeta::EMPTY, IngressProfile::Internal)
-        .expect("prepared");
+    let fact = crate::dns::query::DnsQueryFact::parse(&query, IngressProfile::Internal);
+    let prepared = engine.prepare(&fact).expect("prepared");
     let RequestPlan::Exchange(scope) = prepared.plan() else {
         panic!("exchange plan");
     };
@@ -584,7 +582,8 @@ fn engine_rejects_multiple_questions_before_policy_planning() {
     let router = DnsRouter::new(&DnsRouting::default()).expect("router");
     let engine = DnsEngine::from_router(&router, None).expect("engine");
 
-    let result = engine.prepare(&wire, DnsRequestMeta::EMPTY, IngressProfile::Internal);
+    let fact = crate::dns::query::DnsQueryFact::parse(&wire, IngressProfile::Internal);
+    let result = engine.prepare(&fact);
 
     assert!(matches!(result, Err(EngineError::MultipleQuestions)));
 }

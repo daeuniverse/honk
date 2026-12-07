@@ -2349,10 +2349,15 @@ impl EndpointRuntime {
                                         }
                                     };
                                     {
-                                        let reply = std::pin::pin!(reply);
-                                        let reply = crate::observe::flows::dns::client_scope(
+                                        let telemetry = crate::observe::DnsTelemetry::new(
                                             &bytes,
                                             validated.ingress(),
+                                            observer.is_some()
+                                                || dns.dns_service().observer.recording(),
+                                        );
+                                        let reply = std::pin::pin!(reply);
+                                        let reply = crate::observe::flows::dns::client_scope(
+                                            &telemetry,
                                             crate::dns::query::DnsRequestMeta::new(
                                                 Some(source.ip()),
                                                 Some(destination),
@@ -2365,8 +2370,7 @@ impl EndpointRuntime {
                                         }
                                         if binding.is_none_or(AuxiliaryWork::is_active) {
                                             dns.dns_service().observer.observe_client(
-                                                &bytes,
-                                                validated.ingress(),
+                                                &telemetry,
                                                 Some(source),
                                                 None,
                                                 &response,

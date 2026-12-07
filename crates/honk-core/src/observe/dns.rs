@@ -13,6 +13,37 @@ pub(crate) mod history;
 
 pub(crate) use history::DnsRecorder;
 
+/// The shared fact belongs to these wire bytes and ingress, never to a flow or a cache key.
+pub(crate) struct DnsTelemetry<'a> {
+    pub(crate) wire: &'a [u8],
+    pub(crate) ingress: IngressProfile,
+    pub(crate) shared: Option<Arc<crate::dns::query::DnsQueryFact>>,
+}
+
+impl<'a> DnsTelemetry<'a> {
+    pub(crate) fn new(wire: &'a [u8], ingress: IngressProfile, history: bool) -> Self {
+        let shared = (history || honk_outbound::runtime::flow_observation::current().is_some())
+            .then(|| super::flows::dns::shared_fact(wire, ingress));
+        Self {
+            wire,
+            ingress,
+            shared,
+        }
+    }
+
+    pub(crate) fn fact(&self) -> std::borrow::Cow<'_, crate::dns::query::DnsQueryFact> {
+        self.shared.as_deref().map_or_else(
+            || {
+                std::borrow::Cow::Owned(crate::dns::query::DnsQueryFact::parse(
+                    self.wire,
+                    self.ingress,
+                ))
+            },
+            std::borrow::Cow::Borrowed,
+        )
+    }
+}
+
 impl DnsRecorder {
     pub(crate) fn record_flow(
         &self,
@@ -42,8 +73,7 @@ impl DnsObserver {
 
     pub(crate) fn observe_client(
         &self,
-        query: &[u8],
-        ingress: IngressProfile,
+        query: &DnsTelemetry<'_>,
         source: Option<SocketAddr>,
         outcome: Option<&DnsOutcome>,
         response: &[u8],
@@ -54,27 +84,34 @@ impl DnsObserver {
         }
         let recorder = self.0.owner.read().upgrade();
         if let Some(recorder) = recorder {
-            recorder.capture(query, ingress, source, outcome, response, elapsed);
+            recorder.capture(query, source, outcome, response, elapsed);
         }
     }
 
-    /// Captures the recorder for one operation, only inside an observed flow.
-    pub(crate) fn operation(&self) -> DnsOperation {
-        DnsOperation(
-            if honk_outbound::runtime::flow_observation::current().is_some() {
-                self.0.owner.read().clone()
-            } else {
-                Weak::new()
-            },
-        )
-    }
-}
-
-pub(crate) struct DnsOperation(Weak<DnsRecorder>);
-
-impl DnsOperation {
-    pub(crate) fn scope<F: Future>(&self, operation: F) -> impl Future<Output = F::Output> {
-        super::flows::dns::scope_api(self.0.clone(), operation)
+    pub(crate) async fn run<T>(
+        &self,
+        lease: Option<&crate::dns::runtime::RuntimeLease>,
+        future: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) -> Result<T, crate::dns::runtime::RuntimeCancelled> {
+        let operation = std::pin::pin!(async {
+            let Some(observer) = honk_outbound::runtime::flow_observation::current() else {
+                return future.await;
+            };
+            let mut binding = super::flows::dns::DnsContext::current();
+            let mut context = observer.context();
+            if let Some(lease) = lease {
+                context.generation = lease.runtime().generation().get();
+                binding.catalog = lease.runtime().flow_catalog();
+            }
+            binding.recorder = self.0.owner.read().clone();
+            binding
+                .scope(observer.with_context(context).scope(future))
+                .await
+        });
+        match lease {
+            Some(lease) => lease.run(operation).await,
+            None => Ok(operation.await),
+        }
     }
 }
 
@@ -99,10 +136,13 @@ mod tests {
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         let record = || {
             service.observe_client(
-                &query,
-                IngressProfile::Udp {
-                    advertised_size: 512,
-                },
+                &DnsTelemetry::new(
+                    &query,
+                    IngressProfile::Udp {
+                        advertised_size: 512,
+                    },
+                    service.recording(),
+                ),
                 None,
                 None,
                 &response,
@@ -130,14 +170,13 @@ mod tests {
                 "the evicted row must not become the new owner’s cursor"
             );
             assert!(row.observed_at >= started && row.observed_at <= std::time::SystemTime::now());
-            assert_eq!(
-                (&*row.query, &*row.response),
-                (query.as_slice(), response.as_slice())
-            );
+            let context = row.fact.context.as_ref().unwrap();
+            assert!(row.fact.matches(&query, context.ingress()));
+            assert_eq!(&*row.response, response.as_slice());
             assert_eq!(row.question.name, "plane.test.");
             assert_eq!(row.qtype, 1);
             assert_eq!(
-                row.ingress,
+                context.ingress(),
                 IngressProfile::Udp {
                     advertised_size: 512
                 }

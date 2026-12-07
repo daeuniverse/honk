@@ -76,7 +76,7 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
         destination: "203.0.113.2:443".parse().unwrap(),
         proxy: "direct".to_string(),
         routed_outbound: None,
-        native_flow_id: None,
+        has_flow: false,
         rule_traffic: None,
         rule: "Fallback".to_string(),
         rule_payload: String::new(),

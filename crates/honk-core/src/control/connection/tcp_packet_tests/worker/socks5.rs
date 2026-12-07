@@ -314,7 +314,7 @@ async fn authenticated_socks5_transfers_the_winning_socket() -> anyhow::Result<(
                 let mut flow_id = None;
                 f.handle
                     .connection_tracker
-                    .visit(|e| flow_id = e.native_flow_id.clone());
+                    .visit(|e| flow_id = e.has_flow.then(|| e.id.to_string()));
                 let flow_id = flow_id.unwrap();
                 f.until(|f| {
                     f.native.flows.test_detail(&flow_id)["trace"]["steps"]
@@ -504,11 +504,8 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
         f.until(|f| f.wire.driver.tun_direct_attached()).await?;
         let [entry]: [_; 1] = f.handle.connection_tracker.snapshot().try_into().unwrap();
         assert_eq!((entry.upload, entry.download), (0, 0));
-        f.handle.connection_tracker.visit(|entry| {
-            let detail = f
-                .native
-                .flows
-                .test_detail(entry.native_flow_id.as_ref().unwrap());
+        {
+            let detail = f.native.flows.test_detail(&entry.id);
             let steps = detail["trace"]["steps"].as_array().unwrap();
             assert!(
                 steps
@@ -520,7 +517,7 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
                     .iter()
                     .any(|s| s["data"]["milestone"] == "first_reply")
             );
-        });
+        }
         let tracker = Arc::clone(&f.handle.connection_tracker);
         assert_eq!(
             f.wire.driving(tracker.close_id(&entry.id)).await?,

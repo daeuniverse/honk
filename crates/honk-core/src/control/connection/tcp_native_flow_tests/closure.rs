@@ -129,7 +129,7 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
                 destination: "192.0.2.1:443".parse().unwrap(),
                 proxy: "direct".into(),
                 routed_outbound: None,
-                native_flow_id: None,
+                has_flow: false,
                 rule_traffic: None,
                 rule: String::new(),
                 rule_payload: String::new(),

@@ -356,8 +356,8 @@ pub(super) struct TrafficRates {
 
 #[derive(Clone, Serialize)]
 pub(super) struct Connection {
-    pub(super) id: String,
-    pub(super) flow_id: Option<String>,
+    pub(super) id: uuid::Uuid,
+    pub(super) flow_id: Option<uuid::Uuid>,
     pub(super) owner_uid: Option<u32>,
     pub(super) pname: Option<String>,
     pub(super) state: &'static str,

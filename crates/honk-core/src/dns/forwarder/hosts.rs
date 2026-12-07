@@ -564,7 +564,7 @@ impl DnsForwarder {
     pub(crate) async fn resolve_hosts_alias(
         &self,
         engine: &DnsEngine,
-        parsed: &ParsedQuery,
+        parsed: &ParsedQuery<'_>,
         raw_query: &[u8],
         chain: &[&str],
         metadata: DnsRequestMeta,
@@ -577,9 +577,8 @@ impl DnsForwarder {
         let target_query = retarget_query(raw_query, parsed.query(), target)?;
         let target = resolve_with_owner(
             self,
-            &target_query,
+            &crate::observe::DnsTelemetry::new(&target_query, ingress, false),
             metadata,
-            ingress,
             options,
             mode,
             ResolveExecution::foreground(publication_epoch),

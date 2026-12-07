@@ -262,12 +262,16 @@ impl TcpFlow {
         &mut self,
         close: &mut Option<CloseCompletion>,
         outbound: &mut Option<crate::stats::ActiveConnectionGuard>,
+        observed_id: Option<uuid::Uuid>,
         credit: Option<MemoryReservation>,
     ) -> std::io::Result<()> {
         let Self::Packet(flow) = self else {
             return Ok(());
         };
-        let tracker_id = flow.tracker.is_enabled().then(uuid::Uuid::new_v4);
+        let tracker_id = flow
+            .tracker
+            .is_enabled()
+            .then(|| observed_id.unwrap_or_else(uuid::Uuid::new_v4));
         let ack = RetireAck {
             close: close.take(),
             outbound: outbound.take(),
@@ -280,11 +284,15 @@ impl TcpFlow {
 
     pub(super) fn track_if_enabled(
         &mut self,
+        observed_id: Option<uuid::Uuid>,
         make_entry: impl FnOnce(uuid::Uuid) -> crate::connection_tracker::ConnectionEntry,
         owner: ConnectionOwner,
     ) -> Option<uuid::Uuid> {
         match self {
-            Self::Kernel(flow) => flow.track_if_enabled(|| make_entry(uuid::Uuid::new_v4()), owner),
+            Self::Kernel(flow) => flow.track_if_enabled(
+                || make_entry(observed_id.unwrap_or_else(uuid::Uuid::new_v4)),
+                owner,
+            ),
             Self::Packet(flow) => {
                 if !flow.tracker.is_enabled() {
                     return None;

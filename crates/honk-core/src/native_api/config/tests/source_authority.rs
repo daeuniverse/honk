@@ -585,12 +585,12 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
         crate::observe::vocab::RoutingSource::Evaluation,
     );
     state.tracker.register(ConnectionEntry {
-        id: uuid::uuid!("00000000-0000-0000-0000-000000000013"),
+        id: flow.key,
         source: "192.0.2.1:31000".parse().unwrap(),
         destination: "198.51.100.1:443".parse().unwrap(),
         proxy: "leaf".into(),
         routed_outbound: Some("group/name@host".into()),
-        native_flow_id: Some(flow.id().into()),
+        has_flow: true,
         rule_traffic: None,
         rule: String::new(),
         rule_payload: String::new(),
@@ -607,7 +607,7 @@ async fn connection_projection_masks_listener_values_without_losing_flow_referen
     });
     let value = fixture.get("/api/v1/connections?detail=full").await;
     let row = &value["tcp"][0];
-    assert_eq!(row["id"], "00000000-0000-0000-0000-000000000013");
+    assert_eq!(row["id"], flow.id());
     assert_eq!(row["flow_id"], flow.id());
     let recorded = state.observation.core.flows.test_detail(flow.id());
     assert_eq!(row["started_at"], recorded["started_at"]);

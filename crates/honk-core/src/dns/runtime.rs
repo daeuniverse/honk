@@ -164,6 +164,10 @@ impl DnsRuntime {
         );
     }
 
+    pub(crate) fn flow_catalog(&self) -> Option<Arc<crate::observe::catalog::CatalogIdentity>> {
+        self.flow_catalog.get().cloned()
+    }
+
     pub(crate) fn state(&self) -> RuntimeState {
         RuntimeState::from_raw(self.state.load(Ordering::Acquire))
     }
@@ -361,24 +365,6 @@ impl RuntimeLease {
         if self.runtime.cancellation_requested.load(Ordering::Acquire) {
             return Err(self.cancelled().await);
         }
-        let observer = honk_outbound::runtime::flow_observation::current().map(|observer| {
-            let mut context = observer.context();
-            context.generation = self.runtime.generation().get();
-            observer.with_context(context)
-        });
-        let operation = async {
-            match observer {
-                Some(observer) => {
-                    crate::observe::flows::dns::scope_catalog(
-                        self.runtime.flow_catalog.get().cloned(),
-                        observer.scope(operation),
-                    )
-                    .await
-                }
-                None => operation.await,
-            }
-        };
-        let operation = std::pin::pin!(operation);
         let operation = async {
             if self.runtime.lifecycle_enabled.load(Ordering::Acquire) {
                 self.runtime

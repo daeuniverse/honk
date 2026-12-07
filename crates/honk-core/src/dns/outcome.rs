@@ -151,26 +151,25 @@ pub(crate) struct OutcomeParts {
 
 impl DnsOutcome {
     pub(crate) fn client_error(
-        query: &[u8],
-        ingress: super::query::IngressProfile,
+        query: &crate::observe::DnsTelemetry<'_>,
         rendered: Vec<u8>,
         source: RouteSource,
     ) -> Result<Self, Vec<u8>> {
-        let Some((domain, qtype)) = super::query::QueryContext::parse_with_profile(query, ingress)
-            .ok()
-            .and_then(|query| {
-                let domain = query.qname().and_then(|name| name.to_domain_name())?;
-                Some((domain, query.qtype().map_or(0, super::query::QType::get)))
-            })
-        else {
+        let fact = query.fact();
+        let Some((domain, qtype)) = fact.domain.as_ref().zip(
+            fact.context
+                .as_ref()
+                .ok()
+                .and_then(super::query::QueryContext::qtype),
+        ) else {
             return Err(rendered);
         };
         Ok(Self::new(OutcomeParts {
             status: OutcomeStatus::Rejected,
             response_class: super::engine::classify_response(&rendered),
             provenance: Provenance::Fresh,
-            domain: domain.into(),
-            qtype,
+            domain: Arc::clone(domain),
+            qtype: qtype.get(),
             answer_ips: Vec::new(),
             expiry: EffectiveExpiry::do_not_cache(),
             logical_upstream: None,

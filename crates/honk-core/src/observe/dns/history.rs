@@ -1,19 +1,21 @@
 //! Process-scoped client DNS history; retained wire is never a clipped RRset.
 
-use super::Binding;
+use super::{Binding, DnsTelemetry};
 use crate::observe::{TraceMask, flows::FlowStore};
 use std::net::SocketAddr;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
 use crate::dns::outcome::DnsOutcome;
-use crate::dns::query::IngressProfile;
+use crate::dns::query::{DnsQueryFact, IngressProfile};
 use crate::dns::response::presentation::{self, DnsQuestion};
+#[cfg(any(test, feature = "native-api"))]
+use std::collections::VecDeque;
 
 #[cfg(any(test, feature = "native-api"))]
 pub(crate) mod management;
@@ -28,7 +30,6 @@ pub(crate) struct DnsRecorder {
     inner: Mutex<Ring>,
 }
 
-/// Only an attached client history retains rows. Validation, source time, sequence and admission stay with the recorder.
 trait RetainedRows: Send + Sync {
     fn len(&self) -> usize;
     fn evict(&mut self) -> Option<usize>;
@@ -36,19 +37,16 @@ trait RetainedRows: Send + Sync {
     fn push(
         &mut self,
         sequence: u64,
-        observed_at: SystemTime,
         source: Option<SocketAddr>,
-        question: DnsQuestion,
-        qtype: u16,
-        query: &[u8],
+        question: (DnsQuestion, u16),
+        fact: Arc<DnsQueryFact>,
         response: &[u8],
-        ingress: IngressProfile,
         outcome: Option<&DnsOutcome>,
         elapsed: Duration,
         bytes: usize,
     );
     #[cfg(any(test, feature = "native-api"))]
-    fn view(&mut self) -> &mut std::collections::VecDeque<management::Entry>;
+    fn view(&mut self) -> &mut VecDeque<management::Entry>;
 }
 
 struct Ring {
@@ -60,27 +58,32 @@ struct Ring {
 }
 
 impl DnsRecorder {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture(
         &self,
-        query: &[u8],
-        ingress: IngressProfile,
+        query: &DnsTelemetry<'_>,
         source: Option<SocketAddr>,
         outcome: Option<&DnsOutcome>,
         response: &[u8],
         elapsed: Duration,
     ) {
         let epoch = self.epoch.load(Ordering::Acquire);
-        if !self.trace.active(TraceMask::DNS_HISTORY)
-            || matches!(ingress, IngressProfile::Api)
-            || (matches!(ingress, IngressProfile::Internal) && source.is_none())
+        if !self.recording()
+            || query.wire.len() > usize::from(u16::MAX)
+            || matches!(query.ingress, IngressProfile::Api)
+            || (matches!(query.ingress, IngressProfile::Internal) && source.is_none())
         {
             return;
         }
-        let Ok(context) = presentation::context(query, ingress) else {
+        let fact = query
+            .shared
+            .clone()
+            .unwrap_or_else(|| Arc::new(DnsQueryFact::parse(query.wire, query.ingress)));
+        let Ok(context) = &fact.context else {
             return;
         };
-        if presentation::measure(&context, response, usize::MAX).is_err() {
+        if context.questions().len() != 1
+            || presentation::measure(context, response, usize::MAX).is_err()
+        {
             return;
         }
         let Some(qtype) = context.qtype().map(|value| value.get()) else {
@@ -91,18 +94,18 @@ impl DnsRecorder {
             .filter(|_| !cached)
             .and_then(DnsOutcome::final_upstream);
         let metadata = upstream.map_or(0, str::len);
-        if query
-            .len()
+        let resident = fact.retained_bytes(context);
+        if resident
             .saturating_add(response.len())
             .saturating_add(metadata + 2048 + self.row_bytes)
             > MAX_BYTES
         {
             return;
         }
-        let Ok(question) = presentation::question(query, ingress) else {
+        let Ok(question) = presentation::parsed_question(context) else {
             return;
         };
-        let bytes = query.len()
+        let bytes = resident
             + response.len()
             + metadata
             + question.name.capacity()
@@ -127,13 +130,10 @@ impl DnsRecorder {
         ring.bytes += bytes;
         ring.entries.push(
             sequence,
-            SystemTime::now(),
             source,
-            question,
-            qtype,
-            query,
+            (question, qtype),
+            fact,
             response,
-            ingress,
             outcome,
             elapsed,
             bytes,

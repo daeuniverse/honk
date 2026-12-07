@@ -229,9 +229,12 @@ fn page(
                 entry.response.as_ref().filter(|_| entry.negative.is_none())
             {
                 let Some(answers) = records::page_row(
-                    entry.key.wire_identity(),
+                    &crate::dns::response::presentation::context(
+                        entry.key.wire_identity(),
+                        entry.key.ingress(),
+                    )
+                    .map_err(|_| unavailable(id))?,
                     response,
-                    entry.key.ingress(),
                     &mut budget,
                     first,
                 )

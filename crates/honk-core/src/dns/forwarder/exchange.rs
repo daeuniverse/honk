@@ -215,9 +215,8 @@ impl DnsForwarder {
         let spawned = self.refresh_tasks.spawn(async move {
             let result = crate::dns::engine::pipeline::resolve_with_owner(
                 &this,
-                &query,
+                &crate::observe::DnsTelemetry::new(&query, ingress, false),
                 metadata,
-                ingress,
                 &options,
                 mode,
                 crate::dns::engine::pipeline::ResolveExecution::refresh(

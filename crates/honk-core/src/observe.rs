@@ -8,7 +8,7 @@ pub(crate) mod meter;
 pub(crate) mod rules;
 pub(crate) mod vocab;
 
-pub(crate) use dns::{DnsObserver, DnsOperation, DnsRecorder};
+pub(crate) use dns::{DnsObserver, DnsRecorder, DnsTelemetry};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

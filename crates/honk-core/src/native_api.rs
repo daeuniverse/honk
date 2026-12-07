@@ -664,8 +664,8 @@ impl Ord for Candidate {
 
 fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
     Connection {
-        id: entry.id.to_string(),
-        flow_id: entry.native_flow_id.clone(),
+        id: entry.id,
+        flow_id: entry.has_flow.then_some(entry.id),
         owner_uid: entry.owner_uid(),
         pname: entry.process.clone(),
         state: "active",
@@ -724,13 +724,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         if selected.len() == limit {
             let worst = selected.peek().expect("nonzero limit");
             if entry.start_time < worst.observed
-                || (entry.start_time == worst.observed
-                    && entry
-                        .id
-                        .as_hyphenated()
-                        .encode_lower(&mut uuid::Uuid::encode_buffer())
-                        .as_bytes()
-                        >= worst.value.id.as_bytes())
+                || (entry.start_time == worst.observed && entry.id >= worst.value.id)
             {
                 return;
             }
@@ -749,7 +743,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
     for mut entry in selected.into_sorted_vec() {
         // A tracker guard must be released before reading the flow recorder.
         let value = &mut entry.value;
-        let found = value.flow_id.as_deref().and_then(|id| {
+        let found = value.flow_id.as_ref().and_then(|id| {
             state.observation.core.flows.with_summary(id, |summary| {
                 value.chain.clone_from(&summary.chain);
                 value.chain_source = summary.chain_source;

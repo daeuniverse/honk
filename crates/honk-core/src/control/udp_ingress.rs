@@ -706,33 +706,38 @@ impl UdpLoopState {
                         "client_send_failed",
                     );
                 };
-                let finish = move |query: &mut RefusedQuery, response: &[u8], started: Instant| {
-                    observation.finish(
-                        crate::observe::vocab::ConnectionState::Closed,
-                        "dns_refusal_completed",
-                    );
-                    let history = dns_controller.dns_service();
-                    if history.observer.recording() {
-                        history.observer.observe_client(
-                            query.wire(response),
-                            ingress,
-                            Some(src_addr),
-                            None,
-                            response,
-                            started.elapsed(),
+                let finish =
+                    move |query: &mut RefusedQuery, response: &[u8], started: Instant, shared| {
+                        observation.finish(
+                            crate::observe::vocab::ConnectionState::Closed,
+                            "dns_refusal_completed",
                         );
-                    }
-                    drop((udp_permit, guard));
-                };
+                        let history = dns_controller.dns_service();
+                        if history.observer.recording() {
+                            history.observer.observe_client(
+                                &crate::observe::DnsTelemetry {
+                                    wire: query.wire(response),
+                                    ingress,
+                                    shared,
+                                },
+                                Some(src_addr),
+                                None,
+                                response,
+                                started.elapsed(),
+                            );
+                        }
+                        drop((udp_permit, guard));
+                    };
                 // Keep the lookup scope out of the unrecorded Tokio task's allocation.
                 if let Some(observer) = observer {
                     self.udp_pool.spawn_slow_path(async move {
                         let started = Instant::now();
                         let operation = std::pin::pin!(reply(&response));
+                        let telemetry =
+                            crate::observe::DnsTelemetry::new(query.wire(&response), ingress, true);
                         observer
                             .scope(crate::observe::flows::dns::client_scope(
-                                query.wire(&response),
-                                ingress,
+                                &telemetry,
                                 crate::dns::query::DnsRequestMeta::new(
                                     Some(src_addr.ip()),
                                     Some(original_dst),
@@ -740,13 +745,14 @@ impl UdpLoopState {
                                 operation,
                             ))
                             .await;
-                        finish(&mut query, &response, started);
+                        let shared = telemetry.shared;
+                        finish(&mut query, &response, started, shared);
                     });
                 } else {
                     self.udp_pool.spawn_slow_path(async move {
                         let started = Instant::now();
                         reply(&response).await;
-                        finish(&mut query, &response, started);
+                        finish(&mut query, &response, started, None);
                     });
                 }
             }

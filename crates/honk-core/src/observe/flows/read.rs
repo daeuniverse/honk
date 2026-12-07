@@ -126,14 +126,14 @@ impl FlowStore {
 
     pub(crate) fn with_summary<T>(
         &self,
-        flow_id: &str,
+        flow_id: &Uuid,
         project: impl FnOnce(&Summary) -> T,
     ) -> Option<T> {
         let mut store = self.inner.lock();
         self.prune(&mut store, Instant::now());
         store
             .records
-            .lookup(flow_id)
+            .get(flow_id)
             .map(|record| project(&record.summary))
     }
 
@@ -310,7 +310,7 @@ impl Filters {
             && self
                 .connection_id
                 .as_ref()
-                .is_none_or(|id| record.summary.connection_id.as_ref() == Some(id))
+                .is_none_or(|id| record.summary.connection_id.is_some() && record.id() == id)
     }
 }
 

@@ -3063,32 +3063,39 @@ async fn native_dns_selection_keeps_catalog_ownership_across_reload_and_rejectio
             .observer(active_generation, None, "dial_target")
             .unwrap();
         observer
-            .scope(crate::observe::flows::dns::scope_api(
-                Arc::downgrade(&native.dns),
-                lease.run(std::pin::pin!(async {
-                    let observer = honk_outbound::runtime::flow_observation::current().unwrap();
-                    let plan = observer.sync_scope(|| {
-                        resolve_outbound_plan_for_target(
-                            config,
-                            manager,
-                            "catalog-root",
-                            &score_reload_context(),
-                            OutboundConstraint::Any,
-                        )
-                    });
-                    let selections = crate::observe::flows::dns::selection_evaluated(
-                        plan.observation.as_deref(),
-                    );
-                    assert_eq!(
-                        selections[0].member_id.as_deref(),
-                        Some(honk_config::config::DIRECT_NODE_ID.to_string().as_str()),
-                    );
-                    (
-                        observer.context().generation,
-                        selections[0].group_id.clone(),
+            .scope(async {
+                let service = crate::observe::DnsObserver::default();
+                service.attach(&native.dns);
+                service
+                    .run(
+                        Some(lease),
+                        std::pin::pin!(async {
+                            let observer =
+                                honk_outbound::runtime::flow_observation::current().unwrap();
+                            let plan = observer.sync_scope(|| {
+                                resolve_outbound_plan_for_target(
+                                    config,
+                                    manager,
+                                    "catalog-root",
+                                    &score_reload_context(),
+                                    OutboundConstraint::Any,
+                                )
+                            });
+                            let selections = crate::observe::flows::dns::selection_evaluated(
+                                plan.observation.as_deref(),
+                            );
+                            assert_eq!(
+                                selections[0].member_id.as_deref(),
+                                Some(honk_config::config::DIRECT_NODE_ID.to_string().as_str()),
+                            );
+                            (
+                                observer.context().generation,
+                                selections[0].group_id.clone(),
+                            )
+                        }),
                     )
-                })),
-            ))
+                    .await
+            })
             .await
             .unwrap()
     }

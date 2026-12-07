@@ -214,11 +214,14 @@ async fn truncated_upstream_response_is_not_cached_or_projected() {
         .dns_service()
         .resolve_client_outcome_with_runtime(
             &runtime,
-            &query,
+            &crate::observe::DnsTelemetry::new(
+                &query,
+                IngressProfile::Udp {
+                    advertised_size: 1232,
+                },
+                false,
+            ),
             DnsRequestMeta::EMPTY,
-            IngressProfile::Udp {
-                advertised_size: 1232,
-            },
             None,
         )
         .await

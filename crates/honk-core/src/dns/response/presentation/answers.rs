@@ -6,13 +6,20 @@ pub(crate) fn project(
     ingress: IngressProfile,
     budget: &mut usize,
 ) -> Result<Vec<DnsAnswer>, ProjectionError> {
-    let query = context(query, ingress)?;
-    let charge = measure(&query, response, *budget)?;
+    project_parsed(&context(query, ingress)?, response, budget)
+}
+
+pub(crate) fn project_parsed(
+    query: &QueryContext,
+    response: &[u8],
+    budget: &mut usize,
+) -> Result<Vec<DnsAnswer>, ProjectionError> {
+    let charge = measure(query, response, *budget)?;
     // The complete expansion is charged before allocating any answer strings/vector.
     *budget -= charge;
     let mut answers = Vec::with_capacity(usize::from(read_u16(response, 6)?));
     let mut result: Result<(), ProjectionError> = Ok(());
-    visit_response(&query, response, |record| {
+    visit_response(query, response, |record| {
         if record.section != Section::Answer || result.is_err() {
             return;
         }

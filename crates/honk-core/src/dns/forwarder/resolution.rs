@@ -1,5 +1,6 @@
 use crate::dns::outcome::{DnsOutcome, OutcomeStatus, ResponseClass};
 use crate::dns::query::{DnsRequestMeta, IngressProfile};
+use crate::observe::DnsTelemetry;
 
 use super::{DnsForwardError, DnsForwarder, ResolveMode, ResolveOptions};
 
@@ -16,17 +17,8 @@ impl DnsForwarder {
         raw_query: &[u8],
         ingress: IngressProfile,
     ) -> anyhow::Result<Vec<u8>> {
-        Ok(self
-            .resolve_inner(
-                raw_query,
-                DnsRequestMeta::EMPTY,
-                ingress,
-                &ResolveOptions::default(),
-                ResolveMode::Compatibility,
-                None,
-            )
-            .await?
-            .into_rendered())
+        self.resolve_with_context_and_profile(raw_query, DnsRequestMeta::EMPTY, ingress)
+            .await
     }
 
     /// Resolve a raw DNS query with caller metadata.
@@ -48,30 +40,10 @@ impl DnsForwarder {
     ) -> anyhow::Result<Vec<u8>> {
         Ok(self
             .resolve_inner(
-                raw_query,
+                &DnsTelemetry::new(raw_query, ingress, false),
                 metadata,
-                ingress,
                 &ResolveOptions::default(),
                 ResolveMode::Compatibility,
-                None,
-            )
-            .await?
-            .into_rendered())
-    }
-
-    pub(crate) async fn resolve_strict_with_context_and_profile(
-        &self,
-        raw_query: &[u8],
-        metadata: DnsRequestMeta,
-        ingress: IngressProfile,
-    ) -> anyhow::Result<Vec<u8>> {
-        Ok(self
-            .resolve_inner(
-                raw_query,
-                metadata,
-                ingress,
-                &ResolveOptions::default(),
-                ResolveMode::Strict,
                 None,
             )
             .await?
@@ -99,9 +71,8 @@ impl DnsForwarder {
         ingress: IngressProfile,
     ) -> Result<DnsOutcome, DnsForwardError> {
         self.resolve_inner(
-            raw_query,
+            &DnsTelemetry::new(raw_query, ingress, false),
             metadata,
-            ingress,
             &ResolveOptions::default(),
             ResolveMode::Strict,
             None,
@@ -111,26 +82,23 @@ impl DnsForwarder {
 
     pub(crate) async fn resolve_inner(
         &self,
-        raw_query: &[u8],
+        query: &DnsTelemetry<'_>,
         metadata: DnsRequestMeta,
-        ingress: IngressProfile,
         options: &ResolveOptions,
         mode: ResolveMode,
         evidence: Option<&mut crate::dns::outcome::RouteSource>,
     ) -> Result<DnsOutcome, DnsForwardError> {
-        let mut observation =
-            crate::observe::flows::dns::LookupGuard::start(raw_query, ingress, metadata);
+        let mut observation = crate::observe::flows::dns::LookupGuard::start(query, metadata);
         let publication_epoch = self.cache_service().await.publication_epoch();
-        let resolve = crate::dns::engine::pipeline::resolve(
+        let resolve = std::pin::pin!(crate::dns::engine::pipeline::resolve_with_owner(
             self,
-            raw_query,
+            query,
             metadata,
-            ingress,
             options,
             mode,
-            publication_epoch,
+            crate::dns::engine::pipeline::ResolveExecution::foreground(publication_epoch),
             evidence,
-        );
+        ));
         let result = match &observation {
             Some(observation) => observation.scope(resolve).await,
             None => resolve.await,

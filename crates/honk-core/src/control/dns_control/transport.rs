@@ -3,6 +3,7 @@ use crate::dns::projection::QueryScope;
 use crate::dns::query::{DnsRequestMeta, IngressProfile, ValidatedDnsQuery, is_exact_dns_query};
 use crate::dns::response::build_dns_refused;
 use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
+use crate::observe::DnsTelemetry;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -41,43 +42,35 @@ impl DnsController {
         reply: DnsUdpReply<'_>,
         audit: Option<crate::audit::DnsAuditQuery>,
     ) {
-        let operation = self.handle_udp_dns_admitted_inner(
-            admission,
-            data,
-            (client_addr, original_dst),
-            validated,
-            reply,
-            audit,
-        );
-        let operation = std::pin::pin!(operation);
-        let operation = crate::observe::flows::dns::client_scope(
+        let query = DnsTelemetry::new(
             data,
             validated.ingress(),
-            DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst)),
-            operation,
+            self.dns_service.observer.recording(),
         );
-        operation.await;
+        let metadata = DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst));
+        let operation = std::pin::pin!(self.handle_udp_dns_admitted_inner(
+            admission,
+            &query,
+            (client_addr, original_dst),
+            metadata,
+            reply,
+            audit
+        ));
+        crate::observe::flows::dns::client_scope(&query, metadata, operation).await;
     }
 
     async fn handle_udp_dns_admitted_inner(
         &self,
         admission: &super::AdmittedDnsQuery,
-        data: &[u8],
+        query: &DnsTelemetry<'_>,
         (client_addr, original_dst): (SocketAddr, SocketAddr),
-        validated: ValidatedDnsQuery,
+        metadata: DnsRequestMeta,
         reply: DnsUdpReply<'_>,
         audit: Option<crate::audit::DnsAuditQuery>,
     ) {
         let started = std::time::Instant::now();
         debug!(%client_addr, "DNS controller (UDP): forwarding query");
-        let response = self
-            .answer_query(
-                admission,
-                data,
-                DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst)),
-                validated.ingress(),
-            )
-            .await;
+        let response = self.answer_query(admission, query, metadata).await;
         if self.retired_dns_delivery(admission.projection_scope) {
             return;
         }
@@ -110,8 +103,7 @@ impl DnsController {
             "client_send_failed",
         );
         self.dns_service.observer.observe_client(
-            data,
-            validated.ingress(),
+            query,
             Some(client_addr),
             response.outcome(),
             response.wire(),
@@ -214,21 +206,25 @@ impl DnsController {
         metadata: DnsRequestMeta,
         scope: QueryScope,
     ) -> anyhow::Result<()> {
-        let operation = self.process_tcp_query_inner(stream, query, client_addr, metadata, scope);
-        let operation = std::pin::pin!(operation);
-        let operation = crate::observe::flows::dns::client_scope(
+        let query = DnsTelemetry::new(
             query,
             IngressProfile::Tcp,
-            metadata,
-            operation,
+            self.dns_service.observer.recording(),
         );
-        operation.await
+        let operation = std::pin::pin!(self.process_tcp_query_inner(
+            stream,
+            &query,
+            client_addr,
+            metadata,
+            scope
+        ));
+        crate::observe::flows::dns::client_scope(&query, metadata, operation).await
     }
 
     async fn process_tcp_query_inner(
         &self,
         stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
-        query: &[u8],
+        query: &DnsTelemetry<'_>,
         client_addr: SocketAddr,
         metadata: DnsRequestMeta,
         scope: QueryScope,
@@ -237,7 +233,7 @@ impl DnsController {
         let audit = self
             .dns_service
             .audit
-            .begin(query, IngressProfile::Tcp, client_addr);
+            .begin(query.wire, query.ingress, client_addr);
         // Each persistent frame gets the current generation independently.
         let admission = match self.try_admit_bound_query(false, Some(scope)) {
             Ok(admission) => admission,
@@ -246,7 +242,7 @@ impl DnsController {
                     return Err(PacketDnsScopeRetired.into());
                 }
                 crate::observe::flows::dns::decision("rejected", Some("admission_refused"));
-                let response = build_dns_refused(query);
+                let response = build_dns_refused(query.wire);
                 if let Some(audit) = audit {
                     audit.finish(&response, None);
                 }
@@ -268,7 +264,6 @@ impl DnsController {
                 );
                 self.dns_service.observer.observe_client(
                     query,
-                    IngressProfile::Tcp,
                     Some(client_addr),
                     None,
                     &response,
@@ -277,9 +272,7 @@ impl DnsController {
                 return result;
             }
         };
-        let response = self
-            .answer_query(&admission, query, metadata, IngressProfile::Tcp)
-            .await;
+        let response = self.answer_query(&admission, query, metadata).await;
         if self.retired_dns_delivery(scope) {
             return Err(PacketDnsScopeRetired.into());
         }
@@ -300,7 +293,6 @@ impl DnsController {
         crate::observe::flows::dns::reply_delivery(&result, |_| true, "client_write_failed");
         self.dns_service.observer.observe_client(
             query,
-            IngressProfile::Tcp,
             Some(client_addr),
             response.outcome(),
             response.wire(),

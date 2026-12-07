@@ -4,7 +4,8 @@ use super::*;
 fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     let store = store();
     let first = begin(&store, crate::observe::vocab::Network::Tcp);
-    first.attach_connection("connection-old");
+    assert!(store.test_detail(first.id())["connection_id"].is_null());
+    first.attach_connection();
     let before = store.test_detail(first.id());
     assert_eq!(before["input"].get("uid"), Some(&Value::Null));
     store.set_uid(&first.key, 142);
@@ -44,7 +45,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         "relay_finished",
     );
     let second = begin(&store, crate::observe::vocab::Network::Tcp);
-    second.attach_connection("connection-new");
+    second.attach_connection();
     second.routed(
         "replacement-group",
         None,
@@ -64,7 +65,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
         Some(&Value::Null)
     );
     let chain = store
-        .with_summary(first.id(), |summary| summary.chain.clone())
+        .with_summary(&first.key, |summary| summary.chain.clone())
         .unwrap();
     assert_eq!(chain, ["original-group-id", "original-node-id"]);
     let detail = store.test_detail(first.id());
@@ -81,7 +82,7 @@ fn tuple_reincarnation_keeps_history_and_exact_connection_identity() {
     let query = Filters::new(
         "all".into(),
         "all".into(),
-        Some("connection-old".into()),
+        Some(first.id().into()),
         true,
         100,
     );

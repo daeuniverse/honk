@@ -28,7 +28,6 @@ enum DnsServiceBackend {
 struct OperationToken {
     generation: u64,
     updates: watch::Receiver<u64>,
-    observer: crate::observe::DnsOperation,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +46,6 @@ impl OperationToken {
                 generation: self.generation,
             });
         }
-        let operation = self.observer.scope(operation);
         tokio::pin!(operation);
         // Operation first avoids a watch waiter per ready query; a flush
         // published before completion was observed still cancels it.
@@ -103,49 +101,36 @@ impl DnsService {
         ingress: IngressProfile,
     ) -> anyhow::Result<Vec<u8>> {
         let mut operation = self.operation();
-        match self.backend.as_ref() {
-            DnsServiceBackend::Runtime(provider) => {
-                let lease = provider.try_acquire()?;
-                operation
-                    .run(lease.run(std::pin::pin!(lease
-                            .runtime()
-                            .forwarder()
-                            .resolve_strict_with_context_and_profile(
-                                raw_query, metadata, ingress,
-                            ))))
-                    .await??
-            }
-            DnsServiceBackend::Standalone(forwarder) => {
-                operation
-                    .run(
-                        forwarder
-                            .resolve_strict_with_context_and_profile(raw_query, metadata, ingress),
-                    )
-                    .await?
-            }
-        }
+        let lease = self.provider().map(|p| p.try_acquire()).transpose()?;
+        let forwarder = lease
+            .as_ref()
+            .map_or_else(|| self.forwarder(), |l| Arc::clone(l.runtime().forwarder()));
+        let resolve = std::pin::pin!(
+            forwarder.resolve_outcome_with_context_and_profile(raw_query, metadata, ingress)
+        );
+        Ok(operation
+            .run(self.observer.run(lease.as_ref(), resolve))
+            .await???
+            .into_rendered())
     }
 
     pub(crate) async fn resolve_client_outcome_with_runtime(
         &self,
         runtime: &RuntimeLease,
-        raw_query: &[u8],
+        query: &crate::observe::DnsTelemetry<'_>,
         metadata: DnsRequestMeta,
-        ingress: IngressProfile,
         evidence: Option<&mut crate::dns::outcome::RouteSource>,
     ) -> anyhow::Result<DnsOutcome> {
-        let mut operation = self.operation();
-        operation
-            .run(
-                runtime.run(std::pin::pin!(runtime.runtime().forwarder().resolve_inner(
-                    raw_query,
-                    metadata,
-                    ingress,
-                    &crate::dns::forwarder::ResolveOptions::default(),
-                    crate::dns::forwarder::ResolveMode::Strict,
-                    evidence,
-                ))),
-            )
+        let options = crate::dns::forwarder::ResolveOptions::default();
+        let resolve = std::pin::pin!(runtime.runtime().forwarder().resolve_inner(
+            query,
+            metadata,
+            &options,
+            crate::dns::forwarder::ResolveMode::Strict,
+            evidence
+        ));
+        self.operation()
+            .run(self.observer.run(Some(runtime), resolve))
             .await??
             .map_err(Into::into)
     }
@@ -205,7 +190,6 @@ impl DnsService {
         OperationToken {
             generation,
             updates,
-            observer: self.observer.operation(),
         }
     }
 }

@@ -9,7 +9,7 @@ use super::planner::{
     ResponseTraversal, UpstreamTag,
 };
 use super::policy::PolicyId;
-use super::query::{DnsRequestMeta, IngressProfile, QueryContext, QueryError};
+use super::query::{DnsQueryFact, DnsRequestMeta, QueryContext, QueryError};
 use super::response::{ResponseError, ResponseTemplate};
 use super::routing::DnsRouter;
 
@@ -53,18 +53,16 @@ pub(crate) struct DnsEngine {
     policy_id: Option<PolicyId>,
 }
 
-pub(crate) struct PreparedQuery {
-    query: QueryContext,
+pub(crate) struct PreparedQuery<'a> {
+    parsed: ParsedQuery<'a>,
     key_identity: KeyIdentity,
-    domain: Arc<str>,
-    qtype: u16,
     plan: RequestPlan,
     request_source: super::outcome::RouteSource,
 }
 
-pub(crate) struct ParsedQuery {
-    query: QueryContext,
-    domain: Arc<str>,
+pub(crate) struct ParsedQuery<'a> {
+    query: &'a QueryContext,
+    domain: &'a Arc<str>,
     qtype: u16,
 }
 
@@ -116,54 +114,30 @@ impl DnsEngine {
     }
 
     #[cfg(test)]
-    pub(crate) fn prepare(
+    pub(crate) fn prepare<'a>(
         &self,
-        raw_query: &[u8],
-        metadata: DnsRequestMeta,
-        ingress: IngressProfile,
-    ) -> Result<PreparedQuery, EngineError> {
-        let parsed = Self::parse_query(raw_query, ingress)?;
-        self.prepare_parsed(parsed, metadata, false, None, None)
+        fact: &'a DnsQueryFact,
+    ) -> Result<PreparedQuery<'a>, EngineError> {
+        self.prepare_parsed(
+            ParsedQuery::new(fact)?,
+            DnsRequestMeta::EMPTY,
+            false,
+            None,
+            None,
+        )
     }
 
-    pub(crate) fn parse_query(
-        raw_query: &[u8],
-        ingress: IngressProfile,
-    ) -> Result<ParsedQuery, EngineError> {
-        let query = QueryContext::parse_with_profile(raw_query, ingress)?;
-        if query.questions().len() > 1 {
-            return Err(EngineError::MultipleQuestions);
-        }
-        let domain: Arc<str> = query
-            .qname()
-            .ok_or(EngineError::MissingQuestion)?
-            .to_domain_name()
-            .ok_or(EngineError::MalformedCanonicalName)?
-            .into();
-        let qtype = query.qtype().ok_or(EngineError::MissingQuestion)?.get();
-        Ok(ParsedQuery {
-            query,
-            domain,
-            qtype,
-        })
-    }
-
-    pub(crate) fn prepare_parsed(
+    pub(crate) fn prepare_parsed<'a>(
         &self,
-        parsed: ParsedQuery,
+        parsed: ParsedQuery<'a>,
         metadata: DnsRequestMeta,
         compatibility: bool,
         forced: Option<&UpstreamTag>,
         evidence: Option<&mut super::outcome::RouteSource>,
-    ) -> Result<PreparedQuery, EngineError> {
-        let ParsedQuery {
-            query,
-            domain,
-            qtype,
-        } = parsed;
+    ) -> Result<PreparedQuery<'a>, EngineError> {
         let context = RequestContext {
-            domain: &domain,
-            qtype,
+            domain: parsed.domain(),
+            qtype: parsed.qtype(),
             metadata,
         };
         let (plan, source) = match self
@@ -177,10 +151,8 @@ impl DnsEngine {
             result => result?,
         };
         Ok(PreparedQuery {
-            key_identity: KeyIdentity::new(&query, self.policy_id.clone()),
-            query,
-            domain,
-            qtype,
+            key_identity: KeyIdentity::new(parsed.query(), self.policy_id.clone()),
+            parsed,
             plan,
             request_source: source,
         })
@@ -196,10 +168,10 @@ impl DnsEngine {
     ) -> Result<ResponseDirective, EngineError> {
         let truncated = super::response::is_truncated(&wire);
         let strict_reusable = if strict {
-            ResponseTemplate::check(&prepared.query, &wire)?;
+            ResponseTemplate::check(prepared.query(), &wire)?;
             !truncated
         } else {
-            ResponseTemplate::check(&prepared.query, &wire).is_ok() && !truncated
+            ResponseTemplate::check(prepared.query(), &wire).is_ok() && !truncated
         };
         let class = classify_response(&wire);
         if matches!(class, ResponseClass::Nxdomain | ResponseClass::Servfail) {
@@ -222,8 +194,8 @@ impl DnsEngine {
         let planned = if route_response {
             self.planner.plan_response(
                 ResponseContext {
-                    domain: &prepared.domain,
-                    qtype: prepared.qtype,
+                    domain: prepared.domain(),
+                    qtype: prepared.qtype(),
                     answer_ips: &answer_ips,
                 },
                 traversal,
@@ -272,17 +244,34 @@ impl DnsEngine {
     }
 }
 
-impl ParsedQuery {
+impl<'a> ParsedQuery<'a> {
+    pub(crate) fn new(fact: &'a DnsQueryFact) -> Result<Self, EngineError> {
+        let query = fact.context.as_ref().map_err(|e| *e)?;
+        if query.questions().len() > 1 {
+            return Err(EngineError::MultipleQuestions);
+        }
+        let qtype = query.qtype().ok_or(EngineError::MissingQuestion)?.get();
+        let domain = fact
+            .domain
+            .as_ref()
+            .ok_or(EngineError::MalformedCanonicalName)?;
+        Ok(Self {
+            query,
+            domain,
+            qtype,
+        })
+    }
+
     pub(crate) const fn query(&self) -> &QueryContext {
-        &self.query
+        self.query
     }
 
     pub(crate) fn domain(&self) -> &str {
-        &self.domain
+        self.domain
     }
 
     pub(crate) fn domain_arc(&self) -> Arc<str> {
-        Arc::clone(&self.domain)
+        Arc::clone(self.domain)
     }
 
     pub(crate) const fn qtype(&self) -> u16 {
@@ -290,13 +279,16 @@ impl ParsedQuery {
     }
 }
 
-impl PreparedQuery {
+impl<'a> std::ops::Deref for PreparedQuery<'a> {
+    type Target = ParsedQuery<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.parsed
+    }
+}
+
+impl PreparedQuery<'_> {
     pub(crate) const fn request_source(&self) -> super::outcome::RouteSource {
         self.request_source
-    }
-
-    pub(crate) const fn query(&self) -> &QueryContext {
-        &self.query
     }
 
     pub(crate) fn cache_key(
@@ -307,28 +299,16 @@ impl PreparedQuery {
         self.key_identity.key(scope, operation)
     }
 
-    pub(crate) fn domain(&self) -> &str {
-        &self.domain
-    }
-
-    pub(crate) fn domain_arc(&self) -> Arc<str> {
-        Arc::clone(&self.domain)
-    }
-
-    pub(crate) const fn qtype(&self) -> u16 {
-        self.qtype
-    }
-
     pub(crate) const fn plan(&self) -> &RequestPlan {
         &self.plan
     }
 
-    pub(crate) const fn is_cacheable(&self) -> bool {
-        self.query.is_cacheable()
+    pub(crate) fn is_cacheable(&self) -> bool {
+        self.query().is_cacheable()
     }
 
-    pub(crate) const fn is_coalescable(&self) -> bool {
-        self.query.is_coalescable()
+    pub(crate) fn is_coalescable(&self) -> bool {
+        self.query().is_coalescable()
     }
 }
 

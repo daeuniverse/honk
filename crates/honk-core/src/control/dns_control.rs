@@ -28,7 +28,9 @@ mod tests;
 
 pub(crate) const MAX_UDP_CLIENT_QUERIES: usize = 1536;
 
-use crate::dns::query::{DnsRequestMeta, IngressProfile};
+use crate::dns::query::DnsRequestMeta;
+#[cfg(test)]
+use crate::dns::query::IngressProfile;
 use crate::dns::response::{build_dns_refused, build_dns_servfail};
 
 #[cfg(test)]
@@ -391,9 +393,8 @@ impl DnsController {
     pub(crate) async fn answer_query(
         &self,
         admission: &AdmittedDnsQuery,
-        data: &[u8],
+        query: &crate::observe::DnsTelemetry<'_>,
         metadata: DnsRequestMeta,
-        ingress: IngressProfile,
     ) -> DnsClientAnswer {
         let mut observed_route = self
             .dns_service
@@ -406,13 +407,7 @@ impl DnsController {
         let response = 'failed: {
             let outcome = match self
                 .dns_service
-                .resolve_client_outcome_with_runtime(
-                    &admission.runtime,
-                    data,
-                    metadata,
-                    ingress,
-                    evidence,
-                )
+                .resolve_client_outcome_with_runtime(&admission.runtime, query, metadata, evidence)
                 .await
             {
                 Ok(outcome) => outcome,
@@ -427,14 +422,14 @@ impl DnsController {
                         }) =>
                 {
                     crate::stats::record_dns_event(crate::stats::DnsStatEvent::OutcomeRejected);
-                    break 'failed build_dns_refused(data);
+                    break 'failed build_dns_refused(query.wire);
                 }
                 Err(error) => {
                     crate::logging::warn_throttled!(
                         error = %error,
                         "DNS controller forward failed; sending SERVFAIL"
                     );
-                    break 'failed build_dns_servfail(data);
+                    break 'failed build_dns_servfail(query.wire);
                 }
             };
             match self
@@ -445,13 +440,13 @@ impl DnsController {
                 Err(error) => {
                     crate::observe::flows::dns::decision("cancelled", Some("runtime_retired"));
                     tracing::debug!(%error, "DNS projection wait cancelled with runtime retirement");
-                    break 'failed build_dns_servfail(data);
+                    break 'failed build_dns_servfail(query.wire);
                 }
             }
         };
         if let Some(source) = observed_route {
             return DnsClientAnswer(crate::dns::outcome::DnsOutcome::client_error(
-                data, ingress, response, source,
+                query, response, source,
             ));
         }
         DnsClientAnswer(Err(response))
@@ -493,9 +488,17 @@ impl DnsController {
         let admission = self
             .try_admit_query(false)
             .expect("test DNS query admission");
-        self.answer_query(&admission, data, metadata, ingress)
-            .await
-            .into_wire()
+        self.answer_query(
+            &admission,
+            &crate::observe::DnsTelemetry::new(
+                data,
+                ingress,
+                self.dns_service.observer.recording(),
+            ),
+            metadata,
+        )
+        .await
+        .into_wire()
     }
 
     /// Projects `outcome`, or returns `false` while a publication holds the

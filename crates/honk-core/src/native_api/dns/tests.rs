@@ -591,10 +591,13 @@ async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
     state.observation.dns.recorder.set_limit(64);
     state.observation.dns.recorder.set_recording(true);
     state.observation.dns.recorder.capture(
-        &query_wire,
-        IngressProfile::Udp {
-            advertised_size: 512,
-        },
+        &crate::observe::DnsTelemetry::new(
+            &query_wire,
+            IngressProfile::Udp {
+                advertised_size: 512,
+            },
+            false,
+        ),
         Some("192.0.2.7:5353".parse().unwrap()),
         Some(&outcome),
         &build_dns_refused(&query_wire),

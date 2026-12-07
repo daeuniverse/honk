@@ -100,7 +100,8 @@ struct Snapshot {
 
 pub(crate) struct FlowGuard {
     store: Weak<FlowStore>,
-    key: Uuid,
+    pub(crate) key: Uuid,
+    #[cfg(test)]
     id: String,
     replied: AtomicBool,
     sent: AtomicBool,
@@ -139,10 +140,9 @@ impl FlowStore {
         }
         let now = Instant::now();
         let key = Uuid::new_v4();
-        let id = key.to_string();
         let mut record = Record {
             summary: Summary {
-                id: id.clone(),
+                id: key.to_string(),
                 instance_id: self.instance_id.clone(),
                 revision: 1,
                 network,
@@ -208,7 +208,8 @@ impl FlowStore {
         Some(FlowGuard {
             store: Arc::downgrade(self),
             key,
-            id,
+            #[cfg(test)]
+            id: key.to_string(),
             replied: AtomicBool::new(false),
             sent: AtomicBool::new(false),
         })

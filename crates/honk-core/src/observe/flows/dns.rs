@@ -20,7 +20,7 @@ use super::{
 use crate::dns::{
     forwarder::DnsForwardError,
     outcome::{DnsOutcome, OutcomeStatus, Provenance, ResponseClass},
-    query::{DnsRequestMeta, IngressProfile, QueryContext},
+    query::{DnsQueryFact, DnsRequestMeta, IngressProfile, QueryContext},
 };
 use crate::observe::vocab::{ConnectionMilestone, ConnectionState, Plane, RoutingSource};
 use crate::observe::{
@@ -32,23 +32,40 @@ use crate::observe::{
 const MAX_ADDRESSES: usize = 256;
 
 tokio::task_local! {
-    static DNS_API: Weak<DnsRecorder>;
-    static LOOKUP: LookupState;
-    static CATALOG: Option<Arc<CatalogIdentity>>;
+    static LOOKUP: DnsContext;
 }
 
-pub(crate) fn scope_api<F: Future>(
-    api: Weak<DnsRecorder>,
-    future: F,
-) -> impl Future<Output = F::Output> {
-    DNS_API.scope(api, future)
+#[derive(Clone, Default)]
+pub(crate) struct DnsContext {
+    pub(crate) recorder: Weak<DnsRecorder>,
+    pub(crate) catalog: Option<Arc<CatalogIdentity>>,
+    lookup: Option<Arc<LookupState>>,
 }
 
-pub(crate) fn scope_catalog<F: Future>(
-    catalog: Option<Arc<CatalogIdentity>>,
-    future: F,
-) -> impl Future<Output = F::Output> {
-    CATALOG.scope(catalog, future)
+impl DnsContext {
+    pub(crate) fn current() -> Self {
+        LOOKUP.try_with(Clone::clone).unwrap_or_default()
+    }
+    #[cfg(test)]
+    pub(crate) fn bind(
+        mut self,
+        recorder: Weak<DnsRecorder>,
+        catalog: Option<Arc<CatalogIdentity>>,
+    ) -> Self {
+        self.recorder = recorder;
+        self.catalog = catalog;
+        self
+    }
+
+    pub(crate) fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        LOOKUP.scope(self, future)
+    }
+}
+
+pub(crate) fn shared_fact(wire: &[u8], ingress: IngressProfile) -> Arc<DnsQueryFact> {
+    with_lookup(|s| s.fact.matches(wire, ingress).then(|| Arc::clone(&s.fact)))
+        .flatten()
+        .unwrap_or_else(|| Arc::new(DnsQueryFact::parse(wire, ingress)))
 }
 
 /// Changes only the reason for child lookups; lineage remains owned by the caller.
@@ -80,34 +97,30 @@ pub(crate) async fn outbound_dial_scope<F: Future>(
     }
 }
 
-#[derive(Clone)]
 struct LookupState {
     observer: FlowObserver,
-    data: Arc<Mutex<DnsLookup>>,
+    data: Mutex<DnsLookup>,
+    fact: Arc<DnsQueryFact>,
     metadata: DnsRequestMeta,
 }
 
 pub(crate) struct LookupGuard {
-    state: LookupState,
+    state: Arc<LookupState>,
     finished: bool,
 }
 
 impl LookupGuard {
     pub(crate) fn start(
-        raw: &[u8],
-        ingress: IngressProfile,
+        query: &crate::observe::DnsTelemetry<'_>,
         metadata: DnsRequestMeta,
     ) -> Option<Self> {
         let observer = flow_observation::current()?;
-        let query = match QueryContext::parse_with_profile(raw, ingress) {
-            Ok(query) => query,
-            Err(_) => {
-                observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
-                return None;
-            }
-        };
-        let name = query.qname().and_then(|name| name.to_domain_name());
-        let Some((name, query_type)) = name.zip(query.qtype()) else {
+        let fact = query.shared.as_ref()?;
+        let fields = fact
+            .domain
+            .as_deref()
+            .zip(fact.context.as_ref().ok().and_then(QueryContext::qtype));
+        let Some((name, query_type)) = fields else {
             observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
             return None;
         };
@@ -115,14 +128,14 @@ impl LookupGuard {
         let lookup_id = Uuid::new_v4();
         let mut context = parent;
         context.lookup_id = Some(lookup_id);
-        let state = LookupState {
+        let state = Arc::new(LookupState {
             observer: observer.with_context(context),
-            data: Arc::new(Mutex::new(DnsLookup {
+            data: Mutex::new(DnsLookup {
                 lookup_id,
                 parent_lookup_id: parent.lookup_id,
                 attempt_id: parent.attempt_id,
                 purpose: parent.dns_purpose,
-                name,
+                name: name.to_owned(),
                 qtype: qtype(query_type.get()),
                 source: "unknown",
                 upstream_transport: None,
@@ -135,9 +148,10 @@ impl LookupGuard {
                 addresses: Vec::new(),
                 selected_ip: None,
                 error: None,
-            })),
+            }),
+            fact: Arc::clone(fact),
             metadata,
-        };
+        });
         let guard = Self {
             state,
             finished: false,
@@ -147,9 +161,11 @@ impl LookupGuard {
     }
 
     pub(crate) fn scope<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        self.state
-            .observer
-            .scope(LOOKUP.scope(self.state.clone(), future))
+        let context = DnsContext {
+            lookup: Some(Arc::clone(&self.state)),
+            ..DnsContext::current()
+        };
+        self.state.observer.scope(context.scope(future))
     }
 
     fn publish(&self) {
@@ -174,28 +190,23 @@ impl LookupGuard {
         match result {
             Ok(outcome) => {
                 let mut data = self.state.data.lock();
-                match outcome.provenance() {
+                let source = match outcome.provenance() {
                     Provenance::Cache => {
                         data.cache = "hit";
-                        if data.source != "coalesced" {
-                            data.source = "cache";
-                        }
+                        Some("cache")
                     }
                     Provenance::Stale => {
                         data.cache = "stale";
-                        if data.source != "coalesced" {
-                            data.source = "cache";
-                        }
+                        Some("cache")
                     }
-                    Provenance::Upstream => {
-                        if data.source != "coalesced" {
-                            data.source = "upstream";
-                        }
-                    }
-                    Provenance::Fresh => {}
-                }
+                    Provenance::Upstream => Some("upstream"),
+                    Provenance::Fresh => None,
+                };
                 data.cache_entry_id = outcome.cache_entry_id().map(bounded);
                 if data.source != "coalesced" {
+                    if let Some(source) = source {
+                        data.source = source;
+                    }
                     data.upstream = outcome.final_upstream().map(bounded);
                 }
                 data.addresses = addresses(outcome.answer_ips(), &self.state.observer);
@@ -537,7 +548,8 @@ impl RuleCapture {
 fn with_lookup<T>(capture: impl FnOnce(&LookupState) -> T) -> Option<T> {
     let context = flow_observation::current()?.context();
     LOOKUP
-        .try_with(|lookup| {
+        .try_with(|binding| {
+            let lookup = binding.lookup.as_deref()?;
             let owner = lookup.observer.context();
             (owner.flow_id == context.flow_id && owner.lookup_id == context.lookup_id)
                 .then(|| capture(lookup))
@@ -552,7 +564,7 @@ pub(crate) fn cache_entry_demanded() -> bool {
 
 fn authority() -> Option<(FlowObserver, Arc<DnsRecorder>)> {
     let observer = flow_observation::current()?;
-    let Some(api) = DNS_API.try_with(Weak::upgrade).ok().flatten() else {
+    let Some(api) = LOOKUP.try_with(|ctx| ctx.recorder.upgrade()).ok().flatten() else {
         observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
         return None;
     };
@@ -579,8 +591,7 @@ fn condition_expression(condition: &honk_config::dns::DnsCond) -> (String, bool)
 /// One client query, including its actual reply operation. Persistent TCP callers
 /// invoke this once per frame, never once for the entire connection.
 pub(crate) async fn client_scope<F: Future>(
-    raw: &[u8],
-    ingress: IngressProfile,
+    query: &crate::observe::DnsTelemetry<'_>,
     metadata: DnsRequestMeta,
     future: std::pin::Pin<&mut F>,
 ) -> F::Output {
@@ -588,7 +599,7 @@ pub(crate) async fn client_scope<F: Future>(
     scope_purpose(
         "intercepted_query",
         std::pin::pin!(async {
-            let Some(mut guard) = LookupGuard::start(raw, ingress, metadata) else {
+            let Some(mut guard) = LookupGuard::start(query, metadata) else {
                 return future.await;
             };
             let result = guard.scope(future).await;
@@ -612,8 +623,8 @@ pub(crate) async fn exchange_scope<F: Future<Output = anyhow::Result<Vec<u8>>>>(
     upstream_name: &str,
     future: std::pin::Pin<&mut F>,
 ) -> anyhow::Result<Vec<u8>> {
-    let Some(guard) = LookupGuard::start(raw, IngressProfile::Internal, DnsRequestMeta::EMPTY)
-    else {
+    let query = crate::observe::DnsTelemetry::new(raw, IngressProfile::Internal, false);
+    let Some(guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
         return future.await;
     };
     observed_exchange(raw, guard, async {
@@ -628,8 +639,8 @@ pub(crate) async fn transport_exchange_scope<F: Future<Output = anyhow::Result<V
     raw: &[u8],
     future: std::pin::Pin<&mut F>,
 ) -> anyhow::Result<Vec<u8>> {
-    let Some(guard) = LookupGuard::start(raw, IngressProfile::Internal, DnsRequestMeta::EMPTY)
-    else {
+    let query = crate::observe::DnsTelemetry::new(raw, IngressProfile::Internal, false);
+    let Some(guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
         return future.await;
     };
     {
@@ -663,8 +674,15 @@ async fn observed_exchange<F: Future<Output = anyhow::Result<Vec<u8>>>>(
             } else {
                 IngressProfile::Internal
             };
-            if let Some(query) = QueryContext::parse_with_profile(raw, ingress).ok()
-                && crate::dns::response::ResponseTemplate::check(&query, wire).is_ok()
+            let other_profile;
+            let request = if ingress == IngressProfile::Internal {
+                guard.state.fact.context.as_ref().ok()
+            } else {
+                other_profile = shared_fact(raw, ingress);
+                other_profile.context.as_ref().ok()
+            };
+            if let Some(query) = request
+                && crate::dns::response::ResponseTemplate::check(query, wire).is_ok()
             {
                 let ips: Vec<_> =
                     crate::dns::wire::extract_ips_with_ttl_bounded(wire, MAX_ADDRESSES + 1)
@@ -786,7 +804,7 @@ pub(crate) fn selection_evaluated(
         observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
         return Vec::new();
     };
-    let Some(catalog) = CATALOG.try_with(Clone::clone).ok().flatten() else {
+    let Some(catalog) = LOOKUP.try_with(|ctx| ctx.catalog.clone()).ok().flatten() else {
         observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
         return Vec::new();
     };
@@ -821,7 +839,7 @@ pub(crate) fn selection_path(
     let Some(observer) = flow_observation::current() else {
         return Vec::new();
     };
-    let Some(catalog) = CATALOG.try_with(Clone::clone).ok().flatten() else {
+    let Some(catalog) = LOOKUP.try_with(|ctx| ctx.catalog.clone()).ok().flatten() else {
         observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
         return Vec::new();
     };

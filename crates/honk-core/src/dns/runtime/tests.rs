@@ -453,11 +453,14 @@ async fn retirement_cancels_every_foreground_entry_path() {
                     1 => service
                         .resolve_client_outcome_with_runtime(
                             &service.provider().unwrap().try_acquire().unwrap(),
-                            &query,
+                            &crate::observe::DnsTelemetry::new(
+                                &query,
+                                IngressProfile::Udp {
+                                    advertised_size: 1232,
+                                },
+                                false,
+                            ),
                             DnsRequestMeta::EMPTY,
-                            IngressProfile::Udp {
-                                advertised_size: 1232,
-                            },
                             None,
                         )
                         .await

@@ -371,7 +371,7 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
             "127.0.0.2:443".parse().unwrap(),
         )
         .unwrap();
-    assert!(owner.core.flows.with_summary(flow.id(), |_| ()).is_some());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_some());
     drop(first);
     drop(logs);
     tokio::time::advance(Duration::from_secs(61)).await;
@@ -389,11 +389,11 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
     tokio::time::advance(Duration::from_secs(59)).await;
     owner.settings.renew(&owner, Demand::DNS_LOG);
     owner.settings.maintain(&owner);
-    assert!(owner.core.flows.with_summary(flow.id(), |_| ()).is_some());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_some());
     tokio::time::advance(Duration::from_secs(1)).await;
     owner.settings.maintain(&owner);
     assert!(!owner.core.flows.recording());
-    assert!(owner.core.flows.with_summary(flow.id(), |_| ()).is_none());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_none());
     let settings = owner.settings.snapshot();
     assert_eq!(settings["recording"]["logs"]["active"], false);
     assert_eq!(settings["recording"]["dns_log"]["active"], true);

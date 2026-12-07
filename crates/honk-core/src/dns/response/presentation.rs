@@ -10,7 +10,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 use super::{RecordBoundary, ResponseError, Section, read_u16, visit_layout};
-use crate::dns::query::{IngressProfile, QueryContext, parse_name_into};
+#[cfg(any(test, feature = "native-api", feature = "dns-syslog"))]
+use crate::dns::query::IngressProfile;
+use crate::dns::query::{QueryContext, parse_name_into};
 
 #[derive(Debug, Error)]
 pub(crate) enum ProjectionError {
@@ -44,6 +46,7 @@ pub(crate) struct DnsAnswer {
     pub data: String,
 }
 
+#[cfg(any(test, feature = "native-api", feature = "dns-syslog"))]
 pub(crate) fn context(
     query: &[u8],
     ingress: IngressProfile,
@@ -54,11 +57,15 @@ pub(crate) fn context(
     QueryContext::parse_with_profile(query, ingress).map_err(|_| ProjectionError::Invalid)
 }
 
+#[cfg(any(test, feature = "native-api", feature = "dns-syslog"))]
 pub(crate) fn question(
     query: &[u8],
     ingress: IngressProfile,
 ) -> Result<DnsQuestion, ProjectionError> {
-    let query = context(query, ingress)?;
+    parsed_question(&context(query, ingress)?)
+}
+
+pub(crate) fn parsed_question(query: &QueryContext) -> Result<DnsQuestion, ProjectionError> {
     let mut name = String::new();
     write_name(
         &mut name,

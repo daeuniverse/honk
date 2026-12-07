@@ -216,7 +216,7 @@ pub struct ConnectionEntry {
     pub destination: SocketAddr,
     pub proxy: String,
     pub routed_outbound: Option<String>,
-    pub native_flow_id: Option<String>,
+    pub has_flow: bool,
     /// Generation and evaluation-order slot of the userspace rule that actually ran.
     pub rule_traffic: Option<(u64, u32)>,
     pub rule: String,
@@ -621,7 +621,7 @@ mod tests {
             destination: "127.0.0.1:2".parse().unwrap(),
             proxy: "direct".into(),
             routed_outbound: Some("direct".into()),
-            native_flow_id: None,
+            has_flow: false,
             rule_traffic: None,
             rule: String::new(),
             rule_payload: String::new(),

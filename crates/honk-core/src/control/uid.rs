@@ -232,11 +232,11 @@ pub(in crate::control) mod tests {
             let register = || {
                 let flow = Arc::new(store.begin(Network::Tcp, src, dst).unwrap());
                 let id = tracker.register(ConnectionEntry {
-                    id: Uuid::new_v4(),
+                    id: flow.key,
                     source: src,
                     destination: dst,
                     owner_uid: NO_UID.into(),
-                    native_flow_id: Some(flow.id().into()),
+                    has_flow: true,
                     rule_traffic: None,
                     routed_outbound: None,
                     proxy: "direct".into(),

@@ -91,11 +91,14 @@ async fn admitted_query_keeps_shared_udp_quota_after_publication() {
             controller
                 .answer_query(
                     &old_admission,
-                    &query,
+                    &crate::observe::DnsTelemetry::new(
+                        &query,
+                        crate::dns::query::IngressProfile::Udp {
+                            advertised_size: 512,
+                        },
+                        false,
+                    ),
                     crate::dns::query::DnsRequestMeta::EMPTY,
-                    crate::dns::query::IngressProfile::Udp {
-                        advertised_size: 512,
-                    },
                 )
                 .await
         })
@@ -125,9 +128,12 @@ async fn admitted_query_keeps_shared_udp_quota_after_publication() {
         Duration::from_secs(1),
         controller.answer_query(
             &new_admission,
-            &crate::dns::forwarder::build_dns_query("example.com", 1),
+            &crate::observe::DnsTelemetry::new(
+                &crate::dns::forwarder::build_dns_query("example.com", 1),
+                crate::dns::query::IngressProfile::Tcp,
+                false,
+            ),
             crate::dns::query::DnsRequestMeta::EMPTY,
-            crate::dns::query::IngressProfile::Tcp,
         ),
     )
     .await
@@ -327,9 +333,8 @@ async fn projection_rollback_preserves_cached_deadline() {
             .dns_service
             .resolve_client_outcome_with_runtime(
                 &admission.runtime,
-                &query,
+                &crate::observe::DnsTelemetry::new(&query, ingress, false),
                 DnsRequestMeta::EMPTY,
-                ingress,
                 None,
             )
             .await
@@ -342,8 +347,9 @@ async fn projection_rollback_preserves_cached_deadline() {
         assert!(stored.source.cache_revision().is_some());
         tokio::time::advance(lifetime / 4).await;
         let publication = controller.prepare_projection_publication();
+        let telemetry = crate::observe::DnsTelemetry::new(&query, ingress, false);
         let mut answer =
-            Box::pin(controller.answer_query(&admission, &query, DnsRequestMeta::EMPTY, ingress));
+            Box::pin(controller.answer_query(&admission, &telemetry, DnsRequestMeta::EMPTY));
         assert!(
             std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(answer.as_mut().poll(cx).is_pending())
@@ -415,11 +421,14 @@ async fn projection_wait_cancellation_releases_lease_without_publishing() {
             let answer = controller
                 .answer_query(
                     &admission,
-                    &query,
+                    &crate::observe::DnsTelemetry::new(
+                        &query,
+                        IngressProfile::Udp {
+                            advertised_size: 512,
+                        },
+                        false,
+                    ),
                     DnsRequestMeta::EMPTY,
-                    IngressProfile::Udp {
-                        advertised_size: 512,
-                    },
                 )
                 .await;
             drop(admission);

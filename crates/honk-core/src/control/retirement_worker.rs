@@ -575,7 +575,7 @@ mod tests {
             destination,
             proxy: "direct".to_string(),
             routed_outbound: None,
-            native_flow_id: None,
+            has_flow: false,
             rule_traffic: None,
             rule: "Fallback".to_string(),
             rule_payload: String::new(),

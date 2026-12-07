@@ -74,11 +74,14 @@ async fn packet_dns_answers_do_not_enter_the_kernel_projection() {
         Duration::from_secs(1),
         controller.answer_query(
             &admission,
-            &packet_query,
+            &crate::observe::DnsTelemetry::new(
+                &packet_query,
+                crate::dns::query::validate_exact_dns_query(&packet_query)
+                    .unwrap()
+                    .ingress(),
+                false,
+            ),
             crate::dns::query::DnsRequestMeta::new(None, None),
-            crate::dns::query::validate_exact_dns_query(&packet_query)
-                .unwrap()
-                .ingress(),
         ),
     )
     .await
@@ -91,11 +94,14 @@ async fn packet_dns_answers_do_not_enter_the_kernel_projection() {
     let answer = controller
         .answer_query(
             &admission,
-            &host_query,
+            &crate::observe::DnsTelemetry::new(
+                &host_query,
+                crate::dns::query::validate_exact_dns_query(&host_query)
+                    .unwrap()
+                    .ingress(),
+                false,
+            ),
             crate::dns::query::DnsRequestMeta::new(None, None),
-            crate::dns::query::validate_exact_dns_query(&host_query)
-                .unwrap()
-                .ingress(),
         )
         .await;
     assert!(answer.wire().ends_with(&[192, 0, 2, 2]));
@@ -222,9 +228,8 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
         let answer = controller
             .answer_query(
                 &admission,
-                &query,
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 DnsRequestMeta::EMPTY,
-                IngressProfile::Tcp,
             )
             .await;
         assert!(answer.wire().ends_with(&ip));
@@ -242,9 +247,8 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
         .dns_service()
         .resolve_client_outcome_with_runtime(
             &held.runtime,
-            &query,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
             DnsRequestMeta::EMPTY,
-            IngressProfile::Tcp,
             None,
         )
         .await
@@ -311,14 +315,22 @@ async fn auxiliary_rebind_fences_a_cached_query_waiting_for_publication() {
     assert!(delayed.await.unwrap().wire().ends_with(&ip));
     assert!(fact(aux, 2).is_none());
     let late = controller
-        .answer_query(&held, &query, DnsRequestMeta::EMPTY, IngressProfile::Tcp)
+        .answer_query(
+            &held,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
+            DnsRequestMeta::EMPTY,
+        )
         .await;
     assert!(late.wire().ends_with(&ip));
     assert!(fact(aux, 2).is_none());
     assert!(fact(lan, 2).is_some());
     let fresh = controller.try_admit_packet_query(false, aux).unwrap();
     controller
-        .answer_query(&fresh, &query, DnsRequestMeta::EMPTY, IngressProfile::Tcp)
+        .answer_query(
+            &fresh,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
+            DnsRequestMeta::EMPTY,
+        )
         .await;
     assert!(fact(aux, 2).is_some());
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
