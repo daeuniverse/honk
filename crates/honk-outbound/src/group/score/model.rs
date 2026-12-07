@@ -115,6 +115,8 @@ pub struct Score {
     challenger: Option<Uuid>,
     last_wave: Option<Instant>,
     last_switch: Option<Instant>,
+    last_switch_event: Option<ScoreSwitchEvent>,
+    canary_rollbacks: u64,
     pressure_at: Option<Instant>,
     slow_trial: Option<Uuid>,
     slow_until: Option<Instant>,
@@ -148,6 +150,8 @@ impl Score {
             challenger: None,
             last_wave: None,
             last_switch: None,
+            last_switch_event: None,
+            canary_rollbacks: 0,
             pressure_at: None,
             slow_trial: None,
             slow_until: None,
@@ -302,7 +306,7 @@ impl Score {
         self.hot.retain(|s| self.members.contains_key(&s.node));
         self.hot.truncate(capacity(self.members.len()));
         if self.winner.is_some_and(|w| !self.contains(w)) {
-            self.winner = None;
+            self.record_winner(None, ScoreSwitchReason::ReloadEviction, now);
         }
         let stale: Vec<_> = self
             .avoid
@@ -377,22 +381,38 @@ impl Score {
             .min_by_key(|(latency, _)| *latency)
             .map(|(_, id)| id)
     }
-    fn switch(&mut self, to: Option<Uuid>, now: Instant) {
+
+    fn record_winner(&mut self, to: Option<Uuid>, reason: ScoreSwitchReason, at: Instant) {
+        let reason = if self.last_switch_event.is_none() && to.is_some() {
+            ScoreSwitchReason::Initial
+        } else {
+            reason
+        };
+        self.last_switch_event = Some(ScoreSwitchEvent {
+            reason,
+            at,
+            wall: std::time::SystemTime::now(),
+        });
+        self.winner = to;
+    }
+
+    fn switch(&mut self, to: Option<Uuid>, reason: ScoreSwitchReason, now: Instant) {
         if self.winner != to {
             self.counts.ordinary_switch += u64::from(self.winner.is_some());
             self.last_switch = Some(now);
-            self.winner = to;
+            self.record_winner(to, reason, now);
         }
         self.challenger = None;
         self.canary = None;
     }
     fn escape(&mut self, now: Instant) {
         let to = self.best_alternative(None, now);
-        self.switch(to, now);
+        self.switch(to, ScoreSwitchReason::Failover, now);
     }
-    fn promote(&mut self, id: Uuid, now: Instant) {
+
+    fn promote(&mut self, id: Uuid, reason: ScoreSwitchReason, now: Instant) {
         let prev = self.winner;
-        self.switch(Some(id), now);
+        self.switch(Some(id), reason, now);
         if let Some(previous) = prev {
             self.canary = Some(Canary {
                 id: self.next(),
@@ -404,13 +424,14 @@ impl Score {
         }
     }
     fn rollback(&mut self, c: Canary, now: Instant) {
+        self.canary_rollbacks = self.canary_rollbacks.saturating_add(1);
         self.members.get_mut(&c.candidate).unwrap().cooldown = Some(now + BACKOFF);
         let to = if self.contains(c.previous) && self.members[&c.previous].closed() {
             Some(c.previous)
         } else {
             self.best_alternative(Some(c.candidate), now)
         };
-        self.switch(to, now);
+        self.switch(to, ScoreSwitchReason::CanaryRollback, now);
     }
     pub(in crate::group) fn hard_failure(
         &mut self,
@@ -523,7 +544,7 @@ impl Score {
     fn avoided(&self, id: Uuid, family: IpVersion, t: &ScoreTarget, now: Instant) -> bool {
         self.avoid
             .peek(&(id, family, t.clone()))
-            .is_some_and(|(n, at)| *n >= 2 && now < *at + SLOW_HOLD)
+            .is_some_and(|sample| active_avoid(sample, now))
     }
     pub(in crate::group) fn occupancy(&self) -> (usize, u64) {
         (self.avoid.len(), self.evictions)
@@ -565,7 +586,7 @@ impl Score {
         let incumbent = self.winner.filter(|id| self.members[id].closed());
         match (incumbent, best) {
             (_, _) if self.slow_until.is_some_and(|end| now < end) => self.challenger = None,
-            (None, Some((best, _))) => self.switch(Some(best), now),
+            (None, Some((best, _))) => self.switch(Some(best), ScoreSwitchReason::Failover, now),
             (Some(winner), Some((best, rtt)))
                 if samples
                     .iter()
@@ -576,7 +597,7 @@ impl Score {
                         .pressure_at
                         .is_some_and(|at| at <= opened && now < at + Duration::from_secs(60))
                 {
-                    self.promote(best, now);
+                    self.promote(best, ScoreSwitchReason::WavePromotion, now);
                 } else {
                     self.challenger = Some(best);
                 }
@@ -655,7 +676,7 @@ impl Score {
         if let Some(best) = self.best_alternative(None, now)
             && self.winner != Some(best)
         {
-            self.promote(best, now);
+            self.promote(best, ScoreSwitchReason::DialPromotion, now);
         }
     }
     pub(in crate::group) fn transfer(
@@ -718,8 +739,184 @@ impl Score {
             let old = self.members.get_mut(&id).unwrap();
             old.slow_flows = 0;
             old.cooldown = Some(now + SLOW_HOLD);
-            self.promote(alt, now);
+            self.promote(alt, ScoreSwitchReason::SlowEscape, now);
             self.slow_trial = Some(alt);
         }
+    }
+
+    pub(super) fn budget_counters(&self) -> ScoreBudgetCounters {
+        ScoreBudgetCounters {
+            business_starts: self.starts,
+            recovery_starts: self.retries,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn project_telemetry(
+        &self,
+        report: &mut ScoreRuntimeTelemetry,
+        report_net: SelectionNetwork,
+        now: Instant,
+    ) {
+        report.canary_rollbacks = report
+            .canary_rollbacks
+            .saturating_add(self.canary_rollbacks);
+        // TCP is visited first; an equal monotonic stamp must keep that entire event.
+        if let Some(event) = self.last_switch_event
+            && report.last_switch.is_none_or(|old| event.at > old.at)
+        {
+            report.last_switch = Some(event);
+        }
+        if self.network != report_net {
+            return;
+        }
+        for (id, &index) in &report.positions {
+            report.members[index] = self.members.get(id).map(|m| ScoreMemberTelemetry {
+                probe_rtt: m.rtt,
+                fail_streak: m.failures,
+                sustained_bps: m.rates.map(|rate| {
+                    rate.filter(|(_, at)| now.saturating_duration_since(*at) < RECENT)
+                        .map(|(bytes, _)| (bytes * 8.0) as u64)
+                }),
+                avoided_targets: 0,
+            });
+        }
+        for ((id, _, _), sample) in &self.avoid {
+            if active_avoid(sample, now)
+                && let Some(row) = report
+                    .positions
+                    .get(id)
+                    .and_then(|&i| report.members[i].as_mut())
+            {
+                row.avoided_targets += 1;
+            }
+        }
+    }
+}
+
+fn active_avoid(&(count, at): &(u8, Instant), now: Instant) -> bool {
+    count >= 2 && now < at + SLOW_HOLD
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    fn report(s: &Score, id: Uuid, now: Instant) -> ScoreRuntimeTelemetry {
+        let mut report = ScoreRuntimeTelemetry::default();
+        report.positions.insert(id, 0);
+        report.members.push(None);
+        s.project_telemetry(&mut report, s.network, now);
+        report
+    }
+
+    #[test]
+    fn avoided_count_uses_live_repeated_faults_without_touching_recency() {
+        let id = Uuid::from_u128(1);
+        let mut s = Score::new(SelectionNetwork::Tcp, [id]);
+        let now = Instant::now();
+        for (host, count, at) in [
+            ("old", 2, now - SLOW_HOLD),
+            ("live", 2, now),
+            ("single", 1, now),
+        ] {
+            let ctx = ScoreSelectionContext {
+                target: Some(ScoreTarget::domain(host, 443)),
+                target_family: Some(IpVersion::V4),
+                ..ScoreSelectionContext::aggregate(
+                    SelectionNetwork::Tcp,
+                    ProbeDomain::Tcp,
+                    IpVersion::V4,
+                )
+            };
+            for _ in 0..count {
+                s.target_fault(id, &ctx, at);
+            }
+        }
+        let order = |s: &Score| {
+            s.avoid
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = order(&s);
+        let avoided = |at| report(&s, id, at).member(id).1.unwrap().avoided_targets;
+        assert_eq!(avoided(now), 1);
+        assert_eq!(avoided(now + SLOW_HOLD - Duration::from_nanos(1)), 1);
+        assert_eq!(avoided(now + SLOW_HOLD), 0);
+        assert_eq!(order(&s), before);
+    }
+
+    #[test]
+    fn directional_bits_expire_independently_and_dial_is_not_a_probe() {
+        let id = Uuid::from_u128(1);
+        let mut s = Score::new(SelectionNetwork::Tcp, [id]);
+        let now = Instant::now();
+        s.dial_only = true;
+        s.dial(id, Duration::from_millis(2), now);
+        s.transfer(id, [Some(3), None], true, now);
+        let metrics = |s: &Score, at| report(s, id, at).member(id).1.unwrap();
+        assert_eq!(metrics(&s, now).probe_rtt, None);
+        assert_eq!(metrics(&s, now).sustained_bps, [Some(24), None]);
+        s.transfer(
+            id,
+            [Some(4), Some(u64::MAX)],
+            false,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            metrics(&s, now + Duration::from_secs(1)).sustained_bps,
+            [Some(28), Some(u64::MAX)]
+        );
+        s.transfer(
+            id,
+            [None, Some(1024)],
+            false,
+            now + RECENT + Duration::from_secs(2),
+        );
+        let m = metrics(&s, now + RECENT + Duration::from_secs(2));
+        assert_eq!(m.sustained_bps, [None, Some(8192)]);
+        assert_eq!(
+            metrics(&s, now + RECENT * 2 + Duration::from_secs(2)).sustained_bps,
+            [None, None]
+        );
+        s.dial_only = false;
+        s.wave(&[(id, Duration::from_millis(17))], now, now);
+        assert_eq!(metrics(&s, now).probe_rtt, Some(Duration::from_millis(17)));
+    }
+
+    #[test]
+    fn only_winner_changes_publish_events_and_tcp_wins_ties() {
+        use ScoreSwitchReason::*;
+        let [a, b] = [1, 2].map(Uuid::from_u128);
+        let now = Instant::now();
+        let mut tcp = Score::new(SelectionNetwork::Tcp, [a, b]);
+        tcp.install(
+            vec![Slot { node: a, via: None }, Slot { node: b, via: None }],
+            now,
+        );
+        let initial = tcp.last_switch_event.unwrap();
+        assert_eq!(initial.reason, Initial);
+        let later = now + Duration::from_secs(1);
+        tcp.reload([(a, true), (b, true)].into_iter(), later);
+        tcp.reset_epoch();
+        assert_eq!(tcp.last_switch_event, Some(initial));
+        tcp.reload([(b, true)].into_iter(), later);
+        let evicted = tcp.last_switch_event.unwrap();
+        assert_eq!((evicted.reason, evicted.at), (ReloadEviction, later));
+        let mut udp = Score::new(SelectionNetwork::Udp, [a, b]);
+        udp.switch(Some(a), Failover, now);
+        udp.switch(Some(b), Failover, later);
+        tcp.canary_rollbacks = u64::MAX;
+        udp.canary_rollbacks = 1;
+        let combined = |udp: &Score| {
+            let mut view = report(&tcp, b, later);
+            udp.project_telemetry(&mut view, SelectionNetwork::Tcp, later);
+            (view.last_switch, view.canary_rollbacks)
+        };
+        assert_eq!(combined(&udp), (Some(evicted), u64::MAX));
+        udp.switch(Some(a), Failover, later + Duration::from_nanos(1));
+        assert_eq!(combined(&udp).0, udp.last_switch_event);
+        assert_eq!(combined(&udp).0.unwrap().reason, Failover);
     }
 }

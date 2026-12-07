@@ -10828,6 +10828,11 @@ components:
             state: {type: string, enum: [evaluated, pending, unevaluated, excluded]}
             usable: {type: boolean}
             question: {type: string, enum: [none, availability, response, qualification, recovery]}
+        probe_rtt_ms: {$ref: '#/components/schemas/NullableSafeUInt', readOnly: true, description: Score detail only. Last measured probe RTT in milliseconds; never dial latency.}
+        fail_streak: {$ref: '#/components/schemas/NullableSafeUInt', readOnly: true, description: Consecutive failures of this registered Score leaf.}
+        sustained_tx_bps: {$ref: '#/components/schemas/NullableUInt64', readOnly: true, description: Recent transmit rate in bits per second.}
+        sustained_rx_bps: {$ref: '#/components/schemas/NullableUInt64', readOnly: true, description: Recent receive rate in bits per second.}
+        avoided_targets: {$ref: '#/components/schemas/NullableSafeUInt', readOnly: true, description: Number of currently avoided targets; no target identifiers are exposed.}
     GroupConfigDocument:
       type: object
       description: The group's name, policy and configured options, the target document of PATCH /groups/{group_id}/config.
@@ -11017,6 +11022,12 @@ components:
             trials_succeeded: {$ref: '#/components/schemas/UInt64'}
             trials_failed: {$ref: '#/components/schemas/UInt64'}
             trials_cancelled: {$ref: '#/components/schemas/UInt64'}
+            last_switch_reason:
+              readOnly: true
+              enum: [initial, failover, wave_promotion, dial_promotion, slow_escape, canary_rollback, reload_eviction, null]
+              description: Most recent actual winner change across both networks. TCP wins a monotonic tie.
+            last_switch_at: {$ref: '#/components/schemas/NullableTimestamp', readOnly: true, description: UTC time captured with last_switch_reason; both are null before the first switch.}
+            canary_rollbacks: {$ref: '#/components/schemas/UInt64', readOnly: true, description: Saturating total of actual TCP and UDP canary rollbacks.}
             coverage:
               type: object
               required: [candidates, evaluated, unevaluated, pending]

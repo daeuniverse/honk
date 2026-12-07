@@ -101,7 +101,7 @@ flowchart TB
 4. [NFQUEUE 暫存](./nfqueue.md)由 `global.nfqueue_enable` 控制，預設開啟，但只有啟動前置條件通過時才真正啟用。它只在 LAN TC 之後、conntrack/NAT 之前攔住仍有歧義的 LAN 轉送 UDP。每個暫存流分配一個持久化的唯一 decision token，並在進入固定佇列 `320` 之前釋出繫結該 token 的 Pending 狀態。本機發起的 WAN 流量繼續走規範 TPROXY 路徑。Direct/proxy/block 的終態由 `honk-core` 的 `control/nfqueue/` 執行。direct 不建立使用者態 socket，不複製或重傳封包，也不建立 `Ready` endpoint 或連線條目。
 5. [控制面](./control-plane.md)還原原始目的位址。TCP 用 `SO_ORIGINAL_DST` 或 `IP6T_SO_ORIGINAL_DST`，兩者都失敗時退回透明 socket 的 `local_addr`；UDP 用 IPv4 `IP_ORIGDSTADDR` 或 IPv6 `IPV6_ORIGDSTADDR` cmsg。TCP 先確認 accepted FD 的 SYN 所有權，再用不可變的 handoff；UDP 以非破壞性方式讀取經過身分驗證的 tuple 後設資料。所有權已確認但尚未終結的決策可以進入 `Router::route_action`。埠 53 另有一套 [TCP handoff 與 UDP 逐封包 admission 規則](./control-plane.md#透明代理入口)。
 6. [路由路徑](./routing.md)會嗅探 TLS SNI、HTTP Host 或 QUIC Initial SNI，在核心結果尚未終結時執行使用者態 `Router`。命中 must 規則、設定了 `dial_mode: ip` 或命中負快取時跳過嗅探。`dial_mode: domain` 會執行 DNS reality check。
-7. [群組層](./groups.md)套用 Clash 模式覆蓋，但不改寫最終的 `must`/`block` 結果。然後 `SharedGroupManager` 把策略選擇解析成一個葉節點。Score 只用逐目標的 TCP/UDP 證據，在健康合格的成員中排名。TCP/UDP 通常只使用一個葉節點。只有冷啟動的頂層 URLTest 會錯開各候選的啟動時間，且只有勝出的候選提交 endpoint 或 source transport。
+7. [群組層](./groups.md)套用 Clash 模式覆蓋，但不改寫最終的 `must`/`block` 結果。然後 `SharedGroupManager` 把策略選擇解析成一個葉節點。Score 使用該網路中合格的熱池成員。TCP/UDP 通常只使用一個葉節點。只有冷啟動的頂層 URLTest 會錯開各候選的啟動時間，且只有勝出的候選提交 endpoint 或 source transport。
 8. [出站層](./outbound.md)透過 `TcpOutbound` 或可能失敗的 prepared UDP commit 撥號該葉節點。一般 packet path 給 endpoint 繫結一條 `PacketTransport`。來源共享協定改為提交一條 source association，包括 XUDP/Mux.Cool、Hysteria2、TUIC 和各個 `MultiTargetTransport`。這條 association 由 core 所有，多個規範五元組 endpoint view 共用。嗅探得到的 TCP 位元組先轉送，之後一般 TCP 使用 splice，有包裝的流使用 copy。未啟用 Encryption 的 Vision TLS/REALITY carrier 在兩個方向都進入 Direct 後，可以把 socket 借給 splice。
 9. 控制面出口使用 `global.so_mark_from_dae`，值為零時選用預設的 `0x100`。帶 mark 的直連使用規則 mark 加 `CLASSIFIED_MARK`。WAN TC 識別這兩種標記，不再額外疊加預設旁路位。代理 UDP 和透明 53 埠的回包使用繫結原始目的位址的 [anyfrom socket](./control-plane.md)，讓[返回資料路徑](./datapath.md)保持源位址。
 
@@ -119,9 +119,9 @@ flowchart TB
 - `lan_ingress` 丟棄路由到失效出站的新流量。只有一個葉節點且未設定 `final` 的 TCP 群組，可在使用者空間對同一代理作最後一次嘗試。LAN 入站和 WAN 出站的 TCP、UDP 目的埠 `53` 豁免健康檢查丟包，仍遵循終局 `must` 規則。
 - 明確本機路由：閘道器管理存取由使用者[明確設定](../reference/routing.md#顯式本地路由)，不會自動生成介面規則。WAN egress 仍會旁路目的位址匹配 `PARAM.local_ip` 的流量，但這不保證一般管理存取可達。`PARAM.local_ip` 是啟動時的快照。選取過程如下：先選出第一個已解析、存在且能繫結到規範根介面的 LAN 項，沒有則選 WAN；跳過被拒絕的根介面，再取該根介面的第一個 IPv4 位址。正規化遵循介面計畫器：bond/bridge 成員使用其規範 master，`vrf`/`openvswitch` 成員保持自身。沒有可選的根介面，或所選根介面沒有 IPv4 位址時，該值為 0，該旁路保持關閉。之後的介面或位址變化不會更新快照；LAN 缺席時選中的 WAN 位址也會在整個行程生命週期內保持不變。介面觀察仍用於拓撲、ECS 和健康檢查；非 DNS TCP 純 SYN 的既有本機探測跳過策略不變。
 - 一般群組將符合條件的葉節點狀態取 OR 後發布到 eBPF 槽位。帶有出口路由的群組，以及包含可承載 UDP 的設定鏈的 UDP 群組，依目前策略允許的路徑發布連線狀態。選中 `block` 時槽位保持開放，由使用者空間拒絕流量。詳見[出站存活狀態](datapath.md#出站存活狀態)。
-- Score 隔離與原因：健康過濾與業務目標位址族保持獨立。首次選擇的 utility 仍是啟發式的。健康晉升會在一個評估集內比較所有合格挑戰者與固定現任：評估集有界，大小按需確定；比較依據共同的目標與時間證據，而不是無關的聚合值或 setup 均值。可選試用共享一份保留的群組／網路／位址族預算，額度由原始業務開始賺取，時間流逝不產生額度；試用不會取得已提交現任的身分。真實業務的連續失敗保留退避與三連敗排除。精確證據與聚合證據各有一個 4,096 項 LRU；比較儲存最多 512 個 cell、1 MiB 邏輯分配，這不是行程 RSS。重疊計數不相加。reload 保留已通過 admission 的業務結果，並撤銷近期可用性與探測基線。公開摘要與計數始終有明確範圍，不匯出原始目標 key。詳見[群組設計](./groups.md#score-評分與生命週期)。
-- Score 按需回饋：setup／首次回應與有界的分方向進展可以在終態前釋出，不會增加 Beta 完成次數。業務、設定健康和預熱三種來源承擔不同作用；任意手動 delay 測量都不會變成業務可靠性或設定基線。Score 的 TCP 建立失敗可以在原 deadline 內透過另一個合格葉節點恢復一次，不開啟新的 final、不繞過 Selector、也不重放負載。
-- 條件性驗證介面：Score 代理群組會釋出聚合的臨時／可用狀態、新鮮的成對挑戰者回應關係、證據問題與等待原因，這些內容與同一次只讀選擇出的成員一致。不存在全群組範圍的比較結論。`/stats` 增加固定的群組／網路驗證以及預算／成本欄位，還有經巢狀去重的根業務計數；觀察到的試用失敗不會被計為額外的因果失敗。兩者都不匯出原始目標 key 或最佳機率。詳見 [API 驗證](../reference/api.md#score-驗證資訊)。
+- Score 的 TCP 與 UDP 熱池彼此獨立。只選擇通過路徑與健康過濾的葉節點；重複的目標故障影響該目的地，可歸屬到節點的硬故障才會觸發斷路保護。見[群組設計](./groups.md#score-評分與生命週期)。
+- 已准入流量提供故障與速率證據。同輪探測、僅撥號模式下的實際 TCP 撥號及持續慢流可以切換勝者。TCP 復原不增加 `final` 邊，也不重送酬載。
+- 原生 Score 詳情保留實際切換、回復次數與葉節點測量值，即使排名為空也不清除。Clash 維持[相容檢視](../reference/api.md#score-驗證資訊)；兩者都不匯出 Score 目標鍵。
 - 內部與特殊流量：honk 的內部連結位址範圍 `169.254.0.0/16` 和 `fd00:686f:6e6b::/64` 永不代理。L2 廣播/群播、IPv4 廣播/群播/未指定目的位址以及 IPv6 群播會在路由或 conntrack 之前直通。
 
 ## 建置 feature 與 mock 模式

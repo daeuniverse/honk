@@ -445,7 +445,7 @@ Group IDs are not positional configuration UUIDs or name hashes.
 | --- | --- |
 | List row | `id`, `name`, nullable `icon` and `exit`, `config_revision`, `policy` (`kind`, `native`), `member_count`, `selection` (`tcp_member_id`, `udp_member_id`, each nullable) |
 | Detail | `id`, `name`, `icon`, `config_revision`, `policy`, `members`, `config`, `runtime`, `capabilities` |
-| `members[]` | `id`, `name`, `kind` (`node` or `group`), and `coverage` for Score groups |
+| `members[]` | `id`, `name`, `kind` (`node` or `group`); Score detail adds `coverage` and the five leaf fields below |
 | `config` | `member_ids`, `default_member_id`, nullable `exit`, `final_outbound`, `check_url`, `check_interval`, `tolerance`, `idle_timeout`, `interrupt_connections` |
 | `runtime` | `selection` (`tcp`, `udp`) and `health`, plus `score` for Score groups |
 | Runtime selection | Null or `{member_id,resolved_leaf_node_id,source}`; `source` is `runtime`, `override`, `health` or `policy` |
@@ -456,6 +456,18 @@ Group IDs are not positional configuration UUIDs or name hashes.
 A group's `exit` appears in list rows and as `config.exit` in detail and config responses. PATCH `/config/exit` sets or clears it. [Group exit semantics](./groups.md#exit)
 
 For Score groups, `runtime.score` contains four UInt64 decimal strings summed across TCP and UDP (`connections_started`, `trials_succeeded`, `trials_failed`, `trials_cancelled`). Its `coverage` contains four SafeUInt numbers (`candidates`, `evaluated`, `unevaluated`, `pending`) from the TCP verification snapshot, using UDP if TCP has none. Each direct member's `coverage` is `{state,usable,question}`. The state is `evaluated`, `pending`, `unevaluated` or `excluded`.
+
+Only `GET /api/v1/groups/{id}` for a Score group adds the fields below. They are absent from lists, other policies and the configuration/PATCH document.
+
+| Field | Meaning |
+| --- | --- |
+| `runtime.score.last_switch_reason`, `last_switch_at` | Reason and UTC RFC3339 time of the same winner change: `initial`, `failover`, `wave_promotion`, `dial_promotion`, `slow_escape`, `canary_rollback` or `reload_eviction`. Both are null until a change. The latest monotonic event wins; TCP wins a tie. An unchanged reload is not a switch. |
+| `runtime.score.canary_rollbacks` | Saturating TCP + UDP count, as a UInt64 decimal string. An empty ranking does not reset it or the last switch. |
+| `members[].probe_rtt_ms`, `fail_streak` | Measured probe RTT in whole milliseconds (not dial RTT) and the leaf’s consecutive failures; nullable SafeUInt numbers. |
+| `members[].sustained_tx_bps`, `sustained_rx_bps` | Transmit and receive rates separately, in **bits/s** (internal bytes/s × 8, saturated), as UInt64 decimal strings. A direction without a sample or at least 120 seconds old is null. |
+| `members[].avoided_targets` | Count of distinct target entries for this leaf with at least two faults and a last fault less than 600 seconds ago. Zero means a known empty set. |
+
+Leaf fields are siblings of `coverage` and follow its network. If both rankings are empty, registered TCP leaves still report their retained data. An unregistered leaf or a subgroup has null leaf fields; subgroup coverage is still aggregated. No business host, IP, port, key, hash or probe source is exported. Existing configured check URLs and health observations are unchanged.
 
 These display values use the same listener-secret mask as source and flow displays:
 
@@ -1724,7 +1736,7 @@ A measurement admitted before reload can still return its result. Registered nod
 
 `/proxies/{name}/delay` returns `{"delay":12}`. `/group/{name}/delay` returns `{"<member>":12,...}`. Delays are milliseconds, capped at 65535. Either route can reselect a URLTest group only while its original group manager is still current.
 
-On-demand delay exchanges do not report business outcomes or populate configured Score comparison cohorts. Actual preliminary server or session preparation may report aggregate warm-up setup only. It does not fabricate the caller's URL as its own target or provide promotion proof.
+On-demand delay measurements are neither business outcomes nor comparable Score probe waves.
 
 Both delay routes retain admitted jobs through measurement cleanup even if the HTTP client disconnects. Owner-admission `503` responses distinguish exhausted capacity, stopped checks and failed workers. A QUIC probe timeout or normal close linger is a measurement result, not a failed health owner. The probe drives the handshake and bounded close on the caller's task; the grace period does not enter the measured latency.
 
@@ -1732,9 +1744,7 @@ Actual owned-worker failure still closes health admission.
 
 ### Score group representation
 
-A configured `policy: score` group is represented as Clash `type: "url_test"` for compatibility. Its `all` list keeps the same direct member tags as other groups, while `now` reports the current aggregate TCP winner rather than any one exact target's private selection. Score remains automatic and authoritative: `PUT /proxies/{name}` is rejected rather than pinning a member.
-
-No score cell or scorer-only target data is added to proxy documents. `/stats.score` contains only the safe aggregate counters documented below. `/connections` retains its established destination metadata.
+Clash presents Score as automatic `type: "url_test"`. `all` contains direct member tags, `now` uses the aggregate TCP choice, and `PUT /proxies/{name}` is rejected. The Native Score detail fields are not added here or to `/stats`; `/connections` keeps its existing destination metadata.
 
 ## Mode and selector mutations
 
@@ -1926,126 +1936,15 @@ honk never shrinks a learned window because application demand is low. It never 
 
 ### Score selection-reason fields
 
-`score.groups` is an additive part of the authenticated `/stats` response. It is an empty array when no group currently uses `policy: score`. Otherwise it contains every current Score group, including groups with no resolved leaves, sorted lexicographically by `name`.
-
-Each group always has both `tcp` and `udp` objects, and each object always has every `R` field above. Missing network activity is represented by zeroes, never omitted fields.
-
-Each `R` value is a saturating `u64` count, not a latency, throughput or health measurement. One authorized multi-candidate Score Apply records one final reason:
-
-| Final reason | Meaning |
-| --- | --- |
-| `coldExplore`, `periodicExplore` | Validation |
-| `incumbentIneligible` | Leaving an incumbent outside ordinary eligibility |
-| `freshFailureBypass` | An eligible incumbent has an unresolved business failure. |
-| `insufficientEvidenceHeld` | No challenger earns promotion, and the ordinary utility winner lacks a qualified shared performance comparison. |
-| `directionalTradeoffHeld` | No challenger earns promotion. A comparison has at least 10% gain in one known direction but greater than 10% loss in another. |
-| `incumbentHeld` | The comparison does not clear the hold margin. |
-| `reliabilityWinner`, `performanceWinner` | Otherwise retain their alternative-eligibility classification. |
-
-`performanceWinner` alone proves neither improvement nor a switch. `insufficientEvidenceHeld` does not mean reliability history is absent.
-
-| Additional counter | Meaning |
-| --- | --- |
-| `ordinarySwitch` | Actual committed ordinary A→B choices |
-| `switchFlap` | Returns to the prior winner within eight same-target ordinary choices |
-| `deadFiltered`, `failStreakExcluded`, `exploreBackedOff` | Affected candidates per rank |
-
-First choices, trials and missing prior history cannot add switches. Peek, API reads, singleton bypass and last resort do not increment reason counters. Nested-group ranks are not a one-to-one count of dispatched connections.
-
-For UDP, `deadFiltered` also counts candidates excluded by protocol or configuration incapability. It is a candidate-filter count, not a count of newly failed nodes or business attempts. These exclusions do not add Score failures or exploration backoff.
-
-`carrierPressure` counts fresh carrier-family episodes admitted into an existing group and network aggregate cell, not packets or failed connections. Duplicate heartbeat reads do not increment it. `carrierValidation` counts periodic validation selections while the ordinary winner has a carrier hint newer than the previous validation.
-
-It is an overlapping diagnostic count, not another exclusive reason or proof that the hint alone caused the selection. Hints do not alter business reliability, qualification or health. These fields are readonly on API reads.
-
-Carrier observations arrive from the control heartbeat independently of selection calls.
-
-`carrierRttPressure` and `carrierLossPressure` retain the accepted episode's reason. An episode indicating both increments both reason counters but increments `carrierPressure` only once. These overlapping counts do not identify a specific carrier or transport, measure an application loss rate or add failures.
-
-Duplicate or stale hints increment none of them. TCP loss pressure means retransmission pressure, not confirmed application packet loss.
-
-Counters begin at zero on process start and accumulate in process memory only. They survive a successful reload while the group name remains configured, including zero-leaf and temporary Score-to-non-Score-to-Score transitions. Non-Score groups are hidden from this response.
-
-A committed deletion prunes that name's counters, and a recreated name starts at zero. Generation-fenced superseded managers cannot mutate counters after replacement, including after same-name recreation. The snapshot is copied before JSON serialization, so reading it cannot mutate selection state.
-
-`/stats.score` exports group names, fixed TCP and UDP reason, verification and budget fields, a root business count, and bounded evidence-cache totals. It contains no node identity, target, domain, IP or port, raw cell, cadence key, authority or credential. Existing public member names in `/proxies` and destination metadata in `/connections` remain unchanged.
+`/stats.score.groups` reports TCP and UDP counters by group. `ordinarySwitch` counts a model switch away from an existing winner; the first selection does not count. `switchFlap` remains a compatibility counter, not a switching rule. `deadFiltered` and `failStreakExcluded` concern candidates, not independent business failures. Admitted carrier pressure can accelerate a probe comparison without counting as a failed flow. Reads do not increment counters.
 
 ### Score verification
 
-Score group objects in `/proxies` and `/proxies/{name}` add `scoreVerification`. Its fixed objective is `responseQualityWithAvailability`, and its scope is `aggregate`, not a certificate for every exact destination. `tcp` and `udp` each contain:
-
-| Field | Meaning |
-| --- | --- |
-| `selected` | Existing public member tag for this readonly evaluation, or null with no ordinary eligible candidate. TCP `now` uses this same evaluated choice when present. |
-| `state` | `provisional` or `observedUsable`; the latter requires four distinct targeted Traffic reporters with RX after setup and TX in one uninterrupted cohort, whose latest eligible RX is less than 60 seconds old. An applicable failure or reload, or a 60-second gap, resets the cohort; clones or repeats cannot add credits. This does not grant cold qualification. In a genuine post-failure cohort the same four credits may independently earn scoped recovery; aggregate usability does not qualify every exact target. |
-| `challengers` | Fresh pairwise response comparisons between `selected` and evaluated challengers; see below. |
-| `nextAction` | `nextBusinessFlow` names future real-work demand for evidence, ordinary qualification or recovery, not a reservation or dispatched I/O; inspect `waitReason`. `backoff` retains failure isolation; `none` means no actionable missing work. Missing transfer evidence never creates work; directional goodput waits for real offered load. |
-| `question` | `none`, `availability`, `response`, `qualification` or `recovery`: the next unresolved evidence question. No remaining action reports `none`; backoff retains the blocked candidate's question rather than the settled winner's. |
-| `waitReason` | Why work is waiting; values and aggregate-scope rules are listed below. A wait does not prove that work will succeed. |
-| `coverage` | `scope` (`all` or `bounded`); `candidates` counts the whole visible candidate view, `evaluated` its intersection with the shared serving pool, and `unevaluated` the difference. The winner gets no extra slot. Parent routes and targets share that pool; TCP and UDP remain separate. Out-of-pool members receive no ordinary or optional policy work. These are not counts of distinct leaves across existing connections. `pending` counts evaluated members with an open question, including qualification or recovery work for members that already have a comparison. |
-| `network`, `targetFamily`, `healthFamily`, `targetSpecific` | Transport and scope dimensions. This aggregate endpoint has no exact target and exports no domain, IP, port or raw node ID. |
-
-| `waitReason` | Meaning |
-| --- | --- |
-| `none` | No wait |
-| `budget` | Credit unavailable, or repeated trial failures pause trials behind a usable selection |
-| `comparableTraffic` | Future comparable business is needed. |
-| `inFlight` | Sufficient matching-target work exists, or the separate four-work node ceiling applies. |
-| `backoff` | Failure isolation |
-
-Aggregate reads inspect retained IPv4 and IPv6 scopes without creating them:
-
-- Both scopes budget-blocked: `budget`.
-- Either scope available or unseen: future comparable traffic remains possible.
-- Otherwise: retain the in-flight wait.
-
-A readonly or peek read uses committed participant membership without reranking. Apply initializes and refreshes that membership. Before initialization, readonly reads use a temporary bounded projection.
-
-See [evaluation-set lifecycle](../design/groups.md#conditional-verification).
-
-`challengers` lists the selected member's current original pairs with a fresh qualified response metric. These are the same pairs that ordinary promotion reads. A member without such a metric is omitted, and the list is empty when none has one.
-
-Each entry has `name`, `basis`, `relation`, `reporters` and `validForMs`. `name` is the public member tag, a display label that need not be unique across nested paths. `basis` is `targetResponse`, `commonTargets` or `configuredProbe`, and `relation` is `selectedFaster`, `equivalent` or `challengerFaster`. `equivalent` uses the inclusive symmetric band `high - low <= 0.1 × low` on actual response values, including zero and sub-millisecond values.
-
-`reporters` is the weaker side's retained distinct-reporter support: each of four blocks retains up to four IDs, and their deduplicated union can reach sixteen. This is not the exact count of every observed reporter. `validForMs` is the remaining validity of that response metric.
-
-Business blocks last 15 seconds and expire at block start plus 60 seconds. Configured-probe blocks use `max(15s, 2I)` for the producer's interval `I`, with validity bounded by both the oldest supporting block's four-block retention deadline and the weaker side's latest support plus `max(60s, 2I)`. Existing failure, reload and incarnation fences remain.
-
-`commonTargets` uses at most eight canonical equal-weight response-qualified shared targets, not unrelated aggregate averages. Setup and warm-up are not comparison evidence.
-
-A relation describes measured response time only. It is not a promotion decision, a reliability or bandwidth verdict, an error probability or a guaranteed optimum. It does not certify the selected member against members absent from the list. Ordinary switching still applies its own completion-dependent margin and reliability, availability and directional protections.
-
-Reads do not dispatch validation or change counters.
-
-`/stats.score.groups[].verification.tcp` and `.udp` add saturating counters: `provisionalSelections`, `usableSelections` and `validationSelections`. They advance only on authorized Apply.
+`scoreVerification` is a read-only compatibility view in `/proxies` and `/proxies/{name}`. It retains `objective`, `scope` and separate TCP/UDP results. `selected` is the ordinary aggregate choice or null; `state` reflects whether the selected leaf has recorded a reply. `coverage` counts candidates and the evaluated subset. `challengers` is empty and `nextAction`, `question` and `waitReason` are `none`; the response does not schedule work or certify an optimal path.
 
 ### Score work budget and observed costs
 
-`/stats.score.businessStarts` counts unique original Score business starts across nested groups. `/stats.score.groups[].budget.tcp` and `.udp` aggregate retained target-family scopes. Nested group totals must not be summed as unique businesses.
-
-Original work counts even when selected as a trial. Continuations, including a different network or target family, earn no additional original credit. Node-specific work starts before proxy DNS or physical-dial admission waits, independently of the reporter's physical and logical I/O boundary.
-
-DNS query lifecycle admission is a synchronous open or closed check before that work, not a physical-admission wait.
-
-Budget counters report recorded ledger values. Readonly wait and cold-start decisions also account for credit refundable from expired pending reservations; they do not update `refunded`, `expired` or other counters.
-
-| Fields | Meaning |
-| --- | --- |
-| `businessStarts` | Original starts summed over retained scopes. |
-| `scopes` | Retained scope count. |
-| `earningPeriod` | Fastest current earning period `q` across scopes: 16 normally. A scope uses 8 when its group sees at least two flows per second and recent trials mostly succeed. Before any scope exists, the value is 0. This is not a denominator for a combined-scope budget formula. Each scope freezes cold allowance `B` at creation and earns `1/q` per original start using the then-current `q`. Per scope, `spent + reserved` never exceeds `B` plus whole earned credit. |
-| `sources.cold`, `sources.periodic`, `sources.recovery` | Started work by source: cold-token trial, earned-token trial or budget-neutral continuation. `recovery` includes TCP replacement, DNS rerouting or UDP-to-TCP fallback, and UI and subscription redirects, not only retries after errors. It is neither an optional trial nor new original business. Ordinary non-trial work has no source bucket. |
-| `trialStarts`, `spent`, `reserved` | Begun optional trials, cumulative spent tokens and outstanding unbegun token reservations. Begin spends once; cancellation after begin does not refund. |
-| `coldAllowance`, `coldAvailable`, `earnedAvailable` | Summed frozen initial allowances and current available credit. Each scope retains at most eight unspent earned tokens. Time, reads, target churn and evidence expiry earn none; retained reload or membership changes do not reset currency. |
-| `budgetBlocked`, `inFlightBlocked`, `refunded`, `expired` | Denied reservation counts (`budgetBlocked` also counts candidates a scope refuses while failing trials pause it), last-reference or unbegun invalidation refunds, and expired in-flight tracking entries. Only unbegun reservations refund; tracking expiry never refunds begun work. |
-| `trialSuccess`, `trialFailure`, `trialCancelled` | Exactly-once outcomes of begun optional trials. Rejection, shutdown or neutral cancellation belongs to `trialCancelled`. `trialFailure` is actual observed failure, not the extra failures caused by choosing a trial instead of an unobserved alternative. |
-| `trialSetupHistogram`, `trialSetupMillis`, `trialElapsedMillis` | Eight fixed log2-millisecond setup buckets (slot 0 includes 0–1 ms; final slot includes 128 ms and above), summed observed setup duration, and summed start-to-settlement duration. These measure actual trial cost, not causal extra latency or overhead. |
-
-`/stats.score.cache.comparisonCells` is capped at 512. `comparisonLogicalBytes` charges the comparison store, vector capacity and owned key capacity. `comparisonLogicalCapacity` is its implementation-sized worst-case allocation bound, no greater than 1 MiB.
-
-Neither is measured process RSS or the size of all Score state. Allocator overhead and other process allocations are excluded. `comparisonEvictions`, `comparisonExpired` and `comparisonRejected` count store removal and admission events.
-
-Readonly expiry can invalidate support before physical removal increments a counter. Existing exact and aggregate LRU fields are unchanged.
+The wire keys remain compatible. `businessStarts` counts unique original admissions at the root, or starts in the named group/network; a continuation in a shard contributes to `sources.recovery`. Do not sum nested groups as unique flows. Optional-trial credit, spend, comparison-store and cost fields remain zero under v2; no budget buys challenger traffic. The exact-cache counts describe bounded target avoidance, not exported target identities.
 
 ### Outbound and ready-pool fields
 

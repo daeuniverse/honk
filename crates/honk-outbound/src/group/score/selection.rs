@@ -1286,6 +1286,15 @@ impl super::GroupManager {
         group_name: &str,
         network: SelectionNetwork,
     ) -> Option<(String, ScoreVerificationSnapshot)> {
+        self.score_verification(group_name, network, &mut HashMap::new())
+    }
+
+    fn score_verification(
+        &self,
+        group_name: &str,
+        network: SelectionNetwork,
+        positions: &mut HashMap<Uuid, usize>,
+    ) -> Option<(String, ScoreVerificationSnapshot)> {
         let entry = self.groups.get(group_name)?;
         let group = &entry.group;
         if group.policy != honk_config::group::GroupPolicy::Score {
@@ -1340,7 +1349,6 @@ impl super::GroupManager {
             .tag()
             .to_owned();
         let mut members: Vec<ScoreMemberCoverage> = Vec::new();
-        let mut positions = HashMap::new();
         for c in &candidates {
             let row = *positions.entry(c.node.id).or_insert_with(|| {
                 let pos = members.len();
@@ -1391,6 +1399,42 @@ impl super::GroupManager {
             },
         ))
     }
+
+    /// Read retained switch and member evidence even when neither network has an eligible winner.
+    pub fn score_runtime_telemetry(&self, group_name: &str, now: Instant) -> ScoreRuntimeTelemetry {
+        let mut report = ScoreRuntimeTelemetry::default();
+        let Some((nodes, shards)) = self
+            .groups
+            .get(group_name)
+            .and_then(|g| Some((&g.group.nodes, g.score.as_ref()?)))
+        else {
+            return report;
+        };
+        let networks = [SelectionNetwork::Tcp, SelectionNetwork::Udp];
+        report.verification = networks.into_iter().find_map(|net| {
+            self.score_verification(group_name, net, &mut report.positions)
+                .map(|(_, v)| v)
+        });
+        // Coverage occupies the first positions; append configured leaves filtered out of ranking.
+        for &id in nodes {
+            let next = report.positions.len();
+            report.positions.entry(id).or_insert(next);
+        }
+        report.members.resize(report.positions.len(), None);
+        let report_net = report
+            .verification
+            .as_ref()
+            .map_or(SelectionNetwork::Tcp, |v| v.network);
+        for (net, shard) in networks.into_iter().zip(shards) {
+            let s = shard.lock();
+            report.budgets[net.slot()] = s.budget_counters();
+            if s.current(&self.score_authority) {
+                s.project_telemetry(&mut report, report_net, now);
+            }
+        }
+        report
+    }
+
     pub fn score_verification_counters(
         &self,
         group: &str,
@@ -1406,14 +1450,7 @@ impl super::GroupManager {
         network: SelectionNetwork,
     ) -> ScoreBudgetCounters {
         self.shard(group, network)
-            .map(|s| {
-                let s = s.lock();
-                ScoreBudgetCounters {
-                    business_starts: s.starts,
-                    recovery_starts: s.retries,
-                    ..Default::default()
-                }
-            })
+            .map(|s| s.lock().budget_counters())
             .unwrap_or_default()
     }
 

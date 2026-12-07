@@ -306,6 +306,14 @@ fn two_distinct_slow_flows_allow_one_trial_then_cool_a_slow_source() {
                 s.flow(a).rate(rates, true, s.now);
                 let b = s.pick().unwrap();
                 assert_ne!(b, a);
+                assert_eq!(
+                    s.manager
+                        .score_runtime_telemetry("g", s.now)
+                        .last_switch
+                        .unwrap()
+                        .reason,
+                    ScoreSwitchReason::SlowEscape
+                );
                 if !slow_source {
                     rates[dir] = Some(30 * 1024 * 1024);
                 }
@@ -352,6 +360,14 @@ fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
         s.at(2, move |s| {
             s.wave(b, 1, 100);
             assert_eq!(s.pick(), Some(b));
+            assert_eq!(
+                s.manager
+                    .score_runtime_telemetry("g", s.now)
+                    .last_switch
+                    .unwrap()
+                    .reason,
+                ScoreSwitchReason::WavePromotion
+            );
             s.flow(b)
                 .finish(ScoreOutcome::TargetFailure, true, false, s.now);
             assert_eq!(s.pick(), Some(b));
@@ -361,6 +377,12 @@ fn canary_rolls_back_only_hard_faults_and_fences_old_waves() {
             s.fault(b);
             assert_ne!(s.pick(), Some(b));
             assert_eq!(s.pick() == Some(a), !dead_prev);
+            let detail = s.manager.score_runtime_telemetry("g", s.now);
+            assert_eq!(
+                detail.last_switch.unwrap().reason,
+                ScoreSwitchReason::CanaryRollback
+            );
+            assert_eq!(detail.canary_rollbacks, 1);
         });
         for time in [3, 4, 300] {
             s.at(time, move |s| {

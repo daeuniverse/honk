@@ -109,7 +109,7 @@ flowchart TB
 4. [NFQUEUE 暂存](./nfqueue.md)由 `global.nfqueue_enable` 控制，默认开启，但只有启动前置条件通过时才真正激活。它只在 LAN TC 之后、conntrack/NAT 之前拦住仍有歧义的 LAN 转发 UDP。每个暂存流分配一个持久化的唯一 decision token，并在进入固定队列 `320` 之前发布绑定该 token 的 Pending 状态。本机发起的 WAN 流量继续走规范 TPROXY 路径。Direct/proxy/block 的终态由 `honk-core` 的 `control/nfqueue/` 执行。direct 不创建用户态 socket，不复制或重传报文，也不创建 `Ready` endpoint 或连接条目。
 5. [控制面](./control-plane.md)恢复原始目的地址。TCP 用 `SO_ORIGINAL_DST` 或 `IP6T_SO_ORIGINAL_DST`，两者都失败时回退到透明 socket 的 `local_addr`；UDP 用 IPv4 `IP_ORIGDSTADDR` 或 IPv6 `IPV6_ORIGDSTADDR` cmsg。TCP 先确认 accepted FD 的 SYN 所有权，再用不可变的 handoff；UDP 以非破坏性方式读取经过身份校验的 tuple 元数据。所有权已确认但尚未终结的决策可以进入 `Router::route_action`。端口 53 另有一套 [TCP handoff 与 UDP 逐报文 admission 规则](./control-plane.md#透明代理入口)。
 6. [路由路径](./routing.md)会嗅探 TLS SNI、HTTP Host 或 QUIC Initial SNI，在内核结果尚未终结时运行用户态 `Router`。命中 must 规则、配置了 `dial_mode: ip` 或命中负缓存时跳过嗅探。`dial_mode: domain` 会执行 DNS reality check。
-7. [组层](./groups.md)应用 Clash 模式覆盖，但不改写最终的 `must`/`block` 结果。然后 `SharedGroupManager` 把策略选择解析成一个叶节点。Score 只用逐目标的 TCP/UDP 证据，在健康合格的成员中排名。TCP/UDP 通常只使用一个叶节点。只有冷启动的顶层 URLTest 会错开各候选的启动时间，且只有胜出的候选提交 endpoint 或 source transport。
+7. [组层](./groups.md)应用 Clash 模式覆盖，但不改写最终的 `must`/`block` 结果。然后 `SharedGroupManager` 把策略选择解析成一个叶节点。Score 使用该网络的合格热池成员。TCP/UDP 通常只使用一个叶节点。只有冷启动的顶层 URLTest 会错开各候选的启动时间，且只有胜出的候选提交 endpoint 或 source transport。
 8. [出站层](./outbound.md)通过 `TcpOutbound` 或可能失败的 prepared UDP commit 拨号该叶节点。普通 packet path 给 endpoint 绑定一条 `PacketTransport`。来源共享协议改为提交一条 source association，包括 XUDP/Mux.Cool、Hysteria2、TUIC 和各个 `MultiTargetTransport`。这条 association 由 core 所有，多个规范五元组 endpoint view 共用。嗅探得到的 TCP 字节先转发，之后普通 TCP 使用 splice，有包装的流使用 copy。未启用 Encryption 的 Vision TLS/REALITY carrier 在两个方向都进入 Direct 后，可以把 socket 借给 splice。
 9. 控制面出口使用 `global.so_mark_from_dae`，值为零时选用默认的 `0x100`。带 mark 的直连使用规则 mark 加 `CLASSIFIED_MARK`。WAN TC 识别这两种标记，不再额外叠加默认旁路位。代理 UDP 和透明 53 端口的回包使用绑定原始目的地址的 [anyfrom socket](./control-plane.md)，让[返回数据路径](./datapath.md)保持源地址。
 
@@ -127,9 +127,9 @@ flowchart TB
 - `lan_ingress` 丢弃路由到失活出站的新流。只有一个叶节点且未配置 `final` 的 TCP 组可以在用户态对同一代理作最后一次尝试。LAN 入站和 WAN 出站的 TCP、UDP 目的端口 `53` 豁免健康检查丢包，仍遵循终局 `must` 规则。
 - 显式本地路由：网关管理访问由用户[显式配置](../reference/routing.md#显式本地路由)，不会自动生成接口规则。WAN egress 仍会旁路目的地址匹配 `PARAM.local_ip` 的流量，但这不保证一般管理访问可达。`PARAM.local_ip` 是启动时的快照。选取过程如下：先选出第一个已解析、存在且能绑定到规范根接口的 LAN 项，没有则选 WAN；跳过被拒绝的根接口，再取该根接口的第一个 IPv4 地址。规范化遵循接口计划器：bond/bridge 成员使用其规范 master，`vrf`/`openvswitch` 成员保持自身。没有可选的根接口，或所选根接口没有 IPv4 地址时，该值为 0，该旁路保持关闭。之后的接口或地址变化不会更新快照；LAN 缺席时选中的 WAN 地址也会在整个进程生命周期内保持不变。接口观察仍用于拓扑、ECS 和健康检查；非 DNS TCP 纯 SYN 的现有本地探测跳过策略不变。
 - 普通组将符合条件的叶节点状态取 OR 后发布到 eBPF 槽。带出口路由的组，以及包含可承载 UDP 的配置链的 UDP 组，按当前策略允许的路径发布连通性。选中 `block` 时槽保持开放，由用户态拒绝流量。详见[出站存活状态](datapath.md#出站存活状态)。
-- Score 隔离与原因：健康过滤与业务目标地址族保持独立。首次选择的 utility 仍是启发式的。健康晋升会在一个评估集内比较所有合格挑战者与固定现任：评估集有界，大小按需确定；比较依据共同的目标与时间证据，而不是无关的聚合值或 setup 均值。可选试用共享一份保留的组／网络／地址族预算，额度由原始业务开始赚取，时间流逝不产生额度；试用不会取得已提交现任的身份。真实业务的连续失败保留退避与三连败排除。精确证据与聚合证据各有一个 4,096 项 LRU；比较存储最多 512 个 cell、1 MiB 逻辑分配，这不是进程 RSS。重叠计数不相加。reload 保留已通过 admission 的业务结果，并撤销近期可用性与探测基线。公开摘要与计数始终有明确范围，不导出原始目标 key。详见[组设计](./groups.md#score-评分与生命周期)。
-- Score 按需反馈：setup／首响应与有界的分方向进展可以在终态前发布，不会增加 Beta 完成次数。业务、配置健康和预热三种来源承担不同作用；任意手动 delay 测量都不会变成业务可靠性或配置基线。Score 的 TCP 建立失败可以在原 deadline 内通过另一个合格叶节点恢复一次，不打开新的 final、不绕过 Selector、也不重放负载。
-- 条件性验证接口：Score 代理组会发布聚合的临时／可用状态、新鲜的成对挑战者响应关系、证据问题与等待原因，这些内容与同一次只读选择出的成员一致。不存在全组范围的比较结论。`/stats` 增加固定的组／网络验证以及预算／成本字段，还有经嵌套去重的根业务计数；观察到的试用失败不会被计为额外的因果失败。两者都不导出原始目标 key 或最优概率。详见 [API 验证](../reference/api.md#score-验证信息)。
+- Score 的 TCP 和 UDP 热池彼此独立。只选路径与健康过滤后的叶节点；重复的目标故障影响该目标，能归属到节点的硬故障可触发熔断。见[组设计](./groups.md#score-评分与生命周期)。
+- 已准入业务产生故障与速率证据。同轮探测、仅拨号模式下的实际 TCP 拨号以及持续慢流可以切换胜者。TCP 恢复不增加 `final` 边、不重放负载。
+- 原生 Score 详情保留真实切换、回退次数和叶节点度量，排名为空也不抹除。Clash 维持[兼容视图](../reference/api.md#score-验证信息)，两者都不导出 Score 目标键。
 - 内部与特殊流量：honk 的内部链路地址范围 `169.254.0.0/16` 和 `fd00:686f:6e6b::/64` 永不代理。L2 广播/组播、IPv4 广播/组播/未指定目的地址以及 IPv6 组播会在路由或 conntrack 之前直通。
 - **TUN 所有权：** daemon 独占新建 nonpersistent link、明确地址、专用 capture table、五条 RPDB rule、blackhole guard 与 setup receipt。操作者保持 main/WAN/LAN/NAT/firewall/forwarding 拓扑稳定。Watcher 失效关闭 capture，但不是 root 改路的原子栅栏。正常 joined stop 最后撤销自有 containment，失败保留 guard/rule/receipt 供精确核对清理。
 

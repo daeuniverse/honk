@@ -3,6 +3,7 @@ use crate::native_api::pages::{MAX_SNAPSHOTS, SNAPSHOT_TTL};
 use crate::observe::catalog::{Catalog, tests::fixture};
 use honk_config::group::GroupPolicy;
 use honk_outbound::alive::IpVersion;
+use honk_outbound::group::ScoreBudgetCounters;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -322,16 +323,19 @@ fn score_counters_sum_both_networks_without_losing_full_width() {
         trial_cancelled: 8,
         ..Default::default()
     };
+    let mut report = ScoreRuntimeTelemetry::default();
+    report.budgets = [tcp, udp];
     assert_eq!(
-        score_runtime(tcp, udp, None),
+        score_runtime(&report),
         json!({"connections_started":"19", "trials_succeeded":"5", "trials_failed":"8", "trials_cancelled":"11",
-        "coverage":{"candidates":0,"evaluated":0,"unevaluated":0,"pending":0}})
+        "last_switch_at":null,"last_switch_reason":null,"canary_rollbacks":"0","coverage":{"candidates":0,"evaluated":0,"unevaluated":0,"pending":0}})
     );
     udp.business_starts = u64::MAX;
     udp.trial_success = u64::MAX;
     udp.trial_failure = u64::MAX;
     udp.trial_cancelled = u64::MAX;
-    let saturated = score_runtime(tcp, udp, None);
+    report.budgets[1] = udp;
+    let saturated = score_runtime(&report);
     for field in [
         "connections_started",
         "trials_succeeded",

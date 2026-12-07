@@ -426,7 +426,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 | --- | --- |
 | 列表行 | `id`、`name`、可空的 `icon` 和 `exit`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
 | 详情 | `id`、`name`、`icon`、`config_revision`、`policy`、`members`、`config`、`runtime`、`capabilities` |
-| `members[]` | `id`、`name`、`kind`（`node` 或 `group`），Score 组另有 `coverage` |
+| `members[]` | `id`、`name`、`kind`（`node` 或 `group`）；Score 详情另有 `coverage` 和下列五项叶节点指标 |
 | `config` | `member_ids`、`default_member_id`、可空的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections` |
 | `runtime` | `selection`（`tcp`、`udp`）与 `health`，Score 组另有 `score` |
 | 运行时选择 | `null` 或 `{member_id,resolved_leaf_node_id,source}`；`source` 为 `runtime`、`override`、`health` 或 `policy` |
@@ -437,6 +437,18 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 列表行返回 `exit`，详情和配置文档返回 `config.exit`。PATCH `/config/exit` 可设置或清除出口。[组出口规则](./groups.md#出口)
 
 Score 组的 `runtime.score` 把 TCP 和 UDP 的计数相加，`connections_started`、`trials_succeeded`、`trials_failed`、`trials_cancelled` 均为 UInt64 十进制字符串。其中 `coverage` 的 `candidates`、`evaluated`、`unevaluated`、`pending` 为 SafeUInt 数字，取 TCP 验证快照，缺少时取 UDP。每个直接成员的 `coverage` 是 `{state,usable,question}`，状态为 `evaluated`、`pending`、`unevaluated` 或 `excluded`。
+
+仅 Score 组的 `GET /api/v1/groups/{id}` 详情新增以下只读字段。列表、其他策略及配置/PATCH 文档均不含这些字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `runtime.score.last_switch_reason`、`last_switch_at` | 同一次实际切换的原因和 UTC RFC3339 时间。原因限 `initial`、`failover`、`wave_promotion`、`dial_promotion`、`slow_escape`、`canary_rollback`、`reload_eviction`。首次切换前两者均为 `null`；按单调时刻取最近事件，同刻取 TCP。保留胜者的重载不算切换。 |
+| `runtime.score.canary_rollbacks` | TCP 和 UDP 的回退次数饱和相加，以 UInt64 十进制字符串表示。排名为空也不清除次数或最近事件。 |
+| `members[].probe_rtt_ms`、`fail_streak` | 实测探测 RTT 的整数毫秒（不使用拨号 RTT）与连续失败数，均为可空 SafeUInt。 |
+| `members[].sustained_tx_bps`、`sustained_rx_bps` | 发送和接收分别以 **bit/s** 表示，内部 byte/s 乘 8 后饱和转换为 UInt64 十进制字符串。某方向无样本或样本已满 120 秒，该方向为 `null`。 |
+| `members[].avoided_targets` | 对该叶节点，至少发生两次目标故障且最后一次距今不足 600 秒的条目数。已知集合为空时为 `0`。 |
+
+这五项与 `coverage` 同级，采用其报告网络。两个网络都没有排名快照时，已登记叶节点仍读取 TCP 分片。未登记叶节点和子组的五项均为 `null`，子组原有的覆盖聚合不变。不导出业务域名、IP、端口、键、哈希或探测源地址；原有配置检查 URL 和健康观测不受影响。
 
 节点名、订阅标签、组名和成员名、icon、检查 URL、final 出站标签以及出站计数名称，
 都按与源内容、流显示相同的规则遮蔽 listener secret。节点快照在有界序列化之前就遮
@@ -1615,7 +1627,7 @@ HTTP/2 驱动任务在完成或取消后释放，因此组扫描不会为每个�
 
 `/proxies/{name}/delay` 返回 `{"delay":12}`；`/group/{name}/delay` 返回 `{"<member>":12,...}`。延迟以毫秒计，上限 65535。只有原组管理器仍在使用时，这两个接口才可能根据测量结果重新选择 URLTest 成员。
 
-按需延迟测量不报告业务结果，也不填充配置里 Score 的比较 cohort。实际的 server 或 session 前置准备可以报告聚合的预热建立情况；honk 不会把调用方的 URL 虚构为预热自身的目标，也不提供晋升证明。
+按需延迟测试既不是业务结果，也不是可参与比较的 Score 探测轮次。
 
 两个延迟接口都会一直持有已接纳的任务，直到测量清理结束，即使 HTTP 客户端已经断开。owner 接纳失败时返回 `503`，这个响应会区分容量耗尽、检查已停止和 worker 失败。
 
@@ -1625,9 +1637,7 @@ QUIC 探测超时或等待正常关闭都属于测量结果，不代表健康检
 
 ### Score 代理组表示
 
-配置成 `policy: score` 的组始终可用，为了兼容 Clash 表示成 `type: "url_test"`。它的 `all` 列表和其他组一样保留直接成员标签；`now` 报告当前聚合的 TCP 胜者，不会暴露某个精确目标的私有选择。Score 始终是自动的，`PUT /proxies/{name}` 会被拒绝，无法固定成员。
-
-评分 cell 和只由 scorer 持有的目标数据不会加进 proxy 文档。`/stats.score` 只包含下文那些安全的聚合计数。`/connections` 只保留原有的目标元数据。
+Clash 将 Score 显示为自动的 `type: "url_test"`。`all` 仅列直接成员标签，`now` 取聚合 TCP 选择；拒绝 `PUT /proxies/{name}`。此视图和 `/stats` 不增加原生 Score 详情字段；`/connections` 保留既有目的地元数据。
 
 ## 模式与 Selector 修改
 
@@ -1807,123 +1817,15 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 
 ### Score 选路原因字段
 
-`score.groups` 是认证后的 `/stats` 响应里额外的一部分。当前没有任何组使用 `policy: score` 时，它是 `[]`。否则它包含每个当前的 Score 组，包括没解析出叶节点的组，按 `name` 的字典序排列。
-
-每组的 `tcp` 和 `udp` 对象始终存在，每个对象也始终包含全部 `R` 字段。没有网络活动时这些值是零，字段从不省略。
-
-每个 `R` 值是饱和 `u64` 计数，不是延迟、吞吐或健康测量。一次已授权的多候选 Score Apply 记录一个最终原因：
-
-| 最终原因 | 含义 |
-| --- | --- |
-| `coldExplore`、`periodicExplore` | 验证 |
-| `incumbentIneligible` | 离开已不满足普通资格的当前成员 |
-| `freshFailureBypass` | 合格的当前成员存在尚未恢复的业务失败。 |
-| `insufficientEvidenceHeld` | 没有挑战者获得晋升，且普通效用排名的胜者缺少合格的共同性能比较。 |
-| `directionalTradeoffHeld` | 没有挑战者获得晋升。某个比较在一个已知方向提升至少 10%，在另一个方向退化超过 10%。 |
-| `incumbentHeld` | 比较优势未超过保持门槛。 |
-| `reliabilityWinner`、`performanceWinner` | 其他情况下，保留按替代候选资格分类的含义。 |
-
-`performanceWinner` 本身不证明性能提升或发生切换。`insufficientEvidenceHeld` 不表示可靠性历史缺失。
-
-| 附加计数器 | 含义 |
-| --- | --- |
-| `ordinarySwitch` | 实际提交的普通 A→B 选择 |
-| `switchFlap` | 同一目标八次普通选择内返回前一胜者的次数 |
-| `deadFiltered`、`failStreakExcluded`、`exploreBackedOff` | 每次排名中受影响的候选数 |
-
-首次选择、试用及缺少先前历史时不增加切换计数。Peek、API 读取、单例旁路和最后尝试不增加原因计数。嵌套组排名与实际出站连接并非一一对应。
-
-对 UDP 来说，`deadFiltered` 还会统计因协议或配置不具备 UDP capability 而被排除的候选。它不是新出故障的节点数，也不是业务尝试数；这类排除不会增加 Score 失败，也不会增加探索退避。
-
-`carrierPressure` 统计被已有的组或网络聚合 cell 接收的新鲜 carrier 地址族事件，不是包数，也不是失败连接数。重复的心跳读取不会增加它。`carrierValidation` 统计的是一种周期验证选择：普通赢家身上有比上次验证更新的 carrier 提示。
-
-这是可重叠的诊断计数，不是新的互斥原因，也不证明只有这个提示导致了选择。提示不会改变业务可靠性、资格或健康。该字段在 API 读取时是只读的。
-
-carrier 观测由控制心跳接入，和选路调用相互独立。
-
-`carrierRttPressure` 和 `carrierLossPressure` 保留被接收事件的原因。两种条件同时满足时，两个原因计数都加一，但 `carrierPressure` 只加一次。这些可重叠的计数不标识具体的 carrier 或传输协议，不是应用丢包率，也不会增加失败次数。
-
-重复或过期的提示都不会增加它们。TCP 的 loss pressure 表示重传压力，不代表已经确认有应用包丢失。
-
-计数在进程启动时从零开始，只在进程内存里累积。只要组名还在已提交的配置里，成功的 reload 就会保留它们，包括零叶节点以及临时的 Score→非 Score→Score 转换。非 Score 组不会出现在这个响应里。
-
-已经提交的删除会清除这个名称的计数，之后重新创建同名组从零开始。受 generation fence 约束的已淘汰 manager 在被替换之后不能再改计数，即使同名组随后又被创建。快照在 JSON 序列化之前复制，读取不会改变选路状态。
-
-`/stats.score` 只公开组名、固定的 TCP/UDP 原因、验证与预算字段、根业务计数，以及有界的证据缓存总量。它不含节点身份、目标 domain/IP/port、原始 cell、cadence key、权限依据或凭据。
-
-`/proxies` 中既有公开成员名和 `/connections` 中目标元数据保持不变。
+`/stats.score.groups` 按组报告 TCP、UDP 两套计数。`ordinarySwitch` 表示模型离开既有胜者，首次选出不计；`switchFlap` 是兼容计数，不是切换规则。`deadFiltered` 与 `failStreakExcluded` 计候选，不是独立业务故障数。载体压力可加快探测比较，不产生失败流。读取不改变计数。
 
 ### Score 验证信息
 
-`/proxies` 和 `/proxies/{name}` 里的 Score 组会增加 `scoreVerification`。它固定的目标是 `responseQualityWithAvailability`，范围是 `aggregate`，并不保证每一个精确目的地。`tcp` 和 `udp` 里分别包含：
-
-| 字段 | 含义 |
-| --- | --- |
-| `selected` | 本次只读判定对应的既有公开成员标签；没有普通合格候选时为 null。存在时 TCP `now` 使用同一次判定的选择。 |
-| `state` | `provisional` 或 `observedUsable`。后者要求同一个连续 cohort 里，四个不同的定向 Traffic reporter 在 setup 或 TX 之后收到了 RX，而且最近一次合格 RX 距今不到 60 秒。失败、reload 或 60 秒间隔都会重置 cohort；clone 和重复的回包不能增加信用。这个状态不授予冷启动资格。真正失败之后的 cohort 可以独立地用同样四份信用取得作用域恢复。聚合可用并不代表每个精确目标都合格。 |
-| `challengers` | `selected` 与已评估挑战者之间新鲜的成对响应比较，见下文。 |
-| `nextAction` | `nextBusinessFlow` 表示要靠未来的真实业务来补充证据、普通资格或恢复，不是已经预留或已经派发的 I/O；要同时看 `waitReason`。`backoff` 表示保留失败隔离。`none` 表示没有可以执行的缺失工作。缺少传输证据不会创建工作；方向的有效吞吐量要等真实负载。 |
-| `question` | `none`、`availability`、`response`、`qualification` 或 `recovery`，表示下一个还没解决的证据问题。没有剩余动作时是 `none`。退避时保留被阻塞候选的问题，不会退回到已解决现任的问题。 |
-| `waitReason` | 工作等待的原因。取值和聚合作用域的规则见下表。等待不代表工作一定会成功。 |
-| `coverage` | `scope` 为 `all` 或 `bounded`。`candidates` 统计当前可见的候选全体；`evaluated` 是这个视图与共享服务池的交集；`unevaluated` 是两者之差。胜者不额外占位。父组入口和目标共用这个池，TCP 与 UDP 分开。池外成员不接受普通或可选策略的工作；这些数量不是所有存量连接涉及的节点总数。`pending` 统计还有未决问题的已评估成员，包括已有比较、但仍需资格或恢复工作的成员。 |
-| `network`、`targetFamily`、`healthFamily`、`targetSpecific` | 传输与适用范围；此聚合接口没有精确目标，不导出 domain/IP/port 或原始节点 ID。 |
-
-
-| `waitReason` | 含义 |
-| --- | --- |
-| `none` | 没有等待 |
-| `budget` | 额度不可用；或者已有可用选择时，试用因反复失败而暂停 |
-| `comparableTraffic` | 等待未来出现可比较的业务 |
-| `inFlight` | 已有的同目标工作够了，或达到了独立的每节点四项工作上限 |
-| `backoff` | 失败隔离 |
-
-聚合读取会检查已保留的 IPv4/IPv6 作用域，不会创建新作用域：
-
-- 两者都因预算阻塞：返回 `budget`。
-- 任一作用域可用，或尚未创建：仍然可以等未来的可比较流量。
-- 其他情况：保留在途等待。
-
-只读和 Peek 使用已提交的参与者，不重新排名。Apply 会初始化并刷新参与者。初始化之前，只读查询使用临时的有界投影。
-
-见[评估集生命周期](../design/groups.md#有条件的验证结论)。
-
-`challengers` 列出所选成员当前原始比较对里、具有新鲜合格响应指标的项；这些比较对就是普通晋升读取的同一批。没有该指标的成员不会出现，全都没有时是空列表。每项含 `name`、`basis`、`relation`、`reporters` 和 `validForMs`。`name` 是公开成员标签，仅作显示，嵌套路径下可能重名；`basis` 为 `targetResponse`、`commonTargets` 或 `configuredProbe`；`relation` 为 `selectedFaster`、`equivalent` 或 `challengerFaster`。
-
-`equivalent` 对实际响应值使用含边界的对称区间 `high - low <= 0.1 × low`，零和亚毫秒值也算在内。`reporters` 取双方已保留的不同 reporter 支持量中较小的那个：四个块各保留最多四个 ID，跨块去重后并集最多十六个，不是所有已观测 reporter 的精确总数。`validForMs` 是这个响应指标还剩多久有效。
-
-业务块是 15 秒，在块起点之后 60 秒到期。配置探测按生产者周期 `I` 使用 `max(15s, 2I)` 的块；有效期同时受两个条件限制：最早支持的块的四块保留期限，以及较弱一侧最近支持再加上 `max(60s, 2I)`。失败、reload、incarnation 的边界不变。
-
-`commonTargets` 最多用八个规范、等权、响应合格的共同目标，不是无关的聚合均值。建立和预热都不算比较证据。
-
-这里的关系只描述测得的响应时间：它不是晋升决定，不是可靠性或带宽结论，不是误判概率，也不保证最优，更不能证明所选成员比列表之外的成员更好。普通切换仍然使用自己依赖完成数的门槛，以及可靠性、可用性和方向保护。查询不会派发验证，也不改变计数。
-
-`/stats.score.groups[].verification.tcp` 和 `.udp` 里增加了饱和计数 `provisionalSelections`、`usableSelections` 和 `validationSelections`，只在授权 Apply 时推进。
+`/proxies` 和 `/proxies/{name}` 的 `scoreVerification` 是只读兼容视图，保留 `objective`、`scope` 和独立的 TCP/UDP 结果。`selected` 是常规聚合选择，无候选时为 `null`；`state` 表示所选叶是否记录过回复。`coverage` 统计候选及已评估子集。`challengers` 为空，`nextAction`、`question` 与 `waitReason` 均为 `none`；读取不派发工作，也不证明该路径最优。
 
 ### Score 工作预算与观测成本
 
-`/stats.score.businessStarts` 对嵌套组去重，统计唯一的原始 Score 业务开始数。`/stats.score.groups[].budget.tcp` 和 `.udp` 聚合的是保留下来的目标地址族作用域。不要把嵌套组的总量相加当作唯一业务数。
-
-原始业务被选为试用时仍然计数；延续尝试即使换了网络或目标地址族，也不会累积另一份原始额度。节点专属工作在代理 DNS 和物理拨号的 admission 等待之前就开始，和 reporter 的物理、逻辑 I/O 边界无关。DNS 查询生命周期的 admission，是在这之前同步检查池是否开放，不是物理拨号的 admission 等待。
-
-预算计数器反映的是已经记录的账本值。只读等待和冷启动判定还会考虑过期未开始预留里可以退回的额度，但不更新 `refunded`、`expired` 或其他计数器。
-
-| 字段 | 含义 |
-| --- | --- |
-| `businessStarts` | 保留作用域中原始业务开始数之和。 |
-| `scopes` | 保留的作用域数量。 |
-| `earningPeriod` | 各作用域里最快的当前累积周期 `q`，通常是 16。如果组最近每秒至少两条业务，且作用域的试用大多成功，就是 8。还没有作用域时为 0。这个值不能当合并作用域预算公式的分母。每个作用域创建时固定一份冷启动额度 `B`，之后每次原始业务开始，按当时的 `q` 累积 `1/q`。各作用域的 `spent + reserved` 不超过 `B` 加上已累积额度的整数部分。 |
-| `sources.cold`、`sources.periodic`、`sources.recovery` | 按来源区分的已开始工作：冷额度试用、已赚额度试用、不增加可选额度的延续尝试。`recovery` 包含 TCP 替代、DNS 改路和 UDP 转 TCP，以及 UI 与订阅重定向，不限于出错后的重试；它既不是可选试用，也不是新的原始业务。普通的非试用没有来源桶。 |
-| `trialStarts`、`spent`、`reserved` | 已开始的可选试用数、累计已支出的 token，以及尚未开始的 token 预留。开始只支出一次，开始之后取消不退回额度。 |
-| `coldAllowance`、`coldAvailable`、`earnedAvailable` | 固定初始额度和当前可用额度的合计。每个作用域最多保留八个未花费的已赚 token。时间流逝、读取、目标变动和证据过期都不赚额度；保留下来的作用域在 reload 或成员变化之后不重置。 |
-| `budgetBlocked`、`inFlightBlocked`、`refunded`、`expired` | 四个都是计数。前两个是预留被拒绝的次数，其中 `budgetBlocked` 也计入作用域因试用反复失败而暂停时被拒绝的候选。`refunded` 是最后引用释放或未开始失效时退回的额度数，`expired` 是在途追踪项过期的数量。只有未开始的预留能退回额度；追踪过期不会退回已经开始工作的支出。 |
-| `trialSuccess`、`trialFailure`、`trialCancelled` | 已开始的可选试用的 exactly-once 终态。拒绝、关闭和中性取消都归入 `trialCancelled`。`trialFailure` 是实际观测到的失败，不是相对于未观测的替代路径、因为选择试用而额外造成的失败。 |
-| `trialSetupHistogram`、`trialSetupMillis`、`trialElapsedMillis` | 八个固定 log2 毫秒建立桶（槽位 0 包含 0–1 ms，末槽包含 128 ms 及以上）、已观测建立时长之和，以及开始至终态时长之和。它们是实际试用成本，不是因果额外延迟或开销。 |
-
-`/stats.score.cache.comparisonCells` 上限是 512。`comparisonLogicalBytes` 计入比较存储、vector 容量和所持 key 的容量。`comparisonLogicalCapacity` 是按实现结构大小算出的最坏分配界限，不超过 1 MiB。
-
-这两个值都不是实测的进程 RSS，也不是全部 Score 状态的大小，都不含分配器开销和进程里的其他分配。`comparisonEvictions`、`comparisonExpired`、`comparisonRejected` 统计存储移除和 admission 事件。只读访问可以先让支持失效，要等实际移除之后才增加计数。
-
-既有的精确和聚合 LRU 字段不变。
+兼容键保留。根级 `businessStarts` 统计去重的原始业务准入，组内按网络计数；后续尝试计入相应分片的 `sources.recovery`。不能把嵌套组相加当成唯一流数。v2 的可选试用额度、花费、比较存储与成本字段保持为零，不按预算派发流量。精确缓存计数反映有界的目标避让，不显示目标身份。
 
 ### 出站与 ready pool 字段
 

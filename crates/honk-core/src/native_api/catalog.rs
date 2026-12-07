@@ -23,8 +23,8 @@ use honk_config::{
 use honk_outbound::{
     alive::{AliveDialerSet, HealthAverages, HealthObservation},
     group::{
-        GroupManager, GroupMember, ScoreBudgetCounters, ScoreEvidenceQuestion, ScoreMemberCoverage,
-        ScoreVerificationSnapshot, SelectionNetwork,
+        GroupManager, GroupMember, ScoreEvidenceQuestion, ScoreMemberCoverage,
+        ScoreRuntimeTelemetry, SelectionNetwork,
     },
 };
 use serde_json::{Value, json};
@@ -557,12 +557,9 @@ fn score_member(coverage: Option<&ScoreMemberCoverage>) -> Value {
     json!({"state": state, "usable": usable, "question": question})
 }
 
-fn score_runtime(
-    tcp: ScoreBudgetCounters,
-    udp: ScoreBudgetCounters,
-    snapshot: Option<&ScoreVerificationSnapshot>,
-) -> Value {
-    let (candidates, evaluated, pending) = snapshot.map_or((0, 0, 0), |s| {
+fn score_runtime(report: &ScoreRuntimeTelemetry) -> Value {
+    let [tcp, udp] = &report.budgets;
+    let (candidates, evaluated, pending) = report.verification.as_ref().map_or((0, 0, 0), |s| {
         (s.candidate_count, s.evaluated_count, s.pending_count)
     });
     let starts = tcp
@@ -575,6 +572,9 @@ fn score_runtime(
         "trials_succeeded": tcp.trial_success.saturating_add(udp.trial_success).to_string(),
         "trials_failed": tcp.trial_failure.saturating_add(udp.trial_failure).to_string(),
         "trials_cancelled": tcp.trial_cancelled.saturating_add(udp.trial_cancelled).to_string(),
+        "last_switch_reason": report.last_switch.map(|event| event.reason.as_str()),
+        "last_switch_at": report.last_switch.map(|event| timestamp(event.wall)),
+        "canary_rollbacks": report.canary_rollbacks.to_string(),
         "coverage": {"candidates":candidates,"evaluated":evaluated,"unevaluated":candidates.saturating_sub(evaluated),"pending":pending}
     })
 }
@@ -645,23 +645,11 @@ fn group_value(
             "config": group_config_value(manager, group, identity)
         }),
         GroupView::Detail => {
-            let score = group.policy == GroupPolicy::Score;
-            let snapshot = if score {
-                [SelectionNetwork::Tcp, SelectionNetwork::Udp]
-                    .into_iter()
-                    .find_map(|network| {
-                        manager
-                            .score_verification_for_network(&group.name, network)
-                            .map(|(_, snapshot)| snapshot)
-                    })
-            } else {
-                None
-            };
-            let mut leaves = HashMap::new();
+            let score = (group.policy == GroupPolicy::Score)
+                .then(|| manager.score_runtime_telemetry(&group.name, std::time::Instant::now()));
             let mut subgroups: HashMap<&str, ScoreMemberCoverage> = HashMap::new();
-            if let Some(report) = &snapshot {
+            if let Some(report) = score.as_ref().and_then(|s| s.verification.as_ref()) {
                 for row in &report.members {
-                    leaves.insert(row.node_id, row);
                     for name in &row.via_groups {
                         subgroups
                             .entry(name.as_str())
@@ -689,11 +677,21 @@ fn group_value(
                         GroupMember::Group(child) => (&child.name, "group"),
                     };
                     let mut value = json!({ "id": id, "name": name, "kind": kind });
-                    if score {
-                        let coverage = match member {
-                            GroupMember::Node(node) => leaves.get(&node.id).copied(),
-                            GroupMember::Group(child) => subgroups.get(child.name.as_str()),
+                    if let Some(report) = &score {
+                        let (coverage, metrics) = match member {
+                            GroupMember::Node(node) => report.member(node.id),
+                            GroupMember::Group(child) => (subgroups.get(child.name.as_str()), None),
                         };
+                        let [tx, rx] = metrics
+                            .map_or([None; 2], |m| m.sustained_bps)
+                            .map(|v| v.map(|bps| bps.to_string()));
+                        value["probe_rtt_ms"] = json!(metrics.and_then(|m| m.probe_rtt).map(
+                            |rtt| rtt.as_millis().min(u128::from(super::MAX_SAFE_UINT)) as u64
+                        ));
+                        value["fail_streak"] = json!(metrics.map(|m| m.fail_streak));
+                        value["avoided_targets"] = json!(metrics.map(|m| m.avoided_targets));
+                        value["sustained_tx_bps"] = json!(tx);
+                        value["sustained_rx_bps"] = json!(rx);
                         value["coverage"] = score_member(coverage);
                     }
                     Some(value)
@@ -706,10 +704,8 @@ fn group_value(
                 },
                 "health": group_health(manager, group, identity, alive)
             });
-            if score {
-                let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp]
-                    .map(|network| manager.score_budget_counters(&group.name, network));
-                runtime["score"] = score_runtime(tcp, udp, snapshot.as_ref());
+            if let Some(report) = &score {
+                runtime["score"] = score_runtime(report);
             }
             json!({
                 "id": identity.groups[&group.name],

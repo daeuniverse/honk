@@ -1,6 +1,68 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScoreSwitchReason {
+    Initial,
+    Failover,
+    WavePromotion,
+    DialPromotion,
+    SlowEscape,
+    CanaryRollback,
+    ReloadEviction,
+}
+
+impl ScoreSwitchReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Failover => "failover",
+            Self::WavePromotion => "wave_promotion",
+            Self::DialPromotion => "dial_promotion",
+            Self::SlowEscape => "slow_escape",
+            Self::CanaryRollback => "canary_rollback",
+            Self::ReloadEviction => "reload_eviction",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreSwitchEvent {
+    pub(super) at: Instant,
+    pub wall: std::time::SystemTime,
+    pub reason: ScoreSwitchReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScoreMemberTelemetry {
+    pub probe_rtt: Option<Duration>,
+    pub fail_streak: u32,
+    pub sustained_bps: [Option<u64>; 2],
+    pub avoided_targets: usize,
+}
+
+#[derive(Default)]
+pub struct ScoreRuntimeTelemetry {
+    pub last_switch: Option<ScoreSwitchEvent>,
+    pub canary_rollbacks: u64,
+    pub budgets: [ScoreBudgetCounters; 2],
+    pub verification: Option<ScoreVerificationSnapshot>,
+    pub(super) positions: HashMap<Uuid, usize>,
+    pub(super) members: Vec<Option<ScoreMemberTelemetry>>,
+}
+
+impl ScoreRuntimeTelemetry {
+    pub fn member(&self, id: Uuid) -> (Option<&ScoreMemberCoverage>, Option<ScoreMemberTelemetry>) {
+        let Some(&i) = self.positions.get(&id) else {
+            return (None, None);
+        };
+        (
+            self.verification.as_ref().and_then(|v| v.members.get(i)),
+            self.members[i],
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScoreVerificationState {
     Provisional,
     ObservedUsable,

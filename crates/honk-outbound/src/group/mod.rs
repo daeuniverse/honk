@@ -38,10 +38,11 @@ use state::{SelectorState, SelectorStorage, UrlTestSelections};
 pub use resolver::GroupSelection;
 pub use score::{
     Score, ScoreAttribution, ScoreBudgetCounters, ScoreCacheSnapshot, ScoreChallenger,
-    ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFlow, ScoreMemberCoverage, ScoreOutcome,
-    ScoreReasonCounters, ScoreReasonGroupSnapshot, ScoreRegistry, ScoreRelation, ScoreRoute,
-    ScoreSelectionContext, ScoreTarget, ScoreValidationAction, ScoreVerificationCounters,
-    ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
+    ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFlow, ScoreMemberCoverage,
+    ScoreMemberTelemetry, ScoreOutcome, ScoreReasonCounters, ScoreReasonGroupSnapshot,
+    ScoreRegistry, ScoreRelation, ScoreRoute, ScoreRuntimeTelemetry, ScoreSelectionContext,
+    ScoreSwitchEvent, ScoreSwitchReason, ScoreTarget, ScoreValidationAction,
+    ScoreVerificationCounters, ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
 };
 #[cfg(test)]
 pub use state::SelectorChoices;

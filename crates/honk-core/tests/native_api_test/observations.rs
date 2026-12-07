@@ -408,6 +408,7 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         config.groups.push(Group {
             name: "parent".into(),
             policy: GroupPolicy::Score,
+            idle_timeout: Some(0),
             nodes: vec![first, trained],
             groups: vec!["child".into(), "alias".into(), "mixed".into()],
             ..Default::default()
@@ -469,6 +470,20 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
     assert!(
         child["runtime"].get("score").is_none() && child["members"][0].get("coverage").is_none()
     );
+    const METRICS: [&str; 5] = [
+        "probe_rtt_ms",
+        "fail_streak",
+        "sustained_tx_bps",
+        "sustained_rx_bps",
+        "avoided_targets",
+    ];
+    assert!(
+        METRICS
+            .iter()
+            .all(|k| child["members"][0].get(*k).is_none())
+    );
+    let config_view = get(&format!("/api/v1/groups/{}/config", group_id("parent"))).await;
+    assert!(config_view.get("members").is_none() && config_view.get("runtime").is_none());
 
     let manager = app.control.published().load().group_manager.clone();
     let ctx = ScoreSelectionContext {
@@ -517,12 +532,128 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         &json!({"state":"evaluated","usable":true,"question":"none"})
     );
 
+    let initial = manager.selection_plan_for_target("parent", &ctx).entries[0]
+        .node
+        .id;
+    let canary = if initial == trained { first } else { trained };
+    let now = std::time::Instant::now();
+    let admit = |id, ctx: &ScoreSelectionContext, at| {
+        manager
+            .score_route_for_group("parent", id, ctx.clone())
+            .unwrap()
+            .admit(at)
+            .unwrap()
+    };
+    admit(initial, &ctx, now).fresh_dial(Duration::from_millis(80), now);
+    admit(canary, &ctx, now).fresh_dial(Duration::from_millis(5), now);
+    let promoted = get(&path).await;
+    assert_eq!(
+        promoted["runtime"]["score"]["last_switch_reason"],
+        "dial_promotion"
+    );
+    assert_eq!(promoted["runtime"]["score"]["canary_rollbacks"], "0");
+    admit(canary, &ctx, now).finish(ScoreOutcome::NodeFailure, false, false, now);
+    let rolled = get(&path).await;
+    let event = &rolled["runtime"]["score"];
+    assert_eq!(event["last_switch_reason"], "canary_rollback");
+    assert_eq!(event["canary_rollbacks"], "1");
+    let stamp = event["last_switch_at"].as_str().unwrap();
+    assert!(stamp.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(stamp).is_ok());
+    manager.publish_score_membership();
+    assert_eq!(
+        get(&path).await["runtime"]["score"]["last_switch_at"],
+        stamp
+    );
+
+    const HOST: &str = "secret-leak-target.invalid";
+    const IP: &str = "198.51.100.77";
+    // A random catalog UUID can coincidentally contain port digits.
+    let baseline = rolled.to_string();
+    let port = (49151_u16..=u16::MAX)
+        .find(|p| !baseline.contains(&p.to_string()))
+        .unwrap();
+    let socket = ScoreTarget::from(
+        format!("{IP}:{port}")
+            .parse::<std::net::SocketAddr>()
+            .unwrap(),
+    );
+    for (target, count, at) in [
+        (ScoreTarget::domain(HOST, port), 2, now),
+        (socket, 1, now),
+        (
+            ScoreTarget::domain("expired.invalid", port),
+            2,
+            now - Duration::from_secs(600),
+        ),
+    ] {
+        let tagged = ScoreSelectionContext {
+            target: Some(target),
+            ..ctx.clone()
+        };
+        for _ in 0..count {
+            admit(trained, &tagged, at).finish(ScoreOutcome::TargetFailure, true, false, at);
+        }
+    }
+    admit(trained, &ctx, now).rate([Some(70000), Some(90000)], false, now);
+    let evidence = get(&path).await;
+    fn row<'a>(detail: &'a Value, id: &str) -> &'a Value {
+        detail["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()
+    }
+    let trained_id = trained.to_string();
+    let leaf = row(&evidence, &trained_id);
+    assert_eq!(leaf["avoided_targets"], 1);
+    assert_eq!(leaf["sustained_tx_bps"], "560000");
+    assert_eq!(leaf["sustained_rx_bps"], "720000");
+    assert_eq!(leaf.get("probe_rtt_ms"), Some(&Value::Null));
+    for tag in ["child", "alias", "mixed"] {
+        let subgroup = row(&evidence, group_id(tag));
+        for field in METRICS {
+            assert_eq!(subgroup.get(field), Some(&Value::Null), "{tag}.{field}");
+        }
+    }
+    fn assert_private(value: &Value, sentinels: &[&str], port: u16) {
+        let check = |s: &str| {
+            assert!(
+                !sentinels.iter().any(|v| s.contains(v)),
+                "private Score input in response"
+            )
+        };
+        match value {
+            Value::Object(obj) => {
+                for (k, v) in obj {
+                    check(k);
+                    assert_private(v, sentinels, port);
+                }
+            }
+            Value::Array(items) => {
+                for v in items {
+                    assert_private(v, sentinels, port);
+                }
+            }
+            Value::String(s) => check(s),
+            Value::Number(n) => assert_ne!(n.as_u64(), Some(u64::from(port))),
+            _ => (),
+        }
+    }
+    assert_private(&evidence, &[HOST, IP, &port.to_string()], port);
+
     let alive = app.control.alive_set();
     for id in [first, trained, nested] {
         alive.apply_signal(ForceDown(id, ProbeDomain::Tcp, IpVersion::V4));
     }
     // A UDP observation distinguishes this leaf's still-live DataUdp from TCP liveness fallback.
     alive.apply_signal(ForceDown(trained, ProbeDomain::DnsUdp, IpVersion::V4));
+    let udp_view = get(&path).await;
+    assert_eq!(row(&udp_view, &trained_id)["avoided_targets"], 0);
+    assert_eq!(
+        row(&udp_view, &trained_id).get("sustained_rx_bps"),
+        Some(&Value::Null)
+    );
     assert_eq!(
         get(&path).await["runtime"]["score"]["coverage"],
         json!({"candidates":1,"evaluated":1,"unevaluated":0,"pending":0})
@@ -533,6 +664,15 @@ async fn history_limits_and_score_member_identity_match_the_http_contract() {
         empty["runtime"]["score"]["coverage"],
         json!({"candidates":0,"evaluated":0,"unevaluated":0,"pending":0})
     );
+    assert_eq!(empty["runtime"]["score"]["last_switch_at"], stamp);
+    assert_eq!(
+        empty["runtime"]["score"]["last_switch_reason"],
+        "canary_rollback"
+    );
+    assert_eq!(empty["runtime"]["score"]["canary_rollbacks"], "1");
+    assert_eq!(row(&empty, &canary.to_string())["fail_streak"], 1);
+    assert_eq!(row(&empty, &trained_id)["avoided_targets"], 1);
+    assert_private(&empty, &[HOST, IP, &port.to_string()], port);
     assert!(
         empty["members"]
             .as_array()

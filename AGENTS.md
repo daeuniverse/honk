@@ -12,7 +12,7 @@ A rule is in force only while it is in context: re-read this file and the routed
 | any change | this file; also `.agents/skills/honk-change/SKILL.md` (the loop every PR here follows) |
 | honk-config, honk-tool, `doc/*/reference`, `dialect.md`, or a core/outbound consumer of `Config`, `Node`, `derive_id`, group filters, DNS routing | `.agents/rules/configuration.md`; skill [`honk-config-change`](.agents/skills/honk-config-change/SKILL.md) |
 | outbound protocols and transports (gRPC, XHTTP, VLESS runtime, shared UDP sources), TCP/UDP connection establishment | `.agents/rules/outbound.md` |
-| group policy, Score, health or traffic feedback into Score | `.agents/rules/score.md` |
+| group policy, Score v2 hot pools, health or traffic feedback and Score telemetry | `.agents/rules/score.md` |
 | native API server, observation (`crate::observe`), log targets | `.agents/rules/native-api.md` |
 | kernel/userspace ABI, marks, netns, NFQUEUE, token states, or any item under Runtime invariants | `.agents/rules/datapath.md` |
 | real-kernel or eBPF work, `crates/honk-ebpf*`, `crates/honk-core/src/ebpf/`, mock-eBPF development | `.agents/rules/real-ebpf.md`; skill [`honk-real-ebpf-tests`](.agents/skills/honk-real-ebpf-tests/SKILL.md) |
@@ -145,7 +145,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 cargo clippy --workspace --all-targets --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings
 ```
 
-Group-policy/scorer changes should run `cargo test -p honk-config group_policy`, `cargo test -p honk-outbound group::score`, and focused core Score/Clash tests before the workspace gate (Score needs no feature flag).
+Group-policy and Score changes should run `cargo test -p honk-config group_policy`, `cargo test -p honk-outbound group::score`, and focused Native group detail and Clash compatibility tests before the workspace gate. Score needs no feature flag.
 
 For UDP, run focused `honk-outbound` SOCKS5/group, `honk-nfqueue` parser/verdict/rule,
 and `honk-core` control/NFQUEUE/token-transition/endpoint/reload/warm-up/Clash `/stats`
@@ -284,5 +284,5 @@ Each item is an invariant named in this file for the High risk class and `CONTRI
   - **Reserved outbound indices:** `0 Direct | 1 Block | 2+ user groups | 0xFC MustRules | 0xFD ControlPlaneRouting | 0xFE OR | 0xFF AND`.
 - **UDP transport invariant** and VLESS carrier ownership: [`.agents/rules/outbound.md`](.agents/rules/outbound.md#udp-transport-invariant); gRPC and XHTTP replay no application bytes ([gRPC and XHTTP](.agents/rules/outbound.md#grpc-and-xhttp)).
 - **Node identity and group filters:** `Node::derive_id()` is the sole identity source ([configuration](.agents/rules/configuration.md#node-identity-and-group-filters)).
-- **Score** evidence, serving pool and currency: [`.agents/rules/score.md`](.agents/rules/score.md).
+- **Score v2** hot-pool membership, fault attribution, breaker recovery, canary and target-private telemetry: [`.agents/rules/score.md`](.agents/rules/score.md).
 - **Native observation evidence** is source evidence of what executed, not a reconstruction from current state: [`.agents/rules/native-api.md`](.agents/rules/native-api.md#observation).
