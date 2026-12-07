@@ -461,10 +461,7 @@ impl ControlPlaneHandle {
             match mode_builtin {
                 Some(honk_ebpf_common::OutboundIndex::Direct) => {
                     if let Some(owner) = original_group {
-                        self.revalidate_udp_group(
-                            &self.published.load().group_manager.clone(),
-                            &owner,
-                        )?;
+                        self.revalidate_udp_group(&owner)?;
                     }
                     verdicts
                         .activate_direct(
@@ -567,7 +564,7 @@ impl ControlPlaneHandle {
             }
             let gm = &published.group_manager;
             if let Some(owner) = &original_group {
-                self.revalidate_udp_group(gm, owner)?;
+                self.revalidate_udp_group(owner)?;
             }
             if matches!(mode_constraint, OutboundConstraint::Group)
                 && gm.group(&outbound_name).is_none()

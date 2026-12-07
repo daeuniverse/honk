@@ -352,11 +352,12 @@ impl LegacySubscriptionStore {
     pub(crate) fn remove(self) {
         let result = (|| -> io::Result<()> {
             // The listing goes through the held FD, so a replaced path is not read.
-            for entry in self.directory.read_dir()? {
+            let directory = self.directory.as_ref();
+            for entry in directory.read_dir()? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 if self.copied.contains(&name) || (name.starts_with('.') && name.ends_with(".tmp"))
                 {
-                    self.directory.unlink_file(name.as_str())?;
+                    directory.unlink_file(name.as_str())?;
                 }
             }
             self.directory.sync_all()
@@ -479,6 +480,7 @@ fn inspect_store_directory(directory: &PinnedDir) -> io::Result<()> {
 
 fn open_store_file(directory: &PinnedDir, filename: &str) -> io::Result<File> {
     let file = directory
+        .as_ref()
         .open_file(filename, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
         .map_err(io::Error::from)?;
     let metadata = file.metadata()?;

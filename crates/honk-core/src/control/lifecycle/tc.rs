@@ -243,7 +243,6 @@ impl ControlPlane {
             // Persisted Selector choices can change after ControlPlane construction.
             // Publish their slots before the candidate epoch opens admission.
             {
-                let _config = self.published.load().config.clone();
                 let mut ebpf = self.ebpf.write().await;
                 let manager = self.published.load().group_manager.clone();
                 let snapshot =

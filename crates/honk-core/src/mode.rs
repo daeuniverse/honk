@@ -511,7 +511,7 @@ impl DatapathFlagsHandle {
         .await
     }
 
-    /// Lock after config, before backend. Drop before calling any other flags method.
+    /// Acquire before the backend and routing plan; do not re-enter flags methods while held.
     pub(crate) async fn publication(&self) -> DatapathFlagsPublication<'_> {
         DatapathFlagsPublication {
             inner: self.inner.lock().await,

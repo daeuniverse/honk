@@ -904,11 +904,9 @@ impl ControlPlane {
                 old_registry.mark_moved_out(reused_runtime_ids);
                 install_interrupt_callback(
                     &new_group_manager,
-                    &new_config.groups,
                     &self.connection_tracker,
                     &self.published,
                     generation.get(),
-                    self.native.as_ref(),
                 );
                 install_selector_warm_callback(
                     &new_group_manager,

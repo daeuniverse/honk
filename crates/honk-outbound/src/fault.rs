@@ -58,8 +58,7 @@ pub enum HealthEffect {
     TrafficFailure { episode: Option<u64> },
 }
 
-/// Closed nine-variant fault origin consumed exhaustively by Score, health
-/// storage, and core observation.
+/// Typed fault provenance shared by Score, health storage and flow observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultOrigin {
     Clean {

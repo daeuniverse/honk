@@ -41,6 +41,10 @@ mod marked_http;
 pub mod mode;
 #[cfg(feature = "native-api")]
 pub mod native_api;
+// Headless recorder tests exercise the same wire projection without compiling the HTTP server.
+#[cfg(all(test, not(feature = "native-api")))]
+#[path = "native_api/flows.rs"]
+mod native_flow_projection;
 #[cfg(target_os = "linux")]
 pub(crate) mod netlink;
 pub(crate) mod observe;

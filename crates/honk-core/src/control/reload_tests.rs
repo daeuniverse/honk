@@ -3034,9 +3034,18 @@ async fn reload_preserves_group_identity_by_name_not_position() {
 #[tokio::test]
 async fn reordered_groups_interrupt_only_their_captured_tcp_owner_without_native()
 -> anyhow::Result<()> {
+    interrupt_captured_group(false).await
+}
+
+#[tokio::test]
+async fn probes_and_interrupts_keep_the_published_catalog_until_cutover() -> anyhow::Result<()> {
+    interrupt_captured_group(true).await
+}
+
+async fn interrupt_captured_group(attach: bool) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(10), async {
-        let cp = test_cp().await;
+        let mut cp = test_cp().await;
         let mut config = cp.published.load().config.as_ref().clone();
         config.ensure_builtin_nodes();
         config.global.dial_mode = "ip".into();
@@ -3059,6 +3068,11 @@ async fn reordered_groups_interrupt_only_their_captured_tcp_owner_without_native
                 .await
                 .accepted()
         );
+        let native = if attach {
+            Some(crate::observe::test_support::attach(&mut cp).await)
+        } else {
+            None
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
         let mut client = TcpStream::connect(destination).await?;
@@ -3073,7 +3087,11 @@ async fn reordered_groups_interrupt_only_their_captured_tcp_owner_without_native
         let mut bytes = [0; 4];
         upstream.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"live");
-        let alpha = cp.published.load().config.groups[0].id.to_string();
+        let current = cp.published.load();
+        let alpha = current.catalog.as_deref().map_or_else(
+            || current.config.groups[0].id.to_string(),
+            |c| c.groups["alpha"].clone(),
+        );
         assert_eq!(
             handle
                 .connection_tracker
@@ -3088,6 +3106,16 @@ async fn reordered_groups_interrupt_only_their_captured_tcp_owner_without_native
                 .accepted()
         );
         let manager = cp.published.load().group_manager.clone();
+        if let Some(native) = native {
+            native.catalog.install(&Config::default());
+            let probes = cp.alive_set.url_members_for("alpha");
+            assert_eq!(probes.len(), 2);
+            for member in probes {
+                let context = member.native.unwrap();
+                assert_eq!(context.group_id.to_string(), alpha);
+                assert_eq!(context.member_id, member.leaf);
+            }
+        }
         manager
             .set_selector_choice(
                 "beta",

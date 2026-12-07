@@ -82,53 +82,6 @@ impl PinnedDir {
             .map(LockedDir)
             .map_err(|(file, error)| (Self(file), error))
     }
-
-    pub(crate) fn mkdir<P: ?Sized + NixPath>(&self, name: &P, mode: Mode) -> nix::Result<()> {
-        self.as_ref().mkdir(name, mode)
-    }
-
-    pub(crate) fn open_dir<P: ?Sized + NixPath>(&self, name: &P) -> nix::Result<Self> {
-        self.as_ref().open_dir(name)
-    }
-
-    pub(crate) fn open_file<P: ?Sized + NixPath>(
-        &self,
-        name: &P,
-        flags: OFlag,
-        mode: Mode,
-    ) -> nix::Result<File> {
-        self.as_ref().open_file(name, flags, mode)
-    }
-
-    pub(crate) fn fstatat_nofollow<P: ?Sized + NixPath>(&self, name: &P) -> nix::Result<FileStat> {
-        self.as_ref().fstatat_nofollow(name)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_same_regular_file<P: ?Sized + NixPath>(
-        &self,
-        name: &P,
-        file: &File,
-    ) -> nix::Result<bool> {
-        self.as_ref().is_same_regular_file(name, file)
-    }
-
-    pub(crate) fn rename_replace<P1, P2>(&self, from: &P1, to: &P2) -> nix::Result<()>
-    where
-        P1: ?Sized + NixPath,
-        P2: ?Sized + NixPath,
-    {
-        self.as_ref().rename_replace(from, to)
-    }
-
-    pub(crate) fn unlink_file<P: ?Sized + NixPath>(&self, name: &P) -> nix::Result<()> {
-        self.as_ref().unlink_file(name)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) fn read_dir(&self) -> io::Result<std::fs::ReadDir> {
-        self.as_ref().read_dir()
-    }
 }
 
 impl LockedDir {
@@ -267,6 +220,14 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn relative_walk_is_invalid_input() {
+        let error = PinnedDir::open_walk(Path::new("relative/config.dae"))
+            .err()
+            .unwrap();
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
     fn walk_and_recheck_reject_symlinks_and_moved_parents() {
         let root = tempfile::tempdir().unwrap();
         let parent = root.path().join("parent");
@@ -292,6 +253,7 @@ mod tests {
         symlink(&target, &link_in_moved).unwrap();
         assert_eq!(
             pinned
+                .as_ref()
                 .open_file("sym", OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
                 .unwrap_err(),
             Errno::ELOOP

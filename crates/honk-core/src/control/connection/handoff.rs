@@ -604,16 +604,13 @@ impl ControlPlaneHandle {
         })
     }
 
-    pub(super) fn revalidate_udp_group(
-        &self,
-        manager: &GroupManager,
-        original: &UdpGroupProof,
-    ) -> anyhow::Result<()> {
+    pub(super) fn revalidate_udp_group(&self, original: &UdpGroupProof) -> anyhow::Result<()> {
         // The upper bound was checked against the monotone kernel generation at capture.
         let routing = self.active_routing_plan.read();
+        let current = self.published.load();
         let expected_name = (!Arc::ptr_eq(&routing.plan, &original.plan)).then(|| original.name());
         check_udp_group(
-            manager,
+            &current.group_manager,
             &routing,
             original.slot,
             original.generation,

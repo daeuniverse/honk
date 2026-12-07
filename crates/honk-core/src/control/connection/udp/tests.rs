@@ -629,6 +629,33 @@ async fn assert_udp_handoff_generations(
 }
 
 #[tokio::test]
+async fn udp_revalidation_reads_the_manager_under_the_plan_guard() {
+    let (config, _) = udp_slot_config();
+    let plane = crate::control::tests::support::control_plane(config.clone());
+    let handle = plane.spawn_handle();
+    let proof = handle.capture_udp_group(OWNER_SLOT, 0, 0).unwrap();
+    handle.revalidate_udp_group(&proof).unwrap();
+    let old = handle.published.load();
+    let new = Arc::new(GroupManager::new(&config.groups[..1], &config.nodes));
+    let mut plan = handle.active_routing_plan.write();
+    let (start, entered) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|threads| {
+        let reader = threads.spawn(|| {
+            start.send(()).unwrap();
+            handle.revalidate_udp_group(&proof)
+        });
+        entered.recv().unwrap();
+        plan.rebind_manager(&old.group_manager, &new);
+        // A flat slot still names its original group; only the new manager rejects it.
+        assert_eq!(plan.cold_udp_group(OWNER_SLOT, 0), Some("owner"));
+        handle.published.update_for_test(|p| p.group_manager = new);
+        drop(plan);
+        let err = reader.join().unwrap().unwrap_err();
+        assert!(honk_outbound::proxy::is_packet_rejection(&err));
+    });
+}
+
+#[tokio::test]
 async fn udp_handoff_partial_promotion_uses_the_reassigned_owners_start() -> anyhow::Result<()> {
     use crate::control::tests::support::control_plane;
 
@@ -980,8 +1007,7 @@ async fn udp_handoff_revalidates_the_original_group_after_a_mode_replacement() -
         let backend = handle.ebpf.read().await;
         handle.capture_udp_group(OWNER_SLOT, generation, backend.routing_policy_generation())
     };
-    let revalidate =
-        |proof| handle.revalidate_udp_group(&handle.published.load().group_manager.clone(), proof);
+    let revalidate = |proof| handle.revalidate_udp_group(proof);
     let choose = async |proof: &UdpGroupProof| {
         let mut route = RoutingDecision {
             outbound: proof.name().to_owned(),

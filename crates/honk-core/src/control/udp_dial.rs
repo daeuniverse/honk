@@ -8,7 +8,6 @@ use crate::control::race::race_staggered;
 use crate::group::SelectionPlanMode;
 use crate::stats::StatsManager;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(super) struct UdpStaggerCallbacks<A, E, D> {
@@ -29,10 +28,8 @@ fn stagger_offset(index: usize) -> Duration {
 /// Start cold URLTest preparations at their absolute offsets, up to three at
 /// once, and return the first successful still-eligible result.
 ///
-/// Authoritative plans defensively use only their first node, even if a buggy
-/// caller supplied more. A winner or deadline aborts and drains every started
-/// loser before this function returns, so speculative transports and dial
-/// permits cannot leak into the endpoint/lease lifecycle.
+/// Authoritative plans use only their first candidate. At stop, already-started,
+/// ready refusals can veto the winner; pending preparations drop without replay.
 pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Result<T>>>(
     mode: SelectionPlanMode,
     candidates: &'a [C],
@@ -50,7 +47,6 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
     } else {
         candidates.len().min(1)
     };
-    let stopped = AtomicBool::new(false);
     let (winner, pending) = race_staggered(
         count,
         deadline,
@@ -64,14 +60,8 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
             if cold {
                 callbacks.stats.record_udp_stagger_attempt();
             }
-            let (prepare, stopped) = (&prepare, &stopped);
-            Ok(async move {
-                // A ready loser can veto the winner. Never start a new preparation to look for a veto.
-                if stopped.load(Ordering::Relaxed) {
-                    return std::future::pending().await;
-                }
-                prepare(i, row).await
-            })
+            let prepare = &prepare;
+            Ok(async move { prepare(i, row).await })
         },
         |i, result, draining| match result {
             Ok(value) if !draining && (callbacks.is_eligible)(&candidates[i]) => Ok(Some(value)),
@@ -82,7 +72,7 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
                 Ok(None)
             }
         },
-        |_| stopped.store(true, Ordering::Relaxed),
+        |_| {},
     )
     .await;
     if cold {

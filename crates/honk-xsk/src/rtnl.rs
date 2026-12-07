@@ -90,6 +90,14 @@ pub fn messages(bytes: &[u8], policy: TailPolicy) -> Messages<'_> {
     Messages { bytes, policy }
 }
 
+impl Messages<'_> {
+    /// The header alone can signal that a link needs verification, even if its extent is invalid.
+    pub fn peek_kind(&self) -> Option<u16> {
+        let header = self.bytes.get(..16)?;
+        Some(u16::from_ne_bytes([header[4], header[5]]))
+    }
+}
+
 impl<'a> Iterator for Messages<'a> {
     type Item = io::Result<Message<'a>>;
 
@@ -97,7 +105,7 @@ impl<'a> Iterator for Messages<'a> {
         if self.bytes.is_empty() {
             return None;
         }
-        if self.bytes.len() < 16 {
+        let Some(kind) = self.peek_kind() else {
             self.bytes = &[];
             return match self.policy {
                 TailPolicy::AllowShortTail => None,
@@ -105,7 +113,7 @@ impl<'a> Iterator for Messages<'a> {
                     Some(Err(invalid_data("truncated netlink message header")))
                 }
             };
-        }
+        };
         let length = u32::from_ne_bytes(self.bytes[..4].try_into().unwrap()) as usize;
         if length < 16 || length > self.bytes.len() {
             self.bytes = &[];
@@ -119,7 +127,7 @@ impl<'a> Iterator for Messages<'a> {
             }
         };
         let message = Message {
-            kind: u16::from_ne_bytes([self.bytes[4], self.bytes[5]]),
+            kind,
             flags: u16::from_ne_bytes([self.bytes[6], self.bytes[7]]),
             seq: u32::from_ne_bytes(self.bytes[8..12].try_into().unwrap()),
             body: &self.bytes[16..length],

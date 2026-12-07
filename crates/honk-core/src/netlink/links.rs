@@ -121,7 +121,10 @@ fn parse_link_datagram(buf: &[u8], seq: u32, links: &mut Vec<LinkSnapshot>) -> i
                     .get(..4)
                     .ok_or_else(|| invalid_data("short NLMSG_ERROR"))?;
                 let err = i32::from_ne_bytes(error.try_into().unwrap());
-                return Err(io::Error::from_raw_os_error(-err));
+                return Err(io::Error::from_raw_os_error(
+                    err.checked_neg()
+                        .ok_or_else(|| invalid_data("invalid NLMSG_ERROR errno"))?,
+                ));
             }
             RTM_NEWLINK => links.push(parse_link(message.body)?),
             _ => {}

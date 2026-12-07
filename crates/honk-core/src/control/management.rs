@@ -10,11 +10,6 @@ impl ControlPlane {
         owner: Option<Arc<dyn crate::observe::Owner>>,
     ) {
         self.alive_set.enable_health_history();
-        super::bootstrap::install_url_member_resolver(
-            &self.alive_set,
-            self.published.downgrade(),
-            Some(Arc::clone(&native)),
-        );
         let _reload = self.reload_lock.lock().await;
         let current = self.published.load();
         let config = &current.config;
@@ -46,14 +41,6 @@ impl ControlPlane {
             .dns_service()
             .observer
             .attach(&native.dns);
-        install_interrupt_callback(
-            &current.group_manager,
-            &config.groups,
-            &self.connection_tracker,
-            &self.published,
-            current.generation,
-            Some(&native),
-        );
         self.configuration = Some(Arc::clone(&native.sources));
         self.published.publish(PublishedGeneration {
             catalog: Some(native.catalog.snapshot()),

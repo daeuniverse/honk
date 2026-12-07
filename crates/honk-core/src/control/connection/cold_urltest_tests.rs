@@ -103,8 +103,6 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             .await
             .is_err()
     );
-    // The real pool factory needs scheduling; an uncompleted refusal may lose.
-    // Return its completed error synchronously to exercise the winner veto.
     struct CompletedRefusal(parking_lot::Mutex<Option<anyhow::Error>>);
 
     #[async_trait::async_trait]
@@ -116,6 +114,16 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             _target_domain: Option<&str>,
             _connect_timeout: Duration,
         ) -> anyhow::Result<crate::proxy::ProxyStream> {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
             Err(self.0.lock().take().expect("one completed refusal"))
         }
     }
@@ -146,9 +154,11 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             },
         )
         .await;
+    // Poll the refusal first so it wakes behind the pooled alternate. The drain must
+    // then veto the provisional winner and drop its stream, not start a new dial.
     let result = handle
         .race_candidates(
-            &[alternate.clone(), blocked.clone()]
+            &[blocked.clone(), alternate.clone()]
                 .map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n))),
             target,
             None,

@@ -197,35 +197,29 @@ pub(in crate::control) fn publish_group_probe_state(
 
 /// Automatic policy changes cancel captured group/network owners without rebuilding provenance.
 pub(in crate::control) fn install_interrupt_callback(
-    group_manager: &GroupManager,
-    groups: &[honk_config::group::Group],
+    group_manager: &Arc<GroupManager>,
     tracker: &Arc<ConnectionTracker>,
     published: &PublishedGenerationHandle,
     generation: u64,
-    native: Option<&Arc<crate::observe::Observation>>,
 ) {
     if group_manager.has_interrupt_connections() {
         tracker.enable_for_interrupts();
     }
-    let identities: std::collections::HashMap<_, _> = groups
-        .iter()
-        .map(|group| (group.name.clone(), group.id.to_string()))
-        .collect();
     let tracker = Arc::clone(tracker);
     let published = published.downgrade();
-    let native = native.cloned();
+    let owner = Arc::downgrade(group_manager);
     group_manager.set_interrupt_callback(Some(Arc::new(move |name, network| {
-        if published
-            .upgrade()
-            .is_none_or(|p| p.generation != generation)
-        {
+        let Some(current) = published.upgrade().filter(|p| {
+            p.generation == generation && Arc::as_ptr(&p.group_manager) == owner.as_ptr()
+        }) else {
             return;
-        }
-        let identity = identities.get(name).cloned();
-        let identity = if let Some(native) = &native {
-            native.catalog.snapshot().groups.get(name).cloned()
+        };
+        let configured;
+        let identity = if let Some(catalog) = current.catalog.as_deref() {
+            catalog.groups.get(name)
         } else {
-            identity
+            configured = current.group_manager.group(name).map(|g| g.id.to_string());
+            configured.as_ref()
         };
         let Some(identity) = identity else {
             return;
@@ -234,7 +228,7 @@ pub(in crate::control) fn install_interrupt_callback(
             honk_outbound::group::SelectionNetwork::Tcp => "tcp",
             honk_outbound::group::SelectionNetwork::Udp => "udp",
         };
-        for selected in tracker.snapshot_group(&identity, Some(network)) {
+        for selected in tracker.snapshot_group(identity, Some(network)) {
             // The transport/removal owner, not this synchronous callback, owns completion.
             drop(tracker.start_close(selected));
         }
@@ -450,11 +444,9 @@ impl ControlPlane {
         new_gm.migrate_selector_choices_from(&current.group_manager);
         install_interrupt_callback(
             &new_gm,
-            &config.groups,
             &self.connection_tracker,
             &self.published,
             current.generation,
-            self.native.as_ref(),
         );
         let owns_udp_routes = new_gm.has_udp_route_health();
         if owns_udp_routes {

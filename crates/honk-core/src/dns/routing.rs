@@ -131,8 +131,15 @@ mod compiler {
                     let nets = cidrs
                         .iter()
                         .map(|value| {
-                            parse_ip_net_str(value)
-                                .ok_or_else(|| anyhow::anyhow!("invalid DNS source IP or CIDR"))
+                            let net = parse_ip_net_str(value)
+                                .ok_or_else(|| anyhow::anyhow!("invalid DNS source IP or CIDR"))?;
+                            if let ipnet::IpNet::V6(v6) = net
+                                && let Some(prefix) = v6.prefix_len().checked_sub(96)
+                                && let Some(ip) = v6.addr().to_ipv4_mapped()
+                            {
+                                return Ok(ipnet::Ipv4Net::new(ip, prefix)?.into());
+                            }
+                            Ok(net)
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     Ok(CompiledCond::Sip {

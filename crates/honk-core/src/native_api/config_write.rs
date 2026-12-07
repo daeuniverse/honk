@@ -335,6 +335,7 @@ impl StagedFile {
         let Some(target) = self.target.take() else {
             self.source
                 .directory
+                .as_ref()
                 .rename_replace(
                     self.temporary.name.as_str(),
                     self.source.filename.as_os_str(),
@@ -394,7 +395,7 @@ fn read_limit(max_bytes: usize) -> u64 {
 }
 
 fn open_source(directory: &PinnedDir, filename: &OsString) -> Result<File, Errno> {
-    directory.open_file(
+    directory.as_ref().open_file(
         filename.as_os_str(),
         OFlag::O_RDONLY | OFlag::O_NONBLOCK,
         Mode::empty(),
@@ -496,6 +497,7 @@ impl TemporaryFile {
             uuid::Uuid::new_v4()
         );
         let file = directory
+            .as_ref()
             .open_file(
                 name.as_str(),
                 OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NONBLOCK,
@@ -532,7 +534,7 @@ impl TemporaryFile {
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
         if !self.renamed {
-            let _ = self.directory.unlink_file(self.name.as_str());
+            let _ = self.directory.as_ref().unlink_file(self.name.as_str());
         }
     }
 }

@@ -254,7 +254,7 @@ impl ControlPlane {
         alive_set.set_runtime_registry(Arc::new(move || {
             weak.upgrade().map(|g| Arc::clone(&g.runtime_registry))
         }));
-        install_url_member_resolver(&alive_set, published.downgrade(), None);
+        install_url_member_resolver(&alive_set, published.downgrade());
         let control_plane = Self {
             dns_audit: dns_audit_worker,
             published,
@@ -352,11 +352,9 @@ impl ControlPlane {
         // its tracked connections so they re-dial through the new node.
         install_interrupt_callback(
             &group_manager,
-            &control_plane.published.load().config.groups,
             &control_plane.connection_tracker,
             &control_plane.published,
             0,
-            None,
         );
         install_selector_warm_callback(
             &group_manager,
@@ -500,55 +498,32 @@ impl ControlPlane {
 pub(super) fn install_url_member_resolver(
     alive_set: &crate::outbound::AliveDialerSet,
     published: WeakPublishedGeneration,
-    native: Option<Arc<crate::observe::Observation>>,
 ) {
     alive_set.set_url_member_resolver(Some(Arc::new(move |group: &str| {
         let Some(current) = published.upgrade() else {
             return Vec::new();
         };
-        let manager = &current.group_manager;
-        if let Some(native) = &native {
-            let identity = native.catalog.snapshot();
-            let group_id = identity
-                .groups
-                .get(group)
-                .and_then(|id| uuid::Uuid::parse_str(id).ok());
-            return manager
-                .delay_test_targets(group)
-                .into_iter()
-                .map(|(member, node)| {
-                    let (tag, member_id) = match member {
-                        honk_outbound::group::GroupMember::Node(member) => {
-                            (member.name.clone(), Some(member.id))
-                        }
-                        honk_outbound::group::GroupMember::Group(member) => (
-                            member.name.clone(),
-                            identity
-                                .groups
-                                .get(&member.name)
-                                .and_then(|id| uuid::Uuid::parse_str(id).ok()),
-                        ),
-                    };
-                    honk_outbound::alive::UrlProbeMember {
-                        tag,
-                        leaf: node.id,
-                        native: group_id.zip(member_id).map(|(group_id, member_id)| {
-                            honk_outbound::alive::GroupProbeContext {
-                                group_id,
-                                member_id,
-                            }
-                        }),
-                    }
-                })
-                .collect();
-        }
-        manager
-            .delay_test_members(group)
+        let group_id = |name: &str| current.catalog.as_deref()?.groups.get(name)?.parse().ok();
+        let parent = group_id(group);
+        current
+            .group_manager
+            .delay_test_targets(group)
             .into_iter()
-            .map(|(tag, node)| honk_outbound::alive::UrlProbeMember {
-                tag,
-                leaf: node.id,
-                native: None,
+            .map(|(member, node)| {
+                let (tag, member_id) = match member {
+                    honk_outbound::group::GroupMember::Node(n) => (&n.name, Some(n.id)),
+                    honk_outbound::group::GroupMember::Group(g) => (&g.name, group_id(&g.name)),
+                };
+                honk_outbound::alive::UrlProbeMember {
+                    tag: tag.clone(),
+                    leaf: node.id,
+                    native: parent.zip(member_id).map(|(group_id, member_id)| {
+                        honk_outbound::alive::GroupProbeContext {
+                            group_id,
+                            member_id,
+                        }
+                    }),
+                }
             })
             .collect()
     })));

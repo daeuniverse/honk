@@ -383,11 +383,11 @@ impl ControlPlaneHandle {
         gateway_process: Option<crate::control::netstack::ProcessMeta>,
         (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
     ) -> anyhow::Result<PacketRoutingSnapshot> {
+        let published = self.published.load();
         #[cfg(test)]
         if let Some(pause) = &self.routing_pause {
             drop(pause.read().await);
         }
-        let published = self.published.load();
         let mut input = build_connection_info(None, destination, client, protocol, None);
         input.dscp = Some(dscp);
         let process = gateway_process.or_else(|| {
@@ -402,7 +402,7 @@ impl ControlPlaneHandle {
         }
         let (decision, facts) = {
             anyhow::ensure!(
-                Arc::ptr_eq(&published, &self.published.load()),
+                published.same_routing_identity(&self.published.load()),
                 "packet routing generation changed"
             );
             let router = &published.router;
@@ -434,7 +434,7 @@ impl ControlPlaneHandle {
         };
         self.dns_controller.hot_fill_packet_domain(facts);
         anyhow::ensure!(
-            Arc::ptr_eq(&published, &self.published.load()),
+            published.same_routing_identity(&self.published.load()),
             "packet routing generation changed"
         );
         let mode_state = self.mode_state.as_ref().map(|state| state.read().clone());
@@ -825,6 +825,65 @@ mod packet_mac_tests {
     use super::*;
     use crate::control::netstack::{CAPTURE_MEMORY, capture_scope};
     use crate::xdp::routing_input::test_peer;
+
+    #[tokio::test]
+    async fn packet_snapshot_ignores_only_nonrouting_publications() {
+        let mut config = Config::default();
+        config.ensure_builtin_nodes();
+        let mut plane = crate::control::tests::support::control_plane(config);
+        let pause = plane.pause_routing_for_test();
+        let handle = plane.spawn_handle();
+        for changed in [
+            "diagnostics",
+            "config",
+            "router",
+            "manager",
+            "registry",
+            "generation",
+        ] {
+            let gate = pause.write().await;
+            let mut request = std::pin::pin!(handle.prepare_packet_routing_snapshot(
+                honk_datapath::ScopeId::HOST,
+                "192.0.2.1:1234".parse().unwrap(),
+                "198.51.100.2:443".parse().unwrap(),
+                "udp",
+                0,
+                None,
+                None,
+                (false, None)
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            plane.published.update_for_test(|p| match changed {
+                "diagnostics" => Arc::make_mut(&mut p.diagnostics)
+                    .replace_provider(uuid::Uuid::new_v4(), Vec::new()),
+                "config" => {
+                    Arc::make_mut(&mut p.config).global.check_tolerance_ms += 1;
+                }
+                "router" => p.router = Arc::new(Router::from_config(&p.config.routing).unwrap()),
+                "manager" => {
+                    p.group_manager = Arc::new(GroupManager::new(&p.config.groups, &p.config.nodes))
+                }
+                "registry" => {
+                    p.runtime_registry = Arc::new(
+                        honk_outbound::runtime::OutboundRuntimeRegistry::build(&p.config.nodes)
+                            .unwrap(),
+                    )
+                }
+                _ => p.generation += 1,
+            });
+            drop(gate);
+            let outcome = request.await;
+            if changed == "diagnostics" {
+                assert_eq!(outcome.unwrap().decision.outbound, "direct");
+            } else {
+                assert_eq!(
+                    outcome.err().unwrap().to_string(),
+                    "packet routing generation changed",
+                    "{changed}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn tcp_syn_udp_initializer_and_sniff_keep_original_mac() {

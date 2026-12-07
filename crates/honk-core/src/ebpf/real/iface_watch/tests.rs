@@ -255,6 +255,10 @@ fn link_messages_are_recognised_inside_a_datagram() {
     assert!(has_link_message(&message(RTM_NEWLINK, 16)));
     // A malformed length ends the scan instead of looping.
     assert!(!has_link_message(&message(24, 0)));
+    assert!(has_link_message(&message(RTM_NEWLINK, 0)));
+    let mut oversized = message(RTM_DELLINK, 16);
+    oversized[..4].copy_from_slice(&64u32.to_ne_bytes());
+    assert!(has_link_message(&oversized));
     assert!(!has_link_message(&[]));
 }
 

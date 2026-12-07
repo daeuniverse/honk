@@ -324,6 +324,34 @@ fn sip_matches_hosts_and_mixed_family_cidrs() {
 }
 
 #[test]
+fn sip_matches_mapped_source_networks_after_request_normalization() {
+    for (cidr, matches) in [
+        ("::ffff:192.0.2.0/120", true),
+        ("::ffff:192.0.2.5/128", true),
+        ("::ffff:0:0/96", true),
+        ("::ffff:192.0.3.0/120", false),
+        ("::ffff:0:0/95", false),
+    ] {
+        let router = router_from_request(request(vec![rule(
+            DnsCond::Sip {
+                not: false,
+                cidrs: vec![cidr.into()],
+            },
+            DnsRequestAction::Reject,
+        )]));
+        for source in ["::ffff:192.0.2.5", "192.0.2.5"] {
+            let meta = crate::dns::query::DnsRequestMeta::new(Some(source.parse().unwrap()), None);
+            assert_eq!(
+                router.select_request_normalized("test", 1, meta.source_ip())
+                    == DnsRequestDecision::Reject,
+                matches,
+                "{source} in {cidr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sip_default_prefix_matches_its_address_family_only() {
     for (net, v4) in [("0.0.0.0/0", true), ("::/0", false)] {
         let router = router_from_request(request(vec![rule(

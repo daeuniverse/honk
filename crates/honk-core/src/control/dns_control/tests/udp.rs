@@ -117,6 +117,52 @@ async fn bound_datagram_reports_only_full_writes_as_delivered() {
     }
 }
 
+#[tokio::test]
+async fn retired_datagram_cancellation_is_not_a_client_send_failure() {
+    let query = query_with_txid("example.com", 7);
+    let (dns, _) = test_controller(a_response(&query, [192, 0, 2, 7]), Duration::ZERO);
+    let (observer, rows) = dns_flow_observer();
+    let recorder = Arc::new(crate::observe::DnsRecorder::new(
+        "retired".into(),
+        Default::default(),
+        true,
+    ));
+    dns.dns_service().observer.attach(&recorder);
+    let admission = dns.try_admit_query(true).unwrap();
+    let session = DnsDatagramSession {
+        data: &query,
+        validated: crate::dns::query::validate_exact_dns_query(&query).unwrap(),
+        client: "127.0.0.1:53000".parse().unwrap(),
+        original_dst: None,
+        started: std::time::Instant::now(),
+        audit: None,
+    };
+    let provider = dns.runtime_provider();
+    let retired = std::sync::atomic::AtomicBool::new(false);
+    observer
+        .scope(session.complete(
+            &dns,
+            &admission,
+            || retired.load(Ordering::Relaxed),
+            async |_| {
+                retired.store(true, Ordering::Relaxed);
+                provider.begin_pause();
+                std::future::pending().await
+            },
+        ))
+        .await;
+    assert!(retired.load(Ordering::Relaxed));
+    assert!(
+        !rows
+            .lock()
+            .iter()
+            .any(|row| row.error == Some("client_send_failed"))
+    );
+    assert!(recorder.view().is_empty());
+    drop(admission);
+    provider.finish_pause().await.unwrap();
+}
+
 #[cfg(feature = "dns-syslog")]
 #[tokio::test]
 async fn transparent_udp_completion_is_exported_to_dns_syslog() {

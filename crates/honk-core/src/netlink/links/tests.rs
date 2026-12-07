@@ -182,4 +182,9 @@ fn link_dump_kernel_error_is_os_error() {
         parse_all(&buf, 1).unwrap_err().raw_os_error(),
         Some(libc::EPERM)
     );
+    let invalid = nlmsg(NLMSG_ERROR, 0, 1, &i32::MIN.to_ne_bytes());
+    assert_eq!(
+        parse_all(&invalid, 1).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

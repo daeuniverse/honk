@@ -169,17 +169,15 @@ impl Drained {
 
 /// True when the datagram carries an `RTM_NEWLINK` or `RTM_DELLINK` message.
 fn has_link_message(datagram: &[u8]) -> bool {
-    let mut offset = 0;
-    while let Some(header) = datagram.get(offset..offset + 16) {
-        let length = u32::from_ne_bytes(header[0..4].try_into().unwrap()) as usize;
-        let kind = u16::from_ne_bytes(header[4..6].try_into().unwrap());
+    use honk_xsk::rtnl::{TailPolicy, messages};
+    let mut messages = messages(datagram, TailPolicy::AllowShortTail);
+    while let Some(kind) = messages.peek_kind() {
         if matches!(kind, RTM_NEWLINK | RTM_DELLINK) {
             return true;
         }
-        if length < 16 {
-            return false;
+        if !matches!(messages.next(), Some(Ok(_))) {
+            break;
         }
-        offset += (length + 3) & !3;
     }
     false
 }

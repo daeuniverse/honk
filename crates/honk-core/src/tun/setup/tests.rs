@@ -168,11 +168,24 @@ fn receipt_is_private_exclusive_and_preserves_exact_durable_states() {
     assert_eq!(initial["netns_cookie"], 17);
     assert_eq!(initial["incarnation"], 1);
     assert!(initial["starttime"].as_u64().unwrap() > 0);
-    assert!(custody::create_private(journal.inner.directory(), journal.inner.file_name()).is_err());
+    let create = |name: &str| {
+        custody::CustodyJournal::<(), ()>::create(
+            state::state_directory(root.path(), false, state::private).unwrap(),
+            name.into(),
+            custody::FailurePolicy::CleanupOwned,
+            (),
+            |_, _, _| Ok(()),
+        )
+    };
+    assert!(
+        matches!(create(journal.inner.file_name()), Err(custody::CustodyError::Create(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    );
     let foreign = root.path().join("foreign");
     std::fs::write(&foreign, b"untouched").unwrap();
     symlink(&foreign, root.path().join("state/symlink")).unwrap();
-    assert!(custody::create_private(journal.inner.directory(), "symlink").is_err());
+    assert!(
+        matches!(create("symlink"), Err(custody::CustodyError::Create(e)) if e.kind() == std::io::ErrorKind::AlreadyExists)
+    );
     assert_eq!(std::fs::read(&foreign).unwrap(), b"untouched");
     let route = TunRoute {
         table: 202,

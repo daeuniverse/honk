@@ -419,7 +419,7 @@ mod tests {
         );
         let hold = budget.reserve(budget.limit() - budget.used()).unwrap();
         use crate::control::connection::observation::{ConnectionObservation, PacketRouteSlot};
-        use crate::observe::{flows::kernel::KernelRouteGap, vocab::Network};
+        use crate::observe::vocab::Network;
         let detached = crate::observe::test_support::observation(&honk_config::Config::default());
         let addr = "192.0.2.1:53".parse().unwrap();
         let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
@@ -431,8 +431,7 @@ mod tests {
             addr,
             Some(&budget),
         );
-        let failed = PacketRouteSlot::failed(std::hint::black_box(KernelRouteGap::Lost));
-        std::hint::black_box((&failed, PacketRouteSlot::ABSENT));
+        std::hint::black_box(PacketRouteSlot::ABSENT);
         let delta = region.change();
         assert_eq!((delta.allocations, delta.reallocations), (0, 0));
         assert!(!observed.is_recording());

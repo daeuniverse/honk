@@ -25,24 +25,6 @@ pub(crate) enum FailurePolicy {
     RetainResidual,
 }
 
-impl FailurePolicy {
-    fn check_before_stage(self) -> bool {
-        match self {
-            Self::CleanupOwned => false,
-            #[cfg(any(test, feature = "packet-ebpf"))]
-            Self::RetainResidual => true,
-        }
-    }
-
-    fn cleanup_owned_on_error(self) -> bool {
-        match self {
-            Self::CleanupOwned => true,
-            #[cfg(any(test, feature = "packet-ebpf"))]
-            Self::RetainResidual => false,
-        }
-    }
-}
-
 /// Storage error returned by [`CustodyJournal`].
 #[derive(Debug)]
 pub(crate) enum CustodyError {
@@ -65,15 +47,8 @@ pub(crate) struct CustodyJournal<H, E> {
     pub(crate) entries: Vec<E>,
 }
 
-pub(crate) fn create_private(directory: &PinnedDir, name: &str) -> io::Result<File> {
-    directory
-        .open_file(
-            name,
-            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .map_err(io::Error::from)
-}
+const CREATE_RECEIPT: OFlag = OFlag::O_WRONLY.union(OFlag::O_CREAT).union(OFlag::O_EXCL);
+const PRIVATE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
 
 pub(crate) fn process_starttime() -> io::Result<u64> {
     let stat = std::fs::read_to_string("/proc/self/stat")?;
@@ -86,6 +61,7 @@ pub(crate) fn process_starttime() -> io::Result<u64> {
 
 fn file_owned(directory: &PinnedDir, name: &str, file: &File) -> io::Result<bool> {
     directory
+        .as_ref()
         .is_same_regular_file(name, file)
         .map_err(io::Error::from)
 }
@@ -99,7 +75,10 @@ impl<H, E> CustodyJournal<H, E> {
         encode: impl FnOnce(&H, &[E], &mut Vec<u8>) -> io::Result<()>,
     ) -> Result<Self, CustodyError> {
         let directory = PinnedDir::from_file(directory);
-        let file = create_private(&directory, &file_name).map_err(CustodyError::Create)?;
+        let file = directory
+            .as_ref()
+            .open_file(file_name.as_str(), CREATE_RECEIPT, PRIVATE)
+            .map_err(|e| CustodyError::Create(e.into()))?;
         let journal = Self {
             directory,
             file_name,
@@ -112,20 +91,18 @@ impl<H, E> CustodyJournal<H, E> {
             .write_synced(&journal.file, encode)
             .and_then(|()| journal.directory.sync_all());
         if let Err(error) = written {
-            if journal.policy.cleanup_owned_on_error()
+            if journal.policy == FailurePolicy::CleanupOwned
                 && file_owned(&journal.directory, &journal.file_name, &journal.file)
                     .unwrap_or(false)
             {
-                let _ = journal.directory.unlink_file(journal.file_name.as_str());
+                let _ = journal
+                    .directory
+                    .as_ref()
+                    .unlink_file(journal.file_name.as_str());
             }
             return Err(CustodyError::Io(error));
         }
         Ok(journal)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn directory(&self) -> &PinnedDir {
-        &self.directory
     }
 
     pub(crate) fn file_name(&self) -> &str {
@@ -136,25 +113,28 @@ impl<H, E> CustodyJournal<H, E> {
         &mut self,
         encode: impl FnOnce(&H, &[E], &mut Vec<u8>) -> io::Result<()>,
     ) -> Result<(), CustodyError> {
-        if self.policy.check_before_stage() {
+        if self.policy != FailurePolicy::CleanupOwned {
             self.check_owned()?;
         }
         let temporary = format!("{}.tmp", self.file_name);
-        let file = create_private(&self.directory, &temporary).map_err(CustodyError::Io)?;
+        let directory = self.directory.as_ref();
+        let file = directory
+            .open_file(temporary.as_str(), CREATE_RECEIPT, PRIVATE)
+            .map_err(|e| CustodyError::Io(e.into()))?;
         let replaced = self
             .write_synced(&file, encode)
             .map_err(CustodyError::Io)
             .and_then(|()| self.check_owned())
             .and_then(|()| {
-                self.directory
+                directory
                     .rename_replace(temporary.as_str(), self.file_name.as_str())
                     .map_err(|err| CustodyError::Io(io::Error::from(err)))
             });
         if let Err(error) = replaced {
-            if self.policy.cleanup_owned_on_error()
+            if self.policy == FailurePolicy::CleanupOwned
                 && file_owned(&self.directory, &temporary, &file).unwrap_or(false)
             {
-                let _ = self.directory.unlink_file(temporary.as_str());
+                let _ = directory.unlink_file(temporary.as_str());
             }
             return Err(error);
         }
@@ -167,6 +147,7 @@ impl<H, E> CustodyJournal<H, E> {
     pub(crate) fn remove(&self) -> Result<(), CustodyError> {
         self.check_owned()?;
         self.directory
+            .as_ref()
             .unlink_file(self.file_name.as_str())
             .map_err(|err| CustodyError::Io(io::Error::from(err)))?;
         self.directory.sync_all().map_err(CustodyError::Io)

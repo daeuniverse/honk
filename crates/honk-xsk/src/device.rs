@@ -368,24 +368,18 @@ fn query_named(
     Ok(())
 }
 
-fn attributes(mut bytes: &[u8], mut f: impl FnMut(u16, &[u8]) -> io::Result<()>) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(unsupported("truncated netlink attribute"));
-        }
-        let length = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
-        let kind = u16::from_ne_bytes([bytes[2], bytes[3]]) & 0x3fff;
-        if length < 4 || length > bytes.len() {
-            return Err(unsupported("invalid netlink attribute extent"));
-        }
-        f(kind, &bytes[4..length])?;
-        let aligned = (length + 3) & !3;
-        if aligned > bytes.len() {
-            return Err(unsupported("truncated netlink attribute padding"));
-        }
-        bytes = &bytes[aligned..];
+fn attributes(bytes: &[u8], mut f: impl FnMut(u16, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    crate::rtnl::attrs(bytes, crate::rtnl::TailPolicy::StrictPadding).try_for_each(|attr| {
+        let attr = attr.map_err(|e| io::Error::new(io::ErrorKind::Unsupported, e))?;
+        f(attr.kind(), attr.value)
+    })
+}
+
+fn netdev_error(code: i32) -> io::Error {
+    match code.checked_neg() {
+        Some(errno) if errno > 0 => io::Error::from_raw_os_error(errno),
+        _ => unsupported("netdev returned no facts"),
     }
-    Ok(())
 }
 
 fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64, bool)> {
@@ -471,11 +465,7 @@ fn xdp_capabilities(ifindex: u32) -> io::Result<(u64, u32, u64, bool)> {
         }
         if reply == 2 {
             let code = i32::from_ne_bytes(response[16..20].try_into().unwrap());
-            return Err(if code < 0 {
-                io::Error::from_raw_os_error(-code)
-            } else {
-                unsupported("netdev returned no facts")
-            });
+            return Err(netdev_error(code));
         }
         if reply != family {
             return Err(unsupported("unexpected netdev reply family"));
@@ -894,8 +884,14 @@ mod tests {
     fn attribute_extents_fail_closed() {
         assert!(attributes(&[3, 0, 1, 0], |_, _| Ok(())).is_err());
         assert!(attributes(&[8, 0, 1, 0, 0], |_, _| Ok(())).is_err());
+        assert_eq!(
+            attributes(&[5, 0, 1, 0, 7], |_, _| Ok(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
         let mut seen = false;
-        attributes(&[8, 0, 1, 0, 7, 0, 0, 0], |kind, bytes| {
+        attributes(&[8, 0, 1, 0xc0, 7, 0, 0, 0], |kind, bytes| {
             assert_eq!(kind, 1);
             assert_eq!(bytes, &[7, 0, 0, 0]);
             seen = true;
@@ -903,5 +899,16 @@ mod tests {
         })
         .unwrap();
         assert!(seen);
+    }
+
+    #[test]
+    fn netdev_errors_preserve_errno_without_overflow() {
+        assert_eq!(
+            netdev_error(-libc::ENODEV).raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        for code in [i32::MIN, 0, 5] {
+            assert_eq!(netdev_error(code).kind(), io::ErrorKind::Unsupported);
+        }
     }
 }

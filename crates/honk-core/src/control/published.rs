@@ -17,6 +17,14 @@ pub struct PublishedGeneration {
 }
 
 impl PublishedGeneration {
+    pub(crate) fn same_routing_identity(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && Arc::ptr_eq(&self.config, &other.config)
+            && Arc::ptr_eq(&self.router, &other.router)
+            && Arc::ptr_eq(&self.group_manager, &other.group_manager)
+            && Arc::ptr_eq(&self.runtime_registry, &other.runtime_registry)
+    }
+
     pub(super) fn updated_diagnostics(&self, update: DiagnosticUpdate) -> Arc<DiagnosticBuckets> {
         let buckets = match update {
             DiagnosticUpdate::Preserve => return Arc::clone(&self.diagnostics),

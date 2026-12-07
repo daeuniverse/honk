@@ -33,34 +33,32 @@ use crate::{
 };
 
 #[derive(Debug, Default)]
-pub(in crate::control) struct PacketRouteSlot {
-    pub(super) capture: Option<Box<CapturedKernelRoute>>,
-    pub(super) capture_gap: Option<KernelRouteGap>,
+pub(in crate::control) struct PacketRouteSlot(Option<Box<PacketRouteEvidence>>);
+
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the slot already boxes the evidence once"
+)]
+enum PacketRouteEvidence {
+    Captured(CapturedKernelRoute),
+    Failed(KernelRouteGap),
 }
 
-const _: () = assert!(size_of::<PacketRouteSlot>() <= 2 * size_of::<usize>());
+const _: () = assert!(size_of::<PacketRouteSlot>() == 8);
 
 impl PacketRouteSlot {
-    pub(in crate::control) const ABSENT: Self = Self {
-        capture: None,
-        capture_gap: None,
-    };
+    pub(in crate::control) const ABSENT: Self = Self(None);
 
-    pub(in crate::control) const fn failed(reason: KernelRouteGap) -> Self {
-        Self {
-            capture: None,
-            capture_gap: Some(reason),
-        }
+    pub(in crate::control) fn failed(reason: KernelRouteGap) -> Self {
+        Self(Some(Box::new(PacketRouteEvidence::Failed(reason))))
     }
 
     pub(in crate::control) fn from_capture(
         capture: Result<CapturedKernelRoute, KernelRouteGap>,
     ) -> Self {
         match capture {
-            Ok(mut route) => Self {
-                capture_gap: route.gap.take(),
-                capture: Some(Box::new(route)),
-            },
+            Ok(route) => Self(Some(Box::new(PacketRouteEvidence::Captured(route)))),
             Err(reason) => Self::failed(reason),
         }
     }
@@ -432,10 +430,15 @@ impl ConnectionObservation {
         let Some(record) = self.record_mut() else {
             return;
         };
-        if let Some(capture) = slot.capture {
-            Self::record_kernel(record, *capture, slot.capture_gap);
-        } else if slot.capture_gap.is_some() {
-            record.flow.mark_gap(GapReason::NotInstrumented);
+        let Some(evidence) = slot.0 else { return };
+        match *evidence {
+            PacketRouteEvidence::Captured(route) => {
+                let gap = route.gap;
+                Self::record_kernel(record, route, gap);
+            }
+            PacketRouteEvidence::Failed(_reason) => {
+                record.flow.mark_gap(GapReason::NotInstrumented)
+            }
         }
     }
 
@@ -1192,10 +1195,12 @@ mod tests {
         let native = crate::observe::test_support::observation(&Config::default());
         native.flows.set_recording(true);
         let failure = PacketRouteSlot::failed(KernelRouteGap::ReceiveMetadataUnavailable);
-        assert_eq!(
-            failure.capture_gap.map(KernelRouteGap::as_str),
-            Some("receive_metadata_unavailable")
-        );
+        assert!(matches!(
+            failure.0.as_deref(),
+            Some(PacketRouteEvidence::Failed(
+                KernelRouteGap::ReceiveMetadataUnavailable
+            ))
+        ));
         for (slot, missing) in [
             (PacketRouteSlot::ABSENT, serde_json::json!([])),
             (failure, serde_json::json!(["not_instrumented"])),

@@ -476,6 +476,7 @@ fn state_dir(
     check: fn(&File, Target) -> Result<(), StateError>,
 ) -> Result<PinnedDir, StateError> {
     let parent = PinnedDir::open_final(data_dir).map_err(|_| StateError::Unavailable)?;
+    let parent = parent.as_ref();
     if create {
         match parent.mkdir(STATE_DIR, Mode::S_IRWXU) {
             Ok(()) | Err(Errno::EEXIST) => {}

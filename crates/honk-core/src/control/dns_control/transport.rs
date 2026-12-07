@@ -44,7 +44,7 @@ impl DnsDatagramSession<'_> {
                 audit.finish(wire, response.outcome());
             }
             let delivery = admission.run_reply(send(wire)).await;
-            if matches!(delivery, Ok(Err(_))) && retired() {
+            if !matches!(delivery, Ok(Ok(_))) && retired() {
                 return;
             }
             if let Ok(Err(error)) = &delivery {

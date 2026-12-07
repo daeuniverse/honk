@@ -8,6 +8,9 @@ impl PinnedDir {
         use std::ffi::OsStr;
         use std::path::Component;
 
+        if !path.is_absolute() {
+            return Err(Errno::EINVAL);
+        }
         let mut directory = Self::open_final(Path::new("/"))?;
         for component in path.components() {
             let name = match component {
@@ -16,7 +19,7 @@ impl PinnedDir {
                 Component::ParentDir => OsStr::new(".."),
                 Component::Prefix(_) => return Err(Errno::EINVAL),
             };
-            directory = directory.open_dir(name)?;
+            directory = directory.as_ref().open_dir(name)?;
         }
         Ok(directory)
     }
