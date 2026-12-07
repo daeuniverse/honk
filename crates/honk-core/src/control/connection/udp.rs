@@ -637,7 +637,7 @@ impl ControlPlaneHandle {
         // The same accounting identity survives candidate selection and driver publication.
         lease.set_connection_guard(self.stats.track_outbound(outbound_tracker.clone()));
 
-        if plan.targets.is_empty() {
+        if plan.candidates.is_empty() {
             #[cfg(feature = "legacy-tc")]
             if let Some((verdicts, identity)) = &pending {
                 verdicts.cancel(*identity).await?;
@@ -669,7 +669,7 @@ impl ControlPlaneHandle {
         }
 
         let all_block =
-            super::tcp::only_block_nodes(plan.targets.iter().map(|target| &target.node));
+            super::tcp::only_block_nodes(plan.candidates.iter().map(|row| &row.target.node));
 
         let transport_deadline =
             tokio::time::Instant::now() + overall_dial_timeout(connect_timeout);
@@ -686,7 +686,7 @@ impl ControlPlaneHandle {
             && lease
                 .packet_source()
                 .is_some_and(|source| source.direct_udp_owner(client_addr));
-        let Some((target, prepared)) = self
+        let Some((row, prepared)) = self
             .prepare_udp_candidates(
                 lease.scope(),
                 lease.packet_source().cloned(),
@@ -724,10 +724,14 @@ impl ControlPlaneHandle {
             }
             return Ok(());
         };
+        let crate::control::reload::ResolvedCandidate {
+            target,
+            selection_chain,
+            ..
+        } = row;
         let PreparedEndpoint {
             transport: prepared_transport,
             reporter: score_reporter,
-            chain: selection_chain,
             evidence,
             mut attempt,
         } = prepared;

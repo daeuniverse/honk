@@ -35,6 +35,7 @@ pub(crate) mod poll_budget;
 mod preconnect;
 mod probers;
 pub mod quic;
+mod race;
 pub(crate) mod reload;
 #[cfg(test)]
 pub(crate) mod reload_tests;

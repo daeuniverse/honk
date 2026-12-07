@@ -1,13 +1,11 @@
 use super::driver::UdpDriverHandle;
+use super::tests::{BoundReplies, reserve_lease, source_reporter, start_driver};
 use super::*;
 use crate::control::tests::support::{QuicStreamHold, QuicUdpMode, QuicUdpPacket, QuicUdpPeer};
 use crate::test_support::run_exact_in_child;
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
-use honk_outbound::group::{
-    GroupManager, ScoreSelectionContext, ScoreVerificationState, SelectionNetwork,
-};
+use honk_outbound::group::{GroupManager, ScoreVerificationState, SelectionNetwork};
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
-use std::collections::HashMap;
 
 const MODES: [QuicUdpMode; 3] = [
     QuicUdpMode::Hysteria2,
@@ -22,26 +20,6 @@ const TEST_PACKET_SIZE: usize = 256;
 
 // QUIC counters are process-wide; a module mutex cannot isolate other suites.
 const CHILD: &str = "HONK_QUIC_SOURCE_METRICS_CHILD";
-
-#[derive(Debug)]
-pub(super) struct BoundReplies(pub(super) HashMap<(ScopeId, SocketAddr), std::net::UdpSocket>);
-
-impl UdpReplySocketFactory for BoundReplies {
-    fn create(
-        &self,
-        scope: ScopeId,
-        source: SocketAddr,
-        _packet_source: Option<&SourceWork>,
-    ) -> io::Result<ReplySocketFd> {
-        let socket = self
-            .0
-            .get(&(scope, source))
-            .ok_or_else(|| io::Error::other("unreserved reply source"))?
-            .try_clone()?;
-        socket.set_nonblocking(true)?;
-        UdpSocket::from_std(socket).map(ReplySocketFd::Kernel)
-    }
-}
 
 struct Fixture {
     peer: QuicUdpPeer,
@@ -80,19 +58,7 @@ impl Fixture {
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&peer.node)).unwrap());
         let runtime = generation.get(&peer.node.id).unwrap();
-        let mut bound = HashMap::new();
-        let mut targets = Vec::new();
-        for _ in 0..TEST_TARGETS {
-            let socket = std::net::UdpSocket::bind(bind).unwrap();
-            socket.set_nonblocking(true).unwrap();
-            for &scope in scopes {
-                bound.insert(
-                    (scope, socket.local_addr().unwrap()),
-                    socket.try_clone().unwrap(),
-                );
-            }
-            targets.push(UdpSocket::from_std(socket).unwrap());
-        }
+        let (bound, targets) = BoundReplies::bind(bind, scopes, TEST_TARGETS);
         let score = GroupManager::new(
             &[honk_config::node::Group {
                 name: "score".into(),
@@ -108,7 +74,7 @@ impl Fixture {
             runtime,
             pool: Arc::new(UdpEndpointPool::with_reply_socket_factory(
                 TEST_ENDPOINTS,
-                Arc::new(BoundReplies(bound)),
+                Arc::new(bound),
             )),
             client: UdpSocket::bind(bind).await.unwrap(),
             targets,
@@ -168,13 +134,7 @@ impl Fixture {
         target: SocketAddr,
         payload: &[u8],
     ) -> UdpInitLease {
-        let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let EndpointReservation::Initializing(lease) =
-            self.pool
-                .reserve_or_enqueue(scope, client, target, payload, slow, &self.stats)
-        else {
-            panic!("expected vacant endpoint");
-        };
+        let lease = reserve_lease(&self.pool, &self.stats, scope, client, target, payload);
         assert!(lease.bind_selected(self.peer.node.id, None));
         lease
     }
@@ -187,24 +147,7 @@ impl Fixture {
         target: SocketAddr,
         original: SocketAddr,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
-        let reporter = crate::observe::meter::CoreFlowMeter::admit(
-            &(self
-                .score
-                .score_route_for_group(
-                    "score",
-                    self.peer.node.id,
-                    ScoreSelectionContext {
-                        network: SelectionNetwork::Udp,
-                        probe_domain: ProbeDomain::DataUdp,
-                        target_family: Some(self.family),
-                        health_family: self.family,
-                        target: Some(original.into()),
-                    },
-                )
-                .unwrap()),
-        )
-        .unwrap();
-        reporter.setup_succeeded();
+        let reporter = source_reporter(&self.score, self.peer.node.id, self.family, original);
         let reply = Arc::new(
             self.pool
                 .create_reply_socket(lease.scope(), original, None)
@@ -222,49 +165,40 @@ impl Fixture {
             Some(reporter),
         );
         let mut endpoint = endpoint;
-        {
-            endpoint.native = EndpointObservation::new(
-                lease.native_terminal(),
-                honk_outbound::runtime::flow_observation::current(),
-            );
-        }
-        let endpoint = Arc::new(endpoint);
-        let queue = lease.take_queue_receiver().unwrap();
-        let mut driver = self.pool.spawn_driver(
-            lease.scope(),
-            client,
-            original,
-            lease.generation(),
-            lease.decision_token(),
-            Arc::clone(&endpoint),
-            queue,
-            Arc::clone(endpoint.source_reply_socket()),
-            Arc::clone(&self.alive),
-            Arc::clone(&self.stats),
-            self.stats
-                .outbound_tracker(&self.peer.node.name, crate::stats::OutboundKind::Node),
+        endpoint.native = EndpointObservation::new(
+            lease.native_terminal(),
+            honk_outbound::runtime::flow_observation::current(),
         );
-        driver.wait_ready().await.unwrap();
-        assert!(lease.commit_ready(Arc::clone(&endpoint)));
-        driver.start(lease.take_first().unwrap()).unwrap();
+        let endpoint = Arc::new(endpoint);
+        assert_eq!(
+            (lease.client_addr(), lease.original_dst()),
+            (client, original)
+        );
+        let driver = start_driver(
+            &self.pool,
+            &mut lease,
+            endpoint.clone(),
+            endpoint.source_reply_socket().clone(),
+            self.alive.clone(),
+            &self.stats,
+            &self.peer.node.name,
+        )
+        .await;
         (endpoint, driver)
+    }
+
+    async fn attach_host(&self, target: SocketAddr) -> SourceAttachment {
+        self.prepare(ScopeId::HOST, self.client(), target, None, false)
+            .await
+            .commit(&self.pool)
+            .await
+            .unwrap()
     }
 
     async fn flow(&self, index: usize, payload: &[u8]) -> Arc<UdpEndpoint> {
         let target = self.target(index);
         let lease = self.reserve(honk_datapath::ScopeId::HOST, self.client(), target, payload);
-        let attachment = self
-            .prepare(
-                honk_datapath::ScopeId::HOST,
-                self.client(),
-                target,
-                None,
-                false,
-            )
-            .await
-            .commit(&self.pool)
-            .await
-            .unwrap();
+        let attachment = self.attach_host(target).await;
         let (endpoint, mut driver) = self
             .install(lease, attachment, self.client(), target, target)
             .await;
@@ -319,18 +253,7 @@ async fn quic_source_send_outcomes_preserve_siblings() {
         let sibling = f.flow(0, b"sibling").await;
         let packet = f.packet().await;
         let target = f.target(1);
-        let attachment = f
-            .prepare(
-                honk_datapath::ScopeId::HOST,
-                f.client(),
-                target,
-                None,
-                false,
-            )
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(target).await;
         let owner = attachment.owner();
         owner.set_send_timeout_for_test(SHORT_WAIT);
         let timeouts = honk_outbound::quic::quic_stats_snapshot().send_timeouts;
@@ -390,18 +313,7 @@ async fn quic_source_send_outcomes_preserve_siblings() {
             (b"still-alive".to_vec(), f.target(0))
         );
         let cancelled_target = f.target(3);
-        let attachment = f
-            .prepare(
-                honk_datapath::ScopeId::HOST,
-                f.client(),
-                cancelled_target,
-                None,
-                false,
-            )
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(cancelled_target).await;
         let gate = owner.hold_send_gate_for_test().await;
         let lease = f.reserve(
             honk_datapath::ScopeId::HOST,
@@ -501,18 +413,7 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
         hold.entered.notified().await;
         let first = f.packet().await;
         let target = f.target(1);
-        let attachment = f
-            .prepare(
-                honk_datapath::ScopeId::HOST,
-                f.client(),
-                target,
-                None,
-                false,
-            )
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(target).await;
         let owner = attachment.owner();
         owner.set_send_timeout_for_test(SHORT_WAIT);
         let before = honk_outbound::quic::quic_stats_snapshot().send_timeouts;

@@ -6,7 +6,7 @@ use honk_config::types::{DnsProtocol, NodeProtocol};
 use honk_outbound::alive::{IpVersion, ProbeDomain, RouteHealthRevision};
 use honk_outbound::group::GroupManager;
 use honk_outbound::group::{
-    OwnedTarget, ScoreRoute, ScoreSelectionContext, ScoreTarget, SelectionNetwork, Target,
+    OwnedTarget, ScoreRoute, ScoreSelectionContext, ScoreTarget, SelectionNetwork,
 };
 use honk_outbound::proxy::PacketRejection;
 use tracing::debug;
@@ -164,11 +164,8 @@ fn select_group_leaf_for_target(
     if selected.node.protocol() == NodeProtocol::Block {
         return Err(policy_block("DNS outbound group selected block"));
     }
-    let mut dialed = group_manager.own_target(Target {
-        node: selected.node,
-        route: selected.route,
-    });
-    dialed.collapse = selected.collapse;
+    let selected = crate::control::reload::ResolvedCandidate::from_entry(group_manager, selected);
+    let dialed = selected.target;
     Ok(Some(SelectedLeaf {
         path: crate::observe::flows::dns::selection_path(
             &selections,

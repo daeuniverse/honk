@@ -351,7 +351,7 @@ impl WorkerDirect {
             && relay_succeeded
             && let Some((refill, node)) = self.refill
         {
-            refill.replenish_tcp_pool(node);
+            refill.deposit(node, super::dial::PoolDemand::RelaySuccess);
         }
     }
 

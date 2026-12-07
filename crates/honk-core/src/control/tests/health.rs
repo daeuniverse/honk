@@ -1007,9 +1007,9 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         let evidence = crate::control::udp_endpoint::UdpTrafficEvidence::capture_route(
             &manager,
             &generation,
-            &plan.targets[0],
-            &plan.selection_chains[0],
-            &plan.final_owners[0],
+            &plan.candidates[0].target,
+            &plan.candidates[0].selection_chain,
+            &plan.candidates[0].final_owners,
             plan.route_revision,
             family,
         )

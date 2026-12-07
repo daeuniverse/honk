@@ -359,7 +359,7 @@ async fn prepare_plan(
     destination: &str,
 ) -> anyhow::Result<
     Option<(
-        honk_outbound::group::OwnedTarget,
+        crate::control::reload::ResolvedCandidate,
         super::dial::PreparedEndpoint,
     )>,
 > {
@@ -489,7 +489,9 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 &context,
                 decision.constraint,
             );
-            assert!(matches!(plan.targets.as_slice(), [target] if target.node.id == expected_id));
+            assert!(
+                matches!(plan.candidates.as_slice(), [row] if row.target.node.id == expected_id)
+            );
             assert_eq!(
                 handle.staged_udp_outbound(
                     &active,
@@ -548,7 +550,7 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         &context,
         OutboundConstraint::Group,
     );
-    assert!(plan.targets.is_empty());
+    assert!(plan.candidates.is_empty());
     Ok(())
 }
 
@@ -1072,12 +1074,12 @@ impl RouteFixture {
         destination: &str,
     ) -> anyhow::Result<
         Option<(
-            honk_outbound::group::OwnedTarget,
+            crate::control::reload::ResolvedCandidate,
             super::dial::PreparedEndpoint,
         )>,
     > {
         let (manager, plan) = Self::plan(handle, root).await;
-        assert!(!plan.targets.is_empty());
+        assert!(!plan.candidates.is_empty());
         prepare_plan(handle, plan, &manager, &self.generation, destination).await
     }
 
@@ -1266,22 +1268,20 @@ async fn cold_udp_tries_distinct_routes_and_keeps_the_winner_path() {
     let (manager, mut plan) = RouteFixture::plan(&handle, "first").await;
     plan.mode = crate::group::SelectionPlanMode::ColdUrlTest;
     for root in ["duplicate", "winner"] {
-        let (_, mut other) = RouteFixture::plan(&handle, root).await;
-        plan.targets.append(&mut other.targets);
-        plan.feedback.append(&mut other.feedback);
-        plan.selection_chains.append(&mut other.selection_chains);
-        plan.final_owners.append(&mut other.final_owners);
+        let (_, other) = RouteFixture::plan(&handle, root).await;
+        plan.candidates.extend(other.candidates);
     }
-    assert_eq!(plan.targets[0].key(), plan.targets[1].key());
-    let expected = plan.targets[2].key();
-    let selection_chains = plan.selection_chains.clone();
-    let (target, prepared) =
-        prepare_plan(&handle, plan, &manager, &fixture.generation, "192.0.2.1:53")
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(target.key(), expected);
-    assert_eq!(prepared.chain, selection_chains[2]);
+    assert_eq!(
+        plan.candidates[0].target.key(),
+        plan.candidates[1].target.key()
+    );
+    let expected = &plan.candidates[2];
+    let expected = (expected.target.key(), expected.selection_chain.clone());
+    let (winner, _) = prepare_plan(&handle, plan, &manager, &fixture.generation, "192.0.2.1:53")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((winner.target.key(), winner.selection_chain), expected);
     let requests = relay.requests.lock();
     assert_eq!(requests.len(), requested.len());
     assert!(requested.iter().all(|peer| requests.contains(peer)));

@@ -1,6 +1,6 @@
 use super::*;
+use crate::control::race::race_staggered;
 use honk_outbound::alive::{RouteHealthRevision, RouteHealthStamp};
-use honk_outbound::group::DialKey;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouteTraffic {
@@ -12,11 +12,16 @@ pub(super) struct RouteTraffic {
 
 pub(super) struct TcpDialWinner {
     pub(super) stream: crate::proxy::ProxyStream,
-    pub(super) target: OwnedTarget,
+    pub(super) index: usize,
     pub(super) reporter: Option<crate::observe::meter::CoreFlowMeter>,
     pub(super) route_traffic: Option<RouteTraffic>,
     pub(super) attempt_id: Option<uuid::Uuid>,
     pub(super) observer: Option<honk_outbound::runtime::flow_observation::FlowObserver>,
+}
+
+pub(super) enum PoolDemand {
+    RaceLoser,
+    RelaySuccess,
 }
 
 pub(super) struct TcpPoolRefill {
@@ -32,27 +37,25 @@ impl ControlPlaneHandle {
     /// cancelled, and fresh connections for losers are deposited into the
     /// pool (≤2 per race, off the critical path). Failures are reported via
     /// traffic-based thresholds to avoid killing a node from a single
-    /// transient failure. Returns the winning stream and its already-owned
-    /// node; `Ok(None)` means every candidate failed. Local refusal remains
+    /// transient failure. Returns the winning stream and row index;
+    /// `Ok(None)` means every candidate failed. Local refusal remains
     /// terminal as `Err`; close accounting stays with the caller.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn race_candidates(
         &self,
-        candidates: &[&OwnedTarget],
+        candidates: &[ResolvedCandidate],
         target: SocketAddr,
-        target_domain: Option<String>,
+        target_domain: Option<&str>,
         outbound_name: &str,
         outbound_kind: crate::stats::OutboundKind,
         direct_mark: Option<honk_outbound::proxy::DirectMark>,
         connect_timeout: Duration,
         dial_deadline: tokio::time::Instant,
-        runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+        runtime_generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
         group_manager: &honk_outbound::group::GroupManager,
         ipver: IpVersion,
         route_revision: RouteHealthRevision,
-        feedback: &HashMap<DialKey, honk_outbound::group::ScoreRoute>,
         cold_urltest: bool,
-        selection_chains: &HashMap<DialKey, Vec<String>>,
         native: &ConnectionObservation,
     ) -> anyhow::Result<Option<TcpDialWinner>> {
         anyhow::ensure!(
@@ -63,213 +66,188 @@ impl ControlPlaneHandle {
             native.tcp_deadline();
             return Ok(None);
         }
-        let ctx = self.clone();
-        let outbound = outbound_name.to_string();
-
-        let mut set = futures::stream::FuturesUnordered::new();
-        let started_reporters = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        for (idx, candidate) in candidates.iter().enumerate() {
-            let ctx = ctx.clone();
-            let candidate = (*candidate).clone();
-            let target_domain = target_domain.clone();
-            let generation = Arc::clone(&runtime_generation);
-            let key = candidate.key();
-            let feedback = feedback.get(&key).cloned();
-            let started_reporters = Arc::clone(&started_reporters);
-            let chain = selection_chains
-                .get(&key)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            if candidates.len() == 1 {
-                native.selected(chain, &candidate);
-            }
-            set.push(
-                std::panic::AssertUnwindSafe(async move {
-                    if cold_urltest {
-                        // Unreleased parent-owned futures hold no dial permit.
-                        wait_for_cold_urltest_release(idx).await;
-                    }
-                    let mut native_attempt =
-                        native.attempt(chain, &candidate, target_domain.as_deref());
-                    let native_observer = native_attempt
-                        .as_ref()
-                        .and_then(|attempt| attempt.observer());
-                    let business = match feedback
-                        .as_ref()
-                        .map(crate::observe::meter::CoreFlowMeter::admit)
-                        .transpose()
-                    {
-                        Ok(business) => business,
-                        Err(error) => {
-                            let error: anyhow::Error = error.into();
-                            if let Some(attempt) = &mut native_attempt {
-                                attempt.tcp_finished(Some(&error), &candidate.node);
-                            }
-                            let native = (None, None);
-                            return (
-                                Err(error),
-                                idx,
-                                Duration::ZERO,
-                                candidate,
-                                None,
-                                native,
-                                None,
-                            );
-                        }
-                    };
-                    let stamp = candidate
-                        .uses_route_evidence()
-                        .then(|| route_revision.admit());
-                    let score =
-                        business.map(|m| Arc::new(parking_lot::Mutex::new((Some(m), None))));
-                    let on_start = {
-                        let score = score.clone();
-                        let routed = candidate.uses_route_evidence();
-                        move || {
-                            let Some(score) = &score else { return };
-                            let mut score = score.lock();
-                            let started = score.0.take();
-                            if let Some(reporter) = &started {
-                                started_reporters.lock().push((reporter.clone(), routed));
-                            }
-                            score.1 = started;
-                        }
-                    };
-                    let scope = generation.dial_scope(on_start);
-                    let start = std::time::Instant::now();
-                    let per_dial_timeout = connect_timeout * 3;
-                    let result = {
-                        let dial = Self::dial_target(
-                            &ctx.proxy_registry,
-                            &ctx.connection_pool,
-                            &generation,
-                            &candidate,
-                            (target, target_domain.as_deref()),
-                            connect_timeout,
-                            direct_mark,
-                            &scope,
-                        );
-                        let dial = match &native_observer {
-                            Some(observer) => futures::future::Either::Left(observer.scope(dial)),
-                            None => futures::future::Either::Right(dial),
-                        };
-                        let mut dial = std::pin::pin!(dial);
-                        // Poll the dial before the timer, and keep its pending
-                        // acquisitions alive until the timeout is classified.
-                        tokio::time::timeout(per_dial_timeout, dial.as_mut())
-                            .await
-                            .unwrap_or_else(|_| {
-                                if scope.is_waiting_for_admission() {
-                                    return Err(
-                                        honk_outbound::proxy::PacketRejection::Capacity.into()
-                                    );
-                                }
-                                Err(anyhow::Error::new(std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    format!("dial timed out after {per_dial_timeout:?}"),
-                                )))
-                            })
-                    };
-                    let elapsed = start.elapsed();
-                    let mut score = score.as_ref().map(|s| s.lock());
-                    let reporter = score.as_ref().and_then(|s| s.1.clone());
-                    match &result {
-                        Ok((_, fresh)) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_succeeded();
-                                if *fresh && stamp.is_none() {
-                                    reporter.fresh_dial(elapsed);
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            let outcome = || {
-                                candidate.score_failure(
-                                    score_runtime_outcome(&generation, error),
-                                    error.as_ref(),
-                                )
-                            };
-                            if let Some(business) = score.as_mut().and_then(|s| s.0.take()) {
-                                business.finish(outcome());
-                            } else if let Some(reporter) = &reporter {
-                                reporter.finish(outcome());
-                            }
-                        }
-                    }
-                    if let Some(attempt) = &mut native_attempt {
-                        attempt.tcp_finished(result.as_ref().err(), &candidate.node);
-                    }
-                    let native = (
-                        native_attempt.as_ref().map(|attempt| attempt.id()),
-                        native_observer,
-                    );
-                    (result, idx, elapsed, candidate, reporter, native, stamp)
-                })
-                .catch_unwind(),
-            );
+        if let [row] = candidates {
+            native.selected(&row.selection_chain, &row.target);
         }
-
+        let started_reporters = candidates
+            .iter()
+            .any(|row| row.feedback.is_some())
+            .then(|| Arc::new(parking_lot::Mutex::new(Vec::new())));
+        let start = |idx: usize| {
+            let row = &candidates[idx];
+            let candidate = &row.target;
+            let started_reporters = &started_reporters;
+            Ok(async move {
+                let mut native_attempt =
+                    native.attempt(&row.selection_chain, candidate, target_domain);
+                let native_observer = native_attempt
+                    .as_ref()
+                    .and_then(|attempt| attempt.observer());
+                let business = match row
+                    .feedback
+                    .as_ref()
+                    .map(crate::observe::meter::CoreFlowMeter::admit)
+                    .transpose()
+                {
+                    Ok(business) => business,
+                    Err(error) => {
+                        let error: anyhow::Error = error.into();
+                        if let Some(attempt) = &mut native_attempt {
+                            attempt.tcp_finished(Some(&error), &candidate.node);
+                        }
+                        return (Err(error), Duration::ZERO, None, (None, None), None);
+                    }
+                };
+                let stamp = candidate
+                    .uses_route_evidence()
+                    .then(|| route_revision.admit());
+                let started =
+                    started_reporters
+                        .as_ref()
+                        .zip(business.as_ref())
+                        .map(|(list, meter)| {
+                            (
+                                Arc::clone(list),
+                                meter.clone(),
+                                candidate.uses_route_evidence(),
+                            )
+                        });
+                let scope = runtime_generation.dial_scope(move || {
+                    if let Some((list, meter, routed)) = started {
+                        list.lock().push((meter, routed));
+                    }
+                });
+                let start = std::time::Instant::now();
+                let per_dial_timeout = connect_timeout * 3;
+                let result = {
+                    let dial = Self::dial_target(
+                        &self.proxy_registry,
+                        &self.connection_pool,
+                        runtime_generation,
+                        candidate,
+                        (target, target_domain),
+                        connect_timeout,
+                        direct_mark,
+                        &scope,
+                    );
+                    let dial = match &native_observer {
+                        Some(observer) => futures::future::Either::Left(observer.scope(dial)),
+                        None => futures::future::Either::Right(dial),
+                    };
+                    let mut dial = std::pin::pin!(dial);
+                    // Poll the dial before the timer, and keep its pending
+                    // acquisitions alive until the timeout is classified.
+                    tokio::time::timeout(per_dial_timeout, dial.as_mut())
+                        .await
+                        .unwrap_or_else(|_| {
+                            if scope.is_waiting_for_admission() {
+                                return Err(honk_outbound::proxy::PacketRejection::Capacity.into());
+                            }
+                            Err(anyhow::Error::new(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("dial timed out after {per_dial_timeout:?}"),
+                            )))
+                        })
+                };
+                let elapsed = start.elapsed();
+                let reporter = business;
+                match &result {
+                    Ok((_, fresh)) => {
+                        if let Some(reporter) = &reporter {
+                            reporter.setup_succeeded();
+                            if *fresh && stamp.is_none() {
+                                reporter.fresh_dial(elapsed);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let outcome = || {
+                            candidate.score_failure(
+                                score_runtime_outcome(runtime_generation, error),
+                                error.as_ref(),
+                            )
+                        };
+                        if let Some(reporter) = &reporter {
+                            reporter.finish(outcome());
+                        }
+                    }
+                }
+                if let Some(attempt) = &mut native_attempt {
+                    attempt.tcp_finished(result.as_ref().err(), &candidate.node);
+                }
+                let native = (
+                    native_attempt.as_ref().map(|attempt| attempt.id()),
+                    native_observer,
+                );
+                (result, elapsed, reporter, native, stamp)
+            })
+        };
         let mut last_err: Option<(String, String)> = None;
         let mut first_err: Option<(String, String)> = None;
-        let mut rejection = None;
         let mut timeout_count: usize = 0;
-        let mut winner = None;
-        let mut remaining = set.len();
-
-        loop {
-            if remaining == 0 {
-                break;
-            }
-            remaining -= 1;
-            match tokio::time::timeout_at(dial_deadline, set.next()).await {
-                Ok(Some(task_result)) => match task_result {
-                    Ok((Ok((stream, fresh)), idx, elapsed, target, reporter, native, stamp)) => {
+        let (winner, _) = race_staggered(
+            candidates.len(),
+            dial_deadline,
+            |i| score::tcp_release(i, cold_urltest),
+            |_| true,
+            start,
+            |idx, (result, elapsed, reporter, native, stamp), draining| {
+                let target = &candidates[idx].target;
+                if draining {
+                    return match result {
+                        Err(e)
+                            if honk_outbound::proxy::is_packet_rejection(&e)
+                                || runtime_generation.is_shutdown() =>
+                        {
+                            Err(e)
+                        }
+                        _ => Ok(None),
+                    };
+                }
+                match result {
+                    Ok((stream, fresh)) => {
                         if stamp.is_none()
                             && fresh
-                            && ctx.alive_set.report_dial_latency(
+                            && self.alive_set.report_dial_latency(
                                 target.node.id,
                                 ProbeDomain::Tcp,
                                 ipver,
                                 elapsed,
                             )
                         {
-                            ctx.alive_set.notify_check_tcp(target.node.id);
+                            self.alive_set.notify_check_tcp(target.node.id);
                         }
-                        winner = Some((
+                        Ok(Some((
                             stream,
-                            idx,
-                            target,
                             reporter,
                             native,
                             stamp,
                             fresh.then_some(elapsed),
-                        ));
-                        break;
+                        )))
                     }
-                    Ok((Err(e), _idx, _elapsed, target, _reporter, _native, stamp)) => {
+                    Err(e) => {
                         let node = &target.node;
                         debug!("Parallel dial to {} failed: {}", node.name, e);
                         if node.protocol() != honk_config::types::NodeProtocol::Block {
-                            ctx.stats.record_error(&outbound, outbound_kind);
+                            self.stats.record_error(outbound_name, outbound_kind);
                         }
                         if honk_outbound::proxy::is_packet_rejection(&e)
                             || runtime_generation.is_shutdown()
                         {
-                            rejection = Some(e);
-                            break;
+                            return Err(e);
                         }
                         if let Some(stamp) = stamp {
                             group_manager.report_route_failure(
                                 outbound_name,
-                                &target,
+                                target,
                                 ipver,
                                 stamp,
                                 e.as_ref(),
                             );
                         } else if let Some(owner) = target.failure_owner(&e) {
                             report_dial_failure_origin_if_current(
-                                &runtime_generation,
-                                &ctx.alive_set,
+                                runtime_generation,
+                                &self.alive_set,
                                 owner,
                                 ProbeDomain::Tcp,
                                 ipver,
@@ -283,158 +261,56 @@ impl ControlPlaneHandle {
                         if first_err.is_none() {
                             first_err = Some((msg.clone(), node.name.clone()));
                         }
-                        if remaining == 0 {
-                            last_err = Some((msg, node.name.clone()));
-                        }
+                        last_err = Some((msg, node.name.clone()));
+                        Ok(None)
                     }
-                    Err(_join_err) => {}
-                },
-                Ok(None) => break,
-                Err(_elapsed) => {
+                }
+            },
+            |expired| {
+                if expired {
                     native.tcp_deadline();
-                    if runtime_generation.is_shutdown() {
-                        for (reporter, _) in started_reporters.lock().iter() {
-                            reporter.finish(crate::group::ScoreOutcome::Shutdown);
+                    if let Some(started) = &started_reporters {
+                        if runtime_generation.is_shutdown() {
+                            for (reporter, _) in started.lock().iter() {
+                                reporter.finish(crate::group::ScoreOutcome::Shutdown);
+                            }
+                        } else {
+                            timeout_started_score_reporters(started);
                         }
-                    } else {
-                        timeout_started_score_reporters(&started_reporters);
                     }
                     debug!(
-                        "Overall dial deadline reached for outbound '{}' ({} candidates, {} remaining)",
-                        outbound_name,
-                        candidates.len(),
-                        remaining
+                        outbound = outbound_name,
+                        candidates = candidates.len(),
+                        "Overall dial deadline reached"
                     );
-                    break;
                 }
-            }
-        }
+            },
+        )
+        .await;
 
-        while let Some(Some(result)) = set.next().now_or_never() {
-            if let Ok((Err(error), ..)) = result
-                && (honk_outbound::proxy::is_packet_rejection(&error)
-                    || runtime_generation.is_shutdown())
-            {
-                rejection.get_or_insert(error);
-            }
-        }
-        set.clear();
-        if let Some(error) = rejection {
-            return Err(error);
-        }
-
-        // so the pool stays warm after a parallel-dial race. Limit to 2 deposits
-        // per race to avoid thundering herd on the proxy servers.
-        // Ready-capable handlers get a fully-dialed stream (handshake
-        // included, paid off the critical path); others get a bare TCP.
-        if outbound_name != "direct"
-            && outbound_name != "block"
-            && let Some((_, winning_idx, ..)) = &winner
-        {
-            let mut deposit_count = 0u32;
-            for (idx, candidate) in candidates.iter().enumerate() {
-                // A route has no pool of its own; its leaf's would skip
-                // the exits.
-                if idx == *winning_idx || candidate.route.is_some() {
-                    continue;
+        Ok(match winner? {
+            Some((index, (stream, reporter, native, stamp, latency))) => {
+                for (_, row) in candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, row)| *i != index && replenishes_pool(outbound_name, &row.target))
+                    .take(2)
+                {
+                    TcpPoolRefill {
+                        pool: self.connection_pool.clone(),
+                        registry: self.proxy_registry.clone(),
+                        generation: runtime_generation.clone(),
+                        target: (target, target_domain.map(str::to_owned)),
+                        connect_timeout,
+                    }
+                    .deposit(row.target.node.clone(), PoolDemand::RaceLoser);
                 }
-                if deposit_count >= 2 {
-                    break;
-                }
-                let node = candidate.node.clone();
-                let node_addr = format!("{}:{}", node.host(), node.port);
-                let pool = ctx.connection_pool.clone();
-                let registry = ctx.proxy_registry.clone();
-                let target_domain = target_domain.clone();
-                let generation = Arc::clone(&runtime_generation);
-
-                deposit_count += 1;
-                let epoch = honk_outbound::util::current_network_epoch();
-                let _ = runtime_generation.spawn_background(async move {
-                    let (ready_capable, bare_capable) = registry
-                        .find(node.protocol())
-                        .map(|entry| {
-                            (
-                                (entry.descriptor.pool_ready_streams)(&node),
-                                (entry.descriptor.pool_bare_tcp)(&node),
-                            )
-                        })
-                        .unwrap_or((false, false));
-                    if ready_capable {
-                        let key = ConnectionPool::ready_key(
-                            generation.generation(),
-                            node.id,
-                            target,
-                            target_domain.as_deref(),
-                        );
-                        // Only hot targets earn a speculative ready
-                        // dial; a one-off flow gets none.
-                        let Some(_warm_guard) = pool.try_begin_warm(&key) else {
-                            return;
-                        };
-                        match registry
-                            .dial_runtime(
-                                Arc::clone(&generation),
-                                node.id,
-                                target,
-                                target_domain.as_deref(),
-                                connect_timeout,
-                            )
-                            .await
-                        {
-                            Ok(stream) => {
-                                if generation.is_shutdown() {
-                                    return;
-                                }
-                                pool.deposit_ready(epoch, &key, stream).await;
-                            }
-                            Err(e) => {
-                                debug!(
-                                    "Post-race pool deposit: ready dial to {} via {} failed: {}",
-                                    target, node_addr, e
-                                );
-                            }
-                        }
-                        return;
-                    }
-                    if !bare_capable {
-                        // Multiplexed protocols pool whole sessions
-                        // instead; a bare TCP is useless to them.
-                        return;
-                    }
-                    match generation
-                        .scope_dials(honk_outbound::util::connect_outbound(
-                            &node_addr,
-                            connect_timeout,
-                        ))
-                        .await
-                    {
-                        Ok(stream) => {
-                            if generation.is_shutdown() {
-                                return;
-                            }
-                            if !pool.deposit_tcp(epoch, &node_addr, stream).await {
-                                debug!("Post-race pool deposit: stream to {} is dead", node_addr);
-                            }
-                        }
-                        Err(e) => {
-                            debug!(
-                                "Post-race pool deposit: connect to {} failed: {}",
-                                node_addr, e
-                            );
-                        }
-                    }
-                });
-            }
-        }
-
-        Ok(match winner {
-            Some((stream, _, target, reporter, _native, stamp, latency)) => {
+                let target = &candidates[index].target;
                 let route_traffic = stamp.map(|stamp| {
                     let confirmed = latency.is_some()
-                        && ctx
+                        && self
                             .proxy_registry
-                            .confirms_target_on_open(&runtime_generation, target.dial_ref());
+                            .confirms_target_on_open(runtime_generation, target.dial_ref());
                     if confirmed && !runtime_generation.is_shutdown() {
                         group_manager.report_route_response(
                             outbound_name,
@@ -453,11 +329,11 @@ impl ControlPlaneHandle {
                 });
                 Some(TcpDialWinner {
                     stream,
-                    target,
+                    index,
                     reporter,
                     route_traffic,
-                    attempt_id: _native.0,
-                    observer: _native.1,
+                    attempt_id: native.0,
+                    observer: native.1,
                 })
             }
             None => {
@@ -489,7 +365,11 @@ impl ControlPlaneHandle {
 }
 
 impl TcpPoolRefill {
-    pub(super) fn replenish_tcp_pool(self, node: impl std::borrow::Borrow<Node> + Send + 'static) {
+    pub(super) fn deposit(
+        self,
+        node: impl std::borrow::Borrow<Node> + Send + 'static,
+        demand: PoolDemand,
+    ) {
         let Self {
             pool,
             registry,
@@ -501,27 +381,25 @@ impl TcpPoolRefill {
         let epoch = honk_outbound::util::current_network_epoch();
         let _ = runtime_generation.spawn_background(async move {
             let node = node.borrow();
-            let (ready_capable, bare_capable) = registry
-                .find(node.protocol())
-                .map(|entry| {
-                    (
-                        (entry.descriptor.pool_ready_streams)(node),
-                        (entry.descriptor.pool_bare_tcp)(node),
-                    )
-                })
-                .unwrap_or((false, false));
-            if ready_capable {
+            let Some(entry) = registry.find(node.protocol()) else {
+                return;
+            };
+            if (entry.descriptor.pool_ready_streams)(node) {
                 let key = ConnectionPool::ready_key(
                     generation.generation(),
                     node.id,
                     original_dst,
                     target_domain.as_deref(),
                 );
-                // Only hot targets earn a speculative ready
-                // dial; a one-off flow gets none.
-                if !pool.note_target(&key) {
-                    return;
-                }
+                // Speculation claims a dial until deposit; only a completed relay adds heat.
+                let _warm = match demand {
+                    PoolDemand::RaceLoser => match pool.try_begin_warm(&key) {
+                        Some(guard) => Some(guard),
+                        None => return,
+                    },
+                    PoolDemand::RelaySuccess if pool.note_target(&key) => None,
+                    PoolDemand::RelaySuccess => return,
+                };
                 match registry
                     .dial_runtime(
                         Arc::clone(&generation),
@@ -550,7 +428,7 @@ impl TcpPoolRefill {
                 }
                 return;
             }
-            if !bare_capable {
+            if !(entry.descriptor.pool_bare_tcp)(node) {
                 // Multiplexed protocols pool whole sessions
                 // instead; a bare TCP is useless to them.
                 return;

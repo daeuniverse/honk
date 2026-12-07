@@ -1121,11 +1121,11 @@ fn a_chain_group_sends_udp_to_the_final_only_when_the_exit_cannot_carry_it() {
         (false, honk_config::types::NodeProtocol::Direct),
     ] {
         let plan = chain_group_udp_plan(&chain_group_config(exit_carries_udp, Some("direct")));
-        let [target] = plan.targets.as_slice() else {
+        let [row] = plan.candidates.as_slice() else {
             panic!("expected one candidate when exit carries UDP: {exit_carries_udp}");
         };
-        assert_eq!(target.node.protocol(), protocol);
-        assert!(target.route().is_none());
+        assert_eq!(row.target.node.protocol(), protocol);
+        assert!(row.target.route().is_none());
         let config = chain_group_config(exit_carries_udp, None);
         let alive = Arc::new(crate::outbound::AliveDialerSet::new());
         let manager =
@@ -1169,15 +1169,15 @@ async fn explicit_udp_chain_uses_current_authority_without_a_group() {
             &context,
             OutboundConstraint::Any,
         );
-        let [target] = plan.targets.as_slice() else {
+        let [row] = plan.candidates.as_slice() else {
             panic!("the explicitly named configured chain must be selectable");
         };
-        assert_eq!(target.key(), honk_outbound::group::DialKey::Node(chain));
+        assert_eq!(row.target.key(), honk_outbound::group::DialKey::Node(chain));
         manager
             .capture_udp_route(
-                target,
-                &plan.selection_chains[0],
-                &plan.final_owners[0],
+                &row.target,
+                &row.selection_chain,
+                &row.final_owners,
                 plan.route_revision,
                 ProbeDomain::DataUdp,
                 plan.health_family,
@@ -1347,20 +1347,17 @@ fn parsed_nested_score_udp_plan_uses_healthy_final_chain() {
         &context,
         crate::control::reload::OutboundConstraint::Any,
     );
-    assert_eq!(
-        plan.targets
-            .iter()
-            .map(|target| target.node.id)
-            .collect::<Vec<_>>(),
-        [backup]
-    );
+    let [row] = plan.candidates.as_slice() else {
+        panic!("expected one backup")
+    };
+    assert_eq!(row.target.node.id, backup);
     assert_eq!(
         plan.mode,
         honk_outbound::group::SelectionPlanMode::Authoritative
     );
     assert_eq!(
-        plan.selection_chains,
-        [vec!["root", "automatic", "backup-chain", "backup"]]
+        row.selection_chain,
+        ["root", "automatic", "backup-chain", "backup"]
     );
 }
 
@@ -5547,11 +5544,12 @@ async fn marked_udp_dns_reserves_only_the_committed_group_name() -> anyhow::Resu
         IpVersion::V4,
     );
     let candidates = || {
-        resolve_group_outbound_plan_for_target(&cp.group_manager.read(), "north", &context).targets
+        resolve_group_outbound_plan_for_target(&cp.group_manager.read(), "north", &context)
+            .candidates
     };
     assert!(matches!(
         candidates().as_slice(),
-        [target] if target.node.protocol() == NodeProtocol::Block
+        [row] if row.target.node.protocol() == NodeProtocol::Block
     ));
 
     config.groups.retain(|group| group.name != "north");
@@ -5639,7 +5637,7 @@ fn udp_capability_has_one_answer_per_target() {
             )
         };
         let plan = resolve(&udp);
-        assert_eq!(!plan.targets.is_empty(), expected, "{name}: selection");
+        assert_eq!(!plan.candidates.is_empty(), expected, "{name}: selection");
         let outbound = OutboundIndex::UserBase as u8 + index as u8;
         assert!(
             snapshot.contains(&(outbound, ProbeDomain::DataUdp as u32, 0, expected)),
@@ -5647,19 +5645,20 @@ fn udp_capability_has_one_answer_per_target() {
         );
 
         let tcp = resolve(&tcp);
-        if let Some(target) = plan.targets.first() {
+        if let Some(row) = plan.candidates.first() {
             assert_eq!(plan.health_family, IpVersion::V4, "{name}: selected family");
             assert_eq!(
-                Some(target.key()),
-                tcp.targets.first().map(|target| target.key()),
+                Some(row.target.key()),
+                tcp.candidates.first().map(|row| row.target.key()),
                 "{name}: captured target"
             );
         }
-        let bindable = tcp.targets.first().is_some_and(|target| {
+        let tcp_target = tcp.candidates.first().map(|row| &row.target);
+        let bindable = tcp_target.is_some_and(|target| {
             manager.target_selectable(target, ProbeDomain::DataUdp, IpVersion::V4)
         });
         assert_eq!(bindable, expected, "{name}: pre-bind validation");
-        let (runtime, probe) = match tcp.targets.first() {
+        let (runtime, probe) = match tcp_target {
             Some(target) => match target.route() {
                 Some(route) => (registry.route_runtime(route).unwrap().udp_capable(), None),
                 None => (

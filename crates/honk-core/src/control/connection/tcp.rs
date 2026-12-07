@@ -4,14 +4,14 @@ use super::routing::{PacketRoutingSnapshot, build_connection_info, connection_ch
 use crate::control::dns_control::PacketDnsScopeRetired;
 use crate::control::netstack::{AuxiliaryWork, FlowIo};
 use crate::control::packet_endpoint::run_until_auxiliary_pause;
+use crate::control::reload::{ResolvedCandidate, ResolvedScorePlan};
 use crate::control::*;
 use crate::group::{OwnedTarget, SelectionNetwork, SelectionPlanMode};
 
 use futures::{
-    FutureExt, StreamExt,
+    FutureExt,
     future::{AbortRegistration, Abortable},
 };
-use std::collections::HashMap;
 
 use crate::connection_tracker::{
     CloseAction, CloseCompletion, CloseSignal, ConnectionOwner, captured_groups,
@@ -31,8 +31,8 @@ use direct_relay::{DirectRelay, RelayPublication};
 use input::{TcpFlow, TcpInput};
 
 use score::{
-    tcp_relay_score_outcome, tcp_score_context, timeout_started_score_reporters,
-    unpack_tcp_score_plan, wait_for_cold_urltest_release,
+    retain_tcp_candidates, tcp_relay_score_outcome, tcp_score_context,
+    timeout_started_score_reporters,
 };
 use terminal::TcpTerminal;
 use terminal::{wait_for_close, write_sniff_prefix};
@@ -708,15 +708,7 @@ impl ControlPlaneHandle {
                     observation.pin_selection(*generation, catalog, &generation_config);
                 }
                 let selection_observer = observation.selection_observer();
-                let (
-                    mut candidates,
-                    selection_mode,
-                    mut score_feedback,
-                    mut selection_chains,
-                    final_owners,
-                    health_ipver,
-                    route_revision,
-                ) = {
+                let mut plan = {
                     let context = tcp_score_context(original_dst, domain.as_deref(), ipver);
                     let select = || {
                         crate::control::reload::resolve_outbound_plan_for_target(
@@ -727,26 +719,17 @@ impl ControlPlaneHandle {
                             mode_constraint,
                         )
                     };
-                    let plan = observation.observe_tcp_plan(selection_observer.as_ref(), select);
-                    unpack_tcp_score_plan(plan)
+                    observation.observe_tcp_plan(selection_observer.as_ref(), select)
                 };
-                // Only an unmeasured URLTest group is allowed to speculate. Its
-                // candidate set is bounded before spawning so a large group cannot
-                // turn one client flow into an unbounded dial storm.
-                if selection_mode == SelectionPlanMode::ColdUrlTest {
-                    candidates.truncate(3);
-                } else {
-                    candidates.truncate(1);
-                }
-                score_feedback
-                    .retain(|key, _| candidates.iter().any(|target| target.key() == *key));
+                let cold_urltest = plan.mode == SelectionPlanMode::ColdUrlTest;
+                retain_tcp_candidates(&mut plan.candidates, if cold_urltest { 3 } else { 1 }, None);
 
-                if candidates.is_empty() {
+                if plan.candidates.is_empty() {
                     observation.tcp_dial_mode(
                         dial_mode,
                         &sniff_result,
                         domain_verification,
-                        &candidates,
+                        &plan.candidates,
                         None,
                     );
                     debug!(
@@ -777,12 +760,10 @@ impl ControlPlaneHandle {
                     dial_mode,
                     &sniff_result,
                     domain_verification,
-                    &candidates,
+                    &plan.candidates,
                     target_domain.as_deref(),
                 );
 
-                let cold_urltest = selection_mode == SelectionPlanMode::ColdUrlTest;
-                let candidate_refs: Vec<&OwnedTarget> = candidates.iter().collect();
                 if let Some(flow) = observation.flow() {
                     flow.transition(
                         crate::observe::vocab::ConnectionState::Dialing,
@@ -792,65 +773,63 @@ impl ControlPlaneHandle {
                     );
                 }
                 let dial_deadline = tokio::time::Instant::now() + overall_dial_timeout;
-                let raced = self
-                    .race_candidates(
-                        &candidate_refs,
+                let health_ipver = plan.health_family;
+                let race = async |plan: &ResolvedScorePlan,
+                                  deadline,
+                                  cold,
+                                  observation: &ConnectionObservation| {
+                    self.race_candidates(
+                        &plan.candidates,
                         original_dst,
-                        target_domain.clone(),
+                        target_domain.as_deref(),
                         &outbound_name,
                         outbound_kind,
                         route.mark.and_then(honk_outbound::proxy::DirectMark::new),
                         connect_timeout,
-                        dial_deadline,
-                        Arc::clone(&runtime_generation),
+                        deadline,
+                        &runtime_generation,
                         &generation_group_manager,
-                        health_ipver,
-                        route_revision,
-                        &score_feedback,
-                        cold_urltest,
-                        &selection_chains,
-                        &observation,
+                        plan.health_family,
+                        plan.route_revision,
+                        cold,
+                        observation,
                     )
-                    .await;
-                let original = if matches!(&raced, Ok(None))
-                    && selection_mode == SelectionPlanMode::Authoritative
-                    && candidates.len() == 1
-                    && !runtime_generation.is_shutdown()
-                {
-                    // A deadline can expire before the primary begins any work.
-                    score_feedback
-                        .get(&candidates[0].key())
-                        .and_then(|attempt| attempt.origin().ok())
-                } else {
-                    None
+                    .await
                 };
-                drop(score_feedback);
-                let winner = match raced {
-                    Ok(Some(pair)) => pair,
+                let raced = race(&plan, dial_deadline, cold_urltest, &observation).await;
+                let (winner, row) = match raced {
+                    Ok(Some(winner)) => {
+                        let row = plan.candidates.swap_remove(winner.index);
+                        (winner, row)
+                    }
                     Err(error) => {
                         drop(outbound_guard);
                         return Err(error);
                     }
                     Ok(None) => {
                         let mut retried = None;
-                        if selection_mode == SelectionPlanMode::Authoritative
-                            && candidates.len() == 1
+                        if !cold_urltest
+                            && let [failed] = plan.candidates.as_slice()
                             && matches!(
                                 mode_constraint,
                                 crate::control::reload::OutboundConstraint::Any
                             )
                             && !runtime_generation.is_shutdown()
                         {
+                            let original = failed
+                                .feedback
+                                .as_ref()
+                                .and_then(|route| route.origin().ok());
                             if original.as_ref().is_some_and(|route| !route.is_current()) {
                                 return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
                             }
                             // A Score retry excludes the failed route's leaf.
-                            let failed_node = candidates[0].node.id;
-                            let failed_key = candidates[0].key();
+                            let failed_node = failed.target.node.id;
+                            let failed_key = failed.target.key();
                             let context = tcp_score_context(
                                 original_dst,
                                 target_domain.as_deref(),
-                                health_ipver,
+                                plan.health_family,
                             );
                             let select = || {
                                 crate::control::reload::resolve_urltest_retry_plan_for_target(
@@ -862,7 +841,7 @@ impl ControlPlaneHandle {
                             };
                             let mut plan =
                                 observation.observe_tcp_plan(selection_observer.as_ref(), select);
-                            let urltest_retry = !plan.targets.is_empty();
+                            let urltest_retry = !plan.candidates.is_empty();
                             // URLTest retains its existing fresh retry-round budget.
                             let mut retry_deadline =
                                 tokio::time::Instant::now() + overall_dial_timeout;
@@ -876,10 +855,7 @@ impl ControlPlaneHandle {
                                         &outbound_name,
                                         &context,
                                         failed_node,
-                                        final_owners
-                                            .get(&failed_key)
-                                            .map(Vec::as_slice)
-                                            .unwrap_or_default(),
+                                        &failed.final_owners,
                                         original,
                                     )
                                 };
@@ -887,56 +863,25 @@ impl ControlPlaneHandle {
                                     .observe_tcp_plan(selection_observer.as_ref(), select);
                                 retry_deadline = dial_deadline;
                             }
-                            let (
-                                retry_nodes,
-                                _,
-                                mut retry_feedback,
-                                retry_chains,
-                                _,
-                                retry_health_ipver,
-                                retry_route_revision,
-                            ) = unpack_tcp_score_plan(plan);
-                            let mut retry_nodes = retry_nodes;
-                            retry_nodes.retain(|target| target.key() != failed_key);
-                            if !retry_nodes.is_empty() {
-                                let nodes: Vec<_> = retry_nodes.iter().take(3).collect();
-                                retry_feedback.retain(|key, _| {
-                                    nodes.iter().any(|target| target.key() == *key)
-                                });
-                                retried = match self
-                                    .race_candidates(
-                                        &nodes,
-                                        original_dst,
-                                        target_domain.clone(),
-                                        &outbound_name,
-                                        outbound_kind,
-                                        route.mark.and_then(honk_outbound::proxy::DirectMark::new),
-                                        connect_timeout,
-                                        retry_deadline,
-                                        Arc::clone(&runtime_generation),
-                                        &generation_group_manager,
-                                        retry_health_ipver,
-                                        retry_route_revision,
-                                        &retry_feedback,
-                                        false,
-                                        &retry_chains,
-                                        &observation,
-                                    )
-                                    .await
-                                {
-                                    Ok(retry) => retry,
-                                    Err(error) => {
-                                        drop(outbound_guard);
-                                        return Err(error);
-                                    }
-                                };
+                            retain_tcp_candidates(&mut plan.candidates, 3, Some(failed_key));
+                            if !plan.candidates.is_empty() {
+                                retried =
+                                    match race(&plan, retry_deadline, false, &observation).await {
+                                        Ok(retry) => retry.map(|winner| {
+                                            let row = plan.candidates.swap_remove(winner.index);
+                                            (winner, row)
+                                        }),
+                                        Err(error) => {
+                                            drop(outbound_guard);
+                                            return Err(error);
+                                        }
+                                    };
                                 if retried.is_none()
-                                    && only_block_nodes(nodes.iter().map(|target| &target.node))
+                                    && only_block_nodes(
+                                        plan.candidates.iter().map(|row| &row.target.node),
+                                    )
                                 {
                                     terminal = Some(TcpTerminal::PolicyBlock);
-                                }
-                                if retried.is_some() {
-                                    selection_chains = retry_chains;
                                 }
                             }
                         }
@@ -948,7 +893,7 @@ impl ControlPlaneHandle {
                                     terminal = Some(
                                         if mode_builtin == Some(OutboundIndex::Block)
                                             || only_block_nodes(
-                                                candidates.iter().map(|target| &target.node),
+                                                plan.candidates.iter().map(|row| &row.target.node),
                                             )
                                         {
                                             TcpTerminal::PolicyBlock
@@ -965,7 +910,11 @@ impl ControlPlaneHandle {
                 let proxy_stream = winner.stream;
                 #[cfg(packet_datapath)]
                 let mut proxy_stream = proxy_stream;
-                let target = winner.target;
+                let ResolvedCandidate {
+                    target,
+                    selection_chain,
+                    ..
+                } = row;
                 let node = &target.node;
                 let score_reporter = winner.reporter;
                 let route_traffic = winner.route_traffic;
@@ -980,13 +929,7 @@ impl ControlPlaneHandle {
                     {
                         flow.select_attempt(&attempt_id.to_string());
                     }
-                    observation.tcp_connected(
-                        selection_chains
-                            .get(&target.key())
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
-                        &target,
-                    );
+                    observation.tcp_connected(&selection_chain, &target);
                     observation.release_selection();
                 }
 
@@ -997,10 +940,7 @@ impl ControlPlaneHandle {
                 let outbound = self.stats.outbound_tracker(&outbound_name, outbound_kind);
                 let tracker_id = if let Some(close) = &close_signal {
                     let groups = captured_groups(
-                        selection_chains
-                            .get(&target.key())
-                            .map(Vec::as_slice)
-                            .unwrap_or_default(),
+                        &selection_chain,
                         target.selected_member().1,
                         &generation_config,
                         close_catalog.as_ref().map(|catalog| &catalog.groups),
@@ -1025,7 +965,7 @@ impl ControlPlaneHandle {
                                 rule,
                                 rule_payload,
                                 chains: connection_chains(
-                                    selection_chains.remove(&target.key()).unwrap_or_default(),
+                                    selection_chain,
                                     node,
                                     target.hop_names(),
                                     target.collapse == crate::group::ExitCollapse::Direct,
@@ -1358,7 +1298,8 @@ impl ControlPlaneHandle {
                 );
 
                 if relay_succeeded && replenishes_pool(&outbound_name, &target) {
-                    pool_refill(target_domain, runtime_generation).replenish_tcp_pool(target.node);
+                    pool_refill(target_domain, runtime_generation)
+                        .deposit(target.node, dial::PoolDemand::RelaySuccess);
                 }
 
                 Ok(())

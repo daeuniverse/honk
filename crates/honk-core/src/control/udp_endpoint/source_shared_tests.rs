@@ -3,7 +3,8 @@
 
 use super::driver::UdpDriverHandle;
 use super::source::{PreparedSourceTransport, ReplyAdmissionHook, SourceScope};
-use super::source_quic_tests::{BoundReplies, TEST_TIMEOUT, no_reply, received};
+use super::source_quic_tests::{TEST_TIMEOUT, no_reply, received};
+use super::tests::{BoundReplies, reserve_lease, source_reporter, start_driver};
 use super::*;
 use async_trait::async_trait;
 use honk_config::node::{Node, OutboundConfig};
@@ -14,7 +15,6 @@ use honk_outbound::group::{
 };
 use honk_outbound::proxy::{MultiTargetTransport, PacketTransport, PreparedUdpTransport};
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
-use std::collections::HashMap;
 use std::sync::Weak;
 
 mod composed;
@@ -254,17 +254,7 @@ impl Fixture {
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
         let runtime = generation.get(&node.id).unwrap();
-        let mut bound = HashMap::new();
-        let mut targets = Vec::new();
-        for _ in 0..TARGETS {
-            let socket = std::net::UdpSocket::bind(bind).unwrap();
-            socket.set_nonblocking(true).unwrap();
-            bound.insert(
-                (ScopeId::HOST, socket.local_addr().unwrap()),
-                socket.try_clone().unwrap(),
-            );
-            targets.push(UdpSocket::from_std(socket).unwrap());
-        }
+        let (bound, targets) = BoundReplies::bind(bind, &[ScopeId::HOST], TARGETS);
         let score = GroupManager::new(
             &[honk_config::node::Group {
                 name: "score".into(),
@@ -280,7 +270,7 @@ impl Fixture {
             runtime,
             pool: Arc::new(UdpEndpointPool::build_pool(
                 capacity,
-                Arc::new(BoundReplies(bound)),
+                Arc::new(bound),
                 budget.map(|b| budget::PoolMemory::new(capacity, Arc::clone(b)).unwrap()),
             )),
             client: UdpSocket::bind(bind).await.unwrap(),
@@ -380,17 +370,14 @@ impl Fixture {
     }
 
     fn reserve(&self, client: SocketAddr, target: SocketAddr, payload: &[u8]) -> UdpInitLease {
-        let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let EndpointReservation::Initializing(lease) = self.pool.reserve_or_enqueue(
-            honk_datapath::ScopeId::HOST,
+        let lease = reserve_lease(
+            &self.pool,
+            &self.stats,
+            ScopeId::HOST,
             client,
             target,
             payload,
-            slow,
-            &self.stats,
-        ) else {
-            panic!("expected vacant endpoint");
-        };
+        );
         assert!(lease.bind_selected(self.node.id, None));
         lease
     }
@@ -418,24 +405,7 @@ impl Fixture {
         target: SocketAddr,
         original: SocketAddr,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
-        let reporter = crate::observe::meter::CoreFlowMeter::admit(
-            &(self
-                .score
-                .score_route_for_group(
-                    "score",
-                    self.node.id,
-                    ScoreSelectionContext {
-                        network: SelectionNetwork::Udp,
-                        probe_domain: ProbeDomain::DataUdp,
-                        target_family: Some(self.family),
-                        health_family: self.family,
-                        target: Some(original.into()),
-                    },
-                )
-                .unwrap()),
-        )
-        .unwrap();
-        reporter.setup_succeeded();
+        let reporter = source_reporter(&self.score, self.node.id, self.family, original);
         let reply = Arc::new(
             self.pool
                 .create_reply_socket(lease.scope(), original, None)
@@ -452,24 +422,20 @@ impl Fixture {
             self.family,
             Some(reporter),
         ));
-        let queue = lease.take_queue_receiver().unwrap();
-        let mut driver = self.pool.spawn_driver(
-            honk_datapath::ScopeId::HOST,
-            client,
-            original,
-            lease.generation(),
-            lease.decision_token(),
-            Arc::clone(&endpoint),
-            queue,
-            Arc::clone(endpoint.source_reply_socket()),
-            Arc::clone(&self.alive),
-            Arc::clone(&self.stats),
-            self.stats
-                .outbound_tracker(&self.node.name, crate::stats::OutboundKind::Node),
+        assert_eq!(
+            (lease.client_addr(), lease.original_dst()),
+            (client, original)
         );
-        driver.wait_ready().await.unwrap();
-        assert!(lease.commit_ready(Arc::clone(&endpoint)));
-        driver.start(lease.take_first().unwrap()).unwrap();
+        let driver = start_driver(
+            &self.pool,
+            &mut lease,
+            endpoint.clone(),
+            endpoint.source_reply_socket().clone(),
+            self.alive.clone(),
+            &self.stats,
+            &self.node.name,
+        )
+        .await;
         (endpoint, driver)
     }
 
@@ -492,6 +458,29 @@ impl Fixture {
         })
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    fn timed_source(&self) -> Arc<super::source::SourceOwner> {
+        let owner = self.pool.sources.iter().next().unwrap().value().clone();
+        owner.set_send_timeout_for_test(Duration::from_millis(20));
+        owner
+    }
+
+    fn prime_failure_threshold(&self) {
+        for _ in 0..49 {
+            self.alive.apply_signal(TrafficFailure(
+                self.node.id,
+                ProbeDomain::DataUdp,
+                self.family,
+            ));
+        }
+        assert!(self.node_alive());
+    }
+
+    fn node_alive(&self) -> bool {
+        self.alive
+            .store()
+            .is_alive_for(self.node.id, ProbeDomain::DataUdp, self.family)
     }
 
     async fn shutdown(self) {
@@ -1000,12 +989,7 @@ async fn shared_source_unadmitted_send_timeout_keeps_sibling_views() {
     let ea = f.flow(0, b"a").await;
     let eb = f.flow(1, b"b").await;
     let transport = f.transport();
-    f.pool
-        .sources
-        .iter()
-        .next()
-        .unwrap()
-        .set_send_timeout_for_test(Duration::from_millis(20));
+    f.timed_source();
 
     transport
         .stall_before_admission
@@ -1038,24 +1022,8 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
     let (client, a) = (f.client(), f.target(0));
     let ea = f.flow(0, b"a").await;
     let transport = f.transport();
-    let owner = f
-        .pool
-        .sources
-        .iter()
-        .next()
-        .map(|entry| Arc::clone(entry.value()))
-        .unwrap();
-    owner.set_send_timeout_for_test(Duration::from_millis(20));
-    let node_alive = |f: &Fixture| {
-        f.alive
-            .store()
-            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
-    };
-    for _ in 0..49 {
-        f.alive
-            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
-    }
-    assert!(node_alive(&f));
+    let owner = f.timed_source();
+    f.prime_failure_threshold();
 
     transport
         .stall_before_admission
@@ -1066,7 +1034,7 @@ async fn shared_source_uplink_stalled_past_the_limit_fails_the_node() {
     f.wait_until("source to retire", || f.pool.sources.is_empty())
         .await;
     assert!(
-        !node_alive(&f),
+        !f.node_alive(),
         "an uplink that admits nothing is evidence against the node"
     );
     drop((ea, transport));
@@ -1081,23 +1049,8 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
     let (client, a) = (f.client(), f.target(0));
     let ea = f.flow(0, b"a").await;
     let transport = f.transport();
-    let owner = f
-        .pool
-        .sources
-        .iter()
-        .next()
-        .map(|entry| Arc::clone(entry.value()))
-        .unwrap();
-    owner.set_send_timeout_for_test(Duration::from_millis(20));
-    let node_alive = |f: &Fixture| {
-        f.alive
-            .store()
-            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
-    };
-    for _ in 0..49 {
-        f.alive
-            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
-    }
+    let owner = f.timed_source();
+    f.prime_failure_threshold();
 
     owner.uplink_stall.backdate_for_test();
     f.enqueue(client, a, b"progress");
@@ -1111,7 +1064,7 @@ async fn shared_source_uplink_stall_restarts_after_progress() {
     })
     .await;
     assert!(!ea.dead.load(Ordering::Acquire) && !f.pool.sources.is_empty());
-    assert!(node_alive(&f));
+    assert!(f.node_alive());
     drop((ea, transport, owner));
     f.shutdown().await;
 }
@@ -1125,18 +1078,8 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
     let (client, a) = (f.client(), f.target(0));
     let ea = f.flow(0, b"a").await;
     let transport = f.transport();
-    let owner = f
-        .pool
-        .sources
-        .iter()
-        .next()
-        .map(|entry| Arc::clone(entry.value()))
-        .unwrap();
-    owner.set_send_timeout_for_test(Duration::from_millis(20));
-    for _ in 0..49 {
-        f.alive
-            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
-    }
+    let owner = f.timed_source();
+    f.prime_failure_threshold();
 
     // A run is already due; the admitted send lands in it before the next
     // deadline is charged.
@@ -1155,12 +1098,7 @@ async fn shared_source_admitted_progress_clears_the_stall_run() {
         !ea.dead.load(Ordering::Acquire) && !f.pool.sources.is_empty(),
         "the admitted send cleared the run, so this one is a fresh start"
     );
-    assert!(
-        f.alive
-            .store()
-            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family),
-        "a fresh run does not charge the node"
-    );
+    assert!(f.node_alive(), "a fresh run does not charge the node");
     drop((ea, transport, owner));
     f.shutdown().await;
 }
@@ -1175,16 +1113,7 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
     let ea = f.flow(0, b"a").await;
     let eb = f.flow(1, b"b").await;
     let transport = f.transport();
-    let node_alive = |f: &Fixture| {
-        f.alive
-            .store()
-            .is_alive_for(f.node.id, ProbeDomain::DataUdp, f.family)
-    };
-    for _ in 0..49 {
-        f.alive
-            .apply_signal(TrafficFailure(f.node.id, ProbeDomain::DataUdp, f.family));
-    }
-    assert!(node_alive(&f));
+    f.prime_failure_threshold();
 
     transport.stall_mid_frame.store(true, Ordering::SeqCst);
     let mut torn = Box::pin(eb.send_packet(b"torn", false));
@@ -1201,7 +1130,7 @@ async fn shared_source_view_cancelled_mid_frame_does_not_blame_the_node() {
     f.wait_until("source to retire", || f.pool.sources.is_empty())
         .await;
     assert!(
-        node_alive(&f),
+        f.node_alive(),
         "a locally cancelled write is not evidence against the node"
     );
     drop((ea, eb, transport));

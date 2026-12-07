@@ -230,7 +230,7 @@ async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
                         routed.constraint,
                     );
                     assert_eq!(
-                        plan.targets.first().map(|target| target.node.id),
+                        plan.candidates.first().map(|row| row.target.node.id),
                         Some(leaf)
                     );
                 }

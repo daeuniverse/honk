@@ -937,15 +937,15 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
     };
     for _ in 0..50 {
         let plan = plan();
-        let [target] = plan.targets.as_slice() else {
+        let [row] = plan.candidates.as_slice() else {
             panic!("UDP chain unavailable before the threshold");
         };
-        assert_eq!(target.key(), chain_key);
+        assert_eq!(row.target.key(), chain_key);
         let attempt = manager
             .capture_udp_route(
-                target,
-                &plan.selection_chains[0],
-                &plan.final_owners[0],
+                &row.target,
+                &row.selection_chain,
+                &row.final_owners,
                 plan.route_revision,
                 domain,
                 plan.health_family,
@@ -953,7 +953,7 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
             .expect("active chain evidence");
         assert!(manager.report_udp_route_failure(&attempt, &fault));
     }
-    assert!(plan().targets.is_empty());
+    assert!(plan().candidates.is_empty());
     wait_slot(false).await?;
 
     cp.ebpf
@@ -1012,7 +1012,7 @@ async fn orphaned_udp_hop_republishes_committed_slot_after_manager_rebind() -> a
         )
     })
     .await??;
-    assert_eq!(plan().targets[0].key(), chain_key);
+    assert_eq!(plan().candidates[0].target.key(), chain_key);
     wait_slot(true).await?;
     assert!(!cp.outbound_id_map.read().contains_key(&land_id));
     front_peer.finish(1).await;

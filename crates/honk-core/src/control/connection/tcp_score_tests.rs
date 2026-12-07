@@ -295,7 +295,7 @@ fn tcp_score_context_uses_target_family_not_health_family() {
 }
 
 #[test]
-fn unpack_tcp_score_plan_deduplicates_shared_leaf_metadata() {
+fn tcp_candidates_keep_first_row_per_dial_path() {
     use crate::control::reload::{OutboundConstraint, resolve_outbound_plan_for_target};
     use honk_outbound::group::{DialKey, ScoreAttribution};
 
@@ -329,41 +329,34 @@ fn unpack_tcp_score_plan_deduplicates_shared_leaf_metadata() {
     let mut plan = resolve("outer");
     plan.mode = SelectionPlanMode::ColdUrlTest;
     for name in ["via", "duplicate"] {
-        let mut extra = resolve(name);
-        assert_eq!(extra.targets.len(), 1);
-        plan.targets.append(&mut extra.targets);
-        plan.feedback.append(&mut extra.feedback);
-        plan.selection_chains.append(&mut extra.selection_chains);
-        plan.final_owners.append(&mut extra.final_owners);
+        let extra = resolve(name);
+        assert_eq!(extra.candidates.len(), 1);
+        plan.candidates.extend(extra.candidates);
     }
-    assert_eq!(plan.targets.len(), 3);
+    assert_eq!(plan.candidates.len(), 3);
     let bare = DialKey::Node(node.id);
     assert_eq!(
-        plan.targets[2].key(),
+        plan.candidates[2].target.key(),
         bare,
         "fixture must repeat the bare key"
     );
 
-    let (targets, mode, feedback, selection_chains, final_owners, family, _) =
-        unpack_tcp_score_plan(plan);
-    assert_eq!(targets.len(), 2);
-    assert_eq!(mode, SelectionPlanMode::ColdUrlTest);
-    assert_eq!(family, IpVersion::V4);
-    assert_eq!(targets[0].key(), bare);
-    let via = targets[1].key();
+    retain_tcp_candidates(&mut plan.candidates, 3, None);
+    assert_eq!(plan.candidates.len(), 2);
+    assert_eq!(plan.mode, SelectionPlanMode::ColdUrlTest);
+    assert_eq!(plan.health_family, IpVersion::V4);
+    assert_eq!(plan.candidates[0].target.key(), bare);
+    let via = plan.candidates[1].target.key();
     let DialKey::Route(route) = via else {
         panic!("the same leaf through the exit must keep its own dial key");
     };
-    assert_eq!(targets[1].node.id, node.id);
+    assert_eq!(plan.candidates[1].target.node.id, node.id);
     assert_eq!(route.leaf(), node.id);
     assert_eq!(route.hops(), [node.id, exit.id]);
 
-    assert_eq!(
-        (feedback.len(), selection_chains.len(), final_owners.len()),
-        (2, 2, 2)
-    );
-    for (key, root) in [(bare, "outer"), (via, "via")] {
-        let attempt = &feedback[&key];
+    for (row, (key, root)) in plan.candidates.iter().zip([(bare, "outer"), (via, "via")]) {
+        assert_eq!(row.target.key(), key);
+        let attempt = row.feedback.as_ref().unwrap();
         assert_eq!(attempt.context(), &context);
         assert_eq!(
             attempt.attributions().cloned().collect::<Vec<_>>(),
@@ -372,8 +365,8 @@ fn unpack_tcp_score_plan_deduplicates_shared_leaf_metadata() {
                 node_id: node.id,
             })
         );
-        assert_eq!(selection_chains[&key], [root, "leaf", "shared"]);
-        assert_eq!(final_owners[&key], [root]);
+        assert_eq!(row.selection_chain, [root, "leaf", "shared"]);
+        assert_eq!(row.final_owners, [root]);
     }
 }
 

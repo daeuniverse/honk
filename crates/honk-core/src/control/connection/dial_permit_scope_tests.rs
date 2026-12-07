@@ -1,5 +1,33 @@
 use super::*;
-use honk_outbound::group::DialKey;
+
+async fn scored_dial(
+    handle: &ControlPlaneHandle,
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    manager: &GroupManager,
+    row: &ResolvedCandidate,
+    target: SocketAddr,
+    connect: Duration,
+    overall: Duration,
+) -> anyhow::Result<Option<dial::TcpDialWinner>> {
+    handle
+        .race_candidates(
+            std::slice::from_ref(row),
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            connect,
+            tokio::time::Instant::now() + overall,
+            generation,
+            manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await
+}
 
 #[tokio::test]
 async fn dns_wait_timeout_remains_retryable_with_free_admission() {
@@ -34,10 +62,6 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
     honk_outbound::bootstrap::set_global(honk_outbound::bootstrap::BootstrapResolver::parse(
         &dns.local_addr().unwrap().to_string(),
     ));
-    let candidate = OwnedTarget::node(node.clone());
-    let candidates = [&candidate];
-    let selection_chains = HashMap::new();
-    let observation = ConnectionObservation::default();
     let score_group = honk_config::group::Group {
         name: "score".into(),
         policy: honk_config::group::GroupPolicy::Score,
@@ -45,34 +69,24 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
         ..Default::default()
     };
     let manager = crate::group::GroupManager::new(&[score_group], std::slice::from_ref(&node));
-    let feedback = HashMap::from([(
-        DialKey::Node(node.id),
-        manager
-            .score_route_for_group(
-                "score",
-                node.id,
-                tcp_score_context(target, None, IpVersion::V4),
-            )
-            .unwrap(),
-    )]);
-    let (result, ()) = tokio::join!(
-        handle.race_candidates(
-            &candidates,
-            target,
-            None,
+    let scored = ResolvedCandidate {
+        feedback: manager.score_route_for_group(
             "score",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_millis(100),
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            Arc::clone(&generation),
+            node.id,
+            tcp_score_context(target, None, IpVersion::V4),
+        ),
+        ..ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))
+    };
+    assert!(scored.feedback.is_some());
+    let (result, ()) = tokio::join!(
+        scored_dial(
+            &handle,
+            &generation,
             &manager,
-            IpVersion::V4,
-            Default::default(),
-            &feedback,
-            false,
-            &selection_chains,
-            &observation,
+            &scored,
+            target,
+            Duration::from_millis(100),
+            Duration::from_secs(10)
         ),
         async {
             let mut packet = [0; 512];
@@ -231,27 +245,20 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
         let route = manager
             .score_route_for_node(node.id, context.clone())
             .unwrap();
-        let feedback = HashMap::from([(DialKey::Node(node.id), route)]);
-        let result = handle
-            .race_candidates(
-                &[&OwnedTarget::node(node.clone())],
-                target,
-                None,
-                "score",
-                crate::stats::OutboundKind::Group,
-                None,
-                Duration::from_millis(5),
-                tokio::time::Instant::now() + Duration::from_secs(1),
-                Arc::clone(&generation),
-                &manager,
-                IpVersion::V4,
-                Default::default(),
-                &feedback,
-                false,
-                &HashMap::new(),
-                &ConnectionObservation::default(),
-            )
-            .await;
+        let scored = ResolvedCandidate {
+            feedback: Some(route),
+            ..ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))
+        };
+        let result = scored_dial(
+            &handle,
+            &generation,
+            &manager,
+            &scored,
+            target,
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+        )
+        .await;
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("unstarted admission expiry must be terminal, not retryable"),
@@ -561,7 +568,7 @@ async fn direct_race_preserves_per_flow_marks() {
         ] {
             let winner = handle
                 .race_candidates(
-                    &[&OwnedTarget::node(node.clone())],
+                    &[ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))],
                     target,
                     None,
                     "direct",
@@ -569,7 +576,7 @@ async fn direct_race_preserves_per_flow_marks() {
                     direct_mark,
                     Duration::from_secs(1),
                     tokio::time::Instant::now() + Duration::from_secs(2),
-                    Arc::clone(&generation),
+                    &generation,
                     &manager,
                     if target.is_ipv4() {
                         IpVersion::V4
@@ -577,9 +584,7 @@ async fn direct_race_preserves_per_flow_marks() {
                         IpVersion::V6
                     },
                     Default::default(),
-                    &HashMap::new(),
                     false,
-                    &HashMap::new(),
                     &ConnectionObservation::default(),
                 )
                 .await

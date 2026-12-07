@@ -194,13 +194,14 @@ async fn collapsed_first_datagram_uses_the_selecting_view_until_admission() {
                 .set_selector_choice("g", &selected.name, SelectorNetworks::Udp)
                 .unwrap();
             let plan = resolve_group_outbound_plan_for_target(&manager, "g", &context);
-            assert_eq!(plan.targets[0].collapse, collapse);
+            let row = &plan.candidates[0];
+            assert_eq!(row.target.collapse, collapse);
             let evidence = UdpTrafficEvidence::capture_route(
                 &manager,
                 &generation,
-                &plan.targets[0],
-                &plan.selection_chains[0],
-                &plan.final_owners[0],
+                &row.target,
+                &row.selection_chain,
+                &row.final_owners,
                 plan.route_revision,
                 plan.health_family,
             )

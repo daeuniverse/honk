@@ -666,7 +666,7 @@ impl ConnectionObservation {
         configured: DialMode,
         sniff: &crate::sniffing::SniffResult,
         verification: &'static str,
-        candidates: &[honk_outbound::group::OwnedTarget],
+        candidates: &[crate::control::reload::ResolvedCandidate],
         domain: Option<&str>,
     ) {
         let Some(record) = self.record() else { return };
@@ -684,10 +684,10 @@ impl ConnectionObservation {
             );
             return;
         };
-        let target = target_kind(first, domain);
+        let target = target_kind(&first.target, domain);
         let target = if candidates
             .iter()
-            .all(|candidate| target_kind(candidate, domain) == target)
+            .all(|candidate| target_kind(&candidate.target, domain) == target)
         {
             target
         } else {

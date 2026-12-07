@@ -729,10 +729,7 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
         );
         let generation = fixture.handle.runtime_registry.read().clone();
         let manager = fixture.handle.group_manager.read().clone();
-        let candidate = honk_outbound::group::OwnedTarget::node(node.clone());
-        let candidates = [&candidate];
-        let feedback = HashMap::new();
-        let chains = HashMap::new();
+        let candidates = [ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))];
         let race = fixture.handle.race_candidates(
             &candidates,
             target,
@@ -742,13 +739,11 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             None,
             Duration::from_secs(5),
             tokio::time::Instant::now() + Duration::from_millis(100),
-            generation,
+            &generation,
             &manager,
             IpVersion::V4,
             Default::default(),
-            &feedback,
             false,
-            &chains,
             &observation,
         );
         let (result, peer) = tokio::join!(race, async {
@@ -838,21 +833,19 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
         let result = fixture
             .handle
             .race_candidates(
-                &[&candidate],
+                &[ResolvedCandidate::unscored(candidate)],
                 target,
-                Some("example.com".to_owned()),
+                Some("example.com"),
                 "outer",
                 crate::stats::OutboundKind::Group,
                 None,
                 Duration::from_secs(5),
                 tokio::time::Instant::now() + Duration::from_secs(5),
-                generation,
+                &generation,
                 &manager,
                 IpVersion::V4,
                 manager.route_health_revision("outer"),
-                &HashMap::new(),
                 false,
-                &HashMap::new(),
                 &observation,
             )
             .await;

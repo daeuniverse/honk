@@ -132,7 +132,7 @@ impl Fixture {
             MEASURED_SELECTOR,
             &tcp_score_context(destination, None, IpVersion::V4),
         );
-        let [winner] = plan.targets.as_slice() else {
+        let [ResolvedCandidate { target: winner, .. }] = plan.candidates.as_slice() else {
             panic!("one SOCKS5 winner required")
         };
         assert_eq!(winner.node.id, id);

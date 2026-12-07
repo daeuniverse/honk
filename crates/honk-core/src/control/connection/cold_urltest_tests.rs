@@ -1,40 +1,38 @@
 use super::score::COLD_URLTEST_STAGGER;
 use super::*;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 #[tokio::test(start_paused = true)]
 async fn cold_urltest_releases_candidates_progressively_and_cancels_waiters() {
-    let started = Arc::new(AtomicUsize::new(0));
-    let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..3 {
-        let started = Arc::clone(&started);
-        tasks.spawn(async move {
-            wait_for_cold_urltest_release(index).await;
-            started.fetch_add(1, Ordering::AcqRel);
-        });
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let deadline = tokio::time::Instant::now() + COLD_URLTEST_STAGGER * 4;
+    let race = crate::control::race::race_staggered(
+        3,
+        deadline,
+        |i| score::tcp_release(i, true),
+        |_| true,
+        |_| {
+            Ok(async {
+                started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::pending::<()>().await
+            })
+        },
+        |_, (), _| Ok(None::<()>),
+        |_| {},
+    );
+    let mut race = Box::pin(race);
+    for expected in [1, 2] {
+        assert!(futures::poll!(&mut race).is_pending());
+        assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), expected);
+        if expected == 1 {
+            tokio::time::advance(COLD_URLTEST_STAGGER).await;
+        }
     }
-    tokio::task::yield_now().await;
-    assert_eq!(
-        started.load(Ordering::Acquire),
-        1,
-        "only the first candidate is immediate"
-    );
-    tokio::time::advance(COLD_URLTEST_STAGGER).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        started.load(Ordering::Acquire),
-        2,
-        "the second candidate releases after one delay"
-    );
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    drop(race);
     tokio::time::advance(COLD_URLTEST_STAGGER * 2).await;
-    tokio::task::yield_now().await;
     assert_eq!(
-        started.load(Ordering::Acquire),
+        started.load(std::sync::atomic::Ordering::Relaxed),
         2,
-        "cancelled unreleased candidate must not start"
+        "unreleased loser must not start"
     );
 }
 
@@ -67,10 +65,9 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     for _ in 0..2 {
         let result = handle
             .race_candidates(
-                &[
-                    &OwnedTarget::node(blocked.clone()),
-                    &OwnedTarget::node(alternate.clone()),
-                ],
+                &nodes
+                    .clone()
+                    .map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n))),
                 "192.0.2.1:443".parse().unwrap(),
                 None,
                 "proxy",
@@ -78,13 +75,11 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
                 None,
                 Duration::from_millis(50),
                 tokio::time::Instant::now() + Duration::from_secs(1),
-                Arc::clone(&generation),
+                &generation,
                 &manager,
                 IpVersion::V4,
                 Default::default(),
-                &HashMap::new(),
                 true,
-                &HashMap::new(),
                 &ConnectionObservation::default(),
             )
             .await;
@@ -153,10 +148,8 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         .await;
     let result = handle
         .race_candidates(
-            &[
-                &OwnedTarget::node(alternate.clone()),
-                &OwnedTarget::node(blocked.clone()),
-            ],
+            &[alternate.clone(), blocked.clone()]
+                .map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n))),
             target,
             None,
             "proxy",
@@ -164,13 +157,11 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             None,
             Duration::from_millis(50),
             tokio::time::Instant::now() + Duration::from_secs(1),
-            Arc::clone(&generation),
+            &generation,
             &manager,
             IpVersion::V4,
             Default::default(),
-            &HashMap::new(),
             false,
-            &HashMap::new(),
             &ConnectionObservation::default(),
         )
         .await;

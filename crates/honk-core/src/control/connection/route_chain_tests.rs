@@ -38,6 +38,34 @@ async fn race(
     assert!(!won, "the route must fail");
 }
 
+async fn race_rows(
+    handle: &ControlPlaneHandle,
+    rows: &[ResolvedCandidate],
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    target: SocketAddr,
+    connect: Duration,
+) -> anyhow::Result<Option<dial::TcpDialWinner>> {
+    let manager = handle.group_manager.read().clone();
+    handle
+        .race_candidates(
+            rows,
+            target,
+            None,
+            "proxy",
+            crate::stats::OutboundKind::Group,
+            None,
+            connect,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            generation,
+            &manager,
+            IpVersion::V4,
+            manager.route_health_revision("proxy"),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await
+}
+
 /// Whether the route wins; a failed route returns no winner, not an error.
 async fn race_to(
     handle: &ControlPlaneHandle,
@@ -45,27 +73,14 @@ async fn race_to(
     generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     target: std::net::SocketAddr,
 ) -> bool {
-    let manager = handle.group_manager.read().clone();
-    let result = handle
-        .race_candidates(
-            &[route],
-            target,
-            None,
-            "proxy",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_millis(500),
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            Arc::clone(generation),
-            &manager,
-            IpVersion::V4,
-            manager.route_health_revision("proxy"),
-            &HashMap::new(),
-            false,
-            &HashMap::new(),
-            &ConnectionObservation::default(),
-        )
-        .await;
+    let result = race_rows(
+        handle,
+        &[ResolvedCandidate::unscored(route.clone())],
+        generation,
+        target,
+        Duration::from_millis(500),
+    )
+    .await;
     assert!(result.is_ok(), "a route dial reports no error");
     matches!(result, Ok(Some(_)))
 }
@@ -162,9 +177,10 @@ async fn a_collapsed_exit_counts_only_its_proxy_socket_refusal() {
                 &tcp_score_context(destination, None, IpVersion::V4),
                 crate::control::reload::OutboundConstraint::Any,
             )
-            .targets
+            .candidates
             .pop()
-            .unwrap();
+            .unwrap()
+            .target;
             assert_eq!(selected.collapse, collapse);
             assert_eq!(selected.node.id, exit.id);
 
@@ -349,27 +365,26 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     assert!(!demoted(&handle, &land));
 
     let context = tcp_score_context(dst, None, IpVersion::V4);
-    let plan = resolve_outbound_plan_for_target(
+    let mut plan = resolve_outbound_plan_for_target(
         &config,
         &manager,
         "proxy",
         &context,
         OutboundConstraint::Any,
     );
-    let (targets, mode, feedback, _chains, _, family, revision) = unpack_tcp_score_plan(plan);
-    assert_eq!(mode, SelectionPlanMode::ColdUrlTest);
-    let [immediate, delayed] = targets.as_slice() else {
+    retain_tcp_candidates(&mut plan.candidates, 3, None);
+    assert_eq!(plan.mode, SelectionPlanMode::ColdUrlTest);
+    let [immediate, delayed] = plan.candidates.as_slice() else {
         panic!("expected two cold candidates");
     };
-    assert_eq!(immediate.node.id, first.id);
-    assert_eq!(delayed.route().unwrap().hops(), [a.id, land.id]);
+    assert_eq!(immediate.target.node.id, first.id);
+    assert_eq!(delayed.target.route().unwrap().hops(), [a.id, land.id]);
 
-    let candidates = [immediate, delayed];
     let generation = handle.runtime_registry.read().clone();
     let observation = ConnectionObservation::default();
     tokio::time::pause();
     let race = handle.race_candidates(
-        &candidates,
+        &plan.candidates,
         dst,
         None,
         "proxy",
@@ -377,13 +392,11 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
         None,
         Duration::from_secs(1),
         tokio::time::Instant::now() + Duration::from_secs(5),
-        generation,
+        &generation,
         &manager,
-        family,
-        revision,
-        &feedback,
+        plan.health_family,
+        plan.route_revision,
         true,
-        &_chains,
         &observation,
     );
     tokio::pin!(race);
@@ -392,7 +405,10 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     tokio::time::resume();
 
     let winner = race.await.unwrap().unwrap();
-    assert_eq!(winner.target.key(), delayed.key());
+    assert_eq!(
+        plan.candidates[winner.index].target.key(),
+        delayed.target.key()
+    );
     assert!(
         winner
             .route_traffic
@@ -494,9 +510,11 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     assert_eq!(state(), ScoreVerificationState::ObservedUsable);
     let before = manager.score_state().root_business_starts();
     let generation = handle.runtime_registry.read().clone();
-    let feedback = HashMap::from([(path.key(), source())]);
-    let paths = [&path];
-    let (chains, observer) = (HashMap::new(), ConnectionObservation::default());
+    let paths = [ResolvedCandidate {
+        feedback: Some(source()),
+        ..ResolvedCandidate::unscored(path)
+    }];
+    let observer = ConnectionObservation::default();
     let dial = handle.race_candidates(
         &paths,
         dst,
@@ -506,13 +524,11 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
         None,
         Duration::from_secs(10),
         tokio::time::Instant::now() + Duration::from_secs(2),
-        generation,
+        &generation,
         &manager,
         IpVersion::V4,
         manager.route_health_revision("score"),
-        &feedback,
         false,
-        &chains,
         &observer,
     );
     tokio::pin!(dial);
@@ -818,33 +834,18 @@ async fn a_losing_route_deposits_nothing_for_its_leaf() -> anyhow::Result<()> {
         let route = route(&leaf, &exit);
         let (_control, handle) = control(&[&win, &leaf, &exit], &[&leaf], &exit);
         let generation = handle.runtime_registry.read().clone();
-        let manager = handle.group_manager.read().clone();
         let tasks_before = tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks();
 
-        let raced = async {
-            handle
-                .race_candidates(
-                    &[&route, &OwnedTarget::node(win.clone())],
-                    target_addr,
-                    None,
-                    "proxy",
-                    crate::stats::OutboundKind::Group,
-                    None,
-                    Duration::from_secs(2),
-                    tokio::time::Instant::now() + Duration::from_secs(5),
-                    Arc::clone(&generation),
-                    &manager,
-                    IpVersion::V4,
-                    manager.route_health_revision("proxy"),
-                    &HashMap::new(),
-                    false,
-                    &HashMap::new(),
-                    &ConnectionObservation::default(),
-                )
-                .await
-        };
+        let rows = [route, OwnedTarget::node(win.clone())].map(ResolvedCandidate::unscored);
+        let raced = race_rows(
+            &handle,
+            &rows,
+            &generation,
+            target_addr,
+            Duration::from_secs(2),
+        );
         let peers = async {
             let mut loser = accept_socks_connect(&leaf_peer, exit_addr).await?;
             let mut winner = accept_socks_connect(&win_peer, target_addr).await?;
@@ -862,8 +863,8 @@ async fn a_losing_route_deposits_nothing_for_its_leaf() -> anyhow::Result<()> {
         };
         let (winner, _winner_peer) = tokio::try_join!(raced, peers)?;
         let winner = winner.expect("the plain node must win");
-        assert_eq!(winner.target.node.id, win.id);
-        assert!(winner.target.route.is_none());
+        assert_eq!(rows[winner.index].target.node.id, win.id);
+        assert!(rows[winner.index].target.route.is_none());
         assert_eq!(handle.stats.snapshot()["proxy"].errors, 1);
 
         let refill = finish_ready_refill(&leaf_peer, target_addr, tasks_before).await?;

@@ -1,4 +1,4 @@
-use super::udp_dial::{UdpPrepare, UdpStaggerCallbacks, prepare_udp_plan};
+use super::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
 use super::*;
 use crate::control::retirement_worker::RetirementPort;
 use crate::control::udp_endpoint::UdpEndpoint;
@@ -3655,7 +3655,7 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
                 &context,
                 crate::control::reload::OutboundConstraint::Any
             )
-            .targets
+            .candidates
             .is_empty()
         );
         let plan = resolve_outbound_plan_for_target(
@@ -3667,13 +3667,16 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
         );
         assert_eq!(plan.mode, crate::group::SelectionPlanMode::Authoritative);
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             ["block"]
         );
-        assert_eq!(plan.selection_chains, [vec!["selector-final", "block"]]);
+        assert_eq!(
+            plan.candidates[0].selection_chain,
+            ["selector-final", "block"]
+        );
     }
 }
 
@@ -3714,51 +3717,24 @@ fn resolve_udp_score_plan_preserves_terminal_provenance() {
     );
     let manager = GroupManager::new(&config.groups, &config.nodes);
 
-    let direct = resolve_udp_score_plan(&config, &manager, "direct", IpVersion::V4);
-    assert_eq!(direct.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        direct
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["direct"]
-    );
-
-    let node = resolve_udp_score_plan(&config, &manager, "first", IpVersion::V4);
-    assert_eq!(node.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        node.targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first"]
-    );
-
-    let nested = resolve_udp_score_plan(&config, &manager, "nested-parent", IpVersion::V4);
-    assert_eq!(nested.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        nested
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first"]
-    );
-
-    let final_plan = resolve_udp_score_plan(&config, &manager, "empty-final", IpVersion::V4);
-    assert_eq!(
-        final_plan.mode,
-        crate::group::SelectionPlanMode::ColdUrlTest
-    );
-    assert_eq!(
-        final_plan
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "second"]
-    );
+    use crate::group::SelectionPlanMode::{Authoritative, ColdUrlTest};
+    for (outbound, mode, names) in [
+        ("direct", Authoritative, &["direct"][..]),
+        ("first", Authoritative, &["first"]),
+        ("nested-parent", Authoritative, &["first"]),
+        ("empty-final", ColdUrlTest, &["first", "second"]),
+    ] {
+        let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V4);
+        assert_eq!(plan.mode, mode, "{outbound}");
+        assert_eq!(
+            plan.candidates
+                .iter()
+                .map(|row| row.target.node.name.as_str())
+                .collect::<Vec<_>>(),
+            names,
+            "{outbound}"
+        );
+    }
 }
 
 #[test]
@@ -3814,36 +3790,36 @@ fn resolve_udp_score_plan_tracks_v4_fallback_and_final_resolution_guards() {
     assert_eq!(v4_fallback.health_family, IpVersion::V4);
     assert_eq!(
         v4_fallback
-            .targets
+            .candidates
             .iter()
-            .map(|target| target.node.name.as_str())
+            .map(|row| row.target.node.name.as_str())
             .collect::<Vec<_>>(),
         ["v4-only"]
     );
 
     let empty = resolve_udp_score_plan(&config, &manager, "empty", IpVersion::V4);
-    assert!(empty.targets.is_empty());
+    assert!(empty.candidates.is_empty());
     assert_eq!(empty.mode, crate::group::SelectionPlanMode::Authoritative);
 
     let missing = resolve_udp_score_plan(&config, &manager, "missing-final", IpVersion::V4);
     assert!(
-        missing.targets.is_empty(),
+        missing.candidates.is_empty(),
         "an unresolved final must not bypass group policy"
     );
 
     let unknown = resolve_udp_score_plan(&config, &manager, "not-configured", IpVersion::V4);
     assert_eq!(
         unknown
-            .targets
+            .candidates
             .iter()
-            .map(|target| target.node.name.as_str())
+            .map(|row| row.target.node.name.as_str())
             .collect::<Vec<_>>(),
         ["direct"]
     );
 
     let cycle = resolve_udp_score_plan(&config, &manager, "cycle-a", IpVersion::V4);
     assert!(
-        cycle.targets.is_empty(),
+        cycle.candidates.is_empty(),
         "final cycles fail closed instead of bypassing policy"
     );
 }
@@ -3874,9 +3850,9 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
         assert_eq!(plan.mode, crate::group::SelectionPlanMode::Authoritative);
         assert_eq!(plan.health_family, IpVersion::V4, "{outbound}");
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             ["v4-explicit"],
             "{outbound}"
@@ -3887,9 +3863,9 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
         let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6);
         assert_eq!(plan.health_family, IpVersion::V6, "{outbound}");
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             [outbound]
         );
@@ -3901,7 +3877,7 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
     for outbound in ["v4-explicit", "final-to-explicit"] {
         assert!(
             resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6)
-                .targets
+                .candidates
                 .is_empty(),
             "{outbound} must stay empty when neither family is selectable"
         );
@@ -3920,7 +3896,7 @@ fn resolve_udp_score_plan_excludes_unselectable_explicit_node() {
 
     let plan = resolve_udp_score_plan(&config, &manager, "udp-test", IpVersion::V4);
 
-    assert!(plan.targets.is_empty());
+    assert!(plan.candidates.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3930,69 +3906,18 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let release_first = Arc::new(tokio::sync::Notify::new());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let starts = starts.clone();
-        let active = active.clone();
-        let max_active = max_active.clone();
-        let release_first = release_first.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let starts = starts.clone();
-            let active = active.clone();
-            let max_active = max_active.clone();
-            let release_first = release_first.clone();
-            Box::pin(async move {
-                let now_active = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                max_active.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
-                starts.lock().unwrap().push((
-                    node.name.clone(),
-                    tokio::time::Instant::now().duration_since(start),
-                ));
-                match node.name.as_str() {
-                    "first-error" => {
-                        release_first.notified().await;
-                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        Err(anyhow::anyhow!("scripted dial error"))
-                    }
-                    "winner" => {
-                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(node.name)
-                    }
-                    _ => std::future::pending::<anyhow::Result<String>>().await,
-                }
-            })
-        })
-    };
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = [
         "first-error",
@@ -4008,13 +3933,43 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         ..udp_test_node()
     })
     .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let starts = starts.clone();
+        let active = active.clone();
+        let max_active = max_active.clone();
+        let release_first = release_first.clone();
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                let now_active = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
+                starts.lock().unwrap().push((
+                    node.name.clone(),
+                    tokio::time::Instant::now().duration_since(start),
+                ));
+                match node.name.as_str() {
+                    "first-error" => {
+                        release_first.notified().await;
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Err(anyhow::anyhow!("scripted dial error"))
+                    }
+                    "winner" => {
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(node.name.clone())
+                    }
+                    _ => std::future::pending::<anyhow::Result<String>>().await,
+                }
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
@@ -4035,12 +3990,12 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
     );
 
     release_first.notify_one();
-    let (winner, _) = task
+    let (_, winner) = task
         .await
         .unwrap()
         .expect("scheduler succeeds")
         .expect("the first successful preparation wins");
-    assert_eq!(winner.name, "winner");
+    assert_eq!(winner, "winner");
     let starts = starts.lock().unwrap();
     assert_eq!(
         starts
@@ -4055,15 +4010,15 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         ]
     );
     assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 3);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 4);
     assert_eq!(
         errors.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "only a real dial Err changes health"
     );
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(stats.udp_snapshot().stagger_winners, 1);
     assert_eq!(
-        cancellations.load(std::sync::atomic::Ordering::SeqCst),
+        stats.udp_snapshot().stagger_cancellations,
         2,
         "only started losers are cancelled"
     );
@@ -4072,48 +4027,18 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
     let release = Arc::new(tokio::sync::Notify::new());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let release = release.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let release = release.clone();
-            Box::pin(async move {
-                release.notified().await;
-                match node.name.as_str() {
-                    "winner" => Ok(node.name),
-                    "completed-error" => Err(anyhow::anyhow!("scripted dial error")),
-                    "completed-rejection" => Err(anyhow::Error::new(
-                        honk_outbound::proxy::PacketRejection::Policy,
-                    )),
-                    _ => unreachable!(),
-                }
-            })
-        })
-    };
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = ["winner", "completed-error", "completed-rejection"]
         .into_iter()
@@ -4123,70 +4048,67 @@ async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let release = release.clone();
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                release.notified().await;
+                match node.name.as_str() {
+                    "winner" => Ok(node.name.clone()),
+                    "completed-error" => Err(anyhow::anyhow!("scripted dial error")),
+                    "completed-rejection" => Err(anyhow::Error::new(
+                        honk_outbound::proxy::PacketRejection::Policy,
+                    )),
+                    _ => unreachable!(),
+                }
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(50)).await;
     tokio::task::yield_now().await;
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 3);
 
     release.notify_waiters();
     let error = task.await.unwrap().unwrap_err();
     assert!(honk_outbound::proxy::is_packet_rejection(&error));
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> =
-        Arc::new(|_: usize, node: Node| Box::pin(async move { Ok(node.name) }));
+    let stats = Arc::new(StatsManager::new());
+    let prepare = async |_: usize, node: &Node| Ok(node.name.clone());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_, _| panic!("authoritative success must not report an error")),
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
+        on_dial_error: |_: &Node, _: &anyhow::Error| {
+            panic!("authoritative success must not report an error")
         },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
-    let candidates = ["authoritative", "must-not-start"]
-        .into_iter()
-        .map(|name| Node {
-            id: uuid::Uuid::new_v4(),
-            name: name.into(),
-            ..udp_test_node()
-        })
-        .collect();
+    let candidates = ["authoritative", "must-not-start"].map(|name| Node {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        ..udp_test_node()
+    });
 
-    let (winner, _) = prepare_udp_plan(
+    let (_, winner) = prepare_udp_plan(
         crate::group::SelectionPlanMode::Authoritative,
-        candidates,
+        &candidates,
         tokio::time::Instant::now() + Duration::from_secs(10),
         prepare,
         callbacks,
@@ -4194,49 +4116,35 @@ async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay(
     .await
     .expect("scheduler succeeds")
     .expect("authoritative candidate should start at offset zero");
-    assert_eq!(winner.name, "authoritative");
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(winner, "authoritative");
+    let snapshot = stats.udp_snapshot();
+    assert_eq!(
+        (
+            snapshot.stagger_attempts,
+            snapshot.stagger_winners,
+            snapshot.stagger_cancellations
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> =
-        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+    let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
-    let candidates = vec![Node {
+    let candidates = [Node {
         id: uuid::Uuid::new_v4(),
         name: "authoritative-failure".into(),
         ..udp_test_node()
@@ -4245,7 +4153,7 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
     assert!(
         prepare_udp_plan(
             crate::group::SelectionPlanMode::Authoritative,
-            candidates,
+            &candidates,
             tokio::time::Instant::now() + Duration::from_secs(10),
             prepare,
             callbacks,
@@ -4255,40 +4163,32 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
         .is_none()
     );
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let snapshot = stats.udp_snapshot();
+    assert_eq!(
+        (
+            snapshot.stagger_attempts,
+            snapshot.stagger_winners,
+            snapshot.stagger_cancellations
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> =
-        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+    let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = ["first", "second"]
         .into_iter()
@@ -4298,55 +4198,38 @@ async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = tokio::spawn(async move {
+        let rows: Vec<Node> = candidates;
+        prepare_udp_plan(
+            crate::group::SelectionPlanMode::ColdUrlTest,
+            &rows,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            prepare,
+            callbacks,
+        )
+        .await
+    });
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
     assert!(task.await.unwrap().unwrap().is_none());
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 2);
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() {
     let became_ineligible = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let became_ineligible = became_ineligible.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let became_ineligible = became_ineligible.clone();
-            Box::pin(async move {
-                if node.name == "became-ineligible" {
-                    became_ineligible.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(node.name)
-            })
-        })
-    };
+    let eligibility = Arc::clone(&became_ineligible);
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_: &Node| true),
-        is_eligible: {
-            let became_ineligible = became_ineligible.clone();
-            Arc::new(move |node| {
-                node.name != "became-ineligible"
-                    || !became_ineligible.load(std::sync::atomic::Ordering::SeqCst)
-            })
+        allows_target: |_: &Node| true,
+        is_eligible: move |node: &Node| {
+            node.name != "became-ineligible"
+                || !eligibility.load(std::sync::atomic::Ordering::SeqCst)
         },
-        on_dial_error: Arc::new(|_, _| panic!("prepared success is not a dial error")),
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        on_dial_error: |_: &Node, _: &anyhow::Error| panic!("prepared success is not a dial error"),
+        stats: stats.clone(),
     };
     let candidates = ["became-ineligible", "eligible-winner"]
         .into_iter()
@@ -4356,22 +4239,34 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                if node.name == "became-ineligible" {
+                    became_ineligible.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(node.name.clone())
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
-    let (winner, _) = task
+    let (_, winner) = task
         .await
         .unwrap()
         .expect("scheduler succeeds")
         .expect("eligible candidate should still win");
-    assert_eq!(winner.name, "eligible-winner");
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(winner, "eligible-winner");
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 2);
 }
 
 fn preconnect_test_node(name: &str, protocol: NodeProtocol) -> Node {

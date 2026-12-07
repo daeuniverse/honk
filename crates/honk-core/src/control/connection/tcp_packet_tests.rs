@@ -870,7 +870,12 @@ fn owned_packet_direct_leaf_uses_both_group_exits_on_the_shared_relay() -> anyho
                 MEASURED_SELECTOR,
                 &tcp_score_context(destination, None, IpVersion::V4),
             );
-            let [selected] = plan.targets.as_slice() else {
+            let [
+                ResolvedCandidate {
+                    target: selected, ..
+                },
+            ] = plan.candidates.as_slice()
+            else {
                 panic!("expected one route")
             };
             assert_eq!(
