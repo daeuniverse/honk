@@ -50,6 +50,7 @@ impl PolicyBackend for MockEbpfBackend {
         self.pname_support
     }
 
+    #[cfg(test)]
     fn inject_routing_fault(
         &mut self,
         phase: RoutingPushPhase,
@@ -186,13 +187,14 @@ impl PolicyBackend for MockEbpfBackend {
         plan: &crate::control::routing_matcher::RoutingPushPlan,
         learned_domains: &[(LpmKey, DomainRouting)],
     ) -> anyhow::Result<()> {
-        let fault = &mut self.routing_fault;
-        let order = &mut self.routing_publication_order;
-        self.policy.publish(plan, learned_domains, |phase, slot| {
-            if let Some((configured, remaining)) = *fault
+        #[cfg(not(test))]
+        let on_phase = |_, _| Ok(());
+        #[cfg(test)]
+        let on_phase = |phase, slot| {
+            if let Some((configured, remaining)) = self.routing_fault
                 && configured == phase
             {
-                *fault = (remaining > 1).then_some((configured, remaining - 1));
+                self.routing_fault = (remaining > 1).then_some((configured, remaining - 1));
                 anyhow::bail!("injected routing push failure at {phase:?}");
             }
             let write = match phase {
@@ -202,9 +204,10 @@ impl PolicyBackend for MockEbpfBackend {
                 RoutingPushPhase::Root => MockRoutingPublicationWrite::Root(slot),
                 _ => return Ok(()),
             };
-            order.push(write);
+            self.routing_publication_order.push(write);
             Ok(())
-        })?;
+        };
+        self.policy.publish(plan, learned_domains, on_phase)?;
         self.count_routing_writes(
             (plan.facts.destination_v4.len()
                 + plan.facts.destination_v6.len()

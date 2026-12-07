@@ -550,6 +550,7 @@ pub trait PolicyBackend: DomainProjectionSink {
         DatapathObservation::unknown(DatapathKind::Unknown)
     }
 
+    #[cfg(test)]
     fn inject_routing_fault(
         &mut self,
         _phase: RoutingPushPhase,
@@ -557,6 +558,7 @@ pub trait PolicyBackend: DomainProjectionSink {
     ) -> anyhow::Result<()> {
         anyhow::bail!("routing fault injection is unsupported")
     }
+
     #[cfg(test)]
     fn inject_projection_fault(
         &mut self,

@@ -10,6 +10,7 @@ use crate::ebpf::PnameSupport;
 use anyhow::{Context as _, ensure};
 use honk_config::Config;
 use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_xsk::BpfReaderGrace;
 use object::Object;
 use reader::Reader;
 pub(super) use reader::is_expired;
@@ -18,7 +19,7 @@ use std::os::fd::{AsFd as _, RawFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use sys::{Cgroups, Grace};
+use sys::Cgroups;
 
 const SOURCE_BYTES: usize = 32 << 20;
 const LOADER_BYTES: usize = 32 << 20;
@@ -50,7 +51,7 @@ pub(super) struct Source {
     pins: PathBuf,
     receipt: Receipt,
     cgroups: Option<Cgroups>,
-    grace: Grace,
+    grace: BpfReaderGrace,
     memory: Option<MemoryReservation>,
     loader: Option<MemoryReservation>,
     state: State,
@@ -102,7 +103,8 @@ impl Source {
         let active_lsm = Object::active_lsm()?;
         object.attach(&layout, &pins, &mut receipt, &active_lsm)?;
         let reader = Reader::new(object.map("TUN_READ_WINDOW")?, object.map("TUN_OWNER")?)?;
-        let grace = Grace::new()?;
+        let grace =
+            BpfReaderGrace::new_named(b"", b"").context("create TUN source reader grace")?;
         let memory = std::mem::ManuallyDrop::into_inner(memory);
         let mut source = Self {
             object,
@@ -181,7 +183,7 @@ impl Source {
             .as_ref()
             .context("TUN source cgroup coverage was not bound")?
             .check()?;
-        self.grace.barrier()?;
+        self.grace.synchronize()?;
         self.object.gate(1)?;
         self.receipt.phase("open")?;
         self.state = State::Active;
@@ -229,7 +231,7 @@ impl Source {
         self.object.gate(0)?;
         self.state = State::Closed;
         let reader = self.reader.close();
-        let grace = self.grace.barrier();
+        let grace = self.grace.synchronize();
         let receipt = self.receipt.phase("closed");
         reader.with_context(|| {
             format!("TUN read close failed; reader grace={grace:?}; receipt={receipt:?}")
@@ -250,7 +252,7 @@ impl Source {
 
     fn finish_inner(&mut self) -> anyhow::Result<()> {
         self.object.gate(0)?;
-        self.grace.barrier()?;
+        self.grace.synchronize()?;
         if self.ifindex != 0 {
             self.reader.finish()?;
         }

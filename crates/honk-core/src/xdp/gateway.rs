@@ -22,7 +22,7 @@ use honk_ebpf_common::xdp_gateway::{GATEWAY_REALM_CAPACITY, HostFlowMeta};
 use honk_ebpf_common::xdp_gateway::{GatewayKey, GatewayReason};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
-    AuxDevicePair, AuxGatewayProgram, AuxReaderGrace, AuxTcxLink, ConntrackKfuncs, GatewayLoad,
+    AuxDevicePair, AuxGatewayProgram, AuxTcxLink, BpfReaderGrace, ConntrackKfuncs, GatewayLoad,
     GatewayMaps, GeneralCapture, OwnedXdpLink, Programs, SkbConntrackKfuncs,
 };
 #[cfg(feature = "packet-ebpf")]
@@ -165,7 +165,7 @@ impl AuxMember {
 
 struct Auxiliary {
     conntrack: Option<SkbConntrackKfuncs>,
-    grace: AuxReaderGrace,
+    grace: BpfReaderGrace,
     members: Vec<AuxMember>,
     _objects: MemoryReservation,
     _allocation: MemoryReservation,
@@ -185,7 +185,7 @@ impl Auxiliary {
         let conntrack = (lan_count != 0)
             .then(|| SkbConntrackKfuncs::read_accounted(budget))
             .transpose()?;
-        let grace = AuxReaderGrace::new()?;
+        let grace = BpfReaderGrace::new_named(b"honk_gw_grace_i", b"honk_gw_grace_r")?;
         let objects = reserve_objects(budget, grace.object_fds())?;
         Ok(Box::new(Self {
             conntrack,
@@ -1041,7 +1041,7 @@ impl GatewayPublisher {
         Ok(())
     }
 
-    fn close_member(&self, member: &mut AuxMember, grace: &AuxReaderGrace) -> io::Result<()> {
+    fn close_member(&self, member: &mut AuxMember, grace: &BpfReaderGrace) -> io::Result<()> {
         if member.program.is_none() {
             return Ok(());
         }

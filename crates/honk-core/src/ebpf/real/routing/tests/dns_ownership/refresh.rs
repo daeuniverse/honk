@@ -18,15 +18,6 @@ fn peers() -> [(IpAddr, IpAddr, IpAddr); 2] {
     ]
 }
 
-fn now_ns() -> u64 {
-    let mut time: libc::timespec = unsafe { mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
-        0
-    );
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
 fn client_key(key: &TuplesKey) -> RedirectTuple {
     let mut key = RedirectTuple::from_tuples(key);
     key.dst_ip = In6Addr::zero();
@@ -111,7 +102,7 @@ fn client_framing_refills_after_outbound_and_exact_reply_refresh() {
                 .redirect_track_lookup(&redirect_key)
                 .unwrap()
                 .unwrap();
-            exact.last_seen_ns = now_ns().checked_sub(REFRESH_NS + 1).unwrap();
+            exact.last_seen_ns = super::now_ns().checked_sub(REFRESH_NS + 1).unwrap();
             backend.redirect_track_store(&redirect_key, &exact).unwrap();
             let reply = packet(target, client, IPPROTO_UDP, 443, source_port, 0, 0);
             let (name, bytes) = if reverse {
@@ -187,7 +178,7 @@ fn client_framing_refresh_excludes_dns_destinations_and_wan_records() {
                     .redirect_track_lookup(&redirect_key)
                     .unwrap()
                     .unwrap();
-                exact.last_seen_ns = now_ns().checked_sub(REFRESH_NS + 1).unwrap();
+                exact.last_seen_ns = super::now_ns().checked_sub(REFRESH_NS + 1).unwrap();
                 backend.redirect_track_store(&redirect_key, &exact).unwrap();
                 let reply = packet(target, client, IPPROTO_UDP, destination_port, 40001, 0, 0);
                 assert_eq!(
@@ -274,7 +265,7 @@ fn stateless_udp_refreshes_complete_policy_without_changing_owned_lifetimes() {
                     .redirect_track_lookup(&redirect_key)
                     .unwrap()
                     .unwrap();
-                exact.last_seen_ns = now_ns();
+                exact.last_seen_ns = super::now_ns();
                 backend.redirect_track_store(&redirect_key, &exact).unwrap();
                 let fresh = packet(client, target, IPPROTO_UDP, 53, 443, 19, 0);
                 assert_eq!(
@@ -318,7 +309,7 @@ fn stateless_udp_refreshes_complete_policy_without_changing_owned_lifetimes() {
                     );
                 }
                 let mut aged = updated;
-                aged.last_seen_ns = now_ns().checked_sub(REFRESH_NS + 1).unwrap();
+                aged.last_seen_ns = super::now_ns().checked_sub(REFRESH_NS + 1).unwrap();
                 backend.redirect_track_store(&redirect_key, &aged).unwrap();
                 assert_eq!(
                     run(&backend, side, &fresh, SkbInput::default()).verdict,

@@ -13,7 +13,7 @@ pub mod rtnl;
 pub mod topology;
 
 pub use bpf::gateway::{
-    AuxReaderGrace, GATEWAY_HOLD_ENTRIES, GatewayArbitration, GatewayDnsMaps, GatewayLoad,
+    BpfReaderGrace, GATEWAY_HOLD_ENTRIES, GatewayArbitration, GatewayDnsMaps, GatewayLoad,
     GatewayMaps, HoldSweepOutcome, HoldValue, gateway_dns_load_failure,
 };
 pub use bpf::{

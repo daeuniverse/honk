@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod arbitration;
 mod host;
 mod scan;
-pub use arbitration::{AuxReaderGrace, GatewayArbitration};
+pub use arbitration::{BpfReaderGrace, GatewayArbitration};
 pub use scan::HoldSweepOutcome;
 
 pub const GATEWAY_HOLD_ENTRIES: u32 = 65_536;
@@ -1477,7 +1477,7 @@ pub(super) mod tests {
             .unwrap();
         }
         maps.unbind_aux_realm(&pair, 2).unwrap();
-        let grace = AuxReaderGrace::new().unwrap();
+        let grace = BpfReaderGrace::new_named(b"honk_gw_grace_i", b"honk_gw_grace_r").unwrap();
         grace.synchronize().unwrap();
         for _ in 0..2 {
             maps.clear_aux_realm(2, Some(&arb), &budget).unwrap();

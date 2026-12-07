@@ -19,11 +19,6 @@ fn fixture() -> (RealEbpfBackend, TproxyListeners) {
     (backend, listeners)
 }
 
-fn now_ns() -> u64 {
-    let t = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
-    t.tv_sec() as u64 * 1_000_000_000 + t.tv_nsec() as u64
-}
-
 fn stage(
     backend: &RealEbpfBackend,
     src: IpAddr,
@@ -64,7 +59,7 @@ fn pending_and_armed_followers_freeze_the_conn_timestamp() {
                     );
                 }
                 let mut state = backend.conn_state_lookup(&key).unwrap().unwrap();
-                state.last_seen_ns = now_ns() - 2_000_000_000;
+                state.last_seen_ns = super::now_ns() - 2_000_000_000;
                 backend.udp_conn_state_store(&key, &state).unwrap();
                 let _ = run(&backend, "lan_ingress_l2", &bytes, SkbInput::default());
                 let after = backend.conn_state_lookup(&key).unwrap().unwrap();

@@ -14,9 +14,11 @@ use super::retirement::{
     Owners, RedirectEffect, account_retirement, plan_retirement, plan_udp_commit, retire_staged_udp,
 };
 #[cfg(test)]
-use super::{DatapathFlagsWriteOrigin, DatapathFlagsWriteTrace, ProjectionMapOperation};
 use super::{
-    DomainProjectionSink, EbpfBackend, PolicyBackend, RoutingPushPhase, UdpDecisionCommitResult,
+    DatapathFlagsWriteOrigin, DatapathFlagsWriteTrace, ProjectionMapOperation, RoutingPushPhase,
+};
+use super::{
+    DomainProjectionSink, EbpfBackend, PolicyBackend, UdpDecisionCommitResult,
     UdpDecisionSequenceStatus, UdpDecisionTransition, validate_udp_decision_transition,
 };
 use super::{
@@ -71,6 +73,7 @@ pub struct MockRoutingSnapshot {
     pub domain: Vec<([u8; 20], [u32; ROUTING_BITMAP_WORDS])>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockRoutingPublicationWrite {
     FactMaps(u32),
@@ -145,6 +148,7 @@ pub struct MockEbpfBackend {
     /// Bindings recorded by commits (no real links: `/dev/null` stand-in fds).
     #[cfg(feature = "legacy-tc")]
     pub(crate) bound_interfaces: Vec<(crate::ebpf::interface::Binding, u32, std::os::fd::OwnedFd)>,
+    #[cfg(test)]
     pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
     #[cfg(any(test, feature = "reload-bench-counters"))]
     routing_map_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -153,6 +157,7 @@ pub struct MockEbpfBackend {
     /// Persistent allocator state; cleanup intentionally leaves this intact.
     pub udp_decision_sequence_next: u32,
     pub udp_decision_sequence_generation: u32,
+    #[cfg(test)]
     routing_fault: Option<(RoutingPushPhase, usize)>,
     #[cfg(test)]
     projection_fault: Option<(ProjectionMapOperation, usize, bool)>,
@@ -352,6 +357,7 @@ impl MockEbpfBackend {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn fail_next_routing_phase(&mut self, phase: RoutingPushPhase) {
         self.routing_fault = Some((phase, 1));
     }

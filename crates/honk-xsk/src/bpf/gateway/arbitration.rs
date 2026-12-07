@@ -17,7 +17,7 @@ const _: () = {
 pub struct GatewayArbitration {
     pub(in crate::bpf) guards: OwnedFd,
     pub(in crate::bpf) control: OwnedFd,
-    grace: AuxReaderGrace,
+    grace: BpfReaderGrace,
     // All userspace operations share the one guard slot reserved in addition to the CPUs.
     userspace: Mutex<()>,
     slot: NonNull<Control>,
@@ -34,21 +34,35 @@ impl Drop for GatewayArbitration {
     }
 }
 
-pub struct AuxReaderGrace {
+/// A private map pair for synchronizing non-sleepable BPF readers.
+pub struct BpfReaderGrace {
     root: OwnedFd,
     inner: OwnedFd,
 }
 
-impl AuxReaderGrace {
-    pub fn new() -> io::Result<Self> {
-        let inner = create::<u32, u32>(2, 1, b"honk_gw_grace_i", -1)?;
-        let root = create::<u32, u32>(12, 1, b"honk_gw_grace_r", inner.as_raw_fd())?;
+impl BpfReaderGrace {
+    fn valid_name(name: &[u8]) -> bool {
+        name.len() < 16
+            && name
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'.'))
+    }
+
+    pub fn new_named(inner_name: &[u8], root_name: &[u8]) -> io::Result<Self> {
+        if !Self::valid_name(inner_name) || !Self::valid_name(root_name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "BPF map names must be at most 15 bytes of [A-Za-z0-9_.]",
+            ));
+        }
+        let inner = create::<u32, u32>(2, 1, inner_name, -1)?;
+        let root = create::<u32, u32>(12, 1, root_name, inner.as_raw_fd())?;
         update(root.as_fd(), &0u32, &inner.as_raw_fd(), 0)?;
         let mut info = MapInfo::default();
         object_info(inner.as_fd(), &mut info)?;
         if info.id == 0 || lookup(root.as_fd(), &0u32)? != Some(info.id) {
             return Err(invalid_data(
-                "gateway grace root inner map identity mismatch",
+                "BPF reader-grace root inner map identity mismatch",
             ));
         }
         Ok(Self { root, inner })
@@ -56,6 +70,12 @@ impl AuxReaderGrace {
 
     pub fn object_fds(&self) -> [BorrowedFd<'_>; 2] {
         [self.root.as_fd(), self.inner.as_fd()]
+    }
+
+    pub fn memory_bytes(&self) -> io::Result<usize> {
+        crate::kernel_memory_bytes(self.root.as_fd())?
+            .checked_add(crate::kernel_memory_bytes(self.inner.as_fd())?)
+            .ok_or_else(|| invalid_data("BPF reader-grace memory overflow"))
     }
 
     pub fn synchronize(&self) -> io::Result<()> {
@@ -92,7 +112,7 @@ impl GatewayArbitration {
             .ok_or_else(|| invalid_data("gateway guard capacity overflow"))?;
         let guards = create::<GatewayKey, u32>(1, entries, b"honk_gw_guards", -1)?;
         let control = create_with_flags::<u32, Control>(2, 1, b"honk_gw_ctl", -1, BPF_F_MMAPABLE)?;
-        let grace = AuxReaderGrace::new()?;
+        let grace = BpfReaderGrace::new_named(b"honk_gw_grace_i", b"honk_gw_grace_r")?;
         let slot = mmap_slots::<Control>(control.as_fd(), 1)?;
         let arbitration = Self {
             guards,
@@ -174,5 +194,36 @@ impl GatewayArbitration {
             })
             .map(|_| ())
             .map_err(|_| invalid_data("invalid gateway native pending count on refund"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reader_grace_checks_both_map_names_before_creation() {
+        for name in [
+            b"".as_slice(),
+            b"honk_gw_grace_i",
+            b"honk_gw_grace_r",
+            b"a.b_9",
+        ] {
+            assert!(BpfReaderGrace::valid_name(name));
+        }
+        for invalid in [
+            b"0123456789abcdef".as_slice(),
+            b"bad\0name",
+            b"\xff",
+            b"a/b",
+        ] {
+            for (inner, root) in [(invalid, b"".as_slice()), (b"".as_slice(), invalid)] {
+                let error = BpfReaderGrace::new_named(inner, root)
+                    .err()
+                    .expect("invalid map name admitted");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert!(error.raw_os_error().is_none());
+            }
+        }
     }
 }
