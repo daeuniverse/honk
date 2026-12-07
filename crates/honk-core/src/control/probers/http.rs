@@ -5,32 +5,6 @@ use honk_outbound::proxy::{DialRef, is_packet_rejection};
 use honk_outbound::runtime::OutboundRuntimeRegistry;
 use tokio::time::Instant as Deadline;
 
-fn http_probe_context(request: &::http::Request<()>, addr: SocketAddr) -> ScoreSelectionContext {
-    let family = target_family(addr);
-    let host = request
-        .uri()
-        .host()
-        .unwrap_or_default()
-        .trim_matches(['[', ']']);
-    let port = request.uri().port_u16().unwrap_or_else(|| {
-        if request.uri().scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        }
-    });
-    let target = host
-        .parse::<std::net::IpAddr>()
-        .map_or_else(|_| ScoreTarget::domain(host, port), |_| addr.into());
-    ScoreSelectionContext {
-        network: SelectionNetwork::Tcp,
-        probe_domain: ProbeDomain::Tcp,
-        target_family: Some(family),
-        health_family: family,
-        target: Some(target),
-    }
-}
-
 /// Adapts health configuration, generation ownership, and Score feedback
 /// to the shared outbound HTTP measurement.
 pub(in crate::control) struct ProxyHttpProber {
@@ -67,17 +41,6 @@ impl ProxyHttpProber {
         self.udp_recovery_resolver = Some(resolver);
         self
     }
-
-    /// Find the exact admitted node; display names need not be unique.
-    fn find_node(&self, node_id: uuid::Uuid) -> Option<Node> {
-        self.config
-            .try_read()
-            .ok()?
-            .nodes
-            .iter()
-            .find(|n| n.id == node_id)
-            .cloned()
-    }
 }
 
 impl honk_outbound::alive::HttpProber for ProxyHttpProber {
@@ -91,19 +54,28 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
     ) -> std::pin::Pin<
         Box<dyn Future<Output = honk_outbound::alive::HttpProbeOutcome> + Send + 'static>,
     > {
-        let node = self.find_node(node_id);
+        let binding =
+            ProbeBinding::capture(&self.config, &self.group_manager, &self.runtime_registry);
         let registry = self.proxy_registry.clone();
-        let generation = self.runtime_registry.read().clone();
         let check_url = url.to_string();
         let check_method = self.check_method.clone();
-        let config = self.config.clone();
-        let group_manager = self.group_manager.clone();
 
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             }
-            let Some(node) = node else {
+            let Some(ProbeBinding {
+                config,
+                manager,
+                generation,
+            }) = binding
+            else {
+                return honk_outbound::alive::HttpProbeResult::Cancelled.into();
+            };
+            if generation.is_shutdown() {
+                return honk_outbound::alive::HttpProbeResult::Cancelled.into();
+            }
+            let Some(node) = config.nodes.iter().find(|node| node.id == node_id) else {
                 return honk_outbound::alive::HttpProbeResult::SetupFailure(
                     "node not found".into(),
                 )
@@ -117,24 +89,13 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 ))
                 .into();
             };
-            let (connect_timeout, default_probe_url, probe_interval) = match config.try_read() {
-                Ok(config) => (
-                    Duration::from_millis(config.global.connect_timeout_ms),
-                    config
-                        .global
-                        .tcp_check_url
-                        .first()
-                        .cloned()
-                        .unwrap_or_default(),
-                    Duration::from_secs(config.global.check_interval_secs),
-                ),
-                Err(_) => {
-                    return honk_outbound::alive::HttpProbeResult::SetupFailure(
-                        "config lock busy".to_string(),
-                    )
-                    .into();
-                }
-            };
+            let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
+            let probe_interval = Duration::from_secs(config.global.check_interval_secs);
+            let default_probe_url = config
+                .global
+                .tcp_check_url
+                .first()
+                .map_or("", String::as_str);
 
             let request = match honk_outbound::urltest::health_http_probe_request(
                 &check_url,
@@ -161,7 +122,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 };
             let (runtime, ephemeral) = match honk_outbound::urltest::try_probe_runtime(
                 &generation,
-                &node,
+                node,
                 honk_outbound::proxy::WarmRequirement::Session,
             ) {
                 Ok(runtime) => runtime,
@@ -172,23 +133,13 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                     .into();
                 }
             };
-            let warm_feedback = if runtime
-                .is_warm_or_stateless_for(honk_outbound::proxy::WarmRequirement::Session)
-            {
-                None
-            } else {
-                probe_feedback(
-                    &group_manager,
-                    node.id,
-                    ScoreSelectionContext::aggregate(
-                        SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        target_family(addr),
-                    ),
-                    probe_interval,
-                )
-                .map(|feedback| feedback.with_source(ScoreSource::Warmup))
-            };
+            let family = target_family(addr);
+            let requirement = honk_outbound::proxy::WarmRequirement::Session;
+            let needs_warm = !runtime.is_warm_or_stateless_for(requirement)
+                && honk_outbound::descriptor::descriptor(protocol).supports_warm(node, requirement);
+            let warm_observer = needs_warm.then(|| {
+                ProbeObserver::capture(&manager, node.id, addr, ProbeTarget::Warmup, probe_interval)
+            });
             let warm = cancel
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::warm_http_probe(
@@ -196,7 +147,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         entry.warmable.as_deref(),
                         connect_timeout,
                         timeout,
-                        warm_feedback,
+                        None,
                     ),
                 )))
                 .await;
@@ -204,6 +155,9 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 close_ephemeral(ephemeral, &cancel).await;
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
+            if let Some(observer) = warm_observer {
+                observer.record(warm.as_ref().map(|()| None));
+            }
             if let Err(error) = warm {
                 close_ephemeral(ephemeral, &cancel).await;
                 if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
@@ -215,15 +169,17 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 .into();
             }
 
-            let feedback = group_manager
-                .read()
-                .feedback_for_http_probe(
-                    node.id,
-                    http_probe_context(&request, addr),
-                    &check_url,
-                    &default_probe_url,
-                )
-                .map(|feedback| feedback.with_probe_interval(probe_interval));
+            let observer = ProbeObserver::capture(
+                &manager,
+                node.id,
+                addr,
+                ProbeTarget::Http {
+                    request: &request,
+                    url: &check_url,
+                    default: default_probe_url,
+                },
+                probe_interval,
+            );
             let result = cancel
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::measure_http_probe(
@@ -234,7 +190,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                         target_domain.as_deref(),
                         connect_timeout,
                         timeout,
-                        feedback,
+                        None,
                     ),
                 )))
                 .await;
@@ -242,6 +198,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 close_ephemeral(ephemeral, &cancel).await;
                 return honk_outbound::alive::HttpProbeResult::Cancelled.into();
             };
+            observer.record(result.as_ref().map(|sample| Some(sample.latency)));
             let observation = if result
                 .as_ref()
                 .is_err_and(honk_outbound::proxy::is_packet_rejection)
@@ -251,7 +208,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 Some(honk_outbound::alive::HealthObservation::probe(
                     ProbeDomain::Tcp,
                     honk_outbound::alive::HealthMeasurement::HttpHeaders,
-                    target_family(addr),
+                    family,
                     result.as_ref().ok().map(|sample| sample.latency),
                     result.as_ref().map_or_else(
                         |_| std::time::SystemTime::now(),
@@ -299,6 +256,7 @@ impl RouteHttpProber for ProxyHttpProber {
         alive: &AliveDialerSet,
         ticket: &RouteProbeTicket,
         deadline: Deadline,
+        cancel: &honk_outbound::alive::ProbeCancellation,
     ) -> anyhow::Result<Option<ProbeMeasurement>> {
         // Capture the registry and HTTP method under the accepted publication
         // order. The ticket already owns the root's effective URL and witness.
@@ -331,6 +289,9 @@ impl RouteHttpProber for ProxyHttpProber {
         };
         let mut last_error = None;
         for addr in addrs {
+            let Ok(_io) = cancel.acquire_io(deadline).await else {
+                return Ok(None);
+            };
             let remaining = deadline.saturating_duration_since(Deadline::now());
             if remaining.is_zero() || !self.route_probe_is_current(ticket, &generation) {
                 return Ok(None);
@@ -413,9 +374,15 @@ impl RouteHttpProber for ProxyHttpProber {
                     self.udp_recovery_resolver.as_ref(),
                 ))
                 .await?;
-            let Some(address) = address.filter(|_| current()) else {
+            let Some(address) = address else {
                 return Ok(None);
             };
+            let Ok(_io) = cancel.acquire_io(deadline).await else {
+                return Ok(None);
+            };
+            if !current() {
+                return Ok(None);
+            }
             let budget = connect_timeout.min(deadline.saturating_duration_since(Deadline::now()));
             let transport = match dial {
                 DialRef::Node(id) => {

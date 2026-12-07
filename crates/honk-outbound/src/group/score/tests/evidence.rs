@@ -586,7 +586,7 @@ fn shared_carrier_failure_counts_flows_but_only_one_hard_episode() {
         .feedback_for_group_node("score", leaf.id, target.clone())
         .unwrap();
     let now = Instant::now();
-    let outcome = ScoreOutcome::shared_node_failure();
+    let outcome = crate::FaultOrigin::shared_node_failure().to_score_outcome();
     let pending: Vec<_> = (0..8).map(|_| feedback.start_at(now)).collect();
     manager
         .feedback_for_group_node(
@@ -615,7 +615,7 @@ fn shared_carrier_failure_counts_flows_but_only_one_hard_episode() {
     assert!(!score.unresolved_failure);
     assert!(!score.explore_backed_off);
     feedback.start_at(now + Duration::from_secs(4)).finish_at(
-        ScoreOutcome::shared_node_failure(),
+        crate::FaultOrigin::shared_node_failure().to_score_outcome(),
         true,
         now + Duration::from_secs(4),
     );

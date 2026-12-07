@@ -635,11 +635,6 @@ impl UdpEndpoint {
             .is_none_or(|p| p.send_timeout_is_congestion())
     }
 
-    fn quic_path_stalled(&self) -> bool {
-        self.packet_transport()
-            .is_some_and(|p| p.quic_path_stalled())
-    }
-
     fn packet_transport(&self) -> Option<&dyn honk_outbound::proxy::PacketTransport> {
         match &self.transport {
             EndpointTransport::Flow(transport) => Some(transport.as_ref()),
@@ -730,9 +725,9 @@ impl UdpEndpoint {
         operation.await
     }
 
-    fn fail_source(&self, outcome: ScoreOutcome, error: &io::Error) {
+    fn fail_source(&self, error: &io::Error) {
         if let EndpointTransport::Source(source) = &self.transport {
-            source.fail(outcome, error);
+            source.fail(error);
         }
     }
 

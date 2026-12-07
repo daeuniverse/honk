@@ -488,6 +488,9 @@ impl ControlPlane {
             *group_manager = new_gm;
             (changes, probe_wake)
         };
+        if let Some(target) = &self.quic_score_target {
+            target.set_needed(crate::control::probers::needs_quic_probe(&config));
+        }
         drop(config);
         probe_wake.wake();
         info!(

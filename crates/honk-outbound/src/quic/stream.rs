@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
-use crate::proxy::{quic_carrier_error, quic_carrier_io_error};
+use crate::proxy::quic_carrier_io_error;
 
 use super::{QuicClient, now_secs};
 
@@ -27,6 +27,7 @@ use super::{QuicClient, now_secs};
 pub struct QuicBiStream {
     send: QuicSendStream,
     recv: QuicRecvStream,
+    fault: Option<Arc<super::QuicPathHealth>>,
     guard: StreamDropGuard,
 }
 
@@ -55,7 +56,20 @@ impl QuicBiStream {
         Self {
             send,
             recv,
+            fault: None,
             guard: StreamDropGuard(None),
+        }
+    }
+
+    pub(crate) fn with_path_health(mut self, health: Arc<super::QuicPathHealth>) -> Self {
+        self.fault = Some(health);
+        self
+    }
+
+    fn map_io_error(&self, error: io::Error) -> io::Error {
+        match &self.fault {
+            Some(health) => health.carrier_fault.classify_io_error(error),
+            None => quic_carrier_io_error(error),
         }
     }
 
@@ -77,7 +91,7 @@ impl QuicBiStream {
             .map(|r| move || super::engine::receipts::ReceiptSink::Observer(r.receipt()));
         self.send
             .poll_chunks(cx, chunks, unobserved_prefix, callback)
-            .map_err(|e| quic_carrier_io_error(io::Error::from(e)))
+            .map_err(|e| self.map_io_error(io::Error::from(e)))
     }
 
     /// Split into the raw stream halves plus the drop guard (open-stream
@@ -94,7 +108,7 @@ impl AsyncRead for QuicBiStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf).map_err(quic_carrier_io_error)
+        AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf).map_err(|e| self.map_io_error(e))
     }
 }
 
@@ -110,17 +124,17 @@ impl AsyncWrite for QuicBiStream {
                 .poll_observed_write(cx, buf, || {
                     super::engine::receipts::ReceiptSink::Observer(request.receipt())
                 })
-                .map_err(quic_carrier_io_error);
+                .map_err(|e| self.map_io_error(e));
         }
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf).map_err(quic_carrier_io_error)
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf).map_err(|e| self.map_io_error(e))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx).map_err(quic_carrier_io_error)
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx).map_err(|e| self.map_io_error(e))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx).map_err(quic_carrier_io_error)
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx).map_err(|e| self.map_io_error(e))
     }
 }
 
@@ -137,6 +151,8 @@ pub(crate) trait QuicConnState: Send + Sync + 'static {
     fn open_counter(&self) -> &Arc<AtomicUsize>;
     /// Include watchdog retirements from this connection in aggregate telemetry.
     fn enable_telemetry(&self);
+    /// Connection-wide path health and shared carrier fault slot.
+    fn path_health(&self) -> &Arc<super::QuicPathHealth>;
 }
 
 /// TUIC-style exporter authentication (sing `clientHandshake`,
@@ -251,16 +267,21 @@ where
         let (conn, state) = connect(connect_timeout).await?;
         state.touch();
         let observation = crate::session::ObservedSessionOpen::start();
-        match make(conn.clone()).await.map_err(quic_carrier_error) {
+        match make(conn.clone())
+            .await
+            .map_err(|e| state.path_health().carrier_fault.classify_error(e))
+        {
             Ok((send, recv)) => {
                 observation.finish(crate::runtime::flow_observation::SessionEvent::OpenSucceeded);
                 let open = Arc::clone(state.open_counter());
                 open.fetch_add(1, Ordering::Relaxed);
                 let stream_state = Arc::clone(&state);
-                let stream = QuicBiStream::new(send, recv).with_on_drop(move || {
-                    open.fetch_sub(1, Ordering::Relaxed);
-                    let _state_kept_alive_under_this_stream = &stream_state;
-                });
+                let stream = QuicBiStream::new(send, recv)
+                    .with_path_health(Arc::clone(state.path_health()))
+                    .with_on_drop(move || {
+                        open.fetch_sub(1, Ordering::Relaxed);
+                        let _state_kept_alive_under_this_stream = &stream_state;
+                    });
                 return Ok(stream);
             }
             Err(e) if retryable(&e) => {

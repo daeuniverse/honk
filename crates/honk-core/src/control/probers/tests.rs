@@ -440,6 +440,7 @@ async fn c27_udp_rejects_invalid_nodes_without_data_path() {
         let result = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_millis(50),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -508,6 +509,7 @@ async fn udp_capability_and_policy_gates_skip_target_resolution_and_health_feedb
                 "https://denied.example/".into(),
                 Some(resolver),
                 Arc::default(),
+                true,
             ))),
             manager,
         );
@@ -515,6 +517,7 @@ async fn udp_capability_and_policy_gates_skip_target_resolution_and_health_feedb
         let outcome = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_millis(50),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -565,6 +568,7 @@ async fn a_chain_whose_exit_cannot_carry_udp_is_not_probed_for_udp() {
             "https://probe.example/".into(),
             Some(resolver),
             Arc::default(),
+            true,
         ))),
         manager,
     );
@@ -572,6 +576,7 @@ async fn a_chain_whose_exit_cannot_carry_udp_is_not_probed_for_udp() {
     let outcome = prober
         .probe_udp(
             chain.id,
+            UdpProbeDomains::BOTH,
             Duration::from_millis(50),
             honk_outbound::alive::ProbeCancellation::default(),
         )
@@ -611,7 +616,12 @@ async fn missing_udp_probe_handler_skips_resolution_and_health_samples() {
         GroupManager::new(&[], std::slice::from_ref(&node)).into_shared(),
     );
     let outcome = prober
-        .probe_udp(node.id, Duration::from_secs(1), Default::default())
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::BOTH,
+            Duration::from_secs(1),
+            Default::default(),
+        )
         .await;
     assert!(outcome.dns.is_none());
     assert!(outcome.data_path.is_none());
@@ -697,6 +707,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             "https://quic.example:9443/".into(),
             Some(resolver),
             Arc::default(),
+            true,
         );
         let error = target.resolve().await.err().expect("initial refusal");
         assert!(honk_outbound::proxy::is_packet_rejection(&error));
@@ -717,6 +728,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
         let first = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_secs(1),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -731,6 +743,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
         let second = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_secs(1),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -872,6 +885,7 @@ async fn native_udp_dns_records_only_the_actual_target_family() {
     let result = prober
         .probe_udp(
             node.id,
+            UdpProbeDomains::BOTH,
             Duration::from_secs(1),
             honk_outbound::alive::ProbeCancellation::default(),
         )
@@ -931,6 +945,7 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "http://quic.example/".into(),
         None,
         Arc::clone(&degradations),
+        true,
     );
     assert_eq!(reason(), Some("unsupported_url"));
     // A reload that drops the last Score group clears it; one that adds a
@@ -947,6 +962,7 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "https://quic.example/".into(),
         Some(unresolved),
         Arc::clone(&degradations),
+        true,
     );
     assert!(target.resolve().await.unwrap().is_none());
     assert_eq!(reason(), Some("resolution_failed"));
@@ -959,6 +975,7 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "https://127.0.0.1:9443/".into(),
         None,
         Arc::clone(&degradations),
+        true,
     );
     assert!(literal.resolve().await.unwrap().is_some());
     assert_eq!(reason(), None);
@@ -1071,14 +1088,19 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
         };
         let mut observation = None;
         let timeout = Duration::from_secs(2);
-        let sample = score_quic_probe(
+        let observer = ProbeObserver::capture(
+            &manager.read(),
+            node.id,
+            target.addr,
+            ProbeTarget::Quic(&target),
+            timeout,
+        );
+        let sample = quic_data_probe(
             &handler,
             &generation,
             generation.get(&node.id).unwrap(),
-            &node,
             &target,
-            &manager,
-            timeout,
+            observer,
             timeout,
             timeout,
             &mut observation,
@@ -1110,4 +1132,76 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn split_udp_probe_domains_run_independently_without_score_observer() {
+    use honk_outbound::alive::{UdpProbeDomains, UdpProber as _};
+
+    let node = udp_test_node();
+    let generation = Arc::new(parking_lot::RwLock::new(Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+            .unwrap(),
+    )));
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let config = Arc::new(RwLock::new(Arc::new(Config {
+        nodes: vec![node.clone()],
+        ..Config::default()
+    })));
+    let groups = Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+        &[],
+        std::slice::from_ref(&node),
+    ))));
+
+    let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&resolved);
+    let quic_resolver: crate::outbound::ResolveHook = Arc::new(move |_, _| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Err(honk_outbound::proxy::PacketRejection::Capacity.into()) })
+    });
+    let dns_resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(anyhow::Error::new(
+                honk_outbound::proxy::PacketRejection::Capacity,
+            ))
+        })
+    });
+    let prober = ProxyUdpProber::new(
+        config,
+        Arc::new(registry),
+        generation,
+        Arc::new(StatsManager::new()),
+        UdpDnsProbeTarget::new(vec!["dns.example:53".into()], Some(dns_resolver)),
+        Some(Arc::new(QuicScoreProbeTarget::new(
+            "https://quic.example/".into(),
+            Some(quic_resolver),
+            Arc::default(),
+            true,
+        ))),
+        groups,
+    );
+    let outcome = prober
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::DNS_ONLY,
+            Duration::from_millis(50),
+            Default::default(),
+        )
+        .await;
+    assert!(outcome.dns.is_none());
+    assert!(outcome.data_path.is_none());
+    assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let data = prober
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::DATA_ONLY,
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
+    assert!(data.dns.is_none());
+    assert!(honk_outbound::proxy::is_packet_rejection(
+        &data.data_path.unwrap().unwrap_err()
+    ));
+    assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 1);
 }

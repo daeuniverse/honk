@@ -1,8 +1,7 @@
 use super::*;
 use super::{UdpTerminal, UplinkStall};
-use honk_outbound::proxy::{
-    DialFailureScope, PacketRejection, QuicSendAttempt, dial_failure_scope,
-};
+use honk_outbound::proxy::{PacketRejection, QuicSendAttempt, dial_failure_scope};
+use honk_outbound::{FaultOrigin, FaultPhase};
 use std::task::Poll;
 
 #[cfg(test)]
@@ -338,54 +337,51 @@ pub(super) fn score_driver_outcome(
             ScoreOutcome::Cancelled
         };
     }
-    if let Err(error) = result
-        && matches!(
-            honk_outbound::proxy::packet_error_class(error),
-            honk_outbound::proxy::PacketErrorClass::Rejected
-        )
-    {
-        return ScoreOutcome::from_io_error(error);
-    }
-    if let Err(error) = result
-        && is_local_reply_error(error)
-    {
+    let Err(error) = result else {
+        return ScoreOutcome::Success;
+    };
+    if is_local_reply_error(error) {
         return ScoreOutcome::Cancelled;
     }
-    let outcome = if endpoint.quic_path_stalled() {
-        ScoreOutcome::NodeFailure
-    } else {
-        match result {
-            Ok(()) => ScoreOutcome::Success,
-            Err(error)
-                if matches!(
-                    honk_outbound::proxy::packet_error_class(error),
-                    honk_outbound::proxy::PacketErrorClass::Congestion
-                ) =>
-            {
-                ScoreOutcome::Cancelled
-            }
-            Err(error) if is_reply_idle_timeout(error) => {
-                if endpoint.has_reply() {
-                    ScoreOutcome::Success
-                } else {
-                    ScoreOutcome::Timeout
-                }
-            }
-            Err(error) => ScoreOutcome::from_io_error(error),
+    let origin = transport_fault(endpoint.packet_transport(), error, endpoint.has_reply());
+    let outcome = match origin {
+        FaultOrigin::Ambiguous { .. }
+            if honk_outbound::proxy::packet_error_class(error)
+                == honk_outbound::proxy::PacketErrorClass::Congestion =>
+        {
+            ScoreOutcome::Cancelled
         }
+        FaultOrigin::Ambiguous { .. } if is_reply_idle_timeout(error) && endpoint.has_reply() => {
+            ScoreOutcome::Success
+        }
+        origin => origin.to_score_outcome(),
     };
     if let Some(evidence) = &endpoint.evidence
         && evidence.is_route()
     {
-        let scope = result
-            .as_ref()
-            .err()
-            .map_or(DialFailureScope::Unattributed, |error| {
-                dial_failure_scope(error)
-            });
-        return evidence.score_failure(outcome, scope);
+        return evidence.score_failure(outcome, dial_failure_scope(error));
     }
     outcome
+}
+
+pub(super) fn transport_fault(
+    transport: Option<&dyn honk_outbound::PacketTransport>,
+    error: &io::Error,
+    replied: bool,
+) -> FaultOrigin {
+    let origin = FaultOrigin::from_cause(error, FaultPhase::after_setup(replied));
+    // A watchdog may explain a deadline or backpressure, never an unrelated stream reset.
+    if matches!(origin, FaultOrigin::Ambiguous { .. })
+        && (error.kind() == io::ErrorKind::TimedOut
+            || honk_outbound::proxy::packet_error_class(error)
+                == honk_outbound::proxy::PacketErrorClass::Congestion)
+        && let Some(episode) = transport.and_then(|t| t.quic_stall_episode())
+    {
+        return FaultOrigin::NodeFault {
+            episode: Some(episode),
+        };
+    }
+    origin
 }
 
 fn report_flow_failure(
@@ -399,11 +395,13 @@ fn report_flow_failure(
     {
         evidence.report_failure(error);
     } else {
-        alive_set.apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
+        let origin = transport_fault(endpoint.packet_transport(), error, endpoint.has_reply());
+        alive_set.apply_bare_health_effect(
             endpoint.node_id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             family,
-        ));
+            origin.bare_health_effect(),
+        );
     }
 }
 
@@ -1057,7 +1055,7 @@ async fn send_one(
         && !endpoint_retired
         && let Err(PacketSendFailure::Transport(error)) = &result
     {
-        endpoint.fail_source(ScoreOutcome::from_io_error(error), error);
+        endpoint.fail_source(error);
     }
     settle_send(
         endpoint,

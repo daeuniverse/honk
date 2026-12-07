@@ -51,6 +51,7 @@ impl QuicPathHealth {
             )),
             path_stalled: AtomicBool::new(false),
             telemetry_enabled: AtomicBool::new(false),
+            carrier_fault: Default::default(),
         })
     }
 
@@ -386,9 +387,17 @@ impl QuicPathHealth {
                 .store(path_state(next_epoch, false), Ordering::Release);
             return false;
         }
+        self.carrier_fault.record_stall();
         self.path_stalled.store(true, Ordering::Release);
         conn.close(0, b"QUIC path stalled");
         true
+    }
+
+    pub(crate) fn stall_episode(&self) -> Option<u64> {
+        if !self.is_stalled() {
+            return None;
+        }
+        crate::proxy::node_failure_episode(&self.carrier_fault.get()?).flatten()
     }
 
     fn path_stall_timeout(&self) -> Duration {
@@ -457,4 +466,25 @@ pub(crate) fn spawn_quic_path_watchdog(conn: QuicConnection, health: Arc<QuicPat
             }
         }
     });
+}
+
+#[cfg(test)]
+impl Default for QuicPathHealth {
+    fn default() -> Self {
+        Self {
+            ack_state: AtomicU64::new(0),
+            last_acked_packets: AtomicU64::new(0),
+            sampled_acked_packets: AtomicU64::new(0),
+            sampled_sent_ack_eliciting_packets: AtomicU64::new(0),
+            waiting_sent_baseline: AtomicU64::new(0),
+            waiting_acked_baseline: AtomicU64::new(0),
+            unacked_since_ms: AtomicU64::new(0),
+            last_sample_ms: AtomicU64::new(path_now_millis()),
+            send_timeout_ms: AtomicU64::new(1_000),
+            path_stall_timeout_ms: AtomicU64::new(10_000),
+            path_stalled: AtomicBool::new(false),
+            telemetry_enabled: AtomicBool::new(false),
+            carrier_fault: Default::default(),
+        }
+    }
 }

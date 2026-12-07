@@ -158,7 +158,7 @@ For `quic_probe`, the startup target or client failed in one of these ways:
 - Its host does not resolve.
 - The QUIC client cannot be built.
 
-The probe target is chosen at startup. Reason `restart_required` means a reload added a Score group to a process that started without one.
+Adding the first Score group by reload enables probes against the configured target. Removing the last Score group clears its degradation. A rejected reload changes neither.
 
 For `pname_routing`, absent hooks leave `pname()` conditions without a process name: positive conditions never match, and negated conditions always match. Reason `comm_fallback` means conditions use the thread name instead of argv.
 

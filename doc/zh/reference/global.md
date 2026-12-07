@@ -361,7 +361,7 @@ dae 全局标量沿用 honk 既有的十六进制优先规则：`10` 和 `0x10` 
 
 dae 配置中的 `check_tolerance` 仍可通过 reload 更新 URLTest 组的容差。组级检查 URL 和直接连接探测仍沿现有路径动态更新。reload `utls_imitate` 只保存兼容配置值，不改变指纹。
 
-Score 组还会对第一个 `tcp_check_url` 发起 QUIC 握手探测。该 URL 必须以小写 `https://` 开头，否则此探测关闭，Score 只使用其他探测，并由 `quic_probe` 降级项报告。QUIC 目标只在启动时建立，因此 reload 新增第一个 Score 组时会报告原因 `restart_required`，直到下次重启。
+Score 组还会对第一个 `tcp_check_url` 发起 QUIC 握手探测。重载新增第一个 Score 组即可启用，无需重启。URL 必须以小写 `https://` 开头，否则 Score 只使用其他探测，并通过 `quic_probe` 报告降级。
 
 UDP DNS 目标在启动时按健康检查超时尝试初始化。本地拒绝或初始化超时会让配置目标保持待定，留给后续健康检查周期重试；honk 不替换默认目标，也不降低节点健康状态，独立的 QUIC 检查仍可继续。首次成功解析出的地址随后保持固定。延后的解析和 DNS 交换共用同一次探测的绝对期限；普通解析失败保留原有的默认回退。
 

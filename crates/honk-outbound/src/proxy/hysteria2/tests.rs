@@ -963,7 +963,7 @@ async fn test_udp_transport_datagram_echo() {
 }
 
 #[tokio::test]
-async fn udp_carrier_close_is_node_failure() {
+async fn udp_local_carrier_close_is_not_node_failure() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
     let handler = Hysteria2Handler::new();
@@ -979,17 +979,70 @@ async fn udp_carrier_close_is_node_failure() {
         .await
         .unwrap();
     let (conn, _) = client.connection(timeout).await.unwrap();
-    conn.close(0, b"carrier closed");
-    let error = transport.send_packet(b"query").await.unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
-    );
-    let error = tokio::time::timeout(timeout, transport.recv_packet(&mut [0; 32]))
+    crate::proxy::tests::assert_udp_local_close_is_not_node_failure(conn, &*transport, timeout)
+        .await;
+}
+
+#[tokio::test]
+async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
+    let (endpoint, server_addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let peer_tx = peer_tx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let _ = peer_tx.send(conn.clone()).await;
+                handle_connection(conn, TEST_PASSWORD, Duration::ZERO, 0, true).await;
+            });
+        }
+    });
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = Hysteria2Handler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut transports = Vec::with_capacity(10);
+    for i in 0..10u16 {
+        let target: SocketAddr = format!("192.0.2.53:{}", 5000 + i).parse().unwrap();
+        transports.push(
+            handler
+                .udp_transport_via_client(Arc::clone(&client), target, None, timeout)
+                .await
+                .unwrap(),
+        );
+    }
+    let peer_conn = tokio::time::timeout(timeout, peer_rx.recv())
         .await
         .unwrap()
-        .unwrap_err();
-    assert!(crate::group::ScoreOutcome::from_io_error(&error).is_node_failure());
+        .unwrap();
+    let refs: Vec<&dyn PacketTransport> = transports
+        .iter()
+        .map(|t| &**t as &dyn PacketTransport)
+        .collect();
+    let ep1 =
+        crate::proxy::tests::assert_udp_peer_close_shares_single_episode(peer_conn, &refs, timeout)
+            .await;
+    // A second physical connection produces a distinct episode.
+    let t2 = handler
+        .udp_transport_via_client(
+            Arc::clone(&client),
+            "192.0.2.53:6000".parse().unwrap(),
+            None,
+            timeout,
+        )
+        .await
+        .unwrap();
+    let peer_conn2 = tokio::time::timeout(timeout, peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ep2 = crate::proxy::tests::assert_udp_peer_close_shares_single_episode(
+        peer_conn2,
+        &[&*t2 as &dyn PacketTransport],
+        timeout,
+    )
+    .await;
+    assert_ne!(ep1, ep2);
 }
 
 #[tokio::test]

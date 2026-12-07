@@ -27,8 +27,13 @@ use honk_outbound::proxy::{
 };
 use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
+use honk_outbound::{AmbiguousKind, FaultOrigin, FaultPhase};
 
 const MAX_RETIRED_REPLY_PEERS: usize = 64;
+const NO_REPLY_TIMEOUT: FaultOrigin = FaultOrigin::Ambiguous {
+    phase: FaultPhase::PostSetupNoReply,
+    kind: AmbiguousKind::Timeout,
+};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -336,7 +341,7 @@ impl SourceOwner {
         changed
     }
 
-    fn start_retiring_without_reply(&self) -> bool {
+    fn start_retiring_without_reply(&self, origin: FaultOrigin) -> bool {
         let changed = {
             let mut state = self.state.lock();
             if state.retirement.is_some()
@@ -347,7 +352,7 @@ impl SourceOwner {
                 false
             } else {
                 state.retirement = Some(SourceRetirement::Failure(
-                    ScoreOutcome::Timeout,
+                    origin.to_score_outcome(),
                     DialFailureScope::Unattributed,
                 ));
                 true
@@ -374,9 +379,17 @@ impl SourceOwner {
         self.uplink_stall.admitted();
     }
 
-    pub(super) fn fail(&self, outcome: ScoreOutcome, error: Option<&io::Error>) {
+    pub(super) fn fail(&self, error: &io::Error) {
         if let Some(pool) = self.pool.upgrade() {
-            pool.fail_source(self, outcome, error);
+            let origin = match super::driver::transport_fault(
+                Some(self.transport.packet_transport()),
+                error,
+                self.has_reply.load(Ordering::Acquire),
+            ) {
+                FaultOrigin::NodeFault { episode: None } => FaultOrigin::shared_node_failure(),
+                origin => origin,
+            };
+            pool.fail_source(self, origin, Some(error));
         }
     }
     #[cfg(test)]
@@ -453,11 +466,21 @@ impl SourceOwner {
         }
     }
 
+    fn no_reply_origin(&self) -> FaultOrigin {
+        self.transport
+            .packet_transport()
+            .quic_stall_episode()
+            .map_or(NO_REPLY_TIMEOUT, |ep| FaultOrigin::NodeFault {
+                episode: Some(ep),
+            })
+    }
+
     fn flow_idle_expired(&self) {
+        let origin = self.no_reply_origin();
         if let Some(pool) = self.pool.upgrade()
-            && self.start_retiring_without_reply()
+            && self.start_retiring_without_reply(origin)
         {
-            pool.finish_source_failure(self, ScoreOutcome::Timeout, None);
+            pool.finish_source_failure(self, origin, None);
         }
     }
 
@@ -470,7 +493,7 @@ impl SourceOwner {
             } else if self.has_reply.load(Ordering::Acquire) {
                 pool.retire_replied_source(self);
             } else {
-                pool.fail_source(self, ScoreOutcome::Timeout, None);
+                pool.fail_source(self, self.no_reply_origin(), None);
             }
         }
     }
@@ -743,8 +766,8 @@ impl SourceEndpoint {
         self.owner.transport.packet_transport()
     }
 
-    pub(super) fn fail(&self, outcome: ScoreOutcome, error: &io::Error) {
-        self.owner.fail(outcome, Some(error));
+    pub(super) fn fail(&self, error: &io::Error) {
+        self.owner.fail(error);
     }
 
     pub(super) fn uplink_stall(&self) -> &UplinkStall {
@@ -900,7 +923,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
             Err(error) => {
                 pipe.flush_all().await;
                 if owner.is_ready() && !owner.handle_transport_error(&error) {
-                    owner.fail(ScoreOutcome::from_io_error(&error), Some(&error));
+                    owner.fail(&error);
                 }
                 return;
             }
@@ -1129,35 +1152,30 @@ impl UdpEndpointPool {
         }
     }
 
-    fn fail_source(&self, owner: &SourceOwner, outcome: ScoreOutcome, error: Option<&io::Error>) {
+    fn fail_source(&self, owner: &SourceOwner, origin: FaultOrigin, error: Option<&io::Error>) {
         if !packet_binding_active(owner.packet_source.as_ref()) {
             self.retire_interrupted_source(owner);
             return;
         }
-        let outcome = if outcome == ScoreOutcome::NodeFailure {
-            ScoreOutcome::shared_node_failure()
-        } else {
-            outcome
-        };
         let scope = error.map_or(DialFailureScope::Unattributed, |error| {
             dial_failure_scope(error)
         });
-        if owner.start_retiring(SourceRetirement::Failure(outcome, scope)) {
-            self.finish_source_failure(owner, outcome, error);
+        if owner.start_retiring(SourceRetirement::Failure(origin.to_score_outcome(), scope)) {
+            self.finish_source_failure(owner, origin, error);
         }
     }
 
     fn finish_source_failure(
         &self,
         owner: &SourceOwner,
-        outcome: ScoreOutcome,
+        origin: FaultOrigin,
         error: Option<&io::Error>,
     ) {
         let terminal = self.terminal.load(Ordering::Acquire);
         let outcome = if terminal {
             ScoreOutcome::Shutdown
         } else {
-            outcome
+            origin.to_score_outcome()
         };
         let scope = error.map_or(DialFailureScope::Unattributed, |error| {
             dial_failure_scope(error)
@@ -1179,13 +1197,31 @@ impl UdpEndpointPool {
                 }
                 return;
             }
-            owner
-                .alive_set
-                .apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
-                    owner.node_id,
-                    honk_outbound::alive::ProbeDomain::DataUdp,
-                    owner.health_family,
-                ));
+            // A dead shared association or a terminal send deadline belongs to the source,
+            // not to its last view. QUIC stream resets do not prove carrier loss.
+            let health = match origin {
+                FaultOrigin::Ambiguous { .. }
+                    if error.is_some_and(|error| {
+                        !matches!(
+                            owner._runtime.node.protocol(),
+                            honk_config::types::NodeProtocol::Hysteria2
+                                | honk_config::types::NodeProtocol::Tuic
+                                | honk_config::types::NodeProtocol::Juicity
+                        ) && (error.kind() == io::ErrorKind::TimedOut
+                            || honk_outbound::proxy::packet_error_class(error)
+                                == honk_outbound::proxy::PacketErrorClass::ConnectionDead)
+                    }) =>
+                {
+                    FaultOrigin::NodeFault { episode: None }
+                }
+                _ => origin,
+            };
+            owner.alive_set.apply_bare_health_effect(
+                owner.node_id,
+                honk_outbound::alive::ProbeDomain::DataUdp,
+                owner.health_family,
+                health.bare_health_effect(),
+            );
         }
     }
 }

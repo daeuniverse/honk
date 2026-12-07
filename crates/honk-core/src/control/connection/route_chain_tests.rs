@@ -692,12 +692,13 @@ async fn a_route_success_clears_the_leaf_failure_streak() {
     let (_control, handle) = control(&[&front, &land], &[&front], &land);
     let generation = handle.runtime_registry.read().clone();
     let fail = |node: &Node| {
-        super::super::report_dial_failure_if_current(
+        super::super::report_dial_failure_origin_if_current(
             &generation,
             &handle.alive_set,
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
         )
     };
 
@@ -746,12 +747,13 @@ async fn a_chain_leaf_ending_at_the_exit_reports_its_success() {
     let (_control, handle) = control(&[&front, &land, &chain], &[&chain], &land);
     let generation = handle.runtime_registry.read().clone();
     let fail = |node: &Node| {
-        super::super::report_dial_failure_if_current(
+        super::super::report_dial_failure_origin_if_current(
             &generation,
             &handle.alive_set,
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
         )
     };
 

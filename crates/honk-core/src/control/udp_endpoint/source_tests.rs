@@ -958,7 +958,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     ));
     let remote_end = io::Error::new(io::ErrorKind::ConnectionAborted, "remote source END");
     assert!(!owner.handle_transport_error(&remote_end));
-    owner.fail(ScoreOutcome::from_io_error(&remote_end), Some(&remote_end));
+    owner.fail(&remote_end);
     assert!(!alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
@@ -1005,7 +1005,9 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let replacement = attachment_c.owner();
     assert!(!Arc::ptr_eq(&owner, &replacement));
     let endpoint_c = install_source(&pool, lease_c, attachment_c, target_c, &stats, node.id);
-    owner.fail(ScoreOutcome::NodeFailure, None);
+    owner.fail(&io::Error::other(honk_outbound::proxy::NodeFailure(
+        anyhow::anyhow!("old source failed"),
+    )));
     drop(owner);
     endpoint_c.send_packet(b"to-c", true).await.unwrap();
     let replacement_new = next_data_frame(&mut events, &mut replies).await;

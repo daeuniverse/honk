@@ -125,16 +125,38 @@ pub struct UdpProbeOutcome {
     pub observations: [Option<HealthObservation>; 2],
 }
 
+/// Explicit UDP probe domains requested for a single UDP probe invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpProbeDomains {
+    pub dns: bool,
+    pub data: bool,
+}
+
+impl UdpProbeDomains {
+    pub const BOTH: Self = Self {
+        dns: true,
+        data: true,
+    };
+    pub const DNS_ONLY: Self = Self {
+        dns: true,
+        data: false,
+    };
+    pub const DATA_ONLY: Self = Self {
+        dns: false,
+        data: true,
+    };
+}
+
 /// UDP health check prober; implementations own timeouts and cancel-join.
 pub trait UdpProber: Send + Sync {
     fn probe_udp(
         &self,
         node_id: Uuid,
+        domains: UdpProbeDomains,
         timeout: Duration,
         cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>>;
 }
-
 pub type UdpProberRef = Arc<dyn UdpProber>;
 
 /// Probe death threshold: 3 failures (ranking demotion covers the fast path).
@@ -236,7 +258,12 @@ pub struct AliveDialerSet {
     group_check_urls: RwLock<HashMap<String, String>>,
     url_member_resolver: RwLock<Option<UrlMemberResolver>>,
     url_check_ips: RwLock<HashMap<String, Vec<SocketAddr>>>,
+    probe_limit: usize,
+    probe_semaphore: Arc<tokio::sync::Semaphore>,
+    runtime_registry: std::sync::OnceLock<std::sync::Weak<PublishedRuntime>>,
 }
+
+type PublishedRuntime = RwLock<Arc<crate::runtime::OutboundRuntimeRegistry>>;
 
 pub const DEFAULT_DIRECT_CHECK_ADDR: &str = "223.5.5.5:53";
 
@@ -248,6 +275,11 @@ fn probe_backoff(base: Duration, max: Duration, consecutive_failures: u32) -> Du
 
 impl AliveDialerSet {
     pub fn new() -> Self {
+        Self::with_probe_concurrency(crate::urltest::URLTEST_MAX_CONCURRENT)
+    }
+
+    pub(crate) fn with_probe_concurrency(concurrency: usize) -> Self {
+        let probe_limit = concurrency.max(1);
         const TRIGGER_QUEUE_CAPACITY: usize = 256;
         let (tx, rx) = tokio::sync::mpsc::channel(TRIGGER_QUEUE_CAPACITY);
         let (health_mode, _) = tokio::sync::watch::channel(runner::HealthMode::Running);
@@ -294,6 +326,9 @@ impl AliveDialerSet {
             group_check_urls: RwLock::new(HashMap::new()),
             url_member_resolver: RwLock::new(None),
             url_check_ips: RwLock::new(HashMap::new()),
+            probe_limit,
+            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(probe_limit)),
+            runtime_registry: Default::default(),
         }
     }
 
@@ -304,6 +339,15 @@ impl AliveDialerSet {
 
     pub fn set_direct_check_addr(&self, addr: String) {
         *self.direct_check_addr.write() = addr;
+    }
+
+    /// Bind raw TCP health probes to the control plane's live runtime registry
+    /// so `probe_node_tcp` obeys generation and process dial permits.
+    pub fn set_runtime_registry(&self, registry: &crate::runtime::SharedRuntimeRegistry) {
+        assert!(
+            self.runtime_registry.set(Arc::downgrade(registry)).is_ok(),
+            "runtime registry bound twice"
+        );
     }
 
     pub async fn set_http_probe(

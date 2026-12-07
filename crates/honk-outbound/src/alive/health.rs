@@ -234,16 +234,33 @@ impl AliveDialerSet {
             }
             ProbeFailure(id, domain, family)
             | TrafficFailure(id, domain, family)
-            | ForceDown(id, domain, family) => {
-                let change = self.apply_failure(
+            | ForceDown(id, domain, family)
+            | TrafficFailureEpisode(id, domain, family, _)
+            | BareDialFailure(id, domain, family, _) => {
+                let episode = match signal {
+                    TrafficFailureEpisode(.., ep) => Some(ep),
+                    BareDialFailure(.., ep) => ep,
+                    _ => None,
+                };
+                let Some(change) = self.apply_failure(
                     id,
                     domain,
                     family,
                     matches!(signal, ForceDown(..)),
                     !matches!(signal, ProbeFailure(..)),
                     None,
-                );
+                    episode,
+                ) else {
+                    return;
+                };
+                let dial = matches!(signal, BareDialFailure(..));
+                if dial {
+                    self.record_dial_failure(id, domain, family);
+                }
                 self.notify_probe_change(change, id, domain, family, false, || true);
+                if dial {
+                    self.notify_check_tcp(id);
+                }
             }
             TrafficSuccess(id, domain, family) => {
                 if let Some(notify) = self.settle_available_traffic(id, domain, family) {
@@ -256,6 +273,30 @@ impl AliveDialerSet {
                         .get_or_create_collection(id, alive_index(domain, family))
                         .record_dial_failure();
                 }
+            }
+        }
+    }
+
+    /// Apply a projected bare-node [`crate::HealthEffect`] without routing through Score.
+    pub fn apply_bare_health_effect(
+        &self,
+        node_id: Uuid,
+        domain: ProbeDomain,
+        family: IpVersion,
+        effect: crate::HealthEffect,
+    ) {
+        match effect {
+            crate::HealthEffect::None => {}
+            crate::HealthEffect::TrafficSuccess => {
+                self.apply_signal(HealthSignal::TrafficSuccess(node_id, domain, family));
+            }
+            crate::HealthEffect::TrafficFailure { episode: Some(ep) } => {
+                self.apply_signal(HealthSignal::TrafficFailureEpisode(
+                    node_id, domain, family, ep,
+                ));
+            }
+            crate::HealthEffect::TrafficFailure { episode: None } => {
+                self.apply_signal(HealthSignal::TrafficFailure(node_id, domain, family));
             }
         }
     }
@@ -298,10 +339,19 @@ impl AliveDialerSet {
         family: IpVersion,
         event: u64,
     ) -> bool {
-        self.apply_failure(node_id, ProbeDomain::Tcp, family, false, true, Some(event))
-            == ProbeChange::Node
+        self.apply_failure(
+            node_id,
+            ProbeDomain::Tcp,
+            family,
+            false,
+            true,
+            Some(event),
+            None,
+        ) == Some(ProbeChange::Node)
     }
 
+    /// A replay is not an accepted failure, even if neither would change liveness.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_failure(
         &self,
         node_id: Uuid,
@@ -310,19 +360,15 @@ impl AliveDialerSet {
         force: bool,
         is_traffic: bool,
         routed_event: Option<u64>,
-    ) -> ProbeChange {
+        episode: Option<u64>,
+    ) -> Option<ProbeChange> {
         // Builtins are not candidates: direct failures reflect local egress and
         // block refusals are policy working; keep liveness verdicts suppressed.
         if node_id == DIRECT_NODE_ID || node_id == BLOCK_NODE_ID {
-            return ProbeChange::None;
+            return Some(ProbeChange::None);
         }
         let idx = alive_index(domain, ipver);
-        if !force && self.is_in_grace_period(node_id) {
-            let first = self
-                .store
-                .with_node_state(node_id, |node| node.record_sample(idx));
-            return ProbeChange::from_evidence(false, first);
-        }
+        let grace = !force && self.is_in_grace_period(node_id);
         let threshold = if is_traffic {
             traffic_failure_threshold(domain)
         } else {
@@ -330,6 +376,16 @@ impl AliveDialerSet {
         };
         let (changed, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
+            if let Some(ep) = episode {
+                if ep <= e.last_traffic_failure_episode {
+                    return None;
+                }
+                e.last_traffic_failure_episode = ep;
+            }
+            // Grace suppresses liveness penalties, not the first real dial's ranking evidence.
+            if grace {
+                return Some((false, node.record_sample(idx)));
+            }
             let was = e.alive;
             e.consecutive_successes = 0;
             if force {
@@ -360,15 +416,18 @@ impl AliveDialerSet {
             if changed || force {
                 e.route_down_at = routed_event.unwrap_or(0);
             }
-            (changed, node.record_sample(idx))
-        });
-        if !is_traffic {
+            Some((changed, node.record_sample(idx)))
+        })?;
+        if !is_traffic && !grace {
             // Probe counters own liveness/cooldown; ranking strikes are reserved for real dial failures.
             self.store
                 .get_or_create_collection(node_id, idx)
                 .mark_probe_unavailable();
         }
-        ProbeChange::from_evidence(changed && !force, first || changed)
+        Some(ProbeChange::from_evidence(
+            changed && !force,
+            first || changed,
+        ))
     }
 
     /// Apply the traffic sample now and defer callbacks until the caller releases its guards.

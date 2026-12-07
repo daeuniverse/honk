@@ -116,9 +116,9 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn record_quic_send_timeout(&self, _token: QuicSendToken) {}
     /// Record a non-timeout send failure so a failed send cannot arm a path wait.
     fn record_quic_send_failure(&self, _token: QuicSendToken) {}
-    /// Whether this transport's shared QUIC path was retired by the watchdog.
-    fn quic_path_stalled(&self) -> bool {
-        false
+    /// A watchdog-confirmed stall, not a later close or an unrelated stream error.
+    fn quic_stall_episode(&self) -> Option<u64> {
+        None
     }
     /// Whether a driver send deadline is packet-local congestion rather than
     /// evidence that the tunnel died. Stream-framed transports keep the safe
@@ -462,8 +462,8 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
     fn record_quic_send_failure(&self, token: QuicSendToken) {
         self.inner.record_quic_send_failure(token);
     }
-    fn quic_path_stalled(&self) -> bool {
-        self.inner.quic_path_stalled()
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.inner.quic_stall_episode()
     }
     fn send_timeout_is_congestion(&self) -> bool {
         self.inner.send_timeout_is_congestion()

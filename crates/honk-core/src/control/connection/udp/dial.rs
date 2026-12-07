@@ -396,12 +396,13 @@ impl ControlPlaneHandle {
                         if standalone_udp_target(target)
                             && let Some(owner) = target.failure_owner(error)
                         {
-                            report_dial_failure_if_current(
+                            report_dial_failure_origin_if_current(
                                 &runtime_generation,
                                 &alive_set,
                                 owner,
                                 ProbeDomain::DataUdp,
                                 scheduler_ipver,
+                                error,
                             );
                         }
                     },

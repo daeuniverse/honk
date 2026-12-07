@@ -14,21 +14,23 @@ fn overall_dial_timeout(connect_timeout: std::time::Duration) -> std::time::Dura
         .max(std::time::Duration::from_secs(10))
 }
 
-pub(in crate::control) fn report_dial_failure_if_current(
+pub(in crate::control) fn report_dial_failure_origin_if_current(
     generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
     alive_set: &honk_outbound::alive::AliveDialerSet,
     node_id: uuid::Uuid,
     domain: honk_outbound::alive::ProbeDomain,
     ipver: honk_outbound::alive::IpVersion,
+    error: &anyhow::Error,
 ) {
     if generation.is_shutdown() {
         return;
     }
-    alive_set.apply_signal(honk_outbound::alive::HealthSignal::TrafficFailure(
-        node_id, domain, ipver,
-    ));
-    alive_set.record_dial_failure(node_id, domain, ipver);
-    alive_set.notify_check_tcp(node_id);
+    let origin = honk_outbound::FaultOrigin::from_error(error, honk_outbound::FaultPhase::PreSetup);
+    if let honk_outbound::HealthEffect::TrafficFailure { episode } = origin.bare_health_effect() {
+        alive_set.apply_signal(honk_outbound::alive::HealthSignal::BareDialFailure(
+            node_id, domain, ipver, episode,
+        ));
+    }
 }
 
 pub(in crate::control) mod handoff;

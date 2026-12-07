@@ -1,5 +1,7 @@
 use super::*;
 use crate::control::netstack::{DirectRelayOwner, FlowIo};
+#[cfg(packet_datapath)]
+use crate::observe::meter::CoreFlowMeter;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::ProxyStream;
 use honk_outbound::runtime::flow_observation::{self, FlowObserver};
@@ -101,7 +103,7 @@ impl PacketFlow {
 pub(super) struct WorkerRemote<'a> {
     pub(super) accounting: &'a mut Option<RemoteAccounting>,
     pub(super) copy_credit: MemoryReservation,
-    pub(super) score: Option<&'a crate::group::ScoreReporter>,
+    pub(super) meter: Option<&'a CoreFlowMeter>,
     pub(super) direct_fallback: Option<DirectFallback<'a>>,
 }
 
@@ -125,6 +127,21 @@ impl<'a> DirectFallback<'a> {
 impl Drop for DirectFallback<'_> {
     fn drop(&mut self) {
         self.stats.record_direct_attach_fallback(self.bound);
+    }
+}
+
+#[cfg(packet_datapath)]
+impl crate::control::netstack::RemoteCounters {
+    pub(in crate::control) fn for_relay(
+        progress: &relay::RelayProgress,
+        meter: Option<&CoreFlowMeter>,
+    ) -> Self {
+        Self {
+            download: Arc::clone(&progress.download),
+            outbound: progress.outbound.clone(),
+            // Recording observes accepted uploads in the relay, not remote download progress.
+            observe_live: meter.is_some_and(|meter| meter.score.is_some()),
+        }
     }
 }
 
@@ -398,11 +415,8 @@ impl TcpFlow {
         let Self::Packet(packet) = self else {
             unreachable!("only the worker flow can bind a remote stream");
         };
-        let counters = crate::control::netstack::RemoteCounters {
-            download: Arc::clone(&progress.download),
-            outbound: progress.outbound.clone(),
-            observe_live: remote.score.is_some(),
-        };
+        let counters = crate::control::netstack::RemoteCounters::for_relay(&progress, remote.meter);
+        let observe_live = counters.observe_live;
         let attached = tokio::select! {
             biased;
             () = wait_for_close(close) => {
@@ -426,7 +440,7 @@ impl TcpFlow {
                 .stream
                 .remote_progress()
                 .expect("bound remote stream"),
-            score: remote.score.cloned(),
+            score: remote.meter.and_then(|m| m.score.clone()),
             accepted: 0,
         });
         let mut result = 'relay: {
@@ -446,7 +460,7 @@ impl TcpFlow {
                     accepted_download.accepted()
                 }),
             );
-            if accounting.score.is_some() {
+            if observe_live {
                 tokio::pin!(operation);
                 loop {
                     accounting.publish();

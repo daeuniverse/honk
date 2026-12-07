@@ -63,28 +63,11 @@ impl RelayCompletion {
 }
 
 fn accepted_transfer(
-    reporter: Option<&crate::group::ScoreReporter>,
-    observation: &ConnectionObservation,
+    meter: Option<&crate::observe::meter::CoreFlowMeter>,
 ) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
-    let reporter = reporter.cloned();
-    let flow = observation.flow().cloned();
-    if reporter.is_none() && flow.is_none() {
-        return None;
-    }
+    let meter = meter?.clone();
     Some(Arc::new(move |upload, download| {
-        if let Some(reporter) = &reporter {
-            if upload != 0 {
-                reporter.tx(upload);
-            }
-            if download != 0 {
-                reporter.rx(download);
-            }
-        }
-        if upload != 0
-            && let Some(flow) = &flow
-        {
-            flow.accepted_send();
-        }
+        meter.transfer(upload, download);
     }))
 }
 
@@ -1117,6 +1100,15 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
+                let flow_meter = crate::observe::meter::CoreFlowMeter::assemble(
+                    score_reporter.clone(),
+                    observation.flow().cloned(),
+                );
+                let bare_health_owner = (route_traffic.is_none()
+                    && target.node.id != honk_config::config::DIRECT_NODE_ID
+                    && target.node.id != honk_config::config::BLOCK_NODE_ID)
+                    .then_some(target.node.id);
+                let bare_health = bare_health_owner.map(|id| (id, Arc::clone(&conn_download)));
                 let mut conn_progress = relay::RelayProgress {
                     upload: conn_upload,
                     download: conn_download,
@@ -1140,7 +1132,7 @@ impl ControlPlaneHandle {
                         stream,
                         proxy_stream,
                         &conn_progress,
-                        score_reporter.is_some() || observation.flow().is_some(),
+                        flow_meter.is_some(),
                         close_signal.as_ref(),
                     ) {
                         Ok(worker::DirectStart::Submitted(observer, credit, tun_lease)) => {
@@ -1156,7 +1148,9 @@ impl ControlPlaneHandle {
                                 flow,
                                 observer,
                                 close: close_signal.clone(),
-                                score: score_reporter,
+                                meter: flow_meter,
+                                bare_health: bare_health_owner
+                                    .map(|id| (Arc::clone(&self.alive_set), id, health_ipver)),
                                 observation: std::mem::take(&mut observation),
                                 relay_observer: winner_observer,
                                 stats: Arc::clone(&self.stats),
@@ -1241,13 +1235,12 @@ impl ControlPlaneHandle {
                     })
                 };
                 conn_progress.first_response = observation.first_response(first_response);
-                conn_progress.on_transfer =
-                    accepted_transfer(score_reporter.as_ref(), &observation);
+                conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
                 #[cfg(target_os = "linux")]
                 let remote = worker
                     .filter(|_| flow.local().is_some())
-                    .map(|worker| worker.remote(score_reporter.as_ref(), direct_fallback));
+                    .map(|worker| worker.remote(flow_meter.as_ref(), direct_fallback));
                 #[cfg(target_os = "linux")]
                 let buffered_tun = auxiliary.is_none()
                     && !flow.is_local()
@@ -1279,6 +1272,17 @@ impl ControlPlaneHandle {
                     terminal = Some(relay_result.terminal());
                 }
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
+                if let Some((owner, download)) = bare_health
+                    && download.load(std::sync::atomic::Ordering::Relaxed) > 0
+                {
+                    self.alive_set.apply_signal(
+                        honk_outbound::alive::HealthSignal::TrafficSuccess(
+                            owner,
+                            ProbeDomain::Tcp,
+                            health_ipver,
+                        ),
+                    );
+                }
                 match relay_result {
                     RelayCompletion::Closed => {
                         if let Some(reporter) = &score_reporter {

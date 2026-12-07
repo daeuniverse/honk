@@ -216,6 +216,9 @@ async fn urltest_request_impl(
     let addr = cancel
         .scope_resolution(resolve_urltest_address(host, port))
         .await?;
+    let _io = cancel
+        .acquire_io(tokio::time::Instant::now() + timeout)
+        .await?;
     measure_http_probe(
         runtime,
         handler,
@@ -390,7 +393,12 @@ async fn urltest_node_in_generation_impl(
     };
     let result = cancel
         .run(runtime.scope_tasks(generation.scope_dials(Box::pin(async {
-            warm_http_probe(&runtime, warmable, timeout, timeout, warm_feedback).await?;
+            if !runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session) {
+                let _io = cancel
+                    .acquire_io(tokio::time::Instant::now() + timeout)
+                    .await?;
+                warm_http_probe(&runtime, warmable, timeout, timeout, warm_feedback).await?;
+            }
             urltest_request_impl(&runtime, handler, &request, timeout, &cancel).await
         }))))
         .await

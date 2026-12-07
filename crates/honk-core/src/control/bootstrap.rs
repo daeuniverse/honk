@@ -168,6 +168,7 @@ impl ControlPlane {
             .bind_transport_quality(&runtime_registry);
         runtime_registry.activate_background_dial_admission();
         let runtime_registry = runtime_registry.into_shared();
+        alive_set.set_runtime_registry(&runtime_registry);
         info!(
             nofile = resource_budget.effective_nofile,
             fixed = resource_budget.fixed_reserve,
@@ -217,7 +218,6 @@ impl ControlPlane {
             initial_generation,
             &config,
         );
-        let config_arc = Arc::new(RwLock::new(config));
         let initial_runtime =
             crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
                 generation: crate::dns::runtime::RuntimeGeneration::new(0),
@@ -248,29 +248,33 @@ impl ControlPlane {
         // across reloads) instead of the raw system resolver; bootstrap DNS
         // stays for node hostnames and startup. The same hook backs the
         // urltest (clash delay) measurements.
-        {
+        let resolver: crate::outbound::ResolveHook = {
             let service = dns_controller.dns_service();
-            let make_hook = move |service: crate::dns::DnsService| {
-                let hook: crate::outbound::ResolveHook =
-                    Arc::new(move |host: String, port: u16| {
-                        let service = service.clone();
-                        Box::pin(async move {
-                            service.resolve_name(&host).await.map(|addresses| {
-                                addresses
-                                    .ipv4
-                                    .into_iter()
-                                    .chain(addresses.ipv6)
-                                    .map(|ip| std::net::SocketAddr::new(ip, port))
-                                    .collect()
-                            })
-                        })
-                    });
-                hook
-            };
-            alive_set.set_resolver(make_hook(service.clone()));
-            honk_outbound::urltest::set_urltest_resolver(make_hook(service));
-        }
-
+            Arc::new(move |host: String, port: u16| {
+                let service = service.clone();
+                Box::pin(async move {
+                    service.resolve_name(&host).await.map(|addresses| {
+                        addresses
+                            .ipv4
+                            .into_iter()
+                            .chain(addresses.ipv6)
+                            .map(|ip| std::net::SocketAddr::new(ip, port))
+                            .collect()
+                    })
+                })
+            })
+        };
+        alive_set.set_resolver(Arc::clone(&resolver));
+        honk_outbound::urltest::set_urltest_resolver(Arc::clone(&resolver));
+        let quic_score_target = super::probers::quic_probe_url(&config).map(|url| {
+            Arc::new(super::probers::QuicScoreProbeTarget::new(
+                url,
+                Some(resolver),
+                Arc::clone(&degradations),
+                super::probers::needs_quic_probe(&config),
+            ))
+        });
+        let config_arc = Arc::new(RwLock::new(config));
         let control_plane = Self {
             dns_audit: dns_audit_worker,
             config: config_arc,
@@ -316,7 +320,7 @@ impl ControlPlane {
             state_db: None,
             state_tick: cache::StateTick::default(),
             degradations,
-            quic_score_target: None,
+            quic_score_target,
             outbound_id_map,
             resource_budget,
             dns_socket_budget,

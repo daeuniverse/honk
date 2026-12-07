@@ -1195,12 +1195,13 @@ async fn route_udp_preparation_does_not_credit_any_hop() {
     let handle = fixture.control.spawn_handle();
     let fail_all = || {
         for node in &fixture.nodes {
-            crate::control::report_dial_failure_if_current(
+            crate::control::report_dial_failure_origin_if_current(
                 &fixture.generation,
                 &handle.alive_set,
                 node.id,
                 ProbeDomain::DataUdp,
                 IpVersion::V4,
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
             );
         }
     };

@@ -608,7 +608,9 @@ impl StreamAead {
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "VLESS Encryption authentication failed",
+                    crate::proxy::NodeFailure(anyhow::anyhow!(
+                        "VLESS Encryption authentication failed"
+                    )),
                 )
             })
     }
@@ -948,12 +950,9 @@ impl AsyncRead for EncryptedStream {
                         .as_mut()
                         .expect("1-RTT has receive AEAD")
                         .open(&mut wire, b"");
-                    if result.is_err() {
+                    if let Err(error) = result {
                         self.invalidate_ticket();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid VLESS Encryption peer padding",
-                        )));
+                        return Poll::Ready(Err(error));
                     }
                     self.read_phase = ReadPhase::Header;
                     self.read_wire = vec![0; FRAME_HEADER_LEN];
@@ -1006,12 +1005,12 @@ impl AsyncRead for EncryptedStream {
                         .as_mut()
                         .expect("receive AEAD initialized")
                         .open(&mut wire, &header);
-                    let Ok(plaintext_len) = result else {
-                        self.invalidate_ticket();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VLESS Encryption frame authentication failed",
-                        )));
+                    let plaintext_len = match result {
+                        Ok(len) => len,
+                        Err(error) => {
+                            self.invalidate_ticket();
+                            return Poll::Ready(Err(error));
+                        }
                     };
                     debug_assert_eq!(plaintext_len + TAG_LEN, ciphertext_len);
                     if let Some(context) = rekey_context {

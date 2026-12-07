@@ -191,7 +191,6 @@ impl ControlPlane {
                 let c = self.config.read().await;
                 c.global.effective_udp_check_dns().to_vec()
             };
-            let quic_url = super::probers::quic_probe_url(&*self.config.read().await);
             let resolver: crate::outbound::ResolveHook = {
                 let service = self.dns_controller.dns_service();
                 Arc::new(move |host: String, port: u16| {
@@ -208,18 +207,11 @@ impl ControlPlane {
                     })
                 })
             };
-            let dns_probe = UdpDnsProbeTarget::new(dns_raw, Some(resolver.clone()));
+            let dns_probe = UdpDnsProbeTarget::new(dns_raw, Some(resolver));
             match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
                 Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
                 _ => info!("UDP DNS health target initialization deferred to later health checks"),
             }
-            self.quic_score_target = quic_url.map(|url| {
-                Arc::new(QuicScoreProbeTarget::new(
-                    url,
-                    Some(resolver),
-                    Arc::clone(&self.degradations),
-                ))
-            });
             alive_set.set_udp_probe(Arc::new(ProxyUdpProber::new(
                 self.config.clone(),
                 self.proxy_registry.clone(),

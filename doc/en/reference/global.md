@@ -362,7 +362,7 @@ honk captures these inputs at startup. It rejects a reload that changes their ef
 
 DAE `check_tolerance` still updates URLTest group tolerances on reload. Group-specific check URLs and direct checks retain their existing live-update paths. Reloading `utls_imitate` stores the compatibility value but does not change the fingerprint.
 
-Score groups also run a QUIC handshake probe against the first `tcp_check_url`. It needs a URL starting with lowercase `https://`; otherwise the probe is off, Score uses its other probes, and the `quic_probe` degradation reports it. The QUIC target is built only at startup, so a reload that adds the first Score group reports reason `restart_required` until the next restart.
+Score groups also probe the first `tcp_check_url` with a QUIC handshake. Adding the first Score group by reload enables these probes without restarting. The URL must start with lowercase `https://`; otherwise Score uses its other probes and reports the `quic_probe` degradation.
 
 honk starts UDP DNS target initialization at startup, within the health-check timeout. A local refusal or an initialization timeout leaves the configured target pending for a later health cycle. There is no default substitution and no node-health penalty, and independent QUIC checks can continue. The first successfully resolved address stays pinned. Deferred resolution and the DNS exchange share one probe deadline. Ordinary resolution failures keep the existing default fallback.
 

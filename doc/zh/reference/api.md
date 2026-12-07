@@ -157,7 +157,7 @@ TCP 在 copy 读取成功或 splice 写入目标 socket 成功时立即计数，
 - 目标主机无法解析。
 - 无法创建 QUIC 客户端。
 
-探测目标在启动时确定。原因 `restart_required` 表示进程启动时还没有 Score 组，是 reload 之后才加进来的。
+重载新增第一个 Score 组后，会启用已配置目标的探测；移除最后一个 Score 组后，会清除该降级项。重载被拒绝时，两者均保持不变。
 
 就 `pname_routing` 而言，缺少 hook 时 `pname()` 条件拿不到进程名：肯定条件永远不匹配，否定条件总是匹配。原因 `comm_fallback` 表示该条件用的是线程名，不是 argv。
 

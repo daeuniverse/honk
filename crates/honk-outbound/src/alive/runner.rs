@@ -32,9 +32,37 @@ pub enum HealthCheckError {
 pub struct ProbeCancellation {
     mode: Option<tokio::sync::watch::Sender<HealthMode>>,
     resolver_tasks: Option<Arc<crate::runtime::TaskOwner>>,
+    probe_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl ProbeCancellation {
+    /// Standalone callers have no control-plane budget. A queued deadline is a local refusal.
+    pub async fn acquire_io(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<tokio::sync::SemaphorePermit<'_>>, crate::proxy::PacketRejection> {
+        use crate::proxy::PacketRejection::{Cancelled, Capacity};
+        if self.is_cancelled() {
+            return Err(Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Capacity);
+        }
+        let Some(gate) = &self.probe_semaphore else {
+            return Ok(None);
+        };
+        let permit = self
+            .run(tokio::time::timeout_at(deadline, gate.acquire()))
+            .await
+            .ok_or(Cancelled)?
+            .map_err(|_| Capacity)?
+            .map_err(|_| Cancelled)?;
+        if self.is_cancelled() {
+            return Err(Cancelled);
+        }
+        Ok(Some(permit))
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.mode
             .as_ref()
@@ -147,6 +175,7 @@ impl AliveDialerSet {
         control.active += 1;
         Ok(ProbeCancellation {
             mode: Some(self.health_mode.clone()),
+            probe_semaphore: Some(Arc::clone(&self.probe_semaphore)),
             resolver_tasks: self.store.health_observations.read().is_some().then(|| {
                 Arc::clone(
                     self.health_resolver_tasks
@@ -399,8 +428,13 @@ impl AliveDialerSet {
                     this.probe_node(id, timeout).await;
                 }
                 if udp_due {
-                    this.probe_node_udp_registered(id, timeout, Some(registration))
-                        .await;
+                    this.probe_node_udp_registered(
+                        id,
+                        UdpProbeDomains::BOTH,
+                        timeout,
+                        Some(registration),
+                    )
+                    .await;
                 }
             })
         });
@@ -442,9 +476,6 @@ impl AliveDialerSet {
 
         let native_epoch = self.health_epoch();
         let now = Instant::now();
-        let semaphore = scope
-            .concurrency()
-            .map(|limit| Arc::new(tokio::sync::Semaphore::new(limit.max(1))));
         let mut join_set = tokio::task::JoinSet::new();
 
         for (group, url) in group_urls {
@@ -540,12 +571,15 @@ impl AliveDialerSet {
                         }
                     }
                 }
-                if let Some(permit) = semaphore.as_ref() {
+                if let Some(width) = scope.concurrency() {
+                    if join_set.len() >= width.max(1)
+                        && join_set.join_next().await.is_some_and(|r| r.is_err())
+                    {
+                        self.health_worker_failed();
+                    }
                     let this = Arc::clone(self);
                     let url = url.clone();
-                    let permit = Arc::clone(permit);
                     join_set.spawn(async move {
-                        let _p = permit.acquire().await;
                         this.probe_node_with_url(
                             &member.tag,
                             member.leaf,
@@ -574,22 +608,13 @@ impl AliveDialerSet {
         }
     }
 
-    async fn probe_woken_custom_url_group(
-        self: &Arc<Self>,
-        group: &str,
-        timeout: Duration,
-        concurrency: usize,
-    ) {
+    async fn probe_woken_custom_url_group(self: &Arc<Self>, group: &str, timeout: Duration) {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
         };
         let cancel = permit.cancellation();
-        self.run_custom_url_sweep(
-            CustomUrlSweep::GroupWoken { group, concurrency },
-            timeout,
-            &cancel,
-        )
-        .await;
+        self.run_custom_url_sweep(CustomUrlSweep::GroupWoken { group }, timeout, &cancel)
+            .await;
     }
     ///
     /// Node and route work share available slots (default 10). TCP backoff
@@ -636,8 +661,13 @@ impl AliveDialerSet {
                 // Keep UDP backoff independent of TCP, including after waiting
                 // for the TCP probe. Deep backoff retains its capped cadence.
                 if this.should_probe(id, ProbeDomain::DataUdp, IpVersion::V4) {
-                    this.probe_node_udp_registered(id, timeout, Some(registration))
-                        .await;
+                    this.probe_node_udp_registered(
+                        id,
+                        UdpProbeDomains::BOTH,
+                        timeout,
+                        Some(registration),
+                    )
+                    .await;
                 }
             })
         });
@@ -660,18 +690,7 @@ impl AliveDialerSet {
         interval: Duration,
         timeout: Duration,
     ) -> tokio::task::JoinHandle<()> {
-        self.spawn_health_check_loop_concurrent(interval, timeout, 10)
-    }
-
-    /// Spawn periodic, recovery, and emergency probes through bounded worker
-    /// pools. Triggered work is node-deduplicated; full periodic cycles and
-    /// dead-node recovery checks remain independently scheduled.
-    pub fn spawn_health_check_loop_concurrent(
-        self: &Arc<Self>,
-        interval: Duration,
-        timeout: Duration,
-        concurrency: usize,
-    ) -> tokio::task::JoinHandle<()> {
+        let concurrency = self.probe_limit;
         let mut control = self.health_control.lock();
         assert!(!control.loop_running, "health loop already running");
         let mut trigger_rx = self
@@ -686,7 +705,6 @@ impl AliveDialerSet {
         drop(control);
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let concurrency = concurrency.max(1);
             let mut emergency_workers = tokio::task::JoinSet::new();
             let stagger_max = std::cmp::min(interval / 4, Duration::from_secs(5));
             let jitter = Duration::from_millis(
@@ -718,8 +736,7 @@ impl AliveDialerSet {
                     };
                     let this = Arc::clone(&this);
                     emergency_workers.spawn(async move {
-                        this.probe_woken_custom_url_group(&group, timeout, concurrency)
-                            .await;
+                        this.probe_woken_custom_url_group(&group, timeout).await;
                     });
                 }
                 tokio::select! {
@@ -779,16 +796,16 @@ enum CustomUrlSweep<'a> {
     FullCycle { concurrency: usize },
     RecoveryOnly { concurrency: usize },
     NodeTriggered { node_id: Uuid },
-    GroupWoken { group: &'a str, concurrency: usize },
+    GroupWoken { group: &'a str },
 }
 
 impl CustomUrlSweep<'_> {
     const fn concurrency(self) -> Option<usize> {
         match self {
-            Self::FullCycle { concurrency }
-            | Self::RecoveryOnly { concurrency }
-            | Self::GroupWoken { concurrency, .. } => Some(concurrency),
-            Self::NodeTriggered { .. } => None,
+            Self::FullCycle { concurrency } | Self::RecoveryOnly { concurrency } => {
+                Some(concurrency)
+            }
+            Self::NodeTriggered { .. } | Self::GroupWoken { .. } => None,
         }
     }
 }

@@ -147,6 +147,9 @@ impl QuicConnState for Hy2ConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl Hy2ConnState {

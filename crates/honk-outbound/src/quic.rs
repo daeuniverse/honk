@@ -130,6 +130,7 @@ pub(crate) struct QuicPathHealth {
     path_stall_timeout_ms: AtomicU64,
     path_stalled: AtomicBool,
     telemetry_enabled: AtomicBool,
+    pub(crate) carrier_fault: crate::proxy::QuicCarrierFault,
 }
 
 #[derive(Debug, Default)]

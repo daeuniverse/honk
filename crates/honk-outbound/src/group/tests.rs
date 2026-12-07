@@ -2702,7 +2702,7 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     custom_sub.groups = vec!["sub".into()];
     custom_sub.check_url = Some(url_sub.into());
 
-    let alive = Arc::new(AliveDialerSet::new());
+    let alive = Arc::new(AliveDialerSet::with_probe_concurrency(2));
     let calls = Arc::new(Mutex::new(Vec::new()));
     alive
         .set_http_probe(
@@ -2768,11 +2768,8 @@ async fn pinned_custom_check_url_automatic_group_probes_and_recovers_pin_only() 
     // so the next periodic tick is 3600s away (cannot mask immediate pin wakes).
     // The loop schedules its first tick when first polled, so let it run before
     // advancing; otherwise the jittered tick can land inside the waits below.
-    let loop_task = alive.spawn_health_check_loop_concurrent(
-        Duration::from_secs(3600),
-        Duration::from_secs(1),
-        2,
-    );
+    let loop_task =
+        alive.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;

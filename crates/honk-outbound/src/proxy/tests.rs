@@ -28,26 +28,59 @@ fn registry_test_node(name: &str, protocol: NodeProtocol) -> Node {
 }
 use super::*;
 
-/// Closes the QUIC carrier under an open UDP relay and requires both directions to report node failure.
-pub(super) async fn assert_udp_carrier_close_is_node_failure(
-    conn: crate::quic::QuicConnection,
+/// Closes the client side of a QUIC carrier (`LocallyClosed`) and requires
+/// neither direction to report a node failure.
+pub(super) async fn assert_udp_local_close_is_not_node_failure(
+    client_conn: crate::quic::QuicConnection,
     transport: &dyn PacketTransport,
     timeout: std::time::Duration,
 ) {
-    conn.close(0, b"carrier closed");
+    client_conn.close(0, b"local close");
     let error = transport.send_packet(b"query").await.unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
+    assert!(
+        !crate::group::ScoreOutcome::from_io_error(&error).is_node_failure(),
+        "local close send must not report node failure: {error:?}"
     );
     let error = tokio::time::timeout(timeout, transport.recv_packet(&mut [0; 64]))
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
+    assert!(
+        !crate::group::ScoreOutcome::from_io_error(&error).is_node_failure(),
+        "local close recv must not report node failure: {error:?}"
     );
+}
+
+/// Closes the server side of a QUIC carrier and requires every concurrent flow
+/// (both send and recv) to share the exact same `SharedNodeFailure(episode)`.
+pub(super) async fn assert_udp_peer_close_shares_single_episode(
+    peer_conn: crate::quic::QuicConnection,
+    transports: &[&dyn PacketTransport],
+    timeout: std::time::Duration,
+) -> u64 {
+    use crate::group::ScoreOutcome;
+    let waiters = futures_util::future::join_all(transports.iter().map(|transport| async move {
+        let rx = transport.recv_packet(&mut [0; 64]).await.unwrap_err();
+        let tx = transport.send_packet(b"query").await.unwrap_err();
+        let outcome = ScoreOutcome::from_io_error(&rx);
+        assert_eq!(
+            ScoreOutcome::from_io_error(&tx),
+            outcome,
+            "send and receive disagree: {tx:?}, {rx:?}"
+        );
+        let ScoreOutcome::SharedNodeFailure(ep) = outcome else {
+            panic!("expected a shared carrier failure: {rx:?}")
+        };
+        ep
+    }));
+    let (episodes, ()) = tokio::join!(biased; tokio::time::timeout(timeout, waiters), async { peer_conn.close(0x42, b"peer carrier drop"); });
+    let episodes = episodes.expect("all carrier waiters must finish");
+    let first = *episodes.first().expect("at least one flow");
+    assert!(
+        episodes.iter().all(|ep| *ep == first),
+        "carrier episodes: {episodes:?}"
+    );
+    first
 }
 
 #[test]

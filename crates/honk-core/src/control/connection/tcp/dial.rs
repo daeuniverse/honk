@@ -221,25 +221,16 @@ impl ControlPlaneHandle {
             match tokio::time::timeout_at(dial_deadline, set.next()).await {
                 Ok(Some(task_result)) => match task_result {
                     Ok((Ok((stream, fresh)), idx, elapsed, target, reporter, native, stamp)) => {
-                        if stamp.is_none() {
-                            let owner = target.node.id;
-                            ctx.alive_set.apply_signal(
-                                honk_outbound::alive::HealthSignal::TrafficSuccess(
-                                    owner,
-                                    ProbeDomain::Tcp,
-                                    ipver,
-                                ),
-                            );
-                            if fresh
-                                && ctx.alive_set.report_dial_latency(
-                                    owner,
-                                    ProbeDomain::Tcp,
-                                    ipver,
-                                    elapsed,
-                                )
-                            {
-                                ctx.alive_set.notify_check_tcp(owner);
-                            }
+                        if stamp.is_none()
+                            && fresh
+                            && ctx.alive_set.report_dial_latency(
+                                target.node.id,
+                                ProbeDomain::Tcp,
+                                ipver,
+                                elapsed,
+                            )
+                        {
+                            ctx.alive_set.notify_check_tcp(target.node.id);
                         }
                         winner = Some((
                             stream,
@@ -273,12 +264,13 @@ impl ControlPlaneHandle {
                                 e.as_ref(),
                             );
                         } else if let Some(owner) = target.failure_owner(&e) {
-                            report_dial_failure_if_current(
+                            report_dial_failure_origin_if_current(
                                 &runtime_generation,
                                 &ctx.alive_set,
                                 owner,
                                 ProbeDomain::Tcp,
                                 ipver,
+                                &e,
                             );
                         }
                         let msg = e.to_string();

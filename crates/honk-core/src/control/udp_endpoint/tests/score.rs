@@ -674,7 +674,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         target,
         [DriverSendAction::Congestion],
     ));
-    transport.quic_path_stalled.store(true, Ordering::Release);
+    transport.stall_episode.set(42).unwrap();
     let endpoint = Arc::new(UdpEndpoint::new_scored(
         transport,
         target,
@@ -725,7 +725,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         OTHER_NODE_ID,
         "a proven shared carrier stall must invalidate the aggregate incumbent",
     );
-    assert_eq!(terminal.outcome, ScoreOutcome::NodeFailure);
+    assert_eq!(terminal.outcome, ScoreOutcome::SharedNodeFailure(42));
     assert_eq!(
         terminal.result.unwrap_err().kind(),
         io::ErrorKind::WouldBlock

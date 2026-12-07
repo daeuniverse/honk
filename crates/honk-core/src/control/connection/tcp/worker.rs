@@ -7,7 +7,7 @@ use crate::control::netstack::local::LocalFlow;
 use crate::control::netstack::{DirectRelayLease, FlowRetirement};
 use crate::control::packet_endpoint::DirectCompletion;
 use crate::control::task_registry::TASK_BOOKKEEPING;
-use crate::group::{ScoreOutcome, ScoreReporter};
+use crate::group::ScoreOutcome;
 use crate::stats::{OutboundKind, StatsManager};
 use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
@@ -49,7 +49,7 @@ impl<'a> WorkerTcp<'a> {
     #[cfg(target_os = "linux")]
     pub(super) fn remote<'b>(
         &'b mut self,
-        score: Option<&'b ScoreReporter>,
+        meter: Option<&'b crate::observe::meter::CoreFlowMeter>,
         direct_fallback: Option<DirectFallback<'b>>,
     ) -> WorkerRemote<'b> {
         WorkerRemote {
@@ -58,7 +58,7 @@ impl<'a> WorkerTcp<'a> {
                 .copy_credit
                 .take()
                 .expect("one worker copy reservation"),
-            score,
+            meter,
             direct_fallback,
         }
     }
@@ -202,7 +202,12 @@ pub(super) struct WorkerDirect {
     pub(super) flow: TcpFlow,
     pub(super) observer: DirectObserver,
     pub(super) close: Option<Arc<CloseSignal>>,
-    pub(super) score: Option<ScoreReporter>,
+    pub(super) meter: Option<crate::observe::meter::CoreFlowMeter>,
+    pub(super) bare_health: Option<(
+        Arc<honk_outbound::alive::AliveDialerSet>,
+        uuid::Uuid,
+        IpVersion,
+    )>,
     pub(super) observation: ConnectionObservation,
     pub(super) relay_observer: Option<honk_outbound::runtime::flow_observation::FlowObserver>,
     pub(super) stats: Arc<StatsManager>,
@@ -311,8 +316,17 @@ impl WorkerDirect {
             }
             RelayCompletion::PrefixFailed(_) => unreachable!("local sniff leaves bytes in Stack"),
         };
-        if let Some(reporter) = &self.score {
-            reporter.finish(outcome);
+        if let Some((alive, node_id, ipver)) = &self.bare_health
+            && self.observer.received_reply()
+        {
+            alive.apply_signal(honk_outbound::alive::HealthSignal::TrafficSuccess(
+                *node_id,
+                ProbeDomain::Tcp,
+                *ipver,
+            ));
+        }
+        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
+            score.finish(outcome);
         }
         let retired = self
             .flow
@@ -337,7 +351,7 @@ impl WorkerDirect {
             && relay_succeeded
             && let Some((refill, node)) = self.refill
         {
-            refill.replenish_tcp_pool(node, self.score);
+            refill.replenish_tcp_pool(node, self.meter.and_then(|m| m.score));
         }
     }
 
@@ -365,13 +379,7 @@ impl WorkerDirect {
         let _credit = self.tun_copy.take().expect("pre-funded TUN copy fallback");
         #[cfg(target_os = "linux")]
         self.stats.record_direct_attach_fallback(true);
-        let mut progress = self.observer.copy_progress();
-        progress.first_response =
-            self.observation
-                .first_response(self.score.clone().map(|score| {
-                    Arc::new(move || score.first_response()) as Arc<dyn Fn() + Send + Sync>
-                }));
-        progress.on_transfer = super::accepted_transfer(self.score.as_ref(), &self.observation);
+        let progress = self.copy_progress();
         let (client, destination) = self.endpoints;
         let proxy = ProxyStream {
             stream: Box::new(socket),
@@ -397,13 +405,8 @@ impl WorkerDirect {
         #[cfg(test)]
         crate::control::packet_endpoint::worker_copy_tests::observe(&copy_credit);
         let socket = TcpStream::from_std(socket)?;
-        let mut progress = self.observer.copy_progress();
-        let score = self.score.as_ref();
-        progress.first_response =
-            self.observation.first_response(score.cloned().map(|score| {
-                Arc::new(move || score.first_response()) as Arc<dyn Fn() + Send + Sync>
-            }));
-        progress.on_transfer = super::accepted_transfer(score, &self.observation);
+        let progress = self.copy_progress();
+        let meter = self.meter.as_ref();
         let flow = &mut self.flow;
         let endpoints = self.endpoints;
         let observer = self.relay_observer.as_ref();
@@ -412,7 +415,7 @@ impl WorkerDirect {
             let remote = WorkerRemote {
                 accounting: &mut accounting,
                 copy_credit,
-                score,
+                meter,
                 direct_fallback: Some(direct_fallback),
             };
             let relay =
@@ -443,6 +446,17 @@ impl WorkerDirect {
         })
     }
 
+    fn copy_progress(&self) -> relay::RelayProgress {
+        let meter = self.meter.as_ref();
+        let first = meter
+            .and_then(|m| m.score.clone())
+            .map(|score| Arc::new(move || score.first_response()) as Arc<dyn Fn() + Send + Sync>);
+        let mut progress = self.observer.copy_progress();
+        progress.first_response = self.observation.first_response(first);
+        progress.on_transfer = super::accepted_transfer(meter);
+        progress
+    }
+
     fn observe(&self, previous: &DirectSnapshot, update: &DirectSnapshot) {
         let mut upload = update.upload - previous.upload;
         let download = update.download - previous.download;
@@ -460,18 +474,18 @@ impl WorkerDirect {
         }
         if let Some(at) = first_upload {
             // A coalesced update must preserve the first accepted send's time.
-            if let Some(score) = &self.score {
-                score.transfer_at(1, 0, at);
+            if let Some(meter) = &self.meter {
+                if let Some(score) = &meter.score {
+                    score.transfer_at(1, 0, at);
+                }
+                meter.accepted_send();
             }
             upload -= 1;
-            if let Some(flow) = self.observation.flow() {
-                flow.accepted_send();
-            }
         }
         if let Some(at) = first_response {
             self.report_first_reply(at);
         }
-        if let Some(score) = &self.score {
+        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
             let report_upload = || {
                 if upload != 0 {
                     score.transfer_at(upload, 0, update.last_upload.expect("accepted upload time"));
@@ -497,7 +511,7 @@ impl WorkerDirect {
     }
 
     fn report_first_reply(&self, at: std::time::Instant) {
-        if let Some(score) = &self.score {
+        if let Some(score) = self.meter.as_ref().and_then(|m| m.score.as_ref()) {
             score.first_response_at(at);
         }
         self.observation.tcp_first_response();
@@ -580,7 +594,8 @@ mod tests {
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
                     observer,
                     close: None,
-                    score: None,
+                    meter: None,
+                    bare_health: None,
                     observation: ConnectionObservation::begin_in(
                         None,
                         crate::observe::vocab::Network::Tcp,
@@ -636,5 +651,105 @@ mod tests {
         })
         .await
         .expect("refused Direct socket and Worker flow must retire and refund");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_and_selector_without_recording_keep_meter_none_and_zero_progress_wakeups() {
+        use crate::control::netstack::RemoteCounters;
+        use crate::observe::meter::CoreFlowMeter;
+        use honk_config::node::{Group, GroupPolicy};
+        use honk_outbound::group::{GroupManager, ScoreSelectionContext, SelectionNetwork};
+
+        let unrecorded_meter = CoreFlowMeter::assemble(None, None);
+        assert!(unrecorded_meter.is_none());
+
+        let direct_attach_live = unrecorded_meter.is_some();
+        assert!(!direct_attach_live);
+
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, mut owners) = capture_realm(1280, 1, 2, 1, 1, &budget).unwrap();
+        let scope = realm.owner(0).unwrap().clone();
+        let owner = owners.pop().unwrap();
+        let mut driver = owner.hand_off();
+        driver.make_local(1).unwrap();
+        scope.open_admission_if(|| true).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = listener.local_addr().unwrap();
+        let flow = accept_local_syn(&mut driver, destination);
+        let local = flow.local().unwrap().clone();
+        let dialed = TcpStream::connect(destination).await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let progress = relay::RelayProgress {
+            upload: Arc::default(),
+            download: Arc::default(),
+            outbound: None,
+            first_response: None,
+            on_transfer: None,
+        };
+        assert!(!RemoteCounters::for_relay(&progress, unrecorded_meter.as_ref()).observe_live);
+        let (attach, mut observer) = DirectAttach::new(
+            dialed.into_std().unwrap(),
+            &progress,
+            local.reserve_direct().unwrap(),
+            direct_attach_live,
+        );
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountWaker(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let waker = Waker::from(Arc::new(CountWaker(Arc::clone(&wakes))));
+        let mut cx = Context::from_waker(&waker);
+        assert!(observer.poll_update(&mut cx).is_pending());
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        attach.reject();
+        drop((observer, local, flow));
+        scope.shutdown(true);
+        driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+        assert!(owner.reclaim().await);
+        owner.run().await;
+        drop((driver, scope, realm));
+
+        let node = honk_config::config::Config::builtin_direct_node();
+        let group = Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Group::default()
+        };
+        let gm = GroupManager::new(&[group], std::slice::from_ref(&node));
+        let ctx = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Tcp,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        );
+        let reporter = gm
+            .feedback_for_node(node.id, ctx)
+            .expect("score feedback")
+            .start();
+        let score_only = CoreFlowMeter::assemble(Some(reporter.clone()), None);
+        assert!(score_only.is_some());
+        assert!(RemoteCounters::for_relay(&progress, score_only.as_ref()).observe_live);
+        reporter.finish(ScoreOutcome::Cancelled);
+
+        let observation = crate::observe::test_support::observation(&Config::default());
+        observation.flows.set_recording(true);
+        let guard = observation
+            .flows
+            .begin(
+                crate::observe::vocab::Network::Tcp,
+                "127.0.0.1:10000".parse().unwrap(),
+                destination,
+            )
+            .expect("recording flow guard");
+        let recording_only = CoreFlowMeter::assemble(None, Some(Arc::new(guard)));
+        assert!(recording_only.is_some());
+        assert!(!RemoteCounters::for_relay(&progress, recording_only.as_ref()).observe_live);
     }
 }

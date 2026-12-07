@@ -120,19 +120,19 @@ fn quic_stall_is_node_failure_without_overriding_neutral_boundaries() {
         ScoreOutcome::Timeout
     );
 
-    transport.quic_path_stalled.store(true, Ordering::Release);
+    transport.stall_episode.set(42).unwrap();
     assert_eq!(
         score_driver_outcome(&endpoint, &congestion),
-        ScoreOutcome::NodeFailure
+        ScoreOutcome::SharedNodeFailure(42)
     );
     assert_eq!(
         score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::NodeFailure
+        ScoreOutcome::SharedNodeFailure(42)
     );
     endpoint.has_reply.store(true, Ordering::Relaxed);
     assert_eq!(
         score_driver_outcome(&endpoint, &idle),
-        ScoreOutcome::NodeFailure
+        ScoreOutcome::SharedNodeFailure(42)
     );
     assert_eq!(
         score_driver_outcome(
@@ -251,6 +251,7 @@ fn make_addr(ip: &str, port: u16) -> SocketAddr {
 enum DriverSendAction {
     Ok,
     Error,
+    CarrierLost,
     Rejected,
     Congestion,
     Panic,
@@ -267,6 +268,7 @@ enum DriverReceiveAction {
         received: oneshot::Sender<()>,
     },
     Error,
+    CarrierLost,
     Packet {
         data: Vec<u8>,
         source: SocketAddr,
@@ -283,7 +285,7 @@ struct ScriptedPacketTransport {
     confirmed_sends: std::sync::atomic::AtomicUsize,
     send_progress: tokio::sync::Notify,
     allows_full_cone_replies: bool,
-    quic_path_stalled: AtomicBool,
+    stall_episode: std::sync::OnceLock<u64>,
 }
 
 impl ScriptedPacketTransport {
@@ -296,7 +298,7 @@ impl ScriptedPacketTransport {
             confirmed_sends: std::sync::atomic::AtomicUsize::new(0),
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
-            quic_path_stalled: AtomicBool::new(false),
+            stall_episode: Default::default(),
         }
     }
 
@@ -313,7 +315,7 @@ impl ScriptedPacketTransport {
             confirmed_sends: std::sync::atomic::AtomicUsize::new(0),
             send_progress: tokio::sync::Notify::new(),
             allows_full_cone_replies: false,
-            quic_path_stalled: AtomicBool::new(false),
+            stall_episode: Default::default(),
         }
     }
 
@@ -347,8 +349,8 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
         self.relay
     }
 
-    fn quic_path_stalled(&self) -> bool {
-        self.quic_path_stalled.load(Ordering::Acquire)
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.stall_episode.get().copied()
     }
 
     fn allows_full_cone_replies(&self) -> bool {
@@ -366,6 +368,9 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
         match action {
             DriverSendAction::Ok => Ok(()),
             DriverSendAction::Error => Err(io::Error::other("scripted UDP send failure")),
+            DriverSendAction::CarrierLost => Err(io::Error::other(
+                honk_outbound::proxy::NodeFailure(anyhow::anyhow!("carrier lost")),
+            )),
             DriverSendAction::Congestion => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "scripted UDP send congestion",
@@ -408,6 +413,9 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
                 Ok((0, from))
             }
             DriverReceiveAction::Error => Err(io::Error::other("scripted UDP receive failure")),
+            DriverReceiveAction::CarrierLost => Err(io::Error::other(
+                honk_outbound::proxy::NodeFailure(anyhow::anyhow!("lost receive carrier")),
+            )),
             DriverReceiveAction::Packet { data, source } => {
                 buf[..data.len()].copy_from_slice(&data);
                 Ok((data.len(), source))
@@ -3217,6 +3225,15 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
                 [DriverSendAction::Ok],
                 [DriverReceiveAction::Error],
             )),
+            false,
+        ),
+        (
+            make_addr("10.0.0.1", 12345),
+            Arc::new(ScriptedPacketTransport::with_receive_actions(
+                make_addr("192.168.1.1", 1080),
+                [DriverSendAction::Ok],
+                [DriverReceiveAction::CarrierLost],
+            )),
             true,
         ),
         (
@@ -3301,8 +3318,11 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
             assert!(sampled);
             assert_eq!(failures, (0, 1));
         } else {
-            assert!(!sampled, "local reply errors are health-neutral");
-            assert_eq!(failures, (0, 0), "local reply errors are health-neutral");
+            assert!(
+                !sampled,
+                "local or unclassified I/O is not bare-node evidence"
+            );
+            assert_eq!(failures, (0, 0));
         }
         assert!(matches!(
             removed_rx.try_recv(),
@@ -3450,11 +3470,11 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             relay,
             [
                 if failure_at == "first" {
-                    DriverSendAction::Error
+                    DriverSendAction::CarrierLost
                 } else {
                     DriverSendAction::Ok
                 },
-                DriverSendAction::Error,
+                DriverSendAction::CarrierLost,
             ],
         ));
         let endpoint = Arc::new(UdpEndpoint::new_scored(

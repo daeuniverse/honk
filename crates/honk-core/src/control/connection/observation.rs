@@ -1107,18 +1107,13 @@ impl ConnectionAttempt {
             self.finish(TransportStatus::Succeeded, None);
             return;
         };
-        let code = if node.protocol() == NodeProtocol::Block {
-            FlowError::PolicyBlock
-        } else if honk_outbound::proxy::is_packet_rejection(error) {
-            FlowError::LocalRefusal
-        } else if error
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
-        {
-            FlowError::DialTimeout
+        let origin = if node.protocol() == NodeProtocol::Block {
+            honk_outbound::FaultOrigin::PolicyBlock
         } else {
-            FlowError::DialFailed
+            honk_outbound::FaultOrigin::from_error(error, honk_outbound::FaultPhase::PreSetup)
         };
+        let code =
+            crate::observe::meter::flow_error_from_origin(origin).unwrap_or(FlowError::DialFailed);
         self.finish(TransportStatus::Failed, Some(code));
     }
 

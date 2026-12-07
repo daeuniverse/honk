@@ -301,21 +301,24 @@ fn retired_generation_dial_failures_do_not_poison_health() {
     let live = honk_outbound::alive::AliveDialerSet::new();
     let retired = honk_outbound::alive::AliveDialerSet::new();
     let node_id = uuid::Uuid::new_v4();
+    let error = std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
 
     for _ in 0..50 {
-        report_dial_failure_if_current(
+        report_dial_failure_origin_if_current(
             &live_generation,
             &live,
             node_id,
             ProbeDomain::DataUdp,
             IpVersion::V4,
+            &error,
         );
-        report_dial_failure_if_current(
+        report_dial_failure_origin_if_current(
             &retired_generation,
             &retired,
             node_id,
             ProbeDomain::DataUdp,
             IpVersion::V4,
+            &error,
         );
     }
 
@@ -329,6 +332,102 @@ fn retired_generation_dial_failures_do_not_poison_health() {
             .store()
             .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
     );
+    assert!(!retired.is_failure_demoted(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+}
+
+#[test]
+fn bare_dial_fanout_counts_one_failure_toward_demotion() {
+    use honk_outbound::{SharedError, alive::AliveDialerSet, proxy::NodeFailure};
+
+    let generation = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
+    let loss = || {
+        SharedError::fanout(
+            NodeFailure(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()).into(),
+        )
+    };
+    let first = loss();
+    let independent = loss();
+    for in_grace in [false, true] {
+        let alive = AliveDialerSet::new();
+        let node = uuid::Uuid::new_v4();
+        if in_grace {
+            alive.register_node(node, "proxy".into(), None);
+        }
+        for (domain, family) in [
+            (ProbeDomain::Tcp, IpVersion::V4),
+            (ProbeDomain::Tcp, IpVersion::V6),
+            (ProbeDomain::DataUdp, IpVersion::V4),
+        ] {
+            let report = |cause: &SharedError| {
+                report_dial_failure_origin_if_current(
+                    &generation,
+                    &alive,
+                    node,
+                    domain,
+                    family,
+                    &cause.clone().into(),
+                )
+            };
+            let counts = || alive.store().failure_counts(node, domain, family).1;
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    start.wait();
+                    report(&first);
+                });
+                start.wait();
+                report(&first);
+            });
+            assert!(
+                !alive.is_failure_demoted(node, domain, family),
+                "one carrier loss demoted the node"
+            );
+            assert_eq!(counts(), u32::from(!in_grace));
+            report(&independent);
+            assert!(
+                alive.is_failure_demoted(node, domain, family),
+                "two independent dial failures must demote"
+            );
+            report(&first);
+            assert_eq!(counts(), 2 * u32::from(!in_grace));
+            assert_eq!(
+                alive.store().latency_sample_count(node, domain, family),
+                1,
+                "late fanout added another ranking strike"
+            );
+        }
+    }
+}
+
+#[test]
+fn settled_udp_loss_does_not_request_an_emergency_probe_on_dial_replay() {
+    use honk_outbound::{
+        FaultOrigin, FaultPhase, SharedError, alive::AliveDialerSet, proxy::NodeFailure,
+    };
+
+    let generation = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
+    let alive = AliveDialerSet::new();
+    let mut probes = alive.take_trigger_rx().unwrap();
+    let (node, domain, family) = (uuid::Uuid::new_v4(), ProbeDomain::DataUdp, IpVersion::V4);
+    let error = SharedError::fanout(NodeFailure(anyhow::anyhow!("carrier lost")).into()).into();
+    let effect = FaultOrigin::from_error(&error, FaultPhase::PostReply).bare_health_effect();
+    alive.apply_bare_health_effect(node, domain, family, effect);
+    let report = |error| {
+        report_dial_failure_origin_if_current(&generation, &alive, node, domain, family, error)
+    };
+    report(&error);
+    assert!(matches!(
+        probes.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let independent = std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
+    report(&independent);
+    assert_eq!(probes.try_recv(), Ok(node));
+    assert!(
+        !alive.is_failure_demoted(node, domain, family),
+        "ordinary UDP failure is not a dial strike"
+    );
+    assert_eq!(alive.store().failure_counts(node, domain, family).1, 2);
 }
 
 struct HeldMarkedDirect {

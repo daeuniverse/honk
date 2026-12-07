@@ -4,6 +4,7 @@
 pub(crate) mod catalog;
 pub(crate) mod dns;
 pub(crate) mod flows;
+pub(crate) mod meter;
 pub(crate) mod rules;
 pub(crate) mod vocab;
 

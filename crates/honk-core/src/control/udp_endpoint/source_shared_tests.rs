@@ -663,7 +663,7 @@ async fn bare_source_reply_does_not_reset_a_later_terminal_failure() {
             let (done, completed) = std::sync::mpsc::channel();
             let reporter = std::thread::spawn(move || {
                 let error = io::Error::from(io::ErrorKind::ConnectionReset);
-                owner.fail(ScoreOutcome::from_io_error(&error), Some(&error));
+                owner.fail(&error);
                 let _ = done.send(());
             });
             completed

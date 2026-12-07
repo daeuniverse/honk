@@ -158,11 +158,11 @@ async fn closed_proxy_stream_is_node_failure_but_end_to_end_quic_is_not() {
         .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
         .await
         .unwrap();
-    let _server_conn = accepted.await.unwrap();
+    let server_conn = accepted.await.unwrap();
     let (_raw_send, mut raw_recv) = conn.open_bi().await.unwrap();
     let (send, recv) = conn.open_bi().await.unwrap();
     let mut stream = QuicBiStream::new(send, recv);
-    conn.close(0, b"carrier closed");
+    server_conn.close(0, b"carrier closed");
 
     let raw = AsyncReadExt::read(&mut raw_recv, &mut [0])
         .await
@@ -193,9 +193,43 @@ async fn closed_proxy_stream_is_node_failure_but_end_to_end_quic_is_not() {
     endpoint.close(0, b"test complete");
 }
 
+#[tokio::test]
+async fn locally_closed_proxy_stream_is_not_node_failure() {
+    use crate::group::ScoreOutcome;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let accepted = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { endpoint.accept().await.unwrap().await.unwrap() }
+    });
+    let client = test_client(addr.port()).await;
+    let (conn, _) = client
+        .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
+        .await
+        .unwrap();
+    let _server_conn = accepted.await.unwrap();
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let mut stream = QuicBiStream::new(send, recv);
+    conn.close(0, b"local close");
+
+    let read_err = stream.read(&mut [0]).await.unwrap_err();
+    assert_ne!(
+        ScoreOutcome::from_io_error(&read_err),
+        ScoreOutcome::NodeFailure
+    );
+    let write_err = stream.write_all(b"request").await.unwrap_err();
+    assert_ne!(
+        ScoreOutcome::from_io_error(&write_err),
+        ScoreOutcome::NodeFailure
+    );
+    endpoint.close(0, b"test complete");
+}
+
 #[derive(Debug, Default)]
 struct TestConnState {
     open: Arc<std::sync::atomic::AtomicUsize>,
+    path_health: Arc<QuicPathHealth>,
 }
 
 impl QuicConnState for TestConnState {
@@ -206,6 +240,10 @@ impl QuicConnState for TestConnState {
     }
 
     fn enable_telemetry(&self) {}
+
+    fn path_health(&self) -> &Arc<QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 async fn test_client_state(port: u16) -> QuicClient<TestConnState> {

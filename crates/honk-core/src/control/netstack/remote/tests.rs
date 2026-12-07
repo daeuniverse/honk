@@ -262,18 +262,35 @@ async fn bulk_recycle_and_direct_progress_throttle_wakeups() {
     let download = Arc::new(AtomicU64::new(0));
     let outbound = Arc::new(crate::stats::OutboundTracker::new());
 
-    // 1. Unobserved direct counters: zero progress wakeups until finish.
+    let recorder = crate::observe::test_support::observation(&honk_config::Config::default());
+    recorder.flows.set_recording(true);
+    let guard = recorder
+        .flows
+        .begin(
+            crate::observe::vocab::Network::Tcp,
+            "127.0.0.1:10000".parse().unwrap(),
+            "127.0.0.1:80".parse().unwrap(),
+        )
+        .unwrap();
+    let recording = crate::observe::meter::CoreFlowMeter::assemble(None, Some(Arc::new(guard)));
+    let counters = RemoteCounters::for_relay(
+        &crate::relay::RelayProgress {
+            upload: Arc::default(),
+            download: Arc::clone(&download),
+            outbound: Some(Arc::clone(&outbound)),
+            first_response: None,
+            on_transfer: None,
+        },
+        recording.as_ref(),
+    );
+    assert!(!counters.observe_live);
     let (mut owner, mut app) = pair(
         id,
         &budget,
         &RemoteChunkPool::new(&budget, 1).unwrap(),
         owner_wake.clone().into(),
         Arc::new(0.into()),
-        Some(RemoteCounters {
-            download: Arc::clone(&download),
-            outbound: Some(Arc::clone(&outbound)),
-            observe_live: false,
-        }),
+        Some(counters),
     )
     .unwrap();
     let progress = app.progress();

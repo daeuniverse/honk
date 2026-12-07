@@ -187,7 +187,7 @@ impl UdpTrafficEvidence {
             {
                 outcome
             }
-            _ => ScoreOutcome::RouteFailure,
+            _ => honk_outbound::FaultOrigin::RouteFault { scope, collapse }.to_score_outcome(),
         }
     }
 }

@@ -318,13 +318,14 @@ impl OutboundAttempt {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FlowError {
     PolicyBlock,
     DialFailed,
     DialTimeout,
     LocalRefusal,
+    TargetFault,
     UdpPrepareFailed,
     Cancelled,
     #[serde(untagged)]

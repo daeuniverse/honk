@@ -150,52 +150,13 @@ pub enum ScoreOutcome {
 
 impl ScoreOutcome {
     pub fn from_error(error: &anyhow::Error) -> Self {
-        if let Some(rejection) = crate::proxy::packet_rejection(error) {
-            return if rejection == crate::proxy::PacketRejection::Cancelled {
-                Self::Cancelled
-            } else {
-                Self::Rejected
-            };
-        }
-        if crate::proxy::target_failure(error) {
-            return Self::TargetFailure;
-        }
-        if let Some(episode) = crate::proxy::node_failure_episode(error.as_ref()) {
-            return episode.map_or(Self::NodeFailure, Self::SharedNodeFailure);
-        }
-        error
-            .chain()
-            .find_map(|source| source.downcast_ref::<io::Error>())
-            .map_or(Self::Other, |error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    Self::Timeout
-                } else {
-                    Self::Io(error.kind())
-                }
-            })
+        crate::fault::FaultOrigin::from_error(error, crate::fault::FaultPhase::PostSetupNoReply)
+            .to_score_outcome()
     }
 
     pub fn from_io_error(error: &io::Error) -> Self {
-        if let Some(rejection) = crate::proxy::io_packet_rejection(error) {
-            return if rejection == crate::proxy::PacketRejection::Cancelled {
-                Self::Cancelled
-            } else {
-                Self::Rejected
-            };
-        }
-        if crate::proxy::io_target_failure(error) {
-            Self::TargetFailure
-        } else if let Some(episode) = crate::proxy::node_failure_episode(error) {
-            episode.map_or(Self::NodeFailure, Self::SharedNodeFailure)
-        } else if error.kind() == io::ErrorKind::TimedOut {
-            Self::Timeout
-        } else {
-            Self::Io(error.kind())
-        }
-    }
-
-    pub fn shared_node_failure() -> Self {
-        Self::SharedNodeFailure(crate::shared_error::next_episode())
+        crate::fault::FaultOrigin::from_cause(error, crate::fault::FaultPhase::PostSetupNoReply)
+            .to_score_outcome()
     }
 
     /// A failure of the proxy carrier, whether one flow or several flows report it.

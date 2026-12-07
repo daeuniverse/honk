@@ -101,6 +101,10 @@ pub(crate) struct DirectObserver {
 }
 
 impl DirectObserver {
+    pub(crate) fn received_reply(&self) -> bool {
+        self.shared.counters[1].load(Ordering::Relaxed) != 0
+    }
+
     pub(crate) fn copy_progress(&self) -> RelayProgress {
         let [upload, download] = &self.shared.counters;
         RelayProgress {

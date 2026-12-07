@@ -65,8 +65,8 @@ impl PacketTransport for Hy2UdpTransport {
         self.state.path_health.record_send_failure(token);
     }
 
-    fn quic_path_stalled(&self) -> bool {
-        self.state.path_health.is_stalled()
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.state.path_health.stall_episode()
     }
     fn send_timeout_is_congestion(&self) -> bool {
         true
@@ -136,15 +136,9 @@ impl Hy2UdpTransport {
                     })
             },
             || {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    crate::proxy::NodeFailure(
-                        self.state
-                            .conn
-                            .close_reason()
-                            .map(anyhow::Error::new)
-                            .unwrap_or_else(|| anyhow::anyhow!("hysteria2 connection closed")),
-                    ),
+                self.state.path_health.carrier_fault.classify_demux_closed(
+                    self.state.conn.close_reason(),
+                    "hysteria2 connection closed",
                 )
             },
         )
@@ -174,7 +168,10 @@ impl Hy2UdpTransport {
                 crate::quic::SendDatagramError::UnsupportedByPeer,
                 crate::quic::SendDatagramError::from,
             );
-            crate::proxy::quic_carrier_io_error(io::Error::other(cause))
+            self.state
+                .path_health
+                .carrier_fault
+                .classify_io_error(io::Error::other(cause))
         })?;
         // Scoped so the 2 KiB address buffer is not kept in the future across
         // the send awaits: the enclosing driver future is shared by every
@@ -206,7 +203,7 @@ impl Hy2UdpTransport {
             .send(&self.state.conn, admitted)
             .await
             .map_err(io::Error::other)
-            .map_err(crate::proxy::quic_carrier_io_error)?;
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
         let captured = self.request_observer.lock().take();
         if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
             observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);

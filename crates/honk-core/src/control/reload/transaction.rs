@@ -966,14 +966,8 @@ impl ControlPlane {
                 *config_guard = Arc::new(new_config);
                 #[cfg(target_os = "linux")]
                 self.publish_polling_config(&config_guard);
-                match &self.quic_score_target {
-                    Some(target) => {
-                        target.set_needed(crate::control::probers::needs_quic_probe(&config_guard))
-                    }
-                    None => crate::control::probers::report_quic_probe_restart(
-                        &self.degradations,
-                        &config_guard,
-                    ),
+                if let Some(target) = &self.quic_score_target {
+                    target.set_needed(crate::control::probers::needs_quic_probe(&config_guard));
                 }
                 {
                     let mut active_diagnostics = self.diagnostics.write();

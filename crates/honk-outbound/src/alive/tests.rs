@@ -455,7 +455,7 @@ async fn test_periodic_cycle_tcp_cooldown_keeps_due_udp_probe() {
 
 #[tokio::test]
 async fn test_emergency_probe_keeps_udp_cooldown() {
-    let set = Arc::new(AliveDialerSet::new());
+    let set = Arc::new(AliveDialerSet::with_probe_concurrency(1));
     let node_id = id(5);
     set.register_node(node_id, "n5".into(), Some("127.0.0.1:1".into()));
     set.set_http_probe(
@@ -478,11 +478,7 @@ async fn test_emergency_probe_keeps_udp_cooldown() {
                 .cooldown_until = udp_cooldown;
         }
     }
-    let owner = set.spawn_health_check_loop_concurrent(
-        Duration::from_secs(3600),
-        Duration::from_secs(1),
-        1,
-    );
+    let owner = set.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
 
     set.trigger_probe(node_id);
     assert!(set.trigger_pending.lock().contains_key(&node_id));
@@ -911,6 +907,7 @@ impl UdpProber for MockUdpProber {
     fn probe_udp(
         &self,
         _node_id: Uuid,
+        _domains: UdpProbeDomains,
         _timeout: Duration,
         _cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -938,6 +935,7 @@ impl UdpProber for PendingUdpProber {
     fn probe_udp(
         &self,
         _node_id: Uuid,
+        _domains: UdpProbeDomains,
         timeout: Duration,
         cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -958,6 +956,7 @@ impl UdpProber for CapacityUdpProber {
     fn probe_udp(
         &self,
         _node_id: Uuid,
+        _domains: UdpProbeDomains,
         _timeout: Duration,
         _cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -980,6 +979,7 @@ impl UdpProber for DelayedUdpProber {
     fn probe_udp(
         &self,
         _node_id: Uuid,
+        _domains: UdpProbeDomains,
         _timeout: Duration,
         cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -1251,7 +1251,11 @@ async fn late_raw_tcp_probe_preserves_replacement_health() {
     ));
     set.apply_signal(ForceDown(node, ProbeDomain::DataUdp, IpVersion::V4));
     release.notify_one();
-    assert!(probe.await.unwrap());
+    assert!(
+        !probe.await.unwrap(),
+        "registration retired before physical admission"
+    );
+    assert!(futures_util::FutureExt::now_or_never(listener.accept()).is_none());
     assert!(set.health_observations(node).is_empty());
     assert!(
         !set.store()
@@ -1345,7 +1349,17 @@ fn recovered_traffic_suppresses_a_pending_probe_death_notification() {
     set.set_death_callback(Some(Box::new(move |_, _| {
         calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     })));
-    let change = set.apply_failure(node, ProbeDomain::Tcp, IpVersion::V4, false, false, None);
+    let change = set
+        .apply_failure(
+            node,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            false,
+            false,
+            None,
+            None,
+        )
+        .expect("an independent probe failure is accepted");
     assert_eq!(change, health::ProbeChange::Node);
     assert!(
         !set.store()
@@ -2389,6 +2403,7 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
         fn probe_udp(
             &self,
             _: Uuid,
+            _: UdpProbeDomains,
             _: Duration,
             _cancel: ProbeCancellation,
         ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -2673,7 +2688,7 @@ async fn health_shutdown_drains_nested_probe_and_stops_loop() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let set = Arc::new(AliveDialerSet::new());
+        let set = Arc::new(AliveDialerSet::with_probe_concurrency(1));
         set.register_node(id(1), "first".into(), Some(addr.to_string()));
         set.enable_health_history();
         let ticket = set.probe_ticket(id(1));
@@ -2710,11 +2725,7 @@ async fn health_shutdown_drains_nested_probe_and_stops_loop() {
                 callbacks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         }));
-        let owner = set.spawn_health_check_loop_concurrent(
-            Duration::from_secs(3600),
-            Duration::from_secs(30),
-            1,
-        );
+        let owner = set.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(30));
         let (mut peer, _) = listener.accept().await.unwrap();
         set.register_node(id(2), "queued".into(), Some(addr.to_string()));
         set.trigger_probe(id(2));
@@ -3223,6 +3234,7 @@ impl UdpProber for RecordingUdpProber {
     fn probe_udp(
         &self,
         node_id: Uuid,
+        _domains: UdpProbeDomains,
         _timeout: Duration,
         _cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
@@ -3552,7 +3564,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
     use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
     use std::sync::atomic::AtomicBool;
 
-    let set = Arc::new(AliveDialerSet::new());
+    let set = Arc::new(AliveDialerSet::with_probe_concurrency(2));
     let calls = Arc::new(Mutex::new(Vec::new()));
     set.set_http_probe(
         Arc::new(RecordingHttpProber {
@@ -3641,11 +3653,7 @@ async fn test_mark_group_active_wakes_custom_url_async_and_respects_zero_timeout
         .cooldown_until = Instant::now() + Duration::from_secs(300);
     assert!(!set.should_probe_url("sub", url));
 
-    let loop_task = set.spawn_health_check_loop_concurrent(
-        Duration::from_secs(3600),
-        Duration::from_secs(1),
-        2,
-    );
+    let loop_task = set.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
     // Advance past initial stagger jitter while idle so periodic ticker is 3600s away.
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
@@ -3877,7 +3885,7 @@ async fn test_idle_recovery_matches_datapath_reachability() {
 
 #[tokio::test(start_paused = true)]
 async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check_url_group() {
-    let set = Arc::new(AliveDialerSet::new());
+    let set = Arc::new(AliveDialerSet::with_probe_concurrency(2));
     let calls = Arc::new(Mutex::new(Vec::new()));
     set.set_http_probe(
         Arc::new(RecordingHttpProber {
@@ -3931,11 +3939,7 @@ async fn test_emergency_trigger_and_network_change_recover_all_dead_custom_check
         _ => Vec::new(),
     })));
 
-    let loop_task = set.spawn_health_check_loop_concurrent(
-        Duration::from_secs(3600),
-        Duration::from_secs(1),
-        2,
-    );
+    let loop_task = set.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(1));
     tokio::time::advance(Duration::from_secs(6)).await;
     tokio::task::yield_now().await;
     assert!(calls.lock().is_empty());
@@ -4267,5 +4271,151 @@ mod merge_check_addrs_tests {
         assert_eq!(merged.first(), Some(&literal));
         assert!(merged.contains(&poisoned));
         assert_eq!(merged.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod p23a_dial_admission_and_semaphore_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn probe_node_tcp_obeys_runtime_dial_permits_and_recovers_after_release() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepts_bg = Arc::clone(&accepts);
+        let accepted_bg = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                accepts_bg.fetch_add(1, Ordering::AcqRel);
+                accepted_bg.notify_one();
+            }
+        });
+
+        let generation = Arc::new(
+            crate::runtime::OutboundRuntimeRegistry::build_reusing(&[], 1, None)
+                .unwrap()
+                .0,
+        );
+        let shared_registry = Arc::new(parking_lot::RwLock::new(Arc::clone(&generation)));
+        let alive = AliveDialerSet::new();
+        alive.set_runtime_registry(&shared_registry);
+        let node_id = Uuid::new_v4();
+        alive.register_node(node_id, "raw-tcp-node".to_string(), Some(addr.to_string()));
+
+        // Saturate the single generation dial permit.
+        let held = generation.acquire_dial_permit().await;
+        let ok = alive.probe_node(node_id, Duration::from_millis(80)).await;
+        assert!(
+            !ok,
+            "probe must not succeed while dial permits are saturated"
+        );
+        assert_eq!(
+            accepts.load(Ordering::Acquire),
+            0,
+            "saturated dial_permits must prevent peer TCP accept"
+        );
+        // Admission queue timeout must not demote node liveness.
+        assert!(
+            alive
+                .store
+                .is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4)
+        );
+        assert!(
+            !alive
+                .store
+                .has_probe_sample(node_id, ProbeDomain::Tcp, IpVersion::V4)
+        );
+        alive.set_direct_check_addr(addr.to_string());
+        assert!(
+            !alive
+                .probe_node(
+                    honk_config::config::DIRECT_NODE_ID,
+                    Duration::from_millis(25)
+                )
+                .await
+        );
+        *alive.http_prober.write() = Some(Arc::new(MockHttpProber {
+            result: HttpProbeResult::WarmSuccess(Duration::ZERO),
+        }));
+        *alive.check_url.write() = "not an http URL".into();
+        assert!(!alive.probe_node(node_id, Duration::from_millis(25)).await);
+
+        // Releasing the permit lets the next raw TCP probe connect normally.
+        drop(held);
+        let ok = alive.probe_node(node_id, Duration::from_secs(2)).await;
+        assert!(ok, "probe must recover once dial permit is released");
+        tokio::time::timeout(Duration::from_secs(1), accepted.notified())
+            .await
+            .expect("peer listener should accept after dial permit release");
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+        let held = generation.acquire_dial_permit().await;
+        let mut queued = std::pin::pin!(alive.probe_node(node_id, Duration::from_secs(2)));
+        assert!(futures_util::poll!(queued.as_mut()).is_pending());
+        generation.begin_retirement();
+        drop(held);
+        assert!(!queued.await);
+        assert!(!alive.probe_node(node_id, Duration::from_millis(80)).await);
+        drop(shared_registry);
+        assert!(!alive.probe_node(node_id, Duration::from_millis(80)).await);
+        assert_eq!(accepts.load(Ordering::Acquire), 1);
+
+        accept_task.abort();
+    }
+
+    #[test]
+    fn bare_traffic_failure_episode_deduplicates_ten_concurrent_flows() {
+        let alive = AliveDialerSet::new();
+        let node_id = Uuid::new_v4();
+        alive.register_node(
+            node_id,
+            "quic-node".to_string(),
+            Some("127.0.0.1:443".to_string()),
+        );
+        // Bypass startup grace window by clearing registration timestamp.
+        alive.node_registered_at.write().remove(&node_id);
+
+        let ep1 = crate::shared_error::next_episode();
+        for _ in 0..10 {
+            alive.apply_signal(HealthSignal::TrafficFailureEpisode(
+                node_id,
+                ProbeDomain::DnsUdp,
+                IpVersion::V4,
+                ep1,
+            ));
+        }
+        // DnsUdp threshold is 3: 10 fanout flows with the same episode count as 1 (< 3), still alive.
+        assert!(
+            alive
+                .store
+                .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4)
+        );
+        let count_after_ep1 = alive.store.states.read().get(&node_id).unwrap()
+            [alive_index(ProbeDomain::DnsUdp, IpVersion::V4)]
+        .traffic_failures;
+        assert_eq!(count_after_ep1, 1);
+
+        // Two more distinct episodes reach threshold 3 and mark dead.
+        let ep2 = crate::shared_error::next_episode();
+        let ep3 = crate::shared_error::next_episode();
+        alive.apply_signal(HealthSignal::TrafficFailureEpisode(
+            node_id,
+            ProbeDomain::DnsUdp,
+            IpVersion::V4,
+            ep2,
+        ));
+        alive.apply_signal(HealthSignal::TrafficFailureEpisode(
+            node_id,
+            ProbeDomain::DnsUdp,
+            IpVersion::V4,
+            ep3,
+        ));
+        assert!(
+            !alive
+                .store
+                .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4)
+        );
     }
 }

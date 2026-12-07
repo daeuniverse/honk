@@ -12,6 +12,7 @@ mod address_race;
 pub mod alive;
 pub mod bootstrap;
 pub mod descriptor;
+pub mod fault;
 pub mod group;
 pub mod proxy;
 pub mod quic;
@@ -26,6 +27,7 @@ pub mod transport_quality;
 pub mod urltest;
 pub mod util;
 
+pub use fault::{AmbiguousKind, FaultOrigin, FaultPhase, HealthEffect, LocalRefusal};
 pub use proxy::{
     AsyncReadWrite, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
     ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound, WarmOutcome, WarmRequirement,

@@ -95,6 +95,9 @@ impl QuicConnState for JuicityConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl JuicityConnState {
@@ -222,18 +225,13 @@ impl JuicityHandler {
         addr: &JuiceAddr,
         observe: bool,
     ) -> anyhow::Result<(crate::quic::QuicSendStream, crate::quic::QuicRecvStream)> {
-        let (mut send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|error| super::NodeFailure(error.into()))
-            .context("Juicity: open stream")?;
+        let (mut send, recv) = conn.open_bi().await.context("Juicity: open stream")?;
         let mut header = Vec::with_capacity(1 + addr.encoded_len());
         header.push(network);
         addr.encode(&mut header);
         send.write_all(&header)
             .await
-            .context("Juicity: send request header")
-            .map_err(super::quic_carrier_error)?;
+            .context("Juicity: send request header")?;
         if observe {
             publish_request_sent();
         }
@@ -319,7 +317,7 @@ impl JuicityHandler {
                 Err(error) => {
                     observation.finish(crate::runtime::flow_observation::SessionEvent::OpenFailed);
                     client.quic.invalidate(&conn).await;
-                    last_error = Some(error);
+                    last_error = Some(state.path_health.carrier_fault.classify_error(error));
                 }
             }
         }
@@ -566,8 +564,8 @@ impl PacketTransport for JuicityUdpTransport {
         self.state.path_health.record_send_failure(token);
     }
 
-    fn quic_path_stalled(&self) -> bool {
-        self.state.path_health.is_stalled()
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.state.path_health.stall_episode()
     }
 
     fn send_timeout_is_congestion(&self) -> bool {
@@ -587,7 +585,7 @@ impl PacketTransport for JuicityUdpTransport {
             let Some((peer, payload_len)) =
                 read_udp_frame(&mut recv, buf, self.target, self.target_domain.as_deref())
                     .await
-                    .map_err(super::quic_carrier_io_error)?
+                    .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?
             else {
                 continue;
             };
@@ -636,7 +634,7 @@ impl JuicityUdpTransport {
         send.write_chunk(frame)
             .await
             .map_err(io::Error::from)
-            .map_err(super::quic_carrier_io_error)?;
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
         write.complete();
         Ok(())
     }

@@ -25,6 +25,7 @@ fn health(last_ack: u64, epoch: u64, waiting: bool) -> QuicPathHealth {
         path_stall_timeout_ms: AtomicU64::new(10_000),
         path_stalled: AtomicBool::new(false),
         telemetry_enabled: AtomicBool::new(false),
+        carrier_fault: Default::default(),
     }
 }
 

@@ -25,6 +25,7 @@ pub trait RouteHttpProber: Send + Sync {
         alive: &AliveDialerSet,
         ticket: &RouteProbeTicket,
         deadline: Deadline,
+        cancel: &ProbeCancellation,
     ) -> anyhow::Result<Option<ProbeMeasurement>>;
 
     /// The core publisher commits the result under its active manager and runtime guards.
@@ -167,7 +168,8 @@ impl AliveDialerSet {
             let operation = prober.probe_route_udp(self, &ticket, deadline, cancel.clone());
             // Core owns the absolute I/O timeout as well as the registry it captured.
             // Let it commit that timeout under its current manager/runtime guards.
-            if let Some(Err(error)) = cancel.run(operation).await {
+            let result = cancel.run(operation).await;
+            if let Some(Err(error)) = result {
                 tracing::debug!(%error, family = ?ticket.family(), "Routed UDP recovery probe failed");
             }
             return;
@@ -175,7 +177,7 @@ impl AliveDialerSet {
         let result = cancel
             .run(tokio::time::timeout_at(
                 deadline,
-                prober.probe_route_http(self, &ticket, deadline),
+                prober.probe_route_http(self, &ticket, deadline, &cancel),
             ))
             .await;
         if cancel.is_cancelled() {
@@ -226,7 +228,9 @@ impl AliveDialerSet {
                 elapsed,
                 domain != ProbeDomain::Tcp,
             ),
-            None => self.apply_failure(node_id, domain, ipver, false, false, None),
+            None => self
+                .apply_failure(node_id, domain, ipver, false, false, None, None)
+                .unwrap_or(super::health::ProbeChange::None),
         };
         // Removal and result mutation have one order. Notifications run unlocked;
         // a reentrant resolver/callback must not authorize another old update.
@@ -364,8 +368,10 @@ impl AliveDialerSet {
                 continue;
             }
 
-            match probe_http_addrs(
+            let attempt = probe_http_addrs(
                 HttpProbeRequest {
+                    alive: self,
+                    registration: Some(registered),
                     prober: prober.as_ref(),
                     node_id,
                     addrs: family_addrs,
@@ -375,11 +381,11 @@ impl AliveDialerSet {
                     name: node_name,
                 },
                 |observation| {
-                    self.record_health_observation(node_id, Some(registered), observation);
+                    self.record_health_observation(node_id, Some(registered), observation)
                 },
             )
-            .await
-            {
+            .await;
+            match attempt {
                 HttpProbeAttempt::Success(elapsed) => {
                     self.apply_probe_result(
                         node_id,
@@ -486,8 +492,10 @@ impl AliveDialerSet {
         }
 
         let selected = &addrs[..addrs.len().min(3)];
-        match probe_http_addrs(
+        let attempt = probe_http_addrs(
             HttpProbeRequest {
+                alive: self,
+                registration: registration.as_ref(),
                 prober: prober.as_ref(),
                 node_id: leaf,
                 addrs: selected,
@@ -508,8 +516,8 @@ impl AliveDialerSet {
                 }
             },
         )
-        .await
-        {
+        .await;
+        match attempt {
             HttpProbeAttempt::Success(elapsed) => {
                 self.record_url_probe_success(tag, url, elapsed);
                 true
@@ -555,8 +563,32 @@ impl AliveDialerSet {
             Some((host, port)) => port.parse::<u16>().map_or((addr, 80), |port| (host, port)),
             None => (addr, 80),
         };
+        let registry = self.runtime_registry.get();
+        let generation = match registry {
+            Some(weak) => {
+                let Some(published) = weak.upgrade() else {
+                    return false;
+                };
+                Some(Arc::clone(&published.read()))
+            }
+            None => None,
+        };
+        let current = || {
+            !cancel.is_cancelled()
+                && Self::same_registration(self.registered.read().nodes.get(&node_id), registration)
+                && generation.as_ref().is_none_or(|g| {
+                    !g.is_shutdown()
+                        && registry
+                            .and_then(std::sync::Weak::upgrade)
+                            .is_some_and(|r| Arc::ptr_eq(&r.read(), g))
+                })
+        };
+        if !current() {
+            return false;
+        }
         let addrs = match self.resolve_host(host, port).await {
             Ok(addrs) if !addrs.is_empty() => addrs,
+            Ok(_) if !current() => return false,
             Ok(_) => {
                 tracing::debug!(
                     "Health check DNS resolution failed for node '{}' ({}): system lookup failed",
@@ -589,50 +621,67 @@ impl AliveDialerSet {
             }
         };
 
-        let mut probe_addrs: Vec<SocketAddr> = Vec::new();
-        let mut any_v4 = false;
-        let mut any_v6 = false;
-        for a in &addrs {
-            if a.is_ipv4() {
-                if !any_v4 {
-                    any_v4 = true;
-                    probe_addrs.push(*a);
-                }
-            } else if !any_v6 {
-                any_v6 = true;
-                probe_addrs.push(*a);
-            }
-            if probe_addrs.len() >= IpVersion::count() {
-                break;
-            }
-        }
+        let probe_addrs = [
+            addrs.iter().find(|a| a.is_ipv4()),
+            addrs.iter().find(|a| a.is_ipv6()),
+        ];
 
         let mut any_ok = false;
-        for a in &probe_addrs {
+        for a in probe_addrs.into_iter().flatten() {
             let ipver = if a.is_ipv4() {
                 IpVersion::V4
             } else {
                 IpVersion::V6
             };
 
+            let deadline = Deadline::now() + timeout;
+            let Ok(io_permit) = cancel.acquire_io(deadline).await else {
+                return any_ok;
+            };
+            if !current() {
+                return any_ok;
+            }
             let factory = self.raw_probe_observer.read().clone();
             let observer = factory.and_then(|open| open(node_id, ipver));
 
-            let start = Instant::now();
-            let Some(result) = cancel
-                .run(tokio::time::timeout(
-                    timeout,
-                    crate::util::connect_marked_addr(
-                        *a,
-                        Some(self.so_mark.unwrap_or_else(crate::util::bypass_mark)),
-                        timeout,
-                    ),
-                ))
-                .await
-            else {
-                return any_ok;
+            let mark = Some(self.so_mark.unwrap_or_else(crate::util::bypass_mark));
+            let mut started = false;
+            let connect = async {
+                if !current() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                started = true;
+                let at = Instant::now();
+                crate::util::connect_marked_addr(*a, mark, timeout)
+                    .await
+                    .map(|_| at.elapsed())
             };
-            let elapsed = start.elapsed();
+            let operation = async {
+                match &generation {
+                    Some(g) => {
+                        g.scope_dials(crate::runtime::admit_physical_dial(connect))
+                            .await
+                    }
+                    None => connect.await,
+                }
+            };
+            let result = cancel
+                .run(tokio::time::timeout_at(deadline, operation))
+                .await;
+            drop(io_permit);
+            if !started || !current() {
+                return any_ok;
+            }
+            let outcome = match result {
+                Some(Ok(Ok(elapsed))) => RawProbeOutcome::Connected(elapsed),
+                Some(Ok(Err(error))) => RawProbeOutcome::Io(error.kind()),
+                Some(Err(_)) => RawProbeOutcome::Timeout,
+                None => return any_ok,
+            };
+            let latency = match outcome {
+                RawProbeOutcome::Connected(elapsed) => Some(elapsed),
+                _ => None,
+            };
             self.record_health_observation(
                 node_id,
                 registration,
@@ -640,56 +689,17 @@ impl AliveDialerSet {
                     ProbeDomain::Tcp,
                     HealthMeasurement::TcpConnect,
                     ipver,
-                    matches!(&result, Ok(Ok(_))).then_some(elapsed),
+                    latency,
                     std::time::SystemTime::now(),
                 ),
             );
 
-            match result {
-                Ok(Ok(_stream)) => {
-                    if let Some(guard) = observer {
-                        guard.finish(RawProbeOutcome::Connected(elapsed));
-                    }
-                    tracing::debug!(
-                        "Health check probe succeeded for node '{}' via {} ({}ms)",
-                        node_name,
-                        a,
-                        elapsed.as_millis()
-                    );
-                    self.apply_probe_result(
-                        node_id,
-                        registration,
-                        ProbeDomain::Tcp,
-                        ipver,
-                        Some(elapsed),
-                    );
-                    any_ok = true;
-                }
-                Ok(Err(e)) => {
-                    if let Some(guard) = observer {
-                        guard.finish(RawProbeOutcome::Io(e.kind()));
-                    }
-                    tracing::debug!(
-                        "Health check probe failed for node '{}' via {}: {}",
-                        node_name,
-                        a,
-                        e
-                    );
-                    self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, None);
-                }
-                Err(_) => {
-                    if let Some(guard) = observer {
-                        guard.finish(RawProbeOutcome::Timeout);
-                    }
-                    tracing::debug!(
-                        "Health check probe timed out for node '{}' via {} after {:?}",
-                        node_name,
-                        a,
-                        timeout
-                    );
-                    self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, None);
-                }
+            if let Some(guard) = observer {
+                guard.finish(outcome);
             }
+            tracing::debug!(node = node_name, addr = %a, ?outcome, "Raw TCP health probe");
+            self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, latency);
+            any_ok |= latency.is_some();
         }
 
         // A node address that resolves to a single address family says
@@ -712,14 +722,26 @@ impl AliveDialerSet {
     /// UDP domains alive; DNS failure with a working data-path handshake keeps `DataUdp`
     /// alive so a blocked `:53` check target cannot condemn a working UDP path.
     pub async fn probe_node_udp(&self, node_id: Uuid, timeout: Duration) -> bool {
+        self.probe_node_udp_domains(node_id, UdpProbeDomains::BOTH, timeout)
+            .await
+    }
+
+    /// Probe only the explicitly requested UDP domain(s) (`DnsUdp` and/or `DataUdp`).
+    pub async fn probe_node_udp_domains(
+        &self,
+        node_id: Uuid,
+        domains: super::UdpProbeDomains,
+        timeout: Duration,
+    ) -> bool {
         let registration = self.registered.read().nodes.get(&node_id).cloned();
-        self.probe_node_udp_registered(node_id, timeout, registration)
+        self.probe_node_udp_registered(node_id, domains, timeout, registration)
             .await
     }
 
     pub(super) async fn probe_node_udp_registered(
         &self,
         node_id: Uuid,
+        domains: super::UdpProbeDomains,
         timeout: Duration,
         registration: Option<Arc<RegisteredNode>>,
     ) -> bool {
@@ -747,11 +769,10 @@ impl AliveDialerSet {
         let Some(prober) = &prober else {
             return false;
         };
+        let cancel = permit.cancellation();
 
         const IPVERS: [IpVersion; 2] = [IpVersion::V4, IpVersion::V6];
-        let outcome = prober
-            .probe_udp(node_id, timeout, permit.cancellation())
-            .await;
+        let outcome = prober.probe_udp(node_id, domains, timeout, cancel).await;
         for observation in outcome.observations.into_iter().flatten() {
             self.record_health_observation(node_id, registration.as_ref(), observation);
         }
@@ -793,6 +814,8 @@ impl AliveDialerSet {
 }
 
 struct HttpProbeRequest<'a> {
+    alive: &'a AliveDialerSet,
+    registration: Option<&'a Arc<RegisteredNode>>,
     prober: &'a dyn HttpProber,
     node_id: Uuid,
     addrs: &'a [SocketAddr],
@@ -815,6 +838,16 @@ async fn probe_http_addrs(
 ) -> HttpProbeAttempt {
     let mut saw_failure = false;
     for &addr in request.addrs {
+        let deadline = Deadline::now() + request.timeout;
+        let Ok(io) = request.cancel.acquire_io(deadline).await else {
+            return HttpProbeAttempt::Cancelled { saw_failure };
+        };
+        if !AliveDialerSet::same_registration(
+            request.alive.registered.read().nodes.get(&request.node_id),
+            request.registration,
+        ) {
+            return HttpProbeAttempt::Cancelled { saw_failure };
+        }
         let outcome = request
             .prober
             .probe_http(
@@ -825,6 +858,7 @@ async fn probe_http_addrs(
                 request.cancel.clone(),
             )
             .await;
+        drop(io);
         if let Some(observation) = outcome.observation {
             on_observation(observation);
         }

@@ -162,7 +162,7 @@ impl<'a> SourceBurst<'a> {
             if let PacketSendFailure::Transport(error) = &failure
                 && !endpoint.retired()
             {
-                endpoint.fail_source(ScoreOutcome::from_io_error(error), error);
+                endpoint.fail_source(error);
             }
             let packet = self.packets.pop_front().unwrap();
             let result = settle_send(

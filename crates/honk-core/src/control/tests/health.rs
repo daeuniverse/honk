@@ -394,9 +394,14 @@ async fn c28_udp_reload_preserves_the_configured_probe_target() {
             .apply_runtime_config(candidate.clone(), Default::default(), &DrainTracker::new())
             .await
             .accepted();
-        let outcome =
-            UdpProber::probe_udp(&prober, node.id, Duration::from_secs(1), Default::default())
-                .await;
+        let outcome = UdpProber::probe_udp(
+            &prober,
+            node.id,
+            honk_outbound::alive::UdpProbeDomains::BOTH,
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
         assert!(matches!(outcome.dns, Some(Ok(_))), "{outcome:?}");
         assert_eq!(
             *capture.lock(),
@@ -596,6 +601,7 @@ async fn udp_dns_resolution_and_transport_share_one_deadline() {
     let outcome = prober
         .probe_udp(
             node.id,
+            honk_outbound::alive::UdpProbeDomains::BOTH,
             Duration::from_millis(50),
             honk_outbound::alive::ProbeCancellation::default(),
         )

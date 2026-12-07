@@ -72,6 +72,8 @@ pub(super) struct PerProtocolState {
     pub(super) traffic_failures: u32,
     /// Confirmed TCP traffic down edge from the routed outcome owner; zero otherwise.
     pub(super) route_down_at: u64,
+    /// Highest shared traffic-failure episode already applied to this slot.
+    pub(super) last_traffic_failure_episode: u64,
     pub(super) cooldown_until: Instant,
     /// Deep backoff flag: probes continue on `max_cooldown` cadence until revival.
     pub(super) stopped: bool,
@@ -103,6 +105,7 @@ impl PerProtocolState {
             consecutive_successes: 0,
             traffic_failures: 0,
             route_down_at: 0,
+            last_traffic_failure_episode: 0,
             cooldown_until: Instant::now(),
             stopped: false,
         }
@@ -177,6 +180,9 @@ pub enum HealthSignal {
     ProbeFailure(Uuid, ProbeDomain, IpVersion),
     TrafficSuccess(Uuid, ProbeDomain, IpVersion),
     TrafficFailure(Uuid, ProbeDomain, IpVersion),
+    TrafficFailureEpisode(Uuid, ProbeDomain, IpVersion, u64),
+    /// A bare setup failure also feeds dial ranking when its episode is first admitted.
+    BareDialFailure(Uuid, ProbeDomain, IpVersion, Option<u64>),
     ForceDown(Uuid, ProbeDomain, IpVersion),
     DialFailureStrike(Uuid, ProbeDomain, IpVersion),
 }

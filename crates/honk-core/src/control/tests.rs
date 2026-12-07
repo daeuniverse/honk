@@ -515,9 +515,9 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         config.global.tcp_check_url[0].clone(),
         Some(resolver),
         Arc::default(),
+        true,
     );
-    let context =
-        probers::quic_probe_context(quic_target.resolve().await.unwrap().as_ref().unwrap());
+    let context = quic_target.resolve().await.unwrap().unwrap().context();
     assert_eq!(context.network, SelectionNetwork::Udp);
     assert_eq!(context.probe_domain, ProbeDomain::DataUdp);
     assert_eq!(context.target_family, Some(IpVersion::V4));
@@ -546,6 +546,7 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     let result = honk_outbound::alive::UdpProber::probe_udp(
         &prober,
         node.id,
+        honk_outbound::alive::UdpProbeDomains::BOTH,
         Duration::from_millis(30),
         Default::default(),
     )
@@ -606,13 +607,19 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
             .unwrap(),
     )));
-    let resolver: crate::outbound::ResolveHook = Arc::new(|_host, port| {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let dns_gate = Arc::clone(&release);
+    let resumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns_resumed = Arc::clone(&resumed);
+    let resolver: crate::outbound::ResolveHook = Arc::new(move |_host, port| {
+        release.notify_one();
         Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
     });
     let quic_target = probers::QuicScoreProbeTarget::new(
         "https://quic.example.test:9443/generate_204".into(),
         Some(resolver),
         Arc::default(),
+        true,
     );
     let prober = probers::ProxyUdpProber::new(
         Arc::new(RwLock::new(Arc::new(config))),
@@ -621,8 +628,12 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         Arc::new(StatsManager::new()),
         probers::UdpDnsProbeTarget::new(
             vec!["denied.example:53".into()],
-            Some(Arc::new(|_, _| {
-                Box::pin(async {
+            Some(Arc::new(move |_, _| {
+                let gate = Arc::clone(&dns_gate);
+                let resumed = Arc::clone(&dns_resumed);
+                Box::pin(async move {
+                    gate.notified().await;
+                    resumed.store(true, std::sync::atomic::Ordering::Relaxed);
                     Err(anyhow::Error::new(
                         honk_outbound::proxy::PacketRejection::Capacity,
                     ))
@@ -636,11 +647,16 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
     let result = honk_outbound::alive::UdpProber::probe_udp(
         &prober,
         node.id,
-        Duration::from_millis(30),
+        honk_outbound::alive::UdpProbeDomains::BOTH,
+        Duration::from_secs(1),
         Default::default(),
     )
     .await;
     assert!(result.dns.is_none(), "DNS health result: {result:?}");
+    assert!(
+        resumed.load(std::sync::atomic::Ordering::Relaxed),
+        "QUIC resolution blocked behind DNS"
+    );
     assert!(
         matches!(result.data_path, Some(Err(_))),
         "the Score QUIC probe must be attempted despite DNS initialization refusal: {result:?}"

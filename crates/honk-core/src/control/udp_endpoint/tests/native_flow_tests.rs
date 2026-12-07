@@ -261,7 +261,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
         let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
             dst,
             [if reason == "transport_error" {
-                DriverSendAction::Error
+                DriverSendAction::CarrierLost
             } else {
                 DriverSendAction::Ok
             }],

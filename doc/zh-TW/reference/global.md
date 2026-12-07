@@ -354,7 +354,7 @@ dae 全域純量沿用 honk 既有的十六進位優先規則：`10` 和 `0x10` 
 
 dae 設定中的 `check_tolerance` 仍可透過 reload 更新 URLTest 群組的容差。群組層級的檢查 URL 和直接連線探測仍沿現有路徑動態更新。reload `utls_imitate` 只會儲存相容設定值，不會改變指紋。
 
-Score 群組還會對第一個 `tcp_check_url` 發起 QUIC 握手探測。該 URL 必須以小寫 `https://` 開頭，否則此探測會關閉，Score 只使用其他探測，並由 `quic_probe` 降級項報告。QUIC 目標只在啟動時建立，因此 reload 新增第一個 Score 群組時，會報告原因 `restart_required`，直到下次重啟。
+Score 群組還會對第一個 `tcp_check_url` 發起 QUIC 握手探測。重新載入後新增第一個 Score 群組即可啟用，無須重新啟動。URL 必須以小寫 `https://` 開頭，否則 Score 只使用其他探測，並透過 `quic_probe` 回報降級。
 
 UDP DNS 目標在啟動時按健康檢查逾時嘗試初始化。本機拒絕或初始化逾時會讓設定目標保持待定，留給後續健康檢查週期重試；honk 不會替換預設目標，也不會降低節點健康狀態，獨立的 QUIC 檢查仍可繼續。首次成功解析出的位址隨後保持固定。延後的解析和 DNS 交換共用同一次探測的絕對期限；一般解析失敗仍保留既有的預設回退。
 

@@ -157,7 +157,7 @@ TCP 在 copy 讀取成功或 splice 寫入目標 socket 成功時立即計數，
 - 目標主機無法解析。
 - 無法建立 QUIC 用戶端。
 
-探測目標在啟動時確定。原因 `restart_required` 表示行程啟動時還沒有 Score 群組，是 reload 之後才加進來的。
+重新載入後新增第一個 Score 群組，便會啟用已設定目標的探測；移除最後一個 Score 群組則會清除該降級項目。重新載入遭拒時，兩者均維持不變。
 
 就 `pname_routing` 而言，缺少 hook 時 `pname()` 條件拿不到行程名稱：肯定條件永遠不匹配，否定條件則一律匹配。原因 `comm_fallback` 表示該條件用的是執行緒名稱，不是 argv。
 

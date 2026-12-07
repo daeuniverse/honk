@@ -339,9 +339,15 @@ async fn loopback_recovery(
     let node_a = socks_node("a", refused_listener.local_addr()?.port());
     let failed_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let failed_dials_on_wire = Arc::clone(&failed_dials);
+    let refuse_connect = policy == honk_config::group::GroupPolicy::Score;
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = refused_listener.accept().await {
             failed_dials_on_wire.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !refuse_connect {
+                // Fail the proxy handshake so URLTest sees a proxy dial failure and demotes `a`.
+                drop(stream);
+                continue;
+            }
             // Refuse CONNECT, not the proxy handshake: the node and its
             // configured-probe evidence remain usable for other targets.
             let mut greeting = [0; 3];
@@ -469,6 +475,12 @@ async fn loopback_recovery(
         assert_eq!(
             successful_dials.load(std::sync::atomic::Ordering::Relaxed),
             1
+        );
+        assert!(
+            !handle
+                .alive_set
+                .is_failure_demoted(node_a.id, ProbeDomain::Tcp, IpVersion::V4),
+            "TargetFault CONNECT refusal must stay health-neutral on bare nodes"
         );
     } else {
         assert!(

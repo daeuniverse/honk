@@ -261,6 +261,9 @@ impl QuicConnState for TuicConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl TuicConnState {
@@ -361,11 +364,7 @@ impl TuicConnState {
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
-        loop {
-            let mut recv = match conn.accept_uni().await {
-                Ok(recv) => recv,
-                Err(_) => break,
-            };
+        while let Ok(mut recv) = conn.accept_uni().await {
             let sessions = Arc::clone(&sessions);
             let path_health = Arc::clone(&path_health);
             let _ = crate::runtime::spawn_owned(async move {
@@ -844,8 +843,8 @@ impl PacketTransport for TuicUdpTransport {
         self.state.path_health.record_send_failure(token);
     }
 
-    fn quic_path_stalled(&self) -> bool {
-        self.state.path_health.is_stalled()
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.state.path_health.stall_episode()
     }
     fn send_timeout_is_congestion(&self) -> bool {
         !self.state.udp_over_stream
@@ -914,16 +913,10 @@ impl TuicUdpTransport {
                     })
             },
             || {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    super::NodeFailure(
-                        self.state
-                            .conn
-                            .close_reason()
-                            .map(anyhow::Error::new)
-                            .unwrap_or_else(|| anyhow::anyhow!("TUIC connection closed")),
-                    ),
-                )
+                self.state
+                    .path_health
+                    .carrier_fault
+                    .classify_demux_closed(self.state.conn.close_reason(), "TUIC connection closed")
             },
         )
         .await
@@ -971,8 +964,12 @@ impl TuicUdpTransport {
             admitted,
         )
         .await
-        .map_err(|error| io::Error::other(crate::SharedError::new(error)))
-        .map_err(super::quic_carrier_io_error)?;
+        .map_err(|error| {
+            self.state
+                .path_health
+                .carrier_fault
+                .classify_anyhow_io_error(error)
+        })?;
         let captured = self.request_observer.lock().take();
         if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
             observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);

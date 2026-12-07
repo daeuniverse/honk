@@ -278,7 +278,7 @@ impl ScoreFeedback {
     }
 
     /// Bind an HTTP health sample to the complete canonical request cohort.
-    pub(crate) fn with_probe_identity(mut self, uri: &str, method: &str) -> Self {
+    pub fn with_probe_identity(mut self, uri: &str, method: &str) -> Self {
         if self.source == ScoreSource::HealthProbe {
             let mut scope = std::collections::hash_map::DefaultHasher::new();
             (&self.context, uri, method).hash(&mut scope);

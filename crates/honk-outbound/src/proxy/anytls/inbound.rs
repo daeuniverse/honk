@@ -727,7 +727,7 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                     let err = if killed {
                         std::io::Error::new(
                             std::io::ErrorKind::ConnectionReset,
-                            "stream killed: slow consumer (HOL)",
+                            crate::fault::LocalRefusal::SlowConsumerHol,
                         )
                     } else {
                         std::io::Error::new(std::io::ErrorKind::ConnectionReset, e)
@@ -747,7 +747,7 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                     if killed {
                         let err = std::io::Error::new(
                             std::io::ErrorKind::ConnectionReset,
-                            "stream killed: slow consumer (HOL)",
+                            crate::fault::LocalRefusal::SlowConsumerHol,
                         );
                         if got_any {
                             this.read_err = Some(err);
@@ -770,10 +770,15 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                                 std::io::ErrorKind::ConnectionAborted,
                                 e.clone(),
                             ))
-                        } else if killed || receive.was_reset() {
+                        } else if receive.was_reset() {
                             Some(std::io::Error::new(
                                 std::io::ErrorKind::ConnectionReset,
-                                "stream reset: inbound payload budget",
+                                crate::fault::LocalRefusal::InboundBudget,
+                            ))
+                        } else if killed {
+                            Some(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                crate::fault::LocalRefusal::SlowConsumerHol,
                             ))
                         } else {
                             None

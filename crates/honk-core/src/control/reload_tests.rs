@@ -4892,6 +4892,7 @@ async fn quic_probe_is_reported_only_while_an_applied_score_group_needs_it() {
         "http://quic.example/".into(),
         None,
         Arc::clone(&cp.degradations),
+        true,
     )));
     let quic = || {
         cp.degradations
@@ -4917,32 +4918,90 @@ async fn quic_probe_is_reported_only_while_an_applied_score_group_needs_it() {
 }
 
 #[tokio::test]
-async fn score_group_added_by_reload_reports_quic_probe_until_restart() {
-    // Startup without a Score group builds no QUIC target.
+async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() {
+    // Startup without a Score group still binds a dormant QUIC target when tcp_check_url is set.
     let cp = test_cp().await;
-    assert!(cp.quic_score_target.is_none());
+    let target = cp
+        .quic_score_target
+        .as_ref()
+        .expect("dormant QUIC target must bind at startup when tcp_check_url is set")
+        .clone();
+    assert!(!target.is_needed());
     let quic = || {
         cp.degradations
             .get(crate::degradations::Component::QuicProbe)
             .map(|issue| issue.reason)
     };
-    for (config, reason) in [
-        (score_reload_config(1), Some("restart_required")),
-        (changed_routing_config(), None),
-    ] {
-        let outcome = cp
-            .apply_resolved_runtime_config_locked(
-                config,
-                &DrainTracker::new(),
-                crate::config_diagnostics::DiagnosticUpdate::Preserve,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        assert!(outcome.accepted());
-        assert_eq!(quic(), reason);
-    }
+    assert_eq!(quic(), None);
+
+    // 1. Add first Score group via reload -> hot-activates without restart_required.
+    let outcome = cp
+        .apply_resolved_runtime_config_locked(
+            score_reload_config(1),
+            &DrainTracker::new(),
+            crate::config_diagnostics::DiagnosticUpdate::Preserve,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.accepted());
+    assert!(target.is_needed());
+    assert_eq!(quic(), None);
+
+    // 2. Rejected reload (changing restart-required tcp_check_url) leaves needed untouched.
+    let mut rejected_cfg = changed_routing_config();
+    rejected_cfg.global.tcp_check_url = vec!["https://changed.example/".into()];
+    let rejected = cp
+        .apply_resolved_runtime_config_locked(
+            rejected_cfg,
+            &DrainTracker::new(),
+            crate::config_diagnostics::DiagnosticUpdate::Preserve,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!rejected.accepted());
+    assert!(target.is_needed());
+    assert_eq!(quic(), None);
+
+    // 3. Remove Score group via reload -> deactivates cleanly.
+    let outcome = cp
+        .apply_resolved_runtime_config_locked(
+            changed_routing_config(),
+            &DrainTracker::new(),
+            crate::config_diagnostics::DiagnosticUpdate::Preserve,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.accepted());
+    assert!(!target.is_needed());
+    assert_eq!(quic(), None);
+
+    // Retire the target while its resolver is suspended, not before starting it.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let stale_target = probers::QuicScoreProbeTarget::new(
+        "https://unresolvable.invalid/".into(),
+        Some(Arc::new(move |_, _| {
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                gate.notified().await;
+                Err(anyhow::anyhow!("stale dns failure"))
+            })
+        })),
+        Arc::clone(&cp.degradations),
+        true,
+    );
+    let mut pending = std::pin::pin!(stale_target.resolve());
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    stale_target.set_needed(false);
+    release.notify_one();
+    assert!(pending.await.unwrap().is_none());
+    assert_eq!(quic(), None);
 }
 
 #[tokio::test]
