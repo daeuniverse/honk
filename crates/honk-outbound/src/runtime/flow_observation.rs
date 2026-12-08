@@ -174,6 +174,13 @@ impl FlowObserver {
         }
     }
 
+    pub(crate) fn attached(&self, server_addr: Option<SocketAddr>) {
+        self.publish(FlowEvent::TransportAttached {
+            server_addr,
+            resolution_location: ResolutionLocation::Unknown,
+        });
+    }
+
     /// Callbacks must remain bounded, synchronous and non-reentrant, with no I/O.
     pub fn publish(&self, event: FlowEvent) {
         if let FlowEvent::Milestone { milestone } = event
@@ -186,7 +193,9 @@ impl FlowObserver {
 
     pub fn milestone_once(&self, milestone: Milestone) {
         let bit = milestone.bit();
-        if self.dropped & bit != 0 {
+        if self.dropped & bit != 0
+            || self.milestones.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+        {
             return;
         }
         if self
@@ -218,6 +227,10 @@ pub fn current() -> Option<FlowObserver> {
         return None;
     }
     FLOW_OBSERVER.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn target_observer() -> Option<FlowObserver> {
+    current().filter(|flow| flow.dropped & Milestone::TargetRequestSent.bit() == 0)
 }
 
 pub(crate) fn is_suppressed() -> bool {

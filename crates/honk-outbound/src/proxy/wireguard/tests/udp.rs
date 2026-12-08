@@ -242,12 +242,24 @@ async fn a_closed_runtime_rejects_a_late_speculative_commit() {
 #[tokio::test]
 async fn per_target_transport_dials_and_receives_from_its_target() {
     let fixture = Fixture::new().await;
-    let transport = proxies()
-        .dial_udp_transport(&fixture.node, endpoint(PEER_IP, UDP_ECHO), None, TIMEOUT)
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone;
+    let (observer, events) = observed();
+    let transport = observer
+        .scope(proxies().dial_udp_transport(
+            &fixture.node,
+            endpoint(PEER_IP, UDP_ECHO),
+            None,
+            TIMEOUT,
+        ))
         .await
         .unwrap();
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
+    assert!(transport.send_packet(&[0; 2000]).await.is_err());
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
     assert_eq!(transport.relay_addr(), endpoint(PEER_IP, UDP_ECHO));
     transport.send_packet_confirmed(b"dns").await.unwrap();
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
     let mut buf = [0u8; 64];
     let (n, from) = tokio::time::timeout(TIMEOUT, transport.recv_packet(&mut buf))
         .await
@@ -257,6 +269,7 @@ async fn per_target_transport_dials_and_receives_from_its_target() {
         (&buf[..n], from),
         (&b"dns"[..], endpoint(PEER_IP, UDP_ECHO))
     );
+    assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 0);
 }
 
 #[tokio::test]

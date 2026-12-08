@@ -130,10 +130,12 @@ async fn warming_completes_the_handshake_and_release_keeps_live_flows() {
     let generation = generation(&fixture.node);
     let runtime = generation.get(&fixture.node.id).unwrap();
     assert_eq!(runtime.warm_counts().clients, Some(0));
-    let outcome = proxies()
-        .warm_session(Arc::clone(&generation), fixture.node.id, TIMEOUT)
+    let (observer, events) = crate::proxy::request_observation_support::observed();
+    let outcome = observer
+        .scope(proxies().warm_session(Arc::clone(&generation), fixture.node.id, TIMEOUT))
         .await
         .unwrap();
+    assert!(events.lock().is_empty());
     assert_eq!(outcome, WarmOutcome::Ready);
     let tunnel = runtime.wireguard().unwrap().cached().unwrap();
     assert!(tunnel.is_established(), "warm-up is the handshake");

@@ -186,8 +186,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn anytls_burst_grows_actual_receive_slots() {
+    async fn anytls_peer() -> (
+        honk_config::node::Node,
+        impl Future<Output = (tokio_rustls::server::TlsStream<tokio::net::TcpStream>, u32)>,
+    ) {
         use honk_config::node::{AnyTlsConfig, Node, OutboundConfig, TlsOptions};
         use tokio_rustls::{TlsAcceptor, rustls};
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
@@ -204,8 +206,7 @@ mod tests {
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (burst, start_burst) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let accept = async move {
             let mut wire = TlsAcceptor::from(Arc::new(tls))
                 .accept(listener.accept().await.unwrap().0)
                 .await
@@ -227,21 +228,8 @@ mod tests {
                     break sid;
                 }
             };
-            let mut start_burst = Some(start_burst);
-            for range in [0..1u8, 1..7] {
-                if range.start != 0 {
-                    start_burst.take().unwrap().await.unwrap();
-                }
-                let mut psh = vec![2];
-                psh.extend(sid.to_be_bytes());
-                psh.extend(((range.len() * 10) as u16).to_be_bytes());
-                for byte in range {
-                    psh.extend([0, 192, 0, 2, 1, 0, 53, 0, 1, byte]);
-                }
-                wire.write_all(&psh).await.unwrap();
-            }
-            wire.shutdown().await.unwrap();
-        });
+            (wire, sid)
+        };
         let mut node = Node {
             name: "anytls-burst".into(),
             host: addr.ip().to_string(),
@@ -259,6 +247,30 @@ mod tests {
             ..Default::default()
         };
         node.id = node.derive_id();
+        (node, accept)
+    }
+
+    #[tokio::test]
+    async fn anytls_burst_grows_actual_receive_slots() {
+        let (node, accept) = anytls_peer().await;
+        let (burst, start_burst) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut wire, sid) = accept.await;
+            let mut start_burst = Some(start_burst);
+            for range in [0..1u8, 1..7] {
+                if range.start != 0 {
+                    start_burst.take().unwrap().await.unwrap();
+                }
+                let mut psh = vec![2];
+                psh.extend(sid.to_be_bytes());
+                psh.extend(((range.len() * 10) as u16).to_be_bytes());
+                for byte in range {
+                    psh.extend([0, 192, 0, 2, 1, 0, 53, 0, 1, byte]);
+                }
+                wire.write_all(&psh).await.unwrap();
+            }
+            wire.shutdown().await.unwrap();
+        });
         let peer = "192.0.2.1:53".parse().unwrap();
         let transport = ProxyRegistry::default_resolver()
             .unwrap()
@@ -279,5 +291,130 @@ mod tests {
         server.await.unwrap();
         drop(slots);
         assert_eq!(memory.used(), 0);
+    }
+    #[tokio::test]
+    async fn shared_anytls_first_flush_belongs_to_each_view_not_the_opener() {
+        use crate::control::udp_endpoint::{
+            EndpointObservation,
+            tests::{BoundReplies, reserve_lease, start_driver},
+        };
+        use crate::observe::vocab::Network;
+        let (node, accept) = anytls_peer().await;
+        let peer = tokio::spawn(accept);
+        let generation =
+            Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
+        let registry = ProxyRegistry::default_resolver().unwrap();
+        let runtime = generation.get(&node.id).unwrap();
+        let client = "127.0.0.1:30031".parse().unwrap();
+        let (bound, targets) =
+            BoundReplies::bind("127.0.0.1:0".parse().unwrap(), &[ScopeId::HOST], 2);
+        let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
+            2,
+            Arc::new(bound),
+        ));
+        let stats = Arc::new(StatsManager::new());
+        let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
+        let family = honk_outbound::alive::IpVersion::V4;
+        let flows = crate::observe::test_support::observation(&honk_config::Config::default())
+            .flows
+            .clone();
+        flows.set_recording(true);
+        let mut views = Vec::new();
+        for sock in &targets {
+            let target = sock.local_addr().unwrap();
+            let flow = Arc::new(flows.begin(Network::Udp, client, target).unwrap());
+            let opener = flow.observer(5, None, "dial_target").unwrap();
+            let prepare = pool.prepare_source(
+                ScopeId::HOST,
+                &registry,
+                generation.clone(),
+                runtime.clone(),
+                client,
+                SourcePath::Shared,
+                None,
+                target,
+                None,
+                Duration::from_secs(3),
+                alive.clone(),
+                stats.clone(),
+                family,
+                false,
+                None,
+            );
+            let attachment = opener
+                .scope(std::pin::pin!(prepare))
+                .await
+                .unwrap()
+                .commit(&pool)
+                .await
+                .unwrap();
+            let owner = attachment.owner();
+            let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, target, b"view");
+            assert!(lease.bind_selected(node.id, None));
+            let reply = Arc::new(
+                pool.create_reply_socket(ScopeId::HOST, target, None)
+                    .unwrap(),
+            );
+            let mut view = UdpEndpoint::new_source_scored(
+                attachment,
+                target,
+                None,
+                reply.clone(),
+                stats.outbound_tracker(&node.name, crate::stats::OutboundKind::Node),
+                node.id,
+                family,
+                None,
+            );
+            let terminal = lease.set_native_flow(Some(flow.clone())).unwrap();
+            terminal.initializer().complete();
+            view.native =
+                EndpointObservation::new(Some(terminal), flow.observer(7, None, "dial_target"));
+            let view = Arc::new(view);
+            start_driver(
+                &pool,
+                &mut lease,
+                view,
+                reply,
+                alive.clone(),
+                &stats,
+                &node.name,
+            )
+            .await
+            .wait_first_ack()
+            .await
+            .unwrap();
+            views.push((owner, flow));
+        }
+        assert!(Arc::ptr_eq(&views[0].0, &views[1].0));
+        let (mut wire, sid) = peer.await.unwrap();
+        for ((_, flow), target) in views.iter().zip(&targets) {
+            let data = loop {
+                let command = wire.read_u8().await.unwrap();
+                let frame_sid = wire.read_u32().await.unwrap();
+                let mut data = vec![0; usize::from(wire.read_u16().await.unwrap())];
+                wire.read_exact(&mut data).await.unwrap();
+                if command == 0 {
+                    assert_eq!(frame_sid, 0, "padding must not belong to a stream");
+                    continue;
+                }
+                assert_eq!((command, frame_sid), (2, sid));
+                break data;
+            };
+            let port = target.local_addr().unwrap().port().to_be_bytes();
+            assert!(data.ends_with(&[
+                0, 127, 0, 0, 1, port[0], port[1], 0, 4, b'v', b'i', b'e', b'w'
+            ]));
+            let detail = flows.test_detail(flow.id());
+            let rows: Vec<_> = detail["trace"]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|step| step["data"]["milestone"] == "target_request_sent")
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0]["generation_id"].as_str().unwrap().ends_with(":7"));
+        }
+        assert!(pool.shutdown().await.joined);
+        generation.shutdown().await;
     }
 }

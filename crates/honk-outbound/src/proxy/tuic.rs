@@ -546,6 +546,7 @@ impl TuicHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
+        observe_request: bool,
     ) -> anyhow::Result<Arc<TuicUdpTransport>> {
         let target_addr = TuicAddr::new(target, target_domain)?;
         loop {
@@ -569,9 +570,9 @@ impl TuicHandler {
                 backlog: AtomicBool::new(false),
                 target_addr,
                 target,
-                request_observer: parking_lot::Mutex::new(
-                    crate::runtime::flow_observation::current(),
-                ),
+                request_observer: observe_request
+                    .then(crate::runtime::flow_observation::target_observer)
+                    .flatten(),
             }));
         }
     }
@@ -587,21 +588,16 @@ impl TuicHandler {
         if !speculative {
             let client = self.client_for_runtime(&runtime).await?;
             let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
                 .await?;
-            *transport.request_observer.lock() = None;
             return Ok(super::PreparedUdpTransport::ready(transport));
         }
         let profiles = runtime.quic_flow_control_profiles()?;
         let client = self
             .build_client(runtime.node.as_ref(), Some(profiles))
             .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            Ok(transport)
+        super::prepare_detached_quic_transport(runtime, client, |client| {
+            self.udp_transport_via_client(client, target, target_domain, connect_timeout, false)
         })
         .await
     }
@@ -720,7 +716,7 @@ impl PacketOutbound for TuicHandler {
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let client = self.build_client(node, None).await?;
         Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
+            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
             .await?)
     }
 
@@ -733,7 +729,7 @@ impl PacketOutbound for TuicHandler {
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let client = self.client_for_runtime(&runtime).await?;
         Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
+            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
             .await?)
     }
 
@@ -750,7 +746,7 @@ impl PacketOutbound for TuicHandler {
             .await?;
         super::prepare_detached_quic_transport(runtime, client, |client| async move {
             Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
                 .await? as Arc<dyn PacketTransport>)
         })
         .await
@@ -785,7 +781,7 @@ pub struct TuicUdpTransport {
     backlog: AtomicBool,
     target_addr: TuicAddr,
     target: SocketAddr,
-    request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
+    request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
 }
 
 impl std::fmt::Debug for TuicUdpTransport {
@@ -968,8 +964,7 @@ impl TuicUdpTransport {
                 .carrier_fault
                 .classify_anyhow_io_error(error)
         })?;
-        let captured = self.request_observer.lock().take();
-        if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
+        if let Some(observer) = &self.request_observer {
             observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
         }
         Ok(())

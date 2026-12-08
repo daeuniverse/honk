@@ -165,7 +165,7 @@ async fn ready_stream_upload_refusal_precedes_shutdown_completion() {
         let runtime = owner.runtime();
         let tcp = TcpStream::connect(peer.address).await.unwrap();
         tcp.set_nodelay(true).unwrap();
-        let session = connect(Box::new(tcp)).await.unwrap();
+        let session = connect(Box::new(tcp), Some(peer.address)).await.unwrap();
         peer.settings
             .recv()
             .await

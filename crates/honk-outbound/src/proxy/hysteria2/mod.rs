@@ -720,6 +720,7 @@ impl Hysteria2Handler {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
+        observe_request: bool,
     ) -> anyhow::Result<Arc<Hy2UdpTransport>> {
         let (conn, state) = client.connection(connect_timeout).await?;
         if state.udp_disabled {
@@ -745,7 +746,9 @@ impl Hysteria2Handler {
             addr,
             target_domain_len: target_domain.map(str::len),
             target,
-            request_observer: parking_lot::Mutex::new(crate::runtime::flow_observation::current()),
+            request_observer: observe_request
+                .then(crate::runtime::flow_observation::target_observer)
+                .flatten(),
         }))
     }
 
@@ -760,21 +763,16 @@ impl Hysteria2Handler {
         if !speculative {
             let client = self.client_for_runtime(&runtime).await?;
             let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
                 .await?;
-            *transport.request_observer.lock() = None;
             return Ok(super::PreparedUdpTransport::ready(transport));
         }
         let profiles = runtime.quic_flow_control_profiles()?;
         let client = self
             .build_client(runtime.node.as_ref(), Some(profiles))
             .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            Ok(transport)
+        super::prepare_detached_quic_transport(runtime, client, |client| {
+            self.udp_transport_via_client(client, target, target_domain, connect_timeout, false)
         })
         .await
     }
@@ -829,7 +827,7 @@ impl PacketOutbound for Hysteria2Handler {
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let client = self.build_client(node, None).await?;
         Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
+            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
             .await?)
     }
 
@@ -842,7 +840,7 @@ impl PacketOutbound for Hysteria2Handler {
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let client = self.client_for_runtime(&runtime).await?;
         Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
+            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
             .await?)
     }
 
@@ -859,7 +857,7 @@ impl PacketOutbound for Hysteria2Handler {
             .await?;
         super::prepare_detached_quic_transport(runtime, client, |client| async move {
             Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
                 .await? as Arc<dyn PacketTransport>)
         })
         .await

@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::tunnel::{Gone, Slot, Tunnel};
 use crate::proxy::{PacketRejection, TargetFailure};
+use crate::runtime::flow_observation::{Milestone, milestone};
 
 pub(crate) struct FlowIo {
     tunnel: Tunnel,
@@ -168,6 +169,7 @@ impl Tunnel {
             tunnel: self.clone(),
             id,
         };
+        milestone(Milestone::TargetRequestSent);
         let connected = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             std::future::poll_fn(|cx| {
@@ -198,7 +200,10 @@ impl Tunnel {
         .await;
         let peer_answered = || self.0.with(|inner| inner.inner_rx > inner_rx_before);
         Ok(match connected {
-            Ok(Connect::Open) => Ok(flow),
+            Ok(Connect::Open) => {
+                milestone(Milestone::TargetConfirmed);
+                Ok(flow)
+            }
             // Tunnel failure or runtime close: the carrier's own error.
             Ok(Connect::Forced(error)) => Err(error.into()),
             Ok(Connect::Failed(StreamError::Reset)) => Err(refusal(

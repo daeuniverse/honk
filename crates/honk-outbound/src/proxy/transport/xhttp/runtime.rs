@@ -7,7 +7,10 @@ use super::upload::{
     streaming_upload,
 };
 use super::{MAX_CARRIERS, MAX_REQUESTS, STREAM_WRITE, XhttpPreparation, XhttpSession};
-use crate::proxy::{AsyncReadWrite, transport::maybe_tls_wrap};
+use crate::proxy::{
+    AsyncReadWrite,
+    transport::{MaybeTls, maybe_tls_wrap_concrete},
+};
 use crate::runtime::NodeRuntime;
 use crate::session::{OpenError, SessionPermit, SessionPool, SessionPoolConfig};
 use bytes::Bytes;
@@ -216,7 +219,12 @@ impl XhttpRuntime {
             let setup = scope.scope(quality.scope(async move {
                 let permit = runtime.acquire_carrier_permit()?;
                 let tcp = tcp.lock().take();
-                let stream = maybe_tls_wrap(&node, tcp, timeout).await?;
+                let tls = maybe_tls_wrap_concrete(&node, tcp, timeout).await?;
+                let peer = match &tls {
+                    MaybeTls::Plain(tcp) => tcp.peer_addr(),
+                    MaybeTls::Tls(tls) => tls.get_ref().peer_addr(),
+                };
+                let stream = tls.boxed();
                 let stream: Box<dyn AsyncReadWrite> = match permit {
                     Some(permit) => Box::new(crate::proxy::RuntimeOwnedIo {
                         inner: stream,
@@ -224,7 +232,7 @@ impl XhttpRuntime {
                     }),
                     None => stream,
                 };
-                connect(stream).await
+                connect(stream, peer).await
             }));
             tokio::pin!(setup);
             tokio::select! {
@@ -252,13 +260,13 @@ impl XhttpRuntime {
             let dial_runtime = runtime.clone();
             let node = peer.node.clone();
             runtime
-                .scope_tasks(
+                .scope_tasks(crate::runtime::flow_observation::without(
                     peer.pool
                         .offer(move || {
                             Self::dial(dial_runtime, node, Arc::new(Mutex::new(None)), timeout)
                         })
                         .boxed(),
-                )
+                ))
                 .await?;
         }
         Ok(())
@@ -287,7 +295,7 @@ impl XhttpRuntime {
             .download
             .as_ref()
             .map(|download| PreparationState::new(self.clone(), download.clone()));
-        let preparation = XhttpPreparation::new(
+        let mut preparation = XhttpPreparation::new(
             self.clone(),
             download.iter().cloned().chain([state.clone()]).collect(),
         );
@@ -295,7 +303,7 @@ impl XhttpRuntime {
             .scope_tasks(
                 async {
                     tokio::select! {
-                        result = self.open_inner(runtime, tcp, timeout, state, download) => result,
+                        result = self.open_inner(runtime, tcp, timeout, state, download, &mut preparation) => result,
                         _ = self.retired() => anyhow::bail!("XHTTP runtime retired"),
                     }
                 }
@@ -312,6 +320,7 @@ impl XhttpRuntime {
         timeout: Duration,
         preparation: Arc<PreparationState>,
         download_preparation: Option<Arc<PreparationState>>,
+        publication: &mut XhttpPreparation,
     ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
         // GET plus its reserved upload lane are one logical admission unit.
         let admission_guard = self.admission.lock().await;
@@ -381,6 +390,11 @@ impl XhttpRuntime {
             }
         };
         anyhow::ensure!(!self.is_retired(), "XHTTP runtime retired");
+        let carrier = match &upload {
+            Upload::Streaming(request) => &request.session,
+            Upload::Packet(lane) => &lane.session,
+        };
+        publication.select_upload(&preparation, carrier);
         drop(admission_guard);
         let limit = match template.mode {
             ResolvedMode::PacketUp => sample(template.post_bytes) as usize,

@@ -5,7 +5,7 @@ async fn clean_goaway_preserves_an_already_flushed_upload() {
     tokio::time::timeout(DEADLINE, async {
         let mut peer = Peer::new(32).await;
         let tcp = TcpStream::connect(peer.address).await.unwrap();
-        let session = connect(Box::new(tcp)).await.unwrap();
+        let session = connect(Box::new(tcp), Some(peer.address)).await.unwrap();
         let permit = session.try_reserve().unwrap();
         let mut request = Some(http::Request::post("http://peer/upload").body(()).unwrap());
         let request = session
@@ -285,7 +285,7 @@ async fn cancelled_requests_keep_late_frames_from_closing_a_live_carrier() {
         });
         let tcp = TcpStream::connect(address).await.unwrap();
         tcp.set_nodelay(true).unwrap();
-        let session = connect(Box::new(tcp)).await.unwrap();
+        let session = connect(Box::new(tcp), Some(address)).await.unwrap();
         let permit = session.try_reserve().unwrap();
         let mut request = Some(http::Request::get("http://peer/live").body(()).unwrap());
         let live = session

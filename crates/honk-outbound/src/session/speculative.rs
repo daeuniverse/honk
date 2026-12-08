@@ -84,13 +84,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                 Step::Closed => return Err(Self::pool_closed_err()),
                 Step::Shared(session, permit) => {
                     if let Some(observer) = crate::runtime::flow_observation::current() {
-                        observer.publish(
-                            crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                                server_addr: None,
-                                resolution_location:
-                                    crate::runtime::flow_observation::ResolutionLocation::Unknown,
-                            },
-                        );
+                        observer.attached(None);
                     }
                     return Ok(SpeculativeCheckout::Shared { session, permit });
                 }

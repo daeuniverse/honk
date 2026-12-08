@@ -561,12 +561,8 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
                     .await
                 }
             };
-            let lease = f.reserve(
-                honk_datapath::ScopeId::HOST,
-                f.client(),
-                target,
-                b"observed",
-            );
+            let payload: &[u8] = if index == 1 { b"" } else { b"observed" };
+            let lease = f.reserve(honk_datapath::ScopeId::HOST, f.client(), target, payload);
             let terminal = lease.set_native_flow(Some(Arc::clone(flow))).unwrap();
             let mut initializer = terminal.initializer();
             let mut driver = {
@@ -581,6 +577,7 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
             initializer.complete();
             driver.wait_first_ack().await.unwrap();
             let packet = f.packet().await;
+            assert_eq!(packet.payload, payload);
             let identity = (packet.connection, packet.session, packet.mapping);
             assert_eq!(*association.get_or_insert(identity), identity);
             let detail = store.test_detail(flow.id());

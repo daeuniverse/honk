@@ -774,7 +774,7 @@ impl AnyTlsSession {
             anyhow::bail!("AnyTLS session {} is closed", self.seq);
         }
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(observer) = crate::runtime::flow_observation::current() {
+        if let Some(observer) = crate::runtime::flow_observation::target_observer() {
             self.observations.lock().insert(
                 sid,
                 StreamObservation {
@@ -1354,6 +1354,26 @@ async fn dial_session(
     .map_err(|_| anyhow::anyhow!("AnyTLS session dial timed out after {timeout:?}"))?
 }
 
+async fn dial_runtime_session(
+    runtime: Arc<crate::runtime::NodeRuntime>,
+    timeout: Duration,
+) -> anyhow::Result<Arc<AnyTlsSession>> {
+    let node = &runtime.node;
+    let pool = runtime.anytls_pool()?;
+    let addr = format!("{}:{}", node.host(), node.port);
+    runtime
+        .transport_quality()
+        .scope(dial_session(
+            node,
+            &addr,
+            timeout,
+            Some(runtime.anytls_tls_connector()?),
+            pool.padding_state(),
+            pool.inbound_payload_budget(),
+        ))
+        .await
+}
+
 fn authentication_payload(password: &str, padding: &PaddingScheme) -> Vec<u8> {
     let auth_key: [u8; 32] = Sha256::digest(password.as_bytes()).into();
     let padding_len = padding.auth_padding_len();
@@ -1644,25 +1664,8 @@ impl WarmableOutbound for AnyTlsHandler {
         connect_timeout: Duration,
         _requirement: WarmRequirement,
     ) -> anyhow::Result<()> {
-        let node = Arc::clone(&runtime.node);
-        let addr = format!("{}:{}", node.host(), node.port);
-        let dial_runtime = Arc::clone(&runtime);
-        let pool = runtime.anytls_pool()?;
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
-        Self::warm_pool_with(runtime, move || async move {
-            let tls_connector = dial_runtime.anytls_tls_connector()?;
-            dial_runtime
-                .transport_quality()
-                .scope(dial_session(
-                    &node,
-                    &addr,
-                    connect_timeout,
-                    Some(tls_connector),
-                    padding_state,
-                    inbound_payload_budget,
-                ))
-                .await
+        Self::warm_pool_with(runtime.clone(), move || {
+            dial_runtime_session(runtime, connect_timeout)
         })
         .await
     }
@@ -1692,43 +1695,13 @@ impl TcpOutbound for AnyTlsHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
         let pool = runtime.anytls_pool()?;
-        let node = Arc::clone(&runtime.node);
         if !runtime.is_ephemeral() {
-            Self::ensure_janitor(&node, &pool, Some(Arc::clone(&runtime)));
+            Self::ensure_janitor(&runtime.node, &pool, Some(Arc::clone(&runtime)));
         }
-        let dial_node = Arc::clone(&node);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let dial_runtime = Arc::clone(&runtime);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
-        let domain = target_domain.map(str::to_string);
         let stream = pool
             .open_with(
-                move || {
-                    let node = Arc::clone(&dial_node);
-                    let addr = dial_addr.clone();
-                    let runtime = Arc::clone(&dial_runtime);
-                    let padding_state = Arc::clone(&padding_state);
-                    let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                    async move {
-                        let tls_connector = runtime.anytls_tls_connector()?;
-                        runtime
-                            .transport_quality()
-                            .scope(dial_session(
-                                &node,
-                                &addr,
-                                connect_timeout,
-                                Some(tls_connector),
-                                padding_state,
-                                inbound_payload_budget,
-                            ))
-                            .await
-                    }
-                },
-                move |session, permit| {
-                    let domain = domain.clone();
-                    async move { session.open_stream(permit, target, domain.as_deref()).await }
-                },
+                move || dial_runtime_session(runtime, connect_timeout),
+                move |session, permit| session.open_stream(permit, target, target_domain),
             )
             .await?;
         Ok(ProxyStream {

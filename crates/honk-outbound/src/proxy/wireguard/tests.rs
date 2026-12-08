@@ -68,6 +68,51 @@ async fn echo_roundtrip(stream: &mut ProxyStream, payload: &[u8]) {
 }
 
 #[tokio::test]
+async fn observed_handshake_belongs_to_the_cold_dial_not_the_reused_tunnel() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::{FlowEvent, Milestone, ResolutionLocation};
+    let fixture = Fixture::new().await;
+    let generation = generation(&fixture.node);
+    for (port, cold) in [(ECHO, true), (ECHO, false), (1, false)] {
+        let (observer, events) = observed();
+        let result = observer.scope(dial(&generation, &fixture.node, port)).await;
+        assert_eq!(result.is_ok(), port == ECHO);
+        let events = events.lock();
+        let peers: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                FlowEvent::TransportAttached {
+                    server_addr,
+                    resolution_location,
+                } => Some((*server_addr, *resolution_location)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            peers,
+            [(Some(fixture.peer.addr), ResolutionLocation::Unknown)]
+        );
+        assert_eq!(
+            milestones(&events, Milestone::TransportReady),
+            usize::from(cold)
+        );
+        assert_eq!(milestones(&events, Milestone::TargetRequestSent), 1);
+        assert_eq!(
+            milestones(&events, Milestone::TargetConfirmed),
+            usize::from(port == ECHO)
+        );
+    }
+    assert_eq!(
+        fixture
+            .peer
+            .control
+            .handshakes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
 async fn tcp_echo_over_a_runtime_dial() {
     let fixture = Fixture::new().await;
     let generation = generation(&fixture.node);

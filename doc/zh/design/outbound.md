@@ -1012,6 +1012,8 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 链在 `without_target_milestones` 中运行出口之前的各跳，屏蔽它们的 `TargetRequestSent` 和 `TargetConfirmed`，保留 `TransportAttached`、`TransportReady` 等传输事件。`TransportAttached` 对应实体入口的物理连接。
 末跳将协议请求完整写入其流并成功刷新后，才记录 `TargetRequestSent`。中继仍可能缓存这些字节；该事件不证明本地 UDP 提交或对端确认。观测不会触发重发。只有肯定的协议响应才产生 `TargetConfirmed`。Hysteria2 可合并写入请求头和首段负载；发生短写时，仅向调用方返回已接受的负载字节数。
 
+复用 WireGuard 隧道或选中的 XHTTP 上传连接时，只记录实际对端，不重复记录握手就绪。WireGuard 仅在内层 TCP 连接建立后确认目标，绑定 UDP 端口不代表目标确认。共享 UDP 源上的每条流分别记录自己的首个成功发送的数据报，空载荷也算。
+
 出口之前的某一跳拒绝连接下一跳时，失败归于链式节点。即使拒绝延迟到后续的读、写、刷新缓冲区或关闭流时才返回，也会保留出错的跳、原始 I/O 错误及同一次共享失败的标识。出口对实际目的地的拒绝仍是目标失败。本地策略拒绝、容量不足和取消保留各自的分类。
 
 只有经隧道拨号的一跳返回 `RealityMaskCertificate` 才触发整链重拨。从入口重试一次，关闭 hybrid key share。失败尝试交还载体和它所持的物理拨号额度，下一次尝试独立获取和持有额度，并沿用原始拨号的准入范围、固定地址、开始时间、进度和绝对期限。入口自身的 REALITY 重试仍由它的 `dial_runtime` 处理。

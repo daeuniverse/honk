@@ -775,7 +775,8 @@ async fn shared_source_speculative_loser_unregisters_sid_synchronously() {
     let (session, _server) = establish_test_session("shared-source-loser").await;
     runtime.anytls_pool().unwrap().insert(&session);
 
-    let prepared = AnyTlsHandler::prepare_udp_source(
+    let prepared = crate::proxy::SharedSourceOutbound::prepare_shared_source(
+        &AnyTlsHandler,
         runtime,
         "8.8.8.8:53".parse().unwrap(),
         None,
@@ -791,30 +792,12 @@ async fn shared_source_speculative_loser_unregisters_sid_synchronously() {
     generation.shutdown().await;
 }
 
-/// The opener's flow must not be credited with other flows' first flush:
-/// each confirmed source send reports in its own context.
 #[tokio::test]
-async fn shared_source_confirmed_send_reports_in_caller_context_only() {
-    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
-    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let observe = || {
-        let events = Arc::clone(&events);
-        FlowObserver::new(
-            FlowContext {
-                flow_id: uuid::Uuid::new_v4(),
-                generation: 1,
-                attempt_id: None,
-                lookup_id: None,
-                dns_purpose: "proxy_server",
-            },
-            Arc::new(move |context, event| {
-                if let FlowEvent::Milestone { milestone } = event {
-                    events.lock().push((context.flow_id, milestone.as_str()));
-                }
-            }),
-        )
-    };
-    let (opener, sender) = (observe(), observe());
+async fn shared_source_flush_does_not_claim_the_opener_or_ambient_sender() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone;
+    let (opener, opened) = observed();
+    let (sender, sent_events) = observed();
     let node = anytls_node("shared-source-evidence");
     let generation = Arc::new(
         crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap(),
@@ -825,7 +808,8 @@ async fn shared_source_confirmed_send_reports_in_caller_context_only() {
     runtime.anytls_pool().unwrap().insert(&session);
 
     let transport = opener
-        .scope(AnyTlsHandler::prepare_udp_source(
+        .scope(crate::proxy::SharedSourceOutbound::prepare_shared_source(
+            &AnyTlsHandler,
             runtime,
             "8.8.8.8:53".parse().unwrap(),
             None,
@@ -837,6 +821,10 @@ async fn shared_source_confirmed_send_reports_in_caller_context_only() {
         .commit()
         .await
         .unwrap();
+    assert!(
+        session.observations.lock().is_empty(),
+        "shared SID retained the opener"
+    );
     let (sent, _) = tokio::join!(
         sender.scope(transport.send_to("8.8.8.8:53".parse().unwrap(), None, b"q", true, None)),
         async {
@@ -847,16 +835,8 @@ async fn shared_source_confirmed_send_reports_in_caller_context_only() {
     );
     sent.unwrap();
 
-    {
-        let events = events.lock();
-        let of = |flow: &crate::runtime::flow_observation::FlowObserver| {
-            events
-                .iter()
-                .filter_map(|(id, event)| (*id == flow.context().flow_id).then_some(*event))
-                .collect::<Vec<_>>()
-        };
-        assert!(of(&opener).is_empty());
-        assert_eq!(of(&sender), ["target_request_sent"]);
+    for events in [opened, sent_events] {
+        assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
     }
     drop(transport);
     generation.shutdown().await;

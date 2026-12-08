@@ -315,10 +315,18 @@ impl Registry {
             return Ok(tunnel);
         }
         crate::runtime::admit_physical_dial(async {
-            let ips = crate::bootstrap::resolve(&cfg.host).await?;
+            let (ips, selection) = crate::runtime::flow_observation::observe_resolution(
+                std::pin::pin!(crate::bootstrap::resolve(&cfg.host)),
+            )
+            .await;
+            let ips = ips?;
             anyhow::ensure!(!ips.is_empty(), "resolve {}: no addresses", cfg.host);
             let candidates = endpoints(&ips, cfg.port);
-            self.install(cfg, candidates, &Limits::current()).await
+            let tunnel = self.install(cfg, candidates, &Limits::current()).await?;
+            if let Some(selection) = selection {
+                selection.selected_ip(tunnel.endpoint().ip());
+            }
+            Ok(tunnel)
         })
         .await
     }

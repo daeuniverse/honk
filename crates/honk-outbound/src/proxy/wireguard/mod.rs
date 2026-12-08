@@ -31,6 +31,7 @@ use crate::proxy::{
     ProxyStream, SharedSourceOutbound, TcpOutbound, WarmRequirement, WarmableOutbound,
 };
 use crate::runtime::NodeRuntime;
+use crate::runtime::flow_observation::target_observer;
 
 mod registry;
 mod socket;
@@ -167,12 +168,17 @@ impl WireGuardHandler {
         source: &Source<'_>,
         target: SocketAddr,
         connect_timeout: Duration,
+        observe_request: bool,
     ) -> anyhow::Result<(Arc<WgUdpTransport>, Tunnel)> {
         reachable(&TunnelConfig::from_node(source.node())?, target)?;
         let deadline = Instant::now() + connect_timeout;
         for _ in 0..2 {
             let (tunnel, scope) = ready_tunnel(source, deadline).await?;
-            match tunnel.bind_udp(scope, target) {
+            match tunnel.bind_udp(
+                scope,
+                target,
+                observe_request.then(target_observer).flatten(),
+            ) {
                 Ok(transport) => return Ok((Arc::new(transport?), tunnel)),
                 Err(Gone::Idle) => continue,
                 Err(gone) => return Err(gone.into_error()),
@@ -188,17 +194,20 @@ impl WireGuardHandler {
         target: SocketAddr,
         connect_timeout: Duration,
         speculative: bool,
+        observe_request: bool,
         upcast: fn(Arc<WgUdpTransport>) -> Arc<T>,
     ) -> anyhow::Result<PreparedUdpTransport<T>> {
+        let source = if speculative {
+            Source::Detached(&runtime)
+        } else {
+            Source::Installed(&runtime)
+        };
+        let (transport, tunnel) = self
+            .open_udp(&source, target, connect_timeout, observe_request)
+            .await?;
         if !speculative {
-            let (transport, _) = self
-                .open_udp(&Source::Installed(&runtime), target, connect_timeout)
-                .await?;
             return Ok(PreparedUdpTransport::ready(upcast(transport)));
         }
-        let (transport, tunnel) = self
-            .open_udp(&Source::Detached(&runtime), target, connect_timeout)
-            .await?;
         Ok(PreparedUdpTransport::new(async move {
             runtime.wireguard()?.install(tunnel)?;
             Ok(upcast(transport))
@@ -262,7 +271,7 @@ impl PacketOutbound for WireGuardHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let (transport, _) = self
-            .open_udp(&Source::Standalone(node), target, connect_timeout)
+            .open_udp(&Source::Standalone(node), target, connect_timeout, true)
             .await?;
         Ok(transport)
     }
@@ -275,7 +284,7 @@ impl PacketOutbound for WireGuardHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
         let (transport, _) = self
-            .open_udp(&Source::Installed(&runtime), target, connect_timeout)
+            .open_udp(&Source::Installed(&runtime), target, connect_timeout, true)
             .await?;
         Ok(transport)
     }
@@ -287,7 +296,7 @@ impl PacketOutbound for WireGuardHandler {
         _target_domain: Option<&str>,
         connect_timeout: Duration,
     ) -> anyhow::Result<PreparedUdpTransport> {
-        self.prepare(runtime, target, connect_timeout, true, |transport| {
+        self.prepare(runtime, target, connect_timeout, true, true, |transport| {
             transport as Arc<dyn PacketTransport>
         })
         .await
@@ -304,9 +313,14 @@ impl SharedSourceOutbound for WireGuardHandler {
         connect_timeout: Duration,
         speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        self.prepare(runtime, target, connect_timeout, speculative, |transport| {
-            transport as Arc<dyn MultiTargetTransport>
-        })
+        self.prepare(
+            runtime,
+            target,
+            connect_timeout,
+            speculative,
+            false,
+            |transport| transport as Arc<dyn MultiTargetTransport>,
+        )
         .await
     }
 }

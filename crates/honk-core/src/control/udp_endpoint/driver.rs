@@ -902,6 +902,12 @@ fn prepare_send(
 }
 
 pub(super) fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
+    if endpoint.is_source()
+        && let Some(observer) = endpoint.native.observer()
+    {
+        observer
+            .milestone_once(honk_outbound::runtime::flow_observation::Milestone::TargetRequestSent);
+    }
     if len != 0
         && let Some(flow) = endpoint.native.flow()
     {

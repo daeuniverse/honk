@@ -249,6 +249,7 @@ pub(super) struct Inner {
     handshake_at: Option<Instant>,
     resends: u8,
     established: bool,
+    first_handshake: bool,
     dead: bool,
     /// A runtime has closed: retire as soon as nothing uses the tunnel.
     retire_when_unused: bool,
@@ -352,6 +353,7 @@ impl Shared {
             resends: 0,
             established: false,
             dead: false,
+            first_handshake: true,
             retire_when_unused: false,
             tx_since_rx: false,
             inner_rx: 0,
@@ -1017,7 +1019,19 @@ impl Tunnel {
     /// share one node-failure episode.
     pub(crate) async fn ready(&self, timeout: Duration) -> Result<(), Gone> {
         let mut state = self.0.state.subscribe();
-        self.0.with(|inner| inner.request_handshake());
+        let (peer, first) = self.0.with(|inner| {
+            inner.request_handshake();
+            (
+                inner.endpoint,
+                std::mem::take(&mut inner.first_handshake) && !inner.established,
+            )
+        });
+        let observer = crate::runtime::flow_observation::current();
+        if let Some(observer) = &observer
+            && !self.is_dead()
+        {
+            observer.attached(Some(peer));
+        }
         self.0.wake_owner();
         let settled = tokio::time::timeout(timeout, async {
             state
@@ -1027,7 +1041,20 @@ impl Tunnel {
         })
         .await;
         match settled {
-            Ok(Ok(State::Established)) => Ok(()),
+            Ok(Ok(State::Established)) => {
+                if let Some(observer) = observer {
+                    let authenticated = self.endpoint();
+                    if authenticated != peer {
+                        observer.attached(Some(authenticated));
+                    }
+                    if first {
+                        observer.milestone_once(
+                            crate::runtime::flow_observation::Milestone::TransportReady,
+                        );
+                    }
+                }
+                Ok(())
+            }
             Ok(Ok(State::Idle)) => Err(Gone::Idle),
             Ok(Ok(State::Closed)) => Err(Gone::Closed),
             Ok(Ok(State::Failed(error))) => Err(Gone::Failed(error)),

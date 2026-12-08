@@ -78,7 +78,19 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
         terminal.initializer().complete();
         endpoint.native = EndpointObservation::new(Some(terminal), observer);
         let endpoint = Arc::new(endpoint);
-        assert!(lease.commit_ready(Arc::clone(&endpoint)));
+        super::super::tests::start_driver(
+            &pool,
+            &mut lease,
+            endpoint.clone(),
+            endpoint.source_reply_socket().clone(),
+            alive.clone(),
+            &stats,
+            "core-source-vless",
+        )
+        .await
+        .wait_first_ack()
+        .await
+        .unwrap();
         owner_ids.push(endpoint.source_owner_id().unwrap());
         endpoints.push(endpoint);
     }
@@ -86,9 +98,7 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
     assert_ne!(ids[0], ids[1]);
 
     let mut replies = HashMap::new();
-    endpoints[0].send_packet(b"first", false).await.unwrap();
     let first = next_data_frame(&mut events, &mut replies).await;
-    endpoints[1].send_packet(b"second", false).await.unwrap();
     let second = next_data_frame(&mut events, &mut replies).await;
     endpoints[0].send_packet(b"same-flow", false).await.unwrap();
     let repeated = next_data_frame(&mut events, &mut replies).await;

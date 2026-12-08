@@ -95,7 +95,7 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
         }
         let target = "192.0.2.1:53".parse().unwrap();
         let transport = handler
-            .udp_transport_via_client(client, target, None, timeout)
+            .udp_transport_via_client(client, target, None, timeout, true)
             .await
             .unwrap();
         let before = conn.max_datagram_size().unwrap();
@@ -282,7 +282,7 @@ async fn udp_domain_reply_requires_exact_captured_target() {
 }
 
 #[tokio::test]
-async fn udp_request_observation_follows_each_source_view() {
+async fn only_single_target_udp_captures_the_request_observer() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};
 
     for speculative in [Some(false), Some(true), None] {
@@ -335,7 +335,13 @@ async fn udp_request_observation_follows_each_source_view() {
                 } else {
                     let client = handler.build_client(&node, None).await.unwrap();
                     handler
-                        .udp_transport_via_client(client, target, None, Duration::from_secs(5))
+                        .udp_transport_via_client(
+                            client,
+                            target,
+                            None,
+                            Duration::from_secs(5),
+                            true,
+                        )
                         .await
                         .unwrap()
                 }
@@ -379,12 +385,12 @@ async fn udp_request_observation_follows_each_source_view() {
                     .unwrap();
             assert_eq!((source, &buf[..n]), (peer, b"observed".as_slice()));
         }
-        let expected = if speculative.is_some() {
-            [b.context().flow_id, a.context().flow_id]
-        } else {
-            [a.context().flow_id, b.context().flow_id]
-        };
-        assert_eq!(events.lock().as_slice(), &expected);
+        let expected: Vec<_> = speculative
+            .is_none()
+            .then_some(a.context().flow_id)
+            .into_iter()
+            .collect();
+        assert_eq!(*events.lock(), expected);
         transport.state.conn.close(0, b"test closed");
         assert!(
             failed
@@ -392,7 +398,7 @@ async fn udp_request_observation_follows_each_source_view() {
                 .await
                 .is_err()
         );
-        assert_eq!(events.lock().as_slice(), &expected);
+        assert_eq!(*events.lock(), expected);
         drop(transport);
         runtime.close().await.unwrap();
     }
@@ -409,7 +415,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
     let target = "192.0.2.1:53".parse().unwrap();
     let other = "192.0.2.2:5353".parse().unwrap();
     let transport = handler
-        .udp_transport_via_client(client, target, None, Duration::from_secs(5))
+        .udp_transport_via_client(client, target, None, Duration::from_secs(5), true)
         .await
         .unwrap();
     let admitted = AtomicBool::new(false);
@@ -495,6 +501,7 @@ async fn paused_session_keeps_512_replies_without_drops() {
             "192.0.2.1:53".parse().unwrap(),
             None,
             Duration::from_secs(5),
+            true,
         )
         .await
         .unwrap();

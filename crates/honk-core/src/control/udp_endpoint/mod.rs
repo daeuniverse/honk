@@ -723,7 +723,9 @@ impl UdpEndpoint {
                 }
             }
         };
-        if let Some(observer) = self.native.observer() {
+        if !self.is_source()
+            && let Some(observer) = self.native.observer()
+        {
             return observer.scope(operation).await;
         }
         operation.await

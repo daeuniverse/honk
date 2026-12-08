@@ -362,13 +362,7 @@ impl MultiTargetTransport for AnyTlsUotTransport {
     ) -> std::io::Result<()> {
         let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
         self.send_inner(target, domain, data, confirmed, admitted)
-            .await?;
-        // The stream's own observation belongs to whoever opened it; each
-        // flow sharing the stream reports its own first flush in its context.
-        if confirmed && let Some(observer) = crate::runtime::flow_observation::current() {
-            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
-        }
-        Ok(())
+            .await
     }
 }
 
@@ -438,45 +432,16 @@ impl AnyTlsHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<AnyTlsUotTransport>> {
         let pool = runtime.anytls_pool()?;
-        let node = Arc::clone(&runtime.node);
-        if !crate::descriptor::network_allows_udp(&node) {
-            anyhow::bail!("node '{}' does not allow UDP", node.name);
+        if !crate::descriptor::network_allows_udp(&runtime.node) {
+            anyhow::bail!("node '{}' does not allow UDP", runtime.node.name);
         }
 
         if !runtime.is_ephemeral() {
-            Self::ensure_janitor(&node, &pool, Some(Arc::clone(&runtime)));
+            Self::ensure_janitor(&runtime.node, &pool, Some(Arc::clone(&runtime)));
         }
-        let dial_node = Arc::clone(&node);
-        let dial_runtime = Arc::clone(&runtime);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
         pool.open_with(
-            move || {
-                let node = Arc::clone(&dial_node);
-                let runtime = Arc::clone(&dial_runtime);
-                let addr = dial_addr.clone();
-                let padding_state = Arc::clone(&padding_state);
-                let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                async move {
-                    let tls_connector = runtime.anytls_tls_connector()?;
-                    runtime
-                        .transport_quality()
-                        .scope(dial_session(
-                            &node,
-                            &addr,
-                            connect_timeout,
-                            Some(tls_connector),
-                            padding_state,
-                            inbound_payload_budget,
-                        ))
-                        .await
-                }
-            },
-            move |session, permit| {
-                let domain = target_domain.map(str::to_string);
-                async move { session.open_packet(permit, target, domain.as_deref()).await }
-            },
+            move || dial_runtime_session(runtime, connect_timeout),
+            move |session, permit| session.open_packet(permit, target, target_domain),
         )
         .await
     }
@@ -489,11 +454,6 @@ impl AnyTlsHandler {
     ) -> anyhow::Result<PreparedUdpTransport<AnyTlsUotTransport>> {
         let pool = runtime.anytls_pool()?;
         let node = Arc::clone(&runtime.node);
-        let dial_node = Arc::clone(&node);
-        let dial_runtime = Arc::clone(&runtime);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
         runtime
             .scope_tasks(Self::dial_udp_transport_speculative_for_pool_with(
                 node.as_ref(),
@@ -501,57 +461,9 @@ impl AnyTlsHandler {
                 target,
                 target_domain,
                 Some(Arc::clone(&runtime)),
-                move || async move {
-                    let tls_connector = dial_runtime.anytls_tls_connector()?;
-                    let padding_state = Arc::clone(&padding_state);
-                    let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                    dial_runtime
-                        .transport_quality()
-                        .scope(dial_session(
-                            dial_node.as_ref(),
-                            &dial_addr,
-                            connect_timeout,
-                            Some(tls_connector),
-                            padding_state,
-                            inbound_payload_budget,
-                        ))
-                        .await
-                },
+                || dial_runtime_session(runtime.clone(), connect_timeout),
             ))
             .await
-    }
-
-    /// One UoT stream for every destination of a client source, on the
-    /// node's own pool: ordinary checkout, or the provisional reservation
-    /// that publishes only at commit. A dropped preparation unregisters its
-    /// stream.
-    pub(crate) async fn prepare_udp_source(
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        // The open-time flow observation would credit every later flow's
-        // first flush to the opener; confirmed sends report in their own
-        // context instead.
-        let source = |transport: Arc<AnyTlsUotTransport>| -> Arc<dyn MultiTargetTransport> {
-            transport.session.end_observation(transport.sid);
-            transport
-        };
-        if speculative {
-            let prepared = Self::dial_udp_transport_speculative_typed(
-                runtime,
-                target,
-                target_domain,
-                connect_timeout,
-            )
-            .await?;
-            return Ok(erase_prepared(prepared, source));
-        }
-        let transport =
-            Self::dial_udp_transport_typed(runtime, target, target_domain, connect_timeout).await?;
-        Ok(PreparedUdpTransport::ready(source(transport)))
     }
 }
 
@@ -574,7 +486,27 @@ impl SharedSourceOutbound for AnyTlsHandler {
         connect_timeout: std::time::Duration,
         speculative: bool,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        Self::prepare_udp_source(runtime, target, target_domain, connect_timeout, speculative).await
+        let open = async {
+            if speculative {
+                let prepared = Self::dial_udp_transport_speculative_typed(
+                    runtime,
+                    target,
+                    target_domain,
+                    connect_timeout,
+                )
+                .await?;
+                return Ok(erase_prepared(prepared, |transport| {
+                    transport as Arc<dyn MultiTargetTransport>
+                }));
+            }
+            let transport =
+                Self::dial_udp_transport_typed(runtime, target, target_domain, connect_timeout)
+                    .await?;
+            Ok(PreparedUdpTransport::ready(
+                transport as Arc<dyn MultiTargetTransport>,
+            ))
+        };
+        crate::runtime::flow_observation::without_target_milestones(std::pin::pin!(open)).await
     }
 }
 

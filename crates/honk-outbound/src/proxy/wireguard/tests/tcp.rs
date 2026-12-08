@@ -145,9 +145,22 @@ async fn unanswered_syn_with_a_silent_peer_stays_node_conservative() {
     // Establish the tunnel, then make the path silent: no inner packet answers the SYN.
     drop(dial(&generation, &fixture.node, ECHO).await.unwrap());
     fixture.peer.control.mute.store(true, Ordering::Relaxed);
-    let error = dial_with(&generation, &fixture.node, Duration::from_millis(1500))
+    let (observer, events) = crate::proxy::request_observation_support::observed();
+    let error = observer
+        .scope(dial_with(
+            &generation,
+            &fixture.node,
+            Duration::from_millis(1500),
+        ))
         .await
         .unwrap_err();
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetConfirmed
+        ),
+        0
+    );
     assert_eq!(
         ScoreOutcome::from_error(&error),
         ScoreOutcome::Timeout,
@@ -198,10 +211,12 @@ async fn targets_outside_allowed_ips_are_refused_before_any_packet() {
     let fixture = Fixture::new().await;
     let generation = generation(&fixture.node);
     let outside = endpoint(std::net::Ipv4Addr::new(192, 0, 2, 1), 80);
-    let error = proxies()
-        .dial_runtime(generation, fixture.node.id, outside, None, TIMEOUT)
+    let (observer, events) = crate::proxy::request_observation_support::observed();
+    let error = observer
+        .scope(proxies().dial_runtime(generation, fixture.node.id, outside, None, TIMEOUT))
         .await
         .unwrap_err();
+    assert!(events.lock().is_empty());
     assert!(target_failure(&error), "{error:#}");
     assert!(
         fixture.peer.wire.lock().is_empty(),

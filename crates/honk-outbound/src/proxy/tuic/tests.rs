@@ -293,6 +293,7 @@ async fn udp_local_carrier_close_is_not_node_failure() {
                 "192.0.2.53:53".parse().unwrap(),
                 None,
                 timeout,
+                true,
             )
             .await
             .unwrap();
@@ -326,7 +327,7 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
             let target: SocketAddr = format!("192.0.2.53:{}", 5000 + i).parse().unwrap();
             transports.push(
                 handler
-                    .udp_transport_via_client(Arc::clone(&client), target, None, timeout)
+                    .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
                     .await
                     .unwrap(),
             );
@@ -349,6 +350,7 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
                 "192.0.2.53:6000".parse().unwrap(),
                 None,
                 timeout,
+                true,
             )
             .await
             .unwrap();
@@ -385,7 +387,7 @@ async fn assert_udp_session_id_rotation(datagrams: bool) {
     let timeout = Duration::from_secs(5);
 
     let old = handler
-        .udp_transport_via_client(Arc::clone(&client), target, None, timeout)
+        .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
         .await
         .unwrap();
     let (old_conn, old_state) = client.connection(timeout).await.unwrap();
@@ -395,7 +397,7 @@ async fn assert_udp_session_id_rotation(datagrams: bool) {
         .next_session
         .store(u16::MAX.into(), Ordering::Relaxed);
     let _last = handler
-        .udp_transport_via_client(Arc::clone(&client), target, None, timeout)
+        .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
         .await
         .unwrap();
     assert!(old_state.sessions.lock().contains_key(&u16::MAX));
@@ -419,7 +421,7 @@ async fn assert_udp_session_id_rotation(datagrams: bool) {
             }),
         )
     };
-    let fresh = handler.udp_transport_via_client(Arc::clone(&client), target, None, timeout);
+    let fresh = handler.udp_transport_via_client(Arc::clone(&client), target, None, timeout, true);
     let fresh = observer.scope(fresh);
     let fresh = fresh.await.unwrap();
     assert_eq!(

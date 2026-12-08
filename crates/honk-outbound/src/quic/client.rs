@@ -158,13 +158,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             // logical stream before its protocol open can block or cancel.
             crate::runtime::start_scoped_dial();
             if let Some(observer) = crate::runtime::flow_observation::current() {
-                observer.publish(
-                    crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                        server_addr: Some(conn.remote_address()),
-                        resolution_location:
-                            crate::runtime::flow_observation::ResolutionLocation::Unknown,
-                    },
-                );
+                observer.attached(Some(conn.remote_address()));
             }
             if metrics_enabled {
                 on_publish(ctx.as_ref(), &conn);

@@ -13,8 +13,7 @@ pub struct Hy2UdpTransport {
     pub(super) addr: String,
     pub(super) target_domain_len: Option<usize>,
     pub(super) target: SocketAddr,
-    pub(super) request_observer:
-        parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
+    pub(super) request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
 }
 
 impl std::fmt::Debug for Hy2UdpTransport {
@@ -204,8 +203,7 @@ impl Hy2UdpTransport {
             .await
             .map_err(io::Error::other)
             .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
-        let captured = self.request_observer.lock().take();
-        if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
+        if let Some(observer) = &self.request_observer {
             observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
         }
         Ok(())

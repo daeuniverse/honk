@@ -23,7 +23,7 @@ use std::{
 use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 
 pub(super) struct UploadLane {
-    session: Arc<XhttpSession>,
+    pub(super) session: Arc<XhttpSession>,
     _permit: SessionPermit<XhttpSession>,
     available: Arc<Semaphore>,
 }

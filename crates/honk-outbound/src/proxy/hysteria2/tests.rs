@@ -975,6 +975,7 @@ async fn udp_local_carrier_close_is_not_node_failure() {
             "192.0.2.53:53".parse().unwrap(),
             None,
             timeout,
+            true,
         )
         .await
         .unwrap();
@@ -1006,7 +1007,7 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
         let target: SocketAddr = format!("192.0.2.53:{}", 5000 + i).parse().unwrap();
         transports.push(
             handler
-                .udp_transport_via_client(Arc::clone(&client), target, None, timeout)
+                .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
                 .await
                 .unwrap(),
         );
@@ -1029,6 +1030,7 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
             "192.0.2.53:6000".parse().unwrap(),
             None,
             timeout,
+            true,
         )
         .await
         .unwrap();
@@ -1657,7 +1659,7 @@ async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_dat
         tcp.stream.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"stream");
         let udp = handler
-            .udp_transport_via_client(client.clone(), target, None, t)
+            .udp_transport_via_client(client.clone(), target, None, t, true)
             .await
             .unwrap();
         udp.send_packet(b"first").await.unwrap();

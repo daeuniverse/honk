@@ -136,10 +136,9 @@ pub(crate) async fn maybe_tls_wrap(
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
-    match maybe_tls_wrap_concrete(node, tcp, connect_timeout).await? {
-        MaybeTls::Tls(stream) => Ok(Box::new(crate::tls::BatchRead::new(stream))),
-        MaybeTls::Plain(stream) => Ok(stream),
-    }
+    Ok(maybe_tls_wrap_concrete(node, tcp, connect_timeout)
+        .await?
+        .boxed())
 }
 
 /// [`maybe_tls_wrap`] without erasing the concrete stream type: the XTLS
@@ -148,6 +147,14 @@ pub(crate) async fn maybe_tls_wrap(
 pub(crate) enum MaybeTls {
     Tls(crate::tls::TlsStream<ObservedTcp>),
     Plain(Box<ObservedTcp>),
+}
+impl MaybeTls {
+    fn boxed(self) -> Box<dyn AsyncReadWrite> {
+        match self {
+            Self::Tls(stream) => Box::new(crate::tls::BatchRead::new(stream)),
+            Self::Plain(stream) => stream,
+        }
+    }
 }
 
 /// Run the protocol validator when the node sets a TLS ALPN or WebSocket
@@ -172,24 +179,19 @@ pub(crate) async fn maybe_tls_wrap_concrete(
     validate_stream_options(node)?;
     let cold = tcp.is_none();
     let initial_tcp = async {
-        match tcp {
-            Some(tcp) => {
-                if let Some(observer) = crate::runtime::flow_observation::current() {
-                    observer.publish(
-                        crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                            server_addr: tcp.peer_addr().ok(),
-                            resolution_location:
-                                crate::runtime::flow_observation::ResolutionLocation::Unknown,
-                        },
-                    );
-                }
-                Ok(tcp)
-            }
+        let tcp = match tcp {
+            Some(tcp) => tcp,
             None => {
                 let addr = format!("{}:{}", node.host(), node.port);
-                crate::util::connect_proxy(&addr, connect_timeout).await
+                crate::util::connect_proxy(&addr, connect_timeout).await?
             }
+        };
+        if (!cold || node.is_xhttp())
+            && let Some(observer) = crate::runtime::flow_observation::current()
+        {
+            observer.attached(tcp.peer_addr().ok());
         }
+        Ok::<_, std::io::Error>(tcp)
     };
     if let Some(reality) = crate::reality::parse_reality_config(node)? {
         let deadline = tokio::time::Instant::now() + connect_timeout * 3;

@@ -1262,6 +1262,8 @@ Observation never retries the request. Only a positive protocol response
 establishes `TargetConfirmed`. Hysteria2 can write its opener alongside the
 first payload; a short write counts only accepted payload bytes for the caller.
 
+A reused WireGuard tunnel or selected XHTTP upload carrier reports its physical peer without a new handshake milestone. WireGuard reports target confirmation only for an established inner TCP connection, never for a UDP bind. On a shared UDP source, each flow reports its own first accepted datagram, even if its payload is empty.
+
 A typed refusal to open the next hop counts as a failure of the chain. The
 intermediate carrier tags this refusal during setup and when it surfaces on a
 later read, write, flush, or shutdown. The tag preserves the cause, I/O kind,

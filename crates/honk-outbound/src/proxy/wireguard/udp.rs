@@ -11,12 +11,14 @@ use honk_netstack::{BindError, FlowId};
 
 use super::tunnel::{Gone, Slot, Tunnel, UdpQueue};
 use crate::proxy::{DatagramSlot, MultiTargetTransport, PacketRejection, PacketTransport};
+use crate::runtime::flow_observation::{FlowObserver, Milestone};
 
 pub(crate) struct WgUdpTransport {
     tunnel: Tunnel,
     id: FlowId,
     target: SocketAddr,
     backlog: AtomicBool,
+    request_observer: Option<FlowObserver>,
 }
 
 impl fmt::Debug for WgUdpTransport {
@@ -44,6 +46,7 @@ impl Tunnel {
         &self,
         scope: u64,
         target: SocketAddr,
+        request_observer: Option<FlowObserver>,
     ) -> Result<anyhow::Result<WgUdpTransport>, Gone> {
         let bound = self.0.with(|inner| {
             if inner.dead() {
@@ -64,6 +67,7 @@ impl Tunnel {
                 id,
                 target: SocketAddr::new(target.ip().to_canonical(), target.port()),
                 backlog: AtomicBool::new(false),
+                request_observer,
             }),
             Err(BindError::NoLocalAddress) => Err(PacketRejection::Policy.into()),
             Err(BindError::AddrInUse | BindError::FlowLimit) => {
@@ -125,6 +129,9 @@ impl WgUdpTransport {
         }
         if let Some(admitted) = admitted {
             admitted.store(true, Ordering::Release);
+        }
+        if let Some(observer) = &self.request_observer {
+            observer.milestone_once(Milestone::TargetRequestSent);
         }
         Ok(())
     }

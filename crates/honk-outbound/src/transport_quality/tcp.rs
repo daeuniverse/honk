@@ -84,6 +84,10 @@ impl ObservedTcp {
         }
     }
 
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.peer_addr().ok()
+    }
+
     pub(crate) fn activate(&mut self) {
         self.active = true;
         self.pressure.observe(&self.inner);
