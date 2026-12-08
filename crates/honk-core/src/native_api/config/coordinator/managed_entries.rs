@@ -23,9 +23,10 @@ impl Worker {
         }
         let main = &accepted.update.sources[0];
         use honk_config::parser::source_edit::{
-            append_node_source, append_subscription_source, remove_node_source,
-            remove_subscription_source,
+            GroupRemovalError, append_node_source, append_subscription_source, remove_group_source,
+            remove_node_source, remove_subscription_source,
         };
+        let mut index = 0;
         let content = match &mutation {
             Mutation::CreateNode(input) => {
                 if active.nodes.iter().any(|node| node.name == input.name) {
@@ -120,14 +121,52 @@ impl Worker {
                     .map_err(|_| management::unsupported())?
                     .ok_or_else(management::unsupported)?
             }
+            Mutation::DeleteGroup(id) => {
+                let identity = catalog.snapshot();
+                let name = identity
+                    .groups
+                    .iter()
+                    .find(|(_, value)| value.as_str() == id)
+                    .map(|(name, _)| name.as_str())
+                    .filter(|name| active.groups.iter().any(|group| group.name == *name));
+                let Some(name) = name else {
+                    return Ok(Completion::Deleted(0));
+                };
+                let removal = remove_group_source(&accepted.update.sources, name);
+                let (declaring, content) = match removal {
+                    Ok(Some(found)) => found,
+                    Ok(None) => return Err(management::group_not_source_owned()),
+                    Err(GroupRemovalError::DeclaredMoreThanOnce(indices)) => {
+                        let secrets = self.service.secrets_with(&active);
+                        let sources = indices
+                            .into_iter()
+                            .map(|index| {
+                                let path = super::super::source_path(&accepted, index);
+                                secrets.mask(&path.to_string_lossy()).0
+                            })
+                            .collect();
+                        return Err(management::group_declared_more_than_once(sources));
+                    }
+                    Err(GroupRemovalError::Source(_)) => return Err(management::unsupported()),
+                };
+                if let Some(reason) = self.service.source_refusal(&accepted, declaring) {
+                    return Err(management::group_read_only().with_reason(reason));
+                }
+                let references = group_references(&active, name, &identity.groups);
+                if !references.is_empty() {
+                    return Err(management::group_referenced(&references));
+                }
+                index = declaring;
+                content
+            }
         };
         drop(active);
         let (candidate, sources, diagnostics, committed) = self
             .prepare_replace(
-                &accepted.ids[&main.path],
+                &accepted.ids[&accepted.update.sources[index].path],
                 content,
                 Precondition::Internal {
-                    sha256: accepted.hashes[0].clone(),
+                    sha256: accepted.hashes[index].clone(),
                     revision: accepted.revision.clone(),
                 },
                 match &mutation {
@@ -220,5 +259,53 @@ impl Worker {
             id,
             value,
         })
+    }
+}
+
+/// Every setting that names `name` as an outbound, nested group, final,
+/// default or download route.
+fn group_references(
+    active: &Config,
+    name: &str,
+    ids: &HashMap<String, String>,
+) -> management::GroupReferences {
+    let geodata = &active.experimental.native_api.geodata_download_detour;
+    management::GroupReferences {
+        routing_fallback: active.routing.default_outbound == name,
+        routing_rules: (1..)
+            .zip(&active.routing.rules)
+            .filter_map(|(ordinal, rule)| (rule.outbound.as_str() == name).then_some(ordinal))
+            .collect(),
+        dns_upstreams: active
+            .dns
+            .upstream
+            .iter()
+            .filter(|upstream| upstream.outbound.as_deref() == Some(name))
+            .map(|upstream| upstream.name.clone())
+            .collect(),
+        groups: active
+            .groups
+            .iter()
+            .filter(|group| {
+                group.name != name
+                    && (group.groups.iter().any(|nested| nested == name)
+                        || group.final_outbound.as_deref() == Some(name)
+                        || group.default.as_deref() == Some(name))
+            })
+            .filter_map(|group| ids.get(&group.name).cloned())
+            .collect(),
+        download_routes: [
+            ("assets.route", active.assets.route.as_str()),
+            ("assets.geodata.route", geodata.as_str()),
+        ]
+        .into_iter()
+        .filter_map(|(path, route)| (route == name).then_some(path))
+        .collect(),
+        providers: active
+            .subscriptions
+            .iter()
+            .filter(|subscription| subscription.download_detour == name)
+            .map(|subscription| subscription.id.to_string())
+            .collect(),
     }
 }

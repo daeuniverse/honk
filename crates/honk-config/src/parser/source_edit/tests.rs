@@ -811,3 +811,48 @@ fn routing_positions_follow_parser_ordinals_across_includes() {
     assert_eq!(fallback.source_index, 1);
     assert_eq!(fallback.expression, "fallback: block");
 }
+
+#[test]
+fn group_deletion_removes_the_whole_block_from_its_declaring_source_only() {
+    let main = "include { 'child.dae' }\r\ngroup { keep { policy: fallback } }\r\n";
+    let child = "# untouched\r\ngroup {\r\n  G {\r\n    policy: fallback # gone\r\n  }\r\n  sibling { policy: fallback }\r\n}\r\n";
+    let loaded = parse_dae_sources(
+        &[
+            (PathBuf::from("main.dae"), Arc::from(main)),
+            (PathBuf::from("child.dae"), Arc::from(child)),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let (index, edited) = remove_group_source(&loaded.sources, "G").unwrap().unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(
+        edited,
+        "# untouched\r\ngroup {\r\n  sibling { policy: fallback }\r\n}\r\n"
+    );
+    let config = crate::parser::parse_dae_config(&edited).unwrap();
+    assert_eq!(config.groups.len(), 1);
+    assert_eq!(config.groups[0].name, "sibling");
+    assert!(
+        remove_group_source(&loaded.sources, "missing")
+            .unwrap()
+            .is_none()
+    );
+    let repeated = parse_dae_sources(
+        &[
+            (
+                PathBuf::from("main.dae"),
+                Arc::from("include { 'child.dae' }\ngroup { G { policy: fallback } }\n"),
+            ),
+            (PathBuf::from("child.dae"), Arc::from(child)),
+        ],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        remove_group_source(&repeated.sources, "G"),
+        Err(GroupRemovalError::DeclaredMoreThanOnce(indices)) if indices == [0, 1]
+    ));
+}

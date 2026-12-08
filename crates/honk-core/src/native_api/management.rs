@@ -56,11 +56,15 @@ pub(super) enum Mutation {
     CreateProvider(ProviderCreate),
     DeleteNode(String),
     DeleteProvider(String),
+    DeleteGroup(String),
 }
 
 impl Mutation {
     pub(super) fn deleting(&self) -> bool {
-        matches!(self, Self::DeleteNode(_) | Self::DeleteProvider(_))
+        matches!(
+            self,
+            Self::DeleteNode(_) | Self::DeleteProvider(_) | Self::DeleteGroup(_)
+        )
     }
 }
 
@@ -150,6 +154,74 @@ pub(super) fn referenced(groups: &[&String]) -> ApiError {
     .with_details(json!({"groups":groups}))
 }
 
+/// What still names a group a delete would remove: rule ordinals (1-based),
+/// upstream names, group ids, setting paths and provider ids, never rule text.
+#[derive(serde::Serialize)]
+pub(super) struct GroupReferences {
+    pub(super) routing_fallback: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) routing_rules: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) dns_upstreams: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) groups: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) download_routes: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) providers: Vec<String>,
+}
+
+impl GroupReferences {
+    pub(super) fn is_empty(&self) -> bool {
+        self.routing_rules.is_empty()
+            && !self.routing_fallback
+            && self.dns_upstreams.is_empty()
+            && self.groups.is_empty()
+            && self.download_routes.is_empty()
+            && self.providers.is_empty()
+    }
+}
+
+pub(super) fn group_referenced(references: &GroupReferences) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        ErrorCode::StateConflict,
+        "Configuration still names this group",
+        None,
+    )
+    .with_details(serde_json::to_value(references).unwrap_or_default())
+}
+
+/// `sources` are the declaring sources' paths, masked like source listings.
+pub(super) fn group_declared_more_than_once(sources: Vec<String>) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        ErrorCode::StateConflict,
+        "More than one source declares this group",
+        None,
+    )
+    .with_details(json!({"reason":"declared_more_than_once","sources":sources}))
+}
+
+pub(super) fn group_read_only() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::PermissionDenied,
+        "The source declaring this group is not writable",
+        None,
+    )
+}
+
+pub(super) fn group_not_source_owned() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::PermissionDenied,
+        "No configuration source declares this group",
+        None,
+    )
+    .with_details(json!({"reason":"not_source_owned"}))
+}
+
 pub(super) fn activation_error(
     stage: &'static str,
     written: Option<bool>,
@@ -177,9 +249,9 @@ pub(super) fn activation_error(
 }
 
 /// The management error contract: every failure carries activation details, and
-/// anything but a conflict, a stale revision or a request-shaped rejection of a
-/// create is retryable unavailability.
-fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
+/// anything but a conflict, a stale revision, a request-shaped rejection of a
+/// create or a group delete's refused source is retryable unavailability.
+fn contract_error(mut error: ApiError, deleting: bool, group: bool) -> ApiError {
     let stage = match error.status {
         StatusCode::PRECONDITION_FAILED => "revision_conflict",
         StatusCode::UNPROCESSABLE_ENTITY => "validation",
@@ -187,20 +259,22 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
         StatusCode::NOT_FOUND => "capability",
         _ => "admission",
     };
-    if !matches!(
-        error.status,
-        StatusCode::NOT_FOUND
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::CONFLICT
-            | StatusCode::PRECONDITION_FAILED
-    ) && (deleting
-        || !matches!(
+    if !(group && error.status == StatusCode::FORBIDDEN)
+        && !matches!(
             error.status,
-            StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::BAD_REQUEST
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-        ))
+            StatusCode::NOT_FOUND
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::CONFLICT
+                | StatusCode::PRECONDITION_FAILED
+        )
+        && (deleting
+            || !matches!(
+                error.status,
+                StatusCode::UNPROCESSABLE_ENTITY
+                    | StatusCode::BAD_REQUEST
+                    | StatusCode::PAYLOAD_TOO_LARGE
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ))
     {
         error.status = StatusCode::SERVICE_UNAVAILABLE;
         error.error.code = ErrorCode::TemporarilyUnavailable;
@@ -222,6 +296,7 @@ pub(super) async fn mutate(
 ) -> Result<Response, ApiError> {
     state.observation.configuration.manage_admission()?;
     let deleting = matches!(action, Action::Delete(_));
+    let group = matches!(action, Action::Delete(Mutation::DeleteGroup(_)));
     parse_query(request.uri(), &[], id)?;
     if !deleting {
         config::json_type(&request)?;
@@ -325,5 +400,5 @@ pub(super) async fn mutate(
         Ok(completion.response())
     }
     .await;
-    result.map_err(|error| contract_error(error, deleting))
+    result.map_err(|error| contract_error(error, deleting, group))
 }

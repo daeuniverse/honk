@@ -266,6 +266,7 @@ paths:
                         config_patch: true
                         selection: true
                         max_patch_operations: 32
+                        can_delete: true
                       probes:
                         available: true
                         targets:
@@ -3518,6 +3519,97 @@ paths:
           $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/TooLarge'
+    delete:
+      operationId: deleteGroup
+      tags:
+        - Groups
+      summary: Remove a group from the configuration
+      description: |
+        Requires resources.groups.can_delete; otherwise returns 404
+        capability_not_supported.
+        Removes the group's declaration from the configuration source that
+        declares it, advances the configuration revision and emits
+        generation.changed. Idempotent: an unknown id returns deleted 0.
+        Returns 200 once the change is active, or 202 with a group_delete
+        operation whose result is the same deletion count. A failed
+        activation reports its outcome as defined under activation outcomes in
+        the error contract.
+      x-permission: control
+      security:
+        - bearerAuth: []
+        - {}
+      responses:
+        '202':
+          description: Group deletion accepted as a group_delete operation
+          headers:
+            Location:
+              description: Operation status URL; equal to body href.
+              required: true
+              schema:
+                type: string
+                pattern: ^/api/v1/operations/[^/]+$
+            Retry-After:
+              description: Positive polling floor in seconds.
+              required: true
+              schema:
+                type: integer
+                minimum: 1
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OperationAccepted'
+              examples:
+                queued:
+                  value:
+                    operation_id: op-01HZX4K8WF
+                    kind: group_delete
+                    status: queued
+                    href: /api/v1/operations/op-01HZX4K8WF
+                  x-headers:
+                    Content-Type: application/json
+                    Location: /api/v1/operations/op-01HZX4K8WF
+                    Retry-After: 1
+                    Cache-Control: no-store
+                    X-Content-Type-Options: nosniff
+        '200':
+          description: Idempotent deletion result
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            X-Content-Type-Options:
+              $ref: '#/components/headers/NoSniff'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteCount'
+              examples:
+                deleted:
+                  value:
+                    deleted: 1
+                  x-headers:
+                    Content-Type: application/json
+                    Cache-Control: no-store
+                    X-Content-Type-Options: nosniff
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+          description: No writable source declares the group (permission_denied, details.reason not_source_owned); nothing is removed.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+          description: A routing rule, the routing fallback, a DNS routing rule, another group, a download route or a provider's download detour still names the group; the group is declared more than once (details.reason declared_more_than_once, details.sources lists the source paths); or the configuration changed while the delete was being admitted (state_conflict). Nothing is removed. For a reference, details may hold the optional, informative keys routing_rules (1-based ordinals into routing.rules), routing_fallback (boolean, always present), dns_upstreams, groups, download_routes (assets.route, assets.geodata.route) and providers (ids whose download_detour names the group); empty lists are omitted. After a concurrent change, read the group back and retry.
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /api/v1/groups/{group_id}/config:
     parameters:
       - $ref: '#/components/parameters/GroupId'
@@ -7905,6 +7997,9 @@ components:
                 max_patch_operations:
                   type: integer
                   minimum: 1
+                can_delete:
+                  type: boolean
+                  description: DELETE /groups/{group_id} is implemented. A delete is a configuration write, so true requires resources.config.writable. Absent means false.
             probes:
               type: object
               required:
@@ -9788,6 +9883,21 @@ components:
           properties:
             kind:
               const: node_delete
+            status:
+              const: succeeded
+            finished_at:
+              $ref: '#/components/schemas/Timestamp'
+            result:
+              $ref: '#/components/schemas/DeleteCount'
+            error:
+              type: 'null'
+    GroupDeleteSucceededOperation:
+      allOf:
+        - $ref: '#/components/schemas/OperationCommon'
+        - type: object
+          properties:
+            kind:
+              const: group_delete
             status:
               const: succeeded
             finished_at:
@@ -13174,6 +13284,7 @@ components:
         - suspend
         - resume
         - group_update
+        - group_delete
         - provider_refresh
         - geodata_update
         - node_create
@@ -13214,6 +13325,7 @@ components:
         - $ref: '#/components/schemas/GeoDataUpdateSucceededOperation'
         - $ref: '#/components/schemas/NodeCreateSucceededOperation'
         - $ref: '#/components/schemas/NodeDeleteSucceededOperation'
+        - $ref: '#/components/schemas/GroupDeleteSucceededOperation'
         - $ref: '#/components/schemas/ProviderCreateSucceededOperation'
         - $ref: '#/components/schemas/ProviderDeleteSucceededOperation'
     QueuedOperation:
