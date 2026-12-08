@@ -480,7 +480,10 @@ impl Hy2Client {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<Hy2ConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<Hy2ConnState>>,
+    )> {
         let password = &self.password;
         let rx_bytes_per_second = self.rx_bytes_per_second;
         self.quic

@@ -1378,7 +1378,7 @@ async fn selected_block_after_ready_prevents_the_first_trojan_datagram() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         lease.take_queue_receiver().unwrap(),
-        Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        crate::control::udp_endpoint::ReplySocket::loopback(lease.scope()).await,
         Arc::clone(&handle.alive_set),
         Arc::clone(&handle.stats),
         handle

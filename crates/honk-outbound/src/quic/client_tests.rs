@@ -419,24 +419,58 @@ async fn closed_connection_tracking_is_pruned_while_flow_state_lives() {
         .await
         .unwrap();
     let server = accepted.await.unwrap();
-    assert_eq!(client.state.lock().await.connections.len(), 1);
+    assert_eq!(client.connections.lock().len(), 1);
 
-    conn.close(0, b"test complete");
+    let dial_lock = client.state.lock().await;
+    server.close(0, b"peer closed first");
+    conn.closed().await;
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if client.state.lock().await.connections.is_empty() {
+            if client.connections.lock().is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
     .expect("closed connection remained in client tracking");
+    drop(dial_lock);
 
     drop(flow_state);
     client.force_close().await;
     endpoint.close(0, b"test complete");
     drop(server);
+}
+
+#[tokio::test]
+async fn last_flow_closes_uncached_connection_synchronously() {
+    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let client = test_client(addr.port()).await;
+    for invalidate in [true, false] {
+        let (dial, server) = tokio::join!(
+            client.connection_with(Duration::from_secs(1), |_| async { Ok(()) }),
+            async { endpoint.accept().await.unwrap().await.unwrap() },
+        );
+        let (conn, owner) = dial.unwrap();
+        if invalidate {
+            client.invalidate(&conn).await;
+        } else {
+            client.release_cached().await;
+        }
+        assert!(conn.close_reason().is_none());
+        drop(owner);
+        assert!(matches!(
+            conn.close_reason(),
+            Some(ConnectionError::LocallyClosed)
+        ));
+        let peer_close = tokio::time::timeout(Duration::from_secs(2), server.closed())
+            .await
+            .unwrap();
+        assert!(
+            matches!(peer_close, ConnectionError::ApplicationClosed { error_code: 0, reason } if reason.as_ref() == b"state dropped")
+        );
+        assert!(client.connections.lock().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1040,13 +1074,13 @@ async fn network_policy_refuses_quic_before_handshake() {
         return;
     }
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let client = test_client(socket.local_addr().unwrap().port()).await;
+    let client = Arc::new(test_client(socket.local_addr().unwrap().port()).await);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let c = calls.clone();
-    let state = Arc::clone(&client.state);
+    let holder = Arc::clone(&client);
     crate::util::protect_tests::install(move |_| {
         assert!(
-            state.try_lock().is_ok(),
+            holder.state.try_lock().is_ok(),
             "protect called under QUIC client state lock"
         );
         c.fetch_add(1, Ordering::SeqCst);

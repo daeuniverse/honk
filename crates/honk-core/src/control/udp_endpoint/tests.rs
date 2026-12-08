@@ -1727,6 +1727,83 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
 }
 
 #[test]
+fn occupied_queue_moves_funded_payload_through_retry() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let budget = honk_netstack::MemoryBudget::new(4096);
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let owner = lease.owner();
+    let mut queue = lease.take_queue_receiver().unwrap();
+    let send = |bytes: &[u8]| {
+        pool.reserve_payload_or_enqueue_at(
+            ScopeId::HOST,
+            client,
+            dst,
+            DatagramPayload::Funded(FundedDatagram::copy_from(bytes, &budget).unwrap()),
+            None,
+            owner,
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+            None,
+        )
+    };
+    let before = FundedDatagram::clone_count();
+    assert!(matches!(send(b"queued"), EndpointReservation::Enqueued));
+    assert_eq!(&queue.try_recv().unwrap().data[..], b"queued");
+    let transport = Arc::new(ScriptedPacketTransport::new(dst, []));
+    assert!(lease.commit_ready(driver_test_endpoint(transport, dst)));
+    assert!(matches!(send(b"ready"), EndpointReservation::Enqueued));
+    assert_eq!(&queue.try_recv().unwrap().data[..], b"ready");
+    drop(queue);
+    let EndpointReservation::Initializing(mut replacement) = send(b"retry") else {
+        panic!("closed queue must be replaced")
+    };
+    assert_ne!(replacement.generation(), lease.generation());
+    assert_eq!(&replacement.take_first().unwrap().data[..], b"retry");
+    assert_eq!(FundedDatagram::clone_count(), before);
+}
+
+#[test]
+fn reserved_channel_slots_preserve_payload_rejection_priority() {
+    let pool = Arc::new(UdpEndpointPool::new());
+    let stats = StatsManager::new();
+    let client = make_addr("10.0.0.1", 12345);
+    let dst = make_addr("8.8.8.8", 53);
+    let lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let sender = match pool.endpoints.get(&lease.key).unwrap().value() {
+        EndpointEntry::Initializing(entry) => entry.queue_tx.clone(),
+        _ => unreachable!(),
+    };
+    let _reserved = sender.try_reserve_many(FLOW_QUEUE_CAPACITY).unwrap();
+    let payload = pool
+        .global_payload_bytes
+        .try_acquire_many(pool.global_payload_bytes.available_permits() as u32)
+        .unwrap();
+    let enqueue = || {
+        pool.reserve_or_enqueue(
+            ScopeId::HOST,
+            client,
+            dst,
+            b"x",
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            &stats,
+        )
+    };
+    assert!(matches!(enqueue(), EndpointReservation::QueueFull));
+    drop(payload);
+    assert!(matches!(enqueue(), EndpointReservation::QueueFull));
+    let snapshot = stats.udp_snapshot();
+    assert_eq!(
+        (snapshot.global_payload_full, snapshot.flow_queue_full),
+        (1, 1)
+    );
+}
+
+#[test]
 fn udp_fast_path_queue_has_exact_flow_bound_and_drops_newest() {
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = StatsManager::new();
@@ -2209,7 +2286,7 @@ async fn udp_ready_endpoint_survives_ordinary_reload_cancellation() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         queue_rx,
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         Arc::clone(&stats),
         stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
@@ -2292,10 +2369,7 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
                 UdpDriverContext {
                     endpoint: Arc::clone(&endpoint),
                     queue_rx: lease.take_queue_receiver().unwrap(),
-                    reply_socket: Arc::new(ReplySocket::untracked(
-                        ScopeId::HOST,
-                        test_reply_socket().await,
-                    )),
+                    reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
                     foreign_replies: ForeignReplySockets::for_one_endpoint(),
                     client_addr: client,
                     client_dst: relay,
@@ -2984,7 +3058,7 @@ async fn udp_endpoint_driver_reply_idle_timeout_cleans_up_once() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         queue_rx,
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::clone(&alive),
         Arc::clone(&stats),
         stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
@@ -3088,7 +3162,7 @@ async fn udp_endpoint_pool_shutdown_joins_blocked_ready_driver() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         queue_rx,
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::clone(&alive),
         Arc::clone(&stats),
         stats.outbound_tracker("shutdown-node", crate::stats::OutboundKind::Node),
@@ -3264,10 +3338,7 @@ async fn udp_endpoint_driver_receive_and_reply_errors_clean_up() {
             &pool,
             &mut lease,
             endpoint,
-            Arc::new(ReplySocket::untracked(
-                ScopeId::HOST,
-                test_reply_socket().await,
-            )),
+            ReplySocket::loopback(ScopeId::HOST).await,
             alive.clone(),
             &stats,
             "test-node",
@@ -3354,10 +3425,7 @@ async fn udp_endpoint_receive_failure_cancels_blocked_steady_send_and_releases_p
         &pool,
         &mut lease,
         endpoint,
-        Arc::new(ReplySocket::untracked(
-            ScopeId::HOST,
-            test_reply_socket().await,
-        )),
+        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
         &stats,
         "test-node",
@@ -3520,7 +3588,7 @@ async fn udp_driver_scores_transport_failure_before_synchronous_node_retirement(
             lease.decision_token(),
             Arc::clone(&endpoint),
             queue_rx,
-            test_reply_socket().await,
+            ReplySocket::loopback(ScopeId::HOST).await,
             Arc::clone(&alive),
             Arc::clone(&stats),
             stats.outbound_tracker("failed", crate::stats::OutboundKind::Node),
@@ -3577,10 +3645,7 @@ async fn udp_endpoint_worker_failure_removes_tracker_once() {
         &pool,
         &mut lease,
         endpoint,
-        Arc::new(ReplySocket::untracked(
-            ScopeId::HOST,
-            test_reply_socket().await,
-        )),
+        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
         &stats,
         "test-node",
@@ -3634,10 +3699,7 @@ async fn udp_endpoint_driver_panic_releases_all_resources_exactly_once() {
         &pool,
         &mut lease,
         endpoint.clone(),
-        Arc::new(ReplySocket::untracked(
-            ScopeId::HOST,
-            test_reply_socket().await,
-        )),
+        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
         &stats,
         "driver-node",
@@ -3699,10 +3761,7 @@ async fn udp_endpoint_driver_abort_releases_ready_mapping_and_allows_reuse() {
         &pool,
         &mut lease,
         endpoint.clone(),
-        Arc::new(ReplySocket::untracked(
-            ScopeId::HOST,
-            test_reply_socket().await,
-        )),
+        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
         &stats,
         "driver-node",
@@ -3767,10 +3826,7 @@ async fn udp_endpoint_worker_old_generation_cannot_remove_replacement() {
         &pool,
         &mut old_lease,
         old_endpoint,
-        Arc::new(ReplySocket::untracked(
-            ScopeId::HOST,
-            test_reply_socket().await,
-        )),
+        ReplySocket::loopback(ScopeId::HOST).await,
         Default::default(),
         &stats,
         "test-node",
@@ -3979,7 +4035,7 @@ async fn udp_endpoint_node_death_before_commit_sends_nothing() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         queue_rx,
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         Arc::clone(&stats),
         stats.outbound_tracker("dead-node", crate::stats::OutboundKind::Node),
@@ -4053,7 +4109,7 @@ async fn udp_endpoint_node_death_before_driver_start_sends_nothing() {
         lease.decision_token(),
         Arc::clone(&endpoint),
         queue_rx,
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         Arc::clone(&stats),
         stats.outbound_tracker("dead-node", crate::stats::OutboundKind::Node),

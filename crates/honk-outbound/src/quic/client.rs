@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{DirectUdp, QuicClientConfig, QuicConnection, UdpFilter, canonical_direct_peer};
@@ -10,71 +10,10 @@ use tokio::sync::Mutex;
 use crate::runtime::flow_observation::{TransportError, TransportStatus};
 use crate::transport_quality::TransportQuality;
 
-use super::metrics::{QuicClientConnectionMonitor, spawn_quic_client_connection_monitor};
-use super::{
-    AdaptiveFlowProfiles, QUIC_SAMPLE_INTERVAL, QuicClient, QuicConnState, State, TrackedConnection,
-};
-
-impl<C> State<C> {
-    fn prune_connections(&mut self) {
-        self.connections.retain(|tracked| {
-            if tracked.state.upgrade().is_some() {
-                return true;
-            }
-            if tracked.connection.close_reason().is_none() {
-                tracked.connection.close(0, b"state dropped");
-            }
-            false
-        });
-    }
-}
-
-fn spawn_tracked_connection_cleanup<C: Send + Sync + 'static>(
-    state: Weak<Mutex<State<C>>>,
-    id: u64,
-    connection: QuicConnection,
-    owner: Weak<C>,
-    monitor: Arc<QuicClientConnectionMonitor>,
-) {
-    let _ = crate::runtime::spawn_owned(async move {
-        let _monitor = monitor;
-        let mut removed = false;
-        loop {
-            if owner.upgrade().is_none() {
-                if connection.close_reason().is_none() {
-                    connection.close(0, b"state dropped");
-                }
-                break;
-            }
-            tokio::select! {
-                _ = connection.closed(), if !removed => {
-                    if let Some(state) = state.upgrade() {
-                        let mut state = state.lock().await;
-                        state.connections.retain(|tracked| tracked.id != id);
-                    }
-                    removed = true;
-                }
-                _ = tokio::time::sleep(QUIC_SAMPLE_INTERVAL) => {}
-            }
-        }
-        if !removed && let Some(state) = state.upgrade() {
-            let mut state = state.lock().await;
-            state.connections.retain(|tracked| tracked.id != id);
-        }
-    });
-}
+use super::metrics::spawn_quic_client_connection_monitor;
+use super::{AdaptiveFlowProfiles, QuicClient, QuicConnState, State, TrackedState, untrack};
 
 struct ConnectionCloseGuard(Option<QuicConnection>);
-
-impl ConnectionCloseGuard {
-    fn new(conn: QuicConnection) -> Self {
-        Self(Some(conn))
-    }
-
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
 
 impl Drop for ConnectionCloseGuard {
     fn drop(&mut self) {
@@ -99,15 +38,14 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             task_scope: crate::runtime::TaskScope::capture(),
             #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
-            state: Arc::new(Mutex::new(State {
+            connections: Default::default(),
+            state: Mutex::new(State {
                 network_epoch: crate::util::current_network_epoch(),
                 socket: None,
                 conn: None,
-                connections: Vec::new(),
-                next_connection_id: 1,
                 quality: None,
                 closed: false,
-            })),
+            }),
         }
     }
 
@@ -133,11 +71,16 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     where
         C: QuicConnState,
     {
-        let mut state = self.state.lock().await;
-        state.quality = Some(Arc::clone(&quality));
-        for tracked in &state.connections {
-            tracked.monitor.enable_metrics(Arc::clone(&quality));
-            if let Some(ctx) = tracked.state.upgrade() {
+        self.state.lock().await.quality = Some(Arc::clone(&quality));
+        let tracked: Vec<_> = self
+            .connections
+            .lock()
+            .values()
+            .map(|(monitor, owner)| (Arc::clone(monitor), owner.upgrade()))
+            .collect();
+        for (monitor, owner) in tracked {
+            monitor.enable_metrics(Arc::clone(&quality));
+            if let Some(ctx) = owner {
                 ctx.enable_telemetry();
             }
         }
@@ -152,7 +95,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         &self,
         connect_timeout: Duration,
         setup: F,
-    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<TrackedState<C>>)>
     where
         F: FnOnce(QuicConnection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
@@ -166,7 +109,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         &self,
         connect_timeout: Duration,
         setup: F,
-    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<TrackedState<C>>)>
     where
         C: QuicConnState,
         F: FnOnce(QuicConnection) -> Fut,
@@ -186,7 +129,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         connect_timeout: Duration,
         setup: F,
         mut on_publish: H,
-    ) -> anyhow::Result<(QuicConnection, Arc<C>)>
+    ) -> anyhow::Result<(QuicConnection, Arc<TrackedState<C>>)>
     where
         F: FnOnce(QuicConnection) -> Fut,
         Fut: Future<Output = anyhow::Result<C>>,
@@ -203,12 +146,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         if state.closed {
             anyhow::bail!("QUIC client is closed");
         }
-        state.prune_connections();
-        if let Some((conn, ctx)) = &state.conn
+        if let Some(ctx) = &state.conn
             && state.network_epoch == epoch
-            && conn.close_reason().is_none()
+            && ctx.monitor.conn.close_reason().is_none()
         {
-            let conn = conn.clone();
+            let conn = ctx.monitor.conn.clone();
             let ctx = Arc::clone(ctx);
             let metrics_enabled = state.quality.is_some();
             drop(state);
@@ -331,11 +273,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             Some(result) => result?,
             None => anyhow::bail!("resolve {host}: no addresses"),
         };
-        let mut close_guard = ConnectionCloseGuard::new(conn.clone());
+        let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
         let ctx = match setup(conn.clone()).await {
             Ok(ctx) => ctx,
             Err(error) => {
-                close_guard.disarm();
+                close_guard.0 = None;
                 conn.close(0, b"setup failed");
                 return Err(crate::proxy::quic_carrier_error(error));
             }
@@ -347,36 +289,35 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         let mut state = self.state.lock().await;
         epoch.check()?;
         state.network_epoch = epoch;
-        let ctx = Arc::new(ctx);
         if state.quality.is_some() {
-            on_publish(ctx.as_ref(), &conn);
+            on_publish(&ctx, &conn);
         }
-        close_guard.disarm();
-        let id = state.next_connection_id;
-        state.next_connection_id = state.next_connection_id.wrapping_add(1).max(1);
-        let owner = Arc::downgrade(&ctx);
+        close_guard.0 = None;
+        let registry = Arc::downgrade(&self.connections);
+        let id = conn.stable_id();
         let monitor = Arc::new(spawn_quic_client_connection_monitor(
             conn.clone(),
             Arc::clone(&self.flow_control_profiles),
             ipv6,
-            owner.clone(),
+            move || untrack(&registry, id),
             state.quality.clone(),
         ));
-        state.connections.push(TrackedConnection {
-            id,
-            connection: conn.clone(),
-            state: owner.clone(),
+        let ctx = Arc::new(TrackedState {
+            protocol: ctx,
             monitor: Arc::clone(&monitor),
+            connections: Arc::downgrade(&self.connections),
         });
-        spawn_tracked_connection_cleanup(
-            Arc::downgrade(&self.state),
-            id,
-            conn.clone(),
-            owner,
-            monitor,
-        );
+        let previous = self
+            .connections
+            .lock()
+            .insert(id, (monitor, Arc::downgrade(&ctx)));
+        drop(previous);
+        // A peer close can finish the monitor before its entry is published.
+        if conn.close_reason().is_some() {
+            untrack(&ctx.connections, id);
+        }
         state.socket = Some(socket);
-        state.conn = Some((conn.clone(), Arc::clone(&ctx)));
+        state.conn = Some(Arc::clone(&ctx));
         Ok((conn, ctx))
     }
 
@@ -385,12 +326,11 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
     /// stream operation fails on a half-dead connection.
     pub async fn invalidate(&self, conn: &QuicConnection) {
         let mut state = self.state.lock().await;
-        if let Some((cached, _)) = &state.conn
-            && cached.stable_id() == conn.stable_id()
+        if let Some(cached) = &state.conn
+            && cached.monitor.conn.stable_id() == conn.stable_id()
         {
             state.conn = None;
         }
-        state.prune_connections();
     }
 
     /// Release the reusable holder without closing flows that already own
@@ -399,7 +339,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         let mut state = self.state.lock().await;
         state.conn = None;
         state.socket = None;
-        state.prune_connections();
     }
 
     /// Close the cached connection and the latest dial's endpoint, terminating every flow that
@@ -415,15 +354,16 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         state.closed = true;
-        state.conn = None;
+        let cached = state.conn.take();
         state.socket.take();
-        let tracked = std::mem::take(&mut state.connections);
+        let tracked = std::mem::take(&mut *self.connections.lock());
         drop(state);
-        for tracked in &tracked {
-            tracked.connection.close(0, b"generation shutdown");
+        for (monitor, _) in tracked.values() {
+            monitor.conn.close(0, b"generation shutdown");
         }
-        for tracked in tracked {
-            tracked.connection.shutdown(Duration::from_secs(2)).await;
+        drop(cached);
+        for (monitor, _) in tracked.into_values() {
+            monitor.conn.shutdown(Duration::from_secs(2)).await;
         }
     }
 }

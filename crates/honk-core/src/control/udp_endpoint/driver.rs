@@ -209,35 +209,6 @@ pub(super) struct UdpDriverResult {
     pub(super) outcome: ScoreOutcome,
 }
 
-pub(in crate::control) enum DriverReplySocket {
-    Bounded(Arc<ReplySocket>),
-    #[cfg(test)]
-    Untracked(Arc<UdpSocket>),
-}
-
-impl From<Arc<ReplySocket>> for DriverReplySocket {
-    fn from(socket: Arc<ReplySocket>) -> Self {
-        Self::Bounded(socket)
-    }
-}
-
-#[cfg(test)]
-impl From<Arc<UdpSocket>> for DriverReplySocket {
-    fn from(socket: Arc<UdpSocket>) -> Self {
-        Self::Untracked(socket)
-    }
-}
-
-impl DriverReplySocket {
-    fn into_socket(self, _scope: ScopeId) -> Arc<ReplySocket> {
-        match self {
-            Self::Bounded(socket) => socket,
-            #[cfg(test)]
-            Self::Untracked(socket) => Arc::new(ReplySocket::untracked(_scope, socket)),
-        }
-    }
-}
-
 pub(super) struct UdpDriverContext {
     pub(super) endpoint: Arc<UdpEndpoint>,
     pub(super) queue_rx: mpsc::Receiver<QueuedDatagram>,
@@ -523,12 +494,11 @@ impl UdpEndpointPool {
         decision_token: u32,
         endpoint: Arc<UdpEndpoint>,
         queue_rx: mpsc::Receiver<QueuedDatagram>,
-        reply_socket: impl Into<DriverReplySocket>,
+        reply_socket: Arc<ReplySocket>,
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         stats: Arc<StatsManager>,
         outbound_tracker: Arc<OutboundTracker>,
     ) -> UdpDriverHandle {
-        let reply_socket = reply_socket.into().into_socket(scope);
         let key = EndpointKey::new(
             scope,
             client_addr,

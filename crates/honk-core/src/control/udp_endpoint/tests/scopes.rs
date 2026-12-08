@@ -48,7 +48,7 @@ async fn first_send_accounts_unexpected_exit_but_not_auxiliary_pause() {
             lease.decision_token(),
             Arc::clone(&endpoint),
             lease.take_queue_receiver().unwrap(),
-            test_reply_socket().await,
+            ReplySocket::loopback(scope.scope()).await,
             Arc::new(honk_outbound::alive::AliveDialerSet::new()),
             stats,
             outbound.clone(),

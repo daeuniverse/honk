@@ -686,7 +686,7 @@ async fn ready_udp_endpoint(
     };
     let endpoint = Arc::new(UdpEndpoint::new(transport, relay, udp_test_node().id));
     let queue_rx = lease.take_queue_receiver().unwrap();
-    let reply_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let reply_socket = super::udp_endpoint::ReplySocket::loopback(lease.scope()).await;
     let mut driver = pool.spawn_driver(
         honk_datapath::ScopeId::HOST,
         client,

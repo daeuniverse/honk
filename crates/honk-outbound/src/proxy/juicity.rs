@@ -152,7 +152,10 @@ impl JuicityClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<JuicityConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<JuicityConnState>>,
+    )> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -502,7 +505,7 @@ impl ProbeableOutbound for JuicityHandler {
 /// as `[metadata][len u16][payload]` directly on the QUIC stream, in both
 /// directions and for any destination.
 struct JuicityUdpTransport {
-    state: Arc<JuicityConnState>,
+    state: Arc<crate::quic::TrackedState<JuicityConnState>>,
     send: tokio::sync::Mutex<crate::quic::QuicSendStream>,
     /// Set while a frame is being written, cleared once it is accepted:
     /// `write_chunk` is not cancellation safe, so a write cancelled halfway

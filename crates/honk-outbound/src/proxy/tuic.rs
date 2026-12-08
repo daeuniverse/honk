@@ -418,7 +418,10 @@ impl TuicClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(crate::quic::QuicConnection, Arc<TuicConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<TuicConnState>>,
+    )> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -780,7 +783,7 @@ impl ProbeableOutbound for TuicHandler {
 /// not negotiated) and inbound frames arrive through the connection's
 /// session demux queue.
 pub struct TuicUdpTransport {
-    state: Arc<TuicConnState>,
+    state: Arc<crate::quic::TrackedState<TuicConnState>>,
     session_id: u16,
     packet_id: AtomicU16,
     rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,

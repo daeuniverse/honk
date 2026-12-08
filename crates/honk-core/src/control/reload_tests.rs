@@ -2390,7 +2390,7 @@ async fn assert_reload_keeps_ready_endpoint(
         node_id,
     ));
     let queue_rx = ready_lease.take_queue_receiver().unwrap();
-    let reply_socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let reply_socket = super::udp_endpoint::ReplySocket::loopback(ready_lease.scope()).await;
     let mut driver = pool.spawn_driver(
         honk_datapath::ScopeId::HOST,
         ready_client,

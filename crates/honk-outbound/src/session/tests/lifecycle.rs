@@ -845,14 +845,13 @@ async fn shutdown_closes_everything() {
 
 #[tokio::test(start_paused = true)]
 async fn retirement_rejects_new_work_but_drains_live_sessions() {
-    let pool = pool(SessionPoolConfig::default());
-    let session = pool
-        .offer(|| async { Ok(TestSession::new()) })
-        .await
-        .unwrap();
-    session.streams.store(1, Ordering::Relaxed);
+    let pool = SessionPool::new(SessionPoolConfig::default());
+    let session = ReservedTestSession::new(1);
+    pool.insert(&session);
+    let permit = pool.try_reserve(&session).unwrap();
 
     pool.retire();
+    tokio::task::yield_now().await;
 
     assert_eq!(session.state(), SessionState::Draining);
     assert!(
@@ -860,16 +859,16 @@ async fn retirement_rejects_new_work_but_drains_live_sessions() {
         "retirement must preserve live streams"
     );
     assert!(
-        pool.offer(|| async { Ok(TestSession::new()) })
+        pool.offer(|| async { Ok(ReservedTestSession::new(1)) })
             .await
             .is_err(),
         "retired pools must reject new sessions"
     );
 
-    session.streams.store(0, Ordering::Relaxed);
-    tokio::time::advance(Duration::from_millis(20)).await;
+    drop(permit);
     tokio::task::yield_now().await;
     assert!(session.is_closed(), "drained sessions must close promptly");
+    assert_eq!(pool.state(), PoolState::Closed);
     assert_eq!(pool.metrics().sessions, 0);
 }
 
@@ -898,12 +897,20 @@ async fn shutdown_after_retirement_force_closes_live_sessions() {
         .unwrap();
     session.streams.store(1, Ordering::Relaxed);
     pool.retire();
+    tokio::task::yield_now().await;
     assert!(!session.is_closed());
 
     pool.shutdown();
 
     assert!(session.is_closed());
     assert_eq!(pool.metrics().sessions, 0);
+    let storage = Arc::downgrade(&pool.pool);
+    drop(pool);
+    tokio::task::yield_now().await;
+    assert!(
+        storage.upgrade().is_none(),
+        "drain worker outlived shutdown"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -943,6 +943,12 @@ impl ReplySocket {
     }
 
     #[cfg(test)]
+    pub(in crate::control) async fn loopback(scope: ScopeId) -> Arc<Self> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        Arc::new(Self::untracked(scope, Arc::new(socket)))
+    }
+
+    #[cfg(test)]
     fn untracked(scope: ScopeId, socket: Arc<UdpSocket>) -> Self {
         Self {
             scope,

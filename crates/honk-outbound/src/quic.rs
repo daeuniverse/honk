@@ -226,20 +226,51 @@ pub(crate) mod defrag;
 #[cfg(test)]
 mod path_health_tests;
 
-struct TrackedConnection<C> {
-    id: u64,
-    connection: QuicConnection,
-    state: Weak<C>,
+/// The reusable client and its live flows share this connection lifetime.
+pub struct TrackedState<C> {
+    protocol: C,
     monitor: Arc<QuicClientConnectionMonitor>,
+    connections: Weak<Connections<C>>,
+}
+
+impl<C> std::ops::Deref for TrackedState<C> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        &self.protocol
+    }
+}
+
+impl<C: std::fmt::Debug> std::fmt::Debug for TrackedState<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.protocol.fmt(f)
+    }
+}
+
+impl<C> Drop for TrackedState<C> {
+    fn drop(&mut self) {
+        if self.monitor.conn.close_reason().is_none() {
+            self.monitor.conn.close(0, b"state dropped");
+        }
+        untrack(&self.connections, self.monitor.conn.stable_id());
+    }
+}
+
+type TrackedConnection<C> = (Arc<QuicClientConnectionMonitor>, Weak<TrackedState<C>>);
+type Connections<C> = SyncMutex<HashMap<usize, TrackedConnection<C>>>;
+
+fn untrack<C>(connections: &Weak<Connections<C>>, id: usize) {
+    if let Some(connections) = connections.upgrade() {
+        let removed = connections.lock().remove(&id);
+        drop(removed);
+    }
 }
 
 struct State<C> {
     // Keep the last port bound until a replacement binds, even after peer close.
     socket: Option<Arc<DirectUdp>>,
-    conn: Option<(QuicConnection, Arc<C>)>,
+    conn: Option<Arc<TrackedState<C>>>,
     network_epoch: crate::util::NetworkEpoch,
-    connections: Vec<TrackedConnection<C>>,
-    next_connection_id: u64,
     quality: Option<Arc<TransportQuality>>,
 
     /// Set by [`QuicClient::force_close`]: future dials fail instead of
@@ -251,14 +282,8 @@ struct State<C> {
 ///
 /// Keeps at most one active QUIC connection to the server and re-dials on
 /// demand (first use, connection loss, or explicit [`QuicClient::invalidate`]).
-/// **Rotation overlaps by construction**: a flow owns its `(Connection,
-/// Arc<C>)` pair, so when the holder detects the connection's close reason
-/// and dials a fresh one, in-flight streams/datagram flows finish on the
-/// old connection while new flows land on the new one — one Active plus
-/// one draining, without a hard cut. The generic `C` is the
-/// protocol-specific per-connection state (demux maps, background task
-/// handles, ...), built by the `setup` closure inside the single-flight
-/// critical section so concurrent dialers share exactly one handshake.
+/// Rotation keeps the old flows' protocol state alive while new flows use the
+/// replacement. Protocol setup runs once inside the single-flight section.
 pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
@@ -268,7 +293,8 @@ pub struct QuicClient<C> {
     // A cold dial remains single-flight while the embedder calls outside the state lock.
     #[cfg(feature = "socket-protect")]
     setup: tokio::sync::Semaphore,
-    state: Arc<Mutex<State<C>>>,
+    state: Mutex<State<C>>,
+    connections: Arc<Connections<C>>,
     task_scope: crate::runtime::TaskScope,
 }
 #[cfg(any(test, feature = "quic-test-support"))]

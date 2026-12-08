@@ -258,7 +258,7 @@ pub(crate) async fn dial_quic_stream<S, Connect, Fut, Make, MakeFut>(
 where
     S: QuicConnState,
     Connect: Fn(Duration) -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<(QuicConnection, Arc<S>)>>,
+    Fut: Future<Output = anyhow::Result<(QuicConnection, Arc<super::TrackedState<S>>)>>,
     Make: Fn(QuicConnection) -> MakeFut,
     MakeFut: std::future::Future<Output = anyhow::Result<(QuicSendStream, QuicRecvStream)>>,
 {

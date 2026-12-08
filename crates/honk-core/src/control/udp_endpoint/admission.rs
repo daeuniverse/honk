@@ -873,14 +873,16 @@ impl BoundPacket<'_> {
                 }
                 drop(gate);
                 (
-                    self.pool.enqueue_at(
-                        &initializing.queue_tx,
-                        &initializing.flow_slots,
-                        data,
-                        enqueued_at,
-                        stats,
-                        initializing.native_terminal.get(),
-                    ),
+                    self.pool
+                        .enqueue_at(
+                            &initializing.queue_tx,
+                            &initializing.flow_slots,
+                            data,
+                            enqueued_at,
+                            stats,
+                            initializing.native_terminal.get(),
+                        )
+                        .unwrap_or(EndpointReservation::QueueClosed),
                     (initializing.owner.token, initializing.generation),
                 )
             }
@@ -892,14 +894,16 @@ impl BoundPacket<'_> {
                     return Ok((EndpointReservation::IdentityMismatch, false));
                 }
                 (
-                    self.pool.enqueue_at(
-                        &ready.queue_tx,
-                        &ready.flow_slots,
-                        data,
-                        enqueued_at,
-                        stats,
-                        ready.endpoint.native.terminal(),
-                    ),
+                    self.pool
+                        .enqueue_at(
+                            &ready.queue_tx,
+                            &ready.flow_slots,
+                            data,
+                            enqueued_at,
+                            stats,
+                            ready.endpoint.native.terminal(),
+                        )
+                        .unwrap_or(EndpointReservation::QueueClosed),
                     (ready.owner.token, ready.generation),
                 )
             }
@@ -1028,54 +1032,52 @@ impl UdpEndpointPool {
         Ok(QueuedDatagram { data, accounting })
     }
 
-    fn enqueue_at(
+    fn enqueue_at<'a>(
         &self,
         sender: &mpsc::Sender<QueuedDatagram>,
         flow_slots: &Arc<Semaphore>,
-        data: DatagramPayload<'_>,
+        data: DatagramPayload<'a>,
         enqueued_at: u32,
         stats: &StatsManager,
         native_terminal: Option<&observation::SharedTerminal>,
-    ) -> EndpointReservation {
-        let result = (|| {
-            if sender.is_closed() {
+    ) -> Result<EndpointReservation, DatagramPayload<'a>> {
+        use mpsc::error::TrySendError;
+
+        let slot = if sender.is_closed() {
+            Err(TrySendError::Closed(()))
+        } else {
+            sender.try_reserve()
+        };
+        let permit = match slot {
+            Ok(permit) => Some(permit),
+            Err(TrySendError::Closed(())) => {
                 stats.record_udp_queue_closed();
-                return EndpointReservation::QueueClosed;
+                if let Some(terminal) = native_terminal {
+                    terminal.packet_drop("queue_closed");
+                }
+                return Err(data);
             }
-            let packet = match self.make_packet_at(data, flow_slots, enqueued_at) {
-                Ok(packet) => packet,
-                Err(PacketAdmissionError::FlowQueueFull) => {
-                    stats.record_udp_flow_queue_full();
-                    return EndpointReservation::QueueFull;
-                }
-                Err(PacketAdmissionError::GlobalPayloadFull) => {
-                    stats.record_udp_global_payload_full();
-                    return EndpointReservation::QueueFull;
-                }
-            };
-            match sender.try_send(packet) {
-                Ok(()) => {
-                    stats.record_udp_queue_accepted();
-                    EndpointReservation::Enqueued
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    stats.record_udp_flow_queue_full();
-                    EndpointReservation::QueueFull
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    stats.record_udp_queue_closed();
-                    EndpointReservation::QueueClosed
-                }
+            Err(TrySendError::Full(())) => None,
+        };
+        // Concurrent reservations can fill the channel before they acquire their flow credits.
+        // Keep the original flow-before-payload rejection even in that window.
+        match (permit, self.make_packet_at(data, flow_slots, enqueued_at)) {
+            (Some(slot), Ok(packet)) => {
+                slot.send(packet);
+                stats.record_udp_queue_accepted();
+                return Ok(EndpointReservation::Enqueued);
             }
-        })();
-        if let Some(terminal) = native_terminal {
-            match &result {
-                EndpointReservation::QueueFull => terminal.packet_drop("queue_capacity"),
-                EndpointReservation::QueueClosed => terminal.packet_drop("queue_closed"),
-                _ => {}
+            (_, Err(PacketAdmissionError::GlobalPayloadFull)) => {
+                stats.record_udp_global_payload_full()
+            }
+            (_, Err(PacketAdmissionError::FlowQueueFull)) | (None, Ok(_)) => {
+                stats.record_udp_flow_queue_full()
             }
         }
-        result
+        if let Some(terminal) = native_terminal {
+            terminal.packet_drop("queue_capacity");
+        }
+        Ok(EndpointReservation::QueueFull)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1268,7 +1270,7 @@ impl UdpEndpointPool {
         scope: ScopeId,
         client: SocketAddr,
         dst: SocketAddr,
-        data: DatagramPayload<'_>,
+        mut data: DatagramPayload<'_>,
         raw_dns_route: Option<RawDnsRoute<&str>>,
         owner: UdpFlowOwner,
         expected_epoch: u64,
@@ -1304,7 +1306,8 @@ impl UdpEndpointPool {
                         stats.record_udp_queue_closed();
                         return EndpointReservation::QueueClosed;
                     }
-                    let (stale_token, stale_generation) = match occupied.get() {
+                    let entry = occupied.get();
+                    let queue = match entry {
                         EndpointEntry::Initializing(initializing) => {
                             if initializing.owner != owner
                                 || initializing.raw_dns_route.as_ref().map(RawDnsRoute::as_ref)
@@ -1319,19 +1322,11 @@ impl UdpEndpointPool {
                                 return EndpointReservation::QueueClosed;
                             }
                             drop(epoch_gate);
-                            match self.enqueue_at(
+                            Some((
                                 &initializing.queue_tx,
                                 &initializing.flow_slots,
-                                data.clone(),
-                                enqueued_at,
-                                stats,
                                 initializing.native_terminal.get(),
-                            ) {
-                                EndpointReservation::QueueClosed => {
-                                    (initializing.owner.token, initializing.generation)
-                                }
-                                other => return other,
-                            }
+                            ))
                         }
                         EndpointEntry::Ready(ready)
                             if ready.alive.load(Ordering::Acquire)
@@ -1343,26 +1338,25 @@ impl UdpEndpointPool {
                             {
                                 return EndpointReservation::IdentityMismatch;
                             }
-                            match self.enqueue_at(
+                            Some((
                                 &ready.queue_tx,
                                 &ready.flow_slots,
-                                data.clone(),
-                                enqueued_at,
-                                stats,
                                 ready.endpoint.native.terminal(),
-                            ) {
-                                EndpointReservation::QueueClosed => {
-                                    (ready.owner.token, ready.generation)
-                                }
-                                other => return other,
-                            }
+                            ))
                         }
-                        EndpointEntry::Ready(ready) => (ready.owner.token, ready.generation),
+                        EndpointEntry::Ready(_) => None,
                         EndpointEntry::Retiring { .. } => {
                             stats.record_udp_queue_closed();
                             return EndpointReservation::QueueClosed;
                         }
                     };
+                    if let Some((sender, slots, terminal)) = queue {
+                        match self.enqueue_at(sender, slots, data, enqueued_at, stats, terminal) {
+                            Ok(result) => return result,
+                            Err(payload) => data = payload,
+                        }
+                    }
+                    let (stale_token, stale_generation) = (entry.owner().token, entry.generation());
                     drop(occupied);
                     self.retire_if_same(key, stale_token, stale_generation);
                 }
@@ -1448,14 +1442,16 @@ impl UdpEndpointPool {
                     return EndpointReservation::IdentityMismatch;
                 }
                 match occupied.get() {
-                    EndpointEntry::Initializing(initializing) => self.enqueue_at(
-                        &initializing.queue_tx,
-                        &initializing.flow_slots,
-                        DatagramPayload::Owned(data),
-                        enqueued_at,
-                        stats,
-                        initializing.native_terminal.get(),
-                    ),
+                    EndpointEntry::Initializing(initializing) => self
+                        .enqueue_at(
+                            &initializing.queue_tx,
+                            &initializing.flow_slots,
+                            DatagramPayload::Owned(data),
+                            enqueued_at,
+                            stats,
+                            initializing.native_terminal.get(),
+                        )
+                        .unwrap_or(EndpointReservation::QueueClosed),
                     EndpointEntry::Ready(ready)
                         if ready.alive.load(Ordering::Acquire)
                             && !ready.endpoint.dead.load(Ordering::Acquire) =>
@@ -1468,6 +1464,7 @@ impl UdpEndpointPool {
                             stats,
                             ready.endpoint.native.terminal(),
                         )
+                        .unwrap_or(EndpointReservation::QueueClosed)
                     }
                     EndpointEntry::Ready(_) | EndpointEntry::Retiring { .. } => {
                         stats.record_udp_queue_closed();
@@ -1556,7 +1553,8 @@ impl UdpEndpointPool {
                     enqueued_at,
                     stats,
                     initializing.native_terminal.get(),
-                ),
+                )
+                .unwrap_or(EndpointReservation::QueueClosed),
             ),
             EndpointEntry::Ready(ready)
                 if ready.owner == owner
@@ -1572,7 +1570,8 @@ impl UdpEndpointPool {
                         enqueued_at,
                         stats,
                         ready.endpoint.native.terminal(),
-                    ),
+                    )
+                    .unwrap_or(EndpointReservation::QueueClosed),
                 )
             }
             EndpointEntry::Retiring { owner: current, .. } if *current == owner => {
@@ -1670,7 +1669,7 @@ impl UdpEndpointPool {
 
     pub(in crate::control) fn close_packet_admission(&self) {
         self.terminal.store(true, Ordering::Release);
-        // Each Ready sender checks terminal under its shard read lock and holds it through try_send.
+        // Each Ready sender holds its shard read lock through queue publication.
         // A write barrier on every shard joins those sends without removing owners before shutdown.
         self.endpoints.retain(|_, _| true);
     }

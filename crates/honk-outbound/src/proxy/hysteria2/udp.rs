@@ -5,7 +5,7 @@ use crate::proxy::DatagramSlot;
 /// message datagrams go straight onto the connection and inbound datagrams
 /// arrive through the session demux queue.
 pub struct Hy2UdpTransport {
-    pub(super) state: Arc<Hy2ConnState>,
+    pub(super) state: Arc<crate::quic::TrackedState<Hy2ConnState>>,
     pub(super) session_id: u32,
     pub(super) packet_id: AtomicU16,
     pub(super) rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,

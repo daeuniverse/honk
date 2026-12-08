@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use super::{QuicConnStats, QuicConnection};
@@ -373,7 +373,7 @@ impl QuicCarrierPressure {
 }
 
 pub(super) struct QuicClientConnectionMonitor {
-    conn: QuicConnection,
+    pub(super) conn: QuicConnection,
     metrics_enabled: Arc<AtomicBool>,
     tracker: Arc<SyncMutex<QuicMetricTracker>>,
     task: Option<tokio::task::AbortHandle>,
@@ -411,11 +411,23 @@ impl Drop for QuicClientConnectionMonitor {
     }
 }
 
-pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
+struct MonitorExit<F: FnOnce()>(QuicConnection, Option<F>);
+
+impl<F: FnOnce()> Drop for MonitorExit<F> {
+    fn drop(&mut self) {
+        if self.0.close_reason().is_some()
+            && let Some(on_close) = self.1.take()
+        {
+            on_close();
+        }
+    }
+}
+
+pub(super) fn spawn_quic_client_connection_monitor(
     conn: QuicConnection,
     profiles: Arc<AdaptiveFlowProfiles>,
     ipv6: bool,
-    owner: Weak<C>,
+    on_close: impl FnOnce() + Send + 'static,
     quality: Option<Arc<TransportQuality>>,
 ) -> QuicClientConnectionMonitor {
     let family = usize::from(ipv6);
@@ -438,11 +450,12 @@ pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
         tracker.lock().sample(initial_stats);
     }
     let enabled = Arc::new(AtomicBool::new(metrics_enabled));
-    let task_conn = conn.clone();
+    let exit = MonitorExit(conn.clone(), Some(on_close));
     let task_tracker = Arc::clone(&tracker);
     let task_enabled = Arc::clone(&enabled);
     let task_pressure = Arc::clone(&pressure);
     let task = crate::runtime::spawn_owned(async move {
+        let task_conn = &exit.0;
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + QUIC_SAMPLE_INTERVAL,
             QUIC_SAMPLE_INTERVAL,
@@ -452,16 +465,13 @@ pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
             tokio::select! {
                 _ = task_conn.closed() => break,
                 _ = ticker.tick() => {
-                    if owner.upgrade().is_none() {
-                        break;
-                    }
                     let at = Instant::now();
                     let stats = task_conn.stats();
                     {
                         let mut profiles = profiles.lock();
                         let profile = &mut profiles[family];
                         sampler.observe(profile, &stats, path_now_millis());
-                        apply_flow_control_profile(&task_conn, &stats, profile);
+                        apply_flow_control_profile(task_conn, &stats, profile);
                     }
                     if task_enabled.load(Ordering::Acquire) {
                         task_tracker.lock().sample(stats);
@@ -475,11 +485,14 @@ pub(super) fn spawn_quic_client_connection_monitor<C: Send + Sync + 'static>(
             }
         }
         let stats = task_conn.stats();
-        let mut tracker = task_tracker.lock();
-        if task_enabled.load(Ordering::Acquire) {
-            tracker.sample(stats);
+        {
+            let mut tracker = task_tracker.lock();
+            if task_enabled.load(Ordering::Acquire) {
+                tracker.sample(stats);
+            }
+            tracker.close(stats);
         }
-        tracker.close(stats);
+        drop(exit);
     });
     QuicClientConnectionMonitor {
         conn,
@@ -666,6 +679,100 @@ mod tests {
         assert!(quality.snapshot()[1].is_none());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopped_monitor_untracks_closed_connection() {
+        use crate::quic::{ConnectionError, QuicClient, testutil};
+        use crate::runtime::TaskOwner;
+
+        let limit = Duration::from_secs(5);
+        let tls = testutil::server_config(&[b"h3"], true).unwrap();
+        let config = tls.trusted_client("localhost", 0).unwrap();
+        let server = testutil::ServerEndpoint::server(tls, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        for case in [
+            "normal",
+            "spawn_refused",
+            "task_cancelled",
+            "cancel_after_close",
+        ] {
+            let tasks = Arc::new(TaskOwner::production());
+            let client = tasks
+                .task_scope()
+                .sync_scope(|| QuicClient::new("127.0.0.1", port, config.clone()));
+            let peer = tokio::spawn({
+                let server = server.clone();
+                async move { server.accept().await.unwrap().await.unwrap() }
+            });
+            let (conn, flow) = client
+                .connection_with(limit, |_| async {
+                    if case == "spawn_refused" {
+                        tasks.abort();
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let addr = conn.shared_local_addr();
+            assert!(
+                matches!(std::net::UdpSocket::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+            );
+            let monitor = Arc::downgrade(&flow.monitor);
+            let task = flow.monitor.task.as_ref();
+            assert_eq!(task.is_none(), case == "spawn_refused");
+            assert!(client.connections.lock().contains_key(&conn.stable_id()));
+            if case == "task_cancelled" || case == "cancel_after_close" {
+                if case == "cancel_after_close" {
+                    conn.close(0, b"closed before monitor cancellation");
+                }
+                let task = task.unwrap();
+                task.abort();
+                tokio::time::timeout(limit, async {
+                    while !task.is_finished() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(
+                    client.connections.lock().is_empty(),
+                    case == "cancel_after_close",
+                    "{case}"
+                );
+            }
+            client.release_cached().await;
+            if case != "cancel_after_close" {
+                assert!(conn.close_reason().is_none(), "{case}");
+            }
+            drop(flow);
+            assert!(
+                matches!(conn.close_reason(), Some(ConnectionError::LocallyClosed)),
+                "{case}"
+            );
+            let peer = tokio::time::timeout(limit, peer).await.unwrap().unwrap();
+            let reason = tokio::time::timeout(limit, peer.closed()).await.unwrap();
+            let expected: &[u8] = if case == "cancel_after_close" {
+                b"closed before monitor cancellation"
+            } else {
+                b"state dropped"
+            };
+            assert!(
+                matches!(reason, ConnectionError::ApplicationClosed { error_code: 0, reason } if reason == expected),
+                "{case}"
+            );
+            tokio::time::timeout(limit, tasks.close()).await.unwrap();
+            assert!(
+                std::net::UdpSocket::bind(addr).is_ok(),
+                "{case} retained the UDP port"
+            );
+            let remaining = client.connections.lock().len();
+            assert_eq!(
+                (remaining, monitor.strong_count()),
+                (0, 0),
+                "{case} retained the closed connection"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn repeated_monitor_activation_preserves_current_pressure_streak() {
         use crate::quic::{self, testutil};
@@ -688,12 +795,11 @@ mod tests {
             .await
             .unwrap();
         let server = accepted.await.unwrap();
-        let owner = Arc::new(());
         let monitor = spawn_quic_client_connection_monitor(
             conn,
             Arc::new(AdaptiveFlowProfiles::default()),
             false,
-            Arc::downgrade(&owner),
+            || (),
             None,
         );
         let quality = Arc::new(TransportQuality::default());
