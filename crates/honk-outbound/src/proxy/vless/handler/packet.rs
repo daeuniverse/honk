@@ -126,6 +126,7 @@ pub(crate) struct VlessUotTransport {
     poison: FramePoison,
     target: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: crate::proxy::addr::ReplyPorts,
     tls_handoff: Option<bool>,
 }
 
@@ -149,6 +150,7 @@ impl VlessUotTransport {
             poison: FramePoison::default(),
             target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
             tls_handoff,
         }
     }
@@ -231,7 +233,7 @@ impl PacketTransport for VlessUotTransport {
             let (first, rest) = slots.split()?;
             let mut reader = self.reader.lock().await;
             let (stream, decoder) = &mut *reader;
-            let domain = self.target_domain.as_deref();
+            let domain = self.reply_ports.bind(self.target_domain.as_deref());
             let result = std::future::poll_fn(|cx| {
                 // A refill consumes bytes into the persistent decoder before it can return Pending.
                 std::pin::pin!(decoder.read_packet(stream, first, self.target, domain)).poll(cx)
@@ -264,6 +266,10 @@ impl PacketTransport for VlessUotTransport {
 }
 
 impl MultiTargetTransport for VlessUotTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }

@@ -191,6 +191,8 @@ impl PacketTransport for MemoryTransport {
 }
 
 impl MultiTargetTransport for MemoryTransport {
+    fn enable_dialed_domain_reply_ports(&self) {}
+
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some("127.0.0.1:2".parse().unwrap())
     }

@@ -15,6 +15,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 
 /// SOCKS5 (RFC 1928) ATYP bytes.
@@ -115,11 +116,12 @@ impl SocksAddr {
         &self,
         dialed: Option<&str>,
         target: SocketAddr,
+        ports: &ReplyPorts,
     ) -> Option<SocketAddr> {
         match self {
             Self::V4(peer) => Some((*peer).into()),
             Self::V6(peer) => Some((*peer).into()),
-            Self::Domain(name, port) => dialed_domain_peer(dialed, target, name, *port),
+            Self::Domain(name, port) => ports.bind(dialed).peer(target, name, *port),
         }
     }
 
@@ -263,6 +265,43 @@ pub(crate) fn dialed_domain_peer(
 ) -> Option<SocketAddr> {
     (port == target.port() && dialed?.as_bytes().eq_ignore_ascii_case(domain.as_ref()))
         .then_some(target)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ReplyPorts(AtomicBool);
+
+impl ReplyPorts {
+    pub(crate) fn enable(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn bind<'a>(&self, name: Option<&'a str>) -> ReplyDomain<'a> {
+        ReplyDomain {
+            name,
+            hopping: self.0.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplyDomain<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) hopping: bool,
+}
+
+impl ReplyDomain<'_> {
+    pub(crate) fn peer(
+        self,
+        mut target: SocketAddr,
+        domain: impl AsRef<[u8]>,
+        port: u16,
+    ) -> Option<SocketAddr> {
+        // The hopping filter checks the wire port before normalizing its QUIC peer.
+        if self.hopping {
+            target.set_port(port);
+        }
+        dialed_domain_peer(self.name, target, domain, port)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

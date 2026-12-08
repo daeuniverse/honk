@@ -414,6 +414,7 @@ impl Socks5Handler {
             recv_buf: Default::default(),
             target_addr: target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
         })
     }
 }
@@ -436,6 +437,7 @@ struct Socks5UdpTransport {
     /// source may project to.
     target_addr: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: super::addr::ReplyPorts,
 }
 
 impl Socks5UdpTransport {
@@ -511,8 +513,7 @@ impl Socks5UdpTransport {
         let peer = match source {
             WireSource::Addr(peer) => SocketAddr::new(peer.ip().to_canonical(), peer.port()),
             WireSource::Domain(domain, port) => {
-                let Some(peer) = super::addr::dialed_domain_peer(
-                    self.target_domain.as_deref(),
+                let Some(peer) = self.reply_ports.bind(self.target_domain.as_deref()).peer(
                     self.target_addr,
                     domain,
                     port,
@@ -579,6 +580,10 @@ impl PacketTransport for Socks5UdpTransport {
 }
 
 impl MultiTargetTransport for Socks5UdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
         Some(self)
     }

@@ -148,16 +148,12 @@ impl AddrFraming {
         frame.put_slice(data);
     }
 
-    /// Real peer of a validated frame whose bytes up to the payload are
-    /// `header`. Numeric peers are returned (IPv4-mapped IPv6 as IPv4); a
-    /// domain is accepted only when it is the captured `target_domain` and
-    /// port, then projected to `target`. Anything else is `None`: the caller
-    /// drops the frame without resolving the name.
+    /// Numeric peers keep their wire port; domain projection never resolves a name locally.
     pub(crate) fn source(
         self,
         header: &[u8],
         target: SocketAddr,
-        target_domain: Option<&str>,
+        domain: addr::ReplyDomain<'_>,
     ) -> Option<SocketAddr> {
         let port_at = header.len() - 4;
         let port = u16::from_be_bytes([header[port_at], header[port_at + 1]]);
@@ -172,7 +168,7 @@ impl AddrFraming {
                 port,
             ))
         } else {
-            crate::proxy::addr::dialed_domain_peer(target_domain, target, &header[2..port_at], port)
+            domain.peer(target, &header[2..port_at], port)
         }
     }
 
@@ -185,12 +181,12 @@ impl AddrFraming {
         buffered: &mut BytesMut,
         output: &mut [u8],
         target: SocketAddr,
-        target_domain: Option<&str>,
+        domain: addr::ReplyDomain<'_>,
     ) -> io::Result<Option<AddrFrame>> {
         let Some(frame) = self.frame_bounds(buffered)? else {
             return Ok(None);
         };
-        let packet = match self.source(&buffered[..frame.payload_start], target, target_domain) {
+        let packet = match self.source(&buffered[..frame.payload_start], target, domain) {
             Some(source) => Some((copy_frame(buffered, frame, output)?, source)),
             None => {
                 buffered.advance(frame.frame_end);
@@ -211,7 +207,7 @@ impl AddrFraming {
         slots: &mut [super::DatagramSlot],
         filled: &mut usize,
         target: SocketAddr,
-        domain: Option<&str>,
+        domain: addr::ReplyDomain<'_>,
         mut on_consumed: impl FnMut(usize) -> io::Result<()>,
     ) -> io::Result<bool> {
         while let Some(slot) = slots.get_mut(*filled) {

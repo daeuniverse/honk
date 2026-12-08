@@ -608,7 +608,7 @@ impl MuxUdpReader {
         &mut self,
         output: &mut [u8],
         target: std::net::SocketAddr,
-        domain: Option<&str>,
+        domain: crate::proxy::addr::ReplyDomain<'_>,
     ) -> io::Result<(usize, std::net::SocketAddr)> {
         if let Some(error) = self.deferred.take() {
             return Err(error);
@@ -632,7 +632,7 @@ impl MuxUdpReader {
         &mut self,
         slots: &mut [DatagramSlot],
         target: std::net::SocketAddr,
-        domain: Option<&str>,
+        domain: crate::proxy::addr::ReplyDomain<'_>,
         filled: &mut usize,
     ) -> io::Result<()> {
         loop {
@@ -683,6 +683,7 @@ pub(crate) struct VlessMuxUdpTransport {
     backlog: AtomicBool,
     target: std::net::SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: crate::proxy::addr::ReplyPorts,
     _permit: SessionPermit<VlessMuxSession>,
 }
 
@@ -775,7 +776,7 @@ impl PacketTransport for VlessMuxUdpTransport {
         RecvUdpFuture::new(async move {
             let (first, rest) = slots.split()?;
             let mut reader = self.reader.lock().await;
-            let domain = self.target_domain.as_deref();
+            let domain = self.reply_ports.bind(self.target_domain.as_deref());
             let result = reader
                 .first(first, self.target, domain)
                 .await
@@ -797,6 +798,10 @@ impl PacketTransport for VlessMuxUdpTransport {
 }
 
 impl MultiTargetTransport for VlessMuxUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }
@@ -863,6 +868,7 @@ impl MuxSession for VlessMuxSession {
             backlog: AtomicBool::new(false),
             target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
             _permit: opened.permit,
         }))
     }

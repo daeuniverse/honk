@@ -771,6 +771,16 @@ async fn routed_hy2_domain_tcp_udp_hopping_salamander() {
 }
 
 #[tokio::test]
+async fn numeric_and_pinned_hopping_validate_the_wire_source_port() {
+    let server = start_server(TEST_PASSWORD).await;
+    crate::test_support::chain_quic::numeric_hopping_ports(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn routed_salamander_rejects_short_initial() {
     let mut q = test_node(443, TEST_PASSWORD);
     q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());

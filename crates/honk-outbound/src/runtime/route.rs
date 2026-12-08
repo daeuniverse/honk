@@ -50,6 +50,19 @@ impl Default for QuicPrefixes {
 }
 
 impl QuicPrefixes {
+    pub(super) fn with_owner(owner: Arc<super::TaskOwner>) -> Self {
+        Self {
+            owner: owner.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reap(&self) {
+        if let Some(owner) = std::sync::LazyLock::get(&self.owner) {
+            owner.reap();
+        }
+    }
+
     pub(super) fn retire(&self) {
         let _gate = self.slots.write();
         self.retired
@@ -215,5 +228,111 @@ impl RouteRuntimes {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.routes.read().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::{ProxyRegistry, TcpOutbound};
+    use crate::runtime::OutboundRuntimeRegistry;
+    use crate::transport_quality::PressureReason;
+    use honk_config::node::Node;
+    use std::time::{Duration, Instant};
+
+    fn chain() -> (OutboundRuntimeRegistry, Node, tokio::net::TcpSocket) {
+        // Reserve the entry without listening: the real dial builds the prefix but cannot leave loopback.
+        let entry = tokio::net::TcpSocket::new_v4().unwrap();
+        entry.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let front =
+            Node::from_share_link(&format!("socks5://{}#front", entry.local_addr().unwrap()))
+                .unwrap();
+        let exit = Node::from_share_link("hy2://test@later.invalid:443#exit").unwrap();
+        let chain = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+        (
+            OutboundRuntimeRegistry::build(&[chain.clone(), front, exit]).unwrap(),
+            chain,
+            entry,
+        )
+    }
+
+    async fn prefix(chain: Arc<NodeRuntime>) -> Arc<NodeRuntime> {
+        let registry = ProxyRegistry::default_resolver().unwrap();
+        registry
+            .find(chain.node.protocol())
+            .unwrap()
+            .dial_runtime(
+                chain.clone(),
+                "192.0.2.1:80".parse().unwrap(),
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+        chain
+            .chain_path()
+            .unwrap()
+            .quic_hop(1, |_| panic!("dial did not populate the prefix"))
+            .unwrap()
+    }
+
+    async fn fail_child(prefix: &NodeRuntime) {
+        let task = prefix
+            .task_scope()
+            .spawn(async { panic!("prefix child failed") })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prefix_pressure_is_not_bare_node_pressure() {
+        let (generation, via, _entry) = chain();
+        let chain = generation.get(&via.id).unwrap();
+        let bare = chain.chain_hops()[1].transport_quality();
+        bare.enable();
+        let prefix = prefix(chain).await;
+        let quality = prefix.transport_quality();
+        quality.enable();
+        prefix.quic().unwrap().transport_quality.report(
+            false,
+            PressureReason::Loss,
+            Instant::now(),
+        );
+        assert_eq!(quality.snapshot()[0].unwrap().reason, PressureReason::Loss);
+        assert!(bare.snapshot().iter().all(Option::is_none));
+        generation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_prefix_failure_reaches_guard_close() {
+        let (generation, via, _entry) = chain();
+        let mut guard = generation.try_ephemeral_guarded(&via).unwrap();
+        let slot = prefix(guard.runtime()).await;
+        fail_child(&slot).await;
+        assert!(matches!(
+            guard.close().await,
+            Err(crate::runtime::RuntimeCleanupError)
+        ));
+        assert!(!generation.tasks_failed());
+        generation.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn idle_reap_collects_prefix_failure_without_creating_an_owner() {
+        let (generation, via, _entry) = chain();
+        generation.reap_idle_resources();
+        assert!(std::sync::LazyLock::get(&generation.routes.prefixes.owner).is_none());
+        let slot = prefix(generation.get(&via.id).unwrap()).await;
+        fail_child(&slot).await;
+        assert!(!generation.tasks_failed());
+        generation.reap_idle_resources();
+        assert!(generation.tasks_failed());
+        generation.shutdown().await;
     }
 }

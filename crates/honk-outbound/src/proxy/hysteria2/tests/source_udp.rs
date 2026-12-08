@@ -18,6 +18,66 @@ async fn accept_udp_wire_peer(server: &Endpoint) -> crate::quic::QuicConnection 
 }
 
 #[tokio::test]
+async fn hopping_quic_through_hy2_accepts_the_echoed_domain_and_wire_port() {
+    use crate::proxy::{DialRef, ProxyRegistry, addr::SocksAddr};
+    use tokio::net::UdpSocket;
+
+    let inner = start_server(TEST_PASSWORD).await;
+    let (outer, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let mut front = test_node(addr.port(), TEST_PASSWORD);
+    front.name = "front".into();
+    front.id = front.derive_id();
+    let base = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let hop = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = hop.local_addr().unwrap().port();
+    let mut exit = test_node(base.local_addr().unwrap().port(), TEST_PASSWORD);
+    exit.host = "inner.invalid".into();
+    exit.address = format!("inner.invalid:{}", exit.port);
+    exit.hysteria2_mut().unwrap().port_hopping = Some(port.to_string());
+    exit.id = exit.derive_id();
+    let chain = Node::chain_from_nodes("via", &[&front, &exit]).unwrap();
+    let id = chain.id;
+    let generation =
+        Arc::new(crate::runtime::OutboundRuntimeRegistry::build(&[chain, front, exit]).unwrap());
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let forward = async {
+        let conn = accept_udp_wire_peer(&outer).await;
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(inner).await.unwrap();
+        let mut session = None;
+        let mut packet_id = 0u16;
+        let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
+        let mut tx = vec![0; MAX_UDP_SIZE];
+        let mut rx = vec![0; MAX_UDP_SIZE];
+        let echo_name = format!("INNER.invalid:{port}");
+        loop {
+            tokio::select! {
+                data = conn.read_datagram() => {
+                    let msg = decode_udp_message(data.unwrap()).unwrap();
+                    assert!(matches!(&msg.addr, SocksAddr::Domain(name, p) if name == "inner.invalid" && *p == port));
+                    session = Some(msg.session_id);
+                    if let Some(packet) = defrag.feed(msg.packet_id, msg.frag_id, msg.frag_total, Some(inner), msg.data, &mut tx) {
+                        socket.send(&tx[..packet.unwrap().0]).await.unwrap();
+                    }
+                }
+                n = socket.recv(&mut rx), if session.is_some() => {
+                    packet_id = packet_id.wrapping_add(1);
+                    let mut frames = fragment_udp_message(session.unwrap(), packet_id, &echo_name, &rx[..n.unwrap()], conn.max_datagram_size().unwrap()).unwrap();
+                    for frame in frames.as_mut_slice() {
+                        conn.send_datagram(std::mem::take(frame)).await.unwrap();
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = forward => unreachable!(),
+        () = crate::test_support::chain_quic::exchange(&registry, &generation, DialRef::Node(id), b"nested hy2") => {}
+    }
+    generation.shutdown().await;
+}
+
+#[tokio::test]
 async fn application_batch_prefix_under_quic_pressure() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (server, address) = testutil::server_endpoint(&[b"h3"], true).unwrap();

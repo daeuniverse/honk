@@ -480,14 +480,15 @@ impl NodeRuntime {
     }
 
     fn quic_over(&self, prefix: crate::proxy::PacketPrefix, owner: Arc<TaskOwner>) -> Arc<Self> {
-        let mut quic = QuicRuntime::new(!self.ephemeral, self.transport_quality());
+        let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
+        let mut quic = QuicRuntime::new(!self.ephemeral, Arc::clone(&transport_quality));
         quic.prefix = Some(Arc::new(prefix));
         Arc::new(Self {
             node: self.node.clone(),
             udp_capable: self.udp_capable,
             runtime: ProtocolRuntime::Quic(quic),
             xhttp: None,
-            transport_quality: self.transport_quality(),
+            transport_quality,
             ephemeral: self.ephemeral,
             task_owner: Some(owner),
             warm_retention: Default::default(),
@@ -882,7 +883,7 @@ impl OutboundRuntimeRegistry {
             let path = RouteRuntime::build(
                 admitted.node.resolved_chain_hops().unwrap(),
                 &nodes,
-                Default::default(),
+                Arc::new(route::QuicPrefixes::with_owner(Arc::clone(&owner))),
                 true,
             )
             .ok_or(RuntimeRegistryError::ChainBinding)?;
@@ -1248,6 +1249,7 @@ impl OutboundRuntimeRegistry {
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.reap();
         }
+        self.routes.prefixes.reap();
         {
             for runtime in self.nodes.values() {
                 if let Some(owner) = &runtime.task_owner {

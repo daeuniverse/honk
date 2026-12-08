@@ -116,7 +116,7 @@ impl AddrDecoder {
         stream: &mut (impl tokio::io::AsyncRead + Unpin),
         output: &mut [u8],
         target: SocketAddr,
-        domain: Option<&str>,
+        domain: crate::proxy::addr::ReplyDomain<'_>,
     ) -> io::Result<(usize, SocketAddr)> {
         loop {
             if let Some(frame) = self.next_packet(output, target, domain)? {
@@ -145,7 +145,7 @@ impl AddrDecoder {
         &mut self,
         output: &mut [u8],
         target: SocketAddr,
-        target_domain: Option<&str>,
+        target_domain: crate::proxy::addr::ReplyDomain<'_>,
     ) -> io::Result<Option<AddrFrame>> {
         self.framing
             .take_frame(&mut self.buffered, output, target, target_domain)
@@ -190,7 +190,7 @@ mod tests {
         let peer = "192.0.2.7:53".parse().unwrap();
         assert_eq!(
             addressed
-                .read_packet(&mut reader, &mut out, peer, None)
+                .read_packet(&mut reader, &mut out, peer, Default::default())
                 .await
                 .unwrap(),
             (3, peer)
@@ -221,7 +221,7 @@ mod tests {
             let mut reader = input;
             assert_eq!(
                 AddrDecoder::new(AddrFraming::UOT_V1)
-                    .read_packet(&mut reader, &mut [0; 8], peer, None)
+                    .read_packet(&mut reader, &mut [0; 8], peer, Default::default())
                     .await
                     .unwrap_err()
                     .kind(),

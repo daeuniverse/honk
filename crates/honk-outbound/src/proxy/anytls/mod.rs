@@ -1317,6 +1317,7 @@ impl super::MuxSession for AnyTlsSession {
                 setup: tokio::sync::Mutex::new(Some(setup)),
                 target,
                 target_domain: target_domain.map(str::to_string),
+                reply_ports: Default::default(),
                 _permit: permit,
             }))
         }

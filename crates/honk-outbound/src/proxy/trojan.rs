@@ -631,6 +631,7 @@ pub(super) struct TrojanUdpTransport {
     /// Encoded `relay_addr`/`domain`: the destination of `send_packet`.
     addr_header: Vec<u8>,
     domain: Option<Box<str>>,
+    reply_ports: addr::ReplyPorts,
     relay_addr: SocketAddr,
     exit: Option<super::chain::UdpExit>,
     tls_handoff: Option<bool>,
@@ -667,6 +668,7 @@ impl TrojanUdpTransport {
             poison: super::FramePoison::default(),
             addr_header,
             domain: domain.map(Box::from),
+            reply_ports: Default::default(),
             relay_addr: target,
             exit,
             tls_handoff,
@@ -761,7 +763,7 @@ impl PacketTransport for TrojanUdpTransport {
                     cx,
                     &mut slots,
                     self.relay_addr,
-                    self.domain.as_deref(),
+                    self.reply_ports.bind(self.domain.as_deref()),
                     |error| match self.exit {
                         Some(exit) => super::error::HopIoFailure::io(
                             exit.index,
@@ -784,6 +786,10 @@ impl PacketTransport for TrojanUdpTransport {
 }
 
 impl MultiTargetTransport for TrojanUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }

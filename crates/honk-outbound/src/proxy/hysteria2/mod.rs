@@ -739,6 +739,7 @@ impl Hysteria2Handler {
             backlog: AtomicBool::new(false),
             addr,
             target_domain_len: target_domain.map(str::len),
+            reply_ports: Default::default(),
             target,
             request_observer: observe_request
                 .then(crate::runtime::flow_observation::target_observer)

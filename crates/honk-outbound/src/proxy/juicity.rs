@@ -281,6 +281,7 @@ impl JuicityHandler {
                         _guard: guard,
                         target,
                         target_domain: target_domain.map(Box::from),
+                        reply_ports: Default::default(),
                     }));
                 }
                 Err(error) => {
@@ -393,6 +394,7 @@ struct JuicityUdpTransport {
     /// there, and a domain reply from it projects back to `target`.
     target: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: super::addr::ReplyPorts,
 }
 
 impl std::fmt::Debug for JuicityUdpTransport {
@@ -437,7 +439,7 @@ impl PacketTransport for JuicityUdpTransport {
                     cx,
                     &mut slots,
                     self.target,
-                    self.target_domain.as_deref(),
+                    self.reply_ports.bind(self.target_domain.as_deref()),
                     |error| error,
                 )
             })
@@ -452,6 +454,10 @@ impl PacketTransport for JuicityUdpTransport {
 }
 
 impl MultiTargetTransport for JuicityUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some(self.state._conn.remote_address())
     }

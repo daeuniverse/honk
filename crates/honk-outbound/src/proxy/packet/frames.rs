@@ -28,7 +28,7 @@ impl<R: AsyncRead + Unpin> SocksFrames<R> {
         cx: &mut Context<'_>,
         slots: &mut PacketSlots<'_>,
         target: SocketAddr,
-        name: Option<&str>,
+        name: addr::ReplyDomain<'_>,
         framing_error: impl Fn(io::Error) -> io::Error,
     ) -> Poll<io::Result<ReceivedBatch>> {
         if slots.len() == 0 {

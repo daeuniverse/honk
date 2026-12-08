@@ -308,13 +308,18 @@ async fn source_reply_fallback_uses_first_sender_not_preparation_or_latest() {
     assert_eq!(&output[..5], b"fixed");
     let mut domain_response = base_metadata(request.id, STATUS_KEEP, OPTION_DATA);
     domain_response.extend_from_slice(&[NETWORK_UDP]);
-    encode_address(&mut domain_response, udp_target(), Some("first.example")).unwrap();
+    encode_address(
+        &mut domain_response,
+        committed_target,
+        Some("first.example"),
+    )
+    .unwrap();
     wire.write_all(&metadata_frame(domain_response, Some(b"domain")).unwrap())
         .await
         .unwrap();
     assert_eq!(
         udp.recv_packet(&mut output).await.unwrap(),
-        (6, "1.1.1.1:53".parse().unwrap())
+        (6, committed_target)
     );
     assert_eq!(&output[..6], b"domain");
     wire.write_all(&response_frame(request.id, STATUS_END, 0, None, None))
@@ -328,6 +333,69 @@ async fn source_reply_fallback_uses_first_sender_not_preparation_or_latest() {
         udp.send_packet_confirmed(b"late").await.unwrap_err().kind(),
         io::ErrorKind::BrokenPipe
     );
+    session.close();
+}
+
+#[tokio::test]
+async fn fixed_domain_wrong_port_drops_only_the_datagram() {
+    let (client, mut wire) = tokio::io::duplex(4096);
+    let session = connect(Box::new(client), MAX_STREAMS_PER_SESSION);
+    let target = "127.0.0.1:5353".parse::<SocketAddr>().unwrap();
+    let udp = open_udp(
+        session.clone(),
+        session.try_reserve().unwrap(),
+        target,
+        Some("fixed.example"),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("UDP child must open"));
+    udp.send_packet_confirmed(b"query").await.unwrap();
+    let id = read_wire_frame(&mut wire).await.id;
+    let answer = |status, port, payload: &[u8]| {
+        let mut meta = base_metadata(id, status, OPTION_DATA);
+        meta.extend_from_slice(&[NETWORK_UDP]);
+        encode_address(
+            &mut meta,
+            SocketAddr::new(target.ip(), port),
+            Some("FIXED.example"),
+        )
+        .unwrap();
+        metadata_frame(meta, Some(payload)).unwrap()
+    };
+    wire.write_all(&answer(STATUS_KEEP, 53, b"wrong"))
+        .await
+        .unwrap();
+    wire.write_all(&answer(STATUS_KEEP, 5353, b"valid"))
+        .await
+        .unwrap();
+    let mut buf = [0; 16];
+    let wait = Duration::from_secs(2);
+    let received = tokio::time::timeout(wait, udp.recv_packet(&mut buf))
+        .await
+        .expect("valid reply was not delivered");
+    let (n, peer) = match received {
+        Ok(packet) => packet,
+        Err(error) => {
+            let end = tokio::time::timeout(wait, read_wire_frame(&mut wire))
+                .await
+                .expect("child read failed without a wire disposition");
+            assert_eq!((end.id, end.status), (id, STATUS_END));
+            panic!(
+                "valid reply lost: {:?}; received END for child {id}: {error}",
+                error.kind()
+            );
+        }
+    };
+    assert_eq!((peer, &buf[..n]), (target, b"valid".as_slice()));
+
+    wire.write_all(&answer(STATUS_END, 53, b"wrong"))
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(wait, udp.recv_packet(&mut buf))
+        .await
+        .expect("discarding the payload must not swallow END")
+        .unwrap_err();
+    assert_eq!(ended.kind(), io::ErrorKind::ConnectionAborted);
     session.close();
 }
 
@@ -345,18 +413,36 @@ fn keep_domain_preserves_wire_port_and_validates_identity() {
         parse_keep_peer(
             &metadata,
             "1.2.3.4:53".parse().unwrap(),
-            Some("dns.example")
+            crate::proxy::addr::ReplyDomain {
+                name: Some("dns.example"),
+                hopping: true
+            },
         )
         .unwrap(),
-        "1.2.3.4:5353".parse().unwrap()
+        Some("1.2.3.4:5353".parse().unwrap())
     );
     assert!(
         parse_keep_peer(
             &metadata,
             "1.2.3.4:53".parse().unwrap(),
-            Some("other.example")
+            crate::proxy::addr::ReplyDomain {
+                name: Some("other.example"),
+                hopping: true
+            },
         )
         .is_err()
+    );
+    assert!(
+        parse_keep_peer(
+            &metadata,
+            "1.2.3.4:53".parse().unwrap(),
+            crate::proxy::addr::ReplyDomain {
+                name: Some("dns.example"),
+                hopping: false
+            }
+        )
+        .unwrap()
+        .is_none()
     );
 }
 

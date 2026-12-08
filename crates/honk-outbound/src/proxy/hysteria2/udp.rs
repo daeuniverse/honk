@@ -14,6 +14,7 @@ pub struct Hy2UdpTransport {
     pub(super) backlog: AtomicBool,
     pub(super) addr: String,
     pub(super) target_domain_len: Option<usize>,
+    pub(super) reply_ports: crate::proxy::addr::ReplyPorts,
     pub(super) target: SocketAddr,
     pub(super) request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
 }
@@ -36,6 +37,10 @@ impl Drop for Hy2UdpTransport {
 }
 
 impl crate::proxy::MultiTargetTransport for Hy2UdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
         Some(self)
     }
@@ -103,7 +108,10 @@ impl PacketTransport for Hy2UdpTransport {
             &self.rx,
             &self.backlog,
             slots,
-            move |addr, _| addr.reply_peer(self.target_domain(), self.target).map(Some),
+            move |addr, _| {
+                addr.reply_peer(self.target_domain(), self.target, &self.reply_ports)
+                    .map(Some)
+            },
             "hysteria2 packet exceeds buffer",
             move || {
                 self.state

@@ -87,6 +87,7 @@ fn legacy_transport(socket: tokio::net::UdpSocket, target: SocketAddr) -> SsUdpT
         socks: addr::encode_address(target, None).unwrap(),
         target,
         target_domain: None,
+        reply_ports: Default::default(),
     }
 }
 

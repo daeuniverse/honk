@@ -562,6 +562,7 @@ impl ShadowsocksHandler {
             socks,
             target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
             server_addr,
         })
     }
@@ -581,6 +582,7 @@ struct SsUdpTransport {
     socks: Vec<u8>,
     target: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: addr::ReplyPorts,
     server_addr: SocketAddr,
 }
 
@@ -648,9 +650,10 @@ impl SsUdpTransport {
                 SocketAddr::new(v6.ip().to_canonical(), v6.port())
             }
             addr::WireAddr::Ip(peer) => peer,
-            addr::WireAddr::Domain(name, port) => {
-                addr::dialed_domain_peer(self.target_domain.as_deref(), self.target, name, port)?
-            }
+            addr::WireAddr::Domain(name, port) => self
+                .reply_ports
+                .bind(self.target_domain.as_deref())
+                .peer(self.target, name, port)?,
         };
         let end = n - aead2022::TAG_LEN;
         Some((end - datagram.payload.len()..end, peer))
@@ -703,6 +706,10 @@ impl PacketTransport for SsUdpTransport {
 }
 
 impl MultiTargetTransport for SsUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn atomic_datagrams(&self) -> Option<&dyn super::AtomicDatagrams> {
         Some(self)
     }

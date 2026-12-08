@@ -403,6 +403,7 @@ pub struct VlessXudpTransport {
     ended: Arc<AtomicBool>,
     target: SocketAddr,
     target_domain: Option<Arc<str>>,
+    reply_ports: AtomicBool,
     destination: Arc<Mutex<Option<UdpDestination>>>,
     global_id: [u8; 8],
     _permit: SessionPermit<VlessCoolSession>,
@@ -470,6 +471,7 @@ impl VlessXudpTransport {
                     *self.destination.lock() = Some(UdpDestination {
                         peer: target,
                         target_domain: target_domain.map(Arc::<str>::from),
+                        hopping: self.reply_ports.load(Ordering::Relaxed),
                     });
                 }
             })
@@ -533,6 +535,10 @@ impl Drop for VlessXudpTransport {
 }
 
 impl crate::proxy::MultiTargetTransport for VlessXudpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.store(true, Ordering::Relaxed);
+    }
+
     fn rejects_empty_first_datagram(&self) -> bool {
         true
     }
@@ -665,6 +671,7 @@ async fn open_udp_with_id(
         ended,
         target,
         target_domain,
+        reply_ports: AtomicBool::new(false),
         destination,
         global_id,
         _permit: permit,

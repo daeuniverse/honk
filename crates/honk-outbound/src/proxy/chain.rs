@@ -105,12 +105,14 @@ impl PacketPrefix {
             .or_else(|| crate::runtime::pinned_server_address(host));
         match ip.map(|ip| ip.to_canonical()) {
             Some(ip) if ip.is_unspecified() => {
-                anyhow::bail!("routed QUIC server address is unspecified")
+                Err(anyhow::Error::new(crate::fault::LocalRefusal::Capability)
+                    .context("routed QUIC server address is unspecified"))
             }
             Some(ip) => Ok((SocketAddr::new(ip, port), None)),
-            None if outer == NodeProtocol::WireGuard => anyhow::bail!(
-                "WireGuard requires a numeric or explicitly pinned QUIC server address"
-            ),
+            None if outer == NodeProtocol::WireGuard => Err(anyhow::Error::new(
+                crate::fault::LocalRefusal::Capability,
+            )
+            .context("WireGuard requires a numeric or explicitly pinned QUIC server address")),
             // Only a protocol frame carries this destination. The tuple is a connection-local quiche path label, not a DNS result.
             None => Ok((SocketAddr::from(([0; 4], port)), Some(host))),
         }
@@ -177,8 +179,13 @@ impl PacketPrefix {
             let packet = hop_scope(last, without_target_milestones(packet))
                 .await
                 .map_err(|e| (index, IntermediateTargetFailure::dial(index + 1, e)))?;
-            if self.hopping && packet.multi_target().is_none() {
-                return Err((index, TunnelUnsupported("multi-target UDP").into()));
+            if self.hopping {
+                let mt = packet
+                    .multi_target()
+                    .ok_or_else(|| (index, TunnelUnsupported("multi-target UDP").into()))?;
+                if domain.is_some() {
+                    mt.enable_dialed_domain_reply_ports();
+                }
             }
             Ok(packet)
         };

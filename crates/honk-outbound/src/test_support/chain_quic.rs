@@ -69,6 +69,7 @@ struct Witness {
     largest: AtomicUsize,
     ports: parking_lot::Mutex<Vec<u16>>,
     wrong_port: AtomicBool,
+    wrong_name: AtomicBool,
     wrong_reply: Notify,
     closed: Notify,
 }
@@ -78,6 +79,7 @@ async fn relay(
     name: &str,
     server: SocketAddr,
     domain: Option<&'static str>,
+    echo_domain: bool,
 ) -> (Node, Arc<Witness>) {
     let listener = TcpListener::bind(LOCAL).await.unwrap();
     let node = socks5(name, "127.0.0.1", listener.local_addr().unwrap().port());
@@ -103,7 +105,17 @@ async fn relay(
                 evidence.opens.fetch_add(1, SeqCst);
                 let mut wire = vec![0; 65536];
                 let mut back = vec![0; 65536];
-                back[..8].copy_from_slice(&[0, 0, 0, 1, 127, 0, 0, 1]);
+                let reply_name = domain.filter(|_| echo_domain);
+                let port_at = if let Some(name) = reply_name {
+                    back[..5].copy_from_slice(&[0, 0, 0, 3, name.len() as u8]);
+                    back[5..5 + name.len()].copy_from_slice(name.as_bytes());
+                    5 + name.len()
+                } else {
+                    back[..8].copy_from_slice(&[0, 0, 0, 1, 127, 0, 0, 1]);
+                    8
+                };
+                let header_len = port_at + 2;
+                let mut last_port = 0;
                 let mut source = None;
                 let mut byte = [0];
                 loop {
@@ -129,18 +141,23 @@ async fn relay(
                                 if !ports.contains(&port) { ports.push(port); }
                             }
                             if evidence.active.load(SeqCst) {
-                                back[8..10].copy_from_slice(&port.to_be_bytes());
+                                last_port = port;
                                 source = Some(from);
                                 outside.send(payload).await.unwrap();
                             }
                         }
-                        r = outside.recv(&mut back[10..]), if source.is_some() => {
+                        r = outside.recv(&mut back[header_len..]), if source.is_some() => {
                             let n = r.unwrap();
                             if evidence.active.load(SeqCst) {
                                 let wrong = evidence.wrong_port.load(SeqCst);
-                                if wrong { back[8..10].fill(0); }
-                                inside.send_to(&back[..10+n], source.unwrap()).await.unwrap();
-                                if wrong { evidence.wrong_reply.notify_one(); }
+                                let port: u16 = if wrong { 0 } else { last_port };
+                                back[port_at..header_len].copy_from_slice(&port.to_be_bytes());
+                                let wrong_name = evidence.wrong_name.load(SeqCst);
+                                if let Some(name) = reply_name {
+                                    back[5] = if wrong_name { b'x' } else { name.as_bytes()[0] };
+                                }
+                                inside.send_to(&back[..header_len+n], source.unwrap()).await.unwrap();
+                                if wrong || wrong_name { evidence.wrong_reply.notify_one(); }
                             }
                         }
                     }
@@ -152,7 +169,7 @@ async fn relay(
     (node, counts)
 }
 
-async fn exchange(
+pub(crate) async fn exchange(
     registry: &ProxyRegistry,
     generation: &Arc<OutboundRuntimeRegistry>,
     path: DialRef<'_>,
@@ -218,7 +235,7 @@ fn route(leaf: uuid::Uuid, a: &Node, q: &Node) -> honk_config::route::Route {
 }
 
 pub(crate) async fn active_entry(server: SocketAddr) -> Node {
-    let (node, seen) = relay("front-socks", server, None).await;
+    let (node, seen) = relay("front-socks", server, None, false).await;
     seen.active.store(true, SeqCst);
     node
 }
@@ -254,8 +271,8 @@ pub(crate) async fn prefixes(mut q: Node, server: SocketAddr, hopping: bool) {
     }
     q.id = q.derive_id();
     let domain = (q.host() == PRIVATE_HOST).then_some(PRIVATE_HOST);
-    let (a, wa) = relay("a", server, domain).await;
-    let (b, wb) = relay("b", server, domain).await;
+    let (a, wa) = relay("a", server, domain, false).await;
+    let (b, wb) = relay("b", server, domain, true).await;
     let via = Node::chain_from_nodes("configured", &[&a, &q]).unwrap();
     let generation = Arc::new(
         OutboundRuntimeRegistry::build(&[via.clone(), a.clone(), b.clone(), q.clone()]).unwrap(),
@@ -310,20 +327,9 @@ pub(crate) async fn prefixes(mut q: Node, server: SocketAddr, hopping: bool) {
             .dial_udp_route(generation.clone(), &route(b.id, &b, &q), peer, None, WAIT)
             .await
             .unwrap();
-        wb.wrong_port.store(true, SeqCst);
-        packet
-            .send_packet_confirmed(b"wrong reply port")
-            .await
-            .unwrap();
-        tokio::time::timeout(WAIT, wb.wrong_reply.notified())
-            .await
-            .expect("SOCKS returned a real QUIC packet with the wrong source port");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(150), packet.recv_packet(&mut [0; 64]))
-                .await
-                .is_err()
-        );
-        wb.wrong_port.store(false, SeqCst);
+        for flag in [&wb.wrong_port, &wb.wrong_name] {
+            check_rejected_reply(packet.as_ref(), &wb, flag).await;
+        }
     }
     let mut held = registry
         .dial_ref(
@@ -367,8 +373,73 @@ pub(crate) async fn prefixes(mut q: Node, server: SocketAddr, hopping: bool) {
     }
 }
 
+async fn check_rejected_reply(
+    packet: &dyn crate::proxy::PacketTransport,
+    witness: &Witness,
+    flag: &AtomicBool,
+) {
+    flag.store(true, SeqCst);
+    packet.send_packet_confirmed(b"wrong source").await.unwrap();
+    tokio::time::timeout(WAIT, witness.wrong_reply.notified())
+        .await
+        .expect("relay returned an out-of-scope source");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), packet.recv_packet(&mut [0; 64]))
+            .await
+            .is_err(),
+        "out-of-scope reply delivered"
+    );
+    flag.store(false, SeqCst);
+    packet.send_packet_confirmed(b"in scope").await.unwrap();
+    let mut buf = [0; 64];
+    let (len, _) = tokio::time::timeout(WAIT, packet.recv_packet(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..len], b"in scope");
+}
+
+pub(crate) async fn numeric_hopping_ports(q: Node, server: SocketAddr) {
+    let base = UdpSocket::bind(LOCAL).await.unwrap();
+    let hop = UdpSocket::bind(LOCAL).await.unwrap();
+    let port = hop.local_addr().unwrap().port();
+    for host in ["127.0.0.1", "pinned-quic.invalid"] {
+        let (entry, witness) = relay("entry", server, None, false).await;
+        witness.active.store(true, SeqCst);
+        let mut q = q.clone();
+        q.host = host.into();
+        q.port = base.local_addr().unwrap().port();
+        q.address = format!("{host}:{}", q.port);
+        q.hysteria2_mut().unwrap().port_hopping = Some(port.to_string());
+        q.id = q.derive_id();
+        let via = Node::chain_from_nodes("via", &[&entry, &q]).unwrap();
+        let id = via.id;
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&[entry, q, via]).unwrap());
+        generation
+            .scope_pinned_dials("pinned-quic.invalid", server.ip(), async {
+                let packet = ProxyRegistry::default_resolver()
+                    .unwrap()
+                    .dial_udp_transport_runtime(
+                        generation.clone(),
+                        id,
+                        "192.0.2.1:80".parse().unwrap(),
+                        None,
+                        WAIT,
+                    )
+                    .await
+                    .unwrap();
+                check_rejected_reply(packet.as_ref(), &witness, &witness.wrong_port).await;
+            })
+            .await;
+        assert_eq!(witness.ports.lock().as_slice(), &[port]);
+        generation.shutdown().await;
+    }
+    silence(&base);
+    silence(&hop);
+}
+
 pub(crate) async fn overflow(mut q: Node, server: SocketAddr) {
-    let (a, w) = relay("entry", server, None).await;
+    let (a, w) = relay("entry", server, None, false).await;
     w.active.store(true, SeqCst);
     q.id = q.derive_id();
     let generation = Arc::new(OutboundRuntimeRegistry::build(&[a.clone(), q.clone()]).unwrap());
@@ -466,9 +537,28 @@ async fn wireguard_later_hop_is_rejected_before_entry_io() {
     );
 }
 
+fn assert_local_refusal(error: &anyhow::Error, expected: crate::fault::LocalRefusal) {
+    use crate::fault::{FaultOrigin, FaultPhase, HealthEffect};
+    let origin = FaultOrigin::from_error(error, FaultPhase::PreSetup);
+    assert_eq!(
+        origin,
+        FaultOrigin::LocalRefusal { kind: expected },
+        "{error:#}"
+    );
+    assert_eq!(
+        origin.to_score_outcome(),
+        crate::group::ScoreOutcome::Rejected
+    );
+    assert_eq!(origin.bare_health_effect(), HealthEffect::None);
+    assert_eq!(
+        crate::proxy::dial_failure_scope(error.as_ref()),
+        crate::proxy::DialFailureScope::LocalRejection
+    );
+}
+
 pub(crate) async fn mtu_floor(mut q: Node) {
     let tripwire = UdpSocket::bind(LOCAL).await.unwrap();
-    let (a, w) = relay("entry", tripwire.local_addr().unwrap(), None).await;
+    let (a, w) = relay("entry", tripwire.local_addr().unwrap(), None, false).await;
     q.port = tripwire.local_addr().unwrap().port();
     q.address = tripwire.local_addr().unwrap().to_string();
     q.hysteria2_mut().unwrap().quic.mtu = Some(1207);
@@ -489,6 +579,7 @@ pub(crate) async fn mtu_floor(mut q: Node) {
         format!("{error:#}").contains("1200-byte QUIC Initial"),
         "{error:#}"
     );
+    assert_local_refusal(&error, crate::proxy::PacketRejection::InvalidSize.into());
     generation.shutdown().await;
     assert_eq!(w.packets.load(SeqCst), 0);
     silence(&tripwire);
@@ -517,6 +608,7 @@ async fn unspecified_quic_peer_never_opens_the_entry() {
             format!("{error:#}").contains("server address is unspecified"),
             "{error:#}"
         );
+        assert_local_refusal(&error, crate::fault::LocalRefusal::Capability);
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(20), listener.accept())
@@ -559,6 +651,7 @@ async fn wireguard_outer_rejects_unresolved_quic_before_entry_io() {
             format!("{error:#}").contains("WireGuard requires a numeric or explicitly pinned"),
             "{error:#}"
         );
+        assert_local_refusal(&error, crate::fault::LocalRefusal::Capability);
     }
     generation.shutdown().await;
     silence(&entry);

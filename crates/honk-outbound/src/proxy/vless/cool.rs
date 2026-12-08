@@ -229,6 +229,7 @@ struct Datagram {
 struct UdpDestination {
     peer: SocketAddr,
     target_domain: Option<Arc<str>>,
+    hopping: bool,
 }
 
 enum ChildSink {
@@ -495,6 +496,7 @@ impl VlessCoolSession {
         enum Delivery {
             Tcp(mpsc::Sender<QueuedPayload>),
             Udp(mpsc::Sender<Datagram>, SocketAddr),
+            DiscardDatagram,
         }
         // A KEEP frame whose UDP metadata cannot be read, or that arrives
         // before its child committed a destination, is that child's failure:
@@ -520,11 +522,15 @@ impl VlessCoolSession {
                             parse_keep_peer(
                                 &frame.metadata,
                                 destination.peer,
-                                destination.target_domain.as_deref(),
+                                crate::proxy::addr::ReplyDomain {
+                                    name: destination.target_domain.as_deref(),
+                                    hopping: destination.hopping,
+                                },
                             )
                         });
                     match peer {
-                        Ok(peer) => Some(Delivery::Udp(tx.clone(), peer)),
+                        Ok(Some(peer)) => Some(Delivery::Udp(tx.clone(), peer)),
+                        Ok(None) => Some(Delivery::DiscardDatagram),
                         Err(error) => {
                             drop(children);
                             self.fail_child(
@@ -547,6 +553,8 @@ impl VlessCoolSession {
             return Ok(());
         };
         match delivery {
+            // Dropping a datagram must still honor an END on the same frame.
+            Delivery::DiscardDatagram => {}
             Delivery::Tcp(_) if payload.is_empty() => {}
             Delivery::Tcp(tx) => {
                 let deadline = Instant::now() + RECEIVE_BACKPRESSURE_WAIT;

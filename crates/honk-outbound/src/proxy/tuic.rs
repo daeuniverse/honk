@@ -562,6 +562,7 @@ impl TuicHandler {
                 rx: ReceiveMutex::new((rx, Defragmenter::new(u16::MAX as usize))),
                 backlog: AtomicBool::new(false),
                 target_addr,
+                reply_ports: Default::default(),
                 target,
                 request_observer: observe_request
                     .then(crate::runtime::flow_observation::target_observer)
@@ -690,6 +691,7 @@ pub struct TuicUdpTransport {
     rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
     backlog: AtomicBool,
     target_addr: TuicAddr,
+    reply_ports: super::addr::ReplyPorts,
     target: SocketAddr,
     request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
 }
@@ -719,6 +721,10 @@ impl Drop for TuicUdpTransport {
 }
 
 impl crate::proxy::MultiTargetTransport for TuicUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
     fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
         (!self.state.udp_over_stream).then_some(self)
     }
@@ -780,9 +786,9 @@ impl PacketTransport for TuicUdpTransport {
             &self.backlog,
             slots,
             move |addr, frag| match addr {
-                TuicAddr::Addr(addr) => {
-                    addr.reply_peer(self.target_domain(), self.target).map(Some)
-                }
+                TuicAddr::Addr(addr) => addr
+                    .reply_peer(self.target_domain(), self.target, &self.reply_ports)
+                    .map(Some),
                 TuicAddr::None => (frag != 0).then_some(None),
             },
             "TUIC packet exceeds buffer",

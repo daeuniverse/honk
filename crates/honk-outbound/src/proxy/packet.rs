@@ -465,6 +465,9 @@ impl dyn AtomicDatagrams + '_ {
 /// core source scope shares across a client's destinations. Replies must carry
 /// the real peer from [`PacketTransport::recv_packet`], never a captured target.
 pub trait MultiTargetTransport: PacketTransport {
+    /// Keep the echoed port of the dialed name for a hopping QUIC association's source filter.
+    fn enable_dialed_domain_reply_ports(&self);
+
     fn rejects_empty_first_datagram(&self) -> bool {
         false
     }

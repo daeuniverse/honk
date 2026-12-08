@@ -373,10 +373,9 @@ impl PacketTransportIo {
                 let wire_len = n;
                 let decoded = {
                     let mut codec = filter.map(Mutex::lock);
-                    if self.target_domain.is_some()
-                        && codec
-                            .as_ref()
-                            .is_some_and(|f| !f.accepts_source_port(from.port()))
+                    if codec
+                        .as_ref()
+                        .is_some_and(|f| !f.accepts_source_port(from.port()))
                     {
                         continue;
                     }

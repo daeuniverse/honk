@@ -3084,6 +3084,15 @@ async fn interrupt_captured_group(attach: bool) -> anyhow::Result<()> {
         } else {
             None
         };
+        let captured = cp.published.load();
+        cp.reload_group_manager(&captured.config, Arc::clone(&captured.config))
+            .await?;
+        let rebound = cp.published.load();
+        assert_eq!(captured.generation, rebound.generation);
+        assert!(!Arc::ptr_eq(
+            &captured.group_manager,
+            &rebound.group_manager
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
         let mut client = TcpStream::connect(destination).await?;
@@ -3110,6 +3119,17 @@ async fn interrupt_captured_group(attach: bool) -> anyhow::Result<()> {
                 .len(),
             1
         );
+        // Resume the old callback after its owner check, with a live TCP owner from the replacement.
+        interrupt_captured_owners(
+            &captured,
+            &cp.published.downgrade(),
+            &handle.connection_tracker,
+            "alpha",
+            honk_outbound::group::SelectionNetwork::Tcp,
+        );
+        client.write_all(b"safe").await?;
+        upstream.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"safe");
         config.groups.swap(0, 1);
         assert!(
             cp.apply_runtime_config(config, Default::default(), &DrainTracker::new())

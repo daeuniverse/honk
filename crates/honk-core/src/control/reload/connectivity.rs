@@ -214,25 +214,42 @@ pub(in crate::control) fn install_interrupt_callback(
         }) else {
             return;
         };
-        let configured;
-        let identity = if let Some(catalog) = current.catalog.as_deref() {
-            catalog.groups.get(name)
-        } else {
-            configured = current.group_manager.group(name).map(|g| g.id.to_string());
-            configured.as_ref()
-        };
-        let Some(identity) = identity else {
-            return;
-        };
-        let network = match network {
-            honk_outbound::group::SelectionNetwork::Tcp => "tcp",
-            honk_outbound::group::SelectionNetwork::Udp => "udp",
-        };
-        for selected in tracker.snapshot_group(identity, Some(network)) {
-            // The transport/removal owner, not this synchronous callback, owns completion.
-            drop(tracker.start_close(selected));
-        }
+        interrupt_captured_owners(&current, &published, &tracker, name, network);
     })));
+}
+
+pub(in crate::control) fn interrupt_captured_owners(
+    current: &PublishedGeneration,
+    published: &WeakPublishedGeneration,
+    tracker: &ConnectionTracker,
+    name: &str,
+    network: honk_outbound::group::SelectionNetwork,
+) {
+    let configured;
+    let identity = if let Some(catalog) = current.catalog.as_deref() {
+        catalog.groups.get(name)
+    } else {
+        configured = current.group_manager.group(name).map(|g| g.id.to_string());
+        configured.as_ref()
+    };
+    let Some(identity) = identity else { return };
+    let network = match network {
+        honk_outbound::group::SelectionNetwork::Tcp => "tcp",
+        honk_outbound::group::SelectionNetwork::Udp => "udp",
+    };
+    let targets = tracker.snapshot_group(identity, Some(network));
+    // A same-generation rebind can register new owners under the same group ID during the scan.
+    if targets.is_empty()
+        || !published.upgrade().is_some_and(|p| {
+            p.generation == current.generation
+                && Arc::ptr_eq(&p.group_manager, &current.group_manager)
+        })
+    {
+        return;
+    }
+    for selected in targets {
+        drop(tracker.start_close(selected));
+    }
 }
 
 /// Wake Selector warming and route-aware connectivity publication after a

@@ -29,8 +29,6 @@ pub(in crate::control) use warm::{
 #[cfg(test)]
 pub(in crate::control) use subscription::config_with_subscription_nodes;
 
-#[cfg(test)]
-pub(in crate::control) use connectivity::sync_health_check_nodes;
 pub(in crate::control) use connectivity::{
     OutboundHealthIndex, build_outbound_id_map, extend_route_health_dependencies,
     group_check_url_registrations, group_connectivity_snapshot, group_datapath_alive,
@@ -38,6 +36,8 @@ pub(in crate::control) use connectivity::{
     install_interrupt_callback, install_selector_warm_callback, open_group_connectivity,
     publish_group_connectivity, publish_group_probe_state,
 };
+#[cfg(test)]
+pub(in crate::control) use connectivity::{interrupt_captured_owners, sync_health_check_nodes};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::control) enum OutboundConstraint {

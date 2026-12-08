@@ -209,6 +209,10 @@ impl PacketTransport for WgUdpTransport {
 }
 
 impl MultiTargetTransport for WgUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        // WireGuard receives IP packets, never domain-addressed frames.
+    }
+
     fn atomic_datagrams(&self) -> Option<&dyn crate::proxy::AtomicDatagrams> {
         Some(self)
     }

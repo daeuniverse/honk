@@ -904,7 +904,7 @@ Each hop must name a node. A subscription refresh is rejected if it removes a re
 
 AnyTLS and WireGuard are entry-only. VMess and VLESS require a build with `rprx` at any position.
 
-honk resolves the entry server as usual. A later stream server name goes to the preceding proxy. A later QUIC server needs an IP literal or explicit address pin; honk never resolves it locally as a fallback. Later hops refuse hostname-based ECH discovery; static ECH, an IP-literal TLS name and REALITY do not require that lookup.
+honk resolves the entry server as usual. A later stream server name goes to the preceding proxy. For a later QUIC hop, an application proxy resolves the server name remotely, including on port changes. A WireGuard entry instead requires an IP literal or an explicit address pin. Neither path falls back to local DNS or a direct connection. Later hops refuse hostname-based ECH discovery; static ECH, an IP-literal TLS name and REALITY do not require that lookup.
 
 A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, and TOML store `protocol: chain` and the two to four hop names in entry-to-exit order under `hops`. The admitted snapshot exposes a [chain ID](#node-identity) derived from `chain` and the ordered, resolved physical node UUIDs. A chain display rename or a hop display rename with references updated keeps that ID. Changing a hop's physical UUID, for example by replacing its endpoint, credentials, or protocol under the same name, rekeys the chain. Reordering distinct hops or adding or removing a hop also changes the ID. Two chains with the same ordered physical UUIDs fail admission with `duplicate-node-id`. The ordinary node ID rules stay the same.
 

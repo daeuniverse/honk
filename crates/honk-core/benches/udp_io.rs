@@ -157,7 +157,9 @@ impl EchoTransport {
     }
 }
 
-impl MultiTargetTransport for EchoTransport {}
+impl MultiTargetTransport for EchoTransport {
+    fn enable_dialed_domain_reply_ports(&self) {}
+}
 
 impl PacketTransport for EchoTransport {
     fn relay_addr(&self) -> SocketAddr {

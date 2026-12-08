@@ -41,6 +41,7 @@ pub(crate) struct AnyTlsUotTransport {
     /// domain a reply source may project back to.
     pub(super) target: SocketAddr,
     pub(super) target_domain: Option<String>,
+    pub(super) reply_ports: crate::proxy::addr::ReplyPorts,
     /// Stream-slot capacity, held for the transport's life.
     pub(super) _permit: crate::session::SessionPermit<AnyTlsSession>,
 }
@@ -123,7 +124,7 @@ impl UotReceiveState {
                 &mut self.buffered,
                 buf,
                 owner.target,
-                owner.target_domain.as_deref(),
+                owner.reply_ports.bind(owner.target_domain.as_deref()),
             )? {
                 Self::release(&mut self.credit, frame.wire_len);
                 if let Some(packet) = frame.packet {
@@ -144,7 +145,7 @@ impl UotReceiveState {
                 slots,
                 &mut filled,
                 owner.target,
-                owner.target_domain.as_deref(),
+                owner.reply_ports.bind(owner.target_domain.as_deref()),
                 |bytes| {
                     Self::release(&mut self.credit, bytes);
                     Ok(())
@@ -348,7 +349,11 @@ impl PacketTransport for AnyTlsUotTransport {
     }
 }
 
-impl MultiTargetTransport for AnyTlsUotTransport {}
+impl MultiTargetTransport for AnyTlsUotTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+}
 
 #[cfg(test)]
 mod uot_transport_tests;

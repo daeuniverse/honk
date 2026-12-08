@@ -234,10 +234,12 @@ impl QuicClientConfig {
             )
         };
         let (mut conn, mtu) = if let Some(mtu) = packet_mtu {
-            ensure!(
-                mtu >= 1200,
-                "packet carrier cannot fit a 1200-byte QUIC Initial"
-            );
+            if mtu < 1200 {
+                return Err(
+                    anyhow::Error::new(crate::proxy::PacketRejection::InvalidSize)
+                        .context("packet carrier cannot fit a 1200-byte QUIC Initial"),
+                );
+            }
             // quiche snapshots transport parameters at connect; never change a live path.
             let mut wire = self.wire.write();
             wire.discover_pmtu(false);
