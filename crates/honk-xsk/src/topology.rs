@@ -14,11 +14,16 @@ use honk_netstack::{MemoryBudget, MemoryReservation};
 
 use crate::rtnl::{
     TailPolicy, attributes, join_group, messages, netns_cookie, open_route_socket, raw_attributes,
-    recv_kernel_nonblocking, send_kernel_nonblocking, wait_netlink,
+    recv_kernel_nonblocking as receive_netlink, send_kernel_nonblocking, wait_netlink,
 };
 
 mod auxiliary;
+mod capture;
+mod tun;
+
 pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostFraming, HostLinkChange};
+pub use capture::*;
+pub use tun::*;
 
 const ARPHRD_RAWIP: u16 = 519;
 const IFLA_GSO_IPV4_MAX_SIZE: u16 = 63;
@@ -40,464 +45,17 @@ const DUMP_INTERRUPTED: &str = "topology changed or dump was interrupted during 
 const RTM_GETNEXTHOP: u16 = 106;
 pub(crate) const MAX_BROADCASTS: usize = 64;
 
-const IFA_F_NODAD: u32 = 0x02;
-const IFA_F_DADFAILED: u32 = 0x08;
-const IFA_F_TENTATIVE: u32 = 0x40;
-const IFA_F_PERMANENT: u32 = 0x80;
-const IFA_F_NOPREFIXROUTE: u32 = 0x200;
-const FIB_RULE_IIF_DETACHED: u32 = 0x08;
-const FR_ACT_PROHIBIT: u8 = 8;
-const RTN_BLACKHOLE: u8 = 6;
-const RTPROT_STATIC: u8 = 4;
-const TUN_GUARD_METRIC: u32 = 32760;
-// IPv6 stores metric 0 as 1024, and IPv4 deletion treats priority 0 as a wildcard.
-const TUN_CAPTURE_METRIC: u32 = 1024;
-
-/// Borrowed TUN configuration plus the process bypass mark capture must route around.
-#[derive(Clone, Copy, Debug)]
-pub struct TunSpec<'a> {
-    pub name: &'a str,
-    pub mtu: u32,
-    pub queues: u8,
-    pub address4: Option<Ipv4Addr>,
-    pub address6: Option<Ipv6Addr>,
-    pub table: u32,
-    pub rule_priority: u32,
-    pub bypass_mark: u32,
-    pub capture: &'a [(IpAddr, u8)],
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TunRouteKind {
-    Blackhole,
-    Unicast { oif: u32 },
-}
-
-/// One bare `RTPROT_STATIC` route in the dedicated capture table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TunRoute {
-    pub table: u32,
-    pub destination: IpAddr,
-    pub prefix_len: u8,
-    pub kind: TunRouteKind,
-    pub metric: u32,
-}
-
-/// `Fwmark` carries an exact `0xffffffff` mask; `Iif` names the owned TUN.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TunRuleSelector {
-    Fwmark(u32),
-    Iif,
-    All,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TunRuleAction {
-    Lookup(u32),
-    Prohibit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TunRule {
-    pub ipv6: bool,
-    pub priority: u32,
-    pub selector: TunRuleSelector,
-    pub action: TunRuleAction,
-}
-
-/// `Guarded` holds every rule and blackhole guard but no capture route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TunStage {
-    Guarded,
-    Active,
-}
-
-/// Cleanup facts from one dump; `None` marks an object no TUN key represents exactly.
-#[derive(Debug)]
-pub struct TunReadback {
-    /// Some link, of any identity, still has the recorded ifindex.
-    pub link: bool,
-    /// The recorded ifindex still names the expected TUN link.
-    pub owned_tun: bool,
-    /// Active queue count. Linux omits both counts for a single-queue TUN.
-    pub num_queues: Option<u32>,
-    pub num_disabled_queues: Option<u32>,
-    pub addresses: Vec<(IpAddr, u8)>,
-    /// Every capture-table route as `(table, destination, prefix, metric, key)`.
-    pub routes: Vec<(u32, IpAddr, u8, u32, Option<TunRoute>)>,
-    /// Every rule of either family in `[P, P+4]` as `(ipv6, priority, key)`.
-    pub rules: Vec<(bool, u32, Option<TunRule>)>,
-}
-
-impl TunReadback {
-    /// Checks the expected active count and requires zero disabled queues.
-    /// Single-queue TUN may omit both counts.
-    pub fn matches_queues(&self, expected: u8) -> bool {
-        self.owned_tun && tun_queues_match(expected, self.num_queues, self.num_disabled_queues)
-    }
-}
-
-fn tun_queues_match(expected: u8, active: Option<u32>, disabled: Option<u32>) -> bool {
-    (expected == 1 && active.is_none() && disabled.is_none())
-        || (expected != 0 && active == Some(u32::from(expected)) && disabled == Some(0))
-}
-
-impl TunSpec<'_> {
-    /// Per enabled family, IPv4 first, in install order `P..=P+4`.
-    pub fn rules(&self) -> Vec<TunRule> {
-        use TunRuleAction::{Lookup, Prohibit};
-        use TunRuleSelector::{All, Fwmark, Iif};
-        let mark = Fwmark(self.bypass_mark);
-        let shape = [
-            (mark, Lookup(254)),
-            (mark, Prohibit),
-            (Iif, Lookup(254)),
-            (Iif, Prohibit),
-            (All, Lookup(self.table)),
-        ];
-        let mut rules = Vec::with_capacity(2 * shape.len());
-        for ipv6 in self.families() {
-            for (offset, (selector, action)) in (0..).zip(shape) {
-                rules.push(TunRule {
-                    ipv6,
-                    priority: self.rule_priority.saturating_add(offset),
-                    selector,
-                    action,
-                });
-            }
-        }
-        rules
-    }
-
-    pub fn guard_routes(&self) -> Vec<TunRoute> {
-        self.routes(TunRouteKind::Blackhole, TUN_GUARD_METRIC)
-    }
-
-    pub fn capture_routes(&self, oif: u32) -> Vec<TunRoute> {
-        self.routes(TunRouteKind::Unicast { oif }, TUN_CAPTURE_METRIC)
-    }
-
-    fn routes(&self, kind: TunRouteKind, metric: u32) -> Vec<TunRoute> {
-        self.capture
-            .iter()
-            .map(|&(destination, prefix_len)| TunRoute {
-                table: self.table,
-                destination,
-                prefix_len,
-                kind,
-                metric,
-            })
-            .collect()
-    }
-
-    fn families(&self) -> impl Iterator<Item = bool> {
-        [self.address4.map(|_| false), self.address6.map(|_| true)]
-            .into_iter()
-            .flatten()
-    }
-
-    fn addresses(&self) -> impl Iterator<Item = IpAddr> {
-        [self.address4.map(IpAddr::V4), self.address6.map(IpAddr::V6)]
-            .into_iter()
-            .flatten()
-    }
-
-    /// Refuses values that would make derived keys or the reserved range inexact.
-    fn validate(&self) -> io::Result<[u8; 16]> {
-        let name = self.name.as_bytes();
-        let network = |&(destination, prefix): &(IpAddr, u8)| match destination {
-            IpAddr::V4(ip) => self.address4.is_some() && network_address(IpAddr::V4(ip), prefix),
-            IpAddr::V6(ip) => self.address6.is_some() && network_address(IpAddr::V6(ip), prefix),
-        };
-        if name.is_empty()
-            || !name
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'.' | b'-'))
-            || matches!(self.name, "lo" | "auto")
-            || !(1280..=65535).contains(&self.mtu)
-            || self.queues == 0
-            || self.address4.is_some_and(|ip| {
-                ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local()
-            })
-            || self.address6.is_some_and(|ip| {
-                ip.is_unspecified()
-                    || ip.is_multicast()
-                    || ip.is_unicast_link_local()
-                    || ip.to_ipv4_mapped().is_some()
-            })
-            || (self.address4.is_none() && self.address6.is_none())
-            || self.bypass_mark == 0
-            || self.bypass_mark & honk_ebpf_common::CLASSIFIED_MARK != 0
-            || matches!(self.table, 0 | 253..=255 | u32::MAX)
-            || self.rule_priority == 0
-            || self
-                .rule_priority
-                .checked_add(4)
-                .is_none_or(|last| last >= 32766)
-            || self.capture.is_empty()
-            || self.capture.len() > 64
-            || !self.capture.iter().all(network)
-            || self
-                .capture
-                .iter()
-                .enumerate()
-                .any(|(index, &(address, prefix))| {
-                    self.capture[..index].iter().any(|&(other, other_prefix)| {
-                        let common = prefix.min(other_prefix);
-                        match (address, other) {
-                            (IpAddr::V4(a), IpAddr::V4(b)) => {
-                                u32::from(a)
-                                    .checked_shr(u32::from(32 - common))
-                                    .unwrap_or(0)
-                                    == u32::from(b)
-                                        .checked_shr(u32::from(32 - common))
-                                        .unwrap_or(0)
-                            }
-                            (IpAddr::V6(a), IpAddr::V6(b)) => {
-                                u128::from(a)
-                                    .checked_shr(u32::from(128 - common))
-                                    .unwrap_or(0)
-                                    == u128::from(b)
-                                        .checked_shr(u32::from(128 - common))
-                                        .unwrap_or(0)
-                            }
-                            _ => false,
-                        }
-                    })
-                })
-        {
-            return Err(unsupported(
-                "invalid TUN name, queues, addresses, mark, table, priority range or capture prefixes",
-            ));
-        }
-        interface_name(name)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct CaptureRealm {
-    pub realm_id: u32,
-    pub name: String,
-    pub logical_ifindex: u32,
-    pub root_ifindex: u32,
-    pub mtu: u32,
-    pub mac: [u8; 6],
-    pub vlan_count: u32,
-    pub tpid: [u16; 2],
-    pub vid: [u16; 2],
-    pub members: Vec<String>,
-}
-
-fn link_name(link: &Link) -> io::Result<String> {
-    let name = link
-        .name
-        .ok_or_else(|| malformed("capture link has no name"))?;
-    let end = name
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(name.len());
-    std::str::from_utf8(&name[..end])
-        .map(str::to_owned)
-        .map_err(|_| malformed("invalid capture link name"))
-}
-
-pub fn capture_layout(names: &[String]) -> io::Result<Vec<CaptureRealm>> {
-    if names.len() > 16 {
-        return Err(unsupported("capture exceeds 16 configured roots"));
-    }
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    with_topology_dump(
-        None,
-        Instant::now() + DUMP_TIMEOUT,
-        &mut [0; RTNL_BUFFER_BYTES],
-        |dump| {
-            let mut snapshot = dump.snapshot()?;
-            dump.append(5, RTM_GETNEXTHOP, 8, &mut snapshot)?;
-            snapshot.links.sort_unstable_by_key(|link| link.index);
-            capture_layout_snapshot(&snapshot, names)
-        },
-    )
-}
-
-pub fn check_gateway_defaults(captured: &[u32]) -> io::Result<()> {
-    with_topology_dump(
-        None,
-        Instant::now() + DUMP_TIMEOUT,
-        &mut [0; RTNL_BUFFER_BYTES],
-        |dump| {
-            let mut observed = dump.snapshot()?;
-            dump.append(5, RTM_GETNEXTHOP, 8, &mut observed)?;
-            check_gateway_defaults_snapshot(&observed, captured)
-        },
-    )
-}
-
-fn check_gateway_defaults_snapshot(snapshot: &Snapshot, captured: &[u32]) -> io::Result<()> {
-    snapshot.gateway_defaults(captured)
-}
-
 pub(crate) fn auxiliary_up(ifindex: u32) -> io::Result<bool> {
-    with_topology_dump(
-        None,
-        Instant::now() + DUMP_TIMEOUT,
-        &mut [0; RTNL_BUFFER_BYTES],
-        |dump| {
-            let mut observed = Snapshot::default();
-            dump.append(1, libc::RTM_GETLINK, 16, &mut observed)?;
-            observed
-                .links
-                .iter()
-                .find(|link| link.index == ifindex)
-                .map(|link| link.flags & libc::IFF_UP as u32 != 0)
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))
-        },
-    )
-}
-
-fn capture_layout_snapshot(snapshot: &Snapshot, names: &[String]) -> io::Result<Vec<CaptureRealm>> {
-    let veth_kind = interface_name(b"veth")?;
-    let mut realms = Vec::new();
-    let mut captured = Vec::new();
-    for name in names {
-        let key = interface_name(name.as_bytes())?;
-        let root = snapshot
+    with_startup_dump(|dump| {
+        let mut observed = Snapshot::default();
+        dump.append(1, libc::RTM_GETLINK, 16, &mut observed)?;
+        observed
             .links
             .iter()
-            .find(|link| link.name == Some(key))
-            .ok_or_else(|| unsupported("configured capture link is absent"))?;
-        if root.master != 0 || root.arphrd != 1 {
-            return Err(unsupported("capture root is not independent Ethernet"));
-        }
-        let members: Vec<_> = if root.kind == Some(interface_name(b"bond")?) {
-            if root
-                .bond
-                .is_none_or(|(mode, hash)| mode != 4 || !matches!(hash, 0..=4))
-            {
-                return Err(unsupported(
-                    "bond capture requires 802.3ad and a supported transmit hash policy",
-                ));
-            }
-            snapshot
-                .links
-                .iter()
-                .filter(|link| link.master == root.index)
-                .collect()
-        } else {
-            if root.kind.is_some() && root.kind != Some(interface_name(b"veth")?) {
-                return Err(unsupported("unsupported capture root kind"));
-            }
-            vec![root]
-        };
-        if members.is_empty() || members.len() > 64 {
-            return Err(unsupported(
-                "bond has no admitted members or exceeds 64 members",
-            ));
-        }
-        for member in &members {
-            if member.arphrd != 1
-                || (member.kind.is_some() && member.kind != Some(interface_name(b"veth")?))
-            {
-                return Err(unsupported("bond member is not physical Ethernet or veth"));
-            }
-            if captured.contains(&member.index) {
-                return Err(unsupported("capture roots overlap"));
-            }
-            captured.push(member.index);
-        }
-        if realms.len() == 64 {
-            return Err(unsupported("capture exceeds 64 logical realms"));
-        }
-        let member_names: Vec<_> = members
-            .iter()
-            .map(|link| link_name(link))
-            .collect::<io::Result<_>>()?;
-        let start = realms.len();
-        realms.push(CaptureRealm {
-            realm_id: (realms.len() + 1) as u32,
-            name: name.clone(),
-            logical_ifindex: root.index,
-            root_ifindex: root.index,
-            mtu: root.mtu.ok_or_else(|| malformed("missing capture MTU"))?,
-            mac: root.mac,
-            vlan_count: 0,
-            tpid: [0; 2],
-            vid: [0; 2],
-            members: member_names.clone(),
-        });
-        let mut cursor = start;
-        while cursor < realms.len() {
-            let parent = realms[cursor].clone();
-            for link in snapshot.links.iter().filter(|link| {
-                link.parent == parent.logical_ifindex
-                    && link.index != parent.logical_ifindex
-                    && link.kind != Some(veth_kind)
-            }) {
-                if link.master != 0 || parent.vlan_count == 2 || link.vlan.is_none() {
-                    return Err(unsupported("unsupported capture upper or VLAN depth"));
-                }
-                if realms
-                    .iter()
-                    .any(|realm| realm.logical_ifindex == link.index)
-                {
-                    return Err(unsupported("cyclic or overlapping capture upper"));
-                }
-                if realms.len() == 64 {
-                    return Err(unsupported("capture exceeds 64 logical realms"));
-                }
-                let (protocol, id) = link
-                    .vlan
-                    .ok_or_else(|| unsupported("invalid capture VLAN"))?;
-                let mut realm = CaptureRealm {
-                    realm_id: (realms.len() + 1) as u32,
-                    name: link_name(link)?,
-                    logical_ifindex: link.index,
-                    root_ifindex: root.index,
-                    mtu: parent
-                        .mtu
-                        .min(link.mtu.ok_or_else(|| malformed("missing VLAN MTU"))?),
-                    mac: link.mac,
-                    vlan_count: parent.vlan_count + 1,
-                    tpid: parent.tpid,
-                    vid: parent.vid,
-                    members: member_names.clone(),
-                };
-                realm.tpid[parent.vlan_count as usize] = protocol;
-                realm.vid[parent.vlan_count as usize] = id;
-                realms.push(realm);
-            }
-            cursor += 1;
-        }
-    }
-    for link in &snapshot.links {
-        if captured.contains(&link.parent)
-            && link.index != link.parent
-            && link.kind != Some(veth_kind)
-            && !realms
-                .iter()
-                .any(|realm| realm.logical_ifindex == link.index)
-        {
-            return Err(unsupported(
-                "physical capture member has an unadmitted upper",
-            ));
-        }
-    }
-    if realms
-        .iter()
-        .any(|realm| realm.mtu < 1280 || realm.mac == [0; 6] || realm.mac[0] & 1 != 0)
-    {
-        return Err(unsupported(
-            "capture realm requires unicast MAC and MTU >=1280",
-        ));
-    }
-    Ok(realms)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureWatchEvent {
-    Quiet,
-    AddressDirty,
+            .find(|link| link.index == ifindex)
+            .map(|link| link.flags & libc::IFF_UP as u32 != 0)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENODEV))
+    })
 }
 
 struct CaptureBuffer {
@@ -521,465 +79,6 @@ impl CaptureBuffer {
     }
 }
 
-pub struct CaptureWatch {
-    fd: OwnedFd,
-    buffer: CaptureBuffer,
-    links: Vec<Link>,
-    programs: Vec<(u32, u32)>,
-    invalidated: bool,
-    ipv4_broadcasts: [Ipv4Addr; MAX_BROADCASTS],
-    broadcast_count: usize,
-}
-
-impl CaptureWatch {
-    pub fn new(indices: &[u32], budget: &Arc<MemoryBudget>) -> io::Result<Self> {
-        let mut buffer = CaptureBuffer::new(budget)?;
-        let deadline = Instant::now() + DUMP_TIMEOUT;
-        let fd = route_socket(true)?;
-        let current = with_topology_dump(
-            Some(netns_cookie(fd.as_fd())?),
-            deadline,
-            &mut buffer.bytes,
-            |dump| dump.snapshot(),
-        )?;
-        let mut links = Vec::new();
-        for index in indices {
-            if links.iter().any(|link: &Link| link.index == *index) {
-                continue;
-            }
-            links.push(
-                current
-                    .links
-                    .iter()
-                    .find(|link| link.index == *index)
-                    .ok_or_else(|| unsupported("captured link disappeared"))?
-                    .clone(),
-            );
-        }
-        let (ipv4_broadcasts, broadcast_count) = current.ipv4_broadcasts()?;
-        Ok(Self {
-            fd,
-            buffer,
-            links,
-            programs: Vec::new(),
-            invalidated: false,
-            ipv4_broadcasts,
-            broadcast_count,
-        })
-    }
-
-    pub fn ipv4_broadcasts(&self) -> &[Ipv4Addr] {
-        &self.ipv4_broadcasts[..self.broadcast_count]
-    }
-
-    pub fn expect_program(&mut self, ifindex: u32, program_id: u32) {
-        if let Some((_, expected)) = self
-            .programs
-            .iter_mut()
-            .find(|(index, _)| *index == ifindex)
-        {
-            *expected = program_id;
-        } else {
-            self.programs.push((ifindex, program_id));
-        }
-    }
-
-    pub fn check(&mut self) -> io::Result<CaptureWatchEvent> {
-        self.check_with(Self::receive)
-    }
-
-    fn check_with(
-        &mut self,
-        receive: impl FnOnce(&mut Self) -> io::Result<CaptureWatchEvent>,
-    ) -> io::Result<CaptureWatchEvent> {
-        if self.invalidated {
-            return Err(unsupported("captured topology lost authority"));
-        }
-        let result = receive(self);
-        if result.is_err() {
-            self.invalidated = true;
-        }
-        result
-    }
-
-    fn receive(&mut self) -> io::Result<CaptureWatchEvent> {
-        let mut dirty = false;
-        for _ in 0..64 {
-            let length = match receive_netlink(
-                self.fd.as_fd(),
-                &mut self.buffer.bytes,
-                "invalid capture notification sender or extent",
-            ) {
-                Ok(length) => length,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(if dirty {
-                        CaptureWatchEvent::AddressDirty
-                    } else {
-                        CaptureWatchEvent::Quiet
-                    });
-                }
-                Err(error) => return Err(error),
-            };
-            dirty |= self.datagram(&self.buffer.bytes[..length], crate::bpf::xdp_state)?;
-        }
-        Err(malformed("capture notification drain bound exceeded"))
-    }
-
-    fn datagram(
-        &self,
-        bytes: &[u8],
-        mut program: impl FnMut(u32) -> io::Result<crate::XdpState>,
-    ) -> io::Result<bool> {
-        let mut dirty = false;
-        let bond_kind = interface_name(b"bond")?;
-        for message in messages(bytes, TailPolicy::StrictPadding) {
-            let message = message?;
-            if message.flags & NLM_F_DUMP_INTR != 0 {
-                return Err(malformed("interrupted capture notification"));
-            }
-            let kind = message.kind;
-            let normalized = match kind {
-                16 | 17 => 16,
-                20 | 21 => 20,
-                24 | 25 => 24,
-                32 | 33 => 32,
-                _ => return Err(malformed("unexpected capture notification")),
-            };
-            let mut parsed = Snapshot::default();
-            if matches!(normalized, 24 | 32) {
-                if message.body.len() < 12 {
-                    return Err(malformed("short route or rule notification"));
-                }
-                attributes(&message.body[12..], |_, _| Ok(()))?;
-            } else {
-                parsed.push(normalized, message.body)?;
-            }
-            if normalized == 20 {
-                dirty = true;
-            }
-            for link in &parsed.links {
-                if let Some(old) = self.links.iter().find(|old| old.index == link.index) {
-                    if kind == 17 || !same_capture_identity(old, link) {
-                        return Err(unsupported("captured link identity changed"));
-                    }
-                    let expected = self
-                        .programs
-                        .iter()
-                        .find(|(index, _)| *index == link.index)
-                        .map_or(0, |(_, id)| *id);
-                    let state = program(link.index)?;
-                    if state.prog_id != expected
-                        || state.drv_prog_id != expected
-                        || state.skb_prog_id != 0
-                        || state.hw_prog_id != 0
-                        || state.attached != u8::from(expected != 0)
-                    {
-                        return Err(unsupported("captured XDP program changed"));
-                    }
-                } else if kind == 16
-                    && self
-                        .links
-                        .iter()
-                        .any(|old| old.index == link.master && old.kind == Some(bond_kind))
-                {
-                    return Err(unsupported("captured link identity changed"));
-                }
-            }
-        }
-        Ok(dirty)
-    }
-}
-
-fn same_capture_identity(a: &Link, b: &Link) -> bool {
-    a.index == b.index
-        && a.mtu == b.mtu
-        && a.master == b.master
-        && a.mac == b.mac
-        && a.rx_queues == b.rx_queues
-        && a.tx_queues == b.tx_queues
-        && a.parent == b.parent
-        && a.kind == b.kind
-        && a.vlan == b.vlan
-        && a.bond == b.bond
-}
-
-impl AsFd for CaptureWatch {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-impl AsRawFd for CaptureWatch {
-    fn as_raw_fd(&self) -> RawFd {
-        self.fd.as_raw_fd()
-    }
-}
-
-pub struct Topology {
-    fd: OwnedFd,
-    netns_cookie: u64,
-    watch: WatchState,
-}
-
-enum WatchState {
-    Strict {
-        invalidated: bool,
-    },
-    Tun {
-        spec: TunWatch,
-        owned: (u32, TunStage),
-        invalidated: bool,
-    },
-}
-
-struct TunWatch {
-    name: String,
-    mtu: u32,
-    queues: u8,
-    address4: Option<Ipv4Addr>,
-    address6: Option<Ipv6Addr>,
-    table: u32,
-    rule_priority: u32,
-    bypass_mark: u32,
-    capture: Vec<(IpAddr, u8)>,
-}
-
-impl TunWatch {
-    fn spec(&self) -> TunSpec<'_> {
-        TunSpec {
-            name: &self.name,
-            mtu: self.mtu,
-            queues: self.queues,
-            address4: self.address4,
-            address6: self.address6,
-            table: self.table,
-            rule_priority: self.rule_priority,
-            bypass_mark: self.bypass_mark,
-            capture: &self.capture,
-        }
-    }
-}
-
-impl Topology {
-    /// Before creating the TUN: subscribes, then proves the name, addresses, capture
-    /// table and `[P, P+4]` are free and each enabled family has an operator uplink.
-    pub fn preflight_tun(spec: &TunSpec<'_>) -> io::Result<Self> {
-        Self::watch_tun(spec, None)
-    }
-
-    /// Completes only the owned IPv6 local-route work before any guards or rules
-    /// divert traffic. Foreign topology and malformed observations stay terminal.
-    pub fn wait_tun_device(spec: &TunSpec<'_>, ifindex: u32) -> io::Result<()> {
-        let name = spec.validate()?;
-        let deadline = Instant::now() + DUMP_TIMEOUT;
-        let mut watch = route_socket(true)?;
-        let cookie = netns_cookie(watch.as_fd())?;
-        let mut buffer = [0; RTNL_BUFFER_BYTES];
-        loop {
-            let ready = with_topology_dump(Some(cookie), deadline, &mut buffer, |dump| {
-                dump.snapshot()?.tun_ready(spec, name, Some(ifindex), None)
-            })?;
-            if ready {
-                return Ok(());
-            }
-            wait_netlink(watch.as_fd(), libc::POLLIN, deadline)?;
-            watch = route_socket(true)?;
-        }
-    }
-
-    /// Proves exactly the owned link, addresses, rules and guards (plus capture routes
-    /// when `Active`) beside representable operator routing. Retain and watch it like
-    /// [`Self::admit`]; any invalidation requires closing capture admission.
-    pub fn admit_tun(spec: &TunSpec<'_>, ifindex: u32, stage: TunStage) -> io::Result<Self> {
-        Self::watch_tun(spec, Some((ifindex, stage)))
-    }
-
-    fn watch_tun(spec: &TunSpec<'_>, owned: Option<(u32, TunStage)>) -> io::Result<Self> {
-        let name = spec.validate()?;
-        let deadline = Instant::now() + DUMP_TIMEOUT;
-        let fd = route_socket(true)?;
-        let netns_cookie = netns_cookie(fd.as_fd())?;
-        let mut buffer = [0; RTNL_BUFFER_BYTES];
-        with_topology_dump(Some(netns_cookie), deadline, &mut buffer, |dump| {
-            dump.snapshot()?.admit_tun(spec, name, owned)
-        })?;
-        let mut topology = Self {
-            fd,
-            netns_cookie,
-            watch: match owned {
-                Some(owned) => WatchState::Tun {
-                    spec: TunWatch {
-                        name: spec.name.to_owned(),
-                        mtu: spec.mtu,
-                        queues: spec.queues,
-                        address4: spec.address4,
-                        address6: spec.address6,
-                        table: spec.table,
-                        rule_priority: spec.rule_priority,
-                        bypass_mark: spec.bypass_mark,
-                        capture: spec.capture.to_vec(),
-                    },
-                    owned,
-                    invalidated: false,
-                },
-                None => WatchState::Strict { invalidated: false },
-            },
-        };
-        let changed = if owned.is_some() {
-            topology.check_tun_changed_until(deadline, &mut buffer)?
-        } else {
-            topology.check_changed()?
-        };
-        if changed {
-            return Err(unsupported("routing topology changed during admission"));
-        }
-        Ok(topology)
-    }
-
-    /// Sticky invalidation on lost authority or an owned TUN object change.
-    /// TUN notifications concerning other objects trigger an admission recheck.
-    pub fn check_changed(&mut self) -> io::Result<bool> {
-        if matches!(self.watch, WatchState::Tun { .. }) {
-            return self.check_tun_changed();
-        }
-        let invalidated = match &mut self.watch {
-            WatchState::Strict { invalidated } => invalidated,
-            WatchState::Tun { .. } => unreachable!(),
-        };
-        if *invalidated {
-            return Ok(true);
-        }
-        let mut byte = [0u8; 1];
-        loop {
-            // SAFETY: byte is writable; MSG_TRUNC discards the entire datagram.
-            let n = unsafe {
-                libc::recv(
-                    self.fd.as_raw_fd(),
-                    byte.as_mut_ptr().cast(),
-                    1,
-                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                )
-            };
-            if n >= 0 {
-                *invalidated = true;
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::WouldBlock => return Ok(false),
-                io::ErrorKind::Interrupted => continue,
-                _ => {
-                    *invalidated = true;
-                    return Err(error);
-                }
-            }
-        }
-    }
-
-    /// Classifies notifications and rechecks the admitted TUN dependencies.
-    pub fn check_tun_changed(&mut self) -> io::Result<bool> {
-        self.check_tun_changed_until(Instant::now() + DUMP_TIMEOUT, &mut [0; RTNL_BUFFER_BYTES])
-    }
-
-    fn check_tun_changed_until(
-        &mut self,
-        deadline: Instant,
-        buffer: &mut [u8],
-    ) -> io::Result<bool> {
-        let WatchState::Tun {
-            spec,
-            owned,
-            invalidated,
-        } = &mut self.watch
-        else {
-            return Err(unsupported("watcher has no admitted TUN custody"));
-        };
-        if *invalidated {
-            return Ok(true);
-        }
-        let result = (|| {
-            let mut changed = false;
-            let spec = spec.spec();
-            for turn in 0..64 {
-                let n = match receive_netlink(
-                    self.fd.as_fd(),
-                    buffer,
-                    "invalid topology notification sender or extent",
-                ) {
-                    Ok(n) => n,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                };
-                if tun_notifications(&buffer[..n], &spec, owned.0)? {
-                    return Ok(true);
-                }
-                changed = true;
-                if turn == 63 {
-                    return Err(malformed("topology notification drain bound exceeded"));
-                }
-            }
-            if changed {
-                let name = spec.validate()?;
-                with_topology_dump(Some(self.netns_cookie), deadline, buffer, |dump| {
-                    dump.snapshot()?.admit_tun(&spec, name, Some(*owned))
-                })?;
-            }
-            Ok(false)
-        })();
-        if !matches!(result, Ok(false)) {
-            *invalidated = true;
-        }
-        result
-    }
-}
-
-fn tun_notifications(bytes: &[u8], spec: &TunSpec<'_>, ifindex: u32) -> io::Result<bool> {
-    let mut owned_changed = false;
-    for message in messages(bytes, TailPolicy::StrictPadding) {
-        let message = message?;
-        if message.flags & NLM_F_DUMP_INTR != 0 {
-            return Err(malformed("interrupted topology notification"));
-        }
-        let body = message.body;
-        let normalized = match message.kind {
-            16 | 17 => 16,
-            20 | 21 => 20,
-            24 | 25 => 24,
-            32 | 33 => 32,
-            _ => return Err(malformed("unexpected topology notification")),
-        };
-        let mut parsed = Snapshot::default();
-        parsed.push(normalized, body)?;
-        owned_changed |= parsed.links.iter().any(|link| link.index == ifindex)
-            || parsed
-                .addresses
-                .iter()
-                .any(|address| address.index == ifindex)
-            || parsed
-                .routes
-                .iter()
-                .any(|route| route.table == spec.table || route.output == ifindex)
-            || parsed.rules.iter().any(|rule| {
-                rule.table == spec.table
-                    || (spec.rule_priority..=spec.rule_priority + 4).contains(&rule.priority)
-            });
-    }
-    Ok(owned_changed)
-}
-
-impl AsFd for Topology {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.fd.as_fd()
-    }
-}
-
-impl AsRawFd for Topology {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.fd.as_raw_fd()
-    }
-}
-
 fn unsupported(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
@@ -999,27 +98,11 @@ fn u32_at(bytes: &[u8], offset: usize) -> io::Result<u32> {
 }
 
 fn unicast_source(family: u8, bytes: &[u8]) -> io::Result<bool> {
-    let address = match (family, bytes.len()) {
-        (2, 4) => IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(bytes).unwrap())),
-        (10, 16) => IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(bytes).unwrap())),
-        _ => return Err(malformed("invalid topology address extent")),
-    };
+    let address = ip_address(family, bytes)?;
     Ok(!address.is_loopback()
         && !address.is_unspecified()
         && !address.is_multicast()
         && !matches!(address, IpAddr::V4(ip) if ip.is_broadcast()))
-}
-
-/// Reads cleanup evidence without requiring the topology to remain admissible.
-/// Unrepresentable occupants retain their slot and have no deletable key.
-pub fn tun_readback(spec: &TunSpec<'_>, ifindex: u32) -> io::Result<TunReadback> {
-    spec.validate()?;
-    with_topology_dump(
-        None,
-        Instant::now() + DUMP_TIMEOUT,
-        &mut [0; RTNL_BUFFER_BYTES],
-        |dump| dump.snapshot()?.tun_readback(spec, ifindex),
-    )
 }
 
 fn interface_name(bytes: &[u8]) -> io::Result<[u8; 16]> {
@@ -1040,12 +123,8 @@ fn netlink_name(bytes: &[u8]) -> io::Result<[u8; 16]> {
 
 fn ip_address(family: u8, bytes: &[u8]) -> io::Result<IpAddr> {
     match (family, bytes.len()) {
-        (2, 4) => Ok(IpAddr::V4(Ipv4Addr::from(
-            <[u8; 4]>::try_from(bytes).unwrap(),
-        ))),
-        (10, 16) => Ok(IpAddr::V6(Ipv6Addr::from(
-            <[u8; 16]>::try_from(bytes).unwrap(),
-        ))),
+        (2, 4) => Ok(IpAddr::from(<[u8; 4]>::try_from(bytes).unwrap())),
+        (10, 16) => Ok(IpAddr::from(<[u8; 16]>::try_from(bytes).unwrap())),
         _ => Err(malformed("invalid topology address extent")),
     }
 }
@@ -1101,14 +180,6 @@ fn route_socket(watch: bool) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-fn receive_netlink(
-    fd: BorrowedFd<'_>,
-    buffer: &mut [u8],
-    invalid_sender: &'static str,
-) -> io::Result<usize> {
-    recv_kernel_nonblocking(fd, buffer, invalid_sender)
-}
-
 struct TopologyDump<'a> {
     fd: BorrowedFd<'a>,
     deadline: Instant,
@@ -1140,19 +211,64 @@ impl TopologyDump<'_> {
         &mut self,
         sequence: u32,
         kind: u16,
-        body: &[u8],
-        receive: impl FnMut(u16, &[u8]) -> io::Result<()>,
+        request_body: &[u8],
+        mut receive: impl FnMut(u16, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        dump_request(
-            self.fd,
-            sequence,
-            kind,
-            body,
-            self.deadline,
-            self.buffer,
-            receive,
-        )
+        let (fd, deadline, buffer) = (self.fd, self.deadline, &mut *self.buffer);
+        let mut request = [0u8; 36];
+        let length = 16 + request_body.len();
+        request[..4].copy_from_slice(&(length as u32).to_ne_bytes());
+        request[4..6].copy_from_slice(&kind.to_ne_bytes());
+        request[6..8].copy_from_slice(&0x301u16.to_ne_bytes());
+        request[8..12].copy_from_slice(&sequence.to_ne_bytes());
+        request[16..length].copy_from_slice(request_body);
+        loop {
+            check_dump_deadline(deadline)?;
+            match send_kernel_nonblocking(fd, &request[..length]) {
+                Ok(n) if n == length => break,
+                Ok(_) => return Err(malformed("short topology dump request")),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    wait_netlink(fd, libc::POLLOUT, deadline)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        loop {
+            check_dump_deadline(deadline)?;
+            wait_netlink(fd, libc::POLLIN, deadline)?;
+            check_dump_deadline(deadline)?;
+            let length = match receive_netlink(fd, buffer, "invalid topology dump sender or extent")
+            {
+                Ok(length) => length,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if dump_datagram(&buffer[..length], sequence, kind, &mut receive)? {
+                return Ok(());
+            }
+        }
     }
+}
+
+fn with_startup_dump<T>(run: impl FnMut(&mut TopologyDump<'_>) -> io::Result<T>) -> io::Result<T> {
+    with_topology_dump(
+        None,
+        Instant::now() + DUMP_TIMEOUT,
+        &mut [0; RTNL_BUFFER_BYTES],
+        run,
+    )
 }
 
 fn with_topology_dump<T>(
@@ -1238,60 +354,6 @@ fn check_dump_deadline(deadline: Instant) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn dump_request(
-    fd: BorrowedFd<'_>,
-    sequence: u32,
-    kind: u16,
-    request_body: &[u8],
-    deadline: Instant,
-    buffer: &mut [u8],
-    mut receive: impl FnMut(u16, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut request = [0u8; 36];
-    let length = 16 + request_body.len();
-    request[..4].copy_from_slice(&(length as u32).to_ne_bytes());
-    request[4..6].copy_from_slice(&kind.to_ne_bytes());
-    request[6..8].copy_from_slice(&0x301u16.to_ne_bytes());
-    request[8..12].copy_from_slice(&sequence.to_ne_bytes());
-    request[16..length].copy_from_slice(request_body);
-    loop {
-        check_dump_deadline(deadline)?;
-        match send_kernel_nonblocking(fd, &request[..length]) {
-            Ok(n) if n == length => break,
-            Ok(_) => return Err(malformed("short topology dump request")),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                wait_netlink(fd, libc::POLLOUT, deadline)?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    loop {
-        check_dump_deadline(deadline)?;
-        wait_netlink(fd, libc::POLLIN, deadline)?;
-        check_dump_deadline(deadline)?;
-        let length = match receive_netlink(fd, buffer, "invalid topology dump sender or extent") {
-            Ok(length) => length,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if dump_datagram(&buffer[..length], sequence, kind, &mut receive)? {
-            return Ok(());
-        }
-    }
 }
 
 fn dump_datagram(
@@ -1586,109 +648,6 @@ struct Nexthop {
 }
 
 impl Snapshot {
-    fn gateway_defaults(&self, captured: &[u32]) -> io::Result<()> {
-        for family in [2, 10] {
-            let enabled = self.addresses.iter().any(|address| {
-                address.family == family && address.scope == 0 && address.unicast_source
-            });
-            let mut found = false;
-            for route in self
-                .routes
-                .iter()
-                .filter(|route| route.family == family && route.default)
-            {
-                if route.gateway_unsupported {
-                    return Err(unsupported("unrepresentable default route"));
-                }
-                if matches!(route.kind, 6..=9) {
-                    continue;
-                }
-                if route.kind != 1 {
-                    return Err(unsupported("unsupported default route action"));
-                }
-                found = true;
-                if captured.contains(&route.output)
-                    || route.outputs.iter().any(|output| captured.contains(output))
-                {
-                    return Err(unsupported("default route traverses captured port"));
-                }
-                if let Some(id) = route.nexthop {
-                    self.check_gateway_nexthop(id, captured, &mut Vec::new())?;
-                } else if route.output == 0 && route.outputs.is_empty() {
-                    return Err(unsupported("default route has no verifiable output"));
-                }
-            }
-            if enabled && !found {
-                return Err(unsupported("enabled address family has no default route"));
-            }
-        }
-        Ok(())
-    }
-
-    fn check_gateway_nexthop(
-        &self,
-        id: u32,
-        captured: &[u32],
-        path: &mut Vec<u32>,
-    ) -> io::Result<()> {
-        if path.len() == 16 || path.contains(&id) {
-            return Err(unsupported("recursive gateway nexthop"));
-        }
-        let mut matches = self.nexthops.iter().filter(|next| next.id == id);
-        let next = matches
-            .next()
-            .ok_or_else(|| unsupported("missing gateway nexthop"))?;
-        if matches.next().is_some() || next.unsupported {
-            return Err(unsupported("unrepresentable gateway nexthop"));
-        }
-        if captured.contains(&next.output) {
-            return Err(unsupported("gateway nexthop traverses captured port"));
-        }
-        path.push(id);
-        for child in &next.group {
-            self.check_gateway_nexthop(*child, captured, path)?;
-        }
-        path.pop();
-        Ok(())
-    }
-
-    fn ipv4_broadcasts(&self) -> io::Result<([Ipv4Addr; MAX_BROADCASTS], usize)> {
-        let mut addresses = [Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS];
-        let mut count = 0;
-        for route in self
-            .routes
-            .iter()
-            .filter(|route| route.family == 2 && route.table == 255 && route.kind == 3)
-        {
-            let address = route
-                .ipv4_destination
-                .filter(|_| route.simple)
-                .ok_or_else(|| {
-                    unsupported("native broadcast requires a simple local-table IPv4 /32")
-                })?;
-            if self.routes.iter().any(|other| {
-                other.family == 2
-                    && other.table == 255
-                    && other.ipv4_destination == Some(address)
-                    && other.kind != 3
-            }) {
-                return Err(unsupported("ambiguous local broadcast destination"));
-            }
-            if addresses[..count].contains(&address) {
-                continue;
-            }
-            if count == MAX_BROADCASTS {
-                return Err(unsupported(
-                    "native broadcast destinations exceed bounded capacity",
-                ));
-            }
-            addresses[count] = address;
-            count += 1;
-        }
-        addresses[..count].sort_unstable();
-        Ok((addresses, count))
-    }
-
     fn push(&mut self, kind: u16, body: &[u8]) -> io::Result<()> {
         if self.links.len()
             + self.addresses.len()
@@ -2160,452 +1119,23 @@ impl Snapshot {
         }
         Ok(())
     }
-
-    fn admit_tun(
-        &self,
-        spec: &TunSpec<'_>,
-        name: [u8; 16],
-        owned: Option<(u32, TunStage)>,
-    ) -> io::Result<()> {
-        if self.tun_ready(
-            spec,
-            name,
-            owned.map(|(index, _)| index),
-            owned.map(|(_, stage)| stage),
-        )? {
-            Ok(())
-        } else {
-            Err(unsupported("owned TUN address lacks its exact local route"))
-        }
-    }
-
-    fn tun_ready(
-        &self,
-        spec: &TunSpec<'_>,
-        name: [u8; 16],
-        ifindex: Option<u32>,
-        stage: Option<TunStage>,
-    ) -> io::Result<bool> {
-        let mut indices = HashSet::new();
-        let mut names = HashSet::new();
-        let vrf = interface_name(b"vrf")?;
-        for link in &self.links {
-            if link.index == 0
-                || !indices.insert(link.index)
-                || link.name.is_none_or(|name| !names.insert(name))
-                || link.kind == Some(vrf)
-            {
-                return Err(unsupported("TUN requires unique named links without VRFs"));
-            }
-        }
-        if let Some(index) = ifindex {
-            let link = self
-                .links
-                .iter()
-                .find(|link| link.index == index && link.is_owned_tun(name, spec.mtu))
-                .ok_or_else(|| unsupported("owned TUN name, MTU, kind, flags or master changed"))?;
-            if !tun_queues_match(spec.queues, link.tun_queues, link.tun_disabled_queues) {
-                return Err(unsupported(
-                    "owned TUN active or disabled queue count changed",
-                ));
-            }
-        } else if self.links.iter().any(|link| link.name == Some(name)) {
-            return Err(unsupported("TUN name is already occupied"));
-        }
-        let expected_addresses: Vec<_> = spec.addresses().collect();
-        let mut found_addresses = HashSet::new();
-        for address in &self.addresses {
-            if Some(address.index) == ifindex {
-                let flags = IFA_F_PERMANENT
-                    | IFA_F_NOPREFIXROUTE
-                    | if address.family == 10 { IFA_F_NODAD } else { 0 };
-                if !expected_addresses.contains(&address.address)
-                    || !found_addresses.insert(address.address)
-                    || address.prefix_len != if address.family == 2 { 32 } else { 128 }
-                    || address.flags != flags
-                    || address.scope != 0
-                    || address.peer.is_some()
-                    || address.unsupported
-                    || !address.permanent
-                    || address.label.is_some_and(|label| label != name)
-                {
-                    return Err(unsupported(
-                        "owned TUN addresses do not match the exact permanent host keys",
-                    ));
-                }
-            } else if expected_addresses.contains(&address.address)
-                || address
-                    .peer
-                    .is_some_and(|peer| expected_addresses.contains(&peer))
-            {
-                return Err(unsupported(
-                    "TUN address is already occupied on another link",
-                ));
-            }
-        }
-        if ifindex.is_some() && found_addresses.len() != expected_addresses.len() {
-            return Err(unsupported("owned TUN address is missing"));
-        }
-        let mut ready = true;
-        if let Some(index) = ifindex {
-            for address in &expected_addresses {
-                let family = if address.is_ipv4() { 2 } else { 10 };
-                let prefix = if address.is_ipv4() { 32 } else { 128 };
-                let mut local = self.routes.iter().filter(|route| {
-                    route.family == family
-                        && route.table == 255
-                        && route.destination == Some(*address)
-                        && route.prefix_len == prefix
-                });
-                match (local.next(), local.next()) {
-                    (None, None) if address.is_ipv6() => ready = false,
-                    (Some(route), None) if route.kind == 2 && route.output == index => {}
-                    _ => {
-                        return Err(unsupported(
-                            "owned TUN local route is missing, conflicting or duplicated",
-                        ));
-                    }
-                }
-            }
-        }
-        let expected_rules = spec.rules();
-        let mut seen_rules = Vec::with_capacity(expected_rules.len());
-        for rule in &self.rules {
-            let reserved = (spec.rule_priority..=spec.rule_priority + 4).contains(&rule.priority);
-            if reserved {
-                let key = ifindex.zip(stage).and_then(|(index, _)| {
-                    self.tun_rule_key(spec, &expected_rules, rule, index, false)
-                });
-                if key.is_none() || seen_rules.contains(&key) {
-                    return Err(unsupported(
-                        "TUN priority range contains a foreign or duplicate rule",
-                    ));
-                }
-                seen_rules.push(key);
-            } else if rule.table == spec.table {
-                return Err(unsupported("another rule references the TUN capture table"));
-            } else if matches!(rule.family, 2 | 10) && !Self::system_tun_rule(rule) {
-                return Err(unsupported(
-                    "TUN requires only standard local, main and default operator rules",
-                ));
-            }
-        }
-        if stage.is_some() && seen_rules.len() != expected_rules.len() {
-            return Err(unsupported(
-                "TUN requires all five exact rules per enabled family",
-            ));
-        }
-        for ipv6 in spec.families() {
-            let family = if ipv6 { 10 } else { 2 };
-            for (priority, required) in [(0, true), (32766, true), (32767, false)] {
-                let count = self
-                    .rules
-                    .iter()
-                    .filter(|rule| rule.family == family && rule.priority == priority)
-                    .count();
-                if count > 1 || (required && count != 1) {
-                    return Err(unsupported(
-                        "TUN requires unique standard local and main rules",
-                    ));
-                }
-            }
-        }
-        let mut expected_routes = if stage.is_some() {
-            spec.guard_routes()
-        } else {
-            Vec::new()
-        };
-        if let (Some(index), Some(TunStage::Active)) = (ifindex, stage) {
-            expected_routes.extend(spec.capture_routes(index));
-        }
-        let mut seen_routes = Vec::with_capacity(expected_routes.len());
-        for route in &self.routes {
-            if route.table == spec.table {
-                let key = ifindex
-                    .zip(stage)
-                    .and_then(|(index, _)| self.tun_route_key(spec, route, index));
-                if key.is_none_or(|key| !expected_routes.contains(&key))
-                    || seen_routes.contains(&key)
-                {
-                    return Err(unsupported(
-                        "TUN capture table contains a foreign, wrong-stage or duplicate route",
-                    ));
-                }
-                seen_routes.push(key);
-            } else if matches!(route.family, 2 | 10) && route.table == 255 {
-                let own_local = route.kind == 2
-                    && route.prefix_len == if route.family == 2 { 32 } else { 128 }
-                    && route
-                        .destination
-                        .is_some_and(|destination| expected_addresses.contains(&destination));
-                if route.unsupported
-                    || route.flags != 0
-                    || !matches!(route.kind, 2..=5)
-                    || (Some(route.output) == ifindex && !own_local && !route.native_multicast)
-                {
-                    return Err(unsupported(
-                        "TUN requires representable local routes without alternate capture paths",
-                    ));
-                }
-            } else if matches!(route.family, 2 | 10) && matches!(route.table, 253 | 254) {
-                if !self.operator_tun_route(route, ifindex) {
-                    return Err(unsupported(
-                        "operator main/default routes must be verifiable and avoid the TUN",
-                    ));
-                }
-            } else if route.output != 0 && Some(route.output) == ifindex {
-                return Err(unsupported("another routing table selects the owned TUN"));
-            }
-        }
-        if stage.is_some() && seen_routes.len() != expected_routes.len() {
-            return Err(unsupported(
-                "TUN capture table is missing an exact guard or active route",
-            ));
-        }
-        for ipv6 in spec.families() {
-            let family = if ipv6 { 10 } else { 2 };
-            if !self.routes.iter().any(|route| {
-                route.family == family && route.table == 254 && route.kind == 1 && route.default
-                    && self.addresses.iter().any(|address| {
-                        address.family == family && address.index == route.output
-                            && address.unicast_source && address.preferred && address.scope == 0
-                            && address.flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED | 0x20) == 0
-                            && (family != 10 || !matches!(address.address, IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.to_ipv4_mapped().is_some()))
-                            && route.source.is_none_or(|source| source == address.address)
-                    })
-            }) {
-                return Err(unsupported("each enabled TUN family needs a non-TUN main default and usable uplink source"));
-            }
-        }
-        Ok(ready)
-    }
-
-    fn tun_link(&self, spec: &TunSpec<'_>, index: u32) -> bool {
-        let Ok(name) = interface_name(spec.name.as_bytes()) else {
-            return false;
-        };
-        self.links
-            .iter()
-            .any(|link| link.index == index && link.is_owned_tun(name, spec.mtu))
-    }
-
-    fn system_tun_rule(rule: &Rule) -> bool {
-        !rule.unsupported
-            && rule.flags == 0
-            && rule.action == 1
-            && rule.mark.is_none()
-            && rule.mask == 0
-            && rule.iif.is_none()
-            && matches!(
-                (rule.priority, rule.table),
-                (0, 255) | (32766, 254) | (32767, 253)
-            )
-    }
-
-    fn operator_tun_route(&self, route: &Route, owned: Option<u32>) -> bool {
-        if route.unsupported
-            || route.flags != 0
-            || !matches!(route.scope, 0 | 253)
-            || !matches!(route.kind, 1 | RTN_BLACKHOLE | 7 | FR_ACT_PROHIBIT | 9)
-        {
-            return false;
-        }
-        if route.kind != 1 {
-            return (route.output == 0
-                || (route.family == 10
-                    && self
-                        .links
-                        .iter()
-                        .any(|link| link.index == route.output && link.loopback)))
-                && route.gateway.is_none()
-                && route.source.is_none();
-        }
-        Some(route.output) != owned
-            && self.links.iter().any(|link| {
-                let direct_link = link.kind.is_none()
-                    || [
-                        b"veth".as_slice(),
-                        b"bridge",
-                        b"bond",
-                        b"vlan",
-                        b"macvlan",
-                        b"ipvlan",
-                        b"team",
-                    ]
-                    .iter()
-                    .any(|kind| interface_name(kind).ok() == link.kind);
-                link.index == route.output
-                    && link.flags & 1 != 0
-                    && !link.loopback
-                    && link.master == 0
-                    && direct_link
-            })
-            && route.source.is_none_or(|source| {
-                self.addresses.iter().any(|address| {
-                    address.index == route.output
-                        && address.address == source
-                        && address.unicast_source
-                        && address.preferred
-                        && address.flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED | 0x20) == 0
-                })
-            })
-    }
-
-    fn tun_rule_key(
-        &self,
-        spec: &TunSpec<'_>,
-        expected: &[TunRule],
-        rule: &Rule,
-        ifindex: u32,
-        cleanup: bool,
-    ) -> Option<TunRule> {
-        if rule.unsupported || !matches!(rule.family, 2 | 10) {
-            return None;
-        }
-        let name = interface_name(spec.name.as_bytes()).ok()?;
-        let selector = match (rule.mark, rule.mask, rule.iif) {
-            (Some(mark), u32::MAX, None) => TunRuleSelector::Fwmark(mark),
-            (None, 0, Some(iif)) if iif == name => TunRuleSelector::Iif,
-            (None, 0, None) => TunRuleSelector::All,
-            _ => return None,
-        };
-        let detached = cleanup
-            && selector == TunRuleSelector::Iif
-            && !self
-                .links
-                .iter()
-                .any(|link| link.index == ifindex || link.name == Some(name));
-        if rule.flags != if detached { FIB_RULE_IIF_DETACHED } else { 0 } {
-            return None;
-        }
-        if selector == TunRuleSelector::Iif && !detached && !self.tun_link(spec, ifindex) {
-            return None;
-        }
-        let action = match (rule.action, rule.table) {
-            (1, table) if table != 0 => TunRuleAction::Lookup(table),
-            (FR_ACT_PROHIBIT, 0) => TunRuleAction::Prohibit,
-            _ => return None,
-        };
-        let key = TunRule {
-            ipv6: rule.family == 10,
-            priority: rule.priority,
-            selector,
-            action,
-        };
-        expected.contains(&key).then_some(key)
-    }
-
-    fn tun_route_key(&self, spec: &TunSpec<'_>, route: &Route, ifindex: u32) -> Option<TunRoute> {
-        if route.unsupported
-            || route.protocol != RTPROT_STATIC
-            || route.flags != 0
-            || route.gateway.is_some()
-            || route.source.is_some()
-            || route.preference != 0
-        {
-            return None;
-        }
-        let kind = match route.kind {
-            RTN_BLACKHOLE
-                if route.scope == 0
-                    && (route.output == 0
-                        || (route.family == 10
-                            && self
-                                .links
-                                .iter()
-                                .any(|link| link.index == route.output && link.loopback))) =>
-            {
-                TunRouteKind::Blackhole
-            }
-            1 if ifindex != 0
-                && route.output == ifindex
-                && self.tun_link(spec, ifindex)
-                && route.scope == if route.family == 2 { 253 } else { 0 } =>
-            {
-                TunRouteKind::Unicast { oif: ifindex }
-            }
-            _ => return None,
-        };
-        let key = TunRoute {
-            table: route.table,
-            destination: route.destination?,
-            prefix_len: route.prefix_len,
-            kind,
-            metric: route.metric,
-        };
-        let metric = match kind {
-            TunRouteKind::Blackhole => TUN_GUARD_METRIC,
-            TunRouteKind::Unicast { .. } => TUN_CAPTURE_METRIC,
-        };
-        (key.table == spec.table
-            && key.metric == metric
-            && spec.capture.contains(&(key.destination, key.prefix_len)))
-        .then_some(key)
-    }
-
-    fn tun_readback(&self, spec: &TunSpec<'_>, ifindex: u32) -> io::Result<TunReadback> {
-        let expected_rules = spec.rules();
-        let mut links = self.links.iter().filter(|link| link.index == ifindex);
-        let link = links.next();
-        if links.next().is_some() {
-            return Err(malformed("duplicate TUN readback ifindex"));
-        }
-        let name = interface_name(spec.name.as_bytes())?;
-        let kind = interface_name(b"tun")?;
-        let tun = link.filter(|link| {
-            link.name == Some(name) && link.kind == Some(kind) && link.arphrd == libc::ARPHRD_NONE
-        });
-        let mut readback = TunReadback {
-            link: link.is_some(),
-            owned_tun: tun.is_some(),
-            num_queues: tun.and_then(|link| link.tun_queues),
-            num_disabled_queues: tun.and_then(|link| link.tun_disabled_queues),
-            addresses: self
-                .addresses
-                .iter()
-                .filter(|address| address.index == ifindex)
-                .map(|address| (address.address, address.prefix_len))
-                .collect(),
-            routes: Vec::new(),
-            rules: Vec::new(),
-        };
-        for route in self.routes.iter().filter(|route| route.table == spec.table) {
-            let destination = route
-                .destination
-                .ok_or_else(|| malformed("unrepresentable route in TUN cleanup table"))?;
-            readback.routes.push((
-                route.table,
-                destination,
-                route.prefix_len,
-                route.metric,
-                self.tun_route_key(spec, route, ifindex),
-            ));
-        }
-        for rule in self
-            .rules
-            .iter()
-            .filter(|rule| (spec.rule_priority..=spec.rule_priority + 4).contains(&rule.priority))
-        {
-            if !matches!(rule.family, 2 | 10) {
-                return Err(unsupported(
-                    "unrepresentable rule family in TUN cleanup priority range",
-                ));
-            }
-            readback.rules.push((
-                rule.family == 10,
-                rule.priority,
-                self.tun_rule_key(spec, &expected_rules, rule, ifindex, true),
-            ));
-        }
-        Ok(readback)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    mod tun;
+    pub(super) fn capture_link_body(index: u32, mtu: u32, flags: u32) -> Vec<u8> {
+        let mut body = vec![0; 16];
+        body[2..4].copy_from_slice(&1u16.to_ne_bytes());
+        body[4..8].copy_from_slice(&index.to_ne_bytes());
+        body[8..12].copy_from_slice(&flags.to_ne_bytes());
+        attribute(&mut body, 1, &[2; 6]);
+        attribute(&mut body, 4, &mtu.to_ne_bytes());
+        attribute(&mut body, 31, &2u32.to_ne_bytes());
+        attribute(&mut body, 32, &2u32.to_ne_bytes());
+        body
+    }
 
     pub(super) fn dump_message(sequence: u32, kind: u16, flags: u16, body: &[u8]) -> Vec<u8> {
         let mut bytes = capture_notification(kind, body);
@@ -2836,352 +1366,6 @@ mod tests {
         bytes
     }
 
-    fn capture_link_body(index: u32, mtu: u32, flags: u32) -> Vec<u8> {
-        let mut body = vec![0; 16];
-        body[2..4].copy_from_slice(&1u16.to_ne_bytes());
-        body[4..8].copy_from_slice(&index.to_ne_bytes());
-        body[8..12].copy_from_slice(&flags.to_ne_bytes());
-        attribute(&mut body, 1, &[2; 6]);
-        attribute(&mut body, 4, &mtu.to_ne_bytes());
-        attribute(&mut body, 31, &2u32.to_ne_bytes());
-        attribute(&mut body, 32, &2u32.to_ne_bytes());
-        body
-    }
-
-    #[test]
-    fn numbered_bond_members_share_logical_vlan_realms() {
-        let mut snapshot = topology();
-        let mut root = capture_link_body(10, 1500, 1);
-        attribute(&mut root, 3, b"bond0\0");
-        let mut data = Vec::new();
-        attribute(&mut data, 1, &[4]);
-        attribute(&mut data, 14, &[2]);
-        let mut info = Vec::new();
-        attribute(&mut info, 1, b"bond\0");
-        attribute(&mut info, 2, &data);
-        attribute(&mut root, 18, &info);
-        snapshot.push(16, &root).unwrap();
-        for (index, name) in [(11, b"member0\0"), (12, b"member1\0")] {
-            let mut member = capture_link_body(index, 1500, 1);
-            attribute(&mut member, 3, name);
-            attribute(&mut member, 10, &10u32.to_ne_bytes());
-            snapshot.push(16, &member).unwrap();
-        }
-        let mut vlan = capture_link_body(13, 1400, 1);
-        attribute(&mut vlan, 3, b"bond0.7\0");
-        attribute(&mut vlan, 5, &10u32.to_ne_bytes());
-        let mut vlan_data = Vec::new();
-        attribute(&mut vlan_data, 1, &7u16.to_ne_bytes());
-        let mut vlan_info = Vec::new();
-        attribute(&mut vlan_info, 1, b"vlan\0");
-        attribute(&mut vlan_info, 2, &vlan_data);
-        attribute(&mut vlan, 18, &vlan_info);
-        snapshot.push(16, &vlan).unwrap();
-        snapshot.addresses.push(xdp_address(2, 10));
-        let realms = capture_layout_snapshot(&snapshot, &["bond0".into()]).unwrap();
-        assert_eq!(realms.len(), 2);
-        assert_eq!(realms[0].logical_ifindex, 10);
-        assert_eq!(realms[0].root_ifindex, 10);
-        assert_eq!(realms[0].members, ["member0", "member1"]);
-        assert_eq!(realms[1].members, realms[0].members);
-        assert_eq!(realms[1].logical_ifindex, 13);
-        assert_eq!(realms[1].root_ifindex, 10);
-        assert_eq!(realms[1].vlan_count, 1);
-        assert_eq!(realms[1].tpid, [0x8100, 0]);
-        assert_eq!(realms[1].vid, [7, 0]);
-        snapshot
-            .links
-            .iter_mut()
-            .find(|link| link.index == 10)
-            .unwrap()
-            .bond = Some((4, 5));
-        assert!(capture_layout_snapshot(&snapshot, &["bond0".into()]).is_err());
-    }
-
-    #[test]
-    fn capture_watch_ignores_carrier_statistics_and_other_devices() {
-        let mut snapshot = Snapshot::default();
-        snapshot
-            .push(16, &capture_link_body(2, 1500, 0x10001))
-            .unwrap();
-        let watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
-            buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
-            links: snapshot.links,
-            programs: Vec::new(),
-            invalidated: false,
-            ipv4_broadcasts: [Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS],
-            broadcast_count: 0,
-        };
-        let mut carrier = capture_link_body(2, 1500, 1);
-        attribute(&mut carrier, 23, &[0; 32]);
-        assert!(
-            !watch
-                .datagram(&capture_notification(16, &carrier), |_| Ok(
-                    crate::XdpState::default()
-                ))
-                .unwrap()
-        );
-        for kind in [16, 17] {
-            let mut other = vec![0; 16];
-            other[2..4].copy_from_slice(&512u16.to_ne_bytes());
-            other[4..8].copy_from_slice(&9u32.to_ne_bytes());
-            attribute(&mut other, 3, b"pppoe0\0");
-            assert!(
-                !watch
-                    .datagram(&capture_notification(kind, &other), |_| panic!(
-                        "unrelated program readback"
-                    ))
-                    .unwrap()
-            );
-        }
-        let address = address_body(10, 9, &[0x20; 16], None);
-        assert!(
-            watch
-                .datagram(&capture_notification(20, &address), |_| panic!(
-                    "address program readback"
-                ))
-                .unwrap()
-        );
-        for kind in [24, 25, 32, 33] {
-            let mut body = vec![0; 12];
-            body[0] = 2;
-            attribute(&mut body, 99, &[1, 2, 3, 4]);
-            assert!(
-                !watch
-                    .datagram(&capture_notification(kind, &body), |_| panic!(
-                        "route or rule program readback"
-                    ))
-                    .unwrap()
-            );
-        }
-    }
-
-    #[test]
-    fn capture_watch_rejects_new_captured_bond_member() {
-        let mut snapshot = Snapshot::default();
-        let mut bond = capture_link_body(10, 1500, 1);
-        let mut info = Vec::new();
-        attribute(&mut info, 1, b"bond\0");
-        attribute(&mut bond, 18, &info);
-        snapshot.push(16, &bond).unwrap();
-        let watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
-            buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
-            links: snapshot.links,
-            programs: Vec::new(),
-            invalidated: false,
-            ipv4_broadcasts: [Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS],
-            broadcast_count: 0,
-        };
-        assert!(
-            !watch
-                .datagram(&capture_notification(16, &bond), |_| Ok(
-                    crate::XdpState::default()
-                ))
-                .unwrap()
-        );
-        let mut member = capture_link_body(11, 1500, 1);
-        attribute(&mut member, 10, &10u32.to_ne_bytes());
-        assert!(
-            watch
-                .datagram(&capture_notification(16, &member), |_| panic!(
-                    "unknown program readback"
-                ))
-                .is_err()
-        );
-        let mut other = capture_link_body(11, 1500, 1);
-        attribute(&mut other, 10, &12u32.to_ne_bytes());
-        assert!(
-            !watch
-                .datagram(&capture_notification(16, &other), |_| panic!(
-                    "unknown program readback"
-                ))
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn capture_watch_rejects_identity_loss_and_unregistered_programs() {
-        let mut snapshot = Snapshot::default();
-        let baseline = capture_link_body(2, 1500, 1);
-        snapshot.push(16, &baseline).unwrap();
-        let mut watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
-            buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
-            links: snapshot.links,
-            programs: Vec::new(),
-            invalidated: false,
-            ipv4_broadcasts: [Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS],
-            broadcast_count: 0,
-        };
-        assert!(
-            watch
-                .datagram(
-                    &capture_notification(16, &capture_link_body(2, 9000, 1)),
-                    |_| Ok(crate::XdpState::default())
-                )
-                .is_err()
-        );
-        for range in [20..26, 40..44, 48..52] {
-            let mut changed = baseline.clone();
-            changed[range].fill(7);
-            assert!(
-                watch
-                    .datagram(&capture_notification(16, &changed), |_| Ok(
-                        crate::XdpState::default()
-                    ))
-                    .is_err()
-            );
-        }
-        let mut mastered = baseline.clone();
-        attribute(&mut mastered, 10, &9u32.to_ne_bytes());
-        assert!(
-            watch
-                .datagram(&capture_notification(16, &mastered), |_| Ok(
-                    crate::XdpState::default()
-                ))
-                .is_err()
-        );
-        assert!(
-            watch
-                .datagram(&capture_notification(17, &baseline), |_| Ok(
-                    crate::XdpState::default()
-                ))
-                .is_err()
-        );
-        assert!(
-            watch
-                .datagram(&[0; 7], |_| Ok(crate::XdpState::default()))
-                .is_err()
-        );
-        let owned = crate::XdpState {
-            attached: 1,
-            prog_id: 17,
-            drv_prog_id: 17,
-            ..crate::XdpState::default()
-        };
-        assert!(
-            watch
-                .datagram(&capture_notification(16, &baseline), |_| Ok(owned))
-                .is_err()
-        );
-        watch.expect_program(2, 17);
-        assert!(
-            !watch
-                .datagram(&capture_notification(16, &baseline), |_| Ok(owned))
-                .unwrap()
-        );
-        let foreign = crate::XdpState {
-            prog_id: 18,
-            drv_prog_id: 18,
-            ..owned
-        };
-        assert!(
-            watch
-                .datagram(&capture_notification(16, &baseline), |_| Ok(foreign))
-                .is_err()
-        );
-        assert_eq!(
-            watch
-                .check_with(|_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ENOBUFS)
-        );
-        assert!(
-            watch
-                .check_with(|_| panic!("lost watch cannot regain authority"))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn capture_watch_buffer_budget_covers_overlap_and_returns_on_drop() {
-        let budget = MemoryBudget::new(2 * RTNL_BUFFER_BYTES);
-        let occupied = budget.reserve(1).unwrap();
-        let first = CaptureBuffer::new(&budget).unwrap();
-        assert_eq!(first.bytes.len(), RTNL_BUFFER_BYTES);
-        assert_eq!(budget.used(), RTNL_BUFFER_BYTES + 1);
-
-        let error = CaptureBuffer::new(&budget).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
-        assert_eq!(budget.used(), RTNL_BUFFER_BYTES + 1);
-
-        drop(occupied);
-        let replacement = CaptureBuffer::new(&budget).unwrap();
-        assert_eq!(budget.used(), 2 * RTNL_BUFFER_BYTES);
-        drop(first);
-        assert_eq!(budget.used(), RTNL_BUFFER_BYTES);
-        drop(replacement);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn gateway_checks_defaults_in_every_table_and_nexthop_member() {
-        let mut snapshot = topology();
-        assert!(check_gateway_defaults_snapshot(&snapshot, &[2]).is_ok());
-        snapshot.routes.push(xdp_route(2, 900, 2, true, 1));
-        assert!(check_gateway_defaults_snapshot(&snapshot, &[2]).is_err());
-        snapshot.routes.pop();
-        let mut route = xdp_route(2, 900, 0, true, 1);
-        route.nexthop = Some(40);
-        snapshot.routes.push(route);
-        snapshot.nexthops.push(Nexthop {
-            id: 40,
-            output: 0,
-            group: vec![41, 42],
-            unsupported: false,
-        });
-        snapshot.nexthops.push(Nexthop {
-            id: 41,
-            output: 3,
-            group: Vec::new(),
-            unsupported: false,
-        });
-        snapshot.nexthops.push(Nexthop {
-            id: 42,
-            output: 2,
-            group: Vec::new(),
-            unsupported: false,
-        });
-        assert!(check_gateway_defaults_snapshot(&snapshot, &[2]).is_err());
-        snapshot.nexthops[2].output = 3;
-        assert!(check_gateway_defaults_snapshot(&snapshot, &[2]).is_ok());
-        snapshot.nexthops[2].group.push(40);
-        assert!(check_gateway_defaults_snapshot(&snapshot, &[2]).is_err());
-    }
-
-    #[test]
-    fn tun_notifications_distinguish_unrelated_and_owned_objects() {
-        let spec = TunWatch {
-            name: "tun0".into(),
-            mtu: 1500,
-            queues: 1,
-            address4: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            address6: None,
-            table: 100,
-            rule_priority: 1000,
-            bypass_mark: 128,
-            capture: vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8)],
-        };
-        let message = |kind: u16, body: &[u8]| {
-            let length = 16 + body.len();
-            let mut bytes = vec![0; 16];
-            bytes[..4].copy_from_slice(&(length as u32).to_ne_bytes());
-            bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
-            bytes.extend_from_slice(body);
-            bytes.resize((length + 3) & !3, 0);
-            bytes
-        };
-        let other = address_body(2, 3, &[198, 51, 100, 1], None);
-        let owned = address_body(2, 9, &[192, 0, 2, 1], None);
-        let spec = spec.spec();
-        assert!(!tun_notifications(&message(20, &other), &spec, 9).unwrap());
-        assert!(tun_notifications(&message(21, &owned), &spec, 9).unwrap());
-        assert!(tun_notifications(&[1, 2, 3], &spec, 9).is_err());
-    }
-
     pub(super) fn attribute(bytes: &mut Vec<u8>, kind: u16, value: &[u8]) {
         let length = value.len() + 4;
         bytes.extend_from_slice(&(length as u16).to_ne_bytes());
@@ -3190,7 +1374,12 @@ mod tests {
         bytes.resize((bytes.len() + 3) & !3, 0);
     }
 
-    fn address_body(family: u8, index: u32, address: &[u8], local: Option<&[u8]>) -> Vec<u8> {
+    pub(super) fn address_body(
+        family: u8,
+        index: u32,
+        address: &[u8],
+        local: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut body = vec![0; 8];
         body[0] = family;
         body[1] = if family == 2 { 32 } else { 128 };
@@ -3202,7 +1391,12 @@ mod tests {
         body
     }
 
-    fn local_route_body(family: u8, prefix: u8, kind: u8, destination: Option<&[u8]>) -> Vec<u8> {
+    pub(super) fn local_route_body(
+        family: u8,
+        prefix: u8,
+        kind: u8,
+        destination: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut body = vec![0; 12];
         body[0] = family;
         body[1] = prefix;
@@ -3336,7 +1530,7 @@ mod tests {
         snapshot.links.pop().unwrap()
     }
 
-    fn xdp_address(family: u8, index: u32) -> Address {
+    pub(super) fn xdp_address(family: u8, index: u32) -> Address {
         let ip = if family == 2 {
             vec![192, 0, 2, 1]
         } else {
@@ -3349,7 +1543,7 @@ mod tests {
         snapshot.addresses.pop().unwrap()
     }
 
-    fn xdp_rule(family: u8, priority: u32, table: u32, mark: Option<u32>) -> Rule {
+    pub(super) fn xdp_rule(family: u8, priority: u32, table: u32, mark: Option<u32>) -> Rule {
         let mut body = vec![0; 12];
         body[0] = family;
         body[7] = 1;
@@ -3364,7 +1558,7 @@ mod tests {
         snapshot.rules.pop().unwrap()
     }
 
-    fn xdp_route(family: u8, table: u32, output: u32, default: bool, kind: u8) -> Route {
+    pub(super) fn xdp_route(family: u8, table: u32, output: u32, default: bool, kind: u8) -> Route {
         let mut body = vec![0; 12];
         body[0] = family;
         body[7] = kind;
@@ -3384,7 +1578,7 @@ mod tests {
         snapshot.routes.pop().unwrap()
     }
 
-    fn topology() -> Snapshot {
+    pub(super) fn topology() -> Snapshot {
         Snapshot {
             links: vec![xdp_link(2, true, false), xdp_link(3, true, false)],
             addresses: vec![xdp_address(2, 3)],

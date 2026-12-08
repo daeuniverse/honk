@@ -16,6 +16,48 @@ mod realm;
 #[cfg(target_os = "linux")]
 mod tun_direct;
 
+#[cfg(target_os = "linux")]
+impl PacketScope {
+    pub(crate) fn physical_fixture(
+        cfg: Config,
+        budget: Arc<MemoryBudget>,
+        limits: RuntimeLimits,
+        now: Instant,
+    ) -> io::Result<(Self, PacketOwner)> {
+        let size = usize::from(cfg.mtu.max(1280));
+        Self::new_partition(
+            cfg,
+            budget,
+            limits,
+            now,
+            TxCaps::NONE,
+            size,
+            ScopeId::allocate().unwrap(),
+            0,
+            1,
+            None,
+            true,
+            None,
+        )
+    }
+
+    pub(crate) fn receive_physical_fixture(
+        &self,
+        peers: &Arc<crate::xdp::worker::PeerAuthority>,
+        packet: &[u8],
+        path: crate::xdp::ReturnPath,
+        now: Instant,
+    ) -> Option<impl Drop + use<>> {
+        let (_, _, work) = self
+            .receive_realm_timed(packet, now, now, &mut None, true, |src, pending| {
+                peers.retain(self.scope(), src, path, now, pending)
+            })
+            .unwrap();
+        self.after_receive();
+        work
+    }
+}
+
 fn config() -> Config {
     let mut cfg = Config::new([37; 32]);
     cfg.mode = Mode::Transparent {

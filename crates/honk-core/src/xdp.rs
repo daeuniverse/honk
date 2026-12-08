@@ -158,23 +158,6 @@ pub(crate) struct ReturnPath {
     pub(crate) vlan_count: u8,
 }
 
-#[cfg(test)]
-struct Peer {
-    scope: ScopeId,
-    address: IpAddr,
-    path: ReturnPath,
-    last_seen: Instant,
-    conflict: Option<Instant>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct PeerPolicy {
-    retained: bool,
-    output: bool,
-    evict: Option<usize>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PressureCounters {
     peer_full: u64,

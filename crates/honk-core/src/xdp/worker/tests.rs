@@ -219,6 +219,64 @@ fn source(port: u16, flags: Option<u8>) -> honk_netstack::ValidatedSource {
     }
 }
 
+impl Shared {
+    pub(in crate::xdp) fn peer_last_seen(
+        &self,
+        scope: ScopeId,
+        address: IpAddr,
+    ) -> Option<Instant> {
+        self.peers
+            .slots
+            .lock()
+            .iter()
+            .find(|p| p.scope == scope && p.address == address)
+            .map(|p| p.last_seen)
+    }
+
+    pub(in crate::xdp) fn fill_quiescent(&self, scope: ScopeId, now: Instant) -> PeerHold {
+        let start = self.peer_count();
+        let mut added = (start..PEERS).map(|n| {
+            let mut udp = source(41000, None);
+            udp.src
+                .set_ip(std::net::Ipv4Addr::from(0xc633_0000 + n as u32).into());
+            let seen = now + Duration::from_secs(u64::from(n != start));
+            self.peers.retain(scope, udp, path(), seen, false).unwrap()
+        });
+        let oldest = added.next().unwrap();
+        added.for_each(drop);
+        oldest
+    }
+}
+
+#[test]
+fn non_unicast_sources_do_not_acquire_a_peer_slot() {
+    let budget = MemoryBudget::new(PeerAuthority::STORAGE);
+    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    for (address, mac) in [
+        ("0.0.0.0", [2; 6]),
+        ("::", [2; 6]),
+        ("224.0.0.1", [2; 6]),
+        ("ff02::1", [2; 6]),
+        ("192.0.2.1", [1; 6]),
+        ("192.0.2.1", [0xff; 6]),
+    ] {
+        let mut udp = source(41000, None);
+        udp.src.set_ip(address.parse().unwrap());
+        assert!(
+            peers
+                .retain(
+                    ScopeId::HOST,
+                    udp,
+                    ReturnPath { mac, ..path() },
+                    Instant::now(),
+                    false
+                )
+                .is_none()
+        );
+        assert!(peers.slots.lock().is_empty());
+    }
+}
+
 fn envelope(shared: &Shared, number: u8, scope: ScopeId, at: Instant) -> Envelope {
     let first = [number; 4];
     let last = [number + 1; 3];

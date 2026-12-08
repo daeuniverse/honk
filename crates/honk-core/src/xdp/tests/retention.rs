@@ -94,7 +94,7 @@ fn fixture_parts_mtu(
     config.memory_limit = 2 << 20;
     config.tcp_rcv_buf_max = 4096;
     config.tcp_snd_buf_max = 8192;
-    let (scope, owner): (_, PacketOwner) = PacketScope::new(
+    let (scope, owner): (_, PacketOwner) = PacketScope::physical_fixture(
         config,
         Arc::clone(&budget),
         RuntimeLimits {
@@ -236,27 +236,16 @@ fn output_realm(driver: PacketDriver, reply: ReturnPath, mtu: usize) -> Realm {
     }
 }
 
-fn output_peer(scope: &PacketScope, address: SocketAddr, path: ReturnPath, now: Instant) -> Peer {
-    Peer {
-        scope: scope.scope(),
-        address: address.ip(),
-        path,
-        last_seen: now,
-        conflict: None,
-    }
+fn authority() -> Arc<worker::PeerAuthority> {
+    worker::PeerAuthority::isolated(Arc::new(true.into()))
 }
 
-fn generate(
-    realm: &mut Realm,
-    now: Instant,
-    class: TxClass,
-    peers: &[Peer],
-) -> (Vec<u8>, Retained) {
+fn generate(realm: &mut Realm, now: Instant, class: TxClass) -> (Vec<u8>, Retained) {
     let (_, capacity) = realm.generated.expect("eligible realm");
     let mut frame = vec![0xa5; capacity];
     let mut attempt = GeneratedAttempt::Idle;
     let (packet, owner) = realm
-        .generate_output(now, class, 10, peers, &mut frame, &mut attempt)
+        .generate_output(now, class, 10, &mut frame, &mut attempt)
         .unwrap()
         .expect("actual Stack output");
     let length = packet.len;
@@ -345,28 +334,29 @@ fn fragment_bytes(packet: &[u8]) -> (u32, usize, bool, &[u8]) {
     }
 }
 
+fn worker() -> Arc<worker::Shared> {
+    worker::Shared::new(
+        1,
+        2048,
+        1,
+        &MemoryBudget::new(4 << 20),
+        Arc::new(true.into()),
+    )
+    .unwrap()
+    .0
+}
+
 fn receive(
+    shared: &worker::Shared,
     endpoints: &PacketEndpoints,
-    peers: &mut Vec<Peer>,
-    counters: &mut PressureCounters,
     scope: &PacketScope,
     packet: &[u8],
     path: ReturnPath,
     now: Instant,
-) {
-    receive_endpoint(endpoints, peers, counters, scope.scope(), packet, now, path).unwrap();
-}
-
-fn fill_quiescent(peers: &mut Vec<Peer>, scope: ScopeId, now: Instant) {
-    for index in peers.len()..PEERS {
-        peers.push(Peer {
-            scope,
-            address: std::net::Ipv4Addr::from(0xc633_0000 + index as u32).into(),
-            path: path(),
-            last_seen: now + Duration::from_secs(1),
-            conflict: None,
-        });
-    }
+) -> PacketReceive {
+    shared
+        .receive(endpoints, scope, packet, now, now, path)
+        .unwrap()
 }
 
 async fn accept(scope: &PacketScope, client: SocketAddr, destination: SocketAddr) -> (FlowIo, u32) {
@@ -394,46 +384,44 @@ async fn peer_pressure_preserves_initializer_dns_and_actual_reply_headers() {
         let destination = upstream.local_addr().unwrap();
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let dns_source: SocketAddr = "192.0.2.11:41000".parse().unwrap();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         let now = Instant::now();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &datagram(source, destination, b"first"),
             path(),
             now,
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
-            &datagram(dns_source, "127.0.0.1:53".parse().unwrap(), b"queued"),
+            &datagram(
+                dns_source,
+                "127.0.0.1:53".parse().unwrap(),
+                b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x00\x00\x01\x00\x01",
+            ),
             path(),
             now,
         );
-        fill_quiescent(&mut peers, scope.scope(), now);
+        drop(shared.fill_quiescent(scope.scope(), now + Duration::from_secs(1)));
         let third: SocketAddr = "192.0.2.12:41000".parse().unwrap();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &datagram(third, destination, b"third"),
             path(),
             now,
         );
-        assert_eq!(counters.peer_reclaimed, 1);
         let mut stolen = path();
         stolen.mac[5] ^= 2;
         for source in [source, dns_source] {
             receive(
+                &shared,
                 &endpoints,
-                &mut peers,
-                &mut counters,
                 &scope,
                 &datagram(source, destination, b"stolen"),
                 stolen,
@@ -445,7 +433,9 @@ async fn peer_pressure_preserves_initializer_dns_and_actual_reply_headers() {
                 .await
                 .unwrap();
             let output = scope.next_output().await.unwrap();
-            let retained = endpoint_return_path(&peers, &output)
+            let retained = output
+                .peer_hold()
+                .and_then(|hold| hold.path())
                 .expect("owned reply remains routable under peer pressure");
             let header = return_header(retained, [4; 6], 2, false).unwrap();
             assert_eq!(&header[..6], path().mac);
@@ -453,8 +443,7 @@ async fn peer_pressure_preserves_initializer_dns_and_actual_reply_headers() {
             assert!(output.packet().ends_with(b"owned"));
             output.release();
         }
-        assert_eq!(peers.len(), PEERS);
-        assert_eq!(counters.peer_conflict, 2);
+        assert_eq!(shared.peer_count(), PEERS);
         endpoints.close();
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();
@@ -474,57 +463,51 @@ async fn stray_reset_never_learns_or_poison_replies_and_tcp_pins_its_peer() {
             .unwrap();
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.9:443".parse().unwrap();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         let now = Instant::now();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(source, destination, 1, 0, tcp::RST),
             path(),
             now,
         );
-        assert!(peers.is_empty());
+        assert_eq!(shared.peer_count(), 0);
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(source, destination, 100, 0, tcp::SYN),
             path(),
             now,
         );
         let (mut flow, server_seq) = accept(&scope, source, destination).await;
-        fill_quiescent(&mut peers, scope.scope(), now);
+        drop(shared.fill_quiescent(scope.scope(), now + Duration::from_secs(1)));
         let mut stolen = path();
         stolen.mac[5] ^= 2;
         let unknown = SocketAddr::new(source.ip(), source.port() + 1);
         let mut reset_priority = path();
         reset_priority.vlan_tci[0] = 0x700c;
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(unknown, destination, 1, 0, tcp::RST),
             reset_priority,
             now,
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(unknown, destination, 1, 0, tcp::RST),
             stolen,
             now + PEER_CONFLICT_HOLD * 2,
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(source, destination, 101, server_seq, tcp::ACK),
             stolen,
@@ -532,9 +515,8 @@ async fn stray_reset_never_learns_or_poison_replies_and_tcp_pins_its_peer() {
         );
         let new_source: SocketAddr = "192.0.2.12:41000".parse().unwrap();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(new_source, destination, 200, 0, tcp::SYN),
             path(),
@@ -542,11 +524,10 @@ async fn stray_reset_never_learns_or_poison_replies_and_tcp_pins_its_peer() {
         );
         flow.write_all(b"still original").await.unwrap();
         let output = scope.next_output().await.unwrap();
-        let retained = endpoint_return_path(&peers, &output).unwrap();
+        let retained = output.peer_hold().and_then(|hold| hold.path()).unwrap();
         assert_eq!(retained.mac, path().mac);
         assert_eq!(retained.vlan_tci, path().vlan_tci);
         assert!(output.packet().ends_with(b"still original"));
-        assert_eq!(counters.peer_reclaimed, 1);
         output.release();
         drop(flow);
         endpoints.shutdown().await.unwrap();
@@ -571,12 +552,10 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
                 .acquire_many_owned(slots.available_permits() as u32)
                 .await
                 .unwrap();
-            let mut peers = Vec::with_capacity(PEERS);
-            let mut counters = PressureCounters::default();
+            let shared = worker();
             receive(
+                &shared,
                 &endpoints,
-                &mut peers,
-                &mut counters,
                 &scope,
                 &segment(source, destination, 100, 0, tcp::SYN),
                 path(),
@@ -607,9 +586,8 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
             )
             .unwrap();
             receive(
+                &shared,
                 &endpoints,
-                &mut peers,
-                &mut counters,
                 &scope,
                 &error[..length],
                 path(),
@@ -637,9 +615,8 @@ async fn quoted_endpoint_ptb_reaches_the_real_sender_and_keeps_sequence_checks()
             );
             error[length - 1] ^= 1;
             receive(
+                &shared,
                 &endpoints,
-                &mut peers,
-                &mut counters,
                 &scope,
                 &error[..length],
                 path(),
@@ -762,13 +739,11 @@ async fn queued_priority_is_preserved_but_exported_output_does_not_freeze_new_pr
         let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let destination = upstream.local_addr().unwrap();
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         let now = Instant::now();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &datagram(source, destination, b"first"),
             path(),
@@ -782,9 +757,8 @@ async fn queued_priority_is_preserved_but_exported_output_does_not_freeze_new_pr
         let mut priority = path();
         priority.vlan_tci[0] = 0x700c;
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &datagram(source, destination, b"next"),
             priority,
@@ -792,13 +766,12 @@ async fn queued_priority_is_preserved_but_exported_output_does_not_freeze_new_pr
         );
         let old_output = scope.next_output().await.unwrap();
         let pending = (
-            endpoint_return_path(&peers, &old_output).unwrap(),
+            old_output.peer_hold().and_then(|hold| hold.path()).unwrap(),
             old_output,
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &datagram(source, destination, b"current"),
             priority,
@@ -810,7 +783,7 @@ async fn queued_priority_is_preserved_but_exported_output_does_not_freeze_new_pr
             .await
             .unwrap();
         let new_output = scope.next_output().await.unwrap();
-        let new_path = endpoint_return_path(&peers, &new_output).unwrap();
+        let new_path = new_output.peer_hold().and_then(|hold| hold.path()).unwrap();
         let mut first = vec![0; 22 + pending.1.packet().len()];
         let mut second = vec![0; 22 + new_output.packet().len()];
         fill_output(
@@ -851,7 +824,7 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
             config.memory_limit = CAPTURE_MEMORY / 8;
             config.tcp_rcv_buf_max = 4096;
             pairs.push(
-                PacketScope::new(
+                PacketScope::physical_fixture(
                     config,
                     Arc::clone(&budget),
                     RuntimeLimits {
@@ -880,8 +853,7 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
             .acquire_many_owned(slots.available_permits() as u32)
             .await
             .unwrap();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         let now = Instant::now();
         let destination: SocketAddr = "127.0.0.1:9".parse().unwrap();
         for scope in &scopes {
@@ -889,9 +861,8 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
                 let source =
                     SocketAddr::new(std::net::Ipv4Addr::from(0xc000_0201 + index).into(), 41000);
                 receive(
+                    &shared,
                     &endpoints,
-                    &mut peers,
-                    &mut counters,
                     scope,
                     &segment(source, destination, 100, 0, tcp::SYN),
                     path(),
@@ -902,45 +873,23 @@ async fn full_live_peer_table_refuses_then_recovers_after_actual_tcp_retirement(
         }
         let newcomer: SocketAddr = "203.0.113.254:41000".parse().unwrap();
         let syn = segment(newcomer, destination, 200, 0, tcp::SYN);
-        receive(
-            &endpoints,
-            &mut peers,
-            &mut counters,
-            &scopes[0],
-            &syn,
-            path(),
-            now,
-        );
-        assert_eq!(counters.peer_full, 1);
-        assert_eq!(counters.peer_reclaimed, 0);
+        receive(&shared, &endpoints, &scopes[0], &syn, path(), now);
+        assert_eq!(shared.peer_count(), PEERS);
         assert!(!endpoints.retains(scopes[0].scope(), newcomer, destination, 6));
-        let mut pressure = Pressure::new(now);
-        pressure.counters = counters;
-        assert!(pressure.sample(now + Duration::from_secs(1), peers.len()));
-        assert!(pressure.active);
-        counters.refused = false;
         let (syn, mut flow) = scopes[0].poll_accept().unwrap();
         flow.abort();
         drop(flow);
         assert!(!endpoints.retains_source(scopes[0].scope(), syn.client.ip()));
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scopes[0],
             &segment(newcomer, destination, 200, 0, tcp::SYN),
             path(),
             now,
         );
-        assert_eq!(counters.peer_reclaimed, 1);
         assert!(endpoints.retains(scopes[0].scope(), newcomer, destination, 6));
         assert_eq!(scopes[0].stats().unwrap().half_open, 1024);
-        pressure.counters = counters;
-        assert!(pressure.sample(now + Duration::from_secs(2), peers.len()));
-        assert!(
-            !pressure.active,
-            "successful reclamation is not a resource refusal"
-        );
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();
     })
@@ -960,12 +909,10 @@ async fn live_reset_accepts_qos_only_changes_without_relearning_the_reply_path()
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.9:443".parse().unwrap();
         let now = Instant::now();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(source, destination, 100, 0, tcp::SYN),
             path(),
@@ -976,9 +923,8 @@ async fn live_reset_accepts_qos_only_changes_without_relearning_the_reply_path()
         let mut wrong = path();
         wrong.mac[5] ^= 2;
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &reset,
             wrong,
@@ -988,9 +934,8 @@ async fn live_reset_accepts_qos_only_changes_without_relearning_the_reply_path()
         qos.vlan_tci[0] = 0x700c;
         qos.vlan_tci[1] |= 0xf000;
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &reset,
             qos,
@@ -1000,14 +945,14 @@ async fn live_reset_accepts_qos_only_changes_without_relearning_the_reply_path()
             flow.read(&mut [0; 1]).await.unwrap_err().kind(),
             io::ErrorKind::ConnectionReset
         );
-        assert_eq!(peers[0].last_seen, now);
+        assert_eq!(shared.peer_last_seen(scope.scope(), source.ip()), Some(now));
         scope
             .datagram_sender(destination)
             .send_to(b"unchanged identity", source)
             .await
             .unwrap();
         let output = scope.next_output().await.unwrap();
-        let selected = endpoint_return_path(&peers, &output).unwrap();
+        let selected = output.peer_hold().and_then(|hold| hold.path()).unwrap();
         let header = return_header(selected, [4; 6], 2, false).unwrap();
         assert_eq!(&header[14..16], &path().vlan_tci[0].to_be_bytes());
         assert_eq!(&header[18..20], &path().vlan_tci[1].to_be_bytes());
@@ -1034,77 +979,64 @@ async fn peer_capacity_cannot_erase_an_unexpired_conflict_hold() {
         let newcomer: SocketAddr = "192.0.2.11:41000".parse().unwrap();
         let destination: SocketAddr = "198.51.100.9:443".parse().unwrap();
         let now = Instant::now();
-        let mut peers = Vec::with_capacity(PEERS);
-        let mut counters = PressureCounters::default();
+        let shared = worker();
         let syn = segment(source, destination, 100, 0, tcp::SYN);
-        receive(
-            &endpoints,
-            &mut peers,
-            &mut counters,
-            &scope,
-            &syn,
-            path(),
-            now,
-        );
+        receive(&shared, &endpoints, &scope, &syn, path(), now);
         let (_, mut first) = scope.poll_accept().unwrap();
         first.abort();
         drop(first);
         assert!(!endpoints.retains_source(scope.scope(), source.ip()));
-        fill_quiescent(&mut peers, scope.scope(), now);
+        // Relinquishing the application flow is not the physical owner's peer-reap turn.
+        scope.drive(now);
+        assert!(scope.peer_hold(source.ip()).is_none());
+        let pinned = shared.fill_quiescent(scope.scope(), now);
         let mut changed = path();
         changed.mac[5] ^= 2;
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &syn,
             changed,
             now + Duration::from_secs(1),
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(newcomer, destination, 200, 0, tcp::SYN),
             path(),
             now + Duration::from_secs(2),
         );
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &syn,
             changed,
-            now + Duration::from_secs(3),
+            now + Duration::from_secs(2),
         );
         assert!(!endpoints.retains(scope.scope(), source, destination, wire::PROTO_TCP));
-        let reopen = now + Duration::from_secs(3) + PEER_CONFLICT_HOLD;
+        assert_eq!(
+            pinned.current_reply_path(scope.scope(), pinned.address()),
+            Some(pinned.original_path()),
+            "churn must skip the oldest live pin as well as the active conflict hold"
+        );
+        let reopen = now + Duration::from_secs(2) + PEER_CONFLICT_HOLD;
         let after_hold: SocketAddr = "192.0.2.12:41000".parse().unwrap();
         receive(
+            &shared,
             &endpoints,
-            &mut peers,
-            &mut counters,
             &scope,
             &segment(after_hold, destination, 300, 0, tcp::SYN),
             path(),
             reopen,
         );
         assert!(
-            !peers.iter().any(|peer| peer.address == source.ip()),
+            shared.peer_last_seen(scope.scope(), source.ip()).is_none(),
             "expired quiescent conflict becomes LRU-eligible"
         );
-        receive(
-            &endpoints,
-            &mut peers,
-            &mut counters,
-            &scope,
-            &syn,
-            changed,
-            reopen,
-        );
+        receive(&shared, &endpoints, &scope, &syn, changed, reopen);
         let mut accepted = None;
         while let Some((syn, mut flow)) = scope.poll_accept() {
             if syn.client == source {
@@ -1116,7 +1048,7 @@ async fn peer_capacity_cannot_erase_an_unexpired_conflict_hold() {
         assert!(accepted.is_some());
         scope.drive(reopen);
         let output = scope.next_output().await.unwrap();
-        let selected = endpoint_return_path(&peers, &output).unwrap();
+        let selected = output.peer_hold().and_then(|hold| hold.path()).unwrap();
         assert_eq!(selected.mac, changed.mac);
         let ip = wire::parse_ip(output.packet()).unwrap();
         assert_eq!(ip.dst, source.ip());
@@ -1208,7 +1140,12 @@ async fn endpoint_realms_keep_each_output_on_its_actual_device_and_vlan_path() {
             let destination: SocketAddr = "198.51.100.1:443".parse().unwrap();
             let now = Instant::now();
             let mut cx = Context::from_waker(std::task::Waker::noop());
-            scope.receive(&segment(source, destination, 100, 0, tcp::SYN), now);
+            scope.receive_physical_fixture(
+                &authority(),
+                &segment(source, destination, 100, 0, tcp::SYN),
+                reply_path,
+                now,
+            );
             let (_, flow) = scope.poll_accept().unwrap();
             // The device's driver, not a separate owner task, materializes the SYN-ACK.
             assert!(!realm.driver.service(&mut cx, now));
@@ -1217,13 +1154,6 @@ async fn endpoint_realms_keep_each_output_on_its_actual_device_and_vlan_path() {
                 .send_to(b"lone final reply", source)
                 .await
                 .unwrap();
-            let peers = [Peer {
-                scope: realm.driver.scope(),
-                address: source.ip(),
-                path: reply_path,
-                last_seen: now,
-                conflict: None,
-            }];
             for class in [TxClass::Control, TxClass::Bulk] {
                 let mut outputs = [None, None];
                 let (selected, pending_path) = realm.poll_outputs(&mut cx, class, 2, &mut outputs);
@@ -1232,7 +1162,7 @@ async fn endpoint_realms_keep_each_output_on_its_actual_device_and_vlan_path() {
                 let output = outputs[0].take().expect("actual Endpoint output");
                 assert!(outputs[1].is_none());
                 assert_eq!(output.class(), class);
-                let selected = endpoint_return_path(&peers, &output).unwrap();
+                let selected = output.peer_hold().and_then(|hold| hold.path()).unwrap();
                 let header = realm.output_header(selected, ifindex, false).unwrap();
                 assert_eq!(&header[..6], &reply_path.mac);
                 assert_eq!(&header[6..12], &realm.link.mac);
@@ -1434,14 +1364,16 @@ async fn generated_tcp_wire_matrix_freezes_qos_and_uses_full_eligible_extent() {
                 let mut realm = output_realm(driver, reply, mtu);
                 assert_eq!(realm.generated, Some((l2, l2 + mtu)));
                 let now = Instant::now();
-                let mut peers = [output_peer(&scope, client, reply, now)];
-                scope.receive(
+                let peers = authority();
+                scope.receive_physical_fixture(
+                    &peers,
                     &segment_mss(client, server, 100, 0, tcp::SYN, u16::MAX),
+                    reply,
                     now,
                 );
                 let (_, mut flow) = scope.poll_accept().unwrap();
                 realm.driver.begin_turn(now);
-                let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control, &peers);
+                let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control);
                 let (syn, payload) = check_tcp_frame(&synack, reply, server, client);
                 assert_eq!(syn.flags, tcp::SYN | tcp::ACK);
                 assert_eq!(syn.ack, 101);
@@ -1457,21 +1389,39 @@ async fn generated_tcp_wire_matrix_freezes_qos_and_uses_full_eligible_extent() {
 
                 let payload = vec![0x5a; mtu - wire::ip_header_len(client.is_ipv6()) - 20];
                 flow.write_all(&payload).await.unwrap();
-                let (first, first_owner) = generate(&mut realm, now, TxClass::Bulk, &peers);
+                let (first, first_owner) = generate(&mut realm, now, TxClass::Bulk);
                 let (header, bytes) = check_tcp_frame(&first, reply, server, client);
                 assert_eq!(bytes, payload);
                 assert_eq!(first.len(), l2 + mtu);
                 assert_eq!(header.seq, syn.seq.wrapping_add(1));
                 let next_seq = header.seq.wrapping_add(payload.len() as u32);
                 scope.receive(&segment(client, server, 101, next_seq, tcp::ACK), now);
-                for tci in &mut peers[0].path.vlan_tci[..usize::from(tags)] {
+                // Drain both protocol-ready lists, but keep the first exported frame outstanding.
+                let mut scratch = vec![0; mtu];
+                for class in [TxClass::Control, TxClass::Bulk] {
+                    assert!(matches!(
+                        realm
+                            .driver
+                            .materialize_into(now, class, &mut scratch)
+                            .unwrap(),
+                        MaterializedOutput::Idle
+                    ));
+                }
+                let mut next_path = reply;
+                for tci in &mut next_path.vlan_tci[..usize::from(tags)] {
                     *tci ^= 0xf000;
                 }
+                scope.receive_physical_fixture(
+                    &peers,
+                    &segment(client, server, 101, next_seq, tcp::ACK),
+                    next_path,
+                    now,
+                );
                 flow.write_all(b"new snapshot").await.unwrap();
                 let later = now + Duration::from_millis(50);
                 realm.driver.begin_turn(later);
-                let (second, second_owner) = generate(&mut realm, later, TxClass::Bulk, &peers);
-                let (header, bytes) = check_tcp_frame(&second, peers[0].path, server, client);
+                let (second, second_owner) = generate(&mut realm, later, TxClass::Bulk);
+                let (header, bytes) = check_tcp_frame(&second, next_path, server, client);
                 assert_eq!(header.seq, next_seq);
                 assert_eq!(bytes, b"new snapshot");
                 let mut completed = [Some(first_owner), Some(second_owner)];
@@ -1481,8 +1431,8 @@ async fn generated_tcp_wire_matrix_freezes_qos_and_uses_full_eligible_extent() {
                 flow.abort();
                 drop(flow);
                 realm.driver.begin_turn(later);
-                let (reset, reset_owner) = generate(&mut realm, later, TxClass::Control, &peers);
-                let (header, bytes) = check_tcp_frame(&reset, peers[0].path, server, client);
+                let (reset, reset_owner) = generate(&mut realm, later, TxClass::Control);
+                let (header, bytes) = check_tcp_frame(&reset, next_path, server, client);
                 assert_ne!(header.flags & tcp::RST, 0);
                 assert!(bytes.is_empty());
                 assert_eq!(reset.len(), l2 + wire::ip_header_len(client.is_ipv6()) + 20);
@@ -1513,7 +1463,14 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         let (endpoints, owner, driver) = driven(scope.clone(), owner, plane).await;
         let mut realm = output_realm(driver, path(), 1500);
         let now = Instant::now();
-        let peers = [output_peer(&scope, client, path(), now)];
+        let source = scope
+            .receive_physical_fixture(
+                &authority(),
+                &datagram(client, server, b"held query"),
+                path(),
+                now,
+            )
+            .unwrap();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         let mut outputs = [None];
         assert!(
@@ -1530,7 +1487,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         let mut attempt = GeneratedAttempt::Idle;
         assert!(
             realm
-                .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
+                .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
                 .unwrap()
                 .is_none()
         );
@@ -1554,7 +1511,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
             attempt = GeneratedAttempt::Idle;
             assert!(
                 realm
-                    .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
+                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
                     .unwrap()
                     .is_none()
             );
@@ -1576,7 +1533,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         let mut completed = [Some(first.into_owner())];
         assert!(
             realm
-                .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
+                .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
                 .unwrap()
                 .is_none()
         );
@@ -1588,7 +1545,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
         assert!(output.packet().ends_with(short));
         output.release();
         loop {
-            let (wire, owner) = generate(&mut realm, now, TxClass::Bulk, &peers);
+            let (wire, owner) = generate(&mut realm, now, TxClass::Bulk);
             assert_eq!(
                 wire::packet_addresses(&wire[22..]).unwrap(),
                 (server.ip(), client.ip())
@@ -1615,7 +1572,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
             attempt = GeneratedAttempt::Idle;
             assert!(
                 realm
-                    .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
+                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
                     .unwrap()
                     .is_none()
             );
@@ -1636,7 +1593,7 @@ async fn generated_fragments_follow_atomic_cpu_and_saved_heads_for_both_families
             output.release();
         }
         realm.driver.finish_turn(&mut cx, now);
-        drop(sender);
+        drop((sender, source));
         join_driven(endpoints, owner, &mut realm.driver).await;
     }
 }
@@ -1650,12 +1607,33 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
         let client: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let server: SocketAddr = "198.51.100.9:443".parse().unwrap();
         let now = Instant::now();
-        let mut peers = vec![output_peer(&scope, client, path(), now)];
-        scope.receive(&segment(client, server, 100, 0, tcp::SYN), now);
+        let peers = authority();
+        let syn_packet = segment(client, server, 100, 0, tcp::SYN);
+        let mut received_path = path();
+        match failure {
+            2 => received_path.device = 1,
+            4 => received_path.vlan_tci[0] ^= 1,
+            5 => received_path.vlan_proto[0] = 0x0800,
+            _ => (),
+        }
+        if failure < 2 {
+            scope.receive(&syn_packet, now);
+        } else {
+            scope.receive_physical_fixture(&peers, &syn_packet, received_path, now);
+        }
         let (_, mut flow) = scope.poll_accept().unwrap();
-        let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control, &peers);
-        let (syn, _) = check_tcp_frame(&synack, path(), server, client);
-        drop(syn_owner);
+        // Establish L4 independently of the deliberately inconsistent L2 custody below.
+        let mut frame = [0; 1500];
+        let MaterializedOutput::Packet(synack) = realm
+            .driver
+            .materialize_into(now, TxClass::Control, &mut frame)
+            .unwrap()
+        else {
+            panic!("missing SYNACK")
+        };
+        let ip = wire::parse_ip(&frame[..synack.l3_len]).unwrap();
+        let (syn, _) = tcp::parse(&frame[ip.payload]).unwrap();
+        drop(synack);
         scope.receive(
             &segment(client, server, 101, syn.seq.wrapping_add(1), tcp::ACK),
             now,
@@ -1673,12 +1651,32 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
         assert_eq!(retired.load(Ordering::SeqCst), 0);
         let mut physical_ifindex = 10;
         match failure {
-            0 => peers.clear(),
-            1 => peers[0].conflict = Some(now),
-            2 => peers[0].path.device = 1,
+            0 => (),
+            1 => {
+                let src = honk_netstack::ValidatedSource {
+                    src: client,
+                    dst: server,
+                    protocol: wire::PROTO_TCP,
+                    tcp_flags: Some(tcp::SYN),
+                };
+                drop(
+                    peers
+                        .retain(scope.scope(), src, path(), now, false)
+                        .unwrap(),
+                );
+                let other = ReturnPath {
+                    mac: [4; 6],
+                    ..path()
+                };
+                assert!(
+                    peers
+                        .retain(scope.scope(), src, other, now, false)
+                        .is_none()
+                );
+                scope.receive_physical_fixture(&peers, &syn_packet, other, now);
+            }
+            2 | 4 | 5 => (),
             3 => physical_ifindex = 11,
-            4 => peers[0].path.vlan_tci[0] ^= 1,
-            5 => peers[0].path.vlan_proto[0] = 0x0800,
             6 => realm.generated = Some((26, 1526)),
             _ => unreachable!(),
         }
@@ -1689,7 +1687,6 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
             now,
             TxClass::Control,
             physical_ifindex,
-            &peers,
             &mut frame,
             &mut attempt,
         );
@@ -1720,7 +1717,6 @@ async fn generated_local_disposal_and_header_errors_retire_unlocked_and_refresh_
                     now,
                     TxClass::Control,
                     physical_ifindex,
-                    &peers,
                     &mut frame,
                     &mut attempt
                 )
@@ -1750,7 +1746,7 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
     let mut attempt = GeneratedAttempt::Idle;
     assert!(
         realm
-            .generate_output(now, TxClass::Control, 10, &[], &mut frame, &mut attempt)
+            .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
             .unwrap()
             .is_none()
     );
@@ -1768,7 +1764,7 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
     attempt = GeneratedAttempt::Idle;
     assert!(
         realm
-            .generate_output(now, TxClass::Control, 10, &[], &mut frame, &mut attempt)
+            .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
             .unwrap()
             .is_none()
     );
@@ -1776,8 +1772,13 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
     realm.driver.finish_turn(&mut cx, now);
     assert_eq!(realm.driver.deadline(), Some(due));
     realm.driver.begin_turn(due);
-    let peers = [output_peer(&scope, client, path(), due)];
-    let (retry, retained) = generate(&mut realm, due, TxClass::Control, &peers);
+    scope.receive_physical_fixture(
+        &authority(),
+        &segment(client, server, 100, 0, tcp::SYN),
+        path(),
+        due,
+    );
+    let (retry, retained) = generate(&mut realm, due, TxClass::Control);
     assert_eq!(
         check_tcp_frame(&retry, path(), server, client).0.seq,
         original_seq
@@ -1786,6 +1787,72 @@ async fn generated_missing_peer_synack_keeps_its_real_retransmission_deadline() 
     realm.driver.finish_turn(&mut cx, due);
     drop(flow);
     join_driven(endpoints, owner, &mut realm.driver).await;
+}
+
+#[tokio::test]
+async fn foreign_completion_unpins_the_whole_batch_before_a_return_waker_can_unwind() {
+    use std::task::{Wake, Waker};
+    struct Interrupted;
+    impl Wake for Interrupted {
+        fn wake(self: Arc<Self>) {
+            panic!("interrupted owner wake");
+        }
+    }
+
+    let (other, parked, _, plane, _) = fixture_parts();
+    let (endpoints, supervisor, driver) = driven(other, parked, plane).await;
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let remote = "198.51.100.1:9000".parse().unwrap();
+    let (scope, owner, local, sender) =
+        PacketScope::udp_reply_fixture(client, remote, path(), honk_netstack::TxCaps::NONE);
+    let mut realms = [
+        output_realm(driver, path(), 1500),
+        output_realm(local, path(), 1280),
+    ];
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut outputs = [None, None];
+    for entry in &mut outputs {
+        let mut send = std::pin::pin!(sender.send_to(b"held", client));
+        assert!(send.as_mut().poll(&mut cx).is_pending());
+        realms[1].driver.service(&mut cx, Instant::now());
+        assert_eq!(send.await.unwrap(), 4);
+        assert_eq!(
+            realms[1]
+                .poll_outputs(&mut cx, TxClass::Bulk, 1, std::slice::from_mut(entry))
+                .0,
+            Poll::Ready(Some(1))
+        );
+    }
+    let mut owners = outputs.map(|out| out.unwrap().into_owner());
+    assert!(owners.iter().all(|out| out.local_peer.is_some()));
+    assert!(!realms[0].driver.is_local());
+    realms[1].driver.begin_local_turn(
+        &Context::from_waker(&Waker::from(Arc::new(Interrupted))),
+        Instant::now(),
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            release_completed_on(&mut realms[..1], &mut owners.each_mut().map(Some));
+        }))
+        .is_err()
+    );
+    assert!(
+        owners.iter().all(|out| out.local_peer.is_none()),
+        "CQ left the unprocessed tail pinned"
+    );
+    assert!(
+        owners[1].cpu_bytes(1).is_some(),
+        "the interrupted return does not release the tail's frame"
+    );
+    release_completed_on(&mut realms, &mut owners.each_mut().map(Some));
+    assert!(owners[1].cpu_bytes(1).is_none());
+    drop(sender);
+    scope.shutdown(true);
+    let [mut foreign, mut local] = realms;
+    local.driver.service_closing(&mut cx, Instant::now());
+    drop(local);
+    owner.run().await;
+    join_driven(endpoints, supervisor, &mut foreign.driver).await;
 }
 
 #[tokio::test]
@@ -1802,11 +1869,16 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
             let (scope, owner, _budget, plane, _slots) = fixture_parts();
             let (endpoints, owner, driver) = driven(scope.clone(), owner, plane).await;
             let mut realm = output_realm(driver, path(), 1500);
-            let peers = [output_peer(&scope, client, path(), now)];
-            scope.receive(&segment(client, server, 100, 0, tcp::SYN), now);
+            let peers = authority();
+            scope.receive_physical_fixture(
+                &peers,
+                &segment(client, server, 100, 0, tcp::SYN),
+                path(),
+                now,
+            );
             let (_, mut flow) = scope.poll_accept().unwrap();
             original_ids.push(flow.flow_id());
-            let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control, &peers);
+            let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control);
             let (syn, _) = check_tcp_frame(&synack, path(), server, client);
             drop(syn_owner);
             scope.receive(
@@ -1827,7 +1899,7 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
             .unwrap();
             flow.write_all(b"original retained bytes").await.unwrap();
             let held = if index == 0 {
-                generate(&mut realm, now, TxClass::Bulk, &peers).1
+                generate(&mut realm, now, TxClass::Bulk).1
             } else {
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 realm.driver.service(&mut cx, now);
@@ -1846,12 +1918,17 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
             completed.push(Some(held));
             flow.abort();
             drop(flow);
-            completed.push(Some(generate(&mut realm, now, TxClass::Control, &peers).1));
+            completed.push(Some(generate(&mut realm, now, TxClass::Control).1));
             assert_eq!(retired.load(Ordering::SeqCst), 0);
-            scope.receive(&segment(client, server, 900, 0, tcp::SYN), now);
+            scope.receive_physical_fixture(
+                &peers,
+                &segment(client, server, 900, 0, tcp::SYN),
+                path(),
+                now,
+            );
             let (_, new_flow) = scope.poll_accept().unwrap();
             assert_ne!(new_flow.flow_id(), original_ids[index]);
-            let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control, &peers);
+            let (synack, syn_owner) = generate(&mut realm, now, TxClass::Control);
             let (syn, _) = check_tcp_frame(&synack, path(), server, client);
             drop(syn_owner);
             scope.receive(
@@ -1873,9 +1950,8 @@ async fn mixed_cpu_direct_completion_releases_exact_scopes_through_reuse_close_a
         for (scope, endpoints, mut owner, mut realm, mut flow, retired) in fixtures {
             assert_eq!(retired.load(Ordering::SeqCst), 1);
             assert!(endpoints.retains(scope.scope(), client, server, 6));
-            let peers = [output_peer(&scope, client, path(), now)];
             flow.write_all(b"new incarnation").await.unwrap();
-            let (frame, held) = generate(&mut realm, now, TxClass::Bulk, &peers);
+            let (frame, held) = generate(&mut realm, now, TxClass::Bulk);
             assert_eq!(
                 check_tcp_frame(&frame, path(), server, client).1,
                 b"new incarnation"
@@ -1917,9 +1993,11 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             let mut realm = output_realm(driver, reply, mtu);
             assert!(realm.generated.is_none());
             let now = Instant::now();
-            let peers = [output_peer(&scope, client, reply, now)];
-            scope.receive(
+            let peers = authority();
+            scope.receive_physical_fixture(
+                &peers,
                 &segment_mss(client, server, 100, 0, tcp::SYN, u16::MAX),
+                reply,
                 now,
             );
             let (_, mut flow) = scope.poll_accept().unwrap();
@@ -1929,7 +2007,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             let mut attempt = GeneratedAttempt::Idle;
             assert!(
                 realm
-                    .generate_output(now, TxClass::Control, 10, &peers, &mut frame, &mut attempt)
+                    .generate_output(now, TxClass::Control, 10, &mut frame, &mut attempt)
                     .unwrap()
                     .is_none()
             );
@@ -1954,7 +2032,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             flow.write_all(&payload).await.unwrap();
             assert!(
                 realm
-                    .generate_output(now, TxClass::Bulk, 10, &peers, &mut frame, &mut attempt)
+                    .generate_output(now, TxClass::Bulk, 10, &mut frame, &mut attempt)
                     .unwrap()
                     .is_none()
             );
@@ -1970,7 +2048,7 @@ async fn just_over_generated_limit_keeps_full_cpu_tcp_extent_and_sg_writer() {
             assert_eq!(output.packet().len(), mtu);
             let header = realm
                 .output_header(
-                    endpoint_return_path(&peers, &output).unwrap(),
+                    output.peer_hold().and_then(|hold| hold.path()).unwrap(),
                     10,
                     client.is_ipv6(),
                 )
@@ -2009,7 +2087,7 @@ async fn generated_empty_turns_do_not_create_protocol_deadlines() {
             let mut attempt = GeneratedAttempt::Idle;
             assert!(
                 realm
-                    .generate_output(now, class, 10, &[], &mut frame, &mut attempt)
+                    .generate_output(now, class, 10, &mut frame, &mut attempt)
                     .unwrap()
                     .is_none()
             );

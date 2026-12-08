@@ -33,13 +33,19 @@ pub(super) fn failure_step(isolate: bool, step: &'static str, notify: impl FnOnc
 }
 
 pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option<&mut Retained>]) {
-    let mut outputs: [Option<&mut OutputOwner>; 64] = std::array::from_fn(|_| None);
-    let mut count = 0;
+    if realms.iter().all(|realm| !realm.driver.is_local())
+        && completed
+            .iter()
+            .flatten()
+            .all(|output| output.local_peer.is_none())
+    {
+        return OutputOwner::release_batch(completed);
+    }
+    if let [realm] = realms {
+        return release_with(completed, |output| realm.driver.complete_local(output));
+    }
     let mut last = None;
-    let mut pins = worker::BatchUnpin::default();
-    for owner in completed.iter_mut().filter_map(Option::take) {
-        let output = owner;
-        pins.push(output.local_peer.take());
+    release_with(completed, |output| {
         let scope = output.scope();
         let index = match last {
             Some((key, index)) if key == scope => index,
@@ -51,14 +57,29 @@ pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option
                 index
             }
         };
-        if index.is_some_and(|i| realms[i].driver.complete_local(output)) {
+        index.is_some_and(|i| realms[i].driver.complete_local(output))
+    });
+}
+
+fn release_with(
+    completed: &mut [Option<&mut Retained>],
+    mut local: impl FnMut(&mut Retained) -> bool,
+) {
+    let mut nonlocal = false;
+    let mut pins = worker::BatchUnpin::default();
+    for entry in &mut *completed {
+        let Some(output) = entry.as_deref_mut() else {
             continue;
+        };
+        pins.push(output.local_peer.take());
+        if local(output) {
+            entry.take();
+        } else {
+            nonlocal = true;
         }
-        outputs[count] = Some(output);
-        count += 1;
     }
-    if count != 0 {
-        OutputOwner::release_batch(&mut outputs[..count]);
+    if nonlocal {
+        OutputOwner::release_batch(completed);
     }
 }
 
@@ -79,197 +100,6 @@ impl ReturnPath {
                 .zip(other.vlan_tci)
                 .all(|(old, new)| old & 0x0fff == new & 0x0fff)
     }
-}
-
-#[cfg(test)]
-fn peer_policy(
-    peers: &[Peer],
-    endpoints: &PacketEndpoints,
-    scope: ScopeId,
-    address: IpAddr,
-    path: ReturnPath,
-    now: Instant,
-) -> PeerPolicy {
-    if let Some(peer) = peers
-        .iter()
-        .find(|peer| peer.scope == scope && peer.address == address)
-    {
-        if peer.path == path && peer.conflict.is_none() {
-            return PeerPolicy::default();
-        }
-        return PeerPolicy {
-            retained: endpoints.retains_source(scope, address),
-            output: peer.path != path,
-            evict: None,
-        };
-    }
-    PeerPolicy {
-        // ponytail: reclamation scans only at the fixed 4096-peer ceiling; index if measured.
-        evict: (peers.len() == PEERS)
-            .then(|| {
-                peers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, peer)| {
-                        peer.conflict.is_none_or(|last| {
-                            now.saturating_duration_since(last) >= PEER_CONFLICT_HOLD
-                        }) && !endpoints.retains_source(peer.scope, peer.address)
-                    })
-                    .min_by_key(|(_, peer)| peer.last_seen)
-                    .map(|(index, _)| index)
-            })
-            .flatten(),
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
-fn remember_peer(
-    peers: &mut Vec<Peer>,
-    scope: ScopeId,
-    source: honk_netstack::ValidatedSource,
-    path: ReturnPath,
-    now: Instant,
-    policy: PeerPolicy,
-    pressure: &mut PressureCounters,
-) -> bool {
-    let address = source.src.ip();
-    if address.is_unspecified() || address.is_multicast() || path.mac[0] & 1 != 0 {
-        return false;
-    }
-    if source
-        .tcp_flags
-        .is_some_and(|flags| flags & wire::tcp::RST != 0)
-    {
-        return peers
-            .iter()
-            .find(|peer| peer.scope == scope && peer.address == address)
-            .is_none_or(|peer| peer.path.same_identity(path) && peer.conflict.is_none());
-    }
-    let opens = source.protocol == wire::PROTO_UDP
-        || source.tcp_flags.is_some_and(|flags| {
-            flags & (wire::tcp::SYN | wire::tcp::ACK | wire::tcp::RST | wire::tcp::FIN)
-                == wire::tcp::SYN
-        });
-    if let Some(peer) = peers
-        .iter_mut()
-        .find(|peer| peer.scope == scope && peer.address == address)
-    {
-        if !peer.path.same_identity(path) || peer.conflict.is_some() {
-            if !opens || policy.retained {
-                pressure.peer_conflict = pressure.peer_conflict.saturating_add(1);
-                pressure.refused = true;
-                return false;
-            }
-            if !peer
-                .conflict
-                .is_some_and(|last| now.saturating_duration_since(last) >= PEER_CONFLICT_HOLD)
-            {
-                peer.conflict = Some(now);
-                pressure.peer_conflict = pressure.peer_conflict.saturating_add(1);
-                pressure.refused = true;
-                return false;
-            }
-            peer.conflict = None;
-        }
-        if !policy.output {
-            peer.path = path;
-        }
-        if source
-            .tcp_flags
-            .is_none_or(|flags| flags & wire::tcp::RST == 0)
-        {
-            peer.last_seen = now;
-        }
-        return true;
-    }
-    if !opens {
-        return true;
-    }
-    let peer = Peer {
-        scope,
-        address,
-        path,
-        last_seen: now,
-        conflict: None,
-    };
-    if peers.len() == PEERS {
-        let Some(index) = policy.evict else {
-            pressure.peer_full = pressure.peer_full.saturating_add(1);
-            pressure.refused = true;
-            return false;
-        };
-        peers[index] = peer;
-        pressure.peer_reclaimed = pressure.peer_reclaimed.saturating_add(1);
-    } else {
-        peers.push(peer);
-    }
-    true
-}
-
-#[cfg(test)]
-pub(super) fn receive_endpoint(
-    endpoints: &PacketEndpoints,
-    peers: &mut Vec<Peer>,
-    pressure: &mut PressureCounters,
-    scope: ScopeId,
-    packet: &[u8],
-    now: Instant,
-    path: ReturnPath,
-) -> io::Result<PacketReceive> {
-    let policy = match wire::parse_ip(packet) {
-        Ok(ip)
-            if ip.proto == wire::PROTO_TCP
-                && packet[ip.payload.clone()]
-                    .get(13)
-                    .is_some_and(|flags| flags & wire::tcp::RST != 0) =>
-        {
-            PeerPolicy::default()
-        }
-        Ok(ip) if matches!(ip.proto, wire::PROTO_TCP | wire::PROTO_UDP) => {
-            peer_policy(peers, endpoints, scope, ip.src, path, now)
-        }
-        Err(wire::ParseError::Fragment) => wire::packet_addresses(packet)
-            .map(|(source, _)| peer_policy(peers, endpoints, scope, source, path, now))
-            .unwrap_or_default(),
-        _ => PeerPolicy::default(),
-    };
-    let check_output = policy.output;
-    let mut policy = Some(policy);
-    let on_source = |source, pending| {
-        let mut policy = policy.take().expect("one completed source");
-        policy.output = pending;
-        remember_peer(peers, scope, source, path, now, policy, pressure)
-    };
-    let result = endpoints.receive_with_source(scope, packet, now, check_output, on_source);
-    if result.as_ref().is_err_and(|error| {
-        matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-        )
-    }) {
-        pressure.endpoint_capacity = pressure.endpoint_capacity.saturating_add(1);
-        pressure.refused = true;
-    }
-    result
-}
-
-#[cfg(test)]
-pub(super) fn endpoint_return_path(peers: &[Peer], output: &OutputLease) -> Option<ReturnPath> {
-    let (_, destination) = wire::packet_addresses(output.packet()).ok()?;
-    peer_return_path(peers, output.scope(), destination)
-}
-
-#[cfg(test)]
-pub(super) fn peer_return_path(
-    peers: &[Peer],
-    scope: ScopeId,
-    destination: IpAddr,
-) -> Option<ReturnPath> {
-    peers
-        .iter()
-        .find(|peer| peer.scope == scope && peer.address == destination && peer.conflict.is_none())
-        .map(|peer| peer.path)
 }
 
 pub(super) fn return_header(

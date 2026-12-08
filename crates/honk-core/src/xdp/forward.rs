@@ -206,7 +206,6 @@ impl Realm {
         now: Instant,
         class: TxClass,
         physical_ifindex: u32,
-        #[cfg(test)] peers: &[Peer],
         frame: &mut [u8],
         attempt: &mut GeneratedAttempt,
     ) -> io::Result<Option<(TxFrame, Retained)>> {
@@ -238,11 +237,7 @@ impl Realm {
         };
         *attempt = GeneratedAttempt::Emitted;
         let owner = output.owner;
-        let path = output.path;
-        // Plain scope fixtures supply their own peers without a physical peer hold.
-        #[cfg(test)]
-        let path = path.or_else(|| peer_return_path(peers, owner.scope(), output.destination));
-        let Some(path) = path else {
+        let Some(path) = output.path else {
             return Ok(None);
         };
         let header = self.output_header(path, physical_ifindex, output.ipv6)?;
@@ -344,15 +339,7 @@ pub(super) fn service_generated_output(
             if !no_credit {
                 let mut attempt = GeneratedAttempt::Idle;
                 match port.transmit_generated(class, max_length, |frame| {
-                    realm.generate_output(
-                        now,
-                        class,
-                        ifindex,
-                        #[cfg(test)]
-                        &[],
-                        frame,
-                        &mut attempt,
-                    )
+                    realm.generate_output(now, class, ifindex, frame, &mut attempt)
                 }) {
                     Ok(_) => match attempt {
                         GeneratedAttempt::Emitted => return Ok(OutputBatch::Ready(1, true)),

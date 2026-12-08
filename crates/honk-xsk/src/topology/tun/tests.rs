@@ -1,3 +1,4 @@
+use super::super::tests::{address_body, attribute, local_route_body, xdp_route, xdp_rule};
 use super::*;
 
 const CAPTURE: [(IpAddr, u8); 2] = [
@@ -652,4 +653,34 @@ fn tun_spec_rejects_inexact_keys_before_constructing_ownership() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn tun_notifications_distinguish_unrelated_and_owned_objects() {
+    let spec = TunWatch {
+        name: "tun0".into(),
+        mtu: 1500,
+        queues: 1,
+        address4: Some(Ipv4Addr::new(192, 0, 2, 1)),
+        address6: None,
+        table: 100,
+        rule_priority: 1000,
+        bypass_mark: 128,
+        capture: vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8)],
+    };
+    let message = |kind: u16, body: &[u8]| {
+        let length = 16 + body.len();
+        let mut bytes = vec![0; 16];
+        bytes[..4].copy_from_slice(&(length as u32).to_ne_bytes());
+        bytes[4..6].copy_from_slice(&kind.to_ne_bytes());
+        bytes.extend_from_slice(body);
+        bytes.resize((length + 3) & !3, 0);
+        bytes
+    };
+    let other = address_body(2, 3, &[198, 51, 100, 1], None);
+    let owned = address_body(2, 9, &[192, 0, 2, 1], None);
+    let spec = spec.spec();
+    assert!(!tun_notifications(&message(20, &other), &spec, 9).unwrap());
+    assert!(tun_notifications(&message(21, &owned), &spec, 9).unwrap());
+    assert!(tun_notifications(&[1, 2, 3], &spec, 9).is_err());
 }
