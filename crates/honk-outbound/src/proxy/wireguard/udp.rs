@@ -163,6 +163,15 @@ impl crate::proxy::AtomicDatagrams for WgUdpTransport {
 }
 
 impl PacketTransport for WgUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        self.tunnel
+            .0
+            .with(|inner| inner.mtu as u16 - if self.target.is_ipv4() { 28 } else { 48 })
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }

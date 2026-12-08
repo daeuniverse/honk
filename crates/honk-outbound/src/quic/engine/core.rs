@@ -20,6 +20,7 @@ use super::{
 pub(crate) struct QuicConnCore {
     pub(super) conn: quiche::Connection<BytesBufFactory>,
     pub(super) config: Arc<QuicClientConfig>,
+    pub(super) max_udp_payload_size: u16,
     pub h3: Option<quiche::h3::Connection>,
     pub(super) requests: super::h3::Requests,
     pub(super) gso_enabled: bool,
@@ -162,6 +163,7 @@ impl QuicConnCore {
         Self {
             conn,
             gso_enabled: config.gso_enabled,
+            max_udp_payload_size: config.max_udp_payload_size,
             next_local: [local, local + 2],
             next_peer: [peer, peer + 2],
             peer_limit: [peer, peer + 2],

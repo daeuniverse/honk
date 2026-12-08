@@ -445,7 +445,7 @@ impl TuicHandler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<TuicClient>> {
         let tuic = node.tuic().unwrap();
         let uuid_str = tuic
@@ -481,8 +481,7 @@ impl TuicHandler {
         };
         let config = crate::quic::client_config(node, &alpn, options).await?;
         Ok(Arc::new(TuicClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, config)
-                .with_flow_control_profiles(profiles),
+            quic: QuicClient::for_runtime(node.host(), node.port, config, slot),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -492,9 +491,9 @@ impl TuicHandler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<TuicClient>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 
@@ -575,11 +574,13 @@ impl TuicHandler {
         conn: &crate::quic::QuicConnection,
         pkt: &[u8],
         admitted: Option<&AtomicBool>,
+        mut current: crate::proxy::PacketAuthority<'_>,
     ) -> anyhow::Result<()> {
         let mut stream = conn.open_uni().await?;
         let mut remaining = pkt;
         while !remaining.is_empty() {
-            let written = stream.write(remaining).await?;
+            let written =
+                crate::proxy::while_current(current.take(), stream.write(remaining)).await?;
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
@@ -751,6 +752,10 @@ impl AtomicDatagrams for TuicUdpTransport {
 }
 
 impl PacketTransport for TuicUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -765,11 +770,8 @@ impl PacketTransport for TuicUdpTransport {
     }
 
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
-        if send.current.is_some() {
-            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
-        }
         let (target, domain) = send.target(self.target, self.target_domain());
-        self.send_to(target, domain, send.data, send.admitted)
+        self.send_to(target, domain, send.data, send.admitted, send.current)
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
@@ -826,6 +828,7 @@ impl TuicUdpTransport {
         target_domain: Option<&str>,
         data: &[u8],
         admitted: Option<&'a AtomicBool>,
+        current: crate::proxy::PacketAuthority<'a>,
     ) -> SendUdpFuture<'a> {
         let prepare = || -> io::Result<_> {
             if data.len() > u16::MAX as usize {
@@ -859,9 +862,10 @@ impl TuicUdpTransport {
                 &self.state.path_health,
                 admitted,
                 self.request_observer.as_ref(),
+                current,
             ),
             Ok(Err(frame)) => SendUdpFuture::stateful(async move {
-                TuicHandler::send_udp_stream(&self.state.conn, &frame, admitted)
+                TuicHandler::send_udp_stream(&self.state.conn, &frame, admitted, current)
                     .await
                     .map_err(|e| {
                         self.state

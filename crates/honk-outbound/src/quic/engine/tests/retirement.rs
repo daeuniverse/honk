@@ -143,7 +143,7 @@ async fn cancelling_connection_waits_releases_their_wakers_while_live() {
     let server = peer::Server::with(server_cfg, None, peer::echo()).await;
     let cfg = peer::settings("cancel-waits", Default::default());
     let driver = Driver::new(
-        DriverIo::Direct(Arc::new(peer::direct(None))),
+        DriverIo::direct(Arc::new(peer::direct())),
         server.addr,
         cfg.clone(),
         Admission::default(),

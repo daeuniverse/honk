@@ -900,20 +900,21 @@ Each hop must name a node. A subscription refresh is rejected if it removes a re
 | --- | --- |
 | Entry | Any supported physical proxy, dialed as usual |
 | Later hops, including the exit | SOCKS5, Shadowsocks, Trojan or VMess without XHTTP, and VLESS without Vision, Encryption, XHTTP, or active TCP multiplexing (H2MUX or Mux.Cool) |
+| Later hop over datagrams | Hysteria2, TUIC or Juicity behind a UDP-capable prefix; Hysteria2 port hopping requires multi-target UDP |
 
-For TCP chains, Hysteria2, TUIC, Juicity and AnyTLS are entry-only protocols. VMess and VLESS require a build with `rprx` at any position.
+AnyTLS and WireGuard are entry-only. VMess and VLESS require a build with `rprx` at any position.
 
-honk resolves the entry server as usual. For a later hop it passes a server hostname to the preceding proxy for resolution. For an ordinary TLS hop after the entry, both configuration admission and dial time refuse ECH discovery when the effective TLS server name is a hostname. An otherwise supported hop can use a static ECH configuration. An IP-literal TLS server name needs no ECH DNS query, and REALITY uses its own handshake.
+honk resolves the entry server as usual. A later stream server name goes to the preceding proxy. A later QUIC server needs an IP literal or explicit address pin; honk never resolves it locally as a fallback. Later hops refuse hostname-based ECH discovery; static ECH, an IP-literal TLS name and REALITY do not require that lookup.
 
 A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, and TOML store `protocol: chain` and the two to four hop names in entry-to-exit order under `hops`. The admitted snapshot exposes a [chain ID](#node-identity) derived from `chain` and the ordered, resolved physical node UUIDs. A chain display rename or a hop display rename with references updated keeps that ID. Changing a hop's physical UUID, for example by replacing its endpoint, credentials, or protocol under the same name, rekeys the chain. Reordering distinct hops or adding or removing a hop also changes the ID. Two chains with the same ordered physical UUIDs fail admission with `duplicate-node-id`. The ordinary node ID rules stay the same.
 
 ### Selection, pooling, and health
 
-- For multi-hop UDP, every physical hop, including the entry, must meet the requirements above for **later TCP hops**. This includes the restriction on hostname-based ECH discovery for ordinary TLS. A TCP-only chain can serve as the prefix of a [group exit route](./groups.md#udp-through-an-exit) when all its physical hops meet those requirements.
-- The last hop also needs tunneled UDP support. It must be Trojan with UDP allowed, or VLESS with UDP allowed, multiplexing off and UDP encoding `auto` or `native`.
+- A stream-only UDP chain retains the later-stream restrictions for every physical hop, including the entry. For a datagram hop, the preceding proxy must export UDP on its actual carrier; a fixed-destination sender cannot carry port hopping.
+- The UDP exit must be Trojan with UDP allowed, native VLESS (`auto` or `native`, multiplexing off), Hysteria2, TUIC or Juicity.
 - A tunneled VLESS exit uses native UDP even under `auto`, for every permitted port. Each flow opens its own transport, with replies limited to its destination peer.
 - A configured chain with a Trojan exit can share one association and receiver across destinations of the same client source, within the same chain runtime and reply-address mode. A synthesized multi-hop group route uses one transport per flow. A route that collapses to one node uses that node's ordinary UDP transport.
-- A chain has no pool or preconnect of its own. Each dial opens a logical entry stream and repeats every later handshake. The physical first-hop runtime can reuse a suitable session.
+- Chains do not preconnect. A physical entry can reuse its session; a later QUIC hop can reuse a connection only on the same ordered prefix in the same generation.
 - A dae group with neither node filters nor subgroups includes both the chain and its physical hops. Use `filter` to exclude an exit that cannot be reached directly.
 - If either snapshot contains a chain, a subscription refresh rebinds an explicit, unfiltered member list and removes vanished members without adding unrelated nodes. Between two chain-free snapshots, an unfiltered group without subgroups keeps its legacy behavior: it also takes new ordinary nodes. That refresh does not declare a wildcard for a later chain.
 - TCP dial results and ordinary TCP health use the chain's own ID. Score retains the chain as the selected leaf when the policy selects it. With an HTTP check target, TCP health probes dial through the whole chain. With `tcp_check_url` empty, raw TCP health checks are inapplicable to a chain and leave its TCP health alone. Ordinary nodes, including flat nodes with an empty `address`, keep the existing raw probe behavior. Successful TCP traffic that still reaches a dead chain can revive its TCP health. Two consecutive successful manual Clash delay checks can restore its TCP IPv4 health. A reload that rekeys the chain starts a new live health registration. See [native probes](./api.md#bounded-probes), [Clash delay](./api.md#delay-measurement), and [CLI delay](./cli.md#delay).

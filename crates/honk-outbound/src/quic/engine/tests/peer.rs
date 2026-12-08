@@ -16,12 +16,12 @@ pub(super) async fn bounded<T>(f: impl Future<Output = T>) -> T {
         .await
         .expect("loopback operation stalled")
 }
-pub(super) fn direct(filter: Option<Box<dyn UdpFilter>>) -> DirectUdp {
-    DirectUdp::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), filter).unwrap()
+pub(super) fn direct() -> DirectUdp {
+    DirectUdp::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).unwrap()
 }
 pub(super) async fn connect(remote: SocketAddr, cfg: Arc<QuicClientConfig>) -> QuicConnection {
     bounded(QuicConnection::connect_direct(
-        direct(None),
+        direct(),
         remote,
         cfg,
         None,

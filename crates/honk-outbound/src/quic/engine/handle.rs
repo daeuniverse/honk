@@ -16,7 +16,7 @@ use super::{
     core::QuicConnStats,
     driver::{Admission, Driver, Shared, shutdown_driver},
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
-    io::{DirectUdp, DriverIo, PacketTransportIo},
+    io::{DirectUdp, DriverIo, PacketTransportIo, UdpFilter},
 };
 use crate::{
     proxy::PacketTransport,
@@ -113,7 +113,7 @@ impl QuicConnection {
         owner: Option<&Arc<TaskOwner>>,
     ) -> anyhow::Result<Self> {
         let remote = crate::quic::canonical_direct_peer(remote);
-        let (mut socket, admission) = DirectUdp::bind(remote, None).await?;
+        let (mut socket, admission) = DirectUdp::bind(remote).await?;
         socket.credit = credit;
         Self::connect_direct(socket, remote, config, Some(admission), owner).await
     }
@@ -131,7 +131,7 @@ impl QuicConnection {
     ) -> anyhow::Result<Self> {
         let lease = Admission::new(admission);
         Self::connect(
-            Driver::new(DriverIo::Direct(Arc::new(socket)), remote, config, lease)?,
+            Driver::new(DriverIo::direct(Arc::new(socket)), remote, config, lease)?,
             owner,
         )
         .await
@@ -146,7 +146,7 @@ impl QuicConnection {
     ) -> anyhow::Result<Self> {
         let io = PacketTransportIo::new(transport, remote, metrics_enabled)?;
         Self::connect(
-            Driver::new(DriverIo::Packet(io), remote, config, Admission::default())?,
+            Driver::new(DriverIo::packet(io), remote, config, Admission::default())?,
             owner,
         )
         .await
@@ -164,15 +164,31 @@ impl QuicConnection {
         Ok(guard.0.take().unwrap())
     }
 
+    pub(in crate::quic) fn start_packet(
+        transport: Arc<dyn PacketTransport>,
+        remote: SocketAddr,
+        domain: Option<&str>,
+        config: Arc<QuicClientConfig>,
+        filter: Option<Box<dyn UdpFilter>>,
+        outer_hop: usize,
+    ) -> anyhow::Result<Self> {
+        let mut io = PacketTransportIo::new(transport, remote, true)?;
+        io.outer_hop = Some(outer_hop);
+        io.target_domain = domain.map(Box::from);
+        let io = DriverIo::packet(io).with_filter(filter);
+        Self::start(Driver::new(io, remote, config, Admission::default())?, None)
+    }
+
     pub(in crate::quic) fn start_direct(
         socket: Arc<DirectUdp>,
         remote: SocketAddr,
         config: Arc<QuicClientConfig>,
         admission: SocketAdmission,
+        filter: Option<Box<dyn UdpFilter>>,
     ) -> anyhow::Result<Self> {
         Self::start(
             Driver::new(
-                DriverIo::Direct(socket),
+                DriverIo::direct(socket).with_filter(filter),
                 remote,
                 config,
                 Admission::new(Some(admission)),
@@ -471,7 +487,7 @@ impl QuicSendStream {
             }
         }
     }
-    pub(in crate::quic) fn poll_chunks(
+    pub(crate) fn poll_chunks(
         &mut self,
         cx: &mut Context<'_>,
         chunks: &mut [Bytes],

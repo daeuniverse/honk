@@ -27,8 +27,11 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
     let settings = Arc::get_mut(&mut cfg).unwrap();
     settings.gso_enabled = true;
     // Keep credit renewal observable even after the receiver window autotunes.
-    settings.wire.set_max_connection_window(2 * WINDOW);
-    settings.wire.set_max_stream_window(WINDOW);
+    settings
+        .wire
+        .get_mut()
+        .set_max_connection_window(2 * WINDOW);
+    settings.wire.get_mut().set_max_stream_window(WINDOW);
     let mut p = Pipe::new(&cfg, &mut Peer::new());
     p.handshake().unwrap();
     let start = p.now;
@@ -276,7 +279,10 @@ fn burst_pipe(gso: bool) -> Pipe {
     let cfg_mut = Arc::get_mut(&mut cfg).unwrap();
     cfg_mut.gso_enabled = gso;
     // A 2 ms path gives BBR a multi-packet initial quantum without turning off its pacer.
-    cfg_mut.wire.set_initial_rtt(Duration::from_millis(2));
+    cfg_mut
+        .wire
+        .get_mut()
+        .set_initial_rtt(Duration::from_millis(2));
     let mut pipe = Pipe::new(&cfg, &mut Peer::new());
     pipe.handshake().unwrap();
     for _ in 0..32 {

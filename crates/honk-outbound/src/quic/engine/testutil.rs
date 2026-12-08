@@ -76,8 +76,13 @@ pub(super) fn config(tls: PreparedTls, transport: TransportOptions) -> Arc<QuicC
     Arc::new(QuicClientConfig::new(tls, transport).unwrap())
 }
 pub(super) fn client(cfg: &Arc<QuicClientConfig>) -> QuicConnCore {
-    cfg.connect(&quiche::ConnectionId::from_ref(b"client01"), CLIENT, SERVER)
-        .unwrap()
+    cfg.connect(
+        &quiche::ConnectionId::from_ref(b"client01"),
+        CLIENT,
+        SERVER,
+        None,
+    )
+    .unwrap()
 }
 
 pub(super) struct Pipe {

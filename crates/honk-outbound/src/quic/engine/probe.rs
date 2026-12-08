@@ -28,7 +28,7 @@ pub async fn quic_handshake_probe(
     }
     let io = PacketTransportIo::new(transport, target, false)?;
     let start = Instant::now();
-    let driver = Driver::new(DriverIo::Packet(io), target, config, Admission::default())?;
+    let driver = Driver::new(DriverIo::packet(io), target, config, Admission::default())?;
     let shared = driver.shared();
     let mut run = pin!(driver.run());
     let result = cancel.run(tokio::time::timeout(timeout, async {

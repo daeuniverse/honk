@@ -750,6 +750,34 @@ fn test_tcp_request_frame_shape() {
 }
 
 #[tokio::test]
+async fn routed_hy2_prefixes_tcp_udp_hopping_salamander() {
+    let server = start_obfs_server(TEST_PASSWORD, b"secret-salt").await;
+    let mut q = test_node(server.port(), TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::prefixes(q, server, true).await;
+}
+
+#[tokio::test]
+async fn routed_hy2_domain_tcp_udp_hopping_salamander() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::routed_hy2_domain_tcp_udp_hopping_salamander",
+    ) {
+        return;
+    }
+    let server = start_obfs_server(TEST_PASSWORD, b"secret-salt").await;
+    let mut q = test_node(server.port(), TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::named_prefixes(q, server, true).await;
+}
+
+#[tokio::test]
+async fn routed_salamander_rejects_short_initial() {
+    let mut q = test_node(443, TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::mtu_floor(q).await;
+}
+
+#[tokio::test]
 async fn test_dial_tcp_echo() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);

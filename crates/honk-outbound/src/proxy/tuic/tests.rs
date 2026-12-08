@@ -156,6 +156,39 @@ async fn handle_connection(conn: crate::quic::QuicConnection, password: &'static
 }
 
 #[tokio::test]
+async fn routed_tuic_prefixes_tcp_udp() {
+    let server = start_server(true, TEST_PASSWORD).await;
+    crate::test_support::chain_quic::prefixes(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn routed_tuic_domain_tcp_udp() {
+    if crate::bootstrap::run_global_test_in_child("proxy::tuic::tests::routed_tuic_domain_tcp_udp")
+    {
+        return;
+    }
+    let server = start_server(true, TEST_PASSWORD).await;
+    crate::test_support::chain_quic::named_prefixes(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn routed_tuic_overflow_closes_with_last_flow() {
+    let server = start_server(true, TEST_PASSWORD).await;
+    crate::test_support::chain_quic::overflow(test_node(server.port(), TEST_PASSWORD), server)
+        .await;
+}
+
+#[tokio::test]
 async fn test_dial_tcp_echo() {
     let server_addr = start_server(true, TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);

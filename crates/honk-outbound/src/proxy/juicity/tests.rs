@@ -143,6 +143,17 @@ async fn handle_connection(conn: crate::quic::QuicConnection, password: &'static
 }
 
 #[tokio::test]
+async fn routed_juicity_prefixes_tcp_udp() {
+    let server = start_server(TEST_PASSWORD).await;
+    crate::test_support::chain_quic::prefixes(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn test_dial_tcp_echo() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);

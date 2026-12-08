@@ -37,6 +37,16 @@ fn flat(value: Value) -> Result<Node, serde_json::Error> {
 }
 
 #[test]
+fn wireguard_cannot_consume_a_chain_carrier() {
+    let wg = Node::from_share_link(&link(&[])).unwrap();
+    let proxy = Node::from_share_link("socks5://127.0.0.1:1080#front").unwrap();
+    Node::chain_from_nodes("via", &[&wg, &proxy]).unwrap();
+    let rejected = Node::chain_from_nodes("via", &[&proxy, &wg]).unwrap_err();
+    assert_eq!(rejected.diagnostic.code, "unsupported-chain-hop");
+    assert_eq!(rejected.diagnostic.setting.to_string(), "nodes[1].hops[2]");
+}
+
+#[test]
 fn wireguard_uris_and_flat_nodes_share_one_canonical_model() {
     let node = Node::from_share_link(&link(&[])).unwrap();
     assert_eq!(node.protocol(), NodeProtocol::WireGuard);

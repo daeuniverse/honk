@@ -173,7 +173,7 @@ is not interchangeable with missing UDP support.
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
 | `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
-| `chain` | Hop by hop over its hops' handlers; see [Proxy chains](#proxy-chains) | The exit's `dial_udp_over` (Trojan, VLESS native) or, with a Trojan exit, its `prepare_shared_source_over` |
+| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through a Trojan, native VLESS or QUIC exit; a configured Trojan exit also supports shared sources |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -1227,11 +1227,9 @@ rebuilds every chain using the hops in that generation. DNS runtime forks
 follow the same path. A plain `dial` without a generation runtime refuses a
 chain.
 
-The entry uses its ordinary `dial_runtime` to reach the second hop's server.
-Each subsequent `dial_over` takes the existing stream and runs that hop's
-handshake. The last hop targets the application destination. A later hop's IP
-is passed as an address. A later hop's hostname is passed as `target_domain`
-with an unspecified address carrying the port for the preceding proxy to use.
+A stream hop runs its handshake on the preceding hop's stream. Hysteria2, TUIC and Juicity instead run QUIC over the preceding hop's UDP association. An application proxy receives the QUIC server name in its protocol frames, including on Hysteria2 port changes. A WireGuard entry can carry only an IP address: without an IP literal or an explicit address pin, the dial fails before entry I/O. Neither path resolves the later server locally or retries directly. Only the exit targets the application destination.
+
+Configured chains and group exits reuse QUIC connections by generation and ordered physical prefix, including the QUIC hop. A different entry or a direct dial never shares that connection. Overflow routes do not populate the cache. Hysteria2 hopping passes the encoded destination port to an addressed sender and decodes the reply before checking its logical peer. Salamander reserves eight bytes; a remaining payload below 1200 bytes is refused before sending a QUIC Initial. Packet carriers disable GSO and wire PMTUD and get up to two seconds to finish a pending write on shutdown.
 
 Each hop scopes its tasks and transport-quality observations to its own
 runtime. The entry may reuse a physical session. Later hops open no sockets
@@ -1273,15 +1271,13 @@ admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
 
-For UDP, `dial_chain` uses the same hop runner and hands the last carrier to
-`PacketOutbound::dial_udp_over` or `SharedSourceOutbound::prepare_shared_source_over`.
+For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply
 validation. Eligible tunneled VLESS uses native framing even with `auto`.
 
 `descriptor::carries_udp(UdpPath)` checks `Own(node)` for a node or one-hop
 collapse and `Tunneled { exit }` for terminal framing in a multi-hop path.
-Every preceding physical hop, including the entry, must satisfy
-`Node::supports_tunneled_dial()`. The bound path's handlers must be executable.
+On a stream-only UDP path, even the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
 Configured Trojan chains expose the `tunneled_shared` slot. Their installed
 source association owns one receiver and its original path admission, while
 endpoint views settle per-flow Score. Multi-hop group routes and tunneled VLESS

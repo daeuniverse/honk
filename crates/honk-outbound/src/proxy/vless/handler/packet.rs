@@ -197,6 +197,10 @@ impl std::fmt::Debug for VlessUotTransport {
 }
 
 impl PacketTransport for VlessUotTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }

@@ -296,6 +296,13 @@ fn admit(admitted: Option<&AtomicBool>) {
 }
 
 impl PacketTransport for AnyTlsUotTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        UOT_MAX_PACKET_SIZE as u16
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }

@@ -445,6 +445,14 @@ impl Ss2022UdpSession {
         }
     }
 
+    pub(super) fn header_len(&self) -> usize {
+        11 + if self.blocks.is_empty() {
+            UDP_XNONCE_SIZE + 16
+        } else {
+            self.blocks.len() * 16
+        }
+    }
+
     pub(super) fn seal_packet(
         &self,
         wire: &mut Vec<u8>,
@@ -453,14 +461,9 @@ impl Ss2022UdpSession {
         payload: &[u8],
     ) -> io::Result<()> {
         let padding = Self::padding_len(target_port, payload.len());
-        let prefix = if self.blocks.is_empty() {
-            UDP_XNONCE_SIZE + 16
-        } else {
-            self.blocks.len() * 16
-        };
         reserve_frame(
             wire,
-            prefix + 11 + padding + socks.len() + TAG_LEN,
+            self.header_len() + padding + socks.len() + TAG_LEN,
             payload.len(),
         )?;
 

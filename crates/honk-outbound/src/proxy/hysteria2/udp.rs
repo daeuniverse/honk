@@ -73,6 +73,13 @@ impl AtomicDatagrams for Hy2UdpTransport {
 }
 
 impl PacketTransport for Hy2UdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        MAX_UDP_SIZE as u16
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -87,11 +94,8 @@ impl PacketTransport for Hy2UdpTransport {
     }
 
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
-        if send.current.is_some() {
-            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
-        }
         let (target, domain) = send.target(self.target, self.target_domain());
-        self.send_to(target, domain, send.data, send.admitted)
+        self.send_to(target, domain, send.data, send.admitted, send.current)
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
@@ -189,6 +193,7 @@ impl Hy2UdpTransport {
         target_domain: Option<&str>,
         data: &[u8],
         admitted: Option<&'a AtomicBool>,
+        current: crate::proxy::PacketAuthority<'a>,
     ) -> SendUdpFuture<'a> {
         let result = self.frames(target, target_domain, data);
         match result {
@@ -197,6 +202,7 @@ impl Hy2UdpTransport {
                 &self.state.path_health,
                 admitted,
                 self.request_observer.as_ref(),
+                current,
             ),
             Err(e) => SendUdpFuture::stateful(std::future::ready(Err(e))),
         }

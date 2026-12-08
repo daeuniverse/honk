@@ -176,6 +176,20 @@ impl Hy2PacketFilter {
 }
 
 impl crate::quic::UdpFilter for Hy2PacketFilter {
+    fn overhead(&self) -> u16 {
+        if self.obfs.is_some() {
+            SALAMANDER_SALT_LEN as u16
+        } else {
+            0
+        }
+    }
+
+    fn accepts_source_port(&self, port: u16) -> bool {
+        self.hop
+            .as_ref()
+            .is_none_or(|hop| hop.ports.binary_search(&port).is_ok())
+    }
+
     fn encode(
         &mut self,
         mut peer: SocketAddr,
@@ -223,7 +237,8 @@ pub(super) struct HopState {
 }
 
 impl HopState {
-    pub(super) fn new(ports: Vec<u16>, interval: Duration) -> Self {
+    pub(super) fn new(mut ports: Vec<u16>, interval: Duration) -> Self {
+        ports.sort_unstable();
         Self {
             ports,
             interval,

@@ -12,27 +12,12 @@ use crate::types::NodeProtocol;
 /// Walks all declared groups, including shadowed namesakes, and counts exit
 /// stacks even in groups with no leaf.
 ///
-/// A route's length is the length of its part below a group, which depends
-/// only on the nearest exit outside that group, plus the length of the exits
-/// outside it. So a subtree found within the limit under some outer exits
-/// stays within it under the same nearest exit and no more outer hops.
+/// Cache the ordered exit stack, not just its length: equal-depth paths can require different carriers.
 pub(super) struct Overlong<'g, 'a> {
     graph: &'g GroupGraph<'a>,
-    within: HashMap<(usize, Option<Uuid>), Within>,
-    frames: Vec<Frame>,
-}
-
-#[derive(Clone, Copy)]
-struct Within {
-    outer_hops: usize,
-    /// Levels below the group the subtree reached; reused only where they
-    /// still fit under the depth limit.
-    height: usize,
-}
-
-struct Frame {
-    outer_hops: usize,
-    deepest: usize,
+    within: HashMap<(usize, [Uuid; crate::node::MAX_CHAIN_HOPS]), usize>,
+    pub(super) incompatible: bool,
+    frames: Vec<usize>,
 }
 
 impl<'g, 'a> Overlong<'g, 'a> {
@@ -40,6 +25,7 @@ impl<'g, 'a> Overlong<'g, 'a> {
         Self {
             graph,
             within: HashMap::new(),
+            incompatible: false,
             frames: Vec::new(),
         }
     }
@@ -51,27 +37,38 @@ impl<'g, 'a> Overlong<'g, 'a> {
     }
 }
 
-/// Hops the exits add on their own, a repeated adjacent exit entered once.
-fn exit_hops(exits: &[Uuid]) -> usize {
-    exits.len() - exits.windows(2).filter(|pair| pair[0] == pair[1]).count()
+fn exit_key(exits: &[Uuid]) -> [Uuid; crate::node::MAX_CHAIN_HOPS] {
+    let mut key = [Uuid::nil(); crate::node::MAX_CHAIN_HOPS];
+    let distinct = exits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &id)| (i == 0 || exits[i - 1] != id).then_some(id));
+    for (slot, id) in key.iter_mut().zip(distinct) {
+        *slot = id;
+    }
+    key
 }
 
-fn too_long(leaf: Uuid, hops: &[Uuid], exits: &[Uuid]) -> ControlFlow<()> {
-    match compose(leaf, hops, exits.iter().rev().copied()) {
-        Composed::TooLong => ControlFlow::Break(()),
-        _ => ControlFlow::Continue(()),
+impl Overlong<'_, '_> {
+    fn check(&mut self, route: Composed) -> ControlFlow<()> {
+        match route {
+            Composed::TooLong => ControlFlow::Break(()),
+            Composed::Routed(route) if !route.compatible(|id| self.graph.node(*id)) => {
+                self.incompatible = true;
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        }
     }
 }
 
 impl Visitor for Overlong<'_, '_> {
     fn enter(&mut self, group: usize, depth: usize, outer_exits: &[Uuid]) -> ControlFlow<(), Step> {
-        let outer_hops = exit_hops(outer_exits);
-        if let Some(within) = self.within.get(&(group, outer_exits.last().copied()))
-            && outer_hops <= within.outer_hops
-            && depth + within.height < MAX_GROUP_DEPTH
+        if let Some(&height) = self.within.get(&(group, exit_key(outer_exits)))
+            && depth + height < MAX_GROUP_DEPTH
         {
             if let Some(parent) = self.frames.last_mut() {
-                parent.deepest = parent.deepest.max(depth + within.height);
+                *parent = (*parent).max(depth + height);
             }
             return ControlFlow::Continue(Step::Skip);
         }
@@ -80,36 +77,28 @@ impl Visitor for Overlong<'_, '_> {
             Some(crate::group_graph::ExitEdge::Node(exit)) => Some(exit),
             _ => None,
         };
-        if compose(
+        self.check(compose(
             Uuid::nil(),
             &[],
             own.into_iter().chain(outer_exits.iter().rev().copied()),
-        ) == Composed::TooLong
-        {
-            return ControlFlow::Break(());
-        }
-        self.frames.push(Frame {
-            outer_hops,
-            deepest: depth,
-        });
+        ))?;
+        self.frames.push(depth);
         ControlFlow::Continue(Step::Descend)
     }
 
     fn leaf(&mut self, leaf: Leaf, exits: &[Uuid]) -> ControlFlow<()> {
         let Leaf::Node(id) = leaf else {
-            return too_long(Uuid::nil(), &[], exits);
+            return self.check(compose(Uuid::nil(), &[], exits.iter().rev().copied()));
         };
         let Some(node) = self.graph.node(id) else {
             return ControlFlow::Continue(());
         };
-        match node.protocol() {
-            NodeProtocol::Direct | NodeProtocol::Block => too_long(id, &[], exits),
-            NodeProtocol::Chain => match node.resolved_chain_hops() {
-                Some(hops) => too_long(id, hops, exits),
-                None => ControlFlow::Continue(()),
-            },
-            _ => too_long(id, &[id], exits),
-        }
+        let hops = match node.protocol() {
+            NodeProtocol::Direct | NodeProtocol::Block => &[],
+            NodeProtocol::Chain => node.resolved_chain_hops().unwrap_or_default(),
+            _ => std::slice::from_ref(&node.id),
+        };
+        self.check(compose(id, hops, exits.iter().rev().copied()))
     }
 
     fn leave(&mut self, group: usize, depth: usize, outer_exits: &[Uuid], complete: bool) {
@@ -117,24 +106,15 @@ impl Visitor for Overlong<'_, '_> {
             return;
         };
         if let Some(parent) = self.frames.last_mut() {
-            parent.deepest = parent.deepest.max(frame.deepest);
+            *parent = (*parent).max(frame);
         }
         if !complete {
             return;
         }
-        let known = self
-            .within
-            .entry((group, outer_exits.last().copied()))
-            .or_insert(Within {
-                outer_hops: frame.outer_hops,
-                height: frame.deepest - depth,
-            });
-        if frame.outer_hops > known.outer_hops {
-            *known = Within {
-                outer_hops: frame.outer_hops,
-                height: frame.deepest - depth,
-            };
-        }
+        self.within
+            .entry((group, exit_key(outer_exits)))
+            .and_modify(|height| *height = (*height).max(frame - depth))
+            .or_insert(frame - depth);
     }
 }
 

@@ -249,7 +249,9 @@ pub fn carries_udp(path: UdpPath<'_>) -> bool {
     match path {
         UdpPath::Own(node) => (descriptor(node.protocol()).supports_udp)(node),
         UdpPath::Tunneled { exit } => {
-            exit.supports_tunneled_udp() && (descriptor(exit.protocol()).supports_udp)(exit)
+            (exit.datagram_ingress() && exit.accepts_chain_ingress()
+                || exit.supports_tunneled_udp())
+                && (descriptor(exit.protocol()).supports_udp)(exit)
         }
     }
 }
@@ -268,20 +270,28 @@ pub fn node_carries_udp<'a>(
     carries_udp(UdpPath::Own(node))
 }
 
-/// Composed UDP requires each prefix, including the first hop, to support a
-/// direct handshake on a supplied stream. The terminal must frame UDP.
+/// Stream-only UDP chains retain their original entry restrictions.
 pub(crate) fn tunneled_hops_carry_udp<'hops, 'node, T>(
     hops: &'hops [T],
     mut lookup: impl FnMut(&'hops T) -> Option<&'node Node>,
 ) -> bool {
-    let Some((exit, prefix)) = hops.split_last() else {
+    let mut nodes = hops.iter().map(&mut lookup);
+    let Some(Some(entry)) = nodes.next() else {
         return false;
     };
-    !prefix.is_empty()
-        && lookup(exit).is_some_and(|exit| carries_udp(UdpPath::Tunneled { exit }))
-        && prefix
-            .iter()
-            .all(|hop| lookup(hop).is_some_and(Node::supports_tunneled_dial))
+    let mut prior = entry;
+    let mut packet_chain = false;
+    for (i, node) in nodes.enumerate() {
+        let Some(node) = node else { return false };
+        if !node.accepts_chain_from(prior, i == 0) {
+            return false;
+        }
+        packet_chain |= node.datagram_ingress();
+        prior = node;
+    }
+    hops.len() >= 2
+        && (packet_chain || entry.supports_tunneled_dial())
+        && carries_udp(UdpPath::Tunneled { exit: prior })
 }
 
 /// Statically filter synthesized or configured UDP routes in the default build.

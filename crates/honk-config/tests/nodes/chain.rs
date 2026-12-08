@@ -158,6 +158,29 @@ fn intrinsic_checks_bound_hops_and_endpoint() {
 }
 
 #[test]
+fn hopping_needs_an_addressed_udp_egress() {
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    let fixed = Node::from_share_link(&format!(
+        "vless://{uuid}@127.0.0.1:444?udp_encoding=native#fixed"
+    ))
+    .unwrap();
+    let mut quic = Node::from_share_link("hy2://pass@127.0.0.1:443#quic").unwrap();
+    Node::chain_from_nodes("path", &[&fixed, &quic]).unwrap();
+    quic.hysteria2_mut().unwrap().port_hopping = Some("2000-2002".into());
+    quic.id = quic.derive_id();
+    assert_eq!(
+        Node::chain_from_nodes("path", &[&fixed, &quic])
+            .unwrap_err()
+            .diagnostic
+            .code,
+        "unsupported-chain-hop"
+    );
+    let socks = Node::from_share_link("socks5://127.0.0.1:1080#entry").unwrap();
+    Node::chain_from_nodes("path", &[&socks, &quic]).unwrap();
+    assert!(Node::chain_from_nodes("path", &[&socks, &fixed, &quic]).is_err());
+}
+
+#[test]
 fn checked_constructor_refuses_invalid_hops() {
     let front = Node::from_share_link(&format!("{SOCKS}#front")).unwrap();
     let mut land = Node::from_share_link(&format!("{TROJAN}#land")).unwrap();
@@ -447,7 +470,7 @@ mod assembled {
 
     #[test]
     fn later_hops_must_support_tunneled_dial() {
-        for exit in [HY2, VISION, "anytls://secret@anytls.example:443"] {
+        for exit in [VISION, "anytls://secret@anytls.example:443"] {
             let error = rejection(&format!(
                 " front: '{SOCKS}'\n land: '{exit}'\n via: front -> land\n"
             ));

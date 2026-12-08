@@ -186,6 +186,7 @@ impl NodeRuntime {
             match &runtime.runtime {
                 ProtocolRuntime::AnyTls(runtime) => runtime.tls.close(),
                 ProtocolRuntime::Quic(runtime) => runtime.force_close().await,
+                ProtocolRuntime::Chain(path) if self.ephemeral => path.close_private().await,
                 _ => {}
             }
         }

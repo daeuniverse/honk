@@ -21,6 +21,22 @@ fn target() -> SocketAddr {
     TARGET.parse().unwrap()
 }
 
+#[tokio::test]
+async fn quic_server_pin_is_a_numeric_target_even_for_wireguard() {
+    let host = "pinned-at-entry.invalid";
+    let generation = OutboundRuntimeRegistry::build(&[]).unwrap();
+    generation
+        .scope_pinned_dials(host, "::ffff:192.0.2.8".parse().unwrap(), async {
+            for outer in [NodeProtocol::WireGuard, NodeProtocol::Socks5] {
+                assert_eq!(
+                    PacketPrefix::peer(host, 443, outer).unwrap(),
+                    ("192.0.2.8:443".parse().unwrap(), None)
+                );
+            }
+        })
+        .await;
+}
+
 fn shadowsocks(name: &str, host: &str, port: u16) -> Node {
     node(
         name,

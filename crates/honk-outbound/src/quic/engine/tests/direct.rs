@@ -189,8 +189,8 @@ async fn gso_refusal_delivers_original_ciphertext() {
             );
             let c = Arc::get_mut(&mut cfg).unwrap();
             c.gso_enabled = true;
-            c.wire.set_initial_rtt(Duration::from_millis(2));
-            let io = direct(None);
+            c.wire.get_mut().set_initial_rtt(Duration::from_millis(2));
+            let io = direct();
             let inject = io.gso_error.clone();
             let conn = QuicConnection::connect_direct(io, server.addr, cfg, None, None)
                 .await
@@ -216,9 +216,9 @@ async fn plain_udp_loss_preserves_submitted_prefix_and_retries_suffix() {
         for errno in [libc::EMSGSIZE, libc::ENOBUFS, libc::EACCES] {
             let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let remote = receiver.local_addr().unwrap();
-            let io = Arc::new(direct(None));
+            let io = Arc::new(direct());
             let driver = Driver::new(
-                DriverIo::Direct(io.clone()),
+                DriverIo::direct(io.clone()),
                 remote,
                 settings("plain-send", Default::default()),
                 Admission::default(),
@@ -332,9 +332,9 @@ async fn direct_submission_releases_core_but_precedes_close_and_reset() {
                 }
             })
             .await;
-            let io = Arc::new(direct(None));
+            let io = Arc::new(direct());
             let driver = Driver::new(
-                DriverIo::Direct(io.clone()),
+                DriverIo::direct(io.clone()),
                 server.addr,
                 settings("submit-order", Default::default()),
                 Admission::default(),
@@ -397,7 +397,12 @@ fn direct_pipe(local: SocketAddr, remote: SocketAddr) -> Pipe {
     );
     let mut p = Pipe {
         client: cfg
-            .connect(&quiche::ConnectionId::from_ref(b"client01"), local, remote)
+            .connect(
+                &quiche::ConnectionId::from_ref(b"client01"),
+                local,
+                remote,
+                None,
+            )
             .unwrap(),
         server: quiche::accept(
             &quiche::ConnectionId::from_ref(b"server01"),
@@ -421,7 +426,7 @@ async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver.set_nonblocking(true).unwrap();
         let remote = receiver.local_addr().unwrap();
-        let io = Arc::new(direct(None));
+        let io = Arc::new(direct());
         let mut p = direct_pipe(io.local, remote);
         p.client.gso_enabled = true;
         let mtu = p.client.conn.max_send_udp_payload_size();
@@ -435,7 +440,7 @@ async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
         assert_eq!(p.batch.segs.len(), 3);
         assert!(p.batch.segs.iter().all(|seg| seg.bytes.len() == mtu));
         let driver = Driver::from_core(
-            DriverIo::Direct(io.clone()),
+            DriverIo::direct(io.clone()),
             io.local,
             remote,
             p.client,
@@ -509,9 +514,9 @@ async fn direct_gso_uses_the_wire_family_payload_limit() {
         }
         let bind: SocketAddr = if mapped { "[::]:0" } else { ip }.parse().unwrap();
         socket.bind(&bind.into()).unwrap();
-        let io = Arc::new(DirectUdp::new(socket.into(), None).unwrap());
+        let io = Arc::new(DirectUdp::new(socket.into()).unwrap());
         let driver = Driver::new(
-            DriverIo::Direct(io.clone()),
+            DriverIo::direct(io.clone()),
             peer,
             settings("wire-limit", Default::default()),
             Admission::default(),
@@ -566,7 +571,7 @@ async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readin
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.connect(remote).unwrap();
             let trigger = socket.try_clone().unwrap();
-            let io = Arc::new(DirectUdp::new(socket, None).unwrap());
+            let io = Arc::new(DirectUdp::new(socket).unwrap());
             let mut p = direct_pipe(io.local, remote);
             assert_eq!(
                 write(&mut p.client, 0, &mut [Bytes::from_static(b"old")]),
@@ -575,7 +580,7 @@ async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readin
             prepare_batch(&mut p.client, &mut p.batch, p.now, 1).unwrap();
             assert_eq!(p.batch.ready_prefix(p.now).len(), 1);
             let driver = Driver::from_core(
-                DriverIo::Direct(io.clone()),
+                DriverIo::direct(io.clone()),
                 io.local,
                 remote,
                 p.client,
@@ -764,15 +769,18 @@ async fn salamander_wire_uses_hop_port_and_restores_base_peer() {
         .await;
         let unused = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let base = unused.local_addr().unwrap();
-        let sock = direct(Some(Box::new(Filter {
+        let io = DriverIo::direct(Arc::new(direct())).with_filter(Some(Box::new(Filter {
             hop: Some((base.port(), server.addr.port())),
             opened: inbound.clone(),
         })));
         let mut cfg = settings("filter", Default::default());
         Arc::get_mut(&mut cfg).unwrap().gso_enabled = true;
-        let conn = QuicConnection::connect_direct(sock, base, cfg, None, None)
-            .await
-            .unwrap();
+        let conn = QuicConnection::connect(
+            Driver::new(io, base, cfg, Default::default()).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!conn.shared().core.lock().gso_enabled);
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         send.write_all(b"filtered echo").await.unwrap();
@@ -809,7 +817,7 @@ async fn socket_closed_before_admission_on_normal_exit_and_abort() {
                 })),
             };
             let driver = Driver::new(
-                DriverIo::Direct(Arc::new(DirectUdp::new(socket, None).unwrap())),
+                DriverIo::direct(Arc::new(DirectUdp::new(socket).unwrap())),
                 server.addr,
                 settings("drop-order", Default::default()),
                 lease,
@@ -836,11 +844,11 @@ async fn socket_closed_before_admission_on_normal_exit_and_abort() {
 async fn cancelling_an_unpublished_handshake_releases_the_socket() {
     bounded(async {
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let socket = direct(None);
+        let socket = direct();
         let local = socket.local;
         let (released, done) = tokio::sync::oneshot::channel();
         let driver = Driver::new(
-            DriverIo::Direct(Arc::new(socket)),
+            DriverIo::direct(Arc::new(socket)),
             silent.local_addr().unwrap(),
             settings("cancel-handshake", Default::default()),
             Admission {

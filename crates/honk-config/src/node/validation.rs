@@ -71,7 +71,7 @@ impl Node {
         let mut node = Self::chain(name, hops.iter().map(|hop| hop.name.clone()).collect());
         node.validate_detailed()?;
         for (index, &hop) in hops.iter().enumerate() {
-            validate_chain_hop_target(hop, index)
+            validate_chain_hop_target(hop, index, index.checked_sub(1).map(|i| hops[i]))
                 .map_err(|message| chain_hop_error(0, index, "unsupported-chain-hop", message))?;
             validate_node_declarations(std::slice::from_ref(hop))?;
             if hops[..index].iter().any(|&earlier| {
@@ -311,14 +311,18 @@ fn validate_chain_length(length: usize) -> Result<(), ValidationFailure> {
     }
 }
 
-fn validate_chain_hop_target(node: &Node, index: usize) -> Result<(), &'static str> {
+fn validate_chain_hop_target(
+    node: &Node,
+    index: usize,
+    front: Option<&Node>,
+) -> Result<(), &'static str> {
     match node.outbound {
         OutboundConfig::Direct | OutboundConfig::Block => {
             Err("chain hop must be a proxy node, not a builtin")
         }
         OutboundConfig::Chain(_) => Err("chain hop must not be another chain"),
-        _ if index > 0 && !node.supports_tunneled_dial() => {
-            Err("chain hop after the first must support tunneled dial")
+        _ if front.is_some_and(|front| !node.accepts_chain_from(front, index == 1)) => {
+            Err("chain hop is incompatible with the preceding proxy's carrier")
         }
         _ => Ok(()),
     }
@@ -497,6 +501,7 @@ fn visit_resolved_chains(
     }
     for (node_index, hops) in chains {
         let mut resolved = [uuid::Uuid::nil(); MAX_CHAIN_HOPS];
+        let mut previous = None;
         for (hop_index, hop) in hops.iter().enumerate() {
             let reject = |code, message| chain_hop_error(node_index, hop_index, code, message);
             let target = match by_name.get(hop.as_str()) {
@@ -524,8 +529,9 @@ fn visit_resolved_chains(
                     ));
                 }
             };
-            validate_chain_hop_target(target, hop_index)
+            validate_chain_hop_target(target, hop_index, previous)
                 .map_err(|message| reject("unsupported-chain-hop", message))?;
+            previous = Some(target);
             resolved[hop_index] = target.id;
         }
         visit(node_index, &resolved[..hops.len()])?;

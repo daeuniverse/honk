@@ -658,6 +658,17 @@ impl SsUdpTransport {
 }
 
 impl PacketTransport for SsUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        let header = match &self.crypto {
+            SsUdpCrypto::Legacy(c) => c.master_key.len(),
+            SsUdpCrypto::V2022(s) => s.header_len(),
+        };
+        65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
+    }
+
     fn receive_backlog(&self) -> bool {
         super::datagram::backlog(&self.socket)
     }

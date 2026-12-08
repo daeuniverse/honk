@@ -20,6 +20,13 @@ const RECV_YIELD_EVERY: usize = 32;
 
 /// Decode returns the logical peer and the in-place plaintext prefix, or drops this datagram.
 pub trait UdpFilter: Send + 'static {
+    fn overhead(&self) -> u16 {
+        0
+    }
+    /// Check the wire source before a hopping filter normalizes it to the logical port.
+    fn accepts_source_port(&self, _port: u16) -> bool {
+        true
+    }
     fn encode(
         &mut self,
         peer: SocketAddr,
@@ -33,7 +40,6 @@ pub(crate) struct DirectUdp {
     socket: AsyncFd<UdpSocket>,
     // Drop the FD before returning its DNS budget credit.
     pub(crate) credit: Option<tokio::sync::OwnedSemaphorePermit>,
-    filter: Option<Mutex<Box<dyn UdpFilter>>>,
     pub(super) local: SocketAddr,
     #[cfg(test)]
     pub(super) gso_error: Arc<std::sync::atomic::AtomicI32>,
@@ -44,10 +50,7 @@ pub(crate) struct DirectUdp {
 }
 
 impl DirectUdp {
-    pub(crate) async fn bind(
-        peer: SocketAddr,
-        filter: Option<Box<dyn UdpFilter>>,
-    ) -> io::Result<(Self, crate::util::SocketAdmission)> {
+    pub(crate) async fn bind(peer: SocketAddr) -> io::Result<(Self, crate::util::SocketAdmission)> {
         let bind = if peer.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -58,10 +61,10 @@ impl DirectUdp {
         let (socket, admission) =
             crate::util::marked_udp_socket_with_mark(bind, None, crate::util::bypass_mark())
                 .await?;
-        Ok((Self::new(socket, filter)?, admission))
+        Ok((Self::new(socket)?, admission))
     }
 
-    pub(crate) fn new(socket: UdpSocket, filter: Option<Box<dyn UdpFilter>>) -> io::Result<Self> {
+    pub(crate) fn new(socket: UdpSocket) -> io::Result<Self> {
         let local = socket.local_addr()?;
         socket.set_nonblocking(true)?;
         let _ = BackendKind::Epoll.enable_gro(&socket);
@@ -74,7 +77,6 @@ impl DirectUdp {
         Ok(Self {
             socket,
             credit: None,
-            filter: filter.map(Mutex::new),
             local,
             #[cfg(test)]
             gso_error: Default::default(),
@@ -91,12 +93,13 @@ impl DirectUdp {
         limit: usize,
         shared: &Shared,
         calls: u64,
+        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
     ) -> io::Result<(usize, usize)> {
         let mut decoded: [Option<_>; MAX_RECV] = std::array::from_fn(|_| None);
         let (mut count, mut bytes) = (0, 0);
         let mut tail = None;
         {
-            let mut filter = self.filter.as_ref().map(Mutex::lock);
+            let mut filter = filter.map(Mutex::lock);
             'batch: for (i, slot) in slots.iter_mut().enumerate() {
                 let source = slot.peer();
                 for (k, wire) in slot.segments_mut().enumerate() {
@@ -105,10 +108,7 @@ impl DirectUdp {
                         break 'batch;
                     }
                     bytes += wire.len();
-                    let packet = match filter.as_mut() {
-                        Some(f) => f.decode(source, wire),
-                        None => Some((source, wire.len())),
-                    };
+                    let packet = decode(filter.as_deref_mut(), source, wire);
                     if let Some((from, len)) = packet
                         && from == shared.remote
                         && len > 0
@@ -139,7 +139,11 @@ impl DirectUdp {
         Ok((used, count))
     }
 
-    async fn receive(&self, shared: &Shared) -> io::Result<()> {
+    async fn receive(
+        &self,
+        shared: &Shared,
+        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
+    ) -> io::Result<()> {
         let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
@@ -158,6 +162,7 @@ impl DirectUdp {
                     MAX_RECV - turn,
                     shared,
                     std::mem::take(&mut calls),
+                    filter,
                 )?;
                 i += used;
                 turn += count;
@@ -179,20 +184,9 @@ impl DirectUdp {
     ) -> io::Result<()> {
         let start = batch.next_seg_idx;
         let end = start + n;
-        if let Some(filter) = &self.filter {
-            let mut filter = filter.lock();
-            for (i, seg) in batch.segs[start..end].iter().enumerate() {
-                if state.filtered.len() == i {
-                    state.filtered.push((seg.info.to, Vec::new()));
-                }
-                let (dest, wire) = &mut state.filtered[i];
-                wire.clear();
-                *dest = filter.encode(seg.info.to, &batch.slab[seg.bytes.clone()], wire)?;
-            }
-        }
         while batch.next_seg_idx < end {
             let i = batch.next_seg_idx;
-            let (peer, count) = if self.filter.is_some() {
+            let (peer, count) = if !state.filtered.is_empty() {
                 let rest = &state.filtered[i - start..n];
                 let dest = rest[0].0;
                 let count = rest.iter().take_while(|(addr, _)| *addr == dest).count();
@@ -213,7 +207,7 @@ impl DirectUdp {
                     let segs = &batch.segs[i..i + count];
                     let mut parts = [&[][..]; MAX_SEND];
                     let parts = &mut parts[..count];
-                    if self.filter.is_some() {
+                    if !state.filtered.is_empty() {
                         for (slot, (_, wire)) in parts.iter_mut().zip(&state.filtered[i - start..])
                         {
                             *slot = wire;
@@ -316,6 +310,8 @@ impl DirectUdp {
 pub(super) struct PacketTransportIo {
     transport: Arc<dyn PacketTransport>,
     metrics_enabled: bool,
+    pub(super) outer_hop: Option<usize>,
+    pub(super) target_domain: Option<Box<str>>,
 }
 
 impl PacketTransportIo {
@@ -333,13 +329,19 @@ impl PacketTransportIo {
         Ok(Self {
             transport,
             metrics_enabled,
+            outer_hop: None,
+            target_domain: None,
         })
     }
 
-    fn fatal(error: io::Error) -> io::Error {
+    fn fatal(&self, error: io::Error) -> io::Error {
         if let Some(rejection) = io_packet_rejection(&error) {
             return rejection.into();
         }
+        let error = match self.outer_hop {
+            Some(hop) => crate::proxy::HopIoFailure::io(hop, error, true),
+            None => error,
+        };
         let kind = match error.kind() {
             io::ErrorKind::ConnectionReset => io::ErrorKind::ConnectionAborted,
             k => k,
@@ -347,8 +349,12 @@ impl PacketTransportIo {
         io::Error::new(kind, crate::SharedError::fanout(error.into()))
     }
 
-    async fn receive(&self, shared: &Shared) -> io::Result<()> {
-        let max = usize::from(shared.core.lock().config.max_udp_payload_size);
+    async fn receive(
+        &self,
+        shared: &Shared,
+        filter: Option<&Mutex<Box<dyn UdpFilter>>>,
+    ) -> io::Result<()> {
+        let max = usize::from(shared.core.lock().max_udp_payload_size);
         let mut buf = vec![0; 65536];
         let full_cone = self.transport.allows_full_cone_replies();
         loop {
@@ -357,14 +363,37 @@ impl PacketTransportIo {
                     .transport
                     .recv_packet(&mut buf)
                     .await
-                    .map_err(Self::fatal)?;
+                    .map_err(|e| self.fatal(e))?;
                 if n > buf.len() {
-                    return Err(Self::fatal(io::Error::new(
+                    return Err(self.fatal(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "PacketTransport datagram exceeds QUIC receive buffer",
                     )));
                 }
-                if n == 0 || n > max || (from != shared.remote && !full_cone) {
+                let wire_len = n;
+                let decoded = {
+                    let mut codec = filter.map(Mutex::lock);
+                    if self.target_domain.is_some()
+                        && codec
+                            .as_ref()
+                            .is_some_and(|f| !f.accepts_source_port(from.port()))
+                    {
+                        continue;
+                    }
+                    decode(codec.as_deref_mut(), from, &mut buf[..n])
+                };
+                let Some((peer, n)) = decoded else { continue };
+                if n > wire_len {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let matches = if self.target_domain.is_some() {
+                    peer.port() == shared.remote.port()
+                        && (peer == shared.remote || full_cone || filter.is_some())
+                } else {
+                    peer == shared.remote
+                        || self.outer_hop.is_none() && filter.is_none() && full_cone
+                };
+                if n == 0 || n > max || !matches {
                     continue;
                 }
                 shared.receive(
@@ -375,7 +404,7 @@ impl PacketTransportIo {
                             to: shared.local,
                         },
                     )],
-                    n,
+                    wire_len,
                     1,
                     1,
                 )?;
@@ -384,10 +413,15 @@ impl PacketTransportIo {
         }
     }
 
-    async fn send(&self, data: &[u8], first: &mut bool) -> io::Result<bool> {
+    async fn send(&self, peer: SocketAddr, data: &[u8], first: &mut bool) -> io::Result<bool> {
         let timeout = self.transport.send_timeout().max(Duration::from_millis(1));
         let attempt = QuicSendAttempt::new(self.transport.as_ref());
-        let send = if *first {
+        let send = if peer != self.transport.relay_addr() {
+            self.transport
+                .multi_target()
+                .ok_or(io::ErrorKind::Unsupported)?
+                .send_to(peer, self.target_domain.as_deref(), data, *first, None)
+        } else if *first {
             self.transport.send_packet_confirmed(data)
         } else {
             self.transport.send_packet(data)
@@ -420,14 +454,30 @@ impl PacketTransportIo {
                     }
                     Ok(false)
                 } else {
-                    Err(Self::fatal(e))
+                    Err(self.fatal(e))
                 }
             }
         }
     }
 }
 
-pub(super) enum DriverIo {
+fn decode(
+    filter: Option<&mut Box<dyn UdpFilter>>,
+    source: SocketAddr,
+    wire: &mut [u8],
+) -> Option<(SocketAddr, usize)> {
+    match filter {
+        Some(f) => f.decode(source, wire),
+        None => Some((source, wire.len())),
+    }
+}
+
+pub(super) struct DriverIo {
+    carrier: Carrier,
+    filter: Option<Mutex<Box<dyn UdpFilter>>>,
+}
+
+enum Carrier {
     Direct(Arc<DirectUdp>),
     Packet(PacketTransportIo),
 }
@@ -478,27 +528,58 @@ pub(super) fn prepare_batch(
 }
 
 impl DriverIo {
+    pub(super) fn direct(io: Arc<DirectUdp>) -> Self {
+        Self {
+            carrier: Carrier::Direct(io),
+            filter: None,
+        }
+    }
+
+    pub(super) fn packet(io: PacketTransportIo) -> Self {
+        Self {
+            carrier: Carrier::Packet(io),
+            filter: None,
+        }
+    }
+
+    pub(super) fn with_filter(mut self, filter: Option<Box<dyn UdpFilter>>) -> Self {
+        self.filter = filter.map(Mutex::new);
+        self
+    }
+
+    pub(super) fn packet_mtu(&self, budget: u16) -> Option<u16> {
+        let Carrier::Packet(io) = &self.carrier else {
+            return None;
+        };
+        Some(
+            budget
+                .min(io.transport.max_payload_size())
+                .min(65_527)
+                .saturating_sub(self.filter.as_ref().map_or(0, |f| f.lock().overhead())),
+        )
+    }
+
     pub(super) fn supports_gso(&self) -> bool {
-        matches!(self, Self::Direct(io) if io.filter.is_none())
+        matches!(self.carrier, Carrier::Direct(_)) && self.filter.is_none()
     }
     pub(super) fn local(&self, remote: SocketAddr) -> SocketAddr {
-        match self {
-            Self::Direct(io) => io.local,
-            Self::Packet(_) if remote.is_ipv6() => ([0u16; 8], 0).into(),
-            Self::Packet(_) => ([0; 4], 0).into(),
+        match &self.carrier {
+            Carrier::Direct(io) => io.local,
+            Carrier::Packet(_) if remote.is_ipv6() => ([0u16; 8], 0).into(),
+            Carrier::Packet(_) => ([0; 4], 0).into(),
         }
     }
     pub(super) async fn receive(&self, shared: &Shared) -> io::Result<()> {
-        match self {
-            Self::Direct(io) => io.receive(shared).await,
-            Self::Packet(io) => io.receive(shared).await,
+        match &self.carrier {
+            Carrier::Direct(io) => io.receive(shared, self.filter.as_ref()).await,
+            Carrier::Packet(io) => io.receive(shared, self.filter.as_ref()).await,
         }
     }
     pub(super) async fn transmit(&self, shared: &Shared) -> io::Result<()> {
         let mut state = TxState::new(shared.core.lock().gso_enabled);
         let mut batch = TxBatch::default();
         // A framed carrier admits one packet asynchronously: never queue another encrypted send behind it.
-        let limit = if matches!(self, Self::Packet(_)) {
+        let limit = if matches!(self.carrier, Carrier::Packet(_)) {
             1
         } else {
             MAX_SEND
@@ -518,9 +599,22 @@ impl DriverIo {
             events.notify();
             let n = batch.ready_prefix(now).len();
             if n != 0 {
-                match self {
-                    Self::Direct(io) => io.send(shared, &mut batch, &mut state, n, closing).await?,
-                    Self::Packet(io) => {
+                if let Some(filter) = &self.filter {
+                    let mut filter = filter.lock();
+                    for (i, seg) in batch.ready_prefix(now).iter().enumerate() {
+                        if state.filtered.len() == i {
+                            state.filtered.push((seg.info.to, Vec::new()));
+                        }
+                        let (dest, wire) = &mut state.filtered[i];
+                        wire.clear();
+                        *dest = filter.encode(seg.info.to, &batch.slab[seg.bytes.clone()], wire)?;
+                    }
+                }
+                match &self.carrier {
+                    Carrier::Direct(io) => {
+                        io.send(shared, &mut batch, &mut state, n, closing).await?
+                    }
+                    Carrier::Packet(io) => {
                         for _ in 0..n {
                             // Once the carrier owns a frame, let its write finish.
                             if !can_submit(&shared.core.lock(), closing) {
@@ -530,10 +624,12 @@ impl DriverIo {
                             if seg.info.to != shared.remote {
                                 return Err(io::ErrorKind::InvalidInput.into());
                             }
-                            let len = seg.bytes.len();
-                            let accepted = io
-                                .send(&batch.slab[seg.bytes.clone()], &mut state.first)
-                                .await?;
+                            let (to, data) = state.filtered.first().map_or(
+                                (seg.info.to, &batch.slab[seg.bytes.clone()]),
+                                |(peer, buf)| (*peer, buf.as_slice()),
+                            );
+                            let len = data.len();
+                            let accepted = io.send(to, data, &mut state.first).await?;
                             shared.core.lock().submitted(
                                 &mut batch,
                                 1,

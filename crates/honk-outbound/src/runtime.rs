@@ -114,12 +114,8 @@ pub enum ProtocolRuntime {
     /// Slot caching the process-shared WireGuard tunnel for this node.
     WireGuard(WireGuardRuntime),
     /// Entry-first hop runtimes admitted together with this chain.
-    Chain(ChainRuntime),
+    Chain(RouteRuntime),
 }
-
-/// Opaque chain binding holding exactly the hop runtimes for its snapshot.
-#[derive(Debug)]
-pub struct ChainRuntime(Box<[Arc<NodeRuntime>]>);
 
 /// A protocol client stored in [`QuicRuntime`]. Implemented by the
 /// TUIC/Juicity/Hysteria2 per-server clients so a terminating generation
@@ -148,6 +144,7 @@ pub struct QuicRuntime {
     setup: tokio::sync::Semaphore,
     state: tokio::sync::Mutex<QuicRuntimeState>,
     flow_control_profiles: Arc<crate::quic::AdaptiveFlowProfiles>,
+    pub(crate) prefix: Option<Arc<crate::proxy::PacketPrefix>>,
     transport_quality: Arc<crate::transport_quality::TransportQuality>,
 }
 
@@ -170,6 +167,7 @@ impl QuicRuntime {
     ) -> Self {
         Self {
             flow_control_profiles: Arc::new(crate::quic::AdaptiveFlowProfiles::default()),
+            prefix: None,
             #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
             state: tokio::sync::Mutex::new(QuicRuntimeState {
@@ -453,20 +451,18 @@ impl NodeRuntime {
         task_owner: Option<Arc<tasks::TaskOwner>>,
         wireguard: Arc<TunnelRegistry>,
         vless_carriers: vless::Carriers,
-        hops: Option<Box<[Arc<NodeRuntime>]>>,
+        hops: Option<RouteRuntime>,
     ) -> Arc<Self> {
         let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
         let build = || {
             Arc::new(Self {
                 node: Arc::new(node.clone()),
-                udp_capable: match hops.as_deref() {
-                    Some(hops) => crate::descriptor::tunneled_hops_carry_udp(hops, |hop| {
-                        Some(hop.node.as_ref())
-                    }),
+                udp_capable: match &hops {
+                    Some(path) => path.udp_capable(),
                     None => crate::descriptor::carries_udp(crate::descriptor::UdpPath::Own(node)),
                 },
                 runtime: match hops {
-                    Some(hops) => ProtocolRuntime::Chain(ChainRuntime(hops)),
+                    Some(path) => ProtocolRuntime::Chain(path),
                     None => crate::descriptor::descriptor(node.protocol())
                         .generation_runtime
                         .build(node, !ephemeral, Arc::clone(&transport_quality), &wireguard),
@@ -481,6 +477,22 @@ impl NodeRuntime {
             })
         };
         tasks::sync_scope_owner(task_owner.as_ref().map(Arc::downgrade), build)
+    }
+
+    fn quic_over(&self, prefix: crate::proxy::PacketPrefix, owner: Arc<TaskOwner>) -> Arc<Self> {
+        let mut quic = QuicRuntime::new(!self.ephemeral, self.transport_quality());
+        quic.prefix = Some(Arc::new(prefix));
+        Arc::new(Self {
+            node: self.node.clone(),
+            udp_capable: self.udp_capable,
+            runtime: ProtocolRuntime::Quic(quic),
+            xhttp: None,
+            transport_quality: self.transport_quality(),
+            ephemeral: self.ephemeral,
+            task_owner: Some(owner),
+            warm_retention: Default::default(),
+            vless_carriers: self.vless_carriers.clone(),
+        })
     }
 
     fn build_ephemeral_with(
@@ -522,10 +534,10 @@ impl NodeRuntime {
             .ok_or(RuntimeRegistryError::ChainBinding)?;
         if node.validate().is_err()
             || node.id != node.derive_id()
-            || !names
+            || !names.iter().zip(ids).eq(chain
+                .hops()
                 .iter()
-                .zip(ids)
-                .eq(chain.0.iter().map(|hop| (&hop.node.name, &hop.node.id)))
+                .map(|hop| (&hop.node.name, &hop.node.id)))
         {
             return Err(RuntimeRegistryError::ChainBinding);
         }
@@ -582,8 +594,15 @@ impl NodeRuntime {
     /// A proxy chain's hop runtimes, entry first; empty for other nodes.
     pub(crate) fn chain_hops(&self) -> &[Arc<NodeRuntime>] {
         match &self.runtime {
-            ProtocolRuntime::Chain(chain) => &chain.0,
+            ProtocolRuntime::Chain(chain) => chain.hops(),
             _ => &[],
+        }
+    }
+
+    pub(crate) fn chain_path(&self) -> anyhow::Result<&RouteRuntime> {
+        match &self.runtime {
+            ProtocolRuntime::Chain(path) => Ok(path),
+            _ => anyhow::bail!("no chain binding"),
         }
     }
 
@@ -617,19 +636,14 @@ impl NodeRuntime {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<Arc<T>>>,
     {
-        let ProtocolRuntime::Quic(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no QUIC runtime", self.node.name);
-        };
-        self.scope_tasks(runtime.client(build)).await
+        self.scope_tasks(self.quic()?.client(build)).await
     }
 
-    pub(crate) fn quic_flow_control_profiles(
-        &self,
-    ) -> anyhow::Result<Arc<crate::quic::AdaptiveFlowProfiles>> {
+    pub(crate) fn quic(&self) -> anyhow::Result<&QuicRuntime> {
         let ProtocolRuntime::Quic(runtime) = &self.runtime else {
             anyhow::bail!("node '{}' has no QUIC runtime", self.node.name);
         };
-        Ok(runtime.flow_control_profiles())
+        Ok(runtime)
     }
     pub(crate) fn wireguard(&self) -> anyhow::Result<&WireGuardRuntime> {
         let ProtocolRuntime::WireGuard(runtime) = &self.runtime else {
@@ -860,13 +874,20 @@ impl OutboundRuntimeRegistry {
                     hops,
                 )
             };
-            let hops = admitted
-                .chain_hops()
+            let hops = admitted.chain_hops();
+            let nodes = hops
                 .iter()
-                .map(|hop| build(&hop.node, None))
+                .map(|hop| (hop.node.id, build(&hop.node, None)))
                 .collect();
+            let path = RouteRuntime::build(
+                admitted.node.resolved_chain_hops().unwrap(),
+                &nodes,
+                Default::default(),
+                true,
+            )
+            .ok_or(RuntimeRegistryError::ChainBinding)?;
             return Ok(EphemeralRuntimeGuard {
-                runtime: Some(build(&admitted.node, Some(hops))),
+                runtime: Some(build(&admitted.node, Some(path))),
             });
         }
         NodeRuntime::validate_for_ephemeral(node)?;
@@ -1092,11 +1113,13 @@ impl OutboundRuntimeRegistry {
         }
         // A chain holds its hops' runtimes from this pass, so it is rebuilt in
         // every generation and never keeps a predecessor's hops alive.
+        let routes = route::RouteRuntimes::default();
         for node in nodes {
             let Some(ids) = node.resolved_chain_hops() else {
                 continue;
             };
-            let hops = ids.iter().map(|id| Arc::clone(&map[id])).collect();
+            let hops = RouteRuntime::build(ids, &map, routes.prefixes.clone(), true)
+                .ok_or(RuntimeRegistryError::ChainBinding)?;
             let runtime = NodeRuntime::build(
                 node,
                 false,
@@ -1126,7 +1149,7 @@ impl OutboundRuntimeRegistry {
 
                 vless_carrier_semaphore,
                 wireguard,
-                routes: route::RouteRuntimes::default(),
+                routes,
             },
             reused,
         ))
@@ -1180,6 +1203,7 @@ impl OutboundRuntimeRegistry {
         let prior = captured.chain_hops();
         !hops.is_empty()
             && hops.len() == prior.len()
+            && !hops[1..].iter().any(|hop| hop.node.datagram_ingress())
             && hops
                 .iter()
                 .zip(prior)
@@ -1245,7 +1269,7 @@ impl OutboundRuntimeRegistry {
         let background = std::sync::LazyLock::get(&self.background_tasks)
             .is_some_and(|owner| owner.has_failed());
         {
-            background || {
+            background || self.routes.tasks_failed() || {
                 let moved_out = self.moved_out.lock();
                 self.nodes
                     .iter()
@@ -1258,7 +1282,7 @@ impl OutboundRuntimeRegistry {
     /// cutting streams that already own its sessions. The DNS runtime that
     /// captured this generation starts pool draining after its leases retire.
     pub fn begin_retirement(&self) {
-        self.terminal.store(true, Ordering::Release);
+        self.routes.retire(&self.terminal);
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.abort();
         }
@@ -1277,6 +1301,7 @@ impl OutboundRuntimeRegistry {
     /// own handles. Runtimes transferred to a successor are left untouched.
     pub async fn retire_reusable_state(&self) {
         self.begin_retirement();
+        self.routes.prefixes.close(false).await;
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
         for (id, runtime) in &self.nodes {
             if moved_out.contains(id) {
@@ -1302,6 +1327,7 @@ impl OutboundRuntimeRegistry {
     /// Idempotent, including after [`Self::begin_retirement`].
     pub async fn shutdown(&self) {
         self.begin_retirement();
+        self.routes.prefixes.close(true).await;
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
         {
             for (id, runtime) in &self.nodes {

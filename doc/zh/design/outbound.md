@@ -162,7 +162,7 @@ capability 拒绝，调用方可以继续回退到配置中的冷候选。显式
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每个客户端源一条长度分帧 QUIC bi stream，承载所有目的地 |
 | `wireguard` | WireGuard 用户态隧道内的 TCP 流 | 每个客户端 source 一个隧道内 UDP socket，可寻址所有被允许的目的地 |
-| `chain` | 经各跳的 handler 逐跳拨号；见[链式节点](#链式节点) | 出口的 `dial_udp_over`（Trojan、VLESS 原生 UDP）；出口为 Trojan 时也可用其 `prepare_shared_source_over` |
+| `chain` | 各跳使用前缀提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Trojan、原生 VLESS 及 QUIC；配置链的 Trojan 出口还支持共享源 |
 
 Shadowsocks 的传统 AEAD 和 2022 版本用一个 `MultiTargetTransport` 承载同一客户端
 source 的所有目的地。它只有一个连到服务端的带 mark socket 和一份加密状态。2022
@@ -997,12 +997,9 @@ SID 的所有目的地。域名目标流，即 `RewriteTo`，仍按原始目的�
 runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或复用实体节点，再按绑定的 ID 取本代 runtime 组装链。
 每代都重建链的 runtime，DNS runtime 分叉走同一路径。没有 generation runtime 的普通 `dial` 拒绝链式节点。
 
-`ChainHandler::dial_runtime` 逐跳拨号：
+后置流协议在前一跳提供的流上握手，后置 Hysteria2、TUIC 和 Juicity 则通过前一跳的 UDP 关联握手。应用代理从协议帧中取得 QUIC 服务器域名并解析；Hysteria2 切换端口时仍发送同一域名。WireGuard 入口只能承载 IP 地址：没有 IP 字面量或显式固定的地址时，拨号在入口 I/O 前失败。两条路径都不在本地解析后置服务器，也不回退直连。只有出口请求应用目的地。
 
-1. 入口用它原本的 `dial_runtime` 连接第二跳的服务器。服务器是 IP 时直接作为地址传入；
-   是域名时放进 `target_domain`，地址只携带端口、IP 为未指定地址，由入口的服务器解析，与其他经代理的目标域名相同。
-2. 之后每一跳在前面各跳建立的 stream 上调用 `dial_over`。只有最后一跳以真正的目的地为目标。
-3. 每跳的任务和传输质量证据归该跳的 runtime。入口可按原协议复用会话，后续各跳使用传入的流，因此只有入口可能新建物理连接并占用物理拨号额度。链自身的 `TransportQuality` 为空。
+配置链与组出口按配置代和有序实体前缀（含 QUIC 跳）复用连接，与其他入口及直连隔离。溢出路由不入缓存。Hy2 跳频按编码后的端口发送，先解码回复再检查逻辑对端。Salamander 扣除 8 字节后不足 1200 字节则拒发 Initial。数据报载体禁用 GSO 和线上 PMTUD，关停时给已接管的写入最多 2 秒收尾。
 
 整条链及其重试共用从首次尝试开始计算的绝对期限 `connect_timeout × 3`，与调用方的单候选上限相同。传入每跳的基础预算为剩余时间与 `connect_timeout` 中较小者。协议仍可应用自身规则，例如 REALITY 的三倍预算，外层期限继续约束整个链拨号。超期返回超时 I/O 错误。
 
@@ -1015,9 +1012,7 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 
 只有经隧道拨号的一跳返回 `RealityMaskCertificate` 才触发整链重拨。从入口重试一次，关闭 hybrid key share。失败尝试交还载体和它所持的物理拨号额度，下一次尝试独立获取和持有额度，并沿用原始拨号的准入范围、固定地址、开始时间、进度和绝对期限。入口自身的 REALITY 重试仍由它的 `dial_runtime` 处理。
 
-UDP 复用 `dial_chain` 的逐跳拨号，把最后一跳的载体交给 `PacketOutbound::dial_udp_over` 或 `SharedSourceOutbound::prepare_shared_source_over`。封装节点检查 UDP 目的端口，并执行协议自己的回复校验。符合条件的隧道 VLESS 即使用 `auto` 也采用原生封装。
-
-`descriptor::carries_udp(UdpPath)` 对普通节点和单跳折叠用 `Own(node)`，通过 `Tunneled { exit }` 检查多跳路径的出口封装能力。前序每个实体跳（包括入口）都必须满足 `Node::supports_tunneled_dial()`，绑定路径上的处理器也必须可执行。配置的 Trojan 出口链提供 `tunneled_shared` 槽，安装后的源关联持有唯一接收器和建立时的路径准入，各端点视图结算各自的 Score。组出口多跳路由和隧道 VLESS 按流建立传输。单跳折叠沿用节点自己的源关联规则，路径证据仍归选中该路径的视图。
+UDP 出口可以在流上使用 Trojan 或原生 VLESS 封装，也可以在前缀 QUIC 连接上建立协议自身的 UDP 关联。纯流链保留对入口的原有限制。配置链的 Trojan 出口可共享源关联；组出口多跳路由按流建立传输，单跳折叠沿用节点自己的规则。
 
 UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送完成都不会给出 UDP 成功证据，交付回复才确认路径。类型化传输故障可以定位到实体跳或有序前缀，见[出口存活](../reference/groups.md#出口存活)。
 

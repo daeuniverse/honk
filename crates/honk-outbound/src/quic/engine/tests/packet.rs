@@ -258,6 +258,61 @@ async fn pending_packet_operations_survive_timer_and_wake_turns() {
 }
 
 #[tokio::test]
+async fn packet_owner_stop_drains_or_bounds_admitted_write() {
+    for resume in [true, false] {
+        let server = Server::new(echo()).await;
+        let io = Carrier::new(server.addr).await;
+        let addr = io.socket.local_addr().unwrap();
+        let credits = Arc::new(tokio::sync::Semaphore::new(1));
+        let carrier = crate::proxy::packet_transport_with_owner(
+            io.clone(),
+            credits.clone().try_acquire_owned().unwrap(),
+        );
+        let owner = Arc::new(crate::runtime::TaskOwner::default());
+        let conn = QuicConnection::connect_packet_transport(
+            carrier,
+            server.addr,
+            settings("stop", Default::default()),
+            false,
+            Some(&owner),
+        )
+        .await
+        .unwrap();
+        conn.send_datagram(Bytes::from_static(b"fence"))
+            .await
+            .unwrap();
+        assert_eq!(bounded(conn.read_datagram()).await.unwrap(), &b"fence"[..]);
+        assert!(!conn.shared().core.lock().gso_enabled);
+        assert!(!conn.revalidate_pmtu_for_test());
+        assert_eq!(conn.stats().sent_pmtud_probes, 0);
+        let pause = Arc::new(WritePause::default());
+        *io.pause_write.lock() = Some(pause.clone());
+        conn.send_datagram(Bytes::from_static(b"in flight"))
+            .await
+            .unwrap();
+        bounded(pause.entered.notified()).await;
+        drop(io);
+        owner.abort();
+        let _ = bounded(conn.closed()).await;
+        assert_eq!(
+            credits.available_permits(),
+            0,
+            "owner aborted a write already handed to the carrier"
+        );
+        if resume {
+            pause.resume.notify_one();
+            bounded(pause.finished.notified()).await;
+            server.expect_close(0, b"outbound runtime closed").await;
+        }
+        tokio::time::timeout(Duration::from_secs(3), owner.close())
+            .await
+            .unwrap();
+        assert_eq!(credits.available_permits(), 1);
+        std::net::UdpSocket::bind(addr).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn packet_congestion_settles_only_its_deadline_token() {
     bounded(async {
         for timeout in [false, true] {

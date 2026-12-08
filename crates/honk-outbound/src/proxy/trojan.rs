@@ -726,6 +726,10 @@ impl TrojanUdpTransport {
 }
 
 impl PacketTransport for TrojanUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.relay_addr
     }

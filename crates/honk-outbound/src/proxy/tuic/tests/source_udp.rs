@@ -391,7 +391,7 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            transport.send_to(target, None, &[7; 1024], Some(&admitted))
+            transport.send_to(target, None, &[7; 1024], Some(&admitted), None)
         )
         .await
         .is_err()
@@ -419,7 +419,7 @@ async fn udp_stream_partial_write_marks_admission_without_replay() {
     transport.state.conn.close(0, b"test closed");
     assert!(
         transport
-            .send_to(target, None, b"next", Some(&admitted))
+            .send_to(target, None, b"next", Some(&admitted), None)
             .await
             .is_err()
     );
@@ -600,7 +600,8 @@ async fn udp_source_send_to_tracks_physical_admission() {
                     other,
                     None,
                     &vec![0; u16::MAX as usize + 1],
-                    Some(&admitted)
+                    Some(&admitted),
+                    None,
                 )
                 .await
                 .is_err()
@@ -609,7 +610,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
         for payload in [b"".as_slice(), b"other target".as_slice()] {
             admitted.store(false, Ordering::Release);
             transport
-                .send_to(other, None, payload, Some(&admitted))
+                .send_to(other, None, payload, Some(&admitted), None)
                 .await
                 .unwrap();
             assert!(admitted.load(Ordering::Acquire));
@@ -626,7 +627,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
         transport.state.conn.close(0, b"test closed");
         assert!(
             transport
-                .send_to(other, None, b"next", Some(&admitted))
+                .send_to(other, None, b"next", Some(&admitted), None)
                 .await
                 .is_err()
         );

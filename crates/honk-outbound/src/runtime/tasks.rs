@@ -143,6 +143,10 @@ impl TaskScope {
         }
     }
 
+    pub(crate) fn owner(&self) -> Option<std::sync::Arc<TaskOwner>> {
+        self.owner.as_ref()?.upgrade()
+    }
+
     /// Spawn in the captured runtime owner. Closed, expired, or full owners
     /// refuse with `None`; without an owner, this is an ordinary Tokio task.
     pub fn spawn<F>(&self, future: F) -> Option<tokio::task::AbortHandle>

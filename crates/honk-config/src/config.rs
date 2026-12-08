@@ -1271,21 +1271,16 @@ impl Config {
         self.validate_references_detailed(&source)
     }
 
-    /// Index of the first group from which some leaf's route through group
-    /// exits is longer than `MAX_CHAIN_HOPS`. Each leaf is composed with the
-    /// exits on its path by [`group_graph::compose`], as selection dials it.
-    /// The walk reaches as far as selection does: the same depth limit, each
-    /// group once per path, only the first node a `final` names. It also counts
-    /// a zero-hop leaf in every group, so an exit stack alone counts.
-    ///
-    /// [`group_graph::compose`]: crate::group_graph::compose
-    fn overlong_group_route(&self) -> Option<usize> {
+    /// Check the composed paths selection can reach, including an exit stack without a leaf.
+    fn invalid_group_route(&self) -> Option<(usize, bool)> {
         if self.groups.iter().all(|group| group.exit.is_none()) {
             return None;
         }
         let graph = crate::group_graph::GroupGraph::new(&self.groups, &self.nodes);
         let mut walk = overlong::Overlong::new(&graph);
-        (0..graph.len()).find(|root| walk.overlong(*root))
+        (0..graph.len())
+            .find(|root| walk.overlong(*root))
+            .map(|root| (root, walk.incompatible))
     }
 
     /// Assemble an owned candidate with all provider nodes present. Membership
@@ -1431,7 +1426,7 @@ impl Config {
                             "group exit must not be a proxy chain",
                         ));
                     }
-                    (Some(node), None) if !node.supports_tunneled_dial() => {
+                    (Some(node), None) if !node.accepts_chain_ingress() => {
                         return Err(reject(
                             "unsupported-group-exit-target",
                             "group exit must support tunneled dial",
@@ -1441,13 +1436,21 @@ impl Config {
                 }
             }
         }
-        if let Some(group_index) = self.overlong_group_route() {
+        if let Some((group_index, incompatible)) = self.invalid_group_route() {
             return Err(error(
                 SettingPath::new("groups")
                     .index(group_index + 1)
                     .field("exit"),
-                "group-exit-route-too-long",
-                "group exit makes a member's route longer than four hops",
+                if incompatible {
+                    "unsupported-group-exit-target"
+                } else {
+                    "group-exit-route-too-long"
+                },
+                if incompatible {
+                    "group exit is incompatible with the preceding proxy's carrier"
+                } else {
+                    "group exit makes a member's route longer than four hops"
+                },
                 group_index + 1,
             ));
         }

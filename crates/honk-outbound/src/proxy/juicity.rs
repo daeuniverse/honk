@@ -154,7 +154,7 @@ impl JuicityHandler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<JuicityClient>> {
         let juicity = node.juicity().unwrap();
         let uuid_str = juicity
@@ -177,8 +177,7 @@ impl JuicityHandler {
         )
         .await?;
         Ok(Arc::new(JuicityClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, config)
-                .with_flow_control_profiles(profiles),
+            quic: QuicClient::for_runtime(node.host(), node.port, config, slot),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -213,9 +212,9 @@ impl JuicityHandler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<JuicityClient>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 
@@ -405,6 +404,10 @@ impl std::fmt::Debug for JuicityUdpTransport {
 }
 
 impl PacketTransport for JuicityUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -416,13 +419,9 @@ impl PacketTransport for JuicityUdpTransport {
     }
 
     fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
-        if send.current.is_some() {
-            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
-        }
         let (target, domain) = send.target(self.target, self.target_domain.as_deref());
         SendUdpFuture::stateful(async move {
-            self.send_datagram(target, domain, send.data, send.admitted)
-                .await?;
+            self.send_datagram(target, domain, send).await?;
             if send.destination.is_some() {
                 publish_request_sent();
             }
@@ -468,13 +467,24 @@ impl JuicityUdpTransport {
         &self,
         target: SocketAddr,
         domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
+        request: PacketSend<'_>,
     ) -> io::Result<()> {
-        let frame = AddrFraming::SOCKS5.encode(&[], target, domain, data, MAX_PACKET_SIZE)?;
+        let mut frame =
+            AddrFraming::SOCKS5.encode(&[], target, domain, request.data, MAX_PACKET_SIZE)?;
         self.state.touch();
         let mut send = self.send.lock().await;
-        let write = self.poison.begin(admitted)?;
+        if request.current.is_some() {
+            self.poison.check()?;
+            crate::proxy::while_current(
+                request.current,
+                std::future::poll_fn(|cx| {
+                    send.poll_chunks(cx, std::slice::from_mut(&mut frame))
+                        .map_err(io::Error::from)
+                }),
+            )
+            .await?;
+        }
+        let write = self.poison.begin(request.admitted)?;
         send.write_chunk(frame)
             .await
             .map_err(io::Error::from)

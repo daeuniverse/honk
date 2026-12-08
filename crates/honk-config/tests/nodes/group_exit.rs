@@ -102,8 +102,26 @@ fn groups_chains_and_builtins_cannot_be_exits() {
 }
 
 #[test]
-fn exit_must_support_tunneled_dial() {
-    let error = rejection(&format!(" front: '{SOCKS}'\n land: '{HY2}'\n"), "land");
+fn exit_requires_a_compatible_carrier() {
+    admit(config(
+        &format!(" front: '{SOCKS}'\n land: '{HY2}'\n"),
+        "land",
+    ))
+    .unwrap();
+    let incompatible =
+        format!(" front: 'trojan://pass@127.0.0.1:443?network=tcp'\n land: '{HY2}'\n");
+    let mut cfg = config(&incompatible, "land");
+    let front = cfg.nodes.iter_mut().find(|n| n.name == "front").unwrap();
+    front.trojan_mut().unwrap().network = Some("tcp".into());
+    front.id = front.derive_id();
+    assert_eq!(
+        admit(cfg).unwrap_err().diagnostic.code,
+        "unsupported-group-exit-target"
+    );
+    let error = rejection(
+        &format!(" front: '{SOCKS}'\n land: 'anytls://pass@127.0.0.1:443'\n"),
+        "land",
+    );
     assert_eq!(error.code, "unsupported-group-exit-target");
 }
 

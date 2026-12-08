@@ -29,12 +29,25 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         server_port: u16,
         config: Arc<QuicClientConfig>,
     ) -> Self {
+        Self::for_runtime(server_host, server_port, config, None)
+    }
+
+    pub(crate) fn for_runtime(
+        server_host: impl Into<String>,
+        server_port: u16,
+        config: Arc<QuicClientConfig>,
+        runtime: Option<&crate::runtime::QuicRuntime>,
+    ) -> Self {
         Self {
             server_host: server_host.into(),
             server_port,
             config,
+            prefix: runtime.and_then(|r| r.prefix.clone()),
             udp_filter_factory: None,
-            flow_control_profiles: Arc::new(AdaptiveFlowProfiles::default()),
+            flow_control_profiles: runtime.map_or_else(
+                || Arc::new(AdaptiveFlowProfiles::default()),
+                |r| r.flow_control_profiles(),
+            ),
             task_scope: crate::runtime::TaskScope::capture(),
             #[cfg(feature = "socket-protect")]
             setup: tokio::sync::Semaphore::new(1),
@@ -47,16 +60,6 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 closed: false,
             }),
         }
-    }
-
-    pub(crate) fn with_flow_control_profiles(
-        mut self,
-        profiles: Option<Arc<AdaptiveFlowProfiles>>,
-    ) -> Self {
-        if let Some(profiles) = profiles {
-            self.flow_control_profiles = profiles;
-        }
-        self
     }
 
     pub fn with_udp_filter_factory(
@@ -157,7 +160,9 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             // The QUIC connection is already admitted and reusable; time the
             // logical stream before its protocol open can block or cancel.
             crate::runtime::start_scoped_dial();
-            if let Some(observer) = crate::runtime::flow_observation::current() {
+            if self.prefix.is_none()
+                && let Some(observer) = crate::runtime::flow_observation::current()
+            {
                 observer.attached(Some(conn.remote_address()));
             }
             if metrics_enabled {
@@ -169,20 +174,39 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         #[cfg(feature = "socket-protect")]
         drop(state);
 
-        let host = format!("{}:{}", self.server_host, self.server_port);
-        let resolution = crate::bootstrap::resolve(&self.server_host);
-        let (resolved, selection) =
-            crate::runtime::flow_observation::observe_resolution(resolution).await;
-        let resolved = resolved.with_context(|| format!("resolve {host}"))?;
-        let addrs: Vec<SocketAddr> = resolved
-            .iter()
-            .map(|&ip| canonical_direct_peer(SocketAddr::new(ip, self.server_port)))
-            .collect();
-        if addrs.is_empty() {
-            anyhow::bail!("resolve {host}: no addresses");
-        }
+        let (conn, socket, ipv6) =
+            if let Some(prefix) = &self.prefix {
+                let (remote, domain) = prefix.target(&self.server_host, self.server_port)?;
+                let packet = prefix.open(remote, domain, connect_timeout).await?;
+                prefix.live()?;
+                let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
+                let conn = QuicConnection::start_packet(
+                    packet,
+                    remote,
+                    domain,
+                    self.config.clone(),
+                    filter,
+                    prefix.outer_hop(),
+                )?
+                .handshake(connect_timeout)
+                .await
+                .map_err(crate::proxy::quic_carrier_error)?;
+                (conn, None, remote.is_ipv6())
+            } else {
+                let host = format!("{}:{}", self.server_host, self.server_port);
+                let resolution = crate::bootstrap::resolve(&self.server_host);
+                let (resolved, selection) =
+                    crate::runtime::flow_observation::observe_resolution(resolution).await;
+                let resolved = resolved.with_context(|| format!("resolve {host}"))?;
+                let addrs: Vec<SocketAddr> = resolved
+                    .iter()
+                    .map(|&ip| canonical_direct_peer(SocketAddr::new(ip, self.server_port)))
+                    .collect();
+                if addrs.is_empty() {
+                    anyhow::bail!("resolve {host}: no addresses");
+                }
 
-        let raced = crate::address_race::race_resolved_addrs(
+                let raced = crate::address_race::race_resolved_addrs(
             &addrs,
             crate::util::has_socket_protection_error,
             |server_addr| {
@@ -194,8 +218,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                     // Every dial binds a fresh socket, so a redial does not inherit the
                     // local port of a black-holed flow: middleboxes keep dropping its NAT
                     // mapping for later connections.
-                    let filter = self.udp_filter_factory.as_ref().map(|factory| factory());
-                    let (socket, admission) = DirectUdp::bind(server_addr, filter).await?;
+                    let (socket, admission) = DirectUdp::bind(server_addr).await?;
                     let socket = Arc::new(socket);
                     // DNS evidence uses the resolver's address, not the socket tuple.
                     if let Some(selection) = selection
@@ -220,6 +243,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                             server_addr,
                             dial_config.clone(),
                             admission,
+                            self.udp_filter_factory.as_ref().map(|factory| factory()),
                         )
                         .inspect_err(|_| {
                             if let Some(observation) = observation.as_mut() {
@@ -263,10 +287,12 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             },
         )
         .await;
-        let (conn, socket, ipv6) = match raced {
-            Some(result) => result?,
-            None => anyhow::bail!("resolve {host}: no addresses"),
-        };
+                let (conn, socket, ipv6) = match raced {
+                    Some(result) => result?,
+                    None => anyhow::bail!("resolve {host}: no addresses"),
+                };
+                (conn, Some(socket), ipv6)
+            };
         let mut close_guard = ConnectionCloseGuard(Some(conn.clone()));
         let ctx = match setup(conn.clone()).await {
             Ok(ctx) => ctx,
@@ -276,12 +302,17 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
                 return Err(crate::proxy::quic_carrier_error(error));
             }
         };
-        crate::runtime::flow_observation::milestone(
-            crate::runtime::flow_observation::Milestone::TransportReady,
-        );
+        if self.prefix.is_none() {
+            crate::runtime::flow_observation::milestone(
+                crate::runtime::flow_observation::Milestone::TransportReady,
+            );
+        }
         #[cfg(feature = "socket-protect")]
         let mut state = self.state.lock().await;
         epoch.check()?;
+        if let Some(prefix) = &self.prefix {
+            prefix.live()?;
+        }
         state.network_epoch = epoch;
         if state.quality.is_some() {
             on_publish(&ctx, &conn);
@@ -300,6 +331,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
             protocol: ctx,
             monitor: Arc::clone(&monitor),
             connections: Arc::downgrade(&self.connections),
+            _prefix_tasks: self.prefix.as_ref().and_then(|_| self.task_scope.owner()),
         });
         let previous = self
             .connections
@@ -310,7 +342,7 @@ impl<C: Send + Sync + 'static> QuicClient<C> {
         if conn.close_reason().is_some() {
             untrack(&ctx.connections, id);
         }
-        state.socket = Some(socket);
+        state.socket = socket;
         state.conn = Some(Arc::clone(&ctx));
         Ok((conn, ctx))
     }

@@ -63,16 +63,19 @@ impl DatagramFrames {
         health: &'a QuicPathHealth,
         admitted: Option<&'a AtomicBool>,
         observer: Option<&'a crate::runtime::flow_observation::FlowObserver>,
+        mut current: crate::proxy::PacketAuthority<'a>,
     ) -> crate::proxy::SendUdpFuture<'a> {
         use crate::proxy::{PacketOperation, SendUdpFuture};
         let single = matches!(self, Self::One(_));
         let op = PacketOperation::new(async move {
             let mut tail = self.as_mut_slice();
             while !tail.is_empty() {
-                let n = conn
-                    .send_datagram_batch(tail)
-                    .await
-                    .map_err(|e| health.carrier_fault.classify_io_error(io::Error::other(e)))?;
+                let n = crate::proxy::while_current(current.take(), async {
+                    conn.send_datagram_batch(tail)
+                        .await
+                        .map_err(|e| health.carrier_fault.classify_io_error(io::Error::other(e)))
+                })
+                .await?;
                 if let Some(mark) = admitted {
                     mark.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -254,6 +257,7 @@ pub struct TrackedState<C> {
     protocol: C,
     monitor: Arc<QuicClientConnectionMonitor>,
     connections: Weak<Connections<C>>,
+    _prefix_tasks: Option<Arc<crate::runtime::TaskOwner>>,
 }
 
 impl<C> TrackedState<C> {
@@ -328,6 +332,7 @@ pub struct QuicClient<C> {
     server_host: String,
     server_port: u16,
     config: Arc<QuicClientConfig>,
+    prefix: Option<Arc<crate::proxy::PacketPrefix>>,
     udp_filter_factory: Option<Arc<dyn Fn() -> Box<dyn UdpFilter> + Send + Sync>>,
     flow_control_profiles: Arc<AdaptiveFlowProfiles>,
     // A cold dial remains single-flight while the embedder calls outside the state lock.

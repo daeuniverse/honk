@@ -170,16 +170,9 @@ impl Node {
         self.id = self.derive_id();
     }
 
-    /// Whether this node can handshake over an earlier hop's carrier.
-    /// Later hops require this capability. Domain-based TLS ECH discovery
-    /// needs a local DNS lookup, which the tunneled path refuses.
+    /// Whether this node can handshake on a supplied stream.
     pub fn supports_tunneled_dial(&self) -> bool {
-        if let Some(tls) = self.tls()
-            && tls.enabled
-            && tls.uses_ech_discovery()
-            && matches!(tls.effective_reality_public_key(), Ok(None))
-            && ech_discovery_name(&self.tls_server_name()).is_some()
-        {
+        if self.tunnel_needs_dns() {
             return false;
         }
         match &self.outbound {
@@ -196,6 +189,79 @@ impl Node {
             | OutboundConfig::Juicity(_)
             | OutboundConfig::AnyTls(_)
             | OutboundConfig::WireGuard(_)
+            | OutboundConfig::Direct
+            | OutboundConfig::Block
+            | OutboundConfig::Chain(_) => false,
+        }
+    }
+
+    fn tunnel_needs_dns(&self) -> bool {
+        self.tls().is_some_and(|tls| {
+            (tls.enabled || self.datagram_ingress())
+                && tls.uses_ech_discovery()
+                && matches!(tls.effective_reality_public_key(), Ok(None))
+                && ech_discovery_name(&self.tls_server_name()).is_some()
+        })
+    }
+
+    pub fn datagram_ingress(&self) -> bool {
+        matches!(
+            self.outbound,
+            OutboundConfig::Hysteria2(_) | OutboundConfig::Tuic(_) | OutboundConfig::Juicity(_)
+        )
+    }
+
+    pub fn accepts_chain_ingress(&self) -> bool {
+        self.supports_tunneled_dial() || self.datagram_ingress() && !self.tunnel_needs_dns()
+    }
+
+    /// A non-entry stream proxy can export only the framing implemented on a supplied stream.
+    pub fn accepts_chain_from(&self, front: &Node, front_is_entry: bool) -> bool {
+        if !self.datagram_ingress() {
+            return self.supports_tunneled_dial()
+                && !matches!(
+                    front.outbound,
+                    OutboundConfig::Direct | OutboundConfig::Block | OutboundConfig::Chain(_)
+                );
+        }
+        if self.tunnel_needs_dns() {
+            return false;
+        }
+        let hopping = self
+            .hysteria2()
+            .is_some_and(|cfg| cfg.port_hopping.is_some());
+        if !front_is_entry && !front.datagram_ingress() {
+            return front.supports_tunneled_udp() && (!hopping || front.trojan().is_some());
+        }
+        match &front.outbound {
+            OutboundConfig::Trojan(_)
+            | OutboundConfig::AnyTls(_)
+            | OutboundConfig::WireGuard(_) => front.network().is_none_or(|network| {
+                matches!(
+                    crate::options::vocab::packet_network(network),
+                    Ok(Some(true))
+                )
+            }),
+            OutboundConfig::Vless(v) => {
+                let udp = v
+                    .udp_path(self.port)
+                    .is_some_and(|path| !hopping || path != VlessUdpPath::Native);
+                udp && (!hopping
+                    || v.udp_path(443).is_some()
+                    || self
+                        .hysteria2()
+                        .and_then(|hy| hy.port_hopping.as_deref())
+                        .and_then(crate::options::vocab::port_hopping_ranges)
+                        .is_some_and(|ports| {
+                            !ports.iter().any(|&(lo, hi)| (lo..=hi).contains(&443))
+                        }))
+            }
+            OutboundConfig::Shadowsocks(_)
+            | OutboundConfig::Socks5(_)
+            | OutboundConfig::Hysteria2(_)
+            | OutboundConfig::Tuic(_)
+            | OutboundConfig::Juicity(_) => true,
+            OutboundConfig::Vmess(_)
             | OutboundConfig::Direct
             | OutboundConfig::Block
             | OutboundConfig::Chain(_) => false,

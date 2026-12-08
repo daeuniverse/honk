@@ -744,6 +744,10 @@ impl Drop for VlessMuxUdpTransport {
 }
 
 impl PacketTransport for VlessMuxUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> std::net::SocketAddr {
         self.target
     }

@@ -242,7 +242,7 @@ pub(super) struct Inner {
     candidate: usize,
     /// The outer socket is IPv6 and carries IPv4 peers as mapped addresses.
     dual: bool,
-    mtu: usize,
+    pub(super) mtu: usize,
     out_seq: u64,
     want_handshake: bool,
     /// When the running initiation attempt started or last resent.

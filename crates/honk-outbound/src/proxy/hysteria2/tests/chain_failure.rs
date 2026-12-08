@@ -58,7 +58,10 @@ async fn truncated_hy2_proxy_response_survives_exit_tls_and_reality_setup() {
     let mut public = [0; 32];
     key.raw_public_key(&mut public).unwrap();
     let reality = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public);
-    for reality_public_key in [None, Some(reality)] {
+    for (routed, reality_public_key) in [false, true]
+        .into_iter()
+        .flat_map(|routed| [None, Some(reality.clone())].map(|key| (routed, key)))
+    {
         let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
         let mut front = test_node(addr.port(), TEST_PASSWORD);
         front.id = front.derive_id();
@@ -84,10 +87,19 @@ async fn truncated_hy2_proxy_response_survives_exit_tls_and_reality_setup() {
                 ..Default::default()
             }),
         );
-        let via = chain(&[&front, &last]);
+        let entry = if routed {
+            Some(crate::test_support::chain_quic::active_entry(addr).await)
+        } else {
+            None
+        };
+        let hops: Vec<_> = entry.iter().chain([&front, &last]).collect();
+        let via = chain(&hops);
         let id = via.id;
-        let generation =
-            Arc::new(OutboundRuntimeRegistry::build(&[via.clone(), front, last]).unwrap());
+        let nodes: Vec<_> = entry
+            .into_iter()
+            .chain([via.clone(), front, last])
+            .collect();
+        let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
         let registry = ProxyRegistry::default_resolver().unwrap();
         let (check, checked) = tokio::sync::oneshot::channel();
         let dial = async {

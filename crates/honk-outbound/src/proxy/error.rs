@@ -100,14 +100,14 @@ impl IntermediateTargetFailure {
 /// A typed carrier fault located at the hop whose codec produced it.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{cause}")]
-pub(super) struct HopIoFailure {
+pub(crate) struct HopIoFailure {
     hop: usize,
     #[source]
     cause: Arc<io::Error>,
 }
 
 impl HopIoFailure {
-    pub(super) fn io(hop: usize, error: io::Error, targets_next_hop: bool) -> io::Error {
+    pub(crate) fn io(hop: usize, error: io::Error, targets_next_hop: bool) -> io::Error {
         if is_local_dial_rejection(&error)
             || intermediate_target_hop(&error).is_some()
             || hop_io_failure(&error).is_some()

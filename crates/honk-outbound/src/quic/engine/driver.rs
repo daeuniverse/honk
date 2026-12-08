@@ -182,7 +182,12 @@ impl Driver {
     ) -> anyhow::Result<Self> {
         let local = io.local(remote);
         let cid = rand::random::<[u8; 16]>();
-        let core = config.connect(&quiche::ConnectionId::from_ref(&cid), local, remote)?;
+        let core = config.connect(
+            &quiche::ConnectionId::from_ref(&cid),
+            local,
+            remote,
+            io.packet_mtu(config.wire_budget),
+        )?;
         Self::from_core(io, local, remote, core, admission)
     }
 
@@ -221,19 +226,20 @@ impl Driver {
     }
 
     pub(super) fn start(self, owner: Option<&Arc<TaskOwner>>) -> io::Result<SharedTask> {
-        if matches!(self.io, DriverIo::Direct(_)) {
-            let stop = Arc::new(Notify::new());
-            let signal = stop.clone();
-            let shared = self.shared();
-            spawn_joinable(owner, Some(stop), async move {
-                let mut run = std::pin::pin!(self.run());
-                tokio::select! {()=&mut run=>(),_=signal.notified()=>{
-                    shared.close(0,b"outbound runtime closed");let _=tokio::time::timeout(Duration::from_secs(2),run).await;
-                }}
-            })
-        } else {
-            spawn_joinable(owner, None, self.run())
-        }
+        let stop = Arc::new(Notify::new());
+        let signal = stop.clone();
+        let shared = self.shared();
+        spawn_joinable(owner, Some(stop), async move {
+            let mut run = std::pin::pin!(self.run());
+            tokio::select! {
+                biased;
+                _ = signal.notified() => {
+                    shared.close(0, b"outbound runtime closed");
+                    let _ = tokio::time::timeout(Duration::from_secs(2), run).await;
+                }
+                () = &mut run => (),
+            }
+        })
     }
 
     pub(super) async fn run(mut self) {

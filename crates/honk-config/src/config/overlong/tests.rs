@@ -187,7 +187,7 @@ fn route_length_validation_matches_the_walk_at_selection_reach() {
         let config = bind_members(partial);
         let expected = oracle(&config);
         assert_eq!(
-            config.overlong_group_route(),
+            config.invalid_group_route().map(|r| r.0),
             expected,
             "case {case}:\n{text}"
         );
@@ -236,9 +236,9 @@ fn validation_and_selection_cut_at_the_same_depth() {
     // but selection never reaches that group from g0; from g1, which does,
     // it is four. One group up, g0 reaches it and the route counts.
     let config = two_level(["y", "x", "y", "", "", "", "", "", "x"], 8);
-    assert_eq!(config.overlong_group_route(), None);
+    assert_eq!(config.invalid_group_route(), None);
     let config = two_level(["y", "x", "y", "", "", "", "", "x", ""], 7);
-    assert_eq!(config.overlong_group_route(), Some(0));
+    assert_eq!(config.invalid_group_route(), Some((0, false)));
 }
 
 #[test]
@@ -253,9 +253,12 @@ fn a_final_names_the_first_declared_namesake_everywhere() {
         ))
         .unwrap()
     };
-    assert_eq!(bind_members(config(true)).overlong_group_route(), Some(0));
+    assert_eq!(
+        bind_members(config(true)).invalid_group_route(),
+        Some((0, false))
+    );
     // Selection dials the first namesake, so the later one no longer counts.
-    assert_eq!(bind_members(config(false)).overlong_group_route(), None);
+    assert_eq!(bind_members(config(false)).invalid_group_route(), None);
 }
 
 #[test]
@@ -267,5 +270,5 @@ fn a_cycle_through_exit_groups_counts_each_group_once() {
         "node {\n m: 'socks5://127.0.0.1:1000'\n x: 'socks5://127.0.0.1:1001'\n y: 'socks5://127.0.0.1:1002'\n}\ngroup {\n g0 {\n  filter: name(m)\n  filter: group(g1)\n  exit: x\n }\n g1 {\n  filter: group(g0)\n  exit: y\n }\n}\nrouting {\n fallback: direct\n}\n",
     )
     .unwrap();
-    assert_eq!(config.overlong_group_route(), None);
+    assert_eq!(config.invalid_group_route(), None);
 }

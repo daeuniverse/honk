@@ -64,7 +64,7 @@ impl QuicConnCore {
             max_segs
         };
         let path_mtu = self.conn.max_send_udp_payload_size();
-        let mtu = usize::from(self.config.max_udp_payload_size).max(path_mtu);
+        let mtu = usize::from(self.max_udp_payload_size).max(path_mtu);
         let budget = self.conn.send_quantum().max(mtu).min(u16::MAX.into());
         for _ in 0..limit {
             let release = self.conn.get_next_release_time();

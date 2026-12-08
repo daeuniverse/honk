@@ -364,9 +364,10 @@ async fn adaptive_profile_updates_live_connection_windows() {
     )
     .await
     .unwrap();
-    let profiles = Arc::new(AdaptiveFlowProfiles::default());
-    let client = QuicClient::new("127.0.0.1", addr.port(), config)
-        .with_flow_control_profiles(Some(Arc::clone(&profiles)));
+    let slot = crate::runtime::QuicRuntime::new(false, Default::default());
+    let profiles = slot.flow_control_profiles();
+    let client = QuicClient::for_runtime("127.0.0.1", addr.port(), config, Some(&slot));
+    drop(slot);
     let (conn, state) = client
         .connection_with(Duration::from_secs(1), |_| async {
             Ok::<(), anyhow::Error>(())

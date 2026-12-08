@@ -555,6 +555,17 @@ impl crate::proxy::MultiTargetTransport for VlessXudpTransport {
 }
 
 impl PacketTransport for VlessXudpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        if self.id == 0 {
+            super::MAX_SINGLE_XUDP_PACKET_SIZE as u16
+        } else {
+            super::MAX_MUX_XUDP_PACKET_SIZE as u16
+        }
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }

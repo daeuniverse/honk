@@ -12,6 +12,26 @@ pub(super) mod frames;
 mod operation;
 pub use operation::PacketOperation;
 
+pub type PacketAuthority<'a> = Option<&'a (dyn Fn() -> bool + Send + Sync)>;
+
+pub(crate) async fn while_current<T>(
+    current: PacketAuthority<'_>,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let Some(current) = current else {
+        return operation.await;
+    };
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if current() {
+            operation.as_mut().poll(cx)
+        } else {
+            Poll::Ready(Err(super::PacketRejection::Cancelled.into()))
+        }
+    })
+    .await
+}
+
 /// A checked first packet retains its original selection authority through handoff.
 #[derive(Clone, Copy)]
 pub struct PacketSend<'a> {
@@ -190,6 +210,14 @@ pub trait PacketTransport: Send + Sync + Debug {
     /// reply source before the endpoint has observed its first response.
     fn allows_full_cone_replies(&self) -> bool {
         false
+    }
+    /// Present only when sends can name an independent wire destination.
+    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
+        None
+    }
+    /// Maximum application datagram the carrier can accept for its relay target.
+    fn max_payload_size(&self) -> u16 {
+        65_507
     }
     fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
         None
@@ -644,6 +672,12 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
     fn relay_addr(&self) -> SocketAddr {
         self.inner.relay_addr()
     }
+    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
+        self.inner.multi_target()
+    }
+    fn max_payload_size(&self) -> u16 {
+        self.inner.max_payload_size()
+    }
     fn allows_full_cone_replies(&self) -> bool {
         self.inner.allows_full_cone_replies()
     }
@@ -778,8 +812,8 @@ macro_rules! quic_udp_outbound {
                 &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
                 domain: Option<&str>, timeout: Duration, observe: bool, project: fn(Arc<$packet>) -> Arc<P>,
             ) -> anyhow::Result<super::PreparedUdpTransport<P>> {
-                let profiles = runtime.quic_flow_control_profiles()?;
-                let client = self.build_client(&runtime.node, Some(profiles)).await?;
+                let slot = runtime.quic()?;
+                let client = self.build_client(&runtime.node, Some(slot)).await?;
                 super::prepare_detached_quic_transport(runtime, client, |client| async move {
                     self.udp_transport_via_client(client, target, domain, timeout, observe).await.map(project)
                 }).await

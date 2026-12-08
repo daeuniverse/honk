@@ -119,7 +119,9 @@ impl Default for TransportOptions {
 }
 
 pub struct QuicClientConfig {
-    pub(super) wire: quiche::Config,
+    pub(super) wire: parking_lot::RwLock<quiche::Config>,
+    pub(super) wire_budget: u16,
+    discover_pmtu: bool,
     pub(super) session: SessionPolicy,
     pub keep_alive: Option<Duration>,
     pub max_udp_payload_size: u16,
@@ -180,7 +182,9 @@ impl QuicClientConfig {
                 .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         });
         Ok(Self {
-            wire,
+            wire: parking_lot::RwLock::new(wire),
+            wire_budget: options.max_udp_payload_size,
+            discover_pmtu: !options.disable_pmtud && !options.obfuscated,
             session: tls.session,
             keep_alive: options.keep_alive,
             max_udp_payload_size: mtu,
@@ -218,15 +222,38 @@ impl QuicClientConfig {
         scid: &quiche::ConnectionId<'_>,
         local: SocketAddr,
         peer: SocketAddr,
+        packet_mtu: Option<u16>,
     ) -> Result<QuicConnCore> {
-        let mut conn = quiche::connect_with_shared_config::<BytesBufFactory>(
-            Some(&self.session.name),
-            scid,
-            local,
-            peer,
-            &self.wire,
-        )?;
+        let connect = |wire: &quiche::Config| {
+            quiche::connect_with_shared_config::<BytesBufFactory>(
+                Some(&self.session.name),
+                scid,
+                local,
+                peer,
+                wire,
+            )
+        };
+        let (mut conn, mtu) = if let Some(mtu) = packet_mtu {
+            ensure!(
+                mtu >= 1200,
+                "packet carrier cannot fit a 1200-byte QUIC Initial"
+            );
+            // quiche snapshots transport parameters at connect; never change a live path.
+            let mut wire = self.wire.write();
+            wire.discover_pmtu(false);
+            wire.set_max_recv_udp_payload_size(mtu.into());
+            wire.set_max_send_udp_payload_size(mtu.into());
+            let conn = connect(&wire);
+            wire.discover_pmtu(self.discover_pmtu);
+            wire.set_max_recv_udp_payload_size(self.max_udp_payload_size.into());
+            wire.set_max_send_udp_payload_size(self.max_udp_payload_size.into());
+            (conn?, mtu)
+        } else {
+            (connect(&self.wire.read())?, self.max_udp_payload_size)
+        };
         let offered = self.session.before_io(&mut conn)?;
-        Ok(QuicConnCore::new(conn, self.clone(), offered))
+        let mut core = QuicConnCore::new(conn, self.clone(), offered);
+        core.max_udp_payload_size = mtu;
+        Ok(core)
     }
 }

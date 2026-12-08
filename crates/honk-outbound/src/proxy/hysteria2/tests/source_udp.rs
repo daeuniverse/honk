@@ -488,19 +488,19 @@ async fn udp_source_send_to_tracks_physical_admission() {
     let admitted = AtomicBool::new(false);
     assert!(
         transport
-            .send_to(other, None, &[0; MAX_UDP_SIZE + 1], Some(&admitted))
+            .send_to(other, None, &[0; MAX_UDP_SIZE + 1], Some(&admitted), None)
             .await
             .is_err()
     );
     assert!(!admitted.load(Ordering::Acquire));
     transport
-        .send_to(other, None, b"", Some(&admitted))
+        .send_to(other, None, b"", Some(&admitted), None)
         .await
         .unwrap();
     assert!(admitted.load(Ordering::Acquire));
     admitted.store(false, Ordering::Release);
     transport
-        .send_to(other, None, b"other target", Some(&admitted))
+        .send_to(other, None, b"other target", Some(&admitted), None)
         .await
         .unwrap();
     assert!(admitted.load(Ordering::Acquire));
@@ -515,7 +515,7 @@ async fn udp_source_send_to_tracks_physical_admission() {
     transport.state.conn.close(0, b"test closed");
     assert!(
         transport
-            .send_to(other, None, b"next", Some(&admitted))
+            .send_to(other, None, b"next", Some(&admitted), None)
             .await
             .is_err()
     );

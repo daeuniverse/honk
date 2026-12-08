@@ -527,6 +527,19 @@ impl Socks5UdpTransport {
 }
 
 impl PacketTransport for Socks5UdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        let header = self
+            .target_domain
+            .as_ref()
+            .map_or(if self.target_addr.is_ipv4() { 10 } else { 22 }, |name| {
+                7 + name.len()
+            });
+        65_507 - header as u16
+    }
+
     fn receive_backlog(&self) -> bool {
         super::datagram::backlog(&self.socket)
     }

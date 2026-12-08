@@ -580,7 +580,7 @@ impl Hysteria2Handler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<Hy2Client>> {
         let hy2 = node.hysteria2().unwrap();
         let password = hy2.auth.as_deref().unwrap_or("");
@@ -631,8 +631,7 @@ impl Hysteria2Handler {
             },
         )
         .await?;
-        let quic = QuicClient::new(node.host().to_string(), node.port, config)
-            .with_flow_control_profiles(profiles);
+        let quic = QuicClient::for_runtime(node.host(), node.port, config, slot);
         let quic = match (obfs, hop) {
             (None, None) => quic,
             (obfs, hop) => {
@@ -653,9 +652,9 @@ impl Hysteria2Handler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<Hy2Client>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 }

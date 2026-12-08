@@ -21,6 +21,8 @@ const _: () = assert!(MAX_CHAIN_HOPS == 4);
 #[derive(Debug)]
 pub struct RouteRuntime {
     hops: RouteHops,
+    prefixes: Arc<QuicPrefixes>,
+    cached: bool,
 }
 
 #[derive(Debug)]
@@ -30,17 +32,105 @@ enum RouteHops {
     Four([Arc<NodeRuntime>; 4]),
 }
 
+#[derive(Debug)]
+pub(super) struct QuicPrefixes {
+    slots: parking_lot::RwLock<HashMap<Box<[uuid::Uuid]>, Arc<NodeRuntime>>>,
+    retired: Arc<std::sync::atomic::AtomicBool>,
+    owner: std::sync::LazyLock<Arc<super::TaskOwner>>,
+}
+
+impl Default for QuicPrefixes {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            retired: Default::default(),
+            owner: std::sync::LazyLock::new(|| Arc::new(super::TaskOwner::production())),
+        }
+    }
+}
+
+impl QuicPrefixes {
+    pub(super) fn retire(&self) {
+        let _gate = self.slots.write();
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) async fn close(&self, force: bool) {
+        self.retire();
+        if force && let Some(owner) = std::sync::LazyLock::get(&self.owner) {
+            owner.abort();
+        }
+        let nodes: Vec<_> = self.slots.read().values().cloned().collect();
+        for node in nodes {
+            let super::ProtocolRuntime::Quic(slot) = &node.runtime else {
+                unreachable!()
+            };
+            if force {
+                slot.force_close().await
+            } else {
+                slot.release_warm().await
+            }
+        }
+        if force && let Some(owner) = std::sync::LazyLock::get(&self.owner) {
+            owner.close().await;
+        }
+    }
+}
+
 impl RouteRuntime {
     /// `None` when any hop is missing from `nodes`.
-    fn build(route: &Route, nodes: &HashMap<uuid::Uuid, Arc<NodeRuntime>>) -> Option<Self> {
+    pub(super) fn build(
+        ids: &[uuid::Uuid],
+        nodes: &HashMap<uuid::Uuid, Arc<NodeRuntime>>,
+        prefixes: Arc<QuicPrefixes>,
+        cached: bool,
+    ) -> Option<Self> {
         let get = |id: &uuid::Uuid| nodes.get(id).cloned();
-        let hops = match route.hops() {
+        let hops = match ids {
             [a, b] => RouteHops::Two([get(a)?, get(b)?]),
             [a, b, c] => RouteHops::Three([get(a)?, get(b)?, get(c)?]),
             [a, b, c, d] => RouteHops::Four([get(a)?, get(b)?, get(c)?, get(d)?]),
             _ => unreachable!("routes contain two to four hops"),
         };
-        Some(Self { hops })
+        Some(Self {
+            hops,
+            prefixes,
+            cached,
+        })
+    }
+
+    pub(crate) fn quic_hop(
+        &self,
+        index: usize,
+        prefix: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) -> crate::proxy::PacketPrefix,
+    ) -> anyhow::Result<Arc<NodeRuntime>> {
+        let mut key = [uuid::Uuid::nil(); MAX_CHAIN_HOPS];
+        let ids = &mut key[..=index];
+        for (id, hop) in ids.iter_mut().zip(self.hops()) {
+            *id = hop.node.id;
+        }
+        let table = &self.prefixes;
+        let mut slots = table.slots.write();
+        anyhow::ensure!(
+            !table.retired.load(std::sync::atomic::Ordering::Acquire),
+            "QUIC prefix generation is retired"
+        );
+        if self.cached
+            && let Some(node) = slots.get(&*ids)
+        {
+            return Ok(node.clone());
+        }
+        let node =
+            self.hops()[index].quic_over(prefix(table.retired.clone()), Arc::clone(&table.owner));
+        if self.cached {
+            slots.insert(Box::from(&*ids), node.clone());
+        }
+        Ok(node)
+    }
+
+    pub(super) async fn close_private(&self) {
+        self.prefixes.close(true).await;
     }
 
     /// Intrinsic UDP capability of the entire captured hop sequence.
@@ -63,12 +153,23 @@ impl RouteRuntime {
 #[derive(Debug, Default)]
 pub(super) struct RouteRuntimes {
     routes: parking_lot::RwLock<HashMap<Route, Arc<RouteRuntime>>>,
+    pub(super) prefixes: Arc<QuicPrefixes>,
     full_warned: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) builds: std::sync::atomic::AtomicUsize,
 }
 
 impl RouteRuntimes {
+    pub(super) fn retire(&self, terminal: &std::sync::atomic::AtomicBool) {
+        let _routes = self.routes.write();
+        self.prefixes.retire();
+        terminal.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn tasks_failed(&self) -> bool {
+        std::sync::LazyLock::get(&self.prefixes.owner).is_some_and(|owner| owner.has_failed())
+    }
+
     pub(super) fn get_or_build(
         &self,
         route: &Route,
@@ -81,7 +182,19 @@ impl RouteRuntimes {
         if let Some(runtime) = routes.get(route) {
             return Some(Arc::clone(runtime));
         }
-        let runtime = Arc::new(RouteRuntime::build(route, nodes)?);
+        if self
+            .prefixes
+            .retired
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let runtime = Arc::new(RouteRuntime::build(
+            route.hops(),
+            nodes,
+            self.prefixes.clone(),
+            routes.len() < MAX_ROUTE_RUNTIMES,
+        )?);
         #[cfg(test)]
         self.builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

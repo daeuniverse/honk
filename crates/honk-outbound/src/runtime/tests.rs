@@ -497,7 +497,7 @@ async fn cancelled_last_quic_release_still_clears_the_client_slot() {
     let node = node("tuic-release", NodeProtocol::Tuic);
     let registry = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
     let runtime = registry.get(&node.id).unwrap();
-    let profiles = runtime.quic_flow_control_profiles().unwrap();
+    let profiles = runtime.quic().unwrap().flow_control_profiles();
     let client: Arc<FakeQuicClient> = runtime
         .quic_client(|| async { Ok(Arc::new(FakeQuicClient::default())) })
         .await
@@ -540,7 +540,7 @@ async fn cancelled_last_quic_release_still_clears_the_client_slot() {
     assert!(client.warm_released.load(Ordering::Acquire));
     assert!(Arc::ptr_eq(
         &profiles,
-        &runtime.quic_flow_control_profiles().unwrap()
+        &runtime.quic().unwrap().flow_control_profiles()
     ));
 }
 

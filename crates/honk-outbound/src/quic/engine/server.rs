@@ -103,17 +103,19 @@ impl ServerConfig {
         tls.builder.set_private_key(&self.key)?;
         tls.session.ticket_key = None;
         let mut cfg = QuicClientConfig::new(tls, self.options.clone())?;
-        cfg.wire.set_initial_max_streams_bidi(self.max_bidi);
+        cfg.wire
+            .get_mut()
+            .set_initial_max_streams_bidi(self.max_bidi);
         let cid = rand::random::<[u8; 16]>();
         let conn = quiche::accept_with_buf_factory::<BytesBufFactory>(
             &quiche::ConnectionId::from_ref(&cid),
             None,
             addr,
             remote,
-            &mut cfg.wire,
+            cfg.wire.get_mut(),
         )?;
         Driver::from_core(
-            DriverIo::Packet(PacketTransportIo::new(carrier, remote, false)?),
+            DriverIo::packet(PacketTransportIo::new(carrier, remote, false)?),
             addr,
             remote,
             QuicConnCore::new(conn, Arc::new(cfg), None),
