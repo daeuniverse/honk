@@ -1272,11 +1272,7 @@ mod tests {
             _connect_timeout: Duration,
         ) -> anyhow::Result<ProxyStream> {
             let stream = tokio::net::TcpStream::connect(target).await?;
-            Ok(ProxyStream {
-                stream: Box::new(stream),
-                target_addr: target,
-                target_domain: target_domain.map(|s| s.to_string()),
-            })
+            Ok(ProxyStream::new(Box::new(stream), target, target_domain))
         }
     }
 

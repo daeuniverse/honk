@@ -16,6 +16,7 @@ async fn xhttp_ownership_survives_reload_but_dns_and_ephemeral_are_independent()
     for protocol in [
         NodeProtocol::Trojan,
         NodeProtocol::VMess,
+        #[cfg(feature = "rprx")]
         NodeProtocol::VLess,
     ] {
         let node = xhttp_node(protocol);
@@ -67,6 +68,7 @@ async fn xhttp_ownership_survives_reload_but_dns_and_ephemeral_are_independent()
     }
 }
 
+#[cfg(feature = "rprx")]
 #[tokio::test]
 async fn xhttp_physical_warm_retention_maintenance_and_shutdown() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -104,7 +106,7 @@ async fn xhttp_physical_warm_retention_maintenance_and_shutdown() {
         1,
         Arc::new(tokio::sync::Semaphore::new(1)),
         1,
-        Arc::new(tokio::sync::Semaphore::new(4)),
+        vless::carriers(4),
         crate::proxy::wireguard::TunnelRegistry::new(),
         false,
         None,
@@ -525,7 +527,7 @@ async fn exhausted_xhttp_admission_preserves_capacity_and_cancellation_feedback(
             1,
             ceiling.clone(),
             1,
-            Arc::new(tokio::sync::Semaphore::new(4)),
+            vless::carriers(4),
             crate::proxy::wireguard::TunnelRegistry::new(),
             false,
             None,
@@ -648,6 +650,12 @@ async fn losing_xhttp_udp_preparation_preserves_shared_warm_carrier() {
             None,
             Duration::from_secs(2),
             true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap();
@@ -772,7 +780,7 @@ async fn one_dial_credit_opens_two_limit_one_carriers_without_retaining_setup_ad
             1,
             Arc::new(tokio::sync::Semaphore::new(1)),
             1,
-            Arc::new(tokio::sync::Semaphore::new(4)),
+            vless::carriers(4),
             crate::proxy::wireguard::TunnelRegistry::new(),
             false,
             None,

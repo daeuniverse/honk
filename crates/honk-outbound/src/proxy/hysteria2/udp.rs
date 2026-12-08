@@ -32,6 +32,26 @@ impl Drop for Hy2UdpTransport {
     }
 }
 
+#[async_trait::async_trait]
+impl crate::proxy::MultiTargetTransport for Hy2UdpTransport {
+    async fn send_to(
+        &self,
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        _confirmed: bool,
+        admitted: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<()> {
+        self.send_to(target, domain, data, admitted).await
+    }
+    fn carrier_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.server_addr())
+    }
+    fn is_interruption(&self, _: &std::io::Error) -> bool {
+        false
+    }
+}
+
 #[async_trait]
 impl PacketTransport for Hy2UdpTransport {
     fn relay_addr(&self) -> SocketAddr {

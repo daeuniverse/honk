@@ -450,7 +450,7 @@ async fn test_vmess_dial_over_ws_handshake() {
         assert_eq!(header_plain[37], CMD_TCP);
         // port first, then ATYP + address (V2Ray WriteAddressPort).
         assert_eq!(&header_plain[38..40], &[0x00, 0x50]);
-        assert_eq!(header_plain[40], addr::ATYP_VMESS.ipv4);
+        assert_eq!(header_plain[40], ATYP_VMESS.ipv4);
         assert_eq!(&header_plain[41..45], &[93, 184, 216, 34]);
         // fnv1a checksum over everything before it.
         let payload_end = header_plain.len() - 4;
@@ -812,7 +812,7 @@ async fn dial_over_relays_through_the_carrier() {
         let header = read_request_header(&mut server).await;
         assert_eq!(
             &header[37..45],
-            &[CMD_TCP, 0x00, 0x50, addr::ATYP_VMESS.ipv4, 93, 184, 216, 34]
+            &[CMD_TCP, 0x00, 0x50, ATYP_VMESS.ipv4, 93, 184, 216, 34]
         );
         let req_iv: [u8; 16] = header[1..17].try_into().unwrap();
         let req_key: [u8; 16] = header[17..33].try_into().unwrap();
@@ -972,7 +972,7 @@ async fn vmess_header_reset_after_open_respects_configured_chain_ownership() {
             let header = read_request_header(&mut stream).await;
             assert_eq!(
                 &header[37..45],
-                &[CMD_TCP, 31, 144, addr::ATYP_VMESS.ipv4, 127, 0, 0, 1]
+                &[CMD_TCP, 31, 144, ATYP_VMESS.ipv4, 127, 0, 0, 1]
             );
             assert_eq!(read_first_chunk(&mut stream, &header).await, *b"ping");
             stream.set_zero_linger().unwrap();
@@ -1027,7 +1027,7 @@ async fn three_hop_vmess_attributes_a_bad_header_but_not_a_socks_carrier_reset()
             let header = read_request_header(&mut stream).await;
             assert_eq!(
                 &header[37..45],
-                &[CMD_TCP, 4, 57, addr::ATYP_VMESS.ipv4, 192, 0, 2, 2]
+                &[CMD_TCP, 4, 57, ATYP_VMESS.ipv4, 192, 0, 2, 2]
             );
             // The final SOCKS handler is awaiting its greeting reply, not writing.
             assert_eq!(read_first_chunk(&mut stream, &header).await, [5, 1, 0]);

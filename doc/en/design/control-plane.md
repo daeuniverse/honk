@@ -126,8 +126,7 @@ Malformed controller-owned UDP53 retains compatible controller handoff facts for
 ### Transport and transaction
 
 Ordinary transports use `PacketTransport`; native handlers wrap a real socket
-and tunnels frame packets directly. Source-shared protocols (concrete VLESS XUDP/Mux.Cool, Hysteria2 and TUIC, and every
-`MultiTargetTransport`) commit typed source attachments whose endpoint views share
+and tunnels frame packets directly. Source-shared protocols (`MultiTargetTransport`, including VLESS XUDP/Mux.Cool, Hysteria2 and TUIC) commit typed source attachments whose endpoint views share
 one transport receiver. The control plane creates no loopback bridge.
 
 Endpoint creation is transactional:

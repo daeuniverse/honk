@@ -306,16 +306,18 @@ async fn rprx_off_refuses_vless_vmess_without_handler() {
 #[should_panic(expected = "declares UDP without a packet handler")]
 fn consistency_rejects_missing_packet_implementation() {
     let direct = Arc::new(DirectHandler::new());
-    ProtocolEntry::new(NodeProtocol::Direct, direct).validate_consistency();
+    RegisteredProtocol::Custom(Arc::new(ProtocolEntry::new(NodeProtocol::Direct, direct)))
+        .validate_consistency();
 }
 
 #[test]
 #[should_panic(expected = "generation runtime without a warm handler")]
 fn consistency_rejects_missing_warm_implementation() {
     let anytls = Arc::new(AnyTlsHandler::new());
-    ProtocolEntry::new(NodeProtocol::AnyTLS, anytls.clone())
-        .with_packet(anytls)
-        .validate_consistency();
+    RegisteredProtocol::Custom(Arc::new(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, anytls.clone()).with_packet(anytls),
+    ))
+    .validate_consistency();
 }
 
 #[cfg(feature = "rprx")]
@@ -403,11 +405,7 @@ async fn test_into_tcp_stream_plain_tcp() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let ps = ProxyStream {
-        stream: Box::new(tcp),
-        target_addr: addr,
-        target_domain: None,
-    };
+    let ps = ProxyStream::new(Box::new(tcp), addr, None);
     assert!(
         ps.into_tcp_stream().is_ok(),
         "plain TcpStream must downcast"
@@ -421,11 +419,7 @@ async fn test_raw_fd_plain_tcp() {
     let addr = listener.local_addr().unwrap();
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let expected = tcp.as_raw_fd();
-    let ps = ProxyStream {
-        stream: Box::new(tcp),
-        target_addr: addr,
-        target_domain: None,
-    };
+    let ps = ProxyStream::new(Box::new(tcp), addr, None);
     assert_eq!(ps.raw_fd(), Some(expected));
 }
 
@@ -435,11 +429,7 @@ async fn test_raw_fd_none_for_non_tcp() {
     // the WebSocket transport) must report "cannot probe".
     let (client, _server) = tokio::io::duplex(64);
     let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let ps = ProxyStream {
-        stream: Box::new(client),
-        target_addr: addr,
-        target_domain: None,
-    };
+    let ps = ProxyStream::new(Box::new(client), addr, None);
     assert_eq!(ps.raw_fd(), None);
 }
 
@@ -512,15 +502,14 @@ async fn cancelled_warm_releases_only_its_inserted_retention() {
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
     let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut registry = ProxyRegistry::default_resolver().unwrap();
-    registry
-        .entries
-        .iter_mut()
-        .find(|entry| entry.descriptor.protocol == NodeProtocol::AnyTLS)
-        .unwrap()
-        .warmable = Some(Arc::new(PendingWarmable {
-        started: started_tx,
-    }));
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, Arc::new(AnyTlsHandler::new())).with_warmable(
+            Arc::new(PendingWarmable {
+                started: started_tx,
+            }),
+        ),
+    );
     let registry = Arc::new(registry);
 
     let task = tokio::spawn({
@@ -567,13 +556,11 @@ async fn failed_warm_releases_its_policy_retention() {
     );
     let runtime = generation.get(&node.id).unwrap();
     let pool = runtime.anytls_pool().unwrap();
-    let mut registry = ProxyRegistry::default_resolver().unwrap();
-    registry
-        .entries
-        .iter_mut()
-        .find(|entry| entry.descriptor.protocol == NodeProtocol::AnyTLS)
-        .unwrap()
-        .warmable = Some(Arc::new(RejectingWarmable));
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::AnyTLS, Arc::new(AnyTlsHandler::new()))
+            .with_warmable(Arc::new(RejectingWarmable)),
+    );
 
     let error = registry
         .warm_session(Arc::clone(&generation), node.id, Duration::from_secs(1))
@@ -637,4 +624,40 @@ async fn speculative_udp_rejects_a_shutdown_generation_before_dispatch() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn first_registration_keeps_custom_socks5_out_of_plain_packet_relay() {
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(
+        NodeProtocol::Socks5,
+        Arc::new(DirectHandler::new()),
+    ));
+    RegisteredProtocol::install_stock(&mut registry);
+    let node = registry_test_node("socks", NodeProtocol::Socks5);
+    let generation =
+        crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
+    assert!(
+        registry
+            .plain_packet_relay_node(&generation, &crate::group::OwnedTarget::node(node))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn owned_tcp_refuses_handoff_and_retains_credit_through_io_drop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let stream = tokio::net::TcpStream::connect(target).await.unwrap();
+    let credit = Arc::new(tokio::sync::Semaphore::new(1));
+    let proxy = ProxyStream::new(Box::new(stream), target, None)
+        .with_owner(credit.clone().try_acquire_owned().unwrap());
+    assert!(!proxy.is_unowned_tcp());
+    let io = proxy
+        .into_tcp_stream()
+        .expect_err("raw handoff would release the admission credit")
+        .into_boxed_io();
+    assert_eq!(credit.available_permits(), 0);
+    drop(io);
+    assert_eq!(credit.available_permits(), 1);
 }

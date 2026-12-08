@@ -80,7 +80,7 @@ pub(super) async fn wrap_grpc(
         read_result: None,
         write_closed: false,
         write_pending: false,
-        #[cfg(feature = "rprx")]
+
         terminal_data: false,
         failure: None,
     };
@@ -162,7 +162,7 @@ struct GrpcStream {
     write_closed: bool,
     // h2 can release a copied DATA buffer before flushing its encoded bytes.
     write_pending: bool,
-    #[cfg(feature = "rprx")]
+
     terminal_data: bool,
     failure: Option<Arc<io::Error>>,
 }
@@ -181,10 +181,7 @@ impl GrpcStream {
     }
 
     fn fail(&mut self, error: io::Error) -> io::Error {
-        #[cfg(feature = "rprx")]
-        {
-            self.terminal_data = false;
-        }
+        self.terminal_data = false;
         let error = self.failure.get_or_insert_with(|| Arc::new(error));
         io::Error::new(error.kind(), error.clone())
     }
@@ -200,16 +197,8 @@ impl GrpcStream {
 
     fn poll_connection(&mut self, cx: &mut Context<'_>) {
         if let Some(connection) = &mut self.connection
-            && let Poll::Ready(result) = {
-                #[cfg(feature = "rprx")]
-                {
-                    super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
-                }
-                #[cfg(not(feature = "rprx"))]
-                {
-                    connection.as_mut().poll(cx)
-                }
-            }
+            && let Poll::Ready(result) =
+                super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
         {
             if let Err(error) = result {
                 self.connection_error.get_or_insert_with(|| {
@@ -230,7 +219,7 @@ impl GrpcStream {
         {
             self.connection_error = Some(Arc::new(h2_error(error)));
         }
-        #[cfg(feature = "rprx")]
+
         if self.terminal_data {
             let data = self.progress.data.load(Ordering::Acquire);
             if data == RELEASED && self.progress.flushed.load(Ordering::Acquire)
@@ -533,10 +522,8 @@ impl AsyncWrite for GrpcStream {
         push_varint(&mut message, len);
         message.extend_from_slice(&buf[..len]);
         this.queue(message.into(), false)?;
-        #[cfg(feature = "rprx")]
-        {
-            this.terminal_data = super::relay_upload::is_terminator();
-        }
+
+        this.terminal_data = super::relay_upload::is_terminator();
         Poll::Ready(Ok(len))
     }
 

@@ -318,7 +318,19 @@ async fn open(
 ) -> Result<Arc<dyn MultiTargetTransport>, String> {
     ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(runtime), target, domain, SETUP_TIMEOUT, false)
+        .prepare_shared_source(
+            Arc::clone(runtime),
+            target,
+            domain,
+            SETUP_TIMEOUT,
+            false,
+            honk_outbound::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .map_err(|error| format!("prepare: {error:#}"))?
         .commit()

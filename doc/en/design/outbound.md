@@ -20,7 +20,7 @@ An ordinary caller receives one of:
 - `ProxyStream`, an established target-bound TCP byte stream; or
 - `Arc<dyn PacketTransport>`, an established framed packet path for one UDP target.
 
-Speculative UDP dialing first returns `PreparedUdpTransport<T>`. A commit is fallible and returns the selected `Arc<T>`; dropping an unselected preparation rolls it back. A source-shared protocol commits its transport into a core-owned source attachment, so several five-tuple endpoints can share one receiver. This covers concrete VLESS XUDP/Mux.Cool, Hysteria2 and TUIC, and every `MultiTargetTransport`.
+Speculative UDP dialing first returns `PreparedUdpTransport<T>`. A commit is fallible and returns the selected `Arc<T>`; dropping an unselected preparation rolls it back. A source-shared protocol commits its transport into a core-owned source attachment, so several five-tuple endpoints can share one receiver. Every shared association uses `MultiTargetTransport`, including VLESS XUDP/Mux.Cool, Hysteria2 and TUIC.
 
 `direct` reaches the target without a proxy protocol. `block` terminates the
 request. Every other handler turns the selected node into bytes understood by
@@ -57,7 +57,7 @@ targets. Filters for `vless_mux` and `shadowsocks_2022` now use
 ```mermaid
 flowchart LR
     G[Selected leaf Node] --> R[OutboundRuntimeRegistry]
-    G --> P[ProxyRegistry / ProtocolEntry]
+    G --> P[ProxyRegistry / RegisteredProtocol]
     R --> N[NodeRuntime / ProtocolRuntime]
     P --> T[TcpOutbound]
     P --> U[PacketOutbound]
@@ -69,11 +69,7 @@ flowchart LR
     K --> B
 ```
 
-`ProxyRegistry` is a protocol dispatcher, not a session owner. Each
-`ProtocolEntry` holds a `ProtocolDescriptor`, the mandatory TCP handler, and
-optional packet, warm, and probe capability slots. A `None` slot means the
-protocol does not implement that capability. Dispatch is then refused, never
-silently substituted.
+`ProxyRegistry` selects the first registered protocol in a fixed slot. Built-ins dispatch directly; only custom handlers supply capability objects. Unsupported operations are refused.
 
 - `src/proxy/mod.rs`: `ProxyStream::into_tcp_stream` preserves the zero-copy splice downcast invariant. The `ProxyStream::into_vision_splice` method in `proxy/vless/handler/stream.rs` follows the same vtable-dispatch rule for the unwrapped Vision TLS/REALITY carrier type. A new wrapper around that carrier therefore disables its splice handover. `PreparedUdpTransport<T>` keeps speculative publication behind one consuming commit and returns the exact selected `Arc<T>`. `WarmAttempt` holds the retention lock across establishment; failure or cancellation rolls back only its inserted bit.
 
@@ -716,8 +712,7 @@ keeps its 7,526-byte cap.
 ### Source/session ownership and capacity
 
 For source-shared protocols, `honk-core` indexes a source owner. The set is
-Single XUDP, shared and separate Mux.Cool, Hysteria2, TUIC, and every
-`MultiTargetTransport`. The key is the reused `NodeRuntime` identity, normalized
+every `MultiTargetTransport`, including Single XUDP, shared and separate Mux.Cool, Hysteria2 and TUIC. The key is the reused `NodeRuntime` identity, normalized
 client address, selected protocol/UDP path, and reply projection (`ActualPeer`
 or `RewriteTo(original destination)`). One owner holds one protocol association
 and one receiver. Canonical five-tuple endpoints expose serialized send views.
@@ -739,9 +734,7 @@ fabricates a foreign IP. TUIC zero-length payloads remain datagrams; Hysteria2
 keeps its existing rejection of empty inbound payloads. Source preservation does
 not guarantee remote NAT mapping or filtering behavior.
 
-`MultiTargetTransport` is the one generic source transport for Shadowsocks,
-Juicity, SOCKS5, Trojan, AnyTLS, and VLESS UoT v2/H2MUX. Hysteria2, TUIC, and
-VLESS XUDP/Mux.Cool keep their concrete arms, so their send path is not boxed.
+`MultiTargetTransport` is the shared-source contract. Each backend supplies its own first-send, interruption and reuse rules.
 Each client source owns one logical association for all destinations. That
 association is one Shadowsocks socket and crypto session, one Juicity
 bidirectional stream, one SOCKS5 control connection with one relay socket, one

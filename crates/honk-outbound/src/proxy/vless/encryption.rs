@@ -571,7 +571,14 @@ struct StreamAead {
 impl StreamAead {
     fn new(context: &[u8], key: &[u8], use_aes: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            cipher: AeadCipher::new_vless(use_aes, &derive_key(context, key))?,
+            cipher: AeadCipher::new(
+                if use_aes {
+                    "aes-256-gcm"
+                } else {
+                    "chacha20-poly1305"
+                },
+                &derive_key(context, key),
+            )?,
             nonce: [0; NONCE_LEN],
         })
     }

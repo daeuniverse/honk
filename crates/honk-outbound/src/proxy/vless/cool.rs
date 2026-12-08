@@ -1,5 +1,3 @@
-#![cfg_attr(all(test, not(feature = "rprx")), allow(dead_code))]
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -28,7 +26,6 @@ mod codec;
 #[cfg(test)]
 use child::StreamOperation;
 pub use child::VlessXudpTransport;
-#[cfg(any(feature = "rprx", test))]
 pub(crate) use child::connect_single_xudp;
 pub(crate) use child::open_xudp;
 use child::{VlessCoolStream, open_tcp};

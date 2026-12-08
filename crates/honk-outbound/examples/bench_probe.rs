@@ -119,14 +119,14 @@ async fn main() -> anyhow::Result<()> {
             Duration::from_secs(10),
         )
         .await?;
-    s.stream
+    s.io_mut()
         .write_all(b"GET /big.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         .await?;
     // Skip headers (scan for CRLFCRLF byte-by-byte).
     let mut hdr = [0u8; 1];
     let mut window = [0u8; 4];
     loop {
-        s.stream.read_exact(&mut hdr).await?;
+        s.io_mut().read_exact(&mut hdr).await?;
         window.rotate_left(1);
         window[3] = hdr[0];
         if window == *b"\r\n\r\n" {
@@ -138,7 +138,7 @@ async fn main() -> anyhow::Result<()> {
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     while t0.elapsed() < duration {
-        match tokio::time::timeout(Duration::from_secs(5), s.stream.read(&mut buf)).await {
+        match tokio::time::timeout(Duration::from_secs(5), s.io_mut().read(&mut buf)).await {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => total += n as u64,
             Ok(Err(e)) => anyhow::bail!("read error: {e}"),

@@ -143,11 +143,7 @@ async fn ready_pool_hit_does_not_wait_for_physical_dial_permit() {
     pool.deposit_ready(
         honk_outbound::util::current_network_epoch(),
         &key,
-        crate::proxy::ProxyStream {
-            stream: Box::new(tcp),
-            target_addr: target,
-            target_domain: None,
-        },
+        crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
     )
     .await;
     let registry = ProxyRegistry::default_resolver().unwrap();
@@ -465,11 +461,11 @@ impl honk_outbound::proxy::TcpOutbound for HeldMarkedDirect {
     ) -> anyhow::Result<crate::proxy::ProxyStream> {
         self.marks.send(mark.get()).unwrap();
         self.release.notified().await;
-        Ok(crate::proxy::ProxyStream {
-            stream: Box::new(tokio::io::duplex(1).0),
-            target_addr: target,
-            target_domain: None,
-        })
+        Ok(crate::proxy::ProxyStream::new(
+            Box::new(tokio::io::duplex(1).0),
+            target,
+            None,
+        ))
     }
 }
 
@@ -590,13 +586,8 @@ async fn direct_race_preserves_per_flow_marks() {
                 .await
                 .unwrap()
                 .unwrap();
-            let stream = winner.stream;
-            let socket = stream
-                .stream
-                .as_ref()
-                .as_any()
-                .downcast_ref::<tokio::net::TcpStream>()
-                .unwrap();
+            let stream = winner.stream.into_tcp_stream().unwrap();
+            let socket = &stream;
             assert_eq!(
                 socket2::SockRef::from(socket).mark().unwrap(),
                 direct_mark.map_or_else(
@@ -607,13 +598,7 @@ async fn direct_race_preserves_per_flow_marks() {
             let (peer, _) = listener.accept().await.unwrap();
             live.push((stream, peer));
         }
-        let socket = live[0]
-            .0
-            .stream
-            .as_ref()
-            .as_any()
-            .downcast_ref::<tokio::net::TcpStream>()
-            .unwrap();
+        let socket = &live[0].0;
         assert_eq!(
             socket2::SockRef::from(socket).mark().unwrap(),
             honk_ebpf_common::CLASSIFIED_MARK | 0x321

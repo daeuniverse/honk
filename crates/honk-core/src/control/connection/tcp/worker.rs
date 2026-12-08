@@ -381,11 +381,7 @@ impl WorkerDirect {
         self.stats.record_direct_attach_fallback(true);
         let progress = self.copy_progress();
         let (client, destination) = self.endpoints;
-        let proxy = ProxyStream {
-            stream: Box::new(socket),
-            target_addr: destination,
-            target_domain: None,
-        };
+        let proxy = ProxyStream::new(Box::new(socket), destination, None);
         let relay = self.flow.relay(proxy, client, destination, progress);
         let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
         RelayCompletion::Relayed(relay.await)

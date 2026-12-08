@@ -71,11 +71,7 @@ impl TrojanHandler {
         target_domain: Option<&str>,
     ) -> anyhow::Result<ProxyStream> {
         super::transport::write_request(&mut stream, header).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     async fn dial_udp_stream(
@@ -293,6 +289,7 @@ impl SharedSourceOutbound for TrojanHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         Self::prepare_udp_source(&runtime, target, target_domain, connect_timeout).await

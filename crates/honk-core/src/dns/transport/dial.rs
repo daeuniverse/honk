@@ -264,7 +264,7 @@ impl DialContext {
             )
             .await?;
             return Ok(Box::new(honk_outbound::proxy::RuntimeOwnedIo::new(
-                stream.stream,
+                stream.into_boxed_io(),
                 permit,
             )));
         }

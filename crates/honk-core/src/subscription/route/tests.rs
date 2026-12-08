@@ -86,11 +86,11 @@ impl TcpOutbound for Tunnel {
     ) -> anyhow::Result<ProxyStream> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         anyhow::ensure!(!self.refuse, "node unreachable");
-        Ok(ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 

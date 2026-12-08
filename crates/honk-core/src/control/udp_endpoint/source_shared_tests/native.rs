@@ -42,7 +42,7 @@ impl Wire {
             Arc::clone(&f.generation),
             Arc::clone(&f.runtime),
             f.client(),
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             None,
             f.target(0),
             None,
@@ -660,7 +660,7 @@ mod physical {
                     self.f.generation.clone(),
                     self.f.runtime.clone(),
                     self.f.client(),
-                    SourcePath::Shared,
+                    SharedSourceKey::Shared,
                     None,
                     target,
                     None,
@@ -1049,11 +1049,11 @@ mod physical {
             scope.scope(),
             &f.runtime,
             f.client(),
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             None,
             None,
         );
-        *prepared = PreparedSourceTransport::Shared(PreparedUdpTransport::ready(transport));
+        *prepared = PreparedUdpTransport::ready(transport);
         let endpoint = attach(&f, &scope, prep.commit(&f.pool).await.unwrap(), target).await;
 
         let [hi, lo] = target.port().to_be_bytes();
@@ -1136,7 +1136,7 @@ mod physical {
             scope.scope(),
             &f.runtime,
             f.client(),
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             None,
             None,
         );

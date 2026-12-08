@@ -18,7 +18,7 @@
 - `ProxyStream`：已經建立並繫結目標的 TCP 位元組流。
 - `Arc<dyn PacketTransport>`：已經建立、面向一個 UDP 目標的分幀封包路徑。
 
-推測式 UDP 撥號先返回 `PreparedUdpTransport<T>`。commit 可能失敗；成功時只返回被選中值的 `Arc<T>`，未選中的 preparation 在 drop 時復原。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 和所有 `MultiTargetTransport` 都屬於來源共享協定，它們把 transport 提交給 core 所有的 source attachment，同一 source scope 下的多個五元組因此共用同一個 receiver。
+推測式 UDP 撥號先返回 `PreparedUdpTransport<T>`。commit 可能失敗；成功時只返回被選中值的 `Arc<T>`，未選中的 preparation 在 drop 時復原。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 等來源共享協定都使用 `MultiTargetTransport`，它們把 transport 提交給 core 所有的 source attachment，同一 source scope 下的多個五元組因此共用同一個 receiver。
 
 `direct` 不使用代理協定，直接連線目標。`block` 終止請求。其他 handler 根據選定節
 點，生成代理伺服器能理解的協定位元組。
@@ -51,7 +51,7 @@ transport 和 UoT 仍由多個協定共用，不歸 VLESS 獨佔。既有的測�
 ```mermaid
 flowchart LR
     G[Selected leaf Node] --> R[OutboundRuntimeRegistry]
-    G --> P[ProxyRegistry / ProtocolEntry]
+    G --> P[ProxyRegistry / RegisteredProtocol]
     R --> N[NodeRuntime / ProtocolRuntime]
     P --> T[TcpOutbound]
     P --> U[PacketOutbound]
@@ -63,10 +63,7 @@ flowchart LR
     K --> B
 ```
 
-`ProxyRegistry` 只做協定分派，不持有 session。每個 `ProtocolEntry` 包含一個
-`ProtocolDescriptor`、一個必需的 TCP handler，以及可選的 packet、warm 和 probe
-capability 槽。槽為 `None` 表示協定沒有實作該 capability，分派會直接拒絕，不會靜
-默換成別的實作。
+`ProxyRegistry` 按協定固定槽選擇最先註冊的實作。內建協定靜態分派，只有自訂處理器使用能力物件；缺少能力直接拒絕。
 
 `src/proxy/mod.rs` 裡，`ProxyStream::into_tcp_stream` 保持 zero-copy splice 的
 downcast 不變量。`proxy/vless/handler/stream.rs` 的
@@ -614,9 +611,7 @@ Hysteria2 和 TUIC 的兩種接收模式都用既有的有界重組器保留實�
 foreign IP。TUIC 的零長度 payload 仍是 datagram；Hysteria2 保留既有的空入站
 payload 拒絕。保留來源並不保證遠端 NAT 的對映或過濾行為。
 
-`MultiTargetTransport` 是 Shadowsocks、Juicity、SOCKS5、Trojan、AnyTLS 和 VLESS
-UoT v2/H2MUX 共用的通用 source transport。Hysteria2、TUIC 和 VLESS XUDP/Mux.Cool
-保留具體分支，使傳送路徑不被裝箱。每個用戶端來源為其所有目的地持有一條邏輯
+所有來源共享協定統一使用 `MultiTargetTransport`，包括 Hysteria2、TUIC 與 VLESS XUDP/Mux.Cool；各協定保留自己的首發、取消與重用語意。每個用戶端來源為其所有目的地持有一條邏輯
 association：一個 Shadowsocks socket 與加密 session、一條 Juicity 雙向流、一條
 SOCKS5 控制連線加一個中繼 socket、一條 Trojan associate 流、一條 non-connect UoT
 v2 流，或一條 H2MUX PacketAddr 流。對 Shadowsocks 來說，SS2022 不會因為目的地變

@@ -51,13 +51,13 @@ async fn probe(node: &Node, target: std::net::SocketAddr) -> anyhow::Result<()> 
         .await?;
     println!("[+] dial {} OK", node.name);
 
-    ps.stream
+    ps.io_mut()
         .write_all(b"GET /generate_204 HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         .await?;
-    ps.stream.flush().await?;
+    ps.io_mut().flush().await?;
 
     let mut resp = Vec::new();
-    ps.stream
+    ps.io_mut()
         .take(8192)
         .read_to_end(&mut resp)
         .await

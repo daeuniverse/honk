@@ -22,8 +22,30 @@ pub use tasks::TaskOwner;
 pub use tasks::TaskScope;
 pub(crate) use tasks::{SharedTask, scope_owner, spawn_joinable, spawn_owned};
 pub use wireguard::WireGuardRuntime;
-#[cfg(any(feature = "rprx", test))]
+#[cfg(feature = "rprx")]
 mod vless;
+#[cfg(not(feature = "rprx"))]
+mod vless {
+    #[derive(Clone, Debug)]
+    pub(super) struct Carriers;
+
+    pub(super) fn carriers(_: usize) -> Carriers {
+        Carriers
+    }
+    pub(super) fn standalone() -> Carriers {
+        Carriers
+    }
+    pub(super) fn build(_: &honk_config::node::Node) -> super::ProtocolRuntime {
+        super::ProtocolRuntime::None
+    }
+
+    pub(super) fn permit(
+        _: &Carriers,
+        _: &honk_config::node::Node,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        Ok(None)
+    }
+}
 
 pub use admission::PinnedServers;
 pub(crate) use admission::pinned_server_address;
@@ -32,7 +54,7 @@ pub(crate) use admission::{
     capture_dial_scope, start_scoped_dial, try_capture_dial_admission,
 };
 pub use admission::{DialPermit, DialScope};
-#[cfg(any(feature = "rprx", test))]
+#[cfg(feature = "rprx")]
 pub use vless::VlessRuntime;
 
 use crate::proxy::wireguard::TunnelRegistry;
@@ -40,17 +62,11 @@ use honk_config::node::Node;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(any(feature = "rprx", test))]
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 pub const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
-#[cfg(any(feature = "rprx", test))]
-static STANDALONE_VLESS_CARRIERS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(128)));
-
 /// The generation-scoped session runtime a protocol owns, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationRuntime {
@@ -72,15 +88,7 @@ impl GenerationRuntime {
         match self {
             Self::None => ProtocolRuntime::None,
             Self::AnyTls => ProtocolRuntime::AnyTls(AnyTlsRuntime::new()),
-            #[cfg(any(feature = "rprx", test))]
-            Self::Vless => ProtocolRuntime::Vless(VlessRuntime::new(
-                node.vless().expect("VLESS runtime requires VLESS config"),
-            )),
-            #[cfg(not(any(feature = "rprx", test)))]
-            Self::Vless => {
-                let _ = node;
-                ProtocolRuntime::None
-            }
+            Self::Vless => vless::build(node),
             Self::Quic => ProtocolRuntime::Quic(QuicRuntime::new(metrics_enabled, quality)),
             Self::WireGuard => {
                 ProtocolRuntime::WireGuard(WireGuardRuntime::new(Arc::clone(wireguard)))
@@ -98,7 +106,7 @@ pub enum ProtocolRuntime {
     /// One node-local AnyTLS session pool.
     AnyTls(AnyTlsRuntime),
     /// Node-local VLESS path pools and source-association key.
-    #[cfg(any(feature = "rprx", test))]
+    #[cfg(feature = "rprx")]
     Vless(VlessRuntime),
     /// Type-erased TUIC, Juicity, or Hysteria2 client slot. Policy warm
     /// ownership may release the cached client before generation retirement.
@@ -414,18 +422,26 @@ pub struct NodeRuntime {
     /// Serializes warm establishment and release while tracking independent
     /// selector/UDP owners across runtime reuse on reload.
     warm_retention: Arc<tokio::sync::Mutex<u8>>,
-    #[cfg(any(feature = "rprx", test))]
-    vless_carriers: Arc<tokio::sync::Semaphore>,
+
+    vless_carriers: vless::Carriers,
 }
 
 impl NodeRuntime {
+    /// The physical transport retains this credit through its own I/O teardown.
+    pub(crate) fn acquire_carrier_permit(
+        &self,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        vless::permit(&self.vless_carriers, &self.node)
+    }
+
     pub(crate) fn matches_config(&self, node: &Node) -> bool {
         self.node.semantic_eq(node)
     }
 
     fn build_xhttp(node: &Node) -> Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>> {
-        #[cfg(not(any(feature = "rprx", test)))]
-        if node.protocol() == honk_config::types::NodeProtocol::VLess {
+        if node.protocol() == honk_config::types::NodeProtocol::VLess
+            && !crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol())
+        {
             return None;
         }
         crate::proxy::transport::xhttp::XhttpRuntime::new(node)
@@ -436,7 +452,7 @@ impl NodeRuntime {
         ephemeral: bool,
         task_owner: Option<Arc<tasks::TaskOwner>>,
         wireguard: Arc<TunnelRegistry>,
-        #[cfg(any(feature = "rprx", test))] vless_carriers: Arc<tokio::sync::Semaphore>,
+        vless_carriers: vless::Carriers,
         hops: Option<Box<[Arc<NodeRuntime>]>>,
     ) -> Arc<Self> {
         let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
@@ -460,7 +476,7 @@ impl NodeRuntime {
                 transport_quality,
                 task_owner: task_owner.clone(),
                 warm_retention: Arc::new(tokio::sync::Mutex::new(0)),
-                #[cfg(any(feature = "rprx", test))]
+
                 vless_carriers,
             })
         };
@@ -470,14 +486,13 @@ impl NodeRuntime {
     fn build_ephemeral_with(
         node: &Node,
         wireguard: Arc<TunnelRegistry>,
-        #[cfg(any(feature = "rprx", test))] vless_carriers: Arc<tokio::sync::Semaphore>,
+        vless_carriers: vless::Carriers,
     ) -> Arc<Self> {
         Self::build(
             node,
             true,
             Some(Arc::new(tasks::TaskOwner::default())),
             wireguard,
-            #[cfg(any(feature = "rprx", test))]
             vless_carriers,
             None,
         )
@@ -485,12 +500,7 @@ impl NodeRuntime {
 
     /// A runtime outside any plane shares tunnels through the process-wide standalone registry.
     fn build_ephemeral(node: &Node) -> Arc<Self> {
-        Self::build_ephemeral_with(
-            node,
-            TunnelRegistry::standalone(),
-            #[cfg(any(feature = "rprx", test))]
-            Arc::clone(&STANDALONE_VLESS_CARRIERS),
-        )
+        Self::build_ephemeral_with(node, TunnelRegistry::standalone(), vless::standalone())
     }
 
     /// Validate a node before any one-shot runtime state is cloned or built.
@@ -599,72 +609,6 @@ impl NodeRuntime {
             anyhow::bail!("node '{}' has no AnyTLS runtime", self.node.name);
         };
         Ok(Arc::clone(&runtime.pool))
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_h2_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.h2_pool()
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_shared_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.shared_cool_pool()
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_separate_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.separate_cool_pool()
-    }
-
-    #[cfg(any(feature = "rprx", test))]
-    pub fn vless_source_id(
-        &self,
-        scope: u64,
-        client: std::net::SocketAddr,
-        path: honk_config::node::VlessUdpPath,
-        reply_destination: Option<std::net::SocketAddr>,
-        packet_source: Option<[u8; 16]>,
-    ) -> anyhow::Result<[u8; 8]> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        Ok(runtime.source_id(scope, client, path, reply_destination, packet_source))
-    }
-
-    #[cfg(any(feature = "rprx", test))]
-    pub(crate) fn acquire_vless_carrier(
-        &self,
-    ) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.vless_carriers)
-            .try_acquire_owned()
-            .map_err(|_| anyhow::Error::new(crate::proxy::PacketRejection::Capacity))
-    }
-
-    /// Physical-carrier slot the node's protocol bounds process-wide, if any.
-    /// Transports hold it for the carrier's lifetime without naming protocols.
-    pub(crate) fn acquire_carrier_permit(
-        &self,
-    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        #[cfg(any(feature = "rprx", test))]
-        if self.node.protocol() == honk_config::types::NodeProtocol::VLess {
-            return self.acquire_vless_carrier().map(Some);
-        }
-        Ok(None)
     }
 
     pub(crate) async fn quic_client<T, F, Fut>(&self, build: F) -> anyhow::Result<Arc<T>>
@@ -851,8 +795,8 @@ pub struct OutboundRuntimeRegistry {
     dial_ceiling_limit: usize,
     own_node_tasks: bool,
     background_tasks: std::sync::LazyLock<Arc<tasks::TaskOwner>>,
-    #[cfg(any(feature = "rprx", test))]
-    vless_carrier_semaphore: Arc<tokio::sync::Semaphore>,
+
+    vless_carrier_semaphore: vless::Carriers,
     /// The plane's WireGuard tunnels, shared by its generations and DNS forks: two sessions with
     /// the same keys to the same peer would invalidate each other, but another plane's tunnels
     /// are none of this generation's business (see `shutdown_wireguard_tunnels`).
@@ -912,8 +856,7 @@ impl OutboundRuntimeRegistry {
                     true,
                     Some(Arc::clone(&owner)),
                     Arc::clone(&self.wireguard),
-                    #[cfg(any(feature = "rprx", test))]
-                    Arc::clone(&self.vless_carrier_semaphore),
+                    self.vless_carrier_semaphore.clone(),
                     hops,
                 )
             };
@@ -935,8 +878,7 @@ impl OutboundRuntimeRegistry {
             runtime: Some(NodeRuntime::build_ephemeral_with(
                 node,
                 Arc::clone(&self.wireguard),
-                #[cfg(any(feature = "rprx", test))]
-                Arc::clone(&self.vless_carrier_semaphore),
+                self.vless_carrier_semaphore.clone(),
             )),
         }
     }
@@ -951,11 +893,10 @@ impl OutboundRuntimeRegistry {
         let dial_ceiling_limit = previous.map_or(max_concurrent_dials.max(1), |previous| {
             previous.dial_ceiling_limit
         });
-        #[cfg(any(feature = "rprx", test))]
-        let vless_carriers = previous.map_or_else(
-            || Arc::clone(&STANDALONE_VLESS_CARRIERS),
-            |previous| Arc::clone(&previous.vless_carrier_semaphore),
-        );
+
+        let vless_carriers = previous.map_or_else(vless::standalone, |previous| {
+            previous.vless_carrier_semaphore.clone()
+        });
         Self::build_reusing_with_admission(
             nodes,
             max_concurrent_dials,
@@ -964,7 +905,6 @@ impl OutboundRuntimeRegistry {
                 |previous| Arc::clone(&previous.dial_ceiling_semaphore),
             ),
             dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
             vless_carriers,
             previous.map_or_else(TunnelRegistry::new, |previous| {
                 Arc::clone(&previous.wireguard)
@@ -993,8 +933,7 @@ impl OutboundRuntimeRegistry {
             self.dial_limit,
             Arc::clone(&self.dial_ceiling_semaphore),
             self.dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
-            Arc::clone(&self.vless_carrier_semaphore),
+            self.vless_carrier_semaphore.clone(),
             Arc::clone(&self.wireguard),
             self.own_node_tasks,
             None,
@@ -1070,13 +1009,11 @@ impl OutboundRuntimeRegistry {
                 (Arc::new(tokio::sync::Semaphore::new(limit)), limit)
             }
         };
-        #[cfg(any(feature = "rprx", test))]
+
         let vless_carrier_semaphore = previous.map_or_else(
-            || Arc::new(tokio::sync::Semaphore::new(startup_vless_carrier_ceiling)),
-            |previous| Arc::clone(&previous.vless_carrier_semaphore),
+            || vless::carriers(startup_vless_carrier_ceiling),
+            |previous| previous.vless_carrier_semaphore.clone(),
         );
-        #[cfg(not(any(feature = "rprx", test)))]
-        let _ = startup_vless_carrier_ceiling;
         let wireguard = previous.map_or_else(TunnelRegistry::new, |previous| {
             Arc::clone(&previous.wireguard)
         });
@@ -1085,7 +1022,6 @@ impl OutboundRuntimeRegistry {
             max_concurrent_dials,
             dial_ceiling_semaphore,
             dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
             vless_carrier_semaphore,
             wireguard,
             own_tasks,
@@ -1099,7 +1035,7 @@ impl OutboundRuntimeRegistry {
         max_concurrent_dials: usize,
         dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
         dial_ceiling_limit: usize,
-        #[cfg(any(feature = "rprx", test))] vless_carrier_semaphore: Arc<tokio::sync::Semaphore>,
+        vless_carrier_semaphore: vless::Carriers,
         wireguard: Arc<TunnelRegistry>,
         own_tasks: bool,
         previous: Option<&Self>,
@@ -1148,8 +1084,7 @@ impl OutboundRuntimeRegistry {
                     false,
                     own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
                     Arc::clone(&wireguard),
-                    #[cfg(any(feature = "rprx", test))]
-                    Arc::clone(&vless_carrier_semaphore),
+                    vless_carrier_semaphore.clone(),
                     None,
                 ),
             };
@@ -1167,8 +1102,7 @@ impl OutboundRuntimeRegistry {
                 false,
                 own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
                 Arc::clone(&wireguard),
-                #[cfg(any(feature = "rprx", test))]
-                Arc::clone(&vless_carrier_semaphore),
+                vless_carrier_semaphore.clone(),
                 Some(hops),
             );
             map.insert(node.id, runtime);
@@ -1189,7 +1123,7 @@ impl OutboundRuntimeRegistry {
                 background_tasks: std::sync::LazyLock::new(|| {
                     Arc::new(tasks::TaskOwner::production())
                 }),
-                #[cfg(any(feature = "rprx", test))]
+
                 vless_carrier_semaphore,
                 wireguard,
                 routes: route::RouteRuntimes::default(),
@@ -1229,7 +1163,7 @@ impl OutboundRuntimeRegistry {
         self.get_ref(id).cloned()
     }
 
-    pub(crate) fn get_ref(&self, id: &uuid::Uuid) -> Option<&Arc<NodeRuntime>> {
+    pub fn get_ref(&self, id: &uuid::Uuid) -> Option<&Arc<NodeRuntime>> {
         self.nodes.get(id)
     }
 

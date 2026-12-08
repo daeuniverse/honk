@@ -147,11 +147,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         .deposit_ready(
             honk_outbound::util::current_network_epoch(),
             &key,
-            crate::proxy::ProxyStream {
-                stream: Box::new(tcp),
-                target_addr: target,
-                target_domain: None,
-            },
+            crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
         )
         .await;
     // Poll the refusal first so it wakes behind the pooled alternate. The drain must

@@ -137,7 +137,7 @@ use foreign_reply::ForeignReplySockets;
 pub(in crate::control) use observation::EndpointObservation;
 use retirement::{EndpointIoGuard, RetirementIo};
 pub(crate) use retirement::{EndpointRemoval, RemovalReason};
-pub(in crate::control) use source::{SourceAttachment, SourcePath, SourcePreparation};
+pub(in crate::control) use source::{SharedSourceKey, SourceAttachment, SourcePreparation};
 use source::{SourceEndpoint, SourceOwner, SourceRetirement, SourceScope};
 #[cfg(feature = "udp-bench")]
 #[doc(hidden)]

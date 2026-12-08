@@ -139,7 +139,7 @@ pub const URLTEST_MAX_CONCURRENT: usize = 10;
 
 pub async fn urltest_node(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     url: &str,
     timeout: Duration,
 ) -> anyhow::Result<Duration> {
@@ -158,7 +158,7 @@ pub async fn urltest_node(
 
 async fn urltest_request_impl(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     timeout: Duration,
     cancel: &ProbeCancellation,
@@ -242,7 +242,7 @@ pub fn try_probe_runtime(
 /// The caller owns generation dial scoping and any ephemeral runtime guard.
 pub async fn warm_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     connect_timeout: Duration,
     timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -275,8 +275,8 @@ pub async fn warm_http_probe(
 pub async fn urltest_node_in_generation_with_feedback(
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     node: &Node,
-    handler: &dyn TcpOutbound,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    handler: &(impl TcpOutbound + ?Sized),
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     url: &str,
     timeout: Duration,
     group_manager: &GroupManager,
@@ -299,8 +299,8 @@ pub async fn urltest_node_in_generation_with_feedback(
 async fn urltest_node_in_generation_impl(
     generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
     node: &Node,
-    handler: &dyn TcpOutbound,
-    warmable: Option<&dyn crate::proxy::WarmableOutbound>,
+    handler: &(impl TcpOutbound + ?Sized),
+    warmable: Option<&(impl crate::proxy::WarmableOutbound + ?Sized)>,
     url: &str,
     timeout: Duration,
     _group_manager: Option<&GroupManager>,
@@ -337,7 +337,7 @@ async fn urltest_node_in_generation_impl(
 /// explicit v4/v6 target) — TLS SNI/Host still come from `url`.
 pub async fn urltest_node_addr(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     url: &str,
     addr: SocketAddr,
     timeout: Duration,
@@ -360,7 +360,7 @@ fn phase_timeout(message: &'static str) -> anyhow::Error {
 #[allow(clippy::too_many_arguments)]
 pub async fn measure_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     target_domain: Option<&str>,
@@ -385,7 +385,7 @@ pub async fn measure_http_probe(
 #[allow(clippy::too_many_arguments)]
 async fn measure_http_probe_mode(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     target_domain: Option<&str>,
@@ -414,7 +414,7 @@ async fn measure_http_probe_mode(
             .map_err(|_| phase_timeout("HTTP probe dial timed out"))??;
         tracing::debug!(node = %node.name, %addr, "HTTP probe dial established");
         exchange_http_probe(
-            proxy.stream,
+            proxy.into_boxed_io(),
             &target,
             request,
             qualified,
@@ -450,7 +450,7 @@ pub async fn validate_routed_http_probe(
 ) -> anyhow::Result<ProbeMeasurement> {
     let target = request_target(request)?;
     exchange_http_probe(
-        proxy.stream,
+        proxy.into_boxed_io(),
         &target,
         request,
         None,
@@ -504,7 +504,7 @@ async fn exchange_http_probe(
 /// future releases its connection without a detached driver task.
 pub async fn measure_pinned_http_probe(
     runtime: &Arc<crate::runtime::NodeRuntime>,
-    handler: &dyn TcpOutbound,
+    handler: &(impl TcpOutbound + ?Sized),
     request: &http::Request<()>,
     addr: SocketAddr,
     cold: bool,
@@ -589,8 +589,8 @@ async fn urltest_group_impl(
                     urltest_node_in_generation_impl(
                         &generation,
                         &node,
-                        entry.tcp.as_ref(),
-                        entry.warmable.as_deref(),
+                        entry,
+                        entry.has_warmable().then_some(entry),
                         &url,
                         timeout,
                         group_manager.as_deref(),

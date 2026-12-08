@@ -404,7 +404,7 @@ async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<
                 .acquire_ready(&key)
                 .await
                 .expect("ready socket for the original target and generation");
-            ready.stream.write_all(b"ready").await?;
+            ready.io_mut().write_all(b"ready").await?;
             let mut bytes = [0; 5];
             warm.read_exact(&mut bytes).await?;
             assert_eq!(&bytes, b"ready");

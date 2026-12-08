@@ -144,7 +144,11 @@ async fn buffered_ss_downlink_uses_staging_slice() {
             gate: Some(gate),
         };
         if !buffered {
-            proxy.stream = Box::new(RuntimeOwnedIo::new(proxy.stream, ()));
+            proxy = honk_outbound::ProxyStream::new(
+                Box::new(RuntimeOwnedIo::new(proxy.into_boxed_io(), ())),
+                addr,
+                None,
+            );
         }
         assert_eq!(proxy.buffered_duplex_mut().is_some(), buffered);
         let seen = Arc::new(AtomicUsize::new(0));
@@ -752,7 +756,12 @@ async fn websocket_copy_drains_after_client_eof_but_not_after_client_error() {
                 point: FailurePoint::Read,
                 error: Some(io::Error::from_raw_os_error(libc::ECONNRESET)),
             };
-            let relay = tokio::spawn(relay_tcp(relay_client, proxy.unwrap().stream, addr, addr));
+            let relay = tokio::spawn(relay_tcp(
+                relay_client,
+                proxy.unwrap().into_boxed_io(),
+                addr,
+                addr,
+            ));
             client.write_all(b"last").await.unwrap();
             reached.await.unwrap();
             let start = tokio::time::Instant::now();

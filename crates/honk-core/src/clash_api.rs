@@ -811,13 +811,11 @@ async fn proxy_delay(
                 "no handler for the node protocol",
             );
         };
-        let tcp = entry.tcp.clone();
-        let warmable = entry.warmable.clone();
         let measured = urltest_node_in_generation_with_feedback(
             generation,
             &node,
-            tcp.as_ref(),
-            warmable.as_deref(),
+            entry,
+            entry.has_warmable().then_some(entry),
             &query.url,
             query.timeout(),
             group_manager,

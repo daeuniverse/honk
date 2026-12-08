@@ -1006,7 +1006,7 @@ async fn a_route_relay_replenishes_no_pool() -> anyhow::Result<()> {
                     .await
                     .expect("refill in the leaf's pool");
                 peer.write_u8(b'w').await?;
-                assert_eq!(pooled.stream.read_u8().await?, b'w');
+                assert_eq!(pooled.io_mut().read_u8().await?, b'w');
             }
             generation.shutdown().await;
             assert!(!generation.tasks_failed());

@@ -2,8 +2,6 @@
 //! hop runs its handshake over the stream the hops before it opened.
 
 use async_trait::async_trait;
-#[cfg(feature = "rprx")]
-use futures_util::future::Either;
 use honk_config::node::{MAX_CHAIN_HOPS, Node};
 use honk_config::types::NodeProtocol;
 use std::io::{self, IoSlice};
@@ -15,13 +13,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 
+#[cfg(test)]
+use super::ProtocolEntry;
 use super::error::{
     HopIoFailure, IntermediateTargetFailure, UdpEntrySetupFailure, hop_io_failure,
     intermediate_target_hop,
 };
 use super::{
     AsyncReadWrite, ChainHopFailure, MissingProtocolHandler, MultiTargetTransport, PacketOutbound,
-    PacketRejection, PacketTransport, PreparedUdpTransport, ProtocolEntry, ProxyStream,
+    PacketRejection, PacketTransport, PreparedUdpTransport, ProxyStream, RegisteredProtocol,
     SharedSourceOutbound, TcpOutbound, TunnelDialOptions, TunnelUnsupported,
 };
 use crate::runtime::flow_observation::without_target_milestones;
@@ -81,65 +81,30 @@ tokio::task_local! {
     pub(super) static UDP_EXIT_HOP: UdpExit;
 }
 
-#[cfg(feature = "rprx")]
-pub(super) fn locate_udp_exit_stream(stream: Box<dyn AsyncReadWrite>) -> Box<dyn AsyncReadWrite> {
-    match UDP_EXIT_HOP.try_with(|exit| exit.index) {
-        Ok(index) => hop_carrier(index, stream, true, false),
-        Err(_) => stream,
-    }
-}
-
 /// Dials a chain through the hop runtimes of its own generation, using the
 /// same handler instances the registry dispatches to.
-pub(super) struct ChainHandler {
-    handlers: Vec<HopHandler>,
-}
-
-struct HopHandler {
-    protocol: NodeProtocol,
-    tcp: Arc<dyn TcpOutbound>,
-    tunneled_tcp: Option<Arc<dyn TcpOutbound>>,
-    tunneled_packet: Option<Arc<dyn PacketOutbound>>,
-    tunneled_shared: Option<Arc<dyn SharedSourceOutbound>>,
+pub struct ChainHandler {
+    handlers: super::registry::ProtocolTable,
 }
 
 impl ChainHandler {
-    pub(super) fn new(entries: &[ProtocolEntry]) -> Self {
-        let handlers = entries
-            .iter()
-            .map(|entry| HopHandler {
-                protocol: entry.descriptor.protocol,
-                tcp: Arc::clone(&entry.tcp),
-                tunneled_tcp: entry.tunneled_tcp.clone(),
-                tunneled_packet: entry.tunneled_packet.clone(),
-                tunneled_shared: entry.tunneled_shared.clone(),
-            })
-            .collect();
+    pub(super) fn new(handlers: super::registry::ProtocolTable) -> Self {
         Self { handlers }
     }
 
-    fn hop_handler(&self, protocol: NodeProtocol) -> Result<&HopHandler, MissingProtocolHandler> {
-        self.handlers
-            .iter()
-            .find(|handler| handler.protocol == protocol)
-            .ok_or(MissingProtocolHandler(protocol))
-    }
-
-    pub(super) fn handler(&self, protocol: NodeProtocol) -> Option<&dyn TcpOutbound> {
-        self.hop_handler(protocol)
-            .ok()
-            .map(|handler| handler.tcp.as_ref())
+    pub(super) fn handler(&self, protocol: NodeProtocol) -> Option<&RegisteredProtocol> {
+        self.handlers[crate::descriptor::protocol_index(protocol)].as_ref()
     }
 
     /// On failure, also returns the index of the executing hop.
     async fn dial_hops<'a, T, Fut>(
-        handlers: &[&'a dyn TcpOutbound; MAX_CHAIN_HOPS],
+        handlers: &[&'a RegisteredProtocol; MAX_CHAIN_HOPS],
         hops: &[Arc<NodeRuntime>],
         options: TunnelDialOptions,
         deadline: Instant,
         purpose: DialPurpose,
         exit: &impl Fn(
-            &'a dyn TcpOutbound,
+            &'a RegisteredProtocol,
             Arc<NodeRuntime>,
             Box<dyn AsyncReadWrite>,
             TunnelDialOptions,
@@ -165,14 +130,14 @@ impl ChainHandler {
                 ..options
             };
             let Some(next) = rest.get(index + 1) else {
-                let dial = exit(*handler, Arc::clone(hop), carrier, options);
+                let dial = exit(handler, Arc::clone(hop), carrier, options);
                 return hop_scope(hop, dial)
                     .await
                     .map_err(|error| (index + 1, error));
             };
             let (server, server_domain) = server_target(&next.node);
             let dial = dial_tcp_over(
-                *handler,
+                handler,
                 Arc::clone(hop),
                 carrier,
                 server,
@@ -188,7 +153,7 @@ impl ChainHandler {
 }
 
 fn dial_tcp_over<'a>(
-    handler: &'a dyn TcpOutbound,
+    handler: &'a RegisteredProtocol,
     hop: Arc<NodeRuntime>,
     carrier: Box<dyn AsyncReadWrite>,
     target: SocketAddr,
@@ -196,18 +161,11 @@ fn dial_tcp_over<'a>(
     options: TunnelDialOptions,
     located: bool,
 ) -> impl Future<Output = anyhow::Result<ProxyStream>> + 'a {
-    #[cfg(feature = "rprx")]
-    let is_routed_vmess = located && hop.node.protocol() == NodeProtocol::VMess;
-    #[cfg(not(feature = "rprx"))]
-    let _ = located;
-    let dial = handler.dial_over(hop, carrier, target, target_domain, options);
-    #[cfg(feature = "rprx")]
-    let dial = if is_routed_vmess {
-        Either::Left(super::vmess::ROUTED_CARRIER.scope((), dial))
-    } else {
-        Either::Right(dial)
-    };
-    dial
+    let routed = located && hop.node.protocol() == NodeProtocol::VMess;
+    super::transport::relay_upload::routed_vmess(
+        routed,
+        handler.dial_over(hop, carrier, target, target_domain, options),
+    )
 }
 
 /// Each hop owns its tasks and transport evidence, leaving the chain's
@@ -241,12 +199,13 @@ fn intermediate_carrier(
     result: anyhow::Result<ProxyStream>,
     routed: bool,
 ) -> Result<Box<dyn AsyncReadWrite>, (usize, anyhow::Error)> {
-    let ProxyStream { stream, .. } =
-        result.map_err(|error| (index, IntermediateTargetFailure::dial(index + 1, error)))?;
+    let stream = result
+        .map_err(|error| (index, IntermediateTargetFailure::dial(index + 1, error)))?
+        .into_boxed_io();
     Ok(hop_carrier(index, stream, routed, true))
 }
 
-fn hop_carrier(
+pub(super) fn hop_carrier(
     index: usize,
     stream: Box<dyn AsyncReadWrite>,
     routed: bool,
@@ -260,7 +219,6 @@ fn hop_carrier(
     }
     // Stock tunneled handlers do not return Vision. A custom handler can
     // nevertheless return a native spliceable stream instead of a new codec.
-    #[cfg(feature = "rprx")]
     if !targets_next_hop && ProxyStream::is_vision_splice_stream(concrete) {
         return stream;
     }
@@ -496,12 +454,12 @@ impl ChainHandler {
         &self,
         hops: &'a [Arc<NodeRuntime>],
         udp_capable: bool,
-    ) -> anyhow::Result<(&'a Node, &dyn PacketOutbound)> {
+    ) -> anyhow::Result<(&'a Node, &RegisteredProtocol)> {
         let (exit, terminal) = self.udp_exit(hops, udp_capable)?;
         let packet = terminal
-            .tunneled_packet
-            .as_deref()
-            .ok_or(TunnelUnsupported(terminal.protocol.as_str()))?;
+            .has_tunneled_packet()
+            .then_some(terminal)
+            .ok_or(TunnelUnsupported(terminal.protocol().as_str()))?;
         Ok((exit, packet))
     }
 
@@ -509,19 +467,23 @@ impl ChainHandler {
         &self,
         hops: &'a [Arc<NodeRuntime>],
         udp_capable: bool,
-    ) -> anyhow::Result<(&'a Node, &HopHandler)> {
+    ) -> anyhow::Result<(&'a Node, &RegisteredProtocol)> {
         let exit = hops
             .last()
             .filter(|_| udp_capable)
             .ok_or(PacketRejection::Policy)?;
-        Ok((&exit.node, self.hop_handler(exit.node.protocol())?))
+        Ok((
+            &exit.node,
+            self.handler(exit.node.protocol())
+                .ok_or(MissingProtocolHandler(exit.node.protocol()))?,
+        ))
     }
 
     fn tcp_handlers(
         &self,
         hops: &[Arc<NodeRuntime>],
         purpose: DialPurpose,
-    ) -> anyhow::Result<[&dyn TcpOutbound; MAX_CHAIN_HOPS]> {
+    ) -> anyhow::Result<[&RegisteredProtocol; MAX_CHAIN_HOPS]> {
         let handler = |hop: &Arc<NodeRuntime>| {
             let protocol = hop.node.protocol();
             self.handler(protocol)
@@ -531,10 +493,10 @@ impl ChainHandler {
         for (index, (slot, hop)) in handlers[1..].iter_mut().zip(&hops[1..]).enumerate() {
             let protocol = hop.node.protocol();
             *slot = if purpose == DialPurpose::Udp && index + 2 < hops.len() {
-                let entry = self.hop_handler(protocol)?;
+                let entry = handler(hop)?;
                 entry
-                    .tunneled_tcp
-                    .as_deref()
+                    .has_tunneled_tcp()
+                    .then_some(entry)
                     .ok_or(TunnelUnsupported(protocol.as_str()))?
             } else {
                 handler(hop)?
@@ -557,7 +519,7 @@ impl ChainHandler {
         connect_timeout: Duration,
         purpose: DialPurpose,
         exit: impl Fn(
-            &'a dyn TcpOutbound,
+            &'a RegisteredProtocol,
             Arc<NodeRuntime>,
             Box<dyn AsyncReadWrite>,
             TunnelDialOptions,
@@ -667,6 +629,7 @@ impl SharedSourceOutbound for ChainHandler {
         target_domain: Option<&str>,
         connect_timeout: Duration,
         _speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let hops = runtime.chain_hops();
         let (exit, terminal) = self.udp_exit(hops, runtime.udp_capable)?;
@@ -674,9 +637,9 @@ impl SharedSourceOutbound for ChainHandler {
             return Err(PacketRejection::Policy.into());
         }
         let shared = terminal
-            .tunneled_shared
-            .as_deref()
-            .ok_or(TunnelUnsupported(terminal.protocol.as_str()))?;
+            .has_tunneled_shared()
+            .then_some(terminal)
+            .ok_or(TunnelUnsupported(terminal.protocol().as_str()))?;
         self.dial_chain(
             &runtime.node.name,
             hops,

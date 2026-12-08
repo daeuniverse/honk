@@ -852,7 +852,19 @@ async fn shared_source_dispatch_builds_a_shadowsocks_association() {
     let node = legacy_node(server.local_addr().unwrap(), "aes-128-gcm");
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let transport = registry
-        .prepare_shared_source(runtime, a, None, STEP, true)
+        .prepare_shared_source(
+            runtime,
+            a,
+            None,
+            STEP,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap()
         .commit()

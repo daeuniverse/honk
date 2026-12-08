@@ -133,7 +133,7 @@ async fn quic_source_partitions_clients_runtimes_and_rewrites() {
             .pool
             .prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&replacement),
                 runtime,
                 f.client(),
@@ -259,7 +259,7 @@ async fn quic_source_foreign_reply_requires_vacant_live_scope() {
             .pool
             .prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&replacement),
                 runtime,
                 f.client(),

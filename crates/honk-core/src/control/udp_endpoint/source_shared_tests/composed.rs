@@ -50,7 +50,7 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 "127.0.0.1:12345".parse().unwrap(),
-                SourcePath::Shared,
+                SharedSourceKey::Shared,
                 None,
                 SocketAddr::from(([192, 0, 2, 2], port)),
                 None,
@@ -72,7 +72,7 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
 
         let SourcePreparation::Fresh {
             scope,
-            prepared: PreparedSourceTransport::Shared(prepared),
+            prepared,
             source_permit,
             runtime,
             alive_set,
@@ -90,12 +90,12 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
         let (release, released) = tokio::sync::oneshot::channel();
         let b = SourcePreparation::Fresh {
             scope,
-            prepared: PreparedSourceTransport::Shared(PreparedUdpTransport::new(async move {
+            prepared: PreparedUdpTransport::new(async move {
                 let transport = prepared.commit().await?;
                 enter.send(()).unwrap();
                 released.await.unwrap();
                 Ok(transport)
-            })),
+            }),
             source_permit,
             runtime,
             alive_set,

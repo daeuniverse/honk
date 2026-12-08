@@ -28,9 +28,9 @@ async fn probe(
         Err(e) => println!("{tag}: dial error: {e}"),
         Ok(mut s) => {
             let dial_ms = start.elapsed().as_millis();
-            let _ = s.stream.write_all(b"HEAD / HTTP/1.0\r\n\r\n").await;
+            let _ = s.io_mut().write_all(b"HEAD / HTTP/1.0\r\n\r\n").await;
             let mut buf = [0u8; 64];
-            match tokio::time::timeout(Duration::from_secs(5), s.stream.read(&mut buf)).await {
+            match tokio::time::timeout(Duration::from_secs(5), s.io_mut().read(&mut buf)).await {
                 Ok(Ok(n)) => println!(
                     "{tag}: ok dial={}ms total={}ms n={n}",
                     dial_ms,

@@ -1,3 +1,4 @@
+use crate::proxy::vless::decoder::{AddrDecoder, Decoder};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,9 +7,7 @@ use tokio::io::AsyncWriteExt;
 use super::*;
 use crate::proxy::chain::native_udp_writer_handoff;
 use crate::proxy::packet::frame_storage;
-use crate::proxy::uot::{
-    AddrDecoder, AddrFraming, Decoder, MAX_PACKET_SIZE, release_drained_jumbo,
-};
+use crate::proxy::uot::{AddrFraming, MAX_PACKET_SIZE, release_drained_jumbo};
 use crate::proxy::vless::cool;
 use crate::proxy::{
     AsyncReadWrite, DatagramSlot, FramePoison, MultiTargetTransport, PacketTransport,
@@ -480,7 +479,7 @@ impl VLessHandler {
         domain: Option<&str>,
         timeout: std::time::Duration,
         global_id: [u8; 8],
-    ) -> anyhow::Result<PreparedUdpTransport<VlessXudpTransport>> {
+    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         // This large cold handshake must not inflate each task-scope poll frame.
         runtime
             .scope_tasks(Box::pin(async {
@@ -491,7 +490,10 @@ impl VLessHandler {
                             .await?;
                         let transport =
                             cool::connect_single_xudp(stream, target, domain, global_id).await?;
-                        Ok(publish_on_commit(transport, preparation))
+                        Ok(publish_on_commit(
+                            transport as Arc<dyn MultiTargetTransport>,
+                            preparation,
+                        ))
                     }
                     path @ (VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate) => {
                         let separate = path == VlessUdpPath::CoolSeparate;
@@ -505,8 +507,10 @@ impl VLessHandler {
                         Self::prepare_mux_udp(
                             pool,
                             move || Self::prepare_cool_session(dial_runtime, active_limit, timeout),
-                            move |session, permit| {
-                                cool::open_xudp(session, permit, target, domain, global_id)
+                            move |session, permit| async move {
+                                Ok(cool::open_xudp(session, permit, target, domain, global_id)
+                                    .await?
+                                    as Arc<dyn MultiTargetTransport>)
                             },
                             if separate {
                                 "VLESS separate Cool pool retired during source preparation"
@@ -582,9 +586,25 @@ impl SharedSourceOutbound for VLessHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
-        Self::prepare_shared_udp(runtime, target, target_domain, connect_timeout).await
+        match Self::udp_path(&runtime.node, target.port())? {
+            path @ (VlessUdpPath::Xudp | VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate) => {
+                let id = runtime.vless_source_id(
+                    context.domain_id,
+                    context.client,
+                    path,
+                    context.reply_destination,
+                    context.packet_source,
+                )?;
+                Self::prepare_source_udp(runtime, target, target_domain, connect_timeout, id).await
+            }
+            VlessUdpPath::UotV2 | VlessUdpPath::H2 => {
+                Self::prepare_shared_udp(runtime, target, target_domain, connect_timeout).await
+            }
+            VlessUdpPath::Native => Err(crate::proxy::PacketRejection::Policy.into()),
+        }
     }
 }
 
@@ -645,7 +665,10 @@ impl PacketOutbound for VLessHandler {
             options,
         )
         .await?;
-        let stream = crate::proxy::chain::locate_udp_exit_stream(stream);
+        let stream = match crate::proxy::chain::UDP_EXIT_HOP.try_with(|exit| exit.index) {
+            Ok(index) => crate::proxy::chain::hop_carrier(index, stream, true, false),
+            Err(_) => stream,
+        };
         let tls_handoff = crate::proxy::chain::UDP_EXIT_HOP
             .try_with(|exit| exit.tls_handoff)
             .ok();

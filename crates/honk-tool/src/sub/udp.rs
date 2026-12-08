@@ -1,3 +1,4 @@
+use honk_outbound::proxy::PacketOutbound as _;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -127,7 +128,7 @@ pub(super) async fn probe_udp_dns(
     if !honk_outbound::descriptor::udp_target_allowed(node, target.port()) {
         return None;
     }
-    let packet = entry.packet.as_ref()?;
+    let packet = entry.has_packet().then_some(entry)?;
     let result = tokio::time::timeout(timeout, async {
         let dns_server = resolve_udp_check_target(target, resolver).await?;
         let transport = packet
@@ -166,7 +167,7 @@ pub(super) async fn probe_udp_quic(
     if !honk_outbound::descriptor::udp_target_allowed(node, url_port) {
         return None;
     }
-    let packet = entry.packet.as_ref()?;
+    let packet = entry.has_packet().then_some(entry)?;
     let addr = match tokio::net::lookup_host((url_host, url_port)).await {
         Ok(mut addrs) => addrs.find(SocketAddr::is_ipv4)?,
         Err(_) => return Some(Err(ProbeFailureKind::Resolve)),

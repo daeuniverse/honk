@@ -86,11 +86,13 @@ async fn packet_trojan_setup_and_first_datagram_flush_wait_for_all_bytes() {
     packet_flush_barriers(None, 2).await;
 }
 
+#[cfg(feature = "rprx")]
 #[tokio::test]
 async fn packet_plain_vless_setup_and_first_datagram_flush_wait_for_all_bytes() {
     packet_flush_barriers(Some(false), 2).await;
 }
 
+#[cfg(feature = "rprx")]
 #[tokio::test]
 async fn packet_encrypted_vless_setup_and_first_datagram_flush_wait_for_all_bytes() {
     packet_flush_barriers(Some(true), 3).await;

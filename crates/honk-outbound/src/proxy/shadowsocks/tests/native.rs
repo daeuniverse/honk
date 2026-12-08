@@ -45,7 +45,19 @@ impl Wire {
         PREPARED.set(Some(Weak::new()));
         let transport = ProxyRegistry::default_resolver()
             .unwrap()
-            .prepare_shared_source(runtime, target, Some("Exact.test"), STEP, false)
+            .prepare_shared_source(
+                runtime,
+                target,
+                Some("Exact.test"),
+                STEP,
+                false,
+                crate::proxy::SharedSourceContext {
+                    domain_id: 0,
+                    client: "127.0.0.1:4567".parse().unwrap(),
+                    reply_destination: None,
+                    packet_source: None,
+                },
+            )
             .await
             .unwrap()
             .commit()

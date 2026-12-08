@@ -112,11 +112,7 @@ pub(crate) async fn wrap_after_tls(
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     match node.transport().unwrap().transport.as_str() {
         "" | "tcp" => Ok(stream), // raw TCP/TLS
-        #[cfg(feature = "rprx")]
-        "ws" if node.protocol() == honk_config::types::NodeProtocol::VMess => {
-            wrap_ws(node, ws_close_wire::WsCloseWire::new(stream), false).await
-        }
-        "ws" => wrap_ws(node, stream, false).await,
+        "ws" => relay_upload::wrap_node_ws(node, stream).await,
         "grpc" => wrap_grpc(node, stream).await,
         // Unknown transport must not silently degrade to raw TCP — a
         // mistyped transport means a different protocol than intended.
@@ -352,55 +348,16 @@ trait WsCarrier:
     fn shutdown_result(_end: Self::End) -> io::Result<()> {
         Ok(())
     }
-    #[cfg(feature = "rprx")]
-    fn forwarded(_end: Self::End) -> Option<u64> {
+    fn omission(_end: Self::End, _pipe: &relay_upload::Writer) -> Option<io::Error> {
         None
+    }
+    fn restore_reset(error: io::Error) -> io::Error {
+        error
     }
 }
 
 impl<S: AsyncReadWrite + ?Sized + 'static> WsCarrier for Box<S> {
     type End = ();
-}
-
-#[cfg(feature = "rprx")]
-type FlatVmessWire = ws_close_wire::WsCloseWire<Box<dyn AsyncReadWrite>>;
-
-#[cfg(feature = "rprx")]
-#[derive(Debug, Default, Copy, Clone)]
-struct FlatWsEnd {
-    forwarded: Option<u64>,
-    rejected_terminator: bool,
-}
-
-#[cfg(feature = "rprx")]
-impl WsCarrier for FlatVmessWire {
-    type End = FlatWsEnd;
-    const TRACK_PEER_END: bool = true;
-
-    fn finish_upgrade(&mut self) {
-        ws_close_wire::WsCloseWire::finish_upgrade(self);
-    }
-
-    fn completion(&self, clean: bool, forwarded: u64, rejected_terminator: bool) -> FlatWsEnd {
-        FlatWsEnd {
-            forwarded: (clean && self.eligible_close()).then_some(forwarded),
-            rejected_terminator,
-        }
-    }
-
-    fn shutdown_result(end: FlatWsEnd) -> io::Result<()> {
-        if end.rejected_terminator {
-            use tokio_tungstenite::tungstenite::error::ProtocolError;
-            return Err(io::Error::other(WsError::Protocol(
-                ProtocolError::SendAfterClosing,
-            )));
-        }
-        Ok(())
-    }
-
-    fn forwarded(end: FlatWsEnd) -> Option<u64> {
-        end.forwarded
-    }
 }
 
 /// Upgrade an already-connected (optionally TLS-wrapped) stream to
@@ -554,45 +511,11 @@ impl WsRelayFailure {
     }
 }
 
-#[cfg(feature = "rprx")]
-#[derive(Debug)]
-pub(super) struct WsPeerEnd(std::sync::Weak<relay_upload::MarkerSlot>);
-
-#[cfg(feature = "rprx")]
-#[derive(Debug, thiserror::Error)]
-#[error("WebSocket peer closed with {unforwarded} accepted bytes unsent")]
-struct WsOmission {
-    owner: WsPeerEnd,
-    unforwarded: u64,
-}
-
-#[cfg(feature = "rprx")]
-impl WsPeerEnd {
-    pub(super) fn for_stream(stream: &dyn AsyncReadWrite) -> Option<Self> {
-        let ws = stream
-            .as_any()
-            .downcast_ref::<ObservedWs<FlatVmessWire>>()?;
-        Some(Self(ws.pipe.owner()))
-    }
-
-    pub(super) fn omitted(&self, error: &io::Error, accepted_terminator_bytes: usize) -> bool {
-        // Only this immediate socket can issue the error. Walking the source
-        // chain could use a buffered descendant's completion as our own.
-        error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<WsOmission>())
-            .is_some_and(|end| {
-                self.0.ptr_eq(&end.owner.0)
-                    && usize::try_from(end.unforwarded) == Ok(accepted_terminator_bytes)
-            })
-    }
-}
-
 #[derive(Debug)]
 struct ObservedWs<S: WsCarrier> {
     _relay: RelayTask,
     inner: tokio::io::DuplexStream,
-    #[cfg(feature = "rprx")]
+
     pipe: relay_upload::Writer,
     failure: Option<WsRelayResult>,
     finished: UploadEnd<S::End>,
@@ -604,23 +527,17 @@ impl<S: WsCarrier> ObservedWs<S> {
         retain_carrier_failure: bool,
     ) -> anyhow::Result<Self> {
         let (inner, server) = tokio::io::duplex(65536);
-        #[cfg(feature = "rprx")]
+
         let (pipe, reader) = relay_upload::pipe();
         let failure = retain_carrier_failure.then(Arc::default);
-        let relay = ws_bridge_relay(
-            ws,
-            server,
-            #[cfg(feature = "rprx")]
-            reader,
-            failure.clone(),
-        );
+        let relay = ws_bridge_relay(ws, server, reader, failure.clone());
         let (done, finished) = UploadEnd::channel();
         let task = RelayTask::spawn(async move {
             let _ = done.send(relay.await);
         })?;
         Ok(Self {
             inner,
-            #[cfg(feature = "rprx")]
+
             pipe,
             failure,
             _relay: task,
@@ -632,7 +549,6 @@ impl<S: WsCarrier> ObservedWs<S> {
         self.failure.as_ref()?.get()
     }
 
-    #[cfg(feature = "rprx")]
     fn poll_upload_error<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -641,15 +557,9 @@ impl<S: WsCarrier> ObservedWs<S> {
         let end = std::task::ready!(self.finished.poll(cx))?;
         if S::TRACK_PEER_END
             && relay_upload::is_terminator()
-            && let Some(unforwarded) = S::forwarded(end).and_then(|n| self.pipe.unforwarded(n))
+            && let Some(omission) = S::omission(end, &self.pipe)
         {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                WsOmission {
-                    owner: WsPeerEnd(self.pipe.owner()),
-                    unforwarded,
-                },
-            )));
+            return Poll::Ready(Err(omission));
         }
         S::shutdown_result(end)?;
         Poll::Ready(Err(error))
@@ -663,18 +573,15 @@ impl<S: WsCarrier> ObservedWs<S> {
             &mut Context<'_>,
         ) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        #[cfg(feature = "rprx")]
         let result = self
             .pipe
             .poll_write(cx, |cx| write(Pin::new(&mut self.inner), cx));
-        #[cfg(not(feature = "rprx"))]
-        let result = write(Pin::new(&mut self.inner), cx);
         match result {
             Poll::Ready(Err(error)) => {
                 if let Some(failure) = self.relay_failure() {
                     return Poll::Ready(Err(failure.io_error()));
                 }
-                #[cfg(feature = "rprx")]
+
                 if S::TRACK_PEER_END && relay_upload::is_terminator() {
                     return self.poll_upload_error(cx, error);
                 }
@@ -743,7 +650,7 @@ impl<S: WsCarrier> tokio::io::AsyncWrite for ObservedWs<S> {
         if let Some(failure) = self.relay_failure() {
             return Poll::Ready(Err(failure.io_error()));
         }
-        #[cfg(feature = "rprx")]
+
         if let Err(error) = std::task::ready!(self.pipe.poll_flush(cx)) {
             return self.poll_upload_error(cx, error);
         }
@@ -763,7 +670,7 @@ impl<S: WsCarrier> tokio::io::AsyncWrite for ObservedWs<S> {
 async fn ws_bridge_relay<S: WsCarrier>(
     ws: tokio_tungstenite::WebSocketStream<S>,
     server: tokio::io::DuplexStream,
-    #[cfg(feature = "rprx")] pipe: relay_upload::Reader,
+    pipe: relay_upload::Reader,
     failure: Option<WsRelayResult>,
 ) -> io::Result<S::End> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -817,10 +724,8 @@ async fn ws_bridge_relay<S: WsCarrier>(
 
     let mut relayed = 0u64;
     let mut certain = true;
-    #[cfg(feature = "rprx")]
+
     let mut rejected_terminator = false;
-    #[cfg(not(feature = "rprx"))]
-    let rejected_terminator = false;
     let result = async {
         let mut download = std::pin::pin!(download);
         let mut buf = vec![0u8; 65536];
@@ -842,7 +747,7 @@ async fn ws_bridge_relay<S: WsCarrier>(
                 tokio::select! {
                     biased;
                     result = ws_sink.send(Message::Binary(buf[..n].to_vec().into())) => {
-                        #[cfg(feature = "rprx")]
+
                         {
                             // Only a direct prequeue rejection proves which bytes were omitted.
                             rejected_terminator = S::TRACK_PEER_END
@@ -855,7 +760,7 @@ async fn ws_bridge_relay<S: WsCarrier>(
                     result = download.as_mut() => result,
                 }
             };
-            #[cfg(feature = "rprx")]
+
             let send = pipe.forward(through, |_| send);
             if let Err(error) = send.await {
                 // The reader can flush part of an interrupted send. Only a
@@ -899,12 +804,7 @@ async fn ws_bridge_relay<S: WsCarrier>(
         Err(WsError::Io(error)) => error,
         Err(error) => return Err(io::Error::other(error)),
     };
-    #[cfg(feature = "rprx")]
-    let error = if S::TRACK_PEER_END {
-        ws_close_wire::restore_reset(error)
-    } else {
-        error
-    };
+    let error = S::restore_reset(error);
     if let Some(failure) = failure {
         let error = if super::error::io_node_failure(&error) || super::io_target_failure(&error) {
             // We own the error and can keep provenance outside a shared cause too.
@@ -929,10 +829,11 @@ mod grpc;
 mod h2_io;
 #[cfg(feature = "rprx")]
 pub(super) mod relay_upload;
+#[cfg(not(feature = "rprx"))]
+#[path = "transport/relay_upload/off.rs"]
+pub(super) mod relay_upload;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tunnel_tests;
-#[cfg(feature = "rprx")]
-mod ws_close_wire;
 pub(crate) mod xhttp;

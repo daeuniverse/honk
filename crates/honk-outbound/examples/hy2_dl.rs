@@ -22,7 +22,7 @@ async fn main() -> anyhow::Result<()> {
         .dial(&node, addr, None, std::time::Duration::from_secs(10))
         .await?;
     stream
-        .stream
+        .io_mut()
         .write_all(
             format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
     let start = std::time::Instant::now();
     let mut total = 0u64;
     loop {
-        let n = stream.stream.read(&mut buf).await?;
+        let n = stream.io_mut().read(&mut buf).await?;
         if n == 0 {
             break;
         }

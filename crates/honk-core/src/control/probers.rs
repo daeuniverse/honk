@@ -3,6 +3,7 @@ use honk_outbound::alive::{
     HealthMeasurement, HealthObservation, ProbeMeasurement, UdpProbeDomains,
 };
 use honk_outbound::group::ScoreTarget;
+use honk_outbound::proxy::PacketOutbound as _;
 
 pub(super) mod http;
 
@@ -496,7 +497,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
 
 #[allow(clippy::too_many_arguments)]
 async fn quic_data_probe(
-    packet: &dyn honk_outbound::proxy::PacketOutbound,
+    packet: &(impl honk_outbound::proxy::PacketOutbound + ?Sized),
     generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     runtime: Arc<honk_outbound::runtime::NodeRuntime>,
     target: &QuicScoreTarget,

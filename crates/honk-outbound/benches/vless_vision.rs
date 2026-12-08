@@ -144,7 +144,7 @@ async fn run_case(node: &Node) -> usize {
         .dial(node, target, None, Duration::from_secs(5))
         .await
         .unwrap()
-        .stream;
+        .into_boxed_io();
     let mut decoded = Vec::with_capacity(PAYLOAD_BYTES);
     stream.read_to_end(&mut decoded).await.unwrap();
     black_box(decoded.len())

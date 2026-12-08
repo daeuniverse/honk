@@ -1,7 +1,7 @@
 use super::*;
 use crate::control::reload::{ResolvedCandidate, ResolvedScorePlan};
 use crate::control::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
-use crate::control::udp_endpoint::{SourcePath, UdpTrafficEvidence};
+use crate::control::udp_endpoint::{SharedSourceKey, UdpTrafficEvidence};
 use crate::group::SelectionPlanMode;
 use honk_outbound::group::OwnedTarget;
 use honk_outbound::proxy::{DialRef, PacketRejection, dial_failure_scope};
@@ -35,37 +35,8 @@ pub(super) fn source_path(
     generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
     node: &Node,
     port: u16,
-) -> Option<SourcePath> {
-    let protocol = node.protocol();
-    let shared = || {
-        registry
-            .has_shared_source(protocol)
-            .then_some(SourcePath::Shared)
-    };
-    match protocol {
-        honk_config::types::NodeProtocol::Hysteria2 => Some(SourcePath::Hysteria2),
-        honk_config::types::NodeProtocol::Tuic => Some(SourcePath::Tuic),
-        #[cfg(feature = "rprx")]
-        honk_config::types::NodeProtocol::VLess => {
-            use honk_config::node::VlessUdpPath;
-            let path = node.vless()?.udp_path(port)?;
-            match path {
-                VlessUdpPath::Xudp | VlessUdpPath::CoolShared | VlessUdpPath::CoolSeparate => {
-                    Some(SourcePath::Vless(path))
-                }
-                VlessUdpPath::UotV2 | VlessUdpPath::H2 => shared(),
-                VlessUdpPath::Native => None,
-            }
-        }
-        honk_config::types::NodeProtocol::Chain => generation
-            .get(&node.id)
-            .filter(|runtime| registry.has_shared_source_for(runtime))
-            .map(|_| SourcePath::Shared),
-        _ => {
-            let _ = port;
-            shared()
-        }
-    }
+) -> Option<SharedSourceKey> {
+    registry.shared_source_key(generation.get_ref(&node.id)?, port)
 }
 
 impl ControlPlaneHandle {

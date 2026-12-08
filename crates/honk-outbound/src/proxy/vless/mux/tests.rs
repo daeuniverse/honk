@@ -1,5 +1,6 @@
 use super::padding::{H2MUX_BACKEND, PADDED_RECORDS};
 use super::*;
+use crate::proxy::vless::ReadyMux as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]

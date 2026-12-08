@@ -1,5 +1,3 @@
-#![cfg_attr(all(test, not(feature = "rprx")), allow(dead_code))]
-
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -15,7 +13,8 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 
-use crate::proxy::uot::{AddrDecoder, AddrFraming, release_drained_jumbo};
+use super::decoder::AddrDecoder;
+use crate::proxy::uot::{AddrFraming, release_drained_jumbo};
 use crate::proxy::{
     AsyncReadWrite, DatagramSlot, MultiTargetTransport, MuxSession, PacketTransport,
 };
@@ -35,11 +34,9 @@ const MAX_ERROR_MESSAGE: usize = 64 * 1024;
 const H2_STREAM_RECV_WINDOW: u32 = 2 * 1024 * 1024;
 /// Status byte, widest PacketAddr address, u16 length and a full payload.
 const MAX_RESPONSE_FRAME: usize =
-    1 + crate::proxy::uot::MAX_ADDR_LEN + 2 + crate::proxy::uot::MAX_PACKET_SIZE;
+    1 + super::decoder::MAX_ADDR_LEN + 2 + crate::proxy::uot::MAX_PACKET_SIZE;
 const H2_CONNECTION_RECV_WINDOW: u32 = (MAX_RESPONSE_FRAME * MAX_STREAMS_PER_SESSION) as u32;
-#[cfg(feature = "rprx")]
 const MUX_MAGIC_ADDRESS: &str = "sp.mux.sing-box.arpa";
-#[cfg(feature = "rprx")]
 const MUX_MAGIC_PORT: u16 = 444;
 const FLAG_UDP: u16 = 1;
 /// sing-mux `flagAddr`: every datagram carries its own SOCKS address.
@@ -57,7 +54,6 @@ pub(crate) fn session_pool_config() -> SessionPoolConfig {
     }
 }
 
-#[cfg(feature = "rprx")]
 pub(crate) fn physical_target() -> (std::net::SocketAddr, &'static str) {
     (
         std::net::SocketAddr::from(([0, 0, 0, 0], MUX_MAGIC_PORT)),
@@ -917,76 +913,69 @@ impl MultiTargetTransport for VlessMuxUdpTransport {
     }
 }
 
-#[allow(
-    clippy::manual_async_fn,
-    reason = "the MuxSession trait requires an allocation-free Send future"
-)]
+impl super::ReadyMux for VlessMuxSession {
+    async fn check_ready(self: Arc<Self>) -> Result<(), OpenError> {
+        let sender = self.sender().map_err(OpenError::Draining)?;
+        sender
+            .ready()
+            .await
+            .map(|_| ())
+            .map_err(|error| OpenError::Draining(anyhow::Error::new(error)))
+    }
+}
+
 impl MuxSession for VlessMuxSession {
     type Stream = VlessMuxStream;
     type Packet = VlessMuxUdpTransport;
-    fn check_ready(self: Arc<Self>) -> impl Future<Output = Result<(), OpenError>> + Send {
-        async move {
-            let sender = self.sender().map_err(OpenError::Draining)?;
-            sender
-                .ready()
-                .await
-                .map(|_| ())
-                .map_err(|error| OpenError::Draining(anyhow::Error::new(error)))
-        }
-    }
 
-    fn open_stream(
+    async fn open_stream(
         self: Arc<Self>,
         permit: SessionPermit<Self>,
         target: std::net::SocketAddr,
         target_domain: Option<&str>,
-    ) -> impl Future<Output = Result<Self::Stream, OpenError>> + Send {
-        async move {
-            let request = stream_request(0, target, target_domain)
-                .map_err(|error| OpenError::Refused(anyhow::Error::new(error)))?;
-            let mut opened = open_h2_stream(self, permit).await?;
-            send_owned(&mut opened.send, &opened.failure, request)
-                .await
-                .map_err(|error| OpenError::Draining(anyhow::Error::new(error)))?;
-            crate::runtime::flow_observation::milestone(
-                crate::runtime::flow_observation::Milestone::TargetRequestSent,
-            );
-            Ok(VlessMuxStream {
-                send: MuxSendStream::new(opened.send, Arc::clone(&opened.failure)),
+    ) -> Result<Self::Stream, OpenError> {
+        let request = stream_request(0, target, target_domain)
+            .map_err(|error| OpenError::Refused(anyhow::Error::new(error)))?;
+        let mut opened = open_h2_stream(self, permit).await?;
+        send_owned(&mut opened.send, &opened.failure, request)
+            .await
+            .map_err(|error| OpenError::Draining(anyhow::Error::new(error)))?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
+        Ok(VlessMuxStream {
+            send: MuxSendStream::new(opened.send, Arc::clone(&opened.failure)),
+            response: MuxResponse::new(opened.response, opened.failure),
+            _permit: opened.permit,
+        })
+    }
+
+    async fn open_packet(
+        self: Arc<Self>,
+        permit: SessionPermit<Self>,
+        target: std::net::SocketAddr,
+        target_domain: Option<&str>,
+    ) -> Result<Arc<Self::Packet>, OpenError> {
+        let setup = stream_request(FLAG_UDP | FLAG_ADDR, target, target_domain)
+            .map_err(|error| OpenError::Refused(anyhow::Error::new(error)))?;
+        let opened = open_h2_stream(self, permit).await?;
+        Ok(Arc::new(VlessMuxUdpTransport {
+            writer: tokio::sync::Mutex::new(MuxUdpWriter {
+                send: opened.send,
+                carrier: Arc::clone(&opened.failure),
+                setup: Some(setup),
+            }),
+            poison: crate::proxy::FramePoison::default(),
+            reader: tokio::sync::Mutex::new(MuxUdpReader {
                 response: MuxResponse::new(opened.response, opened.failure),
-                _permit: opened.permit,
-            })
-        }
-    }
-
-    fn open_packet(
-        self: Arc<Self>,
-        permit: SessionPermit<Self>,
-        target: std::net::SocketAddr,
-        target_domain: Option<&str>,
-    ) -> impl Future<Output = Result<Arc<Self::Packet>, OpenError>> + Send {
-        async move {
-            let setup = stream_request(FLAG_UDP | FLAG_ADDR, target, target_domain)
-                .map_err(|error| OpenError::Refused(anyhow::Error::new(error)))?;
-            let opened = open_h2_stream(self, permit).await?;
-            Ok(Arc::new(VlessMuxUdpTransport {
-                writer: tokio::sync::Mutex::new(MuxUdpWriter {
-                    send: opened.send,
-                    carrier: Arc::clone(&opened.failure),
-                    setup: Some(setup),
-                }),
-                poison: crate::proxy::FramePoison::default(),
-                reader: tokio::sync::Mutex::new(MuxUdpReader {
-                    response: MuxResponse::new(opened.response, opened.failure),
-                    decoder: AddrDecoder::new(AddrFraming::SOCKS5),
-                    deferred: None,
-                }),
-                backlog: AtomicBool::new(false),
-                target,
-                target_domain: target_domain.map(Box::from),
-                _permit: opened.permit,
-            }))
-        }
+                decoder: AddrDecoder::new(AddrFraming::SOCKS5),
+                deferred: None,
+            }),
+            backlog: AtomicBool::new(false),
+            target,
+            target_domain: target_domain.map(Box::from),
+            _permit: opened.permit,
+        }))
     }
 }
 

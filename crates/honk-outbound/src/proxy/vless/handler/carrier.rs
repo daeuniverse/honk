@@ -91,11 +91,7 @@ impl VLessHandler {
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TargetRequestSent,
         );
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     /// Vision needs this hop's own TLS socket. Tunnels refuse VLESS Encryption and TCP mux
@@ -120,11 +116,7 @@ impl VLessHandler {
         }
         let stream =
             Self::start_tunneled(node, carrier, CMD_TCP, target, target_domain, options).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     /// Sends a plain VLESS request with `command` over a tunneled `carrier`.
@@ -214,14 +206,7 @@ impl VLessHandler {
         let (stream, preparation) = self
             .prepare_retained_carrier(runtime, uuid, header, connect_timeout)
             .await?;
-        Ok((
-            ProxyStream {
-                stream,
-                target_addr: target,
-                target_domain: target_domain.map(str::to_string),
-            },
-            preparation,
-        ))
+        Ok((ProxyStream::new(stream, target, target_domain), preparation))
     }
 
     pub(super) async fn prepare_retained_mux_carrier(

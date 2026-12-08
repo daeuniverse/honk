@@ -25,6 +25,12 @@ async fn source(
             None,
             TIMEOUT,
             speculative,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap()
@@ -201,6 +207,12 @@ async fn speculative_preparation_publishes_nothing_until_commit() {
             None,
             TIMEOUT,
             speculative,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
     };
     let loser = prepare(true).await.unwrap();
@@ -231,6 +243,12 @@ async fn a_closed_runtime_rejects_a_late_speculative_commit() {
             None,
             TIMEOUT,
             true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap();

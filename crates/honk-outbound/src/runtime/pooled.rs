@@ -1,158 +1,47 @@
 use std::sync::Arc;
 
-use super::{
-    AnyTlsRuntime, CapturedDialAdmission, NodeRuntime, ProtocolRuntime, WarmRetention,
-    WireGuardRuntime,
-};
-use crate::proxy::transport::xhttp::XhttpRuntime;
+use super::{CapturedDialAdmission, NodeRuntime, ProtocolRuntime, WarmRetention};
 
-trait PooledLifecycle {
-    fn sync_warm_retention(&self, retention: u8, was_unretained: bool);
-    fn retire(&self);
-    fn shutdown(&self);
-    fn reap_unretained_idle(&self) -> usize;
-    fn live_session_count(&self) -> usize;
-    fn is_warm_or_stateless_for(&self, requirement: crate::proxy::WarmRequirement) -> bool;
-    fn bind_dial_admission(&self, admission: &CapturedDialAdmission);
-}
-
-impl PooledLifecycle for AnyTlsRuntime {
-    fn sync_warm_retention(&self, retention: u8, was_unretained: bool) {
-        if retention == 0 || was_unretained {
-            self.pool.set_warm_retained(retention != 0);
+macro_rules! protocol_pool {
+    ($slot:expr, $v:ident => $vless:expr, $($rest:tt)*) => {
+        match $slot {
+            #[cfg(feature = "rprx")]
+            ProtocolRuntime::Vless($v) => $vless,
+            $($rest)*
         }
-    }
-    fn retire(&self) {
-        self.pool.retire();
-        self.tls.close();
-    }
-    fn shutdown(&self) {
-        self.pool.shutdown();
-    }
-    fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
-        self.pool.set_dial_admission(admission.clone());
-    }
-    fn reap_unretained_idle(&self) -> usize {
-        0
-    }
-    fn live_session_count(&self) -> usize {
-        self.pool.live_session_count()
-    }
-    fn is_warm_or_stateless_for(&self, _: crate::proxy::WarmRequirement) -> bool {
-        self.pool.has_usable_session()
-    }
-}
-
-/// The tunnel is process-shared, so nothing here is pooled: lifecycle only maps warm retention to
-/// a hold on the tunnel and terminal shutdown to failing this runtime's own flows.
-impl PooledLifecycle for WireGuardRuntime {
-    fn sync_warm_retention(&self, retention: u8, _was_unretained: bool) {
-        self.set_retained(retention != 0);
-    }
-    fn retire(&self) {
-        self.set_retained(false);
-    }
-    fn shutdown(&self) {
-        WireGuardRuntime::shutdown(self);
-    }
-    fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
-    fn reap_unretained_idle(&self) -> usize {
-        0
-    }
-    fn live_session_count(&self) -> usize {
-        0
-    }
-    fn is_warm_or_stateless_for(&self, _: crate::proxy::WarmRequirement) -> bool {
-        self.is_warm()
-    }
-}
-
-#[cfg(any(feature = "rprx", test))]
-impl PooledLifecycle for super::VlessRuntime {
-    fn sync_warm_retention(&self, retention: u8, _: bool) {
-        self.sync_warm_retention(retention);
-    }
-    fn retire(&self) {
-        self.retire();
-    }
-    fn shutdown(&self) {
-        self.shutdown();
-    }
-    fn reap_unretained_idle(&self) -> usize {
-        self.reap_unretained_idle()
-    }
-    fn live_session_count(&self) -> usize {
-        self.live_session_count()
-    }
-    fn is_warm_or_stateless_for(&self, requirement: crate::proxy::WarmRequirement) -> bool {
-        self.is_warm_or_stateless_for(requirement)
-    }
-    fn bind_dial_admission(&self, _: &CapturedDialAdmission) {}
-}
-
-impl PooledLifecycle for XhttpRuntime {
-    fn sync_warm_retention(&self, retention: u8, _: bool) {
-        self.set_warm_retained(retention != 0);
-    }
-    fn retire(&self) {
-        self.retire();
-    }
-    fn shutdown(&self) {
-        self.shutdown();
-    }
-    fn reap_unretained_idle(&self) -> usize {
-        self.pools().map(|pool| pool.reap_unretained_idle()).sum()
-    }
-    fn live_session_count(&self) -> usize {
-        self.pools().map(|pool| pool.live_session_count()).sum()
-    }
-    fn is_warm_or_stateless_for(&self, _: crate::proxy::WarmRequirement) -> bool {
-        self.pools().all(|pool| pool.has_usable_session())
-    }
-    fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
-        self.set_dial_admission(admission.clone());
-    }
+    };
 }
 
 impl NodeRuntime {
-    fn protocol_pool(&self) -> Option<&dyn PooledLifecycle> {
-        match &self.runtime {
-            ProtocolRuntime::AnyTls(runtime) => Some(runtime),
-            #[cfg(any(feature = "rprx", test))]
-            ProtocolRuntime::Vless(runtime) => Some(runtime),
-            ProtocolRuntime::WireGuard(runtime) => Some(runtime),
-            ProtocolRuntime::None | ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => None,
-        }
-    }
-
-    fn transport_pool(&self) -> Option<&dyn PooledLifecycle> {
-        self.xhttp
-            .as_deref()
-            .map(|runtime| runtime as &dyn PooledLifecycle)
-    }
-
-    fn pooled_lifecycles(&self) -> impl DoubleEndedIterator<Item = &dyn PooledLifecycle> {
-        self.transport_pool()
-            .into_iter()
-            .chain(self.protocol_pool())
-    }
-
     fn sync_pooled_retention(&self, retention: u8, was_unretained: bool) {
-        for pool in self.pooled_lifecycles() {
-            pool.sync_warm_retention(retention, was_unretained);
+        if let Some(xhttp) = &self.xhttp {
+            xhttp.set_warm_retained(retention != 0);
         }
+        protocol_pool!(&self.runtime, v => v.sync_warm_retention(retention),
+            ProtocolRuntime::AnyTls(v) => { if retention == 0 || was_unretained { v.pool.set_warm_retained(retention != 0); } },
+            ProtocolRuntime::WireGuard(v) => v.set_retained(retention != 0),
+            ProtocolRuntime::None | ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => (),
+        );
     }
 
     pub(super) fn bind_dial_admission(&self, admission: &CapturedDialAdmission) {
-        for pool in self.pooled_lifecycles() {
-            pool.bind_dial_admission(admission);
+        if let Some(xhttp) = &self.xhttp {
+            xhttp.set_dial_admission(admission.clone());
+        }
+        if let ProtocolRuntime::AnyTls(v) = &self.runtime {
+            v.pool.set_dial_admission(admission.clone());
         }
     }
 
     pub(super) fn shutdown_pools(&self) {
-        for pool in self.pooled_lifecycles() {
-            pool.shutdown();
+        if let Some(xhttp) = &self.xhttp {
+            xhttp.shutdown();
         }
+        protocol_pool!(&self.runtime, v => v.shutdown(),
+            ProtocolRuntime::AnyTls(v) => v.pool.shutdown(),
+            ProtocolRuntime::WireGuard(v) => v.shutdown(),
+            ProtocolRuntime::None | ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => (),
+        );
     }
 
     #[cfg(feature = "socket-protect")]
@@ -163,21 +52,42 @@ impl NodeRuntime {
     }
 
     pub(super) fn retire_pools(&self) {
-        for pool in self.pooled_lifecycles() {
-            pool.retire();
+        if let Some(xhttp) = &self.xhttp {
+            xhttp.retire();
         }
+        protocol_pool!(&self.runtime, v => v.retire(),
+            ProtocolRuntime::AnyTls(v) => {v.pool.retire(); v.tls.close();},
+            ProtocolRuntime::WireGuard(v) => v.set_retained(false),
+            ProtocolRuntime::None | ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => (),
+        );
     }
 
     pub(super) fn pooled_session_count(&self) -> usize {
-        self.pooled_lifecycles()
-            .rev()
-            .map(PooledLifecycle::live_session_count)
-            .sum()
+        let protocol = protocol_pool!(&self.runtime, v => v.live_session_count(),
+            ProtocolRuntime::AnyTls(v) => v.pool.live_session_count(),
+            _ => 0,
+        );
+        protocol
+            + self
+                .xhttp
+                .iter()
+                .flat_map(|x| x.pools())
+                .map(|p| p.live_session_count())
+                .sum::<usize>()
     }
-    pub(super) fn pools_are_warm_for(&self, requirement: crate::proxy::WarmRequirement) -> bool {
-        self.pooled_lifecycles()
-            .all(|pool| pool.is_warm_or_stateless_for(requirement))
+
+    pub(super) fn pools_are_warm_for(&self, _requirement: crate::proxy::WarmRequirement) -> bool {
+        self.xhttp
+            .iter()
+            .flat_map(|x| x.pools())
+            .all(|p| p.has_usable_session())
+            && protocol_pool!(&self.runtime, v => v.is_warm_or_stateless_for(_requirement),
+                ProtocolRuntime::AnyTls(v) => v.pool.has_usable_session(),
+                ProtocolRuntime::WireGuard(v) => v.is_warm(),
+                ProtocolRuntime::None | ProtocolRuntime::Quic(_) | ProtocolRuntime::Chain(_) => true,
+            )
     }
+
     pub(crate) async fn retain_warm(self: &Arc<Self>, reason: WarmRetention) -> WarmAttempt {
         let mut retention = Arc::clone(&self.warm_retention).lock_owned().await;
         let bit = reason.bit();
@@ -337,15 +247,18 @@ impl Drop for WarmAttempt {
 
 impl super::OutboundRuntimeRegistry {
     pub(super) fn reap_session_pools(&self) -> usize {
-        self.nodes
+        let protocol = self
+            .nodes
             .values()
-            .filter_map(|runtime| runtime.protocol_pool())
-            .chain(
-                self.nodes
-                    .values()
-                    .filter_map(|runtime| runtime.transport_pool()),
-            )
-            .map(PooledLifecycle::reap_unretained_idle)
-            .sum()
+            .map(|n| protocol_pool!(&n.runtime, v => v.reap_unretained_idle(), _ => 0))
+            .sum::<usize>();
+        protocol
+            + self
+                .nodes
+                .values()
+                .filter_map(|n| n.xhttp.as_ref())
+                .flat_map(|x| x.pools())
+                .map(|p| p.reap_unretained_idle())
+                .sum::<usize>()
     }
 }

@@ -39,14 +39,6 @@ pub(crate) const ATYP_SOCKS5: AtypScheme = AtypScheme {
     ipv6: ATYP_IPV6,
 };
 
-/// V2Ray numbering used by VMess.
-#[cfg(feature = "rprx")]
-pub(crate) const ATYP_VMESS: AtypScheme = AtypScheme {
-    ipv4: 0x01,
-    domain: 0x02,
-    ipv6: 0x03,
-};
-
 /// sing socksaddr numbering used by TUIC.
 pub(crate) const ATYP_SING: AtypScheme = AtypScheme {
     ipv4: 0x01,
@@ -368,6 +360,7 @@ mod tests {
     #[test]
     #[cfg(feature = "rprx")]
     fn test_encode_vmess_atyp() {
+        use crate::proxy::vmess::ATYP_VMESS;
         // VMess uses the V2Ray ATYP numbering: domain = 0x02, IPv6 = 0x03.
         let domain = SocksAddr::Domain("example.com".to_string(), 443);
         let mut buf = Vec::new();

@@ -49,8 +49,8 @@ use super::datagram as wire;
 use super::packet::send_with_admission_check;
 use super::{
     AsyncReadWrite, BufferedDuplex, MultiTargetTransport, PacketOutbound, PacketTransport,
-    PreparedUdpTransport, ProbeableOutbound, ProxyStream, RuntimeOwnedIo, SharedSourceOutbound,
-    TcpOutbound, TunnelDialOptions,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
+    TunnelDialOptions,
 };
 use aead2022::{Ss2022Method, Ss2022UdpSession};
 
@@ -151,18 +151,6 @@ fn aead_err(_: boring::error::ErrorStack) -> aes_gcm::aead::Error {
 impl AeadCipher {
     pub(crate) fn new(method: &str, key: &[u8]) -> anyhow::Result<Self> {
         CipherKind::parse(method)?.keyed(key)
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn new_vless(use_aes: bool, key: &[u8]) -> anyhow::Result<Self> {
-        Self::new(
-            if use_aes {
-                "aes-256-gcm"
-            } else {
-                "chacha20-poly1305"
-            },
-            key,
-        )
     }
 
     /// XChaCha20-Poly1305 with a 24-byte nonce, used by the Shadowsocks 2022
@@ -327,19 +315,12 @@ impl fmt::Debug for AeadCipher {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShadowsocksHandler;
 
-type OwnerSlot = Option<Box<dyn Send + Unpin>>;
-type BufferedSs<T> = RuntimeOwnedIo<stream::SsStream<T>, OwnerSlot>;
-
-pub(super) fn buffered_parts(
-    io: &mut dyn AsyncReadWrite,
-) -> Option<(&mut dyn BufferedDuplex, &mut OwnerSlot)> {
+pub(super) fn buffered_duplex(io: &mut dyn AsyncReadWrite) -> Option<&mut dyn BufferedDuplex> {
     let any = io.as_any_mut()?;
-    if any.is::<BufferedSs<TcpStream>>() {
-        let io = any.downcast_mut::<BufferedSs<TcpStream>>()?;
-        Some((&mut io.inner, &mut io._owner))
+    if any.is::<stream::SsStream<TcpStream>>() {
+        Some(any.downcast_mut::<stream::SsStream<TcpStream>>()?)
     } else {
-        let io = any.downcast_mut::<BufferedSs<Box<dyn AsyncReadWrite>>>()?;
-        Some((&mut io.inner, &mut io._owner))
+        Some(any.downcast_mut::<stream::SsStream<Box<dyn AsyncReadWrite>>>()?)
     }
 }
 
@@ -408,11 +389,7 @@ impl ShadowsocksHandler {
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TargetRequestSent,
         );
-        Ok(ProxyStream {
-            stream: Box::new(RuntimeOwnedIo::new(stream, OwnerSlot::None)),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -492,6 +469,7 @@ impl SharedSourceOutbound for ShadowsocksHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         // Nothing outside the transport owns its socket, so a losing

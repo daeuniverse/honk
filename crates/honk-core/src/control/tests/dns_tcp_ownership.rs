@@ -44,11 +44,11 @@ impl honk_outbound::proxy::TcpOutbound for NodeDial {
         _connect_timeout: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
         let proxy_target = SocketAddr::new(node.address.parse()?, node.port);
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(TcpStream::connect(proxy_target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(TcpStream::connect(proxy_target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 

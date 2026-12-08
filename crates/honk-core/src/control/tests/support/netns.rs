@@ -29,11 +29,7 @@ impl TcpOutbound for KernelTcpDial {
             connect_timeout,
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 

@@ -13,11 +13,11 @@ impl honk_outbound::proxy::TcpOutbound for PrivateChildProbe {
         target_domain: Option<&str>,
         _timeout: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 
     async fn dial_runtime(

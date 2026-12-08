@@ -45,11 +45,11 @@ async fn close_source_view_drains_admitted_io_without_aborting_sibling() {
         let attach = async |target| {
             pool.prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 None,
                 target,
                 None,

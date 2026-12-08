@@ -198,6 +198,20 @@ pub trait PacketOutbound: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SharedSourceKey {
+    Shared,
+    Vless(honk_config::node::VlessUdpPath),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SharedSourceContext {
+    pub domain_id: u64,
+    pub client: SocketAddr,
+    pub reply_destination: Option<SocketAddr>,
+    pub packet_source: Option<[u8; 16]>,
+}
+
 /// One association carrying every destination of a client source (the core
 /// `Shared` source transport). Registered only by protocols whose
 /// [`PacketOutbound`] slot also exists; `speculative` preparations must not
@@ -211,6 +225,7 @@ pub trait SharedSourceOutbound: Send + Sync {
         target_domain: Option<&str>,
         connect_timeout: Duration,
         speculative: bool,
+        context: SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>>;
 
     /// Shared-source counterpart of [`PacketOutbound::dial_udp_over`].

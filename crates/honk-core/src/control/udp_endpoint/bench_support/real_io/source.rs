@@ -5,8 +5,7 @@
 //! drive the same production handler, so a pair differs only in the core path.
 
 use super::IoHarness;
-use crate::control::udp_endpoint::source::PreparedSourceTransport;
-use crate::control::udp_endpoint::{SourcePath, SourcePreparation, SourceScope, UdpEndpoint};
+use crate::control::udp_endpoint::{SharedSourceKey, SourcePreparation, SourceScope, UdpEndpoint};
 use honk_config::node::{
     Node, OutboundConfig, ShadowsocksConfig, Socks5Config, TlsOptions, TrojanConfig,
 };
@@ -59,14 +58,6 @@ impl Backend {
                 udp_encoding: honk_config::node::VlessUdpEncoding::Xudp,
                 ..Default::default()
             }),
-        }
-    }
-
-    fn path(self) -> SourcePath {
-        match self {
-            #[cfg(feature = "rprx")]
-            Self::VlessXudp => SourcePath::Vless(honk_config::node::VlessUdpPath::Xudp),
-            _ => SourcePath::Shared,
         }
     }
 }
@@ -166,7 +157,10 @@ impl IoHarness {
                 Arc::clone(&source.generation),
                 Arc::clone(&source.runtime),
                 self.client_addr,
-                backend.path(),
+                source
+                    .registry
+                    .shared_source_key(&source.runtime, target.port())
+                    .expect("bench backend must share its source"),
                 None,
                 target,
                 None,
@@ -198,7 +192,7 @@ impl IoHarness {
             honk_datapath::ScopeId::HOST,
             &source.runtime,
             self.client_addr,
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             None,
             None,
         );
@@ -210,7 +204,7 @@ impl IoHarness {
                     Arc::clone(&source.generation),
                     Arc::clone(&source.runtime),
                     self.client_addr,
-                    SourcePath::Shared,
+                    SharedSourceKey::Shared,
                     None,
                     target,
                     None,
@@ -227,7 +221,7 @@ impl IoHarness {
             SourcePreparation::Fresh {
                 scope,
                 packet_source: None,
-                prepared: PreparedSourceTransport::Shared(PreparedUdpTransport::ready(transport)),
+                prepared: PreparedUdpTransport::ready(transport),
                 source_permit: self
                     .pool
                     .source_slots

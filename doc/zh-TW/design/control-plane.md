@@ -116,8 +116,7 @@ UDP 入口在任何可能等待的驗證之前先擷取 initializer epoch。原�
 
 普通 transport 用 `PacketTransport`。原生 handler 包裝真實 socket，tunnel 則直接
 實作 packet framing。來源共享協定提交型別化的 source attachment，讓多個 endpoint
-view 共用一個 transport receiver；具體包括 VLESS XUDP/Mux.Cool、Hysteria2、TUIC，
-以及所有 `MultiTargetTransport`。控制面不建立 loopback bridge。
+view 共用一個 transport receiver；VLESS XUDP/Mux.Cool、Hysteria2 和 TUIC 也使用同一個 `MultiTargetTransport` 介面。控制面不建立 loopback bridge。
 
 Endpoint 建立是交易性的：
 

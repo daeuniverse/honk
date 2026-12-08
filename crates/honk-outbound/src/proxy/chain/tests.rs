@@ -270,14 +270,7 @@ async fn dial_chain_udp(
     chain: &Node,
 ) -> anyhow::Result<Arc<dyn PacketTransport>> {
     let registry = ProxyRegistry::default_resolver().unwrap();
-    let packet = Arc::clone(
-        registry
-            .find(NodeProtocol::Chain)
-            .unwrap()
-            .packet
-            .as_ref()
-            .unwrap(),
-    );
+    let packet = registry.find(NodeProtocol::Chain).unwrap();
     packet
         .dial_udp_transport_runtime(
             generation.get(&chain.id).unwrap(),
@@ -585,7 +578,7 @@ async fn a_chain_whose_exit_cannot_carry_udp_refuses_udp() {
         crate::proxy::packet_rejection(&error),
         Some(PacketRejection::Policy)
     );
-    let packet = registry.find(NodeProtocol::Chain).unwrap().packet.clone();
+    let packet = registry.find(NodeProtocol::Chain);
     let error = packet
         .unwrap()
         .dial_udp_transport_runtime(
@@ -858,11 +851,7 @@ impl FakeHop {
             milestone(Milestone::TargetRequestSent);
             milestone(Milestone::TargetConfirmed);
         }
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: None,
-        })
+        Ok(ProxyStream::new(stream, target, None))
     }
 }
 
@@ -1817,7 +1806,7 @@ async fn disallowed_later_hops_refuse_without_writing_to_the_carrier() {
         let entry = entry.expect("missing protocol handler");
         let runtime = NodeRuntime::try_ephemeral(&node).unwrap();
         let (carrier, mut server) = tokio::io::duplex(1024);
-        let dial = entry.tcp.dial_over(
+        let dial = entry.dial_over(
             runtime,
             Box::new(carrier),
             target(),
@@ -1899,7 +1888,7 @@ async fn tunneled_udp_support_matches_the_config_table() {
             OutboundConfig::Vless(vless) if vless.flow.is_none() => vless.tls.enabled = false,
             _ => {}
         });
-        let supported = match &entry.packet {
+        let supported = match entry.has_packet().then_some(entry) {
             None => false,
             Some(packet) => {
                 let runtime = NodeRuntime::try_ephemeral(&node).unwrap();

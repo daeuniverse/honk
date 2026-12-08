@@ -644,11 +644,7 @@ impl TcpOutbound for Socks5Handler {
             config.password.as_deref(),
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn dial_over(
@@ -668,11 +664,7 @@ impl TcpOutbound for Socks5Handler {
             config.password.as_deref(),
         )
         .await?;
-        Ok(ProxyStream {
-            stream: carrier,
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(carrier, target, target_domain))
     }
 }
 
@@ -685,6 +677,7 @@ impl SharedSourceOutbound for Socks5Handler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         // Publishes no node state, so a losing preparation just drops the

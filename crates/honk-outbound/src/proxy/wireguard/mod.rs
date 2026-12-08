@@ -148,11 +148,7 @@ impl WireGuardHandler {
             let (tunnel, scope) = ready_tunnel(&source, deadline).await?;
             match tunnel.dial_tcp(scope, target, deadline).await {
                 Ok(flow) => {
-                    return Ok(ProxyStream {
-                        stream: Box::new(flow?),
-                        target_addr: target,
-                        target_domain: target_domain.map(str::to_string),
-                    });
+                    return Ok(ProxyStream::new(Box::new(flow?), target, target_domain));
                 }
                 Err(Gone::Idle) => continue,
                 Err(gone) => return Err(gone.into_error()),
@@ -312,6 +308,7 @@ impl SharedSourceOutbound for WireGuardHandler {
         _target_domain: Option<&str>,
         connect_timeout: Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         self.prepare(
             runtime,

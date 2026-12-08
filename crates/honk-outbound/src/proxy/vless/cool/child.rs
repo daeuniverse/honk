@@ -406,9 +406,12 @@ impl VlessXudpTransport {
     }
 
     /// Whether a serialized source sender may retry after an interrupted send.
-    pub async fn source_send_usable(&self) -> bool {
-        let state = self.write.lock().await;
+    fn usable(&self, state: &UdpWriteState) -> bool {
         !state.poisoned && self.failure.lock().is_none() && !self.ended.load(Ordering::Acquire)
+    }
+
+    pub async fn source_send_usable(&self) -> bool {
+        self.usable(&*self.write.lock().await)
     }
 
     /// Send to a view's actual target. The first queue-admitted datagram binds
@@ -511,6 +514,48 @@ impl Drop for VlessXudpTransport {
         {
             let _ = self.session.schedule_end(self.id);
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::proxy::MultiTargetTransport for VlessXudpTransport {
+    async fn send_to(
+        &self,
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        _confirmed: bool,
+        admitted: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<()> {
+        self.send_to(target, domain, data, admitted).await
+    }
+    fn rejects_empty_first_datagram(&self) -> bool {
+        true
+    }
+    fn is_interruption(&self, error: &std::io::Error) -> bool {
+        super::is_vless_source_post_admission_cancel(error)
+    }
+    fn reuse_attachment(&self) -> Option<Option<std::net::SocketAddr>> {
+        None
+    }
+    fn send_usable(&self) -> crate::proxy::SourceSendReadiness<'_> {
+        match self.write.try_lock() {
+            Ok(state) => {
+                futures_util::future::Either::Left(std::future::ready(self.usable(&state)))
+            }
+            Err(_) => futures_util::future::Either::Right(Box::pin(self.source_send_usable())),
+        }
+    }
+    async fn send_to_checked(
+        &self,
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&std::sync::atomic::AtomicBool>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> std::io::Result<()> {
+        self.send_to_checked(target, domain, data, admitted, current)
+            .await
     }
 }
 

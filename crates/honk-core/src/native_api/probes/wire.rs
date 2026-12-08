@@ -1,5 +1,6 @@
 use super::*;
 use futures::StreamExt;
+use honk_outbound::proxy::{PacketOutbound as _, TcpOutbound as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) async fn execute(
@@ -249,7 +250,7 @@ async fn attempt_wire(
                 cancel.clone(),
                 honk_outbound::urltest::measure_pinned_http_probe(
                     &runtime,
-                    entry.tcp.as_ref(),
+                    entry,
                     plan.http.as_ref().expect("HTTP plan"),
                     addr,
                     plan.spec.warmth == Warmth::Cold,
@@ -264,13 +265,12 @@ async fn attempt_wire(
                 match candidate.transport {
                     Transport::Tcp => {
                         let mut proxy = entry
-                            .tcp
                             .dial_runtime(Arc::clone(&runtime), addr, None, connect_timeout)
                             .await?;
-                        tcp_dns(&mut proxy.stream).await
+                        tcp_dns(proxy.io_mut()).await
                     }
                     Transport::Udp => {
-                        let packet = entry.packet.as_ref().ok_or(
+                        let packet = entry.has_packet().then_some(entry).ok_or(
                             honk_outbound::proxy::MissingProtocolHandler(candidate.node.protocol()),
                         )?;
                         let transport = packet
@@ -302,7 +302,7 @@ async fn attempt_wire(
     outcome
 }
 
-async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized>(
     stream: &mut S,
 ) -> anyhow::Result<ProbeMeasurement> {
     let query = crate::dns::forwarder::dns_probe_query();

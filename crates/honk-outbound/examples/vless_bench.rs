@@ -51,14 +51,14 @@ async fn bench_down(
         .dial_runtime(generation, node_id, target, None, Duration::from_secs(10))
         .await?;
     let open_ms = open.elapsed().as_secs_f64() * 1000.0;
-    s.stream
+    s.io_mut()
         .write_all(b"GET /big.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         .await?;
     // Response headers: small; read until CRLFCRLF.
     let mut hdr = Vec::with_capacity(256);
     let mut b = [0u8; 1];
     loop {
-        s.stream.read_exact(&mut b).await?;
+        s.io_mut().read_exact(&mut b).await?;
         hdr.push(b[0]);
         if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {
             break;
@@ -70,7 +70,7 @@ async fn bench_down(
     let mut total = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        match tokio::time::timeout(Duration::from_secs(30), s.stream.read(&mut buf)).await {
+        match tokio::time::timeout(Duration::from_secs(30), s.io_mut().read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => total += n as u64,
             Ok(Err(e)) => anyhow::bail!("read error: {e}"),
@@ -99,7 +99,7 @@ async fn bench_up(
         .dial_runtime(generation, node_id, target, None, Duration::from_secs(10))
         .await?;
     let open_ms = open.elapsed().as_secs_f64() * 1000.0;
-    s.stream
+    s.io_mut()
         .write_all(
             format!(
                 "POST /sink HTTP/1.1\r\nHost: bench\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n"
@@ -113,17 +113,17 @@ async fn bench_up(
     let chunk = vec![0xABu8; 1024 * 1024];
     while sent < bytes {
         let n = (bytes - sent).min(chunk.len() as u64) as usize;
-        tokio::time::timeout(Duration::from_secs(60), s.stream.write_all(&chunk[..n]))
+        tokio::time::timeout(Duration::from_secs(60), s.io_mut().write_all(&chunk[..n]))
             .await
             .map_err(|_| anyhow::anyhow!("write timeout"))??;
         sent += n as u64;
     }
-    s.stream.shutdown().await.ok();
+    s.io_mut().shutdown().await.ok();
     // Drain the 200 response so the server-side cost is included.
     let mut buf = vec![0u8; 8192];
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match s.stream.read(&mut buf).await {
+            match s.io_mut().read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }

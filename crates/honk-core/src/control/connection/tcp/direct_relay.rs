@@ -8,7 +8,6 @@ use honk_outbound::ProxyStream;
 use parking_lot::Mutex;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
@@ -80,7 +79,7 @@ impl<'a> DirectRelay<'a> {
         prefix: &SniffPrefix,
         _create: &impl FnOnce(PacketFlow, ProxyStream, RelayProgress, SniffPrefix) -> F,
     ) -> Option<(Option<MemoryReservation>, DirectRelayLease)> {
-        if !proxy.stream.as_ref().as_any().is::<TcpStream>() {
+        if !proxy.is_unowned_tcp() {
             return None;
         }
         // Tokio can box the future separately from the task that stores its output.

@@ -59,7 +59,7 @@ async fn probe(node: &Node, target: std::net::SocketAddr, target_host: &str) -> 
         .await?;
     println!("[+] dial {} OK (request header sent)", node.name);
 
-    ps.stream
+    ps.io_mut()
         .write_all(
             format!(
                 "GET /generate_204 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -72,11 +72,11 @@ async fn probe(node: &Node, target: std::net::SocketAddr, target_host: &str) -> 
             .as_bytes(),
         )
         .await?;
-    ps.stream.flush().await?;
+    ps.io_mut().flush().await?;
     println!("[+] payload written, reading response");
 
     let mut resp = Vec::new();
-    ps.stream
+    ps.io_mut()
         .take(8192)
         .read_to_end(&mut resp)
         .await

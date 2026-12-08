@@ -157,11 +157,11 @@ impl TcpOutbound for QuicEntry {
         _: Option<&str>,
         _: Duration,
     ) -> anyhow::Result<ProxyStream> {
-        Ok(ProxyStream {
-            stream: self.0.lock().take().expect("one entry stream per attempt"),
+        Ok(ProxyStream::new(
+            self.0.lock().take().expect("one entry stream per attempt"),
             target_addr,
-            target_domain: None,
-        })
+            None,
+        ))
     }
 }
 

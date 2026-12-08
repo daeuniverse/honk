@@ -3,6 +3,7 @@ use honk_config::types::NodeProtocol;
 mod chain_runtime;
 mod dial_admission;
 mod route_runtime;
+#[cfg(feature = "rprx")]
 mod vless_runtime;
 mod xhttp_runtime;
 
@@ -225,6 +226,7 @@ async fn retirement_releases_cached_non_flow_state() {
 async fn warm_retention_releases_only_after_last_owner() {
     for node in [
         node("anytls-retained", NodeProtocol::AnyTLS),
+        #[cfg(feature = "rprx")]
         vless_node(
             "vless-retained",
             honk_config::node::VlessMultiplex::H2 { padding: false },
@@ -237,6 +239,7 @@ async fn warm_retention_releases_only_after_last_owner() {
         runtime.retain_warm(WarmRetention::Udp).await.commit();
         let retained = || match &runtime.runtime {
             ProtocolRuntime::AnyTls(anytls) => anytls.pool.is_warm_retained(),
+            #[cfg(feature = "rprx")]
             ProtocolRuntime::Vless(vless) => {
                 vless.pool_is_warm_retained(honk_config::node::VlessUdpPath::H2)
             }
@@ -590,6 +593,7 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
     .unwrap();
     let old = first.get(&node.id).unwrap();
     let held_dial = first.acquire_dial_permit().await;
+    #[cfg(feature = "rprx")]
     let held_carrier = old.acquire_vless_carrier().unwrap();
     first.shutdown().await;
     let (resumed, reused) = OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
@@ -608,14 +612,19 @@ async fn native_terminal_rebuild_is_fresh_and_keeps_process_admission() {
         &first.dial_ceiling_semaphore,
         &resumed.dial_ceiling_semaphore
     ));
+    #[cfg(feature = "rprx")]
     assert!(Arc::ptr_eq(
         &first.vless_carrier_semaphore,
         &resumed.vless_carrier_semaphore
     ));
     assert!(resumed.acquire_dial_permit().now_or_never().is_none());
+    #[cfg(feature = "rprx")]
     assert!(fresh.acquire_vless_carrier().is_err());
-    drop((held_dial, held_carrier));
+    drop(held_dial);
+    #[cfg(feature = "rprx")]
+    drop(held_carrier);
     assert!(resumed.acquire_dial_permit().now_or_never().is_some());
+    #[cfg(feature = "rprx")]
     assert!(fresh.acquire_vless_carrier().is_ok());
     let ProtocolRuntime::AnyTls(anytls) = &fresh.runtime else {
         panic!("AnyTLS expected")

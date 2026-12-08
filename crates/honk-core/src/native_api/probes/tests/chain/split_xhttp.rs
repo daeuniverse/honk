@@ -351,9 +351,7 @@ async fn split_probe(warmth: &str, cancelled: bool, test: &str) {
     let warmable = state
         .proxy_registry
         .find(live.node.protocol())
-        .unwrap()
-        .warmable
-        .as_ref()
+        .filter(|entry| entry.has_warmable())
         .unwrap();
     let warm_result = tokio::time::timeout(
         TIMEOUT,

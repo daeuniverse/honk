@@ -31,7 +31,7 @@ struct Fixture {
     stats: Arc<StatsManager>,
     alive: Arc<AliveDialerSet>,
     score: GroupManager,
-    path: SourcePath,
+    path: SharedSourceKey,
     family: IpVersion,
 }
 
@@ -45,15 +45,10 @@ impl Fixture {
             .parse()
             .unwrap();
         let peer = QuicUdpPeer::start(mode, bind).await.unwrap();
-        Self::with_peer(mode, bind, peer, scopes).await
+        Self::with_peer(bind, peer, scopes).await
     }
 
-    async fn with_peer(
-        mode: QuicUdpMode,
-        bind: SocketAddr,
-        peer: QuicUdpPeer,
-        scopes: &[ScopeId],
-    ) -> Self {
+    async fn with_peer(bind: SocketAddr, peer: QuicUdpPeer, scopes: &[ScopeId]) -> Self {
         let ipv6 = bind.is_ipv6();
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&peer.node)).unwrap());
@@ -81,11 +76,7 @@ impl Fixture {
             stats: Arc::new(StatsManager::new()),
             alive: Arc::new(AliveDialerSet::new()),
             score,
-            path: if mode == QuicUdpMode::Hysteria2 {
-                SourcePath::Hysteria2
-            } else {
-                SourcePath::Tuic
-            },
+            path: SharedSourceKey::Shared,
             family: if ipv6 { IpVersion::V6 } else { IpVersion::V4 },
         }
     }
@@ -108,7 +99,7 @@ impl Fixture {
         self.pool
             .prepare_source(
                 scope,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&self.generation),
                 Arc::clone(&self.runtime),
                 client,
@@ -407,7 +398,7 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
         let peer = QuicUdpPeer::start_with_stream_hold(mode, bind, Some(Arc::clone(&hold)))
             .await
             .unwrap();
-        let mut f = Fixture::with_peer(mode, bind, peer, &[ScopeId::HOST]).await;
+        let mut f = Fixture::with_peer(bind, peer, &[ScopeId::HOST]).await;
         hold.release.notify_one();
         let sibling = f.flow(0, b"sibling").await;
         hold.entered.notified().await;

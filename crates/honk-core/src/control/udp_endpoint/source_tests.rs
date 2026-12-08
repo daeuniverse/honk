@@ -284,11 +284,11 @@ async fn attach_source(
 ) -> SourceAttachment {
     pool.prepare_source(
         honk_datapath::ScopeId::HOST,
-        &honk_outbound::proxy::ProxyRegistry::new(),
+        &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
         Arc::clone(generation),
         Arc::clone(runtime),
         client,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         target,
         None,
@@ -467,7 +467,7 @@ fn scope_normalizes_client_and_partitions_owners() {
         honk_datapath::ScopeId::HOST,
         &first_runtime,
         client,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -477,7 +477,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &first_runtime,
             mapped_client,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             None,
         )
@@ -488,7 +488,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &second_runtime,
             client,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             None,
         )
@@ -499,7 +499,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &first_runtime,
             client,
-            SourcePath::Vless(VlessUdpPath::CoolShared),
+            SharedSourceKey::Vless(VlessUdpPath::CoolShared),
             None,
             None,
         )
@@ -510,7 +510,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &first_runtime,
             client,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             Some(rewritten),
             None,
         )
@@ -520,7 +520,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &first_runtime,
             client,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             Some(rewritten),
             None,
         ),
@@ -528,7 +528,7 @@ fn scope_normalizes_client_and_partitions_owners() {
             honk_datapath::ScopeId::HOST,
             &first_runtime,
             client,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             Some(mapped_rewritten),
             None,
         )
@@ -582,14 +582,14 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
 
     let lease_a = reserve_source(&pool, &stats, client_addr, target_a, node.id);
     let lease_b = reserve_source(&pool, &stats, client_addr, target_b, node.id);
-    let registry = honk_outbound::proxy::ProxyRegistry::new();
+    let registry = honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap();
     let prepare_a = pool.prepare_source(
         honk_datapath::ScopeId::HOST,
         &registry,
         Arc::clone(&generation),
         Arc::clone(&runtime),
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         target_a,
         None,
@@ -606,7 +606,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         Arc::clone(&generation),
         Arc::clone(&runtime),
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         target_b,
         None,
@@ -630,7 +630,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -704,11 +704,11 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let prepared_two = pool
         .prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_two_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_c,
             None,
@@ -728,7 +728,7 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_two_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -790,11 +790,11 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let cancelled = pool
         .prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_c,
             None,
@@ -914,11 +914,11 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let prepared_d = pool
         .prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_d,
             None,
@@ -984,11 +984,11 @@ async fn source_scope_shares_wire_demuxes_and_replaces_exact_owner() {
     let prepared_c = pool
         .prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_c,
             None,
@@ -1089,7 +1089,7 @@ async fn host_source_context_reaches_vless_new_global_id() {
         let pool = Arc::new(UdpEndpointPool::with_capacity_limit(8));
         let stats = Arc::new(StatsManager::new());
         let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-        let registry = honk_outbound::proxy::ProxyRegistry::new();
+        let registry = honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap();
         let reply = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let client = reply.local_addr().unwrap();
         let target: SocketAddr = "198.51.100.1:9000".parse().unwrap();
@@ -1102,7 +1102,7 @@ async fn host_source_context_reaches_vless_new_global_id() {
             let context = source.as_ref().map(SourceWork::context);
             let attachment = pool.prepare_source(
                 scope.scope(), &registry, Arc::clone(&generation), Arc::clone(&runtime), client,
-                SourcePath::Vless(VlessUdpPath::Xudp), None, target, None, Duration::from_secs(2),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp), None, target, None, Duration::from_secs(2),
                 Arc::clone(&alive), Arc::clone(&stats), honk_outbound::alive::IpVersion::V4, false, source,
             ).await.unwrap().commit(&pool).await.unwrap();
             let owner = attachment.owner();

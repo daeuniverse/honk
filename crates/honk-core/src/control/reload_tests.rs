@@ -4718,11 +4718,7 @@ async fn ready_pool_reload_fixture() -> (
         .deposit_ready(
             honk_outbound::util::current_network_epoch(),
             &key,
-            crate::proxy::ProxyStream {
-                stream: Box::new(client),
-                target_addr: target,
-                target_domain: None,
-            },
+            crate::proxy::ProxyStream::new(Box::new(client), target, None),
         )
         .await;
     cp.connection_pool.check_invariants();

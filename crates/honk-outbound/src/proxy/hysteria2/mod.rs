@@ -707,11 +707,7 @@ impl Hysteria2Handler {
         )
         .await?;
         let stream = Hy2TcpStream::new(stream, &addr);
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -751,15 +747,19 @@ impl Hysteria2Handler {
                 .flatten(),
         }))
     }
+}
 
-    pub async fn prepare_udp_source(
+#[async_trait]
+impl crate::proxy::SharedSourceOutbound for Hysteria2Handler {
+    async fn prepare_shared_source(
         &self,
         runtime: Arc<crate::runtime::NodeRuntime>,
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
         speculative: bool,
-    ) -> anyhow::Result<super::PreparedUdpTransport<Hy2UdpTransport>> {
+        _context: crate::proxy::SharedSourceContext,
+    ) -> anyhow::Result<super::PreparedUdpTransport<dyn crate::proxy::MultiTargetTransport>> {
         if !speculative {
             let client = self.client_for_runtime(&runtime).await?;
             let transport = self
@@ -771,8 +771,10 @@ impl Hysteria2Handler {
         let client = self
             .build_client(runtime.node.as_ref(), Some(profiles))
             .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| {
-            self.udp_transport_via_client(client, target, target_domain, connect_timeout, false)
+        super::prepare_detached_quic_transport(runtime, client, |client| async move {
+            Ok(self
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
+                .await? as Arc<dyn crate::proxy::MultiTargetTransport>)
         })
         .await
     }

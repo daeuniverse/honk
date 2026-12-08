@@ -485,6 +485,7 @@ impl SharedSourceOutbound for AnyTlsHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let open = async {
             if speculative {

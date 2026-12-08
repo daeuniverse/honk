@@ -587,14 +587,8 @@ pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
     if let Some(buffered) = proxy.buffered_duplex_mut() {
         relay_buffered(client, buffered, client_addr, target_addr, &progress).await
     } else {
-        splice::relay_auto(
-            client,
-            proxy.stream,
-            client_addr,
-            target_addr,
-            Some(progress),
-        )
-        .await
+        let (stream, _owner) = proxy.into_parts();
+        splice::relay_auto(client, stream, client_addr, target_addr, Some(progress)).await
     }
 }
 
@@ -1417,7 +1411,7 @@ mod tests {
                 // Consume startup SETTINGS before queuing the request: its ACK
                 // must not accidentally flush application bytes for the relay.
                 let mut ready = [0; 5];
-                proxy.stream.read_exact(&mut ready).await.unwrap();
+                proxy.io_mut().read_exact(&mut ready).await.unwrap();
                 assert_eq!(&ready, b"ready");
 
                 let (mut client, mut relay_client) = tokio::io::duplex(64);
@@ -1425,7 +1419,7 @@ mod tests {
                 if sniffed {
                     let mut prefix = [0; 4];
                     relay_client.read_exact(&mut prefix).await.unwrap();
-                    proxy.stream.write_all(&prefix).await.unwrap();
+                    proxy.io_mut().write_all(&prefix).await.unwrap();
                 }
                 let upload = Arc::new(AtomicU64::new(0));
                 let download = Arc::new(AtomicU64::new(0));
@@ -1434,7 +1428,7 @@ mod tests {
                 let (stats, ()) = tokio::join!(
                     splice::relay_auto(
                         relay_client,
-                        proxy.stream,
+                        proxy.into_boxed_io(),
                         address,
                         target,
                         Some(RelayProgress {

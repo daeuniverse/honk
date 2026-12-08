@@ -276,11 +276,7 @@ impl JuicityHandler {
             "Juicity",
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -433,6 +429,7 @@ impl SharedSourceOutbound for JuicityHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         self.prepare_udp_source(runtime, target, target_domain, connect_timeout, speculative)
             .await

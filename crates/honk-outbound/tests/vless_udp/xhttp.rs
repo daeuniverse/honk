@@ -54,7 +54,7 @@ async fn runtime_roundtrips(node: Node, tcp: SocketAddr, udp: SocketAddr) {
                 )
                 .await
                 .unwrap();
-            let (mut reader, mut writer) = tokio::io::split(stream.stream);
+            let (mut reader, mut writer) = tokio::io::split(stream.into_boxed_io());
             let sent = payload(2 * 1024 * 1024, 0x39);
             let mut received = vec![0; sent.len()];
             let upload = async {

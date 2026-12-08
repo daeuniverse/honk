@@ -41,7 +41,6 @@ use crate::proxy::RuntimeOwnedIo;
 #[cfg(test)]
 use packet::{VlessConnectedTransport, VlessUotTransport};
 
-use super::cool::VlessXudpTransport;
 #[cfg(test)]
 use super::{cool, mux};
 #[cfg(test)]
@@ -305,7 +304,7 @@ impl VLessHandler {
                     .prepare_retained_base(&runtime, target, Some(domain), connect_timeout)
                     .await?;
                 Ok((
-                    super::mux::connect(stream.stream, *padding).await?,
+                    super::mux::connect(stream.into_boxed_io(), *padding).await?,
                     preparation,
                 ))
             }))
@@ -330,11 +329,7 @@ impl VLessHandler {
                 },
             )
             .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn open_h2_udp(
@@ -406,11 +401,7 @@ impl VLessHandler {
                 },
             )
             .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn open_cool_udp(
@@ -446,7 +437,7 @@ impl VLessHandler {
         retired_error: &'static str,
     ) -> anyhow::Result<()>
     where
-        S: MuxSession,
+        S: super::ReadyMux,
         Dial: FnOnce() -> DialFuture + Send,
         DialFuture: Future<Output = anyhow::Result<Arc<S>>> + Send,
     {

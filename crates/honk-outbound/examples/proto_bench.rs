@@ -8,6 +8,7 @@
 //!   target-addr: host:port of the bench HTTP server (GET /big.bin,
 //!                POST /sink), e.g. 10.10.10.70:18080
 
+use honk_outbound::proxy::TcpOutbound as _;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -41,21 +42,21 @@ struct Sample {
 
 /// Download `Content-Length` bytes through the tunnel; returns MB/s and CPU%.
 async fn bench_down(
-    tcp: &std::sync::Arc<dyn honk_outbound::proxy::TcpOutbound>,
+    tcp: &honk_outbound::RegisteredProtocol,
     node: &Node,
     target: SocketAddr,
 ) -> anyhow::Result<Sample> {
     let mut s = tcp
         .dial(node, target, None, Duration::from_secs(10))
         .await?;
-    s.stream
+    s.io_mut()
         .write_all(b"GET /big.bin HTTP/1.1\r\nHost: bench\r\nConnection: close\r\n\r\n")
         .await?;
     // Response headers: small; read until CRLFCRLF.
     let mut hdr = Vec::with_capacity(256);
     let mut b = [0u8; 1];
     loop {
-        s.stream.read_exact(&mut b).await?;
+        s.io_mut().read_exact(&mut b).await?;
         hdr.push(b[0]);
         if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {
             break;
@@ -72,7 +73,7 @@ async fn bench_down(
     let mut total = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        match tokio::time::timeout(Duration::from_secs(30), s.stream.read(&mut buf)).await {
+        match tokio::time::timeout(Duration::from_secs(30), s.io_mut().read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 if let Some(h) = hasher.as_mut() {
@@ -100,7 +101,7 @@ async fn bench_down(
 
 /// Upload `bytes` through the tunnel to POST /sink; returns MB/s and CPU%.
 async fn bench_up(
-    tcp: &std::sync::Arc<dyn honk_outbound::proxy::TcpOutbound>,
+    tcp: &honk_outbound::RegisteredProtocol,
     node: &Node,
     target: SocketAddr,
     bytes: u64,
@@ -108,7 +109,7 @@ async fn bench_up(
     let mut s = tcp
         .dial(node, target, None, Duration::from_secs(10))
         .await?;
-    s.stream
+    s.io_mut()
         .write_all(
             format!(
                 "POST /sink HTTP/1.1\r\nHost: bench\r\nContent-Length: {bytes}\r\nConnection: close\r\n\r\n"
@@ -122,17 +123,17 @@ async fn bench_up(
     let chunk = vec![0xABu8; 1024 * 1024];
     while sent < bytes {
         let n = (bytes - sent).min(chunk.len() as u64) as usize;
-        tokio::time::timeout(Duration::from_secs(60), s.stream.write_all(&chunk[..n]))
+        tokio::time::timeout(Duration::from_secs(60), s.io_mut().write_all(&chunk[..n]))
             .await
             .map_err(|_| anyhow::anyhow!("write timeout"))??;
         sent += n as u64;
     }
-    s.stream.shutdown().await.ok();
+    s.io_mut().shutdown().await.ok();
     // Drain the 200 response so the server-side cost is included.
     let mut buf = vec![0u8; 8192];
     let _ = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            match s.stream.read(&mut buf).await {
+            match s.io_mut().read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
@@ -179,9 +180,7 @@ async fn main() -> anyhow::Result<()> {
     let registry = ProxyRegistry::default_resolver()?;
     let tcp = registry
         .find(node.protocol())
-        .expect("handler for protocol")
-        .tcp
-        .clone();
+        .expect("handler for protocol");
 
     println!(
         "node: {} ({:?} {}:{})",
@@ -194,7 +193,7 @@ async fn main() -> anyhow::Result<()> {
     let mut downs = Vec::with_capacity(runs);
     let mut ups = Vec::with_capacity(runs);
     for i in 1..=runs {
-        match bench_down(&tcp, &node, target).await {
+        match bench_down(tcp, &node, target).await {
             Ok(s) => {
                 println!("down run {i}: {:.1} MB/s (cpu {:.0}%)", s.mbps, s.cpu_pct);
                 downs.push(s);
@@ -203,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     for i in 1..=runs {
-        match bench_up(&tcp, &node, target, up_bytes).await {
+        match bench_up(tcp, &node, target, up_bytes).await {
             Ok(s) => {
                 println!("up   run {i}: {:.1} MB/s (cpu {:.0}%)", s.mbps, s.cpu_pct);
                 ups.push(s);

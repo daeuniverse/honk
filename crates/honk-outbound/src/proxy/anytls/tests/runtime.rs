@@ -717,6 +717,12 @@ async fn shared_source_preparation_uses_pool_session_and_carries_many_destinatio
                 None,
                 Duration::from_secs(1),
                 speculative,
+                crate::proxy::SharedSourceContext {
+                    domain_id: 0,
+                    client: "127.0.0.1:4567".parse().unwrap(),
+                    reply_destination: None,
+                    packet_source: None,
+                },
             )
             .await
             .unwrap();
@@ -782,6 +788,12 @@ async fn shared_source_speculative_loser_unregisters_sid_synchronously() {
         None,
         Duration::from_secs(1),
         true,
+        crate::proxy::SharedSourceContext {
+            domain_id: 0,
+            client: "127.0.0.1:4567".parse().unwrap(),
+            reply_destination: None,
+            packet_source: None,
+        },
     )
     .await
     .unwrap();
@@ -815,6 +827,12 @@ async fn shared_source_flush_does_not_claim_the_opener_or_ambient_sender() {
             None,
             Duration::from_secs(1),
             false,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         ))
         .await
         .unwrap()

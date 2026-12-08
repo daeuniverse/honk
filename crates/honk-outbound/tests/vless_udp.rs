@@ -387,15 +387,15 @@ async fn tcp_echo(registry: &ProxyRegistry, name: &str, node: &Node, target: Soc
             .await
             .unwrap_or_else(|error| panic!("dial {name}: {error:#}"));
         stream
-            .stream
+            .io_mut()
             .write_all(message.as_bytes())
             .await
             .expect("send TCP echo");
-        stream.stream.flush().await.expect("flush TCP echo");
+        stream.io_mut().flush().await.expect("flush TCP echo");
 
         let mut echoed = vec![0; message.len()];
         stream
-            .stream
+            .io_mut()
             .read_exact(&mut echoed)
             .await
             .expect("receive TCP echo");
@@ -430,7 +430,7 @@ async fn tls_tcp_echo(
         let mut stream = connector
             .connect(
                 tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                proxy.stream,
+                proxy.into_boxed_io(),
             )
             .await
             .expect("complete inner TLS handshake through VLESS");

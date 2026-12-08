@@ -56,11 +56,11 @@ async fn different_sources_share_only_aggregated_carriers() {
             let attachment = pool
                 .prepare_source(
                     honk_datapath::ScopeId::HOST,
-                    &honk_outbound::proxy::ProxyRegistry::new(),
+                    &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                     Arc::clone(&generation),
                     Arc::clone(&runtime),
                     client,
-                    SourcePath::Vless(path),
+                    SharedSourceKey::Vless(path),
                     None,
                     target,
                     None,
@@ -146,11 +146,11 @@ async fn rewritten_sources_keep_distinct_original_reply_addresses() {
         let attachment = pool
             .prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 Some(original),
                 remote,
                 None,
@@ -238,11 +238,11 @@ async fn overlapping_scopes_send_distinct_vless_source_ids_on_the_wire() {
         let attachment = pool
             .prepare_source(
                 scope,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 None,
                 target,
                 None,

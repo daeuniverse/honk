@@ -330,7 +330,7 @@ mod tests {
                 generation.clone(),
                 runtime.clone(),
                 client,
-                SourcePath::Shared,
+                SharedSourceKey::Shared,
                 None,
                 target,
                 None,

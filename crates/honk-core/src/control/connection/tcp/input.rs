@@ -324,7 +324,7 @@ impl TcpFlow {
                 "local sniff leaves its prefix in Stack"
             );
             let operation = self.relay_worker_remote(
-                proxy.stream,
+                proxy.into_boxed_io(),
                 (client, destination),
                 progress,
                 close,
@@ -336,15 +336,13 @@ impl TcpFlow {
         }
 
         let on_owner = move |mut flow: PacketFlow, proxy: ProxyStream, progress, prefix| {
-            let stream = proxy.stream;
+            let socket = proxy
+                .into_tcp_stream()
+                .expect("relay admission proved an unowned TCP socket");
             let close = close.cloned();
             let observer = observer.cloned().or_else(flow_observation::current);
             async move {
                 let operation = async {
-                    let socket = match stream.into_any().downcast::<TcpStream>() {
-                        Ok(socket) => *socket,
-                        Err(_) => unreachable!("relay admission proved a raw TCP socket"),
-                    };
                     // into_std deregisters through the socket's original registration.
                     let mut upstream = match socket.into_std().and_then(TcpStream::from_std) {
                         Ok(upstream) => upstream,
@@ -389,7 +387,7 @@ impl TcpFlow {
         }
 
         let operation = async {
-            if let Err(early) = write_prefix(&mut *proxy.stream, &prefix, &progress, close).await {
+            if let Err(early) = write_prefix(proxy.io_mut(), &prefix, &progress, close).await {
                 return early;
             }
             drop(prefix);
@@ -517,7 +515,7 @@ impl TcpFlow {
             Self::Packet(flow) => {
                 relay::splice::relay_auto(
                     &mut flow.stream,
-                    proxy.stream,
+                    proxy.into_boxed_io(),
                     client,
                     destination,
                     Some(progress),

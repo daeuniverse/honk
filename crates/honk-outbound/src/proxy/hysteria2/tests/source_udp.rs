@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::SharedSourceOutbound as _;
 
 async fn accept_udp_wire_peer(server: &Endpoint) -> crate::quic::QuicConnection {
     let conn = server.accept().await.unwrap().await.unwrap();
@@ -320,12 +321,18 @@ async fn only_single_target_udp_captures_the_request_observer() {
             let prepare = async {
                 if let Some(speculative) = speculative {
                     handler
-                        .prepare_udp_source(
+                        .prepare_shared_source(
                             runtime.runtime(),
                             target,
                             None,
                             Duration::from_secs(5),
                             speculative,
+                            crate::proxy::SharedSourceContext {
+                                domain_id: 0,
+                                client: "127.0.0.1:4567".parse().unwrap(),
+                                reply_destination: None,
+                                packet_source: None,
+                            },
                         )
                         .await
                         .unwrap()
@@ -333,7 +340,10 @@ async fn only_single_target_udp_captures_the_request_observer() {
                         .await
                         .unwrap()
                 } else {
-                    let client = handler.build_client(&node, None).await.unwrap();
+                    let client = handler
+                        .client_for_runtime(&runtime.runtime())
+                        .await
+                        .unwrap();
                     handler
                         .udp_transport_via_client(
                             client,
@@ -343,22 +353,22 @@ async fn only_single_target_udp_captures_the_request_observer() {
                             true,
                         )
                         .await
-                        .unwrap()
+                        .unwrap() as Arc<dyn crate::proxy::MultiTargetTransport>
                 }
             };
             tokio::pin!(prepare);
             a.scope(&mut prepare).await
         };
-        assert_eq!(transport.server_addr(), address);
+        assert_eq!(transport.carrier_addr().unwrap(), address);
         assert!(events.lock().is_empty());
         assert!(
-            b.scope(transport.send_to(other, None, &vec![0; MAX_UDP_SIZE + 1], None))
+            b.scope(transport.send_to(other, None, &vec![0; MAX_UDP_SIZE + 1], false, None))
                 .await
                 .is_err()
         );
         assert!(events.lock().is_empty());
         transport
-            .send_to(other, None, b"unobserved", None)
+            .send_to(other, None, b"unobserved", false, None)
             .await
             .unwrap();
         let mut buf = [0; 32];
@@ -375,7 +385,7 @@ async fn only_single_target_udp_captures_the_request_observer() {
         }
         for (observer, peer) in [(&b, other), (&b, other), (&a, target), (&a, target)] {
             observer
-                .scope(transport.send_to(peer, None, b"observed", None))
+                .scope(transport.send_to(peer, None, b"observed", false, None))
                 .await
                 .unwrap();
             let (n, source) =
@@ -391,10 +401,18 @@ async fn only_single_target_udp_captures_the_request_observer() {
             .into_iter()
             .collect();
         assert_eq!(*events.lock(), expected);
-        transport.state.conn.close(0, b"test closed");
+        handler
+            .client_for_runtime(&runtime.runtime())
+            .await
+            .unwrap()
+            .connection(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .0
+            .close(0, b"test closed");
         assert!(
             failed
-                .scope(transport.send_to(other, None, b"failed", None))
+                .scope(transport.send_to(other, None, b"failed", false, None))
                 .await
                 .is_err()
         );

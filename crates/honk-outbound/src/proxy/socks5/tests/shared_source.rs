@@ -120,6 +120,12 @@ pub(super) async fn prepare_shared_test_transport(
             target_domain,
             std::time::Duration::from_secs(1),
             true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap()

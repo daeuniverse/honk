@@ -3,25 +3,17 @@ mod receive;
 pub(super) use burst::SourceBurst;
 mod preparation;
 mod reply;
-mod transport;
 mod uplink_stall;
+pub(in crate::control) use honk_outbound::proxy::SharedSourceKey;
 pub(in crate::control) use preparation::SourcePreparation;
 #[cfg(all(test, feature = "rprx"))]
 pub(super) use reply::SourceReplyTarget;
 use reply::{SourceReplyDisposition, deliver_source_reply_batch};
-use transport::SourceTransport;
-pub(in crate::control) use transport::{PreparedSourceTransport, SourcePath};
 pub(in crate::control) use uplink_stall::UplinkStall;
 
 use super::driver::{REPLY_IDLE_TIMEOUT, TRANSPORT_SEND_TIMEOUT};
 use super::*;
-#[cfg(feature = "rprx")]
-use honk_config::node::VlessUdpPath;
 use honk_outbound::PacketTransport;
-use honk_outbound::proxy::hysteria2::{Hy2UdpTransport, Hysteria2Handler};
-use honk_outbound::proxy::tuic::{TuicHandler, TuicUdpTransport};
-#[cfg(feature = "rprx")]
-use honk_outbound::proxy::vless::{VLessHandler, VlessXudpTransport};
 use honk_outbound::proxy::{
     DatagramSlot, MultiTargetTransport, PreparedUdpTransport, ProxyRegistry, QuicSendAttempt,
 };
@@ -52,7 +44,7 @@ pub(in crate::control) struct SourceScope {
     domain: ScopeId,
     runtime: usize,
     client: SocketAddr,
-    path: SourcePath,
+    path: SharedSourceKey,
     reply: ReplyProjection,
     packet_source: Option<SourceContext>,
 }
@@ -67,7 +59,7 @@ impl SourceScope {
         domain: ScopeId,
         runtime: &Arc<NodeRuntime>,
         client: SocketAddr,
-        path: SourcePath,
+        path: SharedSourceKey,
         reply_destination: Option<SocketAddr>,
         packet_source: Option<SourceContext>,
     ) -> Self {
@@ -136,7 +128,7 @@ impl SourceState {
 pub(super) struct SourceOwner {
     id: u64,
     scope: SourceScope,
-    transport: SourceTransport,
+    transport: Arc<dyn MultiTargetTransport>,
     packet_source: Option<SourceWork>,
     _runtime: Arc<NodeRuntime>,
     state: Mutex<SourceState>,
@@ -166,6 +158,18 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
+    fn observe_reuse(&self) {
+        use honk_outbound::runtime::flow_observation::{self, FlowEvent, ResolutionLocation};
+        if let Some(observer) = flow_observation::current()
+            && let Some(server_addr) = self.transport.reuse_attachment()
+        {
+            observer.publish(FlowEvent::TransportAttached {
+                server_addr,
+                resolution_location: ResolutionLocation::Reused,
+            });
+        }
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn delivering_foreign_reply(
         &self,
@@ -182,7 +186,7 @@ impl SourceOwner {
     fn new(
         id: u64,
         scope: SourceScope,
-        transport: SourceTransport,
+        transport: Arc<dyn MultiTargetTransport>,
         runtime: Arc<NodeRuntime>,
         pool: &Arc<UdpEndpointPool>,
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
@@ -382,7 +386,7 @@ impl SourceOwner {
     pub(super) fn fail(&self, error: &io::Error) {
         if let Some(pool) = self.pool.upgrade() {
             let origin = match super::driver::transport_fault(
-                Some(self.transport.packet_transport()),
+                Some(self.transport.as_ref()),
                 error,
                 self.has_reply.load(Ordering::Acquire),
             ) {
@@ -468,7 +472,6 @@ impl SourceOwner {
 
     fn no_reply_origin(&self) -> FaultOrigin {
         self.transport
-            .packet_transport()
             .quic_stall_episode()
             .map_or(NO_REPLY_TIMEOUT, |ep| FaultOrigin::NodeFault {
                 episode: Some(ep),
@@ -667,12 +670,7 @@ impl SourceEndpoint {
         first_send: Option<&UdpTrafficEvidence>,
     ) -> io::Result<Option<Instant>> {
         let _send = self.owner.send_gate.lock().await;
-        let reusable = match &self.owner.transport {
-            #[cfg(feature = "rprx")]
-            SourceTransport::Vless(transport) => transport.source_send_usable().await,
-            SourceTransport::Hysteria2(_) | SourceTransport::Tuic(_) => true,
-            SourceTransport::Shared(transport) => !transport.frame_stream_torn(),
-        };
+        let reusable = self.owner.transport.send_usable().await;
         let mut active = {
             let mut state = self.owner.state.lock();
             if self.retired.load(Ordering::Acquire) {
@@ -729,6 +727,17 @@ impl SourceEndpoint {
                 current,
             )
             .await
+        } else if let Some(current) = current {
+            self.owner
+                .transport
+                .send_to_checked(
+                    self.target,
+                    self.target_domain.as_deref(),
+                    data,
+                    admitted,
+                    current,
+                )
+                .await
         } else {
             self.owner
                 .transport
@@ -738,7 +747,6 @@ impl SourceEndpoint {
                     data,
                     confirmed,
                     admitted,
-                    current,
                 )
                 .await
         };
@@ -763,7 +771,7 @@ impl SourceEndpoint {
     }
 
     pub(super) fn packet_transport(&self) -> &dyn PacketTransport {
-        self.owner.transport.packet_transport()
+        self.owner.transport.as_ref()
     }
 
     pub(super) fn fail(&self, error: &io::Error) {
@@ -827,8 +835,7 @@ impl Drop for SourceReplyLease {
     }
 }
 
-#[cfg(feature = "rprx")]
-fn xudp_packet_source(source: Option<&SourceWork>) -> Option<[u8; 16]> {
+fn packet_source_id(source: Option<&SourceWork>) -> Option<[u8; 16]> {
     let source = source?;
     let (lineage, snapshot) = match source.optional_context() {
         Some(context) => (context.lineage.get(), context.snapshot.get()),
@@ -840,6 +847,22 @@ fn xudp_packet_source(source: Option<&SourceWork>) -> Option<[u8; 16]> {
     bytes[..8].copy_from_slice(&lineage.to_be_bytes());
     bytes[8..].copy_from_slice(&snapshot.to_be_bytes());
     Some(bytes)
+}
+
+async fn receive_source_batch(
+    transport: &dyn MultiTargetTransport,
+    native: Option<&dyn NativeDatagrams>,
+    slots: &mut [DatagramSlot],
+) -> io::Result<usize> {
+    if let Some(io) = native {
+        return std::future::poll_fn(|cx| io.poll_recv(cx, slots)).await;
+    }
+    if let [slot] = slots {
+        let (len, peer) = transport.recv_packet(&mut slot.wire).await?;
+        slot.packet = Ok(Some((0..len, peer)));
+        return Ok(1);
+    }
+    transport.recv_packets(slots).await
 }
 
 async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>) {
@@ -887,7 +910,11 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         // A stream decoder may have consumed a frame header before awaiting its body.
         // Receipt progress must not cancel and restart that read.
         let received = {
-            let mut read = std::pin::pin!(owner.transport.receive(native, slots.buffers()));
+            let mut read = std::pin::pin!(receive_source_batch(
+                owner.transport.as_ref(),
+                native,
+                slots.buffers()
+            ));
             loop {
                 tokio::select! {
                     biased;
@@ -916,7 +943,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                 n,
                 || {
                     native.is_some_and(NativeDatagrams::receive_backlog)
-                        || owner.transport.packet_transport().receive_backlog()
+                        || owner.transport.receive_backlog()
                 },
                 pool.memory_budget.as_ref(),
             ),
@@ -949,7 +976,7 @@ impl UdpEndpointPool {
         generation: Arc<OutboundRuntimeRegistry>,
         runtime: Arc<NodeRuntime>,
         client: SocketAddr,
-        path: SourcePath,
+        path: SharedSourceKey,
         reply_destination: Option<SocketAddr>,
         target: SocketAddr,
         target_domain: Option<&str>,
@@ -1012,59 +1039,19 @@ impl UdpEndpointPool {
                     anyhow::Error::new(honk_outbound::proxy::PacketRejection::Capacity)
                 })?;
             let prepared = {
-                let operation = std::pin::pin!(async {
-                    match path {
-                        #[cfg(feature = "rprx")]
-                        SourcePath::Vless(path) => {
-                            let global_id = runtime.vless_source_id(
-                                domain.as_u64(),
-                                scope.client,
-                                path,
-                                reply_destination,
-                                xudp_packet_source(packet_source.as_ref()),
-                            )?;
-                            VLessHandler::prepare_source_udp(
-                                Arc::clone(&runtime),
-                                target,
-                                target_domain,
-                                connect_timeout,
-                                global_id,
-                            )
-                            .await
-                            .map(PreparedSourceTransport::Vless)
-                        }
-                        SourcePath::Hysteria2 => Hysteria2Handler::new()
-                            .prepare_udp_source(
-                                Arc::clone(&runtime),
-                                target,
-                                target_domain,
-                                connect_timeout,
-                                speculative,
-                            )
-                            .await
-                            .map(PreparedSourceTransport::Hysteria2),
-                        SourcePath::Tuic => TuicHandler::new()
-                            .prepare_udp_source(
-                                Arc::clone(&runtime),
-                                target,
-                                target_domain,
-                                connect_timeout,
-                                speculative,
-                            )
-                            .await
-                            .map(PreparedSourceTransport::Tuic),
-                        SourcePath::Shared => registry
-                            .prepare_shared_source(
-                                Arc::clone(&runtime),
-                                target,
-                                target_domain,
-                                connect_timeout,
-                                speculative,
-                            )
-                            .await
-                            .map(PreparedSourceTransport::Shared),
+                let operation = std::pin::pin!(registry.prepare_shared_source(
+                    Arc::clone(&runtime),
+                    target,
+                    target_domain,
+                    connect_timeout,
+                    speculative,
+                    honk_outbound::proxy::SharedSourceContext {
+                        domain_id: domain.as_u64(),
+                        client: scope.client,
+                        reply_destination,
+                        packet_source: packet_source_id(packet_source.as_ref()),
                     }
-                });
+                ));
                 generation
                     .scope_dials(runtime.scope_tasks(runtime.transport_quality().scope(operation)))
                     .await?

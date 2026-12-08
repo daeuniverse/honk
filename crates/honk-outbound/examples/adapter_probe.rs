@@ -1,3 +1,4 @@
+use honk_outbound::proxy::PacketOutbound as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
     let registry = ProxyRegistry::default_resolver()?;
     let packet = registry
         .find(node.protocol())
-        .and_then(|entry| entry.packet.as_ref())
+        .filter(|entry| entry.has_packet())
         .ok_or_else(|| anyhow::anyhow!("protocol has no packet handler"))?;
     let runtimes = OutboundRuntimeRegistry::build(std::slice::from_ref(&node))?;
     let runtime = runtimes

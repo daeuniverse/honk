@@ -1,8 +1,8 @@
-//! `SourcePath::Shared` over an in-memory `MultiTargetTransport` that reports
+//! `SharedSourceKey::Shared` over an in-memory `MultiTargetTransport` that reports
 //! the real peer of every reply. Hy2/TUIC/VLESS keep their own suites.
 
 use super::driver::UdpDriverHandle;
-use super::source::{PreparedSourceTransport, ReplyAdmissionHook, SourceScope};
+use super::source::{ReplyAdmissionHook, SourceScope};
 use super::source_quic_tests::{TEST_TIMEOUT, no_reply, received};
 use super::tests::{BoundReplies, reserve_lease, source_reporter, start_driver};
 use super::*;
@@ -309,11 +309,11 @@ impl Fixture {
                 honk_datapath::ScopeId::HOST,
                 &self.runtime,
                 client,
-                SourcePath::Shared,
+                SharedSourceKey::Shared,
                 rewrite,
                 None,
             ),
-            prepared: PreparedSourceTransport::Shared(PreparedUdpTransport::ready(transport)),
+            prepared: PreparedUdpTransport::ready(transport),
             source_permit: self.pool.source_slots.clone().try_acquire_owned().unwrap(),
             packet_source: None,
             runtime: Arc::clone(&self.runtime),
@@ -338,7 +338,7 @@ impl Fixture {
             honk_datapath::ScopeId::HOST,
             &self.runtime,
             client,
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             rewrite,
             None,
         );
@@ -350,7 +350,7 @@ impl Fixture {
                     Arc::clone(&self.generation),
                     Arc::clone(&self.runtime),
                     client,
-                    SourcePath::Shared,
+                    SharedSourceKey::Shared,
                     rewrite,
                     target,
                     None,
@@ -1279,7 +1279,7 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
                 scope.scope(),
                 &f.runtime,
                 client,
-                SourcePath::Shared,
+                SharedSourceKey::Shared,
                 None,
                 Some(source.context()),
             );
@@ -1296,7 +1296,7 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
             Arc::clone(&f.generation),
             Arc::clone(&f.runtime),
             client,
-            SourcePath::Shared,
+            SharedSourceKey::Shared,
             None,
             f.target(0),
             None,

@@ -97,7 +97,7 @@ fn trojan_pool_ready_streams(node: &Node) -> bool {
     matches!(node.transport().unwrap().transport.as_str(), "" | "tcp")
 }
 
-static DESCRIPTORS: &[ProtocolDescriptor] = &[
+static DESCRIPTORS: [ProtocolDescriptor; PROTOCOL_COUNT] = [
     ProtocolDescriptor {
         protocol: NodeProtocol::SS,
         supports_udp: always,
@@ -309,11 +309,28 @@ pub fn udp_target_allowed(node: &Node, port: u16) -> bool {
         .is_none_or(|vless| !vless.udp_enabled() || vless.udp_path(port).is_some())
 }
 
+pub(crate) const PROTOCOL_COUNT: usize = 13;
+
+pub(crate) const fn protocol_index(protocol: NodeProtocol) -> usize {
+    match protocol {
+        NodeProtocol::SS => 0,
+        NodeProtocol::Trojan => 1,
+        NodeProtocol::VMess => 2,
+        NodeProtocol::VLess => 3,
+        NodeProtocol::Socks5 => 4,
+        NodeProtocol::Hysteria2 => 5,
+        NodeProtocol::Tuic => 6,
+        NodeProtocol::Juicity => 7,
+        NodeProtocol::AnyTLS => 8,
+        NodeProtocol::WireGuard => 9,
+        NodeProtocol::Direct => 10,
+        NodeProtocol::Block => 11,
+        NodeProtocol::Chain => 12,
+    }
+}
+
 pub fn descriptor(protocol: NodeProtocol) -> &'static ProtocolDescriptor {
-    DESCRIPTORS
-        .iter()
-        .find(|d| d.protocol == protocol)
-        .expect("every NodeProtocol has a descriptor")
+    &DESCRIPTORS[protocol_index(protocol)]
 }
 
 #[cfg(test)]
@@ -484,8 +501,8 @@ mod tests {
         assert_eq!(descriptor.generation_runtime, GenerationRuntime::WireGuard);
         let registry = crate::proxy::ProxyRegistry::default_resolver().unwrap();
         let entry = registry.find(NodeProtocol::WireGuard).unwrap();
-        assert!(entry.packet.is_some() && entry.shared.is_some());
-        assert!(entry.warmable.is_some() && entry.probeable.is_some());
+        assert!(entry.has_packet() && entry.has_shared());
+        assert!(entry.has_warmable() && entry.has_probeable());
     }
 
     #[test]

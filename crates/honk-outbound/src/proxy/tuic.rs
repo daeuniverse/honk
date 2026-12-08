@@ -533,11 +533,7 @@ impl TuicHandler {
             "TUIC",
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -575,31 +571,6 @@ impl TuicHandler {
                     .flatten(),
             }));
         }
-    }
-
-    pub async fn prepare_udp_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<super::PreparedUdpTransport<TuicUdpTransport>> {
-        if !speculative {
-            let client = self.client_for_runtime(&runtime).await?;
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-                .await?;
-            return Ok(super::PreparedUdpTransport::ready(transport));
-        }
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| {
-            self.udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-        })
-        .await
     }
 
     async fn send_udp(
@@ -664,6 +635,37 @@ impl WarmableOutbound for TuicHandler {
         };
         let warm = crate::runtime::flow_observation::without(warm);
         warm.await
+    }
+}
+
+#[async_trait]
+impl crate::proxy::SharedSourceOutbound for TuicHandler {
+    async fn prepare_shared_source(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        connect_timeout: Duration,
+        speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
+    ) -> anyhow::Result<super::PreparedUdpTransport<dyn crate::proxy::MultiTargetTransport>> {
+        if !speculative {
+            let client = self.client_for_runtime(&runtime).await?;
+            let transport = self
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
+                .await?;
+            return Ok(super::PreparedUdpTransport::ready(transport));
+        }
+        let profiles = runtime.quic_flow_control_profiles()?;
+        let client = self
+            .build_client(runtime.node.as_ref(), Some(profiles))
+            .await?;
+        super::prepare_detached_quic_transport(runtime, client, |client| async move {
+            Ok(self
+                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
+                .await? as Arc<dyn crate::proxy::MultiTargetTransport>)
+        })
+        .await
     }
 }
 
@@ -802,6 +804,26 @@ impl Drop for TuicUdpTransport {
         let _ = self.state.task_scope.spawn(async move {
             TuicHandler::send_dissociate(&conn, session_id).await;
         });
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::proxy::MultiTargetTransport for TuicUdpTransport {
+    async fn send_to(
+        &self,
+        target: std::net::SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        _confirmed: bool,
+        admitted: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<()> {
+        self.send_to(target, domain, data, admitted).await
+    }
+    fn carrier_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.server_addr())
+    }
+    fn is_interruption(&self, _: &std::io::Error) -> bool {
+        false
     }
 }
 

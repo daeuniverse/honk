@@ -273,8 +273,8 @@ async fn chain_reload_preserves_health_on_rename_and_dials_the_replacement() -> 
     let (mut new_peer, _) = tokio::time::timeout(deadline, listener.accept()).await??;
 
     tokio::time::timeout(deadline, async {
-        old.stream.write_all(b"old").await?;
-        new.stream.write_all(b"new").await?;
+        old.io_mut().write_all(b"old").await?;
+        new.io_mut().write_all(b"new").await?;
         let mut bytes = [0; 3];
         old_peer.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"old");
@@ -569,7 +569,7 @@ async fn public_provider_refresh_dials_rebound_explicit_member() -> anyhow::Resu
         .await?;
     tokio::time::timeout(deadline, async {
         let (mut peer, _) = listener.accept().await?;
-        upstream.stream.write_all(b"new").await?;
+        upstream.io_mut().write_all(b"new").await?;
         let mut payload = [0; 3];
         peer.read_exact(&mut payload).await?;
         assert_eq!(&payload, b"new");

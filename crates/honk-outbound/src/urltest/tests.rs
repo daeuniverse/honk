@@ -29,11 +29,7 @@ impl TcpOutbound for MockHandler {
             return Err(anyhow!("simulated dial failure"));
         }
         let stream = tokio::net::TcpStream::connect(target).await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -52,11 +48,7 @@ impl TcpOutbound for DelayedDialHandler {
     ) -> anyhow::Result<ProxyStream> {
         tokio::time::sleep(self.delay).await;
         let stream = tokio::net::TcpStream::connect(target).await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -163,7 +155,7 @@ fn try_probe_runtime_reuses_only_warm_or_stateless_nodes() {
 }
 
 #[test]
-fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
+fn vless_probe_guard_exists_only_for_an_enabled_cold_udp_pool() {
     use std::num::NonZeroU16;
 
     let mut node = reusable_node("vless-udp-probe", NodeProtocol::VLess);
@@ -185,8 +177,9 @@ fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
     assert!(tcp_guard.is_none());
     let (udp, udp_guard) =
         try_probe_runtime(&generation, &node, crate::proxy::WarmRequirement::Udp).unwrap();
-    assert!(!Arc::ptr_eq(&udp, &generation.get(&node.id).unwrap()));
-    assert!(udp_guard.is_some());
+    let cold_pool = cfg!(feature = "rprx");
+    assert_eq!(Arc::ptr_eq(&udp, &tcp), !cold_pool);
+    assert_eq!(udp_guard.is_some(), cold_pool);
 }
 
 async fn assert_cold_reusable_transport_warms_before_measurement(node: Node) {
@@ -342,11 +335,7 @@ impl TcpOutbound for RecordingHandler {
             bytes.truncate(size);
             let _ = client_hellos.send(bytes);
         });
-        Ok(ProxyStream {
-            stream: Box::new(client),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(client), target, target_domain))
     }
 }
 

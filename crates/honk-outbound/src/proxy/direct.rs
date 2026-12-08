@@ -181,11 +181,7 @@ impl DirectHandler {
                 crate::runtime::flow_observation::Milestone::TargetConfirmed,
             );
         }
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: None,
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, None))
     }
 
     /// Create an unpooled direct UDP flow with its mark set before the first send.

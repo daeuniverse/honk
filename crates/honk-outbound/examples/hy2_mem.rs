@@ -93,7 +93,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             if let Err(e) = s
-                .stream
+                .io_mut()
                 .write_all(b"GET /bigfile.bin HTTP/1.1\r\nHost: mem\r\n\r\n")
                 .await
             {
@@ -102,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
             }
             let mut buf = vec![0u8; 16 * 1024];
             loop {
-                match s.stream.read(&mut buf).await {
+                match s.io_mut().read(&mut buf).await {
                     Ok(0) => break,
                     Ok(n) => {
                         total.fetch_add(n as u64, Ordering::Relaxed);

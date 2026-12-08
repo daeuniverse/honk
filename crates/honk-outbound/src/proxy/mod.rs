@@ -1,6 +1,4 @@
-//! Registry-based outbound dispatch: a static protocol descriptor plus
-//! per-capability trait objects (`TcpOutbound`, `PacketOutbound`,
-//! `WarmableOutbound`, `ProbeableOutbound`).
+//! Fixed-slot dispatch for built-in protocols and explicitly registered custom handlers.
 
 pub(crate) mod addr;
 pub mod anytls;
@@ -16,7 +14,7 @@ pub(crate) mod transport;
 pub mod trojan;
 pub mod tuic;
 pub(crate) mod uot;
-#[cfg(any(feature = "rprx", test))]
+#[cfg(feature = "rprx")]
 pub mod vless;
 #[cfg(feature = "rprx")]
 pub mod vmess;
@@ -25,6 +23,7 @@ pub mod wireguard;
 mod error;
 mod outbound;
 mod packet;
+mod registered;
 mod registry;
 
 pub use direct::DirectMark;
@@ -42,17 +41,18 @@ pub(crate) use error::{
     retain_typed_io_error, send_size_refusal, shared_failure_cause,
 };
 pub use outbound::{
-    PacketOutbound, ProbeableOutbound, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
-    WarmOutcome, WarmRequirement, WarmableOutbound,
+    PacketOutbound, ProbeableOutbound, SharedSourceContext, SharedSourceKey, SharedSourceOutbound,
+    TcpOutbound, TunnelDialOptions, WarmOutcome, WarmRequirement, WarmableOutbound,
 };
 use packet::prepare_detached_quic_transport;
 pub use packet::{
     DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport, NativeDatagrams, PacketTransport,
-    PreparedUdpTransport, QuicSendAttempt, QuicSendToken, UdpSocketTransport,
+    PreparedUdpTransport, QuicSendAttempt, QuicSendToken, SourceSendReadiness, UdpSocketTransport,
     packet_transport_with_owner,
 };
 pub(crate) use packet::{FramePoison, MuxSession};
-pub use registry::{DialRef, ProtocolEntry, ProxyRegistry};
+pub use registered::{ProtocolEntry, RegisteredProtocol};
+pub use registry::{DialRef, ProxyRegistry};
 
 #[cfg(test)]
 pub(crate) fn test_prefix_refusal(next: usize) -> anyhow::Error {
@@ -203,16 +203,64 @@ impl<S: AsyncWrite + Unpin, T: Unpin> AsyncWrite for RuntimeOwnedIo<S, T> {
     }
 }
 
-#[derive(Debug)]
 pub struct ProxyStream {
     /// Boxed so it can hold either a plain TCP or TLS-wrapped stream.
-    pub stream: Box<dyn AsyncReadWrite>,
+    stream: Box<dyn AsyncReadWrite>,
+    // Fields drop in declaration order: release the I/O before its admission owner.
+    _owner: Option<Box<dyn Send + Unpin>>,
     pub target_addr: SocketAddr,
     /// Domain-based routing support.
     pub target_domain: Option<String>,
 }
 
+impl std::fmt::Debug for ProxyStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyStream")
+            .field("stream", &self.stream)
+            .field("target_addr", &self.target_addr)
+            .field("target_domain", &self.target_domain)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProxyStream {
+    #[cfg(not(feature = "rprx"))]
+    fn is_vision_splice_stream(_: &dyn std::any::Any) -> bool {
+        false
+    }
+
+    pub fn new(
+        stream: Box<dyn AsyncReadWrite>,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> Self {
+        Self {
+            stream,
+            _owner: None,
+            target_addr,
+            target_domain: target_domain.map(str::to_owned),
+        }
+    }
+
+    pub fn io_mut(&mut self) -> &mut dyn AsyncReadWrite {
+        self.stream.as_mut()
+    }
+
+    pub fn is_unowned_tcp(&self) -> bool {
+        self._owner.is_none() && (*self.stream).as_any().is::<tokio::net::TcpStream>()
+    }
+
+    pub fn into_parts(self) -> (Box<dyn AsyncReadWrite>, impl Send + Unpin) {
+        (self.stream, self._owner)
+    }
+
+    pub fn into_boxed_io(self) -> Box<dyn AsyncReadWrite> {
+        match self._owner {
+            Some(owner) => Box::new(RuntimeOwnedIo::new(self.stream, owner)),
+            None => self.stream,
+        }
+    }
+
     /// If the dialled stream is a plain `TcpStream` (direct/bypass
     /// connections), return it as an owned socket so the relay can use the
     /// zero-copy `splice(2)` path. Returns `self` unchanged for wrapped
@@ -224,7 +272,7 @@ impl ProxyStream {
         // AsyncReadWrite>` (tokio implements AsyncRead/AsyncWrite for
         // Box<T>, so the Box itself satisfies the blanket bound), and the
         // returned `Any` would wrap the Box — every downcast would fail.
-        if !(*self.stream).as_any().is::<tokio::net::TcpStream>() {
+        if !self.is_unowned_tcp() {
             return Err(self);
         }
         let Self { stream, .. } = self;
@@ -244,6 +292,7 @@ impl ProxyStream {
     pub fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         use std::os::unix::io::AsRawFd;
         // Vtable dispatch required — see into_tcp_stream.
+        self._owner.is_none().then_some(())?;
         let any = (*self.stream).as_any();
         if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
             return Some(tcp.as_raw_fd());
@@ -259,19 +308,17 @@ impl ProxyStream {
 
     /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.
     pub fn buffered_duplex_mut(&mut self) -> Option<&mut dyn BufferedDuplex> {
-        shadowsocks::buffered_parts(&mut *self.stream).map(|(io, _)| io)
+        shadowsocks::buffered_duplex(&mut *self.stream)
     }
 
     pub(crate) fn with_owner<T>(mut self, owner: T) -> Self
     where
         T: Send + Unpin + 'static,
     {
-        if let Some((_, slot)) = shadowsocks::buffered_parts(&mut *self.stream) {
-            // Match nested RuntimeOwnedIo drop order without hiding the buffered reader.
-            *slot = Some(Box::new((slot.take(), owner)));
-        } else {
-            self.stream = Box::new(RuntimeOwnedIo::new(self.stream, owner));
-        }
+        self._owner = Some(match self._owner.take() {
+            Some(previous) => Box::new((previous, owner)),
+            None => Box::new(owner),
+        });
         self
     }
 }

@@ -254,7 +254,7 @@ fn plan(
                                     json!({"field":"kind","allowed":["tcp_connect"]}),
                                 )
                             })?;
-                        if transport == Transport::Udp && entry.packet.is_none() {
+                        if transport == Transport::Udp && !entry.has_packet() {
                             return Err(tcp_only());
                         }
                     }

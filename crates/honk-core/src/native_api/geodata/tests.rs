@@ -70,11 +70,11 @@ impl TcpOutbound for Tunnel {
         if self.refused.contains(&target.port()) {
             anyhow::bail!("proxy refused");
         }
-        Ok(ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 
@@ -358,11 +358,7 @@ impl TcpOutbound for Slow {
             }
             let _ = server.shutdown().await;
         });
-        Ok(ProxyStream {
-            stream: Box::new(client),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(Box::new(client), target, target_domain))
     }
 }
 

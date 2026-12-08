@@ -19,11 +19,11 @@ impl TcpOutbound for LoopbackOutbound {
         target_domain: Option<&str>,
         _connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
-        Ok(ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 
@@ -666,7 +666,7 @@ async fn c27_urltest_propagates_admission_before_dial() {
             &generation,
             &node,
             &handler,
-            None,
+            None::<&honk_outbound::RegisteredProtocol>,
             "http://127.0.0.1:9/",
             Duration::from_millis(50),
             &GroupManager::new(&[], &[]),
@@ -796,11 +796,11 @@ async fn native_health_distinguishes_connect_and_http_for_duplicate_names() {
             _: Option<&str>,
             _: Duration,
         ) -> anyhow::Result<ProxyStream> {
-            Ok(ProxyStream {
-                stream: Box::new(tokio::net::TcpStream::connect(&node.address).await?),
-                target_addr: target,
-                target_domain: None,
-            })
+            Ok(ProxyStream::new(
+                Box::new(tokio::net::TcpStream::connect(&node.address).await?),
+                target,
+                None,
+            ))
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

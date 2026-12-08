@@ -24,11 +24,11 @@ async fn pending_attachment_survives_last_binding_retirement() {
     let attach = async |target| {
         pool.prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target,
             None,
@@ -83,7 +83,7 @@ async fn pending_attachment_survives_last_binding_retirement() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );

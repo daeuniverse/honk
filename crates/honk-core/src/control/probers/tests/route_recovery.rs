@@ -92,7 +92,7 @@ fn selected_route(manager: &GroupManager) -> OwnedTarget {
 }
 
 async fn expect_payload_reply(
-    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    client: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized),
     peer: &mut TcpStream,
 ) {
     client.write_u8(b'q').await.unwrap();
@@ -447,7 +447,7 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
                 .await
                 .unwrap();
             let (mut peer, _) = business.accept().await.unwrap();
-            expect_payload_reply(&mut stream.stream, &mut peer).await;
+            expect_payload_reply(stream.io_mut(), &mut peer).await;
             drop(stream);
             drop(peer);
             finish_server(sibling_task).await;

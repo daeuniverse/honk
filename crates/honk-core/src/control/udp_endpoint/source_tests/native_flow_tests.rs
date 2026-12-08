@@ -40,11 +40,11 @@ async fn native_shared_source_idle_keeps_reply_evidence_per_flow_view() {
         let attachment = pool
             .prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 None,
                 target,
                 None,

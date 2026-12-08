@@ -64,7 +64,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -293,11 +293,11 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let stale = pool
         .prepare_source(
             honk_datapath::ScopeId::HOST,
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_b,
             None,
@@ -314,7 +314,7 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -638,7 +638,7 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );
@@ -654,8 +654,6 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn post_admission_view_cancel_is_health_neutral() {
-    use honk_outbound::PacketTransport;
-
     for repeated_consumers in [false, true] {
         let (server, mut events, wire_task) = start_wire_peer().await;
         let (node, generation, runtime) = source_runtime(server, 2);
@@ -682,11 +680,11 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let prepared_a = pool
             .prepare_source(
                 honk_datapath::ScopeId::HOST,
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 None,
                 target_a,
                 None,
@@ -701,7 +699,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
             .unwrap();
         let SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared: source::PreparedSourceTransport::Vless(prepared),
+            prepared,
             source_permit,
             packet_source,
             runtime: prepared_runtime,
@@ -718,9 +716,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let transport = prepared.commit().await.unwrap();
         let attachment_a = SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared: source::PreparedSourceTransport::Vless(
-                honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
-            ),
+            prepared: honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
             source_permit,
             packet_source,
             runtime: prepared_runtime,
@@ -750,7 +746,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
             honk_datapath::ScopeId::HOST,
             &runtime,
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             None,
         );
@@ -798,7 +794,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
         drop(pending_send);
         if repeated_consumers {
             let send_error = transport
-                .send_to(target_a, None, b"sibling-after-cancel", None)
+                .send_to(target_a, None, b"sibling-after-cancel", false, None)
                 .await
                 .unwrap_err();
             let receive_error = transport.recv_packet(&mut [0; 1]).await.unwrap_err();
@@ -915,7 +911,7 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
         honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
         None,
         None,
     );

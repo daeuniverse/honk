@@ -203,6 +203,11 @@ pub trait NativeDatagrams: Send + Sync {
     ) -> std::task::Poll<std::io::Result<usize>>;
 }
 
+pub type SourceSendReadiness<'a> = futures_util::future::Either<
+    std::future::Ready<bool>,
+    futures_util::future::BoxFuture<'a, bool>,
+>;
+
 impl dyn NativeDatagrams + '_ {
     pub async fn send_one(
         &self,
@@ -234,6 +239,19 @@ impl dyn NativeDatagrams + '_ {
 /// the ordinary path pays no second `async_trait` boxing.
 #[async_trait]
 pub trait MultiTargetTransport: PacketTransport {
+    fn rejects_empty_first_datagram(&self) -> bool {
+        false
+    }
+    fn is_interruption(&self, error: &std::io::Error) -> bool {
+        super::is_frame_interrupted(error)
+    }
+    fn reuse_attachment(&self) -> Option<Option<SocketAddr>> {
+        Some(self.carrier_addr())
+    }
+    fn send_usable(&self) -> SourceSendReadiness<'_> {
+        futures_util::future::Either::Left(std::future::ready(!self.frame_stream_torn()))
+    }
+
     /// Optional atomic wire I/O; joined stream carriers retain their original send future.
     fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
         None
@@ -397,20 +415,6 @@ impl FrameWrite<'_> {
 pub(crate) trait MuxSession: crate::session::ManagedSession + Sized + 'static {
     type Stream: AsyncReadWrite + 'static;
     type Packet: PacketTransport + 'static;
-    #[cfg(any(feature = "rprx", test))]
-    fn check_ready(
-        self: Arc<Self>,
-    ) -> impl Future<Output = Result<(), crate::session::OpenError>> + Send {
-        std::future::ready(match self.state() {
-            crate::session::SessionState::Active => Ok(()),
-            crate::session::SessionState::Draining => Err(crate::session::OpenError::Draining(
-                anyhow::anyhow!("mux carrier is draining"),
-            )),
-            crate::session::SessionState::Closed => Err(crate::session::OpenError::Session(
-                anyhow::anyhow!("mux carrier is closed"),
-            )),
-        })
-    }
 
     fn open_stream(
         self: Arc<Self>,

@@ -451,13 +451,13 @@ async fn native_production_cool_factory_joins_carrier_io_before_shutdown_returns
     let (io, mut peer) = tokio::io::duplex(1024);
     let session = pool
         .offer(move || async move {
-            let io = crate::proxy::ProxyStream {
-                stream: Box::new(io),
-                target_addr: "127.0.0.1:443".parse().unwrap(),
-                target_domain: None,
-            }
+            let io = crate::proxy::ProxyStream::new(
+                Box::new(io),
+                "127.0.0.1:443".parse().unwrap(),
+                None,
+            )
             .with_owner(permit);
-            Ok(crate::proxy::vless::cool::connect(io.stream, 8))
+            Ok(crate::proxy::vless::cool::connect(io.into_boxed_io(), 8))
         })
         .await
         .unwrap();

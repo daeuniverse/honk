@@ -124,7 +124,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::warm_http_probe(
                         &runtime,
-                        entry.warmable.as_deref(),
+                        entry.has_warmable().then_some(entry),
                         connect_timeout,
                         timeout,
                     ),
@@ -151,7 +151,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 .run(runtime.scope_tasks(generation.scope_dials(
                     honk_outbound::urltest::measure_http_probe(
                         &runtime,
-                        entry.tcp.as_ref(),
+                        entry,
                         &request,
                         addr,
                         target_domain.as_deref(),

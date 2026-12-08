@@ -201,7 +201,7 @@ async fn fill_buf_drains_without_copy() {
 
 #[tokio::test]
 async fn buffered_owners_outlive_the_erased_socket_in_attachment_order() {
-    use crate::proxy::{ProxyStream, RuntimeOwnedIo};
+    use crate::proxy::ProxyStream;
     use std::io::Read;
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex};
@@ -221,15 +221,11 @@ async fn buffered_owners_outlive_the_erased_socket_in_attachment_order() {
     let cipher = || AeadCipher::new(METHOD, &[7; 16]).unwrap();
     let codec = SsStream::new(carrier, cipher(), vec![0; 12], cipher(), vec![0; 12]);
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let mut proxy = ProxyStream {
-        stream: Box::new(RuntimeOwnedIo::new(codec, super::super::OwnerSlot::None)),
-        target_addr: "127.0.0.1:80".parse().unwrap(),
-        target_domain: None,
-    }
-    .with_owner(Owner(1, peer.try_clone().unwrap(), observed.clone()))
-    .with_owner(Owner(2, peer, observed.clone()));
+    let mut proxy = ProxyStream::new(Box::new(codec), "127.0.0.1:80".parse().unwrap(), None)
+        .with_owner(Owner(1, peer.try_clone().unwrap(), observed.clone()))
+        .with_owner(Owner(2, peer, observed.clone()));
     assert!(proxy.buffered_duplex_mut().is_some());
-    let (reader, writer) = tokio::io::split(proxy.stream);
+    let (reader, writer) = tokio::io::split(proxy.into_boxed_io());
     drop(writer);
     assert!(observed.lock().unwrap().is_empty());
     drop(reader);

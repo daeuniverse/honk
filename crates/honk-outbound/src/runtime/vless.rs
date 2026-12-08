@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use honk_config::node::{VlessConfig, VlessMultiplex, VlessTcpPath, VlessUdpMux, VlessUdpPath};
 
-use super::WarmRetention;
+use super::{NodeRuntime, ProtocolRuntime, WarmRetention};
 use crate::proxy::WarmRequirement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +279,87 @@ fn hash_socket(hash: &mut blake3::Hasher, address: SocketAddr) {
         }
     }
     hash.update(&address.port().to_be_bytes());
+}
+
+pub(super) type Carriers = Arc<tokio::sync::Semaphore>;
+
+pub(super) fn carriers(limit: usize) -> Carriers {
+    Arc::new(tokio::sync::Semaphore::new(limit))
+}
+
+pub(super) fn standalone() -> Carriers {
+    static CARRIERS: std::sync::LazyLock<Carriers> = std::sync::LazyLock::new(|| carriers(128));
+    Arc::clone(&CARRIERS)
+}
+
+pub(super) fn build(node: &honk_config::node::Node) -> ProtocolRuntime {
+    ProtocolRuntime::Vless(VlessRuntime::new(
+        node.vless().expect("VLESS runtime requires VLESS config"),
+    ))
+}
+
+fn acquire(carriers: &Carriers) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(carriers)
+        .try_acquire_owned()
+        .map_err(|_| crate::proxy::PacketRejection::Capacity.into())
+}
+
+pub(super) fn permit(
+    carriers: &Carriers,
+    node: &honk_config::node::Node,
+) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    (node.protocol() == honk_config::types::NodeProtocol::VLess)
+        .then(|| acquire(carriers))
+        .transpose()
+}
+
+impl NodeRuntime {
+    pub(crate) fn vless_h2_pool(
+        &self,
+    ) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
+        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
+            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
+        };
+        runtime.h2_pool()
+    }
+
+    pub(crate) fn vless_shared_cool_pool(
+        &self,
+    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
+        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
+            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
+        };
+        runtime.shared_cool_pool()
+    }
+
+    pub(crate) fn vless_separate_cool_pool(
+        &self,
+    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
+        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
+            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
+        };
+        runtime.separate_cool_pool()
+    }
+
+    pub fn vless_source_id(
+        &self,
+        scope: u64,
+        client: std::net::SocketAddr,
+        path: honk_config::node::VlessUdpPath,
+        reply_destination: Option<std::net::SocketAddr>,
+        packet_source: Option<[u8; 16]>,
+    ) -> anyhow::Result<[u8; 8]> {
+        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
+            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
+        };
+        Ok(runtime.source_id(scope, client, path, reply_destination, packet_source))
+    }
+
+    pub(crate) fn acquire_vless_carrier(
+        &self,
+    ) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+        acquire(&self.vless_carriers)
+    }
 }
 
 #[cfg(test)]

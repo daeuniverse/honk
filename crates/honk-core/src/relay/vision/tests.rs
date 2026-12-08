@@ -663,11 +663,11 @@ async fn vision_error_returns_while_framed_proxy_shutdown_is_pending() {
         }
         tokio::select! {
             biased;
-            result = proxy.stream.write_all(&upload) => panic!("framed upload was not blocked: {result:?}"),
+            result = proxy.io_mut().write_all(&upload) => panic!("framed upload was not blocked: {result:?}"),
             () = wait_for_send_window(&socket, true) => {}
         }
-        assert!(futures::poll!(std::pin::pin!(proxy.stream.flush())).is_pending());
-        assert!(futures::poll!(std::pin::pin!(proxy.stream.shutdown())).is_pending());
+        assert!(futures::poll!(std::pin::pin!(proxy.io_mut().flush())).is_pending());
+        assert!(futures::poll!(std::pin::pin!(proxy.io_mut().shutdown())).is_pending());
 
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (app, client) = tokio::join!(

@@ -19,6 +19,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use super::addr::{self, SocksAddr};
+/// V2Ray numbering used by VMess.
+pub(crate) const ATYP_VMESS: addr::AtypScheme = addr::AtypScheme {
+    ipv4: 0x01,
+    domain: 0x02,
+    ipv6: 0x03,
+};
+
 use super::{
     AsyncReadWrite, ProbeableOutbound, ProxyStream, TcpOutbound, TunnelDialOptions,
     WarmRequirement, WarmableOutbound,
@@ -397,15 +404,15 @@ impl VmessHandler {
         // (protocol.AddressSerializer with PortThenAddress).
         match &addr {
             SocksAddr::V4(v4) => {
-                plain.push(addr::ATYP_VMESS.ipv4);
+                plain.push(ATYP_VMESS.ipv4);
                 plain.extend_from_slice(&v4.ip().octets());
             }
             SocksAddr::V6(v6) => {
-                plain.push(addr::ATYP_VMESS.ipv6);
+                plain.push(ATYP_VMESS.ipv6);
                 plain.extend_from_slice(&v6.ip().octets());
             }
             SocksAddr::Domain(domain, _) => {
-                plain.push(addr::ATYP_VMESS.domain);
+                plain.push(ATYP_VMESS.domain);
                 plain.push(domain.len() as u8);
                 plain.extend_from_slice(domain.as_bytes());
             }
@@ -515,11 +522,11 @@ impl VmessHandler {
             Self::build_header_plain(&session, padding_len, &padding, target, target_domain)?;
         let header_wire = Self::seal_request_header(&cmd_key, &auth_id, &conn_nonce, &plain);
 
-        Ok(ProxyStream {
-            stream: Box::new(VmessStream::start(stream, header_wire, session)?),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(
+            Box::new(VmessStream::start(stream, header_wire, session)?),
+            target,
+            target_domain,
+        ))
     }
 }
 
@@ -720,7 +727,7 @@ async fn vmess_relay(
     uploaded: &mut Option<tokio::sync::oneshot::Sender<std::io::Result<()>>>,
     tail: &mut Vec<u8>,
 ) -> anyhow::Result<()> {
-    let peer_end = super::transport::WsPeerEnd::for_stream(server.as_ref());
+    let peer_end = super::transport::relay_upload::WsPeerEnd::for_stream(server.as_ref());
     let omitted = AtomicBool::new(false);
     let (mut server_read, mut server_write) = tokio::io::split(server);
     let (mut client_read, mut client_write) = tokio::io::split(client);

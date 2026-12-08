@@ -1,6 +1,7 @@
 use super::*;
 use crate::control::race::race_staggered;
 use honk_outbound::alive::{RouteHealthRevision, RouteHealthStamp};
+use honk_outbound::proxy::TcpOutbound as _;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouteTraffic {
@@ -381,10 +382,10 @@ impl TcpPoolRefill {
         let epoch = honk_outbound::util::current_network_epoch();
         let _ = runtime_generation.spawn_background(async move {
             let node = node.borrow();
-            let Some(entry) = registry.find(node.protocol()) else {
+            if registry.find(node.protocol()).is_none() {
                 return;
-            };
-            if (entry.descriptor.pool_ready_streams)(node) {
+            }
+            if (honk_outbound::descriptor::descriptor(node.protocol()).pool_ready_streams)(node) {
                 let key = ConnectionPool::ready_key(
                     generation.generation(),
                     node.id,
@@ -428,7 +429,7 @@ impl TcpPoolRefill {
                 }
                 return;
             }
-            if !(entry.descriptor.pool_bare_tcp)(node) {
+            if !(honk_outbound::descriptor::descriptor(node.protocol()).pool_bare_tcp)(node) {
                 // Multiplexed protocols pool whole sessions
                 // instead; a bare TCP is useless to them.
                 return;
@@ -562,7 +563,9 @@ impl ControlPlaneHandle {
             .find(protocol)
             .ok_or(honk_outbound::proxy::MissingProtocolHandler(protocol))?;
 
-        if !pool_disabled && (entry.descriptor.pool_ready_streams)(node) {
+        if !pool_disabled
+            && (honk_outbound::descriptor::descriptor(node.protocol()).pool_ready_streams)(node)
+        {
             let key =
                 ConnectionPool::ready_key(generation.generation(), node.id, target, target_domain);
             if let Some(stream) = pool.acquire_ready(&key).await {
@@ -588,7 +591,7 @@ impl ControlPlaneHandle {
             // A raw pooled TCP still needs its protocol handshake. Multiplexed
             // protocols opt out because their node runtime owns the transport.
             if !pool_disabled
-                && (entry.descriptor.pool_bare_tcp)(node)
+                && (honk_outbound::descriptor::descriptor(node.protocol()).pool_bare_tcp)(node)
                 && let Some(tcp) = pool.acquire_tcp(&addr).await
             {
                 scope.start();
@@ -601,10 +604,7 @@ impl ControlPlaneHandle {
                         },
                     );
                 }
-                let dial =
-                    entry
-                        .tcp
-                        .dial_with_tcp(node, target, target_domain, tcp, connect_timeout);
+                let dial = entry.dial_with_tcp(node, target, target_domain, tcp, connect_timeout);
                 return match generation.get(&node.id) {
                     Some(runtime) => {
                         runtime
@@ -634,7 +634,6 @@ impl ControlPlaneHandle {
                     .map(|stream| (stream, true))
             } else {
                 entry
-                    .tcp
                     .dial(node, target, target_domain, connect_timeout)
                     .await
                     .map(|stream| (stream, true))

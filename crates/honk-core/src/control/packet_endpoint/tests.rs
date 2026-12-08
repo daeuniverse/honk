@@ -892,14 +892,14 @@ impl honk_outbound::proxy::TcpOutbound for PanickingTcp {
         domain: Option<&str>,
         _: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(PanickingRead {
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(PanickingRead {
                 stream: tokio::net::TcpStream::connect(target).await?,
                 panicked: Arc::clone(&self.0),
             }),
-            target_addr: target,
-            target_domain: domain.map(str::to_owned),
-        })
+            target,
+            domain,
+        ))
     }
 }
 

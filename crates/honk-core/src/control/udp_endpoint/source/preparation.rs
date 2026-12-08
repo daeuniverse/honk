@@ -8,7 +8,7 @@ pub(in crate::control) enum SourcePreparation {
     Reused(SourceAttachment),
     Fresh {
         scope: SourceScope,
-        prepared: PreparedSourceTransport,
+        prepared: PreparedUdpTransport<dyn MultiTargetTransport>,
         source_permit: OwnedSemaphorePermit,
         packet_source: Option<SourceWork>,
         runtime: Arc<NodeRuntime>,
@@ -49,7 +49,7 @@ impl SourcePreparation {
                 if attachment.owner.is_ready()
                     && packet_binding_active(attachment.owner.packet_source.as_ref())
                 {
-                    attachment.owner.transport.observe_reuse();
+                    attachment.owner.observe_reuse();
                     Ok(attachment)
                 } else {
                     Err(honk_outbound::proxy::PacketRejection::Cancelled.into())
@@ -92,7 +92,7 @@ impl SourcePreparation {
                             .into());
                         }
                         if let Some(attachment) = owner.attach() {
-                            owner.transport.observe_reuse();
+                            owner.observe_reuse();
                             return Ok(attachment);
                         }
                         changed.await;
@@ -123,7 +123,7 @@ impl SourcePreparation {
                                 drop(entry);
                                 drop(tasks);
                                 if let Some(attachment) = owner.attach() {
-                                    owner.transport.observe_reuse();
+                                    owner.observe_reuse();
                                     return Ok(attachment);
                                 }
                             }

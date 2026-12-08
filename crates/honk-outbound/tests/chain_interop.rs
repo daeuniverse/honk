@@ -2,6 +2,7 @@
 
 #![cfg(all(target_os = "linux", feature = "rprx"))]
 
+use honk_outbound::proxy::SharedSourceOutbound as _;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -588,7 +589,7 @@ async fn route(
             "unexpected stream target {}",
             stream.target_addr
         );
-        Ok(stream.stream)
+        Ok(stream.into_boxed_io())
     };
     let result = roundtrip(listener, source, dial).await;
     if result.is_err() {
@@ -694,16 +695,40 @@ async fn sing_box_native_datagrams_report_actual_peer() -> Result<()> {
         let transport: Arc<dyn PacketTransport> = match protocol {
             Protocol::Hy2 => {
                 let t = Hysteria2Handler::new()
-                    .prepare_udp_source(runtime.runtime(), initial, None, STARTUP, false)
+                    .prepare_shared_source(
+                        runtime.runtime(),
+                        initial,
+                        None,
+                        STARTUP,
+                        false,
+                        honk_outbound::proxy::SharedSourceContext {
+                            domain_id: 0,
+                            client: "127.0.0.1:4567".parse().unwrap(),
+                            reply_destination: None,
+                            packet_source: None,
+                        },
+                    )
                     .await?
                     .commit()
                     .await?;
-                t.send_to(actual, None, &request, None).await?;
+                t.send_to(actual, None, &request, false, None).await?;
                 t
             }
             Protocol::Tuic => {
                 let t = TuicHandler::new()
-                    .prepare_udp_source(runtime.runtime(), initial, None, STARTUP, false)
+                    .prepare_shared_source(
+                        runtime.runtime(),
+                        initial,
+                        None,
+                        STARTUP,
+                        false,
+                        honk_outbound::proxy::SharedSourceContext {
+                            domain_id: 0,
+                            client: "127.0.0.1:4567".parse().unwrap(),
+                            reply_destination: None,
+                            packet_source: None,
+                        },
+                    )
                     .await?
                     .commit()
                     .await?;
@@ -711,7 +736,7 @@ async fn sing_box_native_datagrams_report_actual_peer() -> Result<()> {
                     t.send_timeout_is_congestion(),
                     "TUIC negotiated uni-stream instead of DATAGRAM"
                 );
-                t.send_to(actual, None, &request, None).await?;
+                t.send_to(actual, None, &request, false, None).await?;
                 t
             }
             _ => unreachable!(),

@@ -265,14 +265,14 @@ fn direct_socket_marks_route_v4_v6_tcp_udp_without_socket_identity_or_recapture(
                         .unwrap();
                         assert_eq!(&bytes[..size], b"udp-reply");
                         assert_eq!(source, destination);
-                        stream.stream.write_all(b"direct-tcp").await.unwrap();
+                        stream.io_mut().write_all(b"direct-tcp").await.unwrap();
                         let mut bytes = [0; 10];
                         accepted.read_exact(&mut bytes).unwrap();
                         assert_eq!(&bytes, b"direct-tcp");
                         accepted.write_all(b"tcp-reply!").unwrap();
                         tokio::time::timeout(
                             Duration::from_secs(2),
-                            stream.stream.read_exact(&mut bytes),
+                            stream.io_mut().read_exact(&mut bytes),
                         )
                         .await
                         .unwrap()

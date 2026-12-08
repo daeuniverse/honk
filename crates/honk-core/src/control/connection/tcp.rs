@@ -1005,7 +1005,7 @@ impl ControlPlaneHandle {
                     (handoff_direct || proxy_relay_node.is_some())
                         && (flow.is_local()
                             || (sniff_result.buffered.is_empty() && route_traffic.is_none()))
-                        && proxy_stream.stream.as_ref().as_any().is::<TcpStream>()
+                        && proxy_stream.is_unowned_tcp()
                 }) {
                     let stream = flow
                         .packet_stream()

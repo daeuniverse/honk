@@ -352,7 +352,7 @@ impl DownloadProxy {
                 TunnelVia::Node {
                     runtime,
                     guard,
-                    tcp: std::sync::Arc::clone(&entry.tcp),
+                    tcp: entry.clone(),
                 }
             }
         };
@@ -381,7 +381,7 @@ enum TunnelVia<'a> {
     Node {
         runtime: std::sync::Arc<NodeRuntime>,
         guard: Option<EphemeralRuntimeGuard>,
-        tcp: std::sync::Arc<dyn TcpOutbound>,
+        tcp: honk_outbound::RegisteredProtocol,
     },
     Route {
         registry: &'a ProxyRegistry,
@@ -420,7 +420,7 @@ impl Tunnel<'_> {
         if self.generation.is_shutdown() {
             return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
         }
-        Ok(proxy?.stream)
+        Ok(proxy?.into_boxed_io())
     }
 
     pub(crate) async fn close(mut self) -> anyhow::Result<()> {

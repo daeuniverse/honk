@@ -711,11 +711,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn make_ready_stream(tcp: TcpStream, target: SocketAddr) -> ProxyStream {
-        ProxyStream {
-            stream: Box::new(tcp),
-            target_addr: target,
-            target_domain: None,
-        }
+        ProxyStream::new(Box::new(tcp), target, None)
     }
 
     /// Accept one connection and hold it open (no data, no close) so the
@@ -1224,7 +1220,7 @@ mod tests {
             .await
             .expect("ready streams may carry buffered target data");
         let mut payload = [0u8; 5];
-        ready.stream.read_exact(&mut payload).await.unwrap();
+        ready.io_mut().read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"READY");
 
         assert_eq!(pool.ready_metrics().entries, 0);
@@ -1283,12 +1279,15 @@ mod tests {
         // Raw application bytes on checkout must receive the authenticated
         // fixture response, not a second SOCKS5 handshake.
         let mut reused = pool.acquire_ready(&key).await.expect("ready stream");
-        reused.stream.write_all(b"PING").await.unwrap();
+        reused.io_mut().write_all(b"PING").await.unwrap();
         let mut reply = [0u8; 3];
-        tokio::time::timeout(Duration::from_secs(3), reused.stream.read_exact(&mut reply))
-            .await
-            .expect("SOCKS5 consumer reply timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            reused.io_mut().read_exact(&mut reply),
+        )
+        .await
+        .expect("SOCKS5 consumer reply timed out")
+        .unwrap();
         assert_eq!(&reply, b"a:a");
         assert_eq!(fixture.observed_auths().await.len(), 1);
         pool.check_invariants();
@@ -1643,11 +1642,11 @@ mod tests {
         };
         pool.check_invariants();
 
-        stream_b.stream.write_all(b"PING").await.unwrap();
+        stream_b.io_mut().write_all(b"PING").await.unwrap();
         let mut reply = [0u8; 3];
         tokio::time::timeout(
             Duration::from_secs(3),
-            stream_b.stream.read_exact(&mut reply),
+            stream_b.io_mut().read_exact(&mut reply),
         )
         .await
         .expect("SOCKS5 consumer reply timed out")
@@ -1987,7 +1986,7 @@ mod tests {
             let (peer, _) = listener.accept().await.unwrap();
             drop(peer);
             let mut byte = [0u8; 1];
-            assert!(!matches!(stream.stream.read(&mut byte).await, Ok(n) if n > 0));
+            assert!(!matches!(stream.io_mut().read(&mut byte).await, Ok(n) if n > 0));
             let pool = ConnectionPool::new();
             let key = ConnectionPool::ready_key(1, node.id, target, None);
             pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)

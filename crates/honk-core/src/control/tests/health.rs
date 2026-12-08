@@ -38,11 +38,11 @@ impl TcpOutbound for DirectConnectHandler {
         domain: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
-        Ok(ProxyStream {
-            stream: Box::new(tokio::time::timeout(timeout, TcpStream::connect(target)).await??),
-            target_addr: target,
-            target_domain: domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::time::timeout(timeout, TcpStream::connect(target)).await??),
+            target,
+            domain,
+        ))
     }
 }
 

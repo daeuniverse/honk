@@ -1,6 +1,6 @@
 use super::dial::source_path as source_path_in;
 use super::*;
-use crate::control::udp_endpoint::SourcePath;
+use crate::control::udp_endpoint::SharedSourceKey;
 use honk_config::node::OutboundConfig;
 use honk_config::types::NodeProtocol;
 
@@ -11,9 +11,10 @@ fn node(protocol: NodeProtocol) -> Node {
     }
 }
 
-fn source_path(registry: &ProxyRegistry, node: &Node, port: u16) -> Option<SourcePath> {
-    let empty = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
-    source_path_in(registry, &empty, node, port)
+fn source_path(registry: &ProxyRegistry, node: &Node, port: u16) -> Option<SharedSourceKey> {
+    registry
+        .find(node.protocol())?
+        .leaf_shared_source_key(node, port)
 }
 
 fn production() -> ProxyRegistry {
@@ -101,7 +102,7 @@ fn source_path_selects_shared_exactly_for_the_registered_slots() {
     ] {
         assert_eq!(
             source_path(&registry, &node(protocol), 443),
-            shared.then_some(SourcePath::Shared),
+            shared.then_some(SharedSourceKey::Shared),
             "{protocol:?}"
         );
     }
@@ -117,7 +118,7 @@ fn the_registered_slot_alone_selects_the_shared_path() {
     );
     assert_eq!(
         source_path(&socks5_registry(true), &socks5, 443),
-        Some(SourcePath::Shared)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(&ProxyRegistry::new(), &socks5, 443),
@@ -160,7 +161,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
         ] {
             assert_eq!(
                 source_path(&registry, &node, port),
-                Some(SourcePath::Shared),
+                Some(SharedSourceKey::Shared),
                 "{port}"
             );
         }
@@ -184,7 +185,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
     );
     assert_eq!(
         source_path(&registry, &vless(VlessUdpEncoding::Xudp, off, None), 5301),
-        Some(SourcePath::Vless(VlessUdpPath::Xudp))
+        Some(SharedSourceKey::Vless(VlessUdpPath::Xudp))
     );
     // Reject and the capability gate keep their terminal meaning.
     let rejecting = vless(
@@ -195,7 +196,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
     assert_eq!(source_path(&registry, &rejecting, 443), None);
     assert_eq!(
         source_path(&registry, &rejecting, 5301),
-        Some(SourcePath::Shared)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(
@@ -208,14 +209,14 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
 }
 
 #[test]
-fn quic_sources_keep_their_concrete_paths() {
+fn quic_sources_use_the_shared_registry_path() {
     assert_eq!(
         source_path(&production(), &node(NodeProtocol::Hysteria2), 443),
-        Some(SourcePath::Hysteria2)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(&production(), &node(NodeProtocol::Tuic), 443),
-        Some(SourcePath::Tuic)
+        Some(SharedSourceKey::Shared)
     );
 }
 
@@ -276,7 +277,10 @@ fn a_chain_shares_a_source_only_when_configured_with_a_shared_exit() {
     ])
     .unwrap();
     let registry = production();
-    for (node, path) in [(&via_trojan, Some(SourcePath::Shared)), (&via_vless, None)] {
+    for (node, path) in [
+        (&via_trojan, Some(SharedSourceKey::Shared)),
+        (&via_vless, None),
+    ] {
         assert_eq!(
             source_path_in(&registry, &generation, node, 443),
             path,

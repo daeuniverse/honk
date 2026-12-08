@@ -355,11 +355,11 @@ impl honk_outbound::proxy::TcpOutbound for UdpTestHandler {
             }
             _ => anyhow::bail!("TCP dial is not used by the UDP lifecycle tests"),
         };
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(stream),
+            target,
+            target_domain,
+        ))
     }
 }
 

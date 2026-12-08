@@ -1,6 +1,7 @@
 use super::*;
 use crate::dns::{DnsService, forwarder::parse_dns_question, runtime::DnsServiceProvider};
 use honk_outbound::bootstrap::{NodeHostLookup, NodeHostResolver};
+use honk_outbound::proxy::WarmableOutbound as _;
 use sha2::{Digest, Sha256};
 use std::{io::ErrorKind, net::Ipv4Addr};
 use tokio::{
@@ -268,9 +269,7 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     let warm = state
         .proxy_registry
         .find(live_front.node.protocol())
-        .unwrap()
-        .warmable
-        .as_ref()
+        .filter(|entry| entry.has_warmable())
         .unwrap();
     tokio::time::timeout(
         TIMEOUT,
@@ -425,8 +424,8 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     .unwrap()
     .expect("the idle production entry carrier must still accept business traffic");
     tokio::time::timeout(TIMEOUT, async {
-        live.stream.write_u8(b'A').await.unwrap();
-        assert_eq!(live.stream.read_u8().await.unwrap(), b'A');
+        live.io_mut().write_u8(b'A').await.unwrap();
+        assert_eq!(live.io_mut().read_u8().await.unwrap(), b'A');
     })
     .await
     .unwrap();
