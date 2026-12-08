@@ -1,6 +1,5 @@
 use std::{
     future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -10,16 +9,11 @@ use std::{
 };
 
 use bytes::Bytes;
-use parking_lot::Mutex;
-use tokio::sync::oneshot::error::TryRecvError;
 
 use super::{
     config::{DGRAM_SEND_QUEUE_LEN, TransportOptions, Usage},
-    core::QuicConnCore,
     error::{ConnectionError, SendDatagramError},
-    receipts::SendReceipts,
     testutil::*,
-    tx::TxBatch,
 };
 
 mod direct;
@@ -55,20 +49,16 @@ fn partial_chunks_and_zero_credit_keep_exact_suffix_and_wake_writer() {
         tail,
         Bytes::from_static(b"ij"),
     ];
-    let first = write(&mut p.client, 0, &mut chunks, 0, false);
-    assert_eq!(first.bytes, 5);
+    assert_eq!(write(&mut p.client, 0, &mut chunks), 5);
     assert!(chunks[0].is_empty());
     assert_eq!(chunks[2], b"fgh"[..]);
     assert_eq!(chunks[2].as_ptr(), tail_ptr.wrapping_add(2));
     assert_eq!(p.client.conn.stream_capacity(0), Ok(0));
-    let empty = write(&mut p.client, 0, &mut [Bytes::new(), Bytes::new()], 0, true);
-    assert_eq!(empty.bytes, 0);
-    assert!(empty.receipt.is_none());
-    assert!(
-        p.client
-            .write_stream_chunks(0, &mut chunks, 0, true)
-            .is_pending()
+    assert_eq!(
+        write(&mut p.client, 0, &mut [Bytes::new(), Bytes::new()]),
+        0
     );
+    assert!(p.client.accept_chunks(0, &mut chunks).is_pending());
     assert_eq!(chunks[2], b"fgh"[..]);
     assert_eq!(chunks[3], b"ij"[..]);
     let wakes = Arc::new(Count(0.into()));
@@ -89,7 +79,7 @@ fn partial_chunks_and_zero_credit_keep_exact_suffix_and_wake_writer() {
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     events.notify();
     assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
-    assert_eq!(write(&mut p.client, 0, &mut chunks, 0, false).bytes, 5);
+    assert_eq!(write(&mut p.client, 0, &mut chunks), 5);
     assert!(chunks.iter().all(Bytes::is_empty));
     p.deliver_to_server();
     assert_eq!(p.server.stream_recv(0, &mut out[5..]), Ok((5, false)));
@@ -268,118 +258,17 @@ fn datagram_protocol_negotiation_and_proxy_stream_limits() {
 }
 
 #[test]
-fn retransmission_cannot_jump_an_uncommitted_gap() {
-    let mut r = SendReceipts::default();
-    let mut receipt = r.register(1, 10..20);
-    for range in [0..10, 10..13, 16..20, 10..13, 13..16] {
-        r.confirm_committed(&[(1, range)], true).notify();
-        assert_eq!(receipt.try_recv(), Err(TryRecvError::Empty));
-    }
-    r.confirm_committed(&[(1, 14..26)], true).notify();
-    assert_eq!(receipt.try_recv(), Ok(true));
-}
-
-#[test]
-fn unconfirmed_overlap_fails_immediately_and_cannot_be_reconfirmed() {
-    let mut r = SendReceipts::default();
-    let mut a = r.register(0, 2..6);
-    let mut b = r.register(0, 6..10);
-    let mut c = r.register(4, 3..9);
-    r.confirm_committed(&[(0, 2..4)], true).notify();
-    r.confirm_committed(&[(0, 1..4)], false).notify();
-    assert_eq!(a.try_recv(), Err(TryRecvError::Empty));
-    r.confirm_committed(&[(0, 4..8)], false).notify();
-    r.confirm_committed(&[(0, 2..10)], true).notify();
-    assert_eq!(a.try_recv(), Ok(false));
-    assert_eq!(b.try_recv(), Ok(false));
-    assert_eq!(c.try_recv(), Err(TryRecvError::Empty));
-    r.fail_all_receipts().notify();
-    assert_eq!(c.try_recv(), Ok(false));
-}
-
-struct Reenter {
-    core: Arc<Mutex<QuicConnCore>>,
-    calls: AtomicUsize,
-}
-impl Wake for Reenter {
-    fn wake(self: Arc<Self>) {
-        let _guard = self
-            .core
-            .try_lock()
-            .expect("receipt woke under connection lock");
-        self.calls.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-#[test]
-fn observed_suffix_requires_submission_and_notifies_after_unlock() {
-    let p = Pipe::ready("reenter");
-    let owner = Arc::new(Mutex::new(p.client));
-    let wake = Arc::new(Reenter {
-        core: owner.clone(),
-        calls: 0.into(),
-    });
-    let mut core = owner.lock();
-    assert!(
-        write(&mut core, 0, &mut [Bytes::from_static(b"head")], 4, true)
-            .receipt
-            .is_none()
-    );
-    let mut r = write(
-        &mut core,
-        0,
-        &mut [Bytes::from_static(b"pre"), Bytes::from_static(b"body")],
-        3,
-        true,
-    )
-    .receipt
-    .unwrap();
-    let mut batch = TxBatch::default();
-    core.pack_tx_batch_at(&mut batch, p.now, 16).unwrap();
-    assert!(batch.ranges.iter().any(|(id, r)| *id == 0 && r.end == 11));
-    assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
-    let prefix = core.receipts.confirm_committed(&[(0, 0..7)], false);
-    drop(core);
-    prefix.notify();
-    let mut core = owner.lock();
-    assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
-    let w = Waker::from(wake.clone());
-    assert!(
-        Pin::new(&mut r)
-            .poll(&mut Context::from_waker(&w))
-            .is_pending()
-    );
-    let n = batch.segs.len();
-    let notifications = batch.commit_prefix(&mut core.receipts, n, true);
-    assert_eq!(wake.calls.load(Ordering::Relaxed), 0);
-    drop(core);
-    notifications.notify();
-    assert_eq!(wake.calls.load(Ordering::Relaxed), 1);
-    assert_eq!(r.try_recv(), Ok(true));
-}
-
-#[test]
-fn terminal_errors_wake_writers_and_fail_outstanding_receipts() {
+fn terminal_errors_wake_writers_after_unlock() {
     let mut p = Pipe::ready("lost");
-    let mut r = write(
-        &mut p.client,
-        0,
-        &mut [Bytes::from_static(b"unsubmitted")],
-        0,
-        true,
-    )
-    .receipt
-    .unwrap();
+    write(&mut p.client, 0, &mut [Bytes::from_static(b"unsubmitted")]);
     let wakes = Arc::new(Count(0.into()));
     p.client.waiters.write.insert(0, Waker::from(wakes.clone()));
     let events = p
         .client
         .carrier_lost(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
     assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
-    assert_eq!(r.try_recv(), Err(TryRecvError::Empty));
     events.notify();
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
-    assert_eq!(r.try_recv(), Ok(false));
     assert!(
         matches!(p.client.close_reason(),Some(ConnectionError::CarrierLost(e)) if e.kind()==std::io::ErrorKind::BrokenPipe)
     );
@@ -393,13 +282,7 @@ fn snapshot_distinguishes_accepted_bytes_consumption_and_acknowledgement() {
     }
     let before = p.client.stats();
     assert!(before.handshake_confirmed);
-    write(
-        &mut p.client,
-        0,
-        &mut [Bytes::from_static(b"hello")],
-        0,
-        false,
-    );
+    write(&mut p.client, 0, &mut [Bytes::from_static(b"hello")]);
     let accepted = p.client.stats();
     assert_eq!(accepted.tx_bytes, before.tx_bytes + 5);
     assert_eq!(accepted.acknowledged, before.acknowledged);

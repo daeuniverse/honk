@@ -41,8 +41,6 @@ pub(crate) struct DirectUdp {
     pub(super) plain_send: Mutex<std::collections::VecDeque<Result<usize, i32>>>,
     #[cfg(test)]
     pub(super) before_plain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(crate) gate: Option<Arc<crate::quic::testutil::SubmissionGate>>,
 }
 
 impl DirectUdp {
@@ -84,8 +82,6 @@ impl DirectUdp {
             plain_send: Default::default(),
             #[cfg(test)]
             before_plain: Default::default(),
-            #[cfg(test)]
-            gate: None,
         })
     }
 
@@ -147,10 +143,6 @@ impl DirectUdp {
         let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
-            #[cfg(test)]
-            if let Some(g) = &self.gate {
-                g.receive().await;
-            }
             let mut calls = 0;
             let n = self
                 .socket
@@ -208,25 +200,7 @@ impl DirectUdp {
             } else {
                 (batch.segs[i].info.to, end - i)
             };
-            #[cfg(test)]
-            let count = if self.gate.is_some() { 1 } else { count };
             let dest = SockAddr::from(peer);
-            #[cfg(test)]
-            let confirmed = if let Some(g) = &self.gate {
-                let relevant = || {
-                    let core = shared.core.lock();
-                    batch.segs[i..i + count].iter().any(|s| {
-                        batch.ranges[s.stream_ranges.clone()]
-                            .iter()
-                            .any(|(id, r)| core.receipts.intersects(*id, r))
-                    })
-                };
-                g.submitting(relevant).await
-            } else {
-                true
-            };
-            #[cfg(not(test))]
-            let confirmed = true;
             let mut calls = 0;
             let outcome = self
                 .socket
@@ -234,7 +208,7 @@ impl DirectUdp {
                     // A retained write can outlive a TX turn and a concurrent close.
                     let _submit = shared.submit.lock();
                     if !can_submit(&shared.core.lock(), closing) {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     let segs = &batch.segs[i..i + count];
                     let mut parts = [&[][..]; MAX_SEND];
@@ -267,12 +241,10 @@ impl DirectUdp {
                     } else {
                         (self.send_plain(socket, &dest, parts), true)
                     };
-                    let (sent, confirmed, bytes) = match result {
+                    let (sent, bytes) = match result {
                         Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                        Ok(sent) => (sent, confirmed, parts[..sent].iter().map(|p| p.len()).sum()),
-                        Err(e) if !plain && e.raw_os_error() == Some(libc::ENOBUFS) => {
-                            (count, false, 0)
-                        }
+                        Ok(sent) => (sent, parts[..sent].iter().map(|p| p.len()).sum()),
+                        Err(e) if !plain && e.raw_os_error() == Some(libc::ENOBUFS) => (count, 0),
                         // sendmmsg returns its committed prefix before reporting an error at its head.
                         Err(e)
                             if plain
@@ -281,29 +253,22 @@ impl DirectUdp {
                                     Some(libc::EMSGSIZE | libc::ENOBUFS)
                                 ) =>
                         {
-                            (1, false, 0)
+                            (1, 0)
                         }
                         Err(e) => return Err(e),
                     };
-                    let notifications = shared
+                    shared
                         .core
                         .lock()
-                        .submitted(batch, sent, confirmed, bytes, calls, state.gso);
-                    Ok(Some(notifications))
+                        .submitted(batch, sent, bytes, calls, state.gso);
+                    Ok(true)
                 })
                 .await;
-            match outcome {
-                Ok(Some(notifications)) => notifications.notify(),
-                other => {
-                    if calls != 0 {
-                        let notifications = shared
-                            .core
-                            .lock()
-                            .submitted(batch, 0, false, 0, calls, state.gso);
-                        notifications.notify();
-                    }
-                    return other.map(|_| ());
+            if !matches!(outcome, Ok(true)) {
+                if calls != 0 {
+                    shared.core.lock().submitted(batch, 0, 0, calls, state.gso);
                 }
+                return outcome.map(|_| ());
             }
         }
         Ok(())
@@ -569,16 +534,13 @@ impl DriverIo {
                             let accepted = io
                                 .send(&batch.slab[seg.bytes.clone()], &mut state.first)
                                 .await?;
-                            // Carrier acceptance is not local UDP submission proof.
-                            let notifications = shared.core.lock().submitted(
+                            shared.core.lock().submitted(
                                 &mut batch,
                                 1,
-                                false,
                                 if accepted { len } else { 0 },
                                 1,
                                 false,
                             );
-                            notifications.notify();
                         }
                     }
                 }

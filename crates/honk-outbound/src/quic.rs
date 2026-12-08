@@ -25,7 +25,6 @@ pub use engine::{
     config::{
         QuicClientConfig, QuicCongestion, TransportOptions as QuicClientOptions, Usage as QuicUsage,
     },
-    core::Written as QuicWrite,
     error::{ConnectionError, H3Error, QuicHandshakeData, SendDatagramError, StreamError},
     h3::H3Client,
     handle::{QuicConnection, QuicRecvStream, QuicSendStream},

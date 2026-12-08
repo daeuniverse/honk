@@ -408,43 +408,18 @@ impl QuicSendStream {
             }
         }
     }
-    /// Scatter-write, registering a local UDP submission receipt only for the accepted suffix after `unobserved_prefix`.
-    pub fn poll_write_chunks(
-        &mut self,
-        cx: &mut Context<'_>,
-        chunks: &mut [Bytes],
-        unobserved_prefix: usize,
-    ) -> Poll<Result<super::core::Written, StreamError>> {
-        let mut receipt = None;
-        self.poll_chunks(
-            cx,
-            chunks,
-            unobserved_prefix,
-            Some(|| {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                receipt = Some(rx);
-                super::receipts::ReceiptSink::Oneshot(tx)
-            }),
-        )
-        .map_ok(|bytes| super::core::Written { bytes, receipt })
-    }
     pub(in crate::quic) fn poll_chunks(
         &mut self,
         cx: &mut Context<'_>,
         chunks: &mut [Bytes],
-        prefix: usize,
-        callback: Option<impl FnOnce() -> super::receipts::ReceiptSink>,
     ) -> Poll<Result<usize, StreamError>> {
         if self.state != SendState::Open {
             return Poll::Ready(Err(StreamError::Closed));
         }
         let shared = self.conn.shared();
         let mut core = shared.core.lock();
-        match core.accept_chunks(self.id, chunks, prefix, callback.is_some()) {
-            Poll::Ready(Ok((n, range))) => {
-                if let (Some(range), Some(callback)) = (range, callback) {
-                    core.receipts.insert(self.id, range, callback());
-                }
+        match core.accept_chunks(self.id, chunks) {
+            Poll::Ready(Ok(n)) => {
                 drop(core);
                 shared.tx_wake.notify_one();
                 Poll::Ready(Ok(n))
@@ -457,51 +432,10 @@ impl QuicSendStream {
         }
     }
 
-    pub(in crate::quic) fn poll_observed_write(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-        callback: impl FnOnce() -> super::receipts::ReceiptSink,
-    ) -> Poll<io::Result<usize>> {
-        if self.state != SendState::Open {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        let shared = self.conn.shared();
-        let mut core = shared.core.lock();
-        match core.write_stream(self.id, buf) {
-            Poll::Ready(Ok(n)) => {
-                if n != 0 {
-                    let end = core
-                        .conn
-                        .stream_send_offset(self.id)
-                        .map_err(io::Error::other)?;
-                    core.receipts
-                        .insert(self.id, end - n as u64..end, callback());
-                }
-                drop(core);
-                shared.tx_wake.notify_one();
-                Poll::Ready(Ok(n))
-            }
-            Poll::Pending => {
-                core.waiters.write.insert(self.id, cx.waker().clone());
-                Poll::Pending
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-        }
-    }
-
     pub(crate) async fn write_chunk(&mut self, frame: Bytes) -> Result<(), StreamError> {
         let mut chunks = [frame];
         while !chunks[0].is_empty() {
-            poll_fn(|cx| {
-                self.poll_chunks(
-                    cx,
-                    &mut chunks,
-                    0,
-                    None::<fn() -> super::receipts::ReceiptSink>,
-                )
-            })
-            .await?;
+            poll_fn(|cx| self.poll_chunks(cx, &mut chunks)).await?;
         }
         Ok(())
     }
@@ -532,12 +466,8 @@ impl QuicSendStream {
             SendState::Finished
         };
         core.waiters.write.remove(&self.id);
-        let notifications = reset.map(|_| core.receipts.fail_stream(self.id));
         drop(core);
         drop(submit);
-        if let Some(n) = notifications {
-            n.notify();
-        }
         shared.tx_wake.notify_one();
         Ok(())
     }

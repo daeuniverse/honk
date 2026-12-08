@@ -27,19 +27,11 @@ async fn write_frame(
     stream: &mut tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
     poison: &FramePoison,
     frame: &[u8],
-    observed: bool,
     admitted: Option<&AtomicBool>,
 ) -> std::io::Result<()> {
     let write = poison.begin(admitted)?;
-    let write_all = async {
-        stream.write_all(frame).await?;
-        stream.flush().await
-    };
-    if observed {
-        crate::runtime::flow_observation::request_write(std::pin::pin!(write_all)).await?;
-    } else {
-        write_all.await?;
-    }
+    stream.write_all(frame).await?;
+    stream.flush().await?;
     write.complete();
     Ok(())
 }
@@ -98,7 +90,7 @@ impl VlessConnectedTransport {
                 .write_checked(stream, packet, None, tls_handoff, current)
                 .await;
         }
-        write_frame(stream, &self.poison, packet, false, None).await
+        write_frame(stream, &self.poison, packet, None).await
     }
 }
 
@@ -205,12 +197,16 @@ impl VlessUotTransport {
             let tls_handoff = self
                 .tls_handoff
                 .ok_or(crate::proxy::PacketRejection::Policy)?;
-            let write = self
-                .poison
-                .write_checked(stream, frame, admitted, tls_handoff, current);
-            crate::runtime::flow_observation::request_write(std::pin::pin!(write)).await?;
+            self.poison
+                .write_checked(stream, frame, admitted, tls_handoff, current)
+                .await?;
         } else {
-            write_frame(stream, &self.poison, frame, confirmed, admitted).await?;
+            write_frame(stream, &self.poison, frame, admitted).await?;
+        }
+        if confirmed {
+            crate::runtime::flow_observation::milestone(
+                crate::runtime::flow_observation::Milestone::TargetRequestSent,
+            );
         }
         *setup = None;
         Ok(())
@@ -397,12 +393,14 @@ impl VLessHandler {
             header_domain,
             vless.wire_flow(),
         )?;
-        let operation = self.prepare_retained_carrier(&runtime, uuid, header, timeout);
-        let (stream, preparation) = if path == VlessUdpPath::Native {
-            crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?
-        } else {
-            operation.await?
-        };
+        let (stream, preparation) = self
+            .prepare_retained_carrier(&runtime, uuid, header, timeout)
+            .await?;
+        if path == VlessUdpPath::Native {
+            crate::runtime::flow_observation::milestone(
+                crate::runtime::flow_observation::Milestone::TargetRequestSent,
+            );
+        }
         let transport: Arc<dyn PacketTransport> = if path == VlessUdpPath::Xudp {
             cool::connect_single_xudp(stream, target, domain, [0; 8]).await?
         } else {

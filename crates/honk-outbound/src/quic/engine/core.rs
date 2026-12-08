@@ -14,7 +14,6 @@ use super::{
     buf::BytesBufFactory,
     config::QuicClientConfig,
     error::{ConnectionError, QuicHandshakeData, SendDatagramError, StreamError},
-    receipts::{ReceiptNotifications, SendReceipts},
     tls::TicketUpdate,
 };
 
@@ -27,7 +26,6 @@ pub(crate) struct QuicConnCore {
     pub(super) next_local: [u64; 2],
     next_peer: [u64; 2],
     peer_limit: [u64; 2],
-    pub receipts: SendReceipts,
     pub waiters: Waiters,
     pub(super) offered_ticket: Option<Bytes>,
     terminal: Option<ConnectionError>,
@@ -83,14 +81,13 @@ impl Waiters {
     }
 }
 
-#[must_use = "apply ticket changes, deliver receipts and wake waiters after unlocking"]
+#[must_use = "apply ticket changes and wake waiters after unlocking"]
 #[derive(Default)]
 pub(crate) struct CoreEvents {
     ticket: Option<TicketUpdate>,
     wakes: Vec<Waker>,
     signals: Vec<Arc<Notify>>,
     pub(super) more_writable: bool,
-    receipts: ReceiptNotifications,
     h3: super::h3::Deliveries,
 }
 
@@ -99,7 +96,6 @@ impl CoreEvents {
         if let Some(update) = self.ticket {
             update.apply();
         }
-        self.receipts.notify();
         self.h3.notify();
         for signal in self.signals {
             signal.notify_waiters();
@@ -153,13 +149,6 @@ pub(crate) struct QuicConnStats {
     pub udp: UdpIoStats,
 }
 
-type Accepted = (usize, Option<std::ops::Range<u64>>);
-
-pub struct Written {
-    pub bytes: usize,
-    pub receipt: Option<super::receipts::SendReceipt>,
-}
-
 impl QuicConnCore {
     pub(super) fn new(
         conn: quiche::Connection<BytesBufFactory>,
@@ -178,7 +167,6 @@ impl QuicConnCore {
             offered_ticket,
             h3: None,
             requests: Default::default(),
-            receipts: Default::default(),
             waiters: Default::default(),
             terminal: None,
             udp: Default::default(),
@@ -337,28 +325,11 @@ impl QuicConnCore {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_stream_chunks(
-        &mut self,
-        id: u64,
-        chunks: &mut [Bytes],
-        prefix: usize,
-        track: bool,
-    ) -> Poll<Result<Written, StreamError>> {
-        self.accept_chunks(id, chunks, prefix, track)
-            .map_ok(|(bytes, range)| Written {
-                bytes,
-                receipt: range.map(|range| self.receipts.register(id, range)),
-            })
-    }
-
     pub(super) fn accept_chunks(
         &mut self,
         id: u64,
         chunks: &mut [Bytes],
-        unobserved_prefix: usize,
-        register_receipt: bool,
-    ) -> Poll<Result<Accepted, StreamError>> {
+    ) -> Poll<Result<usize, StreamError>> {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
@@ -366,7 +337,7 @@ impl QuicConnCore {
             return Poll::Ready(Err(e.clone()));
         }
         if chunks.iter().all(Bytes::is_empty) {
-            return Poll::Ready(Ok((0, None)));
+            return Poll::Ready(Ok(0));
         }
         match self.conn.stream_send(id, &[], false) {
             Ok(_) => (),
@@ -380,13 +351,6 @@ impl QuicConnCore {
         if cap == 0 {
             return Poll::Pending;
         }
-        let start = if register_receipt {
-            self.conn
-                .stream_send_offset(id)
-                .map_err(StreamError::from_quiche)?
-        } else {
-            0
-        };
         let mut bytes = 0;
         for slot in chunks.iter_mut().filter(|s| !s.is_empty()) {
             let take = slot.len().min(cap);
@@ -417,9 +381,7 @@ impl QuicConnCore {
                 }
             }
         }
-        let range = (register_receipt && bytes > unobserved_prefix)
-            .then(|| start + unobserved_prefix as u64..start + bytes as u64);
-        Poll::Ready(Ok((bytes, range)))
+        Poll::Ready(Ok(bytes))
     }
 
     pub(crate) fn read_stream(
@@ -582,19 +544,6 @@ impl QuicConnCore {
             self.discover_peer_streams();
         }
         if !done {
-            events.receipts = self.receipts.fail_matching_streams(|id| {
-                match self.conn.stream_capacity(id) {
-                    Err(e @ (quiche::Error::StreamStopped(_) | quiche::Error::StreamReset(_))) => {
-                        if let Some(slot) = self.waiters.send_errors.get_mut(&id) {
-                            *slot = Some(StreamError::from_quiche(e));
-                        }
-                        true
-                    }
-                    // A known final offset alone does not prove that pending bytes were lost.
-                    Err(quiche::Error::InvalidStreamState(_)) => self.conn.stream_closed(id),
-                    _ => false,
-                }
-            });
             // STOP re-arms writability even after FIN. Consume the fork's queued edges,
             // not a lifetime-long list of already released send handles.
             for i in 0..8 {
@@ -678,7 +627,6 @@ impl QuicConnCore {
         }
         if let Some(reason) = &self.terminal {
             events.h3 = self.requests.closed(reason);
-            events.receipts = self.receipts.fail_all_receipts();
         }
         events
     }

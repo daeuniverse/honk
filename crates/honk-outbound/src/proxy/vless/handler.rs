@@ -552,15 +552,12 @@ impl TcpOutbound for VLessHandler {
         match runtime.node.vless().unwrap().tcp_path() {
             VlessTcpPath::Direct => {
                 if runtime.xhttp.is_some() {
-                    let operation = self.prepare_retained_base(
-                        &runtime,
-                        target,
-                        target_domain,
-                        connect_timeout,
+                    let (stream, preparation) = self
+                        .prepare_retained_base(&runtime, target, target_domain, connect_timeout)
+                        .await?;
+                    crate::runtime::flow_observation::milestone(
+                        crate::runtime::flow_observation::Milestone::TargetRequestSent,
                     );
-                    let (stream, preparation) =
-                        crate::runtime::flow_observation::request_write(std::pin::pin!(operation))
-                            .await?;
                     preparation.commit()?;
                     return Ok(stream);
                 }

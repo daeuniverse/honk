@@ -136,7 +136,6 @@ pub struct FlowObserver {
     milestones: Arc<std::sync::atomic::AtomicU8>,
     /// Milestones this view drops before they reach the shared once-state.
     dropped: u8,
-    request_lifetime: Option<std::sync::Weak<QuicSubmissions>>,
 }
 
 impl std::fmt::Debug for FlowObserver {
@@ -158,7 +157,6 @@ impl FlowObserver {
             callback,
             milestones: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             dropped: 0,
-            request_lifetime: None,
         }
     }
 
@@ -171,7 +169,6 @@ impl FlowObserver {
             return self.clone();
         }
         Self {
-            request_lifetime: self.request_lifetime.clone(),
             dropped: self.dropped,
             ..Self::new(context, Arc::clone(&self.callback))
         }
@@ -214,7 +211,6 @@ impl FlowObserver {
 tokio::task_local! {
     static FLOW_OBSERVER: Option<FlowObserver>;
     static SUPPRESSED: bool;
-    static REQUEST_WRITE: Option<RequestWrite>;
 }
 
 pub fn current() -> Option<FlowObserver> {
@@ -259,14 +255,6 @@ pub fn milestone(milestone: Milestone) {
         observer.milestone_once(milestone);
     }
 }
-
-mod request;
-#[cfg(test)]
-pub(crate) use request::RequestDelivery;
-pub(crate) use request::{
-    DriverRequest, QuicSubmissions, RelayedPipe, RequestWrite, Submission, observe_chain_request,
-    request_write,
-};
 
 #[expect(
     clippy::large_enum_variant,
@@ -386,7 +374,6 @@ pub async fn observe_resolution<F: Future>(future: F) -> (F::Output, Option<Look
         }),
     );
     nested.dropped = observer.dropped;
-    nested.request_lifetime = observer.request_lifetime.clone();
     let result = nested.scope(future).await;
     (result, Some(LookupSelection { observer, lookups }))
 }

@@ -24,64 +24,35 @@ fn empty_udp_before_valid_sibling_preserves_the_datagram() {
 }
 
 #[test]
-fn peer_stop_fails_only_its_unsubmitted_receipt_without_a_blocked_writer() {
-    let mut p = Pipe::ready("stop-receipt");
+fn peer_stop_rejects_only_the_stopped_stream() {
+    let mut p = Pipe::ready("stop-sibling");
     let id = p.client.open_stream(true).unwrap().unwrap();
     let other = p.client.open_stream(true).unwrap().unwrap();
-    let mut prefix = write(
-        &mut p.client,
-        id,
-        &mut [Bytes::from_static(b"open")],
-        0,
-        true,
-    )
-    .receipt
-    .unwrap();
+    write(&mut p.client, id, &mut [Bytes::from_static(b"open")]);
     p.deliver_to_server();
-    assert_eq!(prefix.try_recv(), Ok(true));
-    let mut pending = write(
-        &mut p.client,
-        id,
-        &mut [Bytes::from_static(b"pending")],
-        0,
-        true,
-    )
-    .receipt
-    .unwrap();
-    let mut sibling = write(
-        &mut p.client,
-        other,
-        &mut [Bytes::from_static(b"sibling")],
-        0,
-        true,
-    )
-    .receipt
-    .unwrap();
+    write(&mut p.client, id, &mut [Bytes::from_static(b"pending")]);
+    write(&mut p.client, other, &mut [Bytes::from_static(b"sibling")]);
     p.server
         .stream_shutdown(id, quiche::Shutdown::Read, 19)
         .unwrap();
     p.deliver_to_client(1500);
-    assert_eq!(
-        pending.try_recv(),
-        Ok(false),
-        "STOP must settle unsubmitted bytes without a writer poll"
-    );
-    assert_eq!(sibling.try_recv(), Err(TryRecvError::Empty));
+    let mut suffix = [Bytes::from_static(b"unsent")];
+    assert!(matches!(
+        p.client.accept_chunks(id, &mut suffix),
+        Poll::Ready(Err(StreamError::Stopped(19)))
+    ));
+    assert_eq!(suffix[0], b"unsent"[..]);
     p.deliver_to_server();
-    assert_eq!(sibling.try_recv(), Ok(true));
+    let mut buf = [0; 7];
+    assert_eq!(p.server.stream_recv(other, &mut buf), Ok((7, false)));
+    assert_eq!(&buf, b"sibling");
 }
 
 #[test]
-fn stopped_finished_uni_is_collected_without_a_writer_or_a_receipt() {
+fn stopped_finished_uni_is_collected_without_a_writer() {
     let mut p = Pipe::ready("stop-finished");
     let id = p.client.open_stream(false).unwrap().unwrap();
-    write(
-        &mut p.client,
-        id,
-        &mut [Bytes::from_static(b"uni")],
-        0,
-        false,
-    );
+    write(&mut p.client, id, &mut [Bytes::from_static(b"uni")]);
     p.deliver_to_server();
     p.client.finish_stream(id).unwrap();
     p.server
@@ -102,13 +73,7 @@ fn stopped_finished_uni_is_collected_without_a_writer_or_a_receipt() {
 fn buffered_stream_reset_precedes_later_carrier_loss() {
     let mut p = Pipe::ready("reset-then-close");
     let id = p.client.open_stream(true).unwrap().unwrap();
-    write(
-        &mut p.client,
-        id,
-        &mut [Bytes::from_static(b"open")],
-        0,
-        false,
-    );
+    write(&mut p.client, id, &mut [Bytes::from_static(b"open")]);
     p.deliver_to_server();
     p.server
         .stream_shutdown(id, quiche::Shutdown::Write, 23)
@@ -140,15 +105,14 @@ async fn explicit_reset_after_finish_discards_only_unsubmitted_bytes() {
         let mut send = conn.open_uni().await.unwrap();
         let mut body = [Bytes::from_static(b"not yet submitted")];
         // This current-thread runtime cannot run the driver between these ready operations.
-        let mut receipt = std::future::poll_fn(|cx| send.poll_write_chunks(cx, &mut body, 0))
-            .await
-            .unwrap()
-            .receipt
-            .unwrap();
+        assert_eq!(
+            std::future::poll_fn(|cx| send.poll_chunks(cx, &mut body))
+                .await
+                .unwrap(),
+            b"not yet submitted".len()
+        );
         send.finish().unwrap();
-        assert_eq!(receipt.try_recv(), Err(TryRecvError::Empty));
         send.reset(27).unwrap();
-        assert_eq!(receipt.try_recv(), Ok(false));
         assert_eq!(reset.recv().await, Some((send.id(), 27)));
         assert!(conn.shutdown(Duration::from_secs(1)).await);
     })

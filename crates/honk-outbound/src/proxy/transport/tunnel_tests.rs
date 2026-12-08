@@ -489,26 +489,27 @@ mod relayed_request {
     use crate::runtime::flow_observation::Milestone;
 
     #[tokio::test]
-    async fn a_masked_hop_does_not_claim_an_outer_requests_bytes() {
-        use crate::proxy::request_observation_support::DeferringCarrier;
-        use crate::runtime::flow_observation::{request_write, without_target_milestones};
+    async fn a_masked_hop_does_not_consume_the_final_request_milestone() {
+        use crate::runtime::flow_observation::without_target_milestones;
 
-        let (client, mut peer) = tokio::io::duplex(8);
-        let (mut carrier, pending) = DeferringCarrier::new(client);
+        let (mut carrier, mut peer) = tokio::io::duplex(8);
         let (observer, events) = observed();
         observer
-            .scope(async {
-                let nested = without_target_milestones(write_request(&mut carrier, b"last"));
-                request_write(std::pin::pin!(nested)).await.unwrap();
-            })
-            .await;
-        assert!(events.lock().is_empty(), "not delivered yet");
-        let mut bytes = [0; 4];
-        peer.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(&bytes, b"last");
-        let (request, _) = pending.lock().take().unwrap();
-        request.confirm();
+            .scope(without_target_milestones(write_request(
+                &mut carrier,
+                b"hop",
+            )))
+            .await
+            .unwrap();
+        assert!(events.lock().is_empty());
+        observer
+            .scope(write_request(&mut carrier, b"last"))
+            .await
+            .unwrap();
         assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
+        let mut bytes = [0; 7];
+        peer.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"hoplast");
     }
 
     fn vmess_over_websocket() -> Node {
@@ -530,12 +531,8 @@ mod relayed_request {
         node
     }
 
-    /// The last hop writes its request into a VMess hop whose relay task
-    /// feeds a WebSocket bridge task, which writes to a physical connection
-    /// the peer stops reading. The request counts as sent only once the
-    /// physical write completes, and never if it fails.
     #[tokio::test]
-    async fn request_sent_waits_for_every_relay_below_it() {
+    async fn final_request_flush_is_local_to_the_vmess_stream() {
         for physical_write_completes in [true, false] {
             // Room for the WebSocket upgrade, but not for the request below.
             let (client, server) = tokio::io::duplex(4096);
@@ -568,30 +565,15 @@ mod relayed_request {
                 .scope(write_request(&mut hop.stream, &[0x42; 16 * 1024]))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(events.lock().is_empty(), "sent before the physical write");
+            assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 
             open.send(physical_write_completes).unwrap();
-            if physical_write_completes {
-                tokio::time::timeout(TIMEOUT, async {
-                    while events.lock().is_empty() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                let events = events.lock();
-                assert_eq!(events.len(), 1, "{events:?}");
-                assert_eq!(milestones(&events, Milestone::TargetRequestSent), 1);
-            } else {
+            if !physical_write_completes {
                 // The failed physical write tears down both relays.
                 let _ = tokio::time::timeout(TIMEOUT, hop.stream.read(&mut [0; 1]))
                     .await
                     .unwrap();
-                assert!(
-                    events.lock().is_empty(),
-                    "sent after a failed physical write"
-                );
+                assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
             }
             peer.abort();
         }

@@ -1255,15 +1255,12 @@ expires, setup returns a timed-out I/O error.
 run under `without_target_milestones`, which drops `TargetRequestSent` and
 `TargetConfirmed` while forwarding transport events and other milestones.
 `TransportAttached` and `TransportReady` describe the physical carrier.
-The final `TargetRequestSent` follows the request through WS and VMess relays
-and the gRPC driver. With a Hysteria2, TUIC, or Juicity entry, every accepted
-range of that request on its QUIC stream needs a successful local UDP
-submission. An ACK or another stream's datagram is not evidence for it. An
-uncertain submission, including control output interleaved with the request,
-can leave the milestone absent even if the peer receives the bytes. This
-does not cause a resend. First-hop AnyTLS, VLESS mux, and XHTTP session
-writers may report delivery when they accept the bytes.
-Hysteria2 offers its pending opener and the first payload together even with observation enabled. Only accepted payload bytes are tracked; sending the opener alone cannot report the final request.
+The final hop reports `TargetRequestSent` once its protocol request has been
+written and flushed to its stream. A buffered relay may still hold those bytes;
+this is neither proof of local UDP submission nor a peer acknowledgement.
+Observation never retries the request. Only a positive protocol response
+establishes `TargetConfirmed`. Hysteria2 can write its opener alongside the
+first payload; a short write counts only accepted payload bytes for the caller.
 
 A typed refusal to open the next hop counts as a failure of the chain. The
 intermediate carrier tags this refusal during setup and when it surfaces on a

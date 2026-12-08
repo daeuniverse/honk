@@ -85,12 +85,9 @@ impl QuicBiStream {
         &mut self,
         cx: &mut Context<'_>,
         chunks: &mut [Bytes],
-        unobserved_prefix: usize,
     ) -> Poll<io::Result<usize>> {
-        let callback = crate::runtime::flow_observation::RequestWrite::current()
-            .map(|r| move || super::engine::receipts::ReceiptSink::Observer(r.receipt()));
         self.send
-            .poll_chunks(cx, chunks, unobserved_prefix, callback)
+            .poll_chunks(cx, chunks)
             .map_err(|e| self.map_io_error(io::Error::from(e)))
     }
 
@@ -118,14 +115,6 @@ impl AsyncWrite for QuicBiStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(request) = crate::runtime::flow_observation::RequestWrite::current() {
-            return self
-                .send
-                .poll_observed_write(cx, buf, || {
-                    super::engine::receipts::ReceiptSink::Observer(request.receipt())
-                })
-                .map_err(|e| self.map_io_error(e));
-        }
         AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf).map_err(|e| self.map_io_error(e))
     }
 

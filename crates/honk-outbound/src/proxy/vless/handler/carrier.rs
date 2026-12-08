@@ -85,9 +85,12 @@ impl VLessHandler {
             target_domain,
             vless.wire_flow(),
         )?;
-        let operation = self.dial_carrier(node, uuid, header, tcp, connect_timeout, None);
-        let stream =
-            crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?;
+        let stream = self
+            .dial_carrier(node, uuid, header, tcp, connect_timeout, None)
+            .await?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
         Ok(ProxyStream {
             stream,
             target_addr: target,
@@ -143,8 +146,11 @@ impl VLessHandler {
             vless.wire_flow(),
         )?;
         let stream = crate::proxy::transport::wrap_tunnel(node, carrier, options).await?;
-        let operation = start(stream, &header, None);
-        Ok(crate::runtime::flow_observation::request_write(std::pin::pin!(operation)).await?)
+        let stream = start(stream, &header, None).await?;
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
+        Ok(stream)
     }
 
     pub(super) async fn prepare_retained_carrier(

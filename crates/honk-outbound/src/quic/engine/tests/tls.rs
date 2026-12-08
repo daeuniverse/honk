@@ -63,20 +63,13 @@ fn resumed_handshake_consumes_rotating_tickets_and_uses_new_stream_limits() {
     assert!(hs.session_reused && !hs.early_data_accepted && second.server.is_resumed());
     assert_eq!(second.client.conn.peer_streams_left_bidi(), 1);
     assert_eq!(
-        write(
-            &mut second.client,
-            0,
-            &mut [Bytes::from_static(b"request")],
-            0,
-            false
-        )
-        .bytes,
+        write(&mut second.client, 0, &mut [Bytes::from_static(b"request")]),
         7
     );
     assert!(
         second
             .client
-            .write_stream_chunks(4, &mut [Bytes::from_static(b"blocked")], 0, false)
+            .accept_chunks(4, &mut [Bytes::from_static(b"blocked")])
             .is_pending()
     );
     second.turn();

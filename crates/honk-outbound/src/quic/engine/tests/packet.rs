@@ -235,7 +235,7 @@ async fn pending_packet_operations_survive_timer_and_wake_turns() {
 }
 
 #[tokio::test]
-async fn packet_congestion_fails_only_its_receipt_and_deadline_token() {
+async fn packet_congestion_settles_only_its_deadline_token() {
     bounded(async {
         for timeout in [false, true] {
             let server = Server::new(echo()).await;
@@ -261,16 +261,12 @@ async fn packet_congestion_fails_only_its_receipt_and_deadline_token() {
             } else {
                 *io.error.lock() = Some(io::ErrorKind::WouldBlock.into());
             }
-            let mut chunks = [Bytes::from_static(b"packet-local loss")];
-            let w = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
-                .await
-                .unwrap();
-            assert_eq!(w.receipt.unwrap().await, Ok(false));
+            send.write_all(b"packet-local loss").await.unwrap();
+            drop(send);
+            assert_eq!(recv.read_to_end(32).await.unwrap(), b"packet-local loss");
             assert!(conn.close_reason().is_none());
             assert_eq!(io.timeouts.load(SeqCst), usize::from(timeout));
             assert_eq!(io.failures.load(SeqCst), usize::from(!timeout));
-            drop(send);
-            assert_eq!(recv.read_to_end(32).await.unwrap(), b"packet-local loss");
             assert!(conn.shutdown(Duration::from_secs(1)).await);
         }
     })
@@ -413,10 +409,12 @@ async fn oversized_complete_datagram_does_not_retire_full_cone_carrier() {
         let conn = io.connect().await;
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
         let mut chunks = [Bytes::from_static(b"framed")];
-        let written = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
-            .await
-            .unwrap();
-        assert_eq!(written.receipt.unwrap().await, Ok(false));
+        assert_eq!(
+            poll_fn(|cx| send.poll_chunks(cx, &mut chunks))
+                .await
+                .unwrap(),
+            6
+        );
         send.finish().unwrap();
         assert_eq!(recv.read_to_end(6).await.unwrap(), b"framed");
         assert!(conn.shutdown(Duration::from_secs(1)).await);

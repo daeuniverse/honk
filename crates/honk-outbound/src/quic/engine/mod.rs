@@ -10,7 +10,6 @@ pub(crate) mod h3;
 pub(crate) mod handle;
 pub(crate) mod io;
 pub(crate) mod probe;
-pub(crate) mod receipts;
 pub(crate) mod tls;
 pub(crate) mod tx;
 

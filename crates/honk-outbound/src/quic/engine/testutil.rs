@@ -15,7 +15,7 @@ use bytes::Bytes;
 
 use super::{
     config::{DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN, QuicClientConfig, TransportOptions},
-    core::{QuicConnCore, Written},
+    core::QuicConnCore,
     error::ConnectionError,
     tls::{PreparedTls, TlsOptions},
     tx::TxBatch,
@@ -146,9 +146,7 @@ impl Pipe {
                     "{result:?}"
                 );
             }
-            self.batch
-                .commit_prefix(&mut self.client.receipts, n, true)
-                .notify();
+            self.batch.next_seg_idx += n;
             self.client.collect_events().notify();
             count += n;
         }
@@ -211,14 +209,8 @@ impl Pipe {
     }
 }
 
-pub(super) fn write(
-    client: &mut QuicConnCore,
-    id: u64,
-    chunks: &mut [Bytes],
-    prefix: usize,
-    track: bool,
-) -> Written {
-    match client.write_stream_chunks(id, chunks, prefix, track) {
+pub(super) fn write(client: &mut QuicConnCore, id: u64, chunks: &mut [Bytes]) -> usize {
+    match client.accept_chunks(id, chunks) {
         Poll::Ready(Ok(w)) => w,
         Poll::Ready(Err(e)) => panic!("write failed: {e}"),
         Poll::Pending => panic!("write unexpectedly blocked"),

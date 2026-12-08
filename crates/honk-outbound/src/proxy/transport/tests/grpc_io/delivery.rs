@@ -1,6 +1,4 @@
 use super::*;
-use crate::proxy::request_observation_support::{milestones, observed};
-use crate::runtime::flow_observation::{Milestone, request_write};
 
 enum Finish {
     Reset,
@@ -26,15 +24,9 @@ async fn zero_window(finish: Finish, payload: &[u8]) {
     read_request(&mut server).await;
     server.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let (observer, events) = observed();
-    let sent = || milestones(&events.lock(), Milestone::TargetRequestSent);
 
     // No application flush: only the other half will run the H2 driver from here.
-    observer
-        .scope(request_write(std::pin::pin!(writer.write_all(payload))))
-        .await
-        .unwrap();
-    assert_eq!(sent(), 0, "queue admission published delivery");
+    writer.write_all(payload).await.unwrap();
     let mut wire = frame(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]);
     wire.extend(frame(6, 0, 0, b"wnd-zero"));
     server.write_all(&wire).await.unwrap();
@@ -48,7 +40,6 @@ async fn zero_window(finish: Finish, payload: &[u8]) {
             break;
         }
     }
-    assert_eq!(sent(), 0, "a control-only flush published delivery");
 
     match finish {
         Finish::Reset => {
@@ -75,6 +66,8 @@ async fn zero_window(finish: Finish, payload: &[u8]) {
         Finish::Drop => {}
         Finish::Deliver | Finish::FinalFlush { .. } => {
             control.mode.store(3, Ordering::Release);
+            // Ignore control-frame flushes completed before the DATA window reopened.
+            control.first_flush.lock().take();
             server
                 .write_all(&frame(8, 0, 1, &65_535u32.to_be_bytes()))
                 .await
@@ -82,8 +75,8 @@ async fn zero_window(finish: Finish, payload: &[u8]) {
             assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
             let (kind, _, id, body) = read_frame(&mut server).await;
             assert_eq!((kind, id, body), (DATA, 1, gun_message(payload)));
-            assert_eq!(sent(), 0, "DATA was not flushed at the carrier");
             if let Finish::FinalFlush { succeeds } = finish {
+                assert_eq!(*control.first_flush.lock(), None);
                 server.shutdown().await.unwrap();
                 control
                     .mode
@@ -91,29 +84,30 @@ async fn zero_window(finish: Finish, payload: &[u8]) {
                 control.waker.wake();
                 // No response headers: the read fails even when the final DATA flush succeeds.
                 reader.read(&mut byte).await.unwrap_err();
-                assert_eq!(sent(), usize::from(succeeds));
+                let expected = if succeeds {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe)
+                };
+                assert_eq!(
+                    *control.first_flush.lock(),
+                    Some(expected),
+                    "final DATA flush"
+                );
             } else {
                 control.mode.store(0, Ordering::Release);
                 control.waker.wake();
                 assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
-                assert_eq!(sent(), 1, "reader flushed DATA without another writer poll");
             }
         }
     }
     drop(writer);
     drop(reader);
     assert!(control.dropped.load(Ordering::Acquire));
-    assert_eq!(
-        sent(),
-        usize::from(matches!(
-            finish,
-            Finish::Deliver | Finish::FinalFlush { succeeds: true }
-        ))
-    );
 }
 
 #[tokio::test]
-async fn grpc_reset_refusal_or_drop_before_window_update_does_not_publish() {
+async fn grpc_zero_window_reset_refusal_and_drop_release_the_carrier() {
     tokio::time::timeout(Duration::from_secs(3), async {
         zero_window(Finish::Reset, b"not sent").await;
         zero_window(Finish::Refuse, b"not sent").await;
@@ -124,7 +118,7 @@ async fn grpc_reset_refusal_or_drop_before_window_update_does_not_publish() {
 }
 
 #[tokio::test]
-async fn grpc_reader_seals_copied_and_chained_data_only_after_carrier_flush() {
+async fn grpc_reader_drives_copied_and_chained_data_after_window_update() {
     tokio::time::timeout(Duration::from_secs(3), async {
         zero_window(Finish::Deliver, b"small").await;
         zero_window(Finish::Deliver, &[0x5a; 2048]).await;

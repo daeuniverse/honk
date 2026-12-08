@@ -457,29 +457,40 @@ async fn nested_websocket_shutdown_drains_the_last_binary_and_close() {
 }
 
 #[tokio::test]
-async fn websocket_request_event_waits_for_real_frame_flush() {
-    use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
-    use std::sync::Arc;
+async fn request_sent_requires_successful_flush() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone;
+
+    for fail in [false, true] {
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let mut writer = tokio::io::BufWriter::with_capacity(16, stream);
+        let (flow, events) = observed();
+        let mut request = std::pin::pin!(flow.scope(write_request(&mut writer, b"AB")));
+        assert!(futures_util::poll!(request.as_mut()).is_pending());
+        assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
+        if fail {
+            drop(peer);
+            assert_eq!(request.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        } else {
+            assert_eq!(peer.read_u8().await.unwrap(), b'A');
+            request.await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), b'B');
+        }
+        assert_eq!(
+            milestones(&events.lock(), Milestone::TargetRequestSent),
+            usize::from(!fail)
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_request_event_records_local_flush_before_frame_delivery() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     for fails in [false, true] {
-        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let captured = Arc::clone(&events);
-        let delivered = Arc::new(tokio::sync::Notify::new());
-        let notify = Arc::clone(&delivered);
-        let observer = FlowObserver::new(
-            FlowContext {
-                flow_id: uuid::Uuid::new_v4(),
-                generation: 1,
-                attempt_id: Some(uuid::Uuid::new_v4()),
-                lookup_id: None,
-                dns_purpose: "proxy_server",
-            },
-            Arc::new(move |_, event| {
-                captured.lock().push(event);
-                notify.notify_one();
-            }),
-        );
+        let (observer, events) = observed();
         let (physical, peer) = tokio::io::duplex(64);
         let websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
             Box::new(physical) as Box<dyn AsyncReadWrite>,
@@ -493,33 +504,20 @@ async fn websocket_request_event_waits_for_real_frame_flush() {
             .scope(write_request(&mut stream, &request))
             .await
             .unwrap();
-        assert!(
-            events.lock().is_empty(),
-            "duplex acceptance is not a WebSocket frame flush"
-        );
+        assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
         if fails {
             drop(peer);
             assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
-            assert!(
-                events.lock().is_empty(),
-                "failed frame write cannot confirm a request"
-            );
         } else {
             let mut peer =
                 tokio_tungstenite::WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
             let message = peer.next().await.unwrap().unwrap();
             assert_eq!(message.into_data().as_ref(), request.as_slice());
-            delivered.notified().await;
-            assert!(matches!(
-                events.lock().as_slice(),
-                [FlowEvent::Milestone {
-                    milestone: crate::runtime::flow_observation::Milestone::TargetRequestSent
-                }]
-            ));
             stream.shutdown().await.unwrap();
             drop(stream);
             assert_eq!(peer.next().await.unwrap().unwrap(), Message::Close(None));
         }
+        assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
     }
 }
 
@@ -629,7 +627,11 @@ mod ws_lifetime {
                     blocked_connect(entry.clone(), exit.clone(), &loser).await;
                 let (winning_dial, mut winning_peer, release_winner) =
                     blocked_connect(entry.clone(), exit.clone(), &winner).await;
-                assert!(events.lock().is_empty());
+                let accepted = [
+                    (loser.context(), Milestone::TargetRequestSent),
+                    (winner.context(), Milestone::TargetRequestSent),
+                ];
+                assert_eq!(events.lock().as_slice(), &accepted);
 
                 drop(losing_dial);
                 // On the current-thread runtime no worker has run since drop.
@@ -641,10 +643,7 @@ mod ws_lifetime {
                     "cancelled attempt sent frame bytes: {wire:?}"
                 );
                 assert!(writer_dropped, "lower writer outlived cancellation");
-                assert!(
-                    events.lock().is_empty(),
-                    "cancelled CONNECT emitted a milestone"
-                );
+                assert_eq!(events.lock().as_slice(), &accepted);
 
                 release_winner.send(()).unwrap();
                 assert_eq!(
@@ -684,6 +683,7 @@ mod ws_lifetime {
                 assert_eq!(
                     events.lock().as_slice(),
                     &[
+                        (loser.context(), Milestone::TargetRequestSent),
                         (winner.context(), Milestone::TargetRequestSent),
                         (winner.context(), Milestone::TargetConfirmed),
                     ]
@@ -751,7 +751,7 @@ mod ws_lifetime {
 
     #[tokio::test]
     async fn websocket_reader_flushing_a_pong_preserves_the_partial_request() {
-        use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};
+        use crate::proxy::request_observation_support::{milestones, observed};
         use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
 
         for cancel in [false, true] {
@@ -768,7 +768,7 @@ mod ws_lifetime {
                     release: Some(release),
                     blocked: futures_util::task::AtomicWaker::new(),
                 };
-                let (lower, pending) = DeferringCarrier::new(tokio::io::join(read, writer));
+                let lower = tokio::io::join(read, writer);
                 let ws = WebSocketStream::from_raw_socket(
                     Box::new(lower) as Box<dyn AsyncReadWrite>,
                     Role::Client,
@@ -783,9 +783,7 @@ mod ws_lifetime {
                     .await
                     .unwrap();
                 partial.await.unwrap();
-                let (prefix_request, prefix_end) = pending.lock().take().unwrap();
-                prefix_request.confirm();
-                assert!(events.lock().is_empty());
+                assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 
                 let ping = Bytes::from_static(b"?");
                 let mut open = Some(open);
@@ -799,8 +797,7 @@ mod ws_lifetime {
                     let _ = open.send(());
                     let mut transmitted = Vec::new();
                     peer.get_mut().read_to_end(&mut transmitted).await.unwrap();
-                    assert_eq!(transmitted.len(), prefix_end as usize);
-                    assert!(events.lock().is_empty());
+                    assert_eq!(transmitted.len(), 8);
                     return;
                 }
 
@@ -809,23 +806,11 @@ mod ws_lifetime {
                     CONNECT
                 );
                 assert_eq!(peer.next().await.unwrap().unwrap(), Message::Pong(ping));
-                // A later unobserved frame proves the preceding sink send has
-                // finished even while its lower delivery receipt is outstanding.
                 stream.write_all(b"next").await.unwrap();
                 assert_eq!(
                     peer.next().await.unwrap().unwrap().into_data().as_ref(),
                     b"next"
                 );
-                assert!(
-                    events.lock().is_empty(),
-                    "prefix receipt covered an unconfirmed suffix"
-                );
-                let (request, end) = pending
-                    .lock()
-                    .take()
-                    .expect("reader omitted the request from the suffix");
-                assert!(end >= 16);
-                request.confirm();
                 assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
             })
             .await

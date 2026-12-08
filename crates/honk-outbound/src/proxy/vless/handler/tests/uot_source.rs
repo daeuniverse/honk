@@ -291,14 +291,13 @@ async fn checked_uot_send_retains_setup_before_custody_and_completes_after_custo
 }
 
 #[tokio::test]
-async fn checked_uot_first_range_carries_confirmed_request_observation() {
-    use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};
+async fn checked_uot_first_flush_reports_its_request() {
+    use crate::proxy::request_observation_support::{milestones, observed};
     use crate::runtime::flow_observation::Milestone;
 
     let (client, mut wire) = tokio::io::duplex(64);
-    let (carrier, pending) = DeferringCarrier::new(client);
     let transport = VlessUotTransport::new(
-        Box::new(carrier),
+        Box::new(client),
         sock(A),
         None,
         bytes::Bytes::from_static(&A_REQUEST),
@@ -311,10 +310,6 @@ async fn checked_uot_first_range_carries_confirmed_request_observation() {
         .unwrap();
     let first = [&A_REQUEST[..], &packet(&A_ADDR, 5301, b"first")].concat();
     assert_eq!(read_exact(&mut wire, first.len()).await, first);
-    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
-    let (receipt, end) = pending.lock().take().unwrap();
-    assert_eq!(end, first.len() as u64);
-    receipt.confirm();
     assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 }
 

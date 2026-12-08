@@ -1,10 +1,6 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
 
-use crate::quic::{
-    QuicConnection as Connection,
-    testutil::{Permit, SubmissionGate as Gate},
-};
+use crate::quic::QuicConnection as Connection;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, oneshot};
@@ -14,26 +10,19 @@ use crate::proxy::request_observation_support::{Events, milestones, observed};
 use crate::proxy::trojan::TrojanHandler;
 use crate::proxy::{AsyncReadWrite, UdpSocketTransport};
 use crate::quic::{self, QuicBiStream};
-use crate::runtime::flow_observation::{self, Milestone, observe_chain_request};
+use crate::runtime::flow_observation::{self, Milestone};
 
 const TROJAN: &[u8] = b"95c7fbca92ac5083afda62a564a3d014fc3b72c9140e3cb99ea6bf12\r\n\x01\x01\xc0\x00\x02\x01\x01\xbb\r\n";
 
-async fn connected() -> (Connection, Connection, Arc<Gate>) {
-    let (server, _) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
+async fn connected() -> (Connection, Connection) {
+    let (server, addr) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
     let cfg = quic::client_config(&tls_node(skip_verify_tls()), &[b"h3"], Default::default())
         .await
         .unwrap();
-    quic::testutil::gated(&server, cfg).await
-}
-
-async fn unrelated(
-    send: &mut quic::QuicSendStream,
-) -> (usize, tokio::sync::oneshot::Receiver<bool>) {
-    let mut chunks = [bytes::Bytes::from_static(b"other")];
-    let w = std::future::poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
-        .await
-        .unwrap();
-    (w.bytes, w.receipt.unwrap())
+    let (client, peer) = tokio::join!(Connection::connect_marked(addr, cfg, None, None), async {
+        server.accept().await.unwrap().await.unwrap()
+    });
+    (client.unwrap(), peer)
 }
 
 async fn stream(client: &Connection) -> QuicBiStream {
@@ -61,13 +50,6 @@ async fn trojan(carrier: impl AsyncReadWrite + 'static) -> anyhow::Result<ProxyS
 
 fn sent(events: &Events) -> usize {
     milestones(&events.lock(), Milestone::TargetRequestSent)
-}
-
-async fn wait_sent(events: &Events) {
-    while sent(events) == 0 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(sent(events), 1);
 }
 
 // Hold the suffix of a staged carrier write without changing the accepted prefix.
@@ -132,90 +114,34 @@ impl<T: AsyncRead + Unpin> AsyncRead for SplitWrite<T> {
 }
 
 #[tokio::test]
-async fn quic_chain_request_waits_for_every_accepted_prefix() {
-    for prefix_confirmed in [true, false] {
-        timeout(TIMEOUT, async {
-            let (client, server, gate) = connected().await;
-            let mut other = client.open_uni().await.unwrap();
-            client
-                .send_datagram(bytes::Bytes::from_static(b"datagram"))
-                .await
-                .unwrap();
-            let (n, unrelated) = unrelated(&mut other).await;
-            assert_eq!(n, 5);
-            gate.held().await;
-            let (send, recv) = client.open_bi().await.unwrap();
-            let id = send.id();
-            let acked = send.stopped();
-            let (carrier, resume) = SplitWrite::new(QuicBiStream::new(send, recv), 17);
-            let (observer, events) = observed();
-            let mut dial = Box::pin(observer.scope(observe_chain_request(trojan(carrier))));
-            assert!(futures_util::poll!(dial.as_mut()).is_pending());
-            gate.release(Some(true));
-            assert!(unrelated.await.unwrap());
-            assert_eq!(&server.read_datagram().await.unwrap()[..], b"datagram");
-            let mut other_rx = server.accept_uni().await.unwrap();
-            assert_eq!(other_rx.id(), other.id());
-            let mut other_bytes = [0; 5];
-            other_rx.read_exact(&mut other_bytes).await.unwrap();
-            assert_eq!(&other_bytes, b"other");
-            gate.held().await;
-            assert_eq!(sent(&events), 0);
-            resume.send(()).unwrap();
-            let mut tunnel = dial.await.unwrap();
-            assert_eq!(sent(&events), 0, "local acceptance is not submission");
-            server
-                .send_datagram(bytes::Bytes::from_static(b"after seal"))
-                .await
-                .unwrap();
-            assert_eq!(&client.read_datagram().await.unwrap()[..], b"after seal");
-            assert_eq!(sent(&events), 0, "unrelated traffic after seal");
-
-            gate.pause_recv.store(true, Relaxed);
-            gate.release(Some(prefix_confirmed));
-            let (mut response, mut rx) = server.accept_bi().await.unwrap();
-            assert_eq!(rx.id(), id);
-            let mut header = [0; 68];
-            rx.read_exact(&mut header[..17]).await.unwrap();
-            assert_eq!(&header[..17], &TROJAN[..17]);
-            if prefix_confirmed {
-                gate.held().await;
-            }
-            assert_eq!(sent(&events), 0, "confirmed prefix is insufficient");
-            gate.release(None);
-            rx.read_exact(&mut header[17..]).await.unwrap();
-            assert_eq!(&header, TROJAN);
-            if prefix_confirmed {
-                wait_sent(&events).await;
-            }
-            gate.pause_recv.store(false, Relaxed);
-            gate.recv_waker.wake();
-            let count = gate.strict.load(Relaxed);
-            gate.hold();
-            observer
-                .scope(tunnel.stream.write_all(b"after"))
-                .await
-                .unwrap();
-            tunnel.stream.shutdown().await.unwrap();
-            assert_eq!(rx.read_to_end(5).await.unwrap(), b"after");
-            response.finish().unwrap();
-            assert_eq!(tunnel.stream.read(&mut [0]).await.unwrap(), 0);
-            assert_eq!(
-                acked.await.unwrap(),
-                None,
-                "peer must ACK every byte and the FIN"
-            );
-            assert_eq!(
-                gate.strict.load(Relaxed),
-                count,
-                "business payload sought a receipt"
-            );
-            assert_eq!(sent(&events), usize::from(prefix_confirmed));
-            assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 0);
-        })
-        .await
-        .expect("timed out stepping the final Trojan request");
-    }
+async fn final_request_needs_its_full_write_not_sibling_traffic() {
+    timeout(TIMEOUT, async {
+        let (client, server) = connected().await;
+        let (carrier, resume) = SplitWrite::new(stream(&client).await, 17);
+        let (observer, events) = observed();
+        let mut dial = Box::pin(observer.scope(trojan(carrier)));
+        assert!(futures_util::poll!(dial.as_mut()).is_pending());
+        let (mut reply, mut rx) = server.accept_bi().await.unwrap();
+        let mut prefix = [0; 17];
+        rx.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, TROJAN[..17]);
+        client
+            .send_datagram(bytes::Bytes::from_static(b"other"))
+            .await
+            .unwrap();
+        assert_eq!(server.read_datagram().await.unwrap(), b"other"[..]);
+        assert_eq!(sent(&events), 0);
+        resume.send(()).unwrap();
+        let mut tunnel = dial.await.unwrap();
+        assert_eq!(sent(&events), 1);
+        tunnel.stream.shutdown().await.unwrap();
+        assert_eq!(rx.read_to_end(TROJAN.len()).await.unwrap(), TROJAN[17..]);
+        reply.finish().unwrap();
+        assert_eq!(tunnel.stream.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 0);
+    })
+    .await
+    .unwrap();
 }
 
 // Only entry establishment is substituted. ChainHandler selects the real final protocol and
@@ -296,12 +222,12 @@ async fn dispatch_trojan(
 }
 
 #[tokio::test]
-async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
+async fn cancelling_a_partial_request_does_not_affect_a_sibling() {
     use crate::proxy::DialRef;
     use honk_config::group_graph::{Composed, compose};
 
     timeout(TIMEOUT, async {
-        let (client, server, gate) = connected().await;
+        let (client, server) = connected().await;
         let entry = crate::test_support::node(
             "entry",
             "127.0.0.1",
@@ -328,7 +254,6 @@ async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
             let mut marker = [0];
             winner_rx.read_exact(&mut marker).await.unwrap();
             assert_eq!(&marker, b"W");
-            gate.hold();
             let (send, recv) = client.open_bi().await.unwrap();
             let loser_id = send.id();
             let mut retained = Retained(Arc::new(Mutex::new(QuicBiStream::new(send, recv))));
@@ -364,24 +289,21 @@ async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
             let mut dial = Box::pin(loser.scope(dispatch_trojan(carrier, &generation, dial_ref)));
             if accepted == TROJAN.len() {
                 let returned = dial.await.unwrap();
-                gate.held().await;
                 drop(returned);
             } else {
                 assert!(futures_util::poll!(dial.as_mut()).is_pending());
-                if accepted != 0 {
-                    gate.held().await;
-                }
                 drop(dial);
             }
-            assert!(contexts.lock().is_empty());
-            gate.release(None);
+            let mut expected = Vec::new();
+            if accepted == TROJAN.len() {
+                expected.push(loser_ctx);
+            }
+            assert_eq!(*contexts.lock(), expected);
             let mut tunnel = win
                 .scope(dispatch_trojan(winner, &generation, dial_ref))
                 .await
                 .unwrap();
-            while contexts.lock().is_empty() {
-                tokio::task::yield_now().await;
-            }
+            expected.push(win_ctx);
             tunnel.stream.shutdown().await.unwrap();
             assert_eq!(winner_rx.read_to_end(TROJAN.len()).await.unwrap(), TROJAN);
             retained.write_all(b"!").await.unwrap();
@@ -392,7 +314,7 @@ async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
             assert_eq!(bytes.split_last(), Some((&b'!', &TROJAN[..accepted])));
             assert_eq!(
                 contexts.lock().as_slice(),
-                &[win_ctx],
+                expected.as_slice(),
                 "wrong or late event after cancellation at {accepted}"
             );
         }
@@ -402,12 +324,12 @@ async fn cancelled_chain_receipts_do_not_publish_into_live_sibling() {
 }
 
 #[tokio::test]
-async fn unobserved_and_masked_requests_use_unobserved_writes() {
+async fn unobserved_and_masked_requests_preserve_the_wire() {
     timeout(TIMEOUT, async {
-        let (client, server, gate) = connected().await;
+        let (client, server) = connected().await;
         let (observer, events) = observed();
         for mode in 0..3 {
-            let dial = observe_chain_request(trojan(stream(&client).await));
+            let dial = trojan(stream(&client).await);
             let mut tunnel = match mode {
                 0 => dial.await,
                 1 => observer.scope(flow_observation::without(dial)).await,
@@ -421,16 +343,15 @@ async fn unobserved_and_masked_requests_use_unobserved_writes() {
             tunnel.stream.shutdown().await.unwrap();
             let (_tx, mut rx) = server.accept_bi().await.unwrap();
             assert_eq!(rx.read_to_end(TROJAN.len()).await.unwrap(), TROJAN);
-            assert_eq!(gate.strict.load(Relaxed), 0);
             assert_eq!(sent(&events), 0);
         }
     })
     .await
-    .expect("ordinary bytes waited on the strict socket");
+    .expect("masked request stalled");
 }
 
 #[tokio::test]
-async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
+async fn queue_backed_carrier_reports_its_local_flush() {
     timeout(TIMEOUT, async {
         let (server, remote) = quic::testutil::server_endpoint(&[b"h3"], true).unwrap();
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -444,10 +365,7 @@ async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
         );
         let client = client.unwrap();
         let (observer, events) = observed();
-        let mut tunnel = observer
-            .scope(observe_chain_request(trojan(stream(&client).await)))
-            .await
-            .unwrap();
+        let mut tunnel = observer.scope(trojan(stream(&client).await)).await.unwrap();
         tunnel.stream.write_all(b"!").await.unwrap();
         tunnel.stream.shutdown().await.unwrap();
         let (mut tx, mut rx) = peer.accept_bi().await.unwrap();
@@ -457,11 +375,7 @@ async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
         let mut reply = [0; 2];
         tunnel.stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"ok");
-        assert_eq!(
-            sent(&events),
-            0,
-            "peer delivery/response cannot pay for an unconfirmed queue handoff"
-        );
+        assert_eq!(sent(&events), 1);
         assert!(client.shutdown(Duration::from_millis(50)).await);
     })
     .await
@@ -469,59 +383,9 @@ async fn queue_backed_legacy_socket_delivers_without_submission_evidence() {
 }
 
 #[tokio::test]
-async fn outer_request_survives_target_mask_but_not_full_suppression() {
-    timeout(TIMEOUT, async {
-        let (client, server, gate) = connected().await;
-        let mut carrier = stream(&client).await;
-        let (observer, events) = observed();
-        let mut peer = None;
-        let dial = async {
-            let write = async {
-                assert_eq!(carrier.write(&[]).await?, 0);
-                let mut empty = [bytes::Bytes::new(), bytes::Bytes::new()];
-                assert_eq!(
-                    std::future::poll_fn(|cx| carrier.poll_write_chunks(cx, &mut empty, 0)).await?,
-                    0
-                );
-                flow_observation::without(carrier.write_all(b"plain")).await?;
-                let (_tx, mut rx) = server.accept_bi().await.unwrap();
-                let mut marker = [0; 5];
-                rx.read_exact(&mut marker).await.unwrap();
-                assert_eq!(&marker, b"plain");
-                assert_eq!(gate.strict.load(Relaxed), 0);
-                let mut chunks = [
-                    bytes::Bytes::from_static(b"fin"),
-                    bytes::Bytes::from_static(b"al"),
-                ];
-                let write =
-                    std::future::poll_fn(|cx| carrier.poll_write_chunks(cx, &mut chunks, 0));
-                assert_eq!(flow_observation::without_target_milestones(write).await?, 5);
-                assert!(chunks.iter().all(bytes::Bytes::is_empty));
-                Ok::<_, io::Error>(rx)
-            };
-            peer = Some(flow_observation::request_write(std::pin::pin!(write)).await?);
-            Ok(ProxyStream {
-                stream: Box::new(carrier),
-                target_addr: server.remote_address(),
-                target_domain: None,
-            })
-        };
-        let mut tunnel = observer.scope(observe_chain_request(dial)).await.unwrap();
-        gate.held().await;
-        assert_eq!(sent(&events), 0);
-        gate.release(None);
-        wait_sent(&events).await;
-        tunnel.stream.shutdown().await.unwrap();
-        assert_eq!(peer.unwrap().read_to_end(5).await.unwrap(), b"final");
-    })
-    .await
-    .expect("target masking or suppression lost the physical request boundary");
-}
-
-#[tokio::test]
 async fn stopped_final_stream_preserves_ordinary_write_error() {
     timeout(TIMEOUT, async {
-        let (client, server, gate) = connected().await;
+        let (client, server) = connected().await;
         for scatter in [false, true] {
             for observed_attempt in [false, true] {
                 let (mut tx, rx) = client.open_bi().await.unwrap();
@@ -532,19 +396,18 @@ async fn stopped_final_stream_preserves_ordinary_write_error() {
                 assert_eq!(tx.stopped().await.unwrap(), Some(code));
                 let (observer, events) = observed();
                 let mut carrier = QuicBiStream::new(tx, rx);
-                let dial = observe_chain_request(async {
+                let dial = async {
                     if scatter {
                         let mut chunks = [bytes::Bytes::from_static(b"unchanged")];
-                        let write = std::future::poll_fn(|cx| {
-                            carrier.poll_write_chunks(cx, &mut chunks, 0)
-                        });
-                        let result = flow_observation::request_write(std::pin::pin!(write)).await;
+                        let write =
+                            std::future::poll_fn(|cx| carrier.poll_write_chunks(cx, &mut chunks));
+                        let result = write.await;
                         assert_eq!(chunks[0].as_ref(), b"unchanged");
                         result?;
                         panic!("stopped scatter write succeeded");
                     }
                     trojan(carrier).await
-                });
+                };
                 let error = if observed_attempt {
                     observer.scope(dial).await
                 } else {
@@ -560,7 +423,6 @@ async fn stopped_final_stream_preserves_ordinary_write_error() {
                     Some(quic::StreamError::Stopped(actual)) if *actual == code
                 ));
                 assert!(!crate::proxy::node_failure(&error));
-                assert_eq!(gate.strict.load(Relaxed), 0);
                 assert_eq!(sent(&events), 0);
             }
         }
@@ -569,128 +431,102 @@ async fn stopped_final_stream_preserves_ordinary_write_error() {
     .expect("peer STOP did not reach the final write");
 }
 
-#[test]
-fn socks_refusal_reaps_settled_submission_before_returning() {
-    let runtime = || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    };
-    let io = runtime();
-    let receipts = runtime();
-    io.block_on(async {
-        timeout(TIMEOUT, async {
-            for (reply, confirmed) in [(0x01, false), (0x01, true), (0x05, false), (0x05, true)] {
-                let (client, server, gate) = connected().await;
-                let carrier = stream(&client).await;
-                let (observer, events) = observed();
-                let node = crate::test_support::socks5("socks", "127.0.0.1", 1080);
-                let dial = crate::proxy::socks5::Socks5Handler.dial_over(
-                    crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap(),
-                    Box::new(carrier),
-                    "192.0.2.1:443".parse().unwrap(),
-                    None,
-                    TunnelDialOptions::new(TIMEOUT),
-                );
-                let mut dial = std::pin::pin!(observer.scope(observe_chain_request(dial)));
-                // No task spawned on the foreground runtime can run: publication must be synchronous.
-                let foreground = std::future::poll_fn(|cx| {
-                    let _scope = receipts.enter();
-                    dial.as_mut().poll(cx)
-                });
-                let peer = async {
-                    let (mut tx, mut rx) = server.accept_bi().await.unwrap();
-                    let mut greeting = [0; 3];
-                    rx.read_exact(&mut greeting).await.unwrap();
-                    assert_eq!(greeting, [5, 1, 0]);
-                    tx.write_all(&[5, 0]).await.unwrap();
-                    gate.held().await;
-                    gate.release(Some(confirmed));
-                    let mut connect = [0; 10];
-                    rx.read_exact(&mut connect).await.unwrap();
-                    assert_eq!(connect, [5, 1, 0, 1, 192, 0, 2, 1, 1, 187]);
-                    assert_eq!(sent(&events), usize::from(confirmed));
-                    tx.write_all(&[5, reply, 0, 1, 0, 0, 0, 0, 0, 0])
-                        .await
-                        .unwrap();
-                    tx.finish().unwrap();
-                };
-                let (result, ()) = tokio::join!(foreground, peer);
-                let error = result.unwrap_err();
-                assert!(
-                    error.to_string().contains(&format!("(0x{reply:02x})")),
-                    "{error}"
-                );
-                assert_eq!(crate::proxy::target_failure(&error), reply == 0x05);
-                assert_eq!(sent(&events), usize::from(confirmed));
-                assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 0);
-            }
-        })
-        .await
-        .expect("SOCKS refusal did not settle");
-    });
-}
-
 #[tokio::test]
-async fn graceful_final_websocket_close_keeps_the_attempts_pending_receipt() {
-    use futures_util::StreamExt;
-    use tokio_tungstenite::tungstenite::Message;
+async fn socks_setup_errors_do_not_retract_a_flushed_request() {
     timeout(TIMEOUT, async {
-        for (confirmed, cancelled) in [(true, false), (false, false), (true, true)] {
-            let (client, server, gate) = connected().await;
-            let dropped = Arc::new(Notify::new());
-            let notify = dropped.clone();
-            let carrier = stream(&client)
-                .await
-                .with_on_drop(move || notify.notify_one());
-            let mut node = tls_node(Default::default());
-            node.transport_mut().unwrap().transport = "ws".into();
-            node.id = node.derive_id();
+        let (client, server) = connected().await;
+        for code in [None, Some(0x01), Some(0x05)] {
             let (observer, events) = observed();
-            let dial = TrojanHandler.dial_over(
+            let node = crate::test_support::socks5("socks", "127.0.0.1", 1080);
+            let dial = crate::proxy::socks5::Socks5Handler.dial_over(
                 crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap(),
-                Box::new(carrier),
+                Box::new(stream(&client).await),
                 "192.0.2.1:443".parse().unwrap(),
                 None,
                 TunnelDialOptions::new(TIMEOUT),
             );
-            let (tunnel, mut peer) =
-                tokio::join!(observer.scope(observe_chain_request(dial)), async {
-                    let (tx, rx) = server.accept_bi().await.unwrap();
-                    tokio_tungstenite::accept_async(QuicBiStream::new(tx, rx))
+            let peer = async {
+                let (mut reply, mut rx) = server.accept_bi().await.unwrap();
+                let mut greeting = [0; 3];
+                rx.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                reply.write_all(&[5, 0]).await.unwrap();
+                let mut connect = [0; 10];
+                rx.read_exact(&mut connect).await.unwrap();
+                assert_eq!(connect, [5, 1, 0, 1, 192, 0, 2, 1, 1, 187]);
+                assert_eq!(sent(&events), 1);
+                if let Some(code) = code {
+                    reply
+                        .write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
                         .await
-                        .unwrap()
-                });
-            let mut tunnel = Some(tunnel.unwrap());
-            gate.held().await;
-            tunnel.as_mut().unwrap().stream.shutdown().await.unwrap();
-            dropped.notified().await;
-            assert_eq!(sent(&events), 0, "close is not a submission receipt");
-            if cancelled {
-                drop(tunnel.take());
+                        .unwrap();
+                }
+                reply.finish().unwrap();
+            };
+            let (result, ()) = tokio::join!(observer.scope(dial), peer);
+            let error = result.unwrap_err();
+            match code {
+                Some(code) => assert!(error.to_string().contains(&format!("(0x{code:02x})"))),
+                None => assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::UnexpectedEof
+                ),
             }
-            gate.release(Some(confirmed));
-            assert_eq!(
-                peer.next().await.unwrap().unwrap(),
-                Message::Binary(TROJAN.into())
-            );
-            assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
-            if confirmed && !cancelled {
-                wait_sent(&events).await;
-            }
-            assert_eq!(sent(&events), usize::from(confirmed && !cancelled));
-            drop(tunnel);
+            assert_eq!(crate::proxy::target_failure(&error), code == Some(0x05));
+            assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 0);
         }
     })
     .await
-    .expect("graceful close lost pending physical evidence or the payload");
+    .unwrap();
+}
+
+#[tokio::test]
+async fn graceful_websocket_close_drains_the_flushed_request() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    timeout(TIMEOUT, async {
+        let (client, server) = connected().await;
+        let dropped = Arc::new(Notify::new());
+        let notify = dropped.clone();
+        let carrier = stream(&client)
+            .await
+            .with_on_drop(move || notify.notify_one());
+        let mut node = tls_node(Default::default());
+        node.transport_mut().unwrap().transport = "ws".into();
+        node.id = node.derive_id();
+        let (observer, events) = observed();
+        let dial = TrojanHandler.dial_over(
+            crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap(),
+            Box::new(carrier),
+            "192.0.2.1:443".parse().unwrap(),
+            None,
+            TunnelDialOptions::new(TIMEOUT),
+        );
+        let (tunnel, mut peer) = tokio::join!(observer.scope(dial), async {
+            let (tx, rx) = server.accept_bi().await.unwrap();
+            tokio_tungstenite::accept_async(QuicBiStream::new(tx, rx))
+                .await
+                .unwrap()
+        });
+        let mut tunnel = tunnel.unwrap();
+        assert_eq!(sent(&events), 1);
+        tunnel.stream.shutdown().await.unwrap();
+        dropped.notified().await;
+        assert_eq!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Binary(TROJAN.into())
+        );
+        assert!(matches!(peer.next().await, Some(Ok(Message::Close(_)))));
+        assert_eq!(sent(&events), 1);
+    })
+    .await
+    .expect("graceful close lost the payload");
 }
 
 #[tokio::test]
 async fn full_task_owner_survives_observed_final_quic_write() {
     timeout(TIMEOUT, async {
-        let (client, server, gate) = connected().await;
+        let (client, server) = connected().await;
         let owner = Arc::new(crate::runtime::TaskOwner::default());
         let scope = owner.task_scope();
         let (wake, woke) = oneshot::channel();
@@ -706,35 +542,13 @@ async fn full_task_owner_survives_observed_final_quic_write() {
         }
         for observed_attempt in [false, true] {
             let (observer, events) = observed();
-            gate.hold();
-            let mut other = client.open_uni().await.unwrap();
-            let (_, unrelated) = unrelated(&mut other).await;
-            other.finish().unwrap();
-            gate.held().await;
-            let dial = observe_chain_request(trojan(stream(&client).await));
+            let dial = trojan(stream(&client).await);
             let mut tunnel = if observed_attempt {
                 owner.scope(observer.scope(dial)).await
             } else {
                 owner.scope(dial).await
             }
             .unwrap();
-            gate.release(Some(true));
-            assert!(unrelated.await.unwrap());
-            let mut sibling = server.accept_uni().await.unwrap();
-            assert_eq!(sibling.id(), other.id());
-            let mut bytes = [0; 5];
-            sibling.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"other");
-            assert_eq!(
-                sent(&events),
-                0,
-                "another stream submitted after seal owes no request bytes"
-            );
-            if observed_attempt {
-                gate.held().await;
-                gate.release(None);
-                wait_sent(&events).await;
-            }
             tunnel.stream.shutdown().await.unwrap();
             let (_, mut rx) = server.accept_bi().await.unwrap();
             assert_eq!(rx.read_to_end(TROJAN.len()).await.unwrap(), TROJAN);
@@ -743,14 +557,13 @@ async fn full_task_owner_survives_observed_final_quic_write() {
         wake.send(()).unwrap();
         witness
             .await
-            .expect("receipt monitoring aborted an admitted sibling");
+            .expect("request observation aborted an admitted sibling");
         owner.close().await;
     })
     .await
-    .expect("full owner lost a normal dial or the receipt worker");
+    .expect("a request stalled with a full task owner");
 }
 
 mod grpc;
-mod pending_error;
 #[cfg(feature = "rprx")]
 mod vmess;

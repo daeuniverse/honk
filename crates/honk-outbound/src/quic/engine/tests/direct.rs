@@ -23,7 +23,7 @@ use std::{
 use tokio::io::AsyncReadExt;
 
 #[tokio::test]
-async fn loopback_streams_receipts_datagrams_and_drop_fin() {
+async fn loopback_scatter_streams_datagrams_and_drop_fin() {
     bounded(async {
         let mut echo = echo();
         let mut offer = true;
@@ -44,12 +44,13 @@ async fn loopback_streams_receipts_datagrams_and_drop_fin() {
             Bytes::from_static(b"header:"),
             Bytes::from_static(b"payload"),
         ];
-        let write = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 7))
-            .await
-            .unwrap();
-        assert_eq!(write.bytes, 14);
+        assert_eq!(
+            poll_fn(|cx| send.poll_chunks(cx, &mut chunks))
+                .await
+                .unwrap(),
+            14
+        );
         assert!(chunks.iter().all(Bytes::is_empty));
-        assert_eq!(write.receipt.unwrap().await, Ok(true));
         drop(send);
         assert_eq!(recv.read_to_end(14).await.unwrap(), b"header:payload");
         let mut uni = conn.open_uni().await.unwrap();
@@ -173,7 +174,7 @@ fn legacy_cc_batches_plain_udp_and_stops_gso_at_the_short_tail() {
 }
 
 #[tokio::test]
-async fn gso_refusal_delivers_original_ciphertext_and_confirms_receipt() {
+async fn gso_refusal_delivers_original_ciphertext() {
     bounded(async {
         for errno in [libc::EMSGSIZE, libc::EINVAL, libc::EIO, libc::EOPNOTSUPP] {
             let server = Server::new(echo()).await;
@@ -197,13 +198,7 @@ async fn gso_refusal_delivers_original_ciphertext_and_confirms_receipt() {
             inject.store(errno, SeqCst);
             let (mut send, mut recv) = conn.open_bi().await.unwrap();
             let data = Bytes::from((0..32000).map(|n| (n % 251) as u8).collect::<Vec<_>>());
-            let mut chunks = [data.clone()];
-            while !chunks[0].is_empty() {
-                let w = poll_fn(|cx| send.poll_write_chunks(cx, &mut chunks, 0))
-                    .await
-                    .unwrap();
-                assert_eq!(w.receipt.unwrap().await, Ok(true), "GSO errno {errno}");
-            }
+            send.write_chunk(data.clone()).await.unwrap();
             drop(send);
             assert_eq!(recv.read_to_end(data.len()).await.unwrap(), data);
             assert_eq!(inject.load(SeqCst), 0, "test did not reach UDP_SEGMENT");
@@ -230,16 +225,11 @@ async fn plain_udp_loss_preserves_submitted_prefix_and_retries_suffix() {
             )
             .unwrap();
             let shared = driver.shared();
-            let [first, second, third] = {
-                let mut core = shared.core.lock();
-                [0, 1, 2].map(|i| core.receipts.register(0, i..i + 1))
-            };
             let mut batch = TxBatch::default();
             let now = Instant::now();
-            for (i, part) in parts.into_iter().enumerate() {
+            for part in parts {
                 let start = batch.slab.len();
                 batch.slab.extend_from_slice(part);
-                batch.ranges.push((0, i as u64..i as u64 + 1));
                 batch.segs.push(FlatSegMeta {
                     bytes: start..batch.slab.len(),
                     info: quiche::SendInfo {
@@ -247,14 +237,12 @@ async fn plain_udp_loss_preserves_submitted_prefix_and_retries_suffix() {
                         to: remote,
                         at: now,
                     },
-                    stream_ranges: i..i + 1,
                 });
             }
             io.plain_send.lock().extend([Ok(1), Err(errno)]);
             let result = io
                 .send(&shared, &mut batch, &mut TxState::new(true), 3, false)
                 .await;
-            assert_eq!(first.await, Ok(true));
             let mut wire = [0; 16];
             let (n, from) = receiver.recv_from(&mut wire).await.unwrap();
             assert_eq!(from, io.local);
@@ -265,8 +253,6 @@ async fn plain_udp_loss_preserves_submitted_prefix_and_retries_suffix() {
                 assert_eq!((tx.datagrams, tx.bytes, tx.ios), (1, 5, 2));
             } else {
                 result.unwrap();
-                assert_eq!(second.await, Ok(false));
-                assert_eq!(third.await, Ok(true));
                 let (n, from) = receiver.recv_from(&mut wire).await.unwrap();
                 assert_eq!(from, io.local);
                 assert_eq!(&wire[..n], parts[2]);
@@ -294,18 +280,13 @@ fn closing_discards_retained_application_ciphertext_and_flushes_local_close() {
         let mut p = Pipe::new(&cfg, &mut Peer::new());
         p.handshake().unwrap();
         p.turn();
-        let mut receipt = write(
-            &mut p.client,
-            0,
-            &mut [Bytes::from_static(b"pending")],
-            0,
-            true,
-        )
-        .receipt
-        .unwrap();
+        assert_eq!(
+            write(&mut p.client, 0, &mut [Bytes::from_static(b"pending")]),
+            7
+        );
         let mut batch = TxBatch::default();
         prepare_batch(&mut p.client, &mut batch, p.now, 1).unwrap();
-        assert_eq!(batch.ranges, [(0, 0..7)]);
+        assert_eq!(batch.ready_prefix(p.now).len(), 1);
 
         if peer_closes {
             p.server.close(true, 0, b"finished").unwrap();
@@ -315,7 +296,6 @@ fn closing_discards_retained_application_ciphertext_and_flushes_local_close() {
             p.client.close(0, b"finished").notify();
         }
         let (_, closing) = prepare_batch(&mut p.client, &mut batch, p.now, 1).unwrap();
-        assert_eq!(receipt.try_recv(), Ok(false));
         if peer_closes {
             assert!(!closing);
             assert!(batch.segs.get(batch.next_seg_idx).is_none());
@@ -380,13 +360,8 @@ async fn direct_submission_releases_core_but_precedes_close_and_reset() {
                     "termination returned before the admitted UDP write"
                 );
             }));
-            let receipt =
-                poll_fn(|cx| send.poll_write_chunks(cx, &mut [Bytes::from_static(b"x")], 0))
-                    .await
-                    .unwrap()
-                    .receipt
-                    .unwrap();
-            let terminator = std::thread::spawn(move || {
+            send.write_all(b"x").await.unwrap();
+            let terminator = tokio::task::spawn_blocking(move || {
                 inside.recv_timeout(Duration::from_secs(3)).unwrap();
                 let progress = shared.core.try_lock_for(Duration::from_secs(1)).is_some();
                 attempt.send(()).unwrap();
@@ -398,12 +373,10 @@ async fn direct_submission_releases_core_but_precedes_close_and_reset() {
                 let _ = done.send(());
                 progress
             });
-            let confirmed = receipt.await;
             assert!(
-                terminator.join().unwrap(),
+                terminator.await.unwrap(),
                 "core blocked inside UDP submission"
             );
-            assert_eq!(confirmed, Ok(true));
             delivered.await.unwrap();
             assert!(conn.shutdown(Duration::from_secs(1)).await);
             if !reset {
@@ -452,28 +425,15 @@ async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
         let mut p = direct_pipe(io.local, remote);
         p.client.gso_enabled = true;
         let mtu = p.client.conn.max_send_udp_payload_size();
-        let written = write(
-            &mut p.client,
-            0,
-            &mut [Bytes::from(vec![7; 4 * mtu])],
-            0,
-            false,
+        assert_eq!(
+            write(&mut p.client, 0, &mut [Bytes::from(vec![7; 4 * mtu])]),
+            4 * mtu
         );
-        assert_eq!(written.bytes, 4 * mtu);
-        let offsets = [0, mtu as u64, 2 * mtu as u64];
-        let [first, second, mut tail] = offsets.map(|n| p.client.receipts.register(0, n..n + 1));
         p.client.conn.stream_priority(0, 255, false).unwrap();
         prepare_batch(&mut p.client, &mut p.batch, p.now, 3).unwrap();
         assert_eq!(p.batch.gso_stride, Some(mtu as u16));
         assert_eq!(p.batch.segs.len(), 3);
-        for (seg, offset) in p.batch.segs.iter().zip(offsets) {
-            assert_eq!(seg.bytes.len(), mtu);
-            assert!(
-                p.batch.ranges[seg.stream_ranges.clone()]
-                    .iter()
-                    .any(|(id, range)| *id == 0 && range.contains(&offset))
-            );
-        }
+        assert!(p.batch.segs.iter().all(|seg| seg.bytes.len() == mtu));
         let driver = Driver::from_core(
             DriverIo::Direct(io.clone()),
             io.local,
@@ -488,11 +448,6 @@ async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
         io.send(&shared, &mut p.batch, &mut state, 2, false)
             .await
             .expect("GSO ENOBUFS must not terminate the carrier");
-        assert_eq!((first.await, second.await), (Ok(false), Ok(false)));
-        assert!(matches!(
-            tail.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
         assert_eq!(p.batch.next_seg_idx, 2);
         {
             let core = shared.core.lock();
@@ -508,23 +463,20 @@ async fn gso_enobufs_retires_only_the_attempted_ciphertext() {
         io.send(&shared, &mut p.batch, &mut state, 1, false)
             .await
             .unwrap();
-        assert_eq!(tail.await, Ok(true));
         let (n, from) = receiver.recv_from(&mut wire).unwrap();
         assert_eq!(&wire[..n], &p.batch.slab[p.batch.segs[2].bytes.clone()]);
         let info = quiche::RecvInfo { from, to: remote };
         p.server.recv_at(&mut wire[..n], info, p.now).unwrap();
         assert!(!p.server.stream_readable(0));
-        let receipt = {
+        {
             let mut core = shared.core.lock();
-            let written = write(&mut core, 4, &mut [Bytes::from_static(b"next")], 0, true);
+            assert_eq!(write(&mut core, 4, &mut [Bytes::from_static(b"next")]), 4);
             core.conn.stream_priority(4, 0, false).unwrap();
             prepare_batch(&mut core, &mut p.batch, p.now, 1).unwrap();
-            written.receipt.unwrap()
-        };
+        }
         io.send(&shared, &mut p.batch, &mut state, 1, false)
             .await
             .unwrap();
-        assert_eq!(receipt.await, Ok(true));
         let n = receiver.recv(&mut wire).unwrap();
         p.server.recv_at(&mut wire[..n], info, p.now).unwrap();
         let (n, _) = p.server.stream_recv(4, &mut wire).unwrap();
@@ -581,7 +533,6 @@ async fn direct_gso_uses_the_wire_family_payload_limit() {
                     to: peer,
                     at: Instant::now(),
                 },
-                stream_ranges: 0..0,
             });
         }
         // Refusal witnesses the GSO branch without depending on the NIC's offload support.
@@ -617,11 +568,12 @@ async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readin
             let trigger = socket.try_clone().unwrap();
             let io = Arc::new(DirectUdp::new(socket, None).unwrap());
             let mut p = direct_pipe(io.local, remote);
-            let receipt = write(&mut p.client, 0, &mut [Bytes::from_static(b"old")], 0, true)
-                .receipt
-                .unwrap();
+            assert_eq!(
+                write(&mut p.client, 0, &mut [Bytes::from_static(b"old")]),
+                3
+            );
             prepare_batch(&mut p.client, &mut p.batch, p.now, 1).unwrap();
-            assert_eq!(p.batch.ranges, [(0, 0..3)]);
+            assert_eq!(p.batch.ready_prefix(p.now).len(), 1);
             let driver = Driver::from_core(
                 DriverIo::Direct(io.clone()),
                 io.local,
@@ -654,7 +606,6 @@ async fn closed_direct_send_rejects_retained_bytes_on_initial_and_retried_readin
                     .await
                     .unwrap();
             }
-            assert_eq!(receipt.await, Ok(false));
             assert_eq!(p.batch.next_seg_idx, 0);
             let tx = shared.core.lock().udp.tx;
             assert_eq!((tx.ios, tx.datagrams, tx.bytes), (u64::from(retry), 0, 0));

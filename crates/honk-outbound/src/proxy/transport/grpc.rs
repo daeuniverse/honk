@@ -83,7 +83,6 @@ pub(super) async fn wrap_grpc(
         #[cfg(feature = "rprx")]
         terminal_data: false,
         failure: None,
-        request: crate::runtime::flow_observation::DriverRequest::new(),
     };
     // The protocol request body may be needed before the peer sends response headers.
     poll_fn(|cx| {
@@ -166,9 +165,6 @@ struct GrpcStream {
     #[cfg(feature = "rprx")]
     terminal_data: bool,
     failure: Option<Arc<io::Error>>,
-    // Either side of a split stream may drive the connection that writes
-    // queued DATA.
-    request: crate::runtime::flow_observation::DriverRequest,
 }
 
 impl std::fmt::Debug for GrpcStream {
@@ -189,7 +185,6 @@ impl GrpcStream {
         {
             self.terminal_data = false;
         }
-        self.request.discard();
         let error = self.failure.get_or_insert_with(|| Arc::new(error));
         io::Error::new(error.kind(), error.clone())
     }
@@ -205,7 +200,7 @@ impl GrpcStream {
 
     fn poll_connection(&mut self, cx: &mut Context<'_>) {
         if let Some(connection) = &mut self.connection
-            && let Poll::Ready(result) = self.request.drive(|| {
+            && let Poll::Ready(result) = {
                 #[cfg(feature = "rprx")]
                 {
                     super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
@@ -214,7 +209,7 @@ impl GrpcStream {
                 {
                     connection.as_mut().poll(cx)
                 }
-            })
+            }
         {
             if let Err(error) = result {
                 self.connection_error.get_or_insert_with(|| {
@@ -235,21 +230,16 @@ impl GrpcStream {
         {
             self.connection_error = Some(Arc::new(h2_error(error)));
         }
-        let data = self.progress.data.load(Ordering::Acquire);
-        // Codec shutdown can flush the last DATA and finish the driver in the same poll.
-        if data == RELEASED && self.progress.flushed.load(Ordering::Acquire) {
-            #[cfg(feature = "rprx")]
+        #[cfg(feature = "rprx")]
+        if self.terminal_data {
+            let data = self.progress.data.load(Ordering::Acquire);
+            if data == RELEASED && self.progress.flushed.load(Ordering::Acquire)
+                || data == DISCARDED
+                || self.connection.is_none()
+                || self.connection_error.is_some()
             {
                 self.terminal_data = false;
             }
-            self.request.release();
-        } else if data == DISCARDED || self.connection.is_none() || self.connection_error.is_some()
-        {
-            #[cfg(feature = "rprx")]
-            {
-                self.terminal_data = false;
-            }
-            self.request.discard();
         }
     }
 
@@ -543,7 +533,6 @@ impl AsyncWrite for GrpcStream {
         push_varint(&mut message, len);
         message.extend_from_slice(&buf[..len]);
         this.queue(message.into(), false)?;
-        this.request.capture();
         #[cfg(feature = "rprx")]
         {
             this.terminal_data = super::relay_upload::is_terminator();

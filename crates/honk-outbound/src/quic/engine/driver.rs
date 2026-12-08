@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub(super) struct Shared {
-    // Orders local UDP submission and its receipt against close or stream reset. Lock before core.
+    // Order local UDP submission against close or stream reset. Lock before core.
     pub(super) submit: Mutex<()>,
     pub core: Mutex<QuicConnCore>,
     pub tx_wake: Notify,

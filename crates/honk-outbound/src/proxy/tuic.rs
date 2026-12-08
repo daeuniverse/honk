@@ -523,14 +523,9 @@ impl TuicHandler {
                     header.push(TUIC_VERSION);
                     header.push(CMD_CONNECT);
                     addr.encode(&mut header);
-                    send.write_all(&header)
+                    super::transport::write_request(&mut send, &header)
                         .await
                         .context("TUIC: send CONNECT")?;
-                    if let Some(observer) = crate::runtime::flow_observation::current() {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
                     Ok((send, recv))
                 }
             },

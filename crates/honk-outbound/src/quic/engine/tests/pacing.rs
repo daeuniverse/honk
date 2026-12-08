@@ -50,9 +50,7 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
             while let Poll::Ready(read) = p.client.read_stream(1, &mut read_buf) {
                 down += read.unwrap().0 as u64;
             }
-            let written = p
-                .client
-                .write_stream_chunks(0, &mut [data.clone()], 0, false);
+            let written = p.client.accept_chunks(0, &mut [data.clone()]);
             if let Poll::Ready(written) = written {
                 written.unwrap();
             }
@@ -82,9 +80,7 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
                     break;
                 }
                 let bytes = p.batch.slab.len();
-                p.client
-                    .submitted(&mut p.batch, n, true, bytes, 1, true)
-                    .notify();
+                p.client.submitted(&mut p.batch, n, bytes, 1, true);
                 for seg in &p.batch.segs {
                     p.server
                         .recv_at(
@@ -99,7 +95,7 @@ fn brutal_control_only_preserves_duplex_credit_and_five_mbps_ceiling() {
                 }
                 if let Some(release) = backoff {
                     assert_eq!(deadline, Some(release));
-                    assert!(n == 1 && p.batch.ranges.is_empty());
+                    assert_eq!(n, 1);
                     let after = p.server.path_stats().next().unwrap();
                     let after_flow = p.server.flow_control_stats();
                     assert_eq!(
@@ -196,9 +192,7 @@ fn late_wake_packs_due_segment_without_burst_token() {
         let mut p = backlogged_brutal_at_release();
         p.client.pack_tx_batch_at(&mut p.batch, p.now, 4).unwrap();
         assert_eq!(p.batch.segs.len(), 4);
-        p.batch
-            .commit_prefix(&mut p.client.receipts, 4, true)
-            .notify();
+        p.batch.next_seg_idx += 4;
         assert!(p.client.conn.get_next_release_time().unwrap().can_burst());
         p.advance(Duration::from_micros(1200));
         p.client
@@ -220,15 +214,10 @@ fn late_wake_packs_due_segment_without_burst_token() {
 fn gso_batch_retains_unsubmitted_suffix_and_clamps_segment_count() {
     let mut p = burst_pipe(true);
     assert!(p.client.conn.send_quantum() >= 2 * p.client.conn.max_send_udp_payload_size());
-    let mut receipt = write(
-        &mut p.client,
-        0,
-        &mut [Bytes::from(vec![0x41; 6000])],
-        0,
-        true,
-    )
-    .receipt
-    .unwrap();
+    assert_eq!(
+        write(&mut p.client, 0, &mut [Bytes::from(vec![0x41; 6000])]),
+        6000
+    );
     let mut b = TxBatch::default();
     p.client.pack_tx_batch_at(&mut b, p.now, 64).unwrap();
     assert!(
@@ -249,20 +238,13 @@ fn gso_batch_retains_unsubmitted_suffix_and_clamps_segment_count() {
             .all(|s| s.bytes.len() == stride)
     );
     assert!(b.segs.last().unwrap().bytes.len() <= stride);
-    b.commit_prefix(&mut p.client.receipts, 1, true).notify();
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
+    b.next_seg_idx += 1;
     let suffix = b.slab[b.segs[1].bytes.start..].to_vec();
     let count = b.segs.len();
     p.client.pack_tx_batch_at(&mut b, p.now, 1).unwrap();
     assert_eq!(b.next_seg_idx, 1);
     assert_eq!(b.segs.len(), count);
     assert_eq!(b.slab[b.segs[1].bytes.start..], suffix);
-    b.commit_prefix(&mut p.client.receipts, count - 1, false)
-        .notify();
-    assert_eq!(receipt.try_recv(), Ok(false));
 }
 
 #[test]
@@ -314,9 +296,7 @@ fn short_first_datagram_does_not_size_the_next_gso_packet() {
     assert_eq!(batch.segs.len(), 1);
     assert!(batch.segs[0].bytes.len() < p.client.conn.max_send_udp_payload_size());
     assert_eq!(p.client.conn.dgram_send_queue_len(), 1);
-    batch
-        .commit_prefix(&mut p.client.receipts, 1, true)
-        .notify();
+    batch.next_seg_idx += 1;
     p.advance(Duration::from_millis(2));
     p.client.pack_tx_batch_at(&mut batch, p.now, 16).unwrap();
     assert!(batch.segs[0].bytes.len() > 1100);
@@ -362,15 +342,10 @@ fn brutal_short_submit_drains_suffix_before_pending_control() {
     p.advance(at - p.now);
     let mut up = [0x19; 2048];
     up[1024..].fill(0xa6);
-    let request = write(
-        &mut p.client,
-        0,
-        &mut [Bytes::copy_from_slice(&up)],
-        0,
-        true,
+    assert_eq!(
+        write(&mut p.client, 0, &mut [Bytes::copy_from_slice(&up)]),
+        up.len()
     );
-    assert_eq!(request.bytes, up.len());
-    let mut receipt = request.receipt.unwrap();
     let submit_head = |p: &mut Pipe| {
         let seg = &p.batch.ready_prefix(p.now)[0];
         let bytes = seg.bytes.clone();
@@ -378,9 +353,7 @@ fn brutal_short_submit_drains_suffix_before_pending_control() {
             from: seg.info.from,
             to: seg.info.to,
         };
-        p.client
-            .submitted(&mut p.batch, 1, true, bytes.len(), 1, false)
-            .notify();
+        p.client.submitted(&mut p.batch, 1, bytes.len(), 1, false);
         p.server
             .recv_at(&mut p.batch.slab[bytes], info, p.now)
             .unwrap();
@@ -396,10 +369,6 @@ fn brutal_short_submit_drains_suffix_before_pending_control() {
     };
     let ciphertext = p.batch.slab[suffix.bytes.clone()].to_vec();
     submit_head(&mut p);
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
     let mut buf = [0; DOWN.len()];
     let (prefix, _) = p.server.stream_recv(0, &mut buf).unwrap();
     assert!(prefix > 0 && prefix < up.len());
@@ -440,12 +409,7 @@ fn brutal_short_submit_drains_suffix_before_pending_control() {
         panic!("retry must contain just the unsubmitted suffix");
     };
     assert_eq!(p.batch.slab[held.bytes.clone()], ciphertext);
-    assert!(matches!(
-        receipt.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
     submit_head(&mut p);
-    assert_eq!(receipt.try_recv(), Ok(true));
     let (n, _) = p.server.stream_recv(0, &mut buf).unwrap();
     assert_eq!(buf[..n], up[prefix..]);
     assert_eq!(p.server.flow_control_stats().tx_max_data, flow.tx_max_data);
@@ -473,9 +437,6 @@ fn unmaterialized_writer_is_not_poisoned_before_open() {
         .insert(0, std::task::Waker::noop().clone());
     p.client.collect_events().notify();
     assert_eq!(p.client.open_stream(true), Ok(Some(0)));
-    assert_eq!(
-        write(&mut p.client, 0, &mut [Bytes::from_static(b"a")], 0, false).bytes,
-        1
-    );
+    assert_eq!(write(&mut p.client, 0, &mut [Bytes::from_static(b"a")]), 1);
     assert_eq!(p.client.open_stream(false), Ok(Some(2)));
 }

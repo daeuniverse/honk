@@ -8,7 +8,7 @@ Outbound source ownership: `proxy/{error,packet,outbound,registry}.rs` retain th
 
 A chained hop's `dial_over` runs its protocol handshake over the supplied stream. `transport::wrap_tunnel` handles TLS, REALITY, WS and gRPC. The physical carrier owns dial admission, `TransportAttached` and `TransportReady`. Keep later-hop server names with the preceding proxy for resolution. Refuse incompatible shapes and hostname ECH discovery in `dial_over` with `TunnelUnsupported`, which `tunnel_unsupported()` classifies. Static ECH, an IP-literal TLS server name, and REALITY do not require an ECH DNS lookup.
 
-The chain suppresses intermediate target milestones. Keep final request ownership across WS/VMess relay reads and either half of the gRPC driver. On a QUIC entry, `TargetRequestSent` needs successful local UDP submission for every accepted range on the request's stream; uncertainty must not replay business bytes. First-hop AnyTLS, VLESS mux, and XHTTP may report at session-writer acceptance. See [chain setup and failure attribution](../../doc/en/design/outbound.md#proxy-chains).
+The chain suppresses intermediate target milestones. The final `TargetRequestSent` records a successful protocol request write and flush at that hop's stream, not physical UDP submission or a peer ACK. Missing evidence must never replay business bytes. Only a positive protocol response establishes `TargetConfirmed`. See [chain setup and failure attribution](../../doc/en/design/outbound.md#proxy-chains).
 
 ### gRPC and XHTTP
 

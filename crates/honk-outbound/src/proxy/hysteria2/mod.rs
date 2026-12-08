@@ -252,6 +252,12 @@ impl Hy2TcpStream {
         }
     }
 
+    fn request_sent(&self) {
+        if let Some(observer) = &self.observer {
+            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
+        }
+    }
+
     fn parse_response(&self) -> io::Result<Option<usize>> {
         let input = self.response.as_slice();
         let Some(&status) = input.first() else {
@@ -380,68 +386,54 @@ impl AsyncWrite for Hy2TcpStream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(request) = self.request.take() {
-            let request_len = request.len();
-            let mut chunks = [request, Bytes::copy_from_slice(input)];
-            match self.inner.poll_write_chunks(cx, &mut chunks, request_len) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    Poll::Pending
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(written)) if written <= request_len => {
-                    if !chunks[0].is_empty() {
-                        self.request = Some(chunks[0].clone());
-                    } else {
-                        if let Some(observer) = &self.observer {
-                            observer.milestone_once(
-                                crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                            );
-                        }
-                    }
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(written)) => {
-                    if let Some(observer) = &self.observer {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
-                    Poll::Ready(Ok(written - request_len))
-                }
-            }
+        let Some(header) = self.request.take() else {
+            return AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input);
+        };
+        let header_len = header.len();
+        let mut chunks = [header, Bytes::copy_from_slice(input)];
+        let result = self.inner.poll_write_chunks(cx, &mut chunks);
+        let [remaining, _] = chunks;
+        if !remaining.is_empty() {
+            self.request = Some(remaining);
+        }
+        let written = std::task::ready!(result)?;
+        if written == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        if self.request.is_none() {
+            // The QUIC send half has no separate flush buffer.
+            self.request_sent();
+        }
+        if written <= header_len {
+            cx.waker().wake_by_ref();
+            Poll::Pending
         } else {
-            AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input)
+            Poll::Ready(Ok(written - header_len))
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(request) = self.request.take() {
-            let unobserved = request.len();
-            let mut chunks = [request];
-            match self.inner.poll_write_chunks(cx, &mut chunks, unobserved) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) if !chunks[0].is_empty() => {
-                    self.request = Some(chunks[0].clone());
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) => {
-                    if let Some(observer) = &self.observer {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(header) = &mut this.request
+            && !header.is_empty()
+        {
+            let n = std::task::ready!(
+                this.inner
+                    .poll_write_chunks(cx, std::slice::from_mut(header))
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            if !header.is_empty() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         }
-        AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+        std::task::ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        if this.request.take().is_some() {
+            this.request_sent();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

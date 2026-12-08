@@ -235,6 +235,9 @@ impl JuicityHandler {
         send.write_all(&header)
             .await
             .context("Juicity: send request header")?;
+        tokio::io::AsyncWriteExt::flush(&mut send)
+            .await
+            .context("Juicity: flush request header")?;
         if observe {
             publish_request_sent();
         }
@@ -637,6 +640,9 @@ impl JuicityUdpTransport {
         send.write_chunk(frame)
             .await
             .map_err(io::Error::from)
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
+        tokio::io::AsyncWriteExt::flush(&mut *send)
+            .await
             .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
         write.complete();
         Ok(())

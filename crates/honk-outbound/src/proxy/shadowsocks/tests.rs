@@ -342,7 +342,7 @@ async fn legacy_tcp_relay_runs_over_a_non_tcp_stream() {
 
 mod tunneled_request_observation {
     use super::*;
-    use crate::proxy::request_observation_support::{DeferringCarrier, observed};
+    use crate::proxy::request_observation_support::observed;
     use crate::runtime::flow_observation::{FlowEvent, Milestone};
     use tokio::io::AsyncReadExt;
 
@@ -415,25 +415,6 @@ mod tunneled_request_observation {
             .await
             .unwrap_or_else(|_| panic!("{method}: prologue still buffered"))
             .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn request_sent_waits_for_a_deferring_carrier() {
-        for (method, password) in METHODS {
-            let (client, _peer) = tokio::io::duplex(64 * 1024);
-            let (carrier, request) = DeferringCarrier::new(client);
-            let (observer, events) = observed();
-            let _stream = observer
-                .scope(dial_over(method, password, Box::new(carrier)))
-                .await;
-            assert!(
-                events.lock().is_empty(),
-                "{method}: published before delivery"
-            );
-            let (request, _) = request.lock().take().expect(method);
-            request.confirm();
-            assert!(request_sent(&events.lock()), "{method}");
         }
     }
 }

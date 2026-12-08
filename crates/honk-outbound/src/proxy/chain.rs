@@ -24,7 +24,7 @@ use super::{
     PacketRejection, PacketTransport, PreparedUdpTransport, ProtocolEntry, ProxyStream,
     SharedSourceOutbound, TcpOutbound, TunnelDialOptions, TunnelUnsupported,
 };
-use crate::runtime::flow_observation::{observe_chain_request, without_target_milestones};
+use crate::runtime::flow_observation::without_target_milestones;
 use crate::runtime::{NodeRuntime, RouteRuntime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -408,12 +408,6 @@ impl ChainHandler {
         connect_timeout: Duration,
         routed: bool,
     ) -> anyhow::Result<ProxyStream> {
-        let quic_entry = hops.first().is_some_and(|hop| {
-            matches!(
-                hop.node.protocol(),
-                NodeProtocol::Hysteria2 | NodeProtocol::Tuic | NodeProtocol::Juicity
-            )
-        });
         let mut result = self
             .dial_chain(
                 label,
@@ -424,8 +418,8 @@ impl ChainHandler {
                 } else {
                     DialPurpose::ConfiguredTcp
                 },
-                |handler, hop, carrier, options| async move {
-                    let dial = dial_tcp_over(
+                |handler, hop, carrier, options| {
+                    dial_tcp_over(
                         handler,
                         hop,
                         carrier,
@@ -433,12 +427,7 @@ impl ChainHandler {
                         target_domain,
                         options,
                         routed,
-                    );
-                    if quic_entry {
-                        observe_chain_request(dial).await
-                    } else {
-                        dial.await
-                    }
+                    )
                 },
             )
             .await?;

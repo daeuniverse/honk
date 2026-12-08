@@ -41,9 +41,11 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
         let node = crate::test_support::socks5("exit", "127.0.0.1", 1080);
         let exit = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
         let ws_node = ws_node();
-        let (observer, events) = observed();
+        let (loser, lost_events) = observed();
+        let (winner, events) = observed();
         let mut losing = None;
         for cancel in [true, false] {
+            let observer = if cancel { &loser } else { &winner };
             let session = fixed_session();
             let mut upload = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
             let hello_wire = upload.seal_chunk(&[5, 1, 0]);
@@ -78,7 +80,8 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
                 losing_peer.get_mut().read_to_end(&mut late).await.unwrap();
                 assert!(late.is_empty());
                 assert!(writer_dropped, "nested WS writer still alive");
-                assert!(events.lock().is_empty());
+                assert_eq!(milestones(&lost_events.lock(), Milestone::TargetRequestSent), 1);
+                assert_eq!(milestones(&lost_events.lock(), Milestone::TargetConfirmed), 0);
                 open.send(()).unwrap();
                 assert_eq!(peer.next().await.unwrap().unwrap().into_data().as_ref(), connect_wire);
                 peer.send(Message::Binary(reply.seal_chunk(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).into())).await.unwrap();
