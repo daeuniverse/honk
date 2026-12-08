@@ -26,18 +26,33 @@ struct BenchPacketTransport {
     relay: SocketAddr,
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for BenchPacketTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, _data: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("benchmark transport must not send"))
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let _data = send.data;
+            Err(io::Error::other("benchmark transport must not send"))
+        })
     }
 
-    async fn recv_packet(&self, _buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        Err(io::Error::other("benchmark transport must not receive"))
+    fn receive<'a>(
+        &'a self,
+        _slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            Err(io::Error::other("benchmark transport must not receive"))
+        })
     }
 }
 

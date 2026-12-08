@@ -29,6 +29,7 @@ mod aead2022;
 mod datagram;
 mod stream;
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use hkdf::Hkdf;
 use honk_config::node::Node;
@@ -38,7 +39,6 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
 use tokio::io::Interest;
 use tokio::net::TcpStream;
@@ -46,7 +46,6 @@ use tracing::debug;
 
 use super::addr;
 use super::datagram as wire;
-use super::packet::send_with_admission_check;
 use super::{
     AsyncReadWrite, BufferedDuplex, MultiTargetTransport, PacketOutbound, PacketTransport,
     PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
@@ -559,7 +558,7 @@ impl ShadowsocksHandler {
         Ok(SsUdpTransport {
             socket: outbound,
             crypto,
-            recv_buf: parking_lot::Mutex::new(None),
+            recv_buf: Default::default(),
             socks,
             target,
             target_domain: target_domain.map(Box::from),
@@ -577,7 +576,7 @@ impl ShadowsocksHandler {
 struct SsUdpTransport {
     socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
-    recv_buf: parking_lot::Mutex<Option<Vec<u8>>>,
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Pre-encoded address of the default `target`.
     socks: Vec<u8>,
     target: SocketAddr,
@@ -634,28 +633,6 @@ fn encode_socks_addr(
 }
 
 impl SsUdpTransport {
-    async fn send(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        loop {
-            self.socket.writable().await?;
-            match self.try_send(target, domain, &[data]) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => {
-                    result?;
-                }
-            }
-            if let Some(admitted) = admitted {
-                admitted.store(true, Ordering::Release);
-            }
-            return Ok(());
-        }
-    }
-
     fn decode(&self, wire: &mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> {
         let n = wire.len();
         let datagram = match self.crypto.open(wire) {
@@ -680,8 +657,10 @@ impl SsUdpTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for SsUdpTransport {
+    fn receive_backlog(&self) -> bool {
+        super::datagram::backlog(&self.socket)
+    }
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -692,84 +671,29 @@ impl PacketTransport for SsUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send(self.target, self.target_domain.as_deref(), data, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() && send.destination.is_none() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        SendUdpFuture::Atomic(self, target, domain, send)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        loop {
-            self.socket.readable().await?;
-            let result = self.socket.try_io(Interest::READABLE, || {
-                let mut scratch = self.recv_buf.lock();
-                let small = buf.len() < UDP_PACKET_BUFFER_SIZE;
-                let frame = if small {
-                    scratch
-                        .get_or_insert_with(|| vec![0; UDP_PACKET_BUFFER_SIZE])
-                        .as_mut_slice()
-                } else {
-                    &mut *buf
-                };
-                let Some(n) = wire::recv_one(&self.socket, frame)? else {
-                    return Ok(None);
-                };
-                let Some((range, peer)) = self.decode(&mut frame[..n]) else {
-                    return Ok(None);
-                };
-                let n = range.len();
-                if small {
-                    if n > buf.len() {
-                        return Ok(None);
-                    }
-                    buf[..n].copy_from_slice(&scratch.as_ref().unwrap()[range]);
-                } else {
-                    buf.copy_within(range, 0);
-                }
-                Ok(Some((n, peer)))
-            });
-            match result {
-                Ok(Some(packet)) => return Ok(packet),
-                Ok(None) => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(e),
-            }
-        }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        super::datagram::receive_packets(
+            &self.socket,
+            &self.recv_buf,
+            slots,
+            |_| Ok(()),
+            |wire| Ok(self.decode(wire)),
+            || Ok(()),
+        )
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for SsUdpTransport {
-    fn native_datagrams(&self) -> Option<&dyn super::NativeDatagrams> {
+    fn atomic_datagrams(&self) -> Option<&dyn super::AtomicDatagrams> {
         Some(self)
-    }
-
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        self.send(target, domain, data, admitted).await
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let local_admitted = AtomicBool::new(false);
-        let admitted = admitted.unwrap_or(&local_admitted);
-        send_with_admission_check(
-            self.send(target, domain, data, Some(admitted)),
-            admitted,
-            current,
-        )
-        .await
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {

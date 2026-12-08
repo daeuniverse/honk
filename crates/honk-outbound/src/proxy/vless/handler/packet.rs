@@ -1,17 +1,15 @@
 use crate::proxy::vless::decoder::{AddrDecoder, Decoder};
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::AsyncWriteExt;
 
 use super::*;
 use crate::proxy::chain::native_udp_writer_handoff;
 use crate::proxy::packet::frame_storage;
 use crate::proxy::uot::{AddrFraming, MAX_PACKET_SIZE, release_drained_jumbo};
 use crate::proxy::vless::cool;
-use crate::proxy::{
-    AsyncReadWrite, DatagramSlot, FramePoison, MultiTargetTransport, PacketTransport,
-};
+use crate::proxy::{AsyncReadWrite, FramePoison, MultiTargetTransport, PacketTransport};
 
 type Reader = tokio::io::ReadHalf<Box<dyn AsyncReadWrite>>;
 
@@ -20,19 +18,6 @@ struct VlessPacketWriter {
     /// UoT request, sent in front of the first datagram.
     setup: Option<bytes::Bytes>,
     scratch: Vec<u8>,
-}
-
-async fn write_frame(
-    stream: &mut tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
-    poison: &FramePoison,
-    frame: &[u8],
-    admitted: Option<&AtomicBool>,
-) -> std::io::Result<()> {
-    let write = poison.begin(admitted)?;
-    stream.write_all(frame).await?;
-    stream.flush().await?;
-    write.complete();
-    Ok(())
 }
 
 /// Native command-UDP: one fixed target, bare `[u16 length][payload]` frames.
@@ -80,16 +65,9 @@ impl VlessConnectedTransport {
         let packet = frame_storage(scratch, &mut jumbo, 2 + data.len());
         packet.extend_from_slice(&(data.len() as u16).to_be_bytes());
         packet.extend_from_slice(data);
-        if let Some(current) = current {
-            let tls_handoff = self
-                .tls_handoff
-                .ok_or(crate::proxy::PacketRejection::Policy)?;
-            return self
-                .poison
-                .write_checked(stream, packet, None, tls_handoff, current)
-                .await;
-        }
-        write_frame(stream, &self.poison, packet, None).await
+        self.poison
+            .write_frame(stream, packet, None, self.tls_handoff, current)
+            .await
     }
 }
 
@@ -101,32 +79,37 @@ impl std::fmt::Debug for VlessConnectedTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for VlessConnectedTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send(data, None).await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if let Some(reason) = send.refusal(self.tls_handoff.is_some()) {
+            return SendUdpFuture::Rejected(reason);
+        }
+        SendUdpFuture::stateful(self.send(send.data, send.current))
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send(data, None).await
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let mut reader = self.reader.lock().await;
+            let (stream, decoder) = &mut *reader;
+            let buf = slots.first()?;
+            let len = std::future::poll_fn(|cx| {
+                std::pin::pin!(decoder.read_packet(stream, buf)).poll(cx)
+            })
+            .await?;
+            Ok(slots.tail((len, self.target), |buf| {
+                Ok(decoder.next_packet(buf)?.map(|n| (n, self.target)))
+            }))
+        })
     }
 
-    async fn send_packet_checked(
-        &self,
-        data: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        self.send(data, Some(current)).await
-    }
-
-    async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let (stream, decoder) = &mut *reader;
-        Ok((decoder.read_packet(stream, output).await?, self.target))
+    fn receive_backlog(&self) -> bool {
+        self.reader
+            .try_lock()
+            .is_ok_and(|r| !r.1.buffered.is_empty())
     }
 }
 
@@ -192,16 +175,9 @@ impl VlessUotTransport {
         let frame = frame_storage(scratch, &mut jumbo, prefix.len() + size);
         frame.extend_from_slice(prefix);
         AddrFraming::UOT_V1.put_packet(frame, target, domain, data);
-        if let Some(current) = current {
-            let tls_handoff = self
-                .tls_handoff
-                .ok_or(crate::proxy::PacketRejection::Policy)?;
-            self.poison
-                .write_checked(stream, frame, admitted, tls_handoff, current)
-                .await?;
-        } else {
-            write_frame(stream, &self.poison, frame, admitted).await?;
-        }
+        self.poison
+            .write_frame(stream, frame, admitted, self.tls_handoff, current)
+            .await?;
         if confirmed {
             crate::runtime::flow_observation::milestone(
                 crate::runtime::flow_observation::Milestone::TargetRequestSent,
@@ -220,7 +196,6 @@ impl std::fmt::Debug for VlessUotTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for VlessUotTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -230,53 +205,35 @@ impl PacketTransport for VlessUotTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            false,
-            None,
-            None,
-        )
-        .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if let Some(reason) = send.refusal(send.destination.is_some() && self.tls_handoff.is_some())
+        {
+            return SendUdpFuture::Rejected(reason);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_inner(
+            target,
+            domain,
+            send.data,
+            send.confirmed,
+            send.admitted,
+            send.current,
+        ))
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            true,
-            None,
-            None,
-        )
-        .await
-    }
-
-    async fn recv_packet(&self, output: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let (stream, decoder) = &mut *reader;
-        let result = decoder
-            .read_packet(stream, output, self.target, self.target_domain.as_deref())
-            .await;
-        self.backlog
-            .store(!decoder.buffered.is_empty(), Ordering::Release);
-        result
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
-        let (first, rest) = slots
-            .split_first_mut()
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        let mut reader = self.reader.lock().await;
-        let (stream, decoder) = &mut *reader;
-        let domain = self.target_domain.as_deref();
-        let result = decoder
-            .read_packet(stream, &mut first.wire, self.target, domain)
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let (first, rest) = slots.split()?;
+            let mut reader = self.reader.lock().await;
+            let (stream, decoder) = &mut *reader;
+            let domain = self.target_domain.as_deref();
+            let result = std::future::poll_fn(|cx| {
+                // A refill consumes bytes into the persistent decoder before it can return Pending.
+                std::pin::pin!(decoder.read_packet(stream, first, self.target, domain)).poll(cx)
+            })
             .await
             .and_then(|(len, peer)| {
-                first.packet = Ok(Some((0..len, peer)));
                 let mut filled = 0;
                 AddrFraming::UOT_V1.drain_tail(
                     &mut decoder.buffered,
@@ -286,12 +243,15 @@ impl PacketTransport for VlessUotTransport {
                     domain,
                     |_| Ok(()),
                 )?;
-                Ok(1 + filled)
+                Ok((1 + filled, (len, peer)))
             });
-        release_drained_jumbo(&mut decoder.buffered);
-        self.backlog
-            .store(!decoder.buffered.is_empty(), Ordering::Release);
-        result
+            release_drained_jumbo(&mut decoder.buffered);
+            self.backlog
+                .store(!decoder.buffered.is_empty(), Ordering::Release);
+            let (count, packet) = result?;
+            slots.filled(packet);
+            Ok((count, Some(packet)))
+        })
     }
 
     fn receive_backlog(&self) -> bool {
@@ -299,40 +259,45 @@ impl PacketTransport for VlessUotTransport {
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for VlessUotTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, confirmed, admitted, None)
-            .await
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, true, admitted, Some(current))
-            .await
-    }
-
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }
 }
 
 impl VLessHandler {
+    pub(in crate::proxy) async fn dial_udp_hop(
+        &self,
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        options: crate::proxy::TunnelDialOptions,
+        exit: Option<crate::proxy::chain::UdpExit>,
+    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        if !runtime.node.supports_tunneled_udp() {
+            return Err(crate::proxy::TunnelUnsupported("vless udp").into());
+        }
+        let stream = Self::start_tunneled(
+            &runtime.node,
+            carrier,
+            CMD_UDP,
+            target,
+            target_domain,
+            options,
+        )
+        .await?;
+        let stream = match exit {
+            Some(exit) => crate::proxy::chain::hop_carrier(exit.index, stream, true, false),
+            None => stream,
+        };
+        Ok(Arc::new(VlessConnectedTransport::new(
+            stream,
+            target,
+            exit.map(|e| e.tls_handoff),
+        )))
+    }
+
     /// Non-connect UoT v2 over the retained carrier. Nothing is published
     /// until the returned preparation commits.
     pub(super) async fn prepare_uot_transport(
@@ -653,30 +618,8 @@ impl PacketOutbound for VLessHandler {
         target_domain: Option<&str>,
         options: crate::proxy::TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        if !runtime.node.supports_tunneled_udp() {
-            return Err(crate::proxy::TunnelUnsupported("vless udp").into());
-        }
-        let stream = Self::start_tunneled(
-            &runtime.node,
-            carrier,
-            CMD_UDP,
-            target,
-            target_domain,
-            options,
-        )
-        .await?;
-        let stream = match crate::proxy::chain::UDP_EXIT_HOP.try_with(|exit| exit.index) {
-            Ok(index) => crate::proxy::chain::hop_carrier(index, stream, true, false),
-            Err(_) => stream,
-        };
-        let tls_handoff = crate::proxy::chain::UDP_EXIT_HOP
-            .try_with(|exit| exit.tls_handoff)
-            .ok();
-        Ok(Arc::new(VlessConnectedTransport::new(
-            stream,
-            target,
-            tls_handoff,
-        )))
+        self.dial_udp_hop(runtime, carrier, target, target_domain, options, None)
+            .await
     }
 
     async fn dial_udp_transport_speculative_runtime(
@@ -748,6 +691,8 @@ impl PacketOutbound for VLessHandler {
 #[cfg(test)]
 #[tokio::test]
 async fn addressed_uot_batch_preserves_short_tail_and_backlog() {
+    use crate::proxy::DatagramSlot;
+    use tokio::io::AsyncWriteExt;
     let (client, mut server) = tokio::io::duplex(1024);
     let peer = "192.0.2.1:53".parse().unwrap();
     let udp = VlessUotTransport::new(Box::new(client), peer, None, bytes::Bytes::new(), None);

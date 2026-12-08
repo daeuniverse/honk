@@ -153,10 +153,6 @@ fn fnv1a32(data: &[u8]) -> u32 {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VmessHandler;
 
-tokio::task_local! {
-    pub(super) static ROUTED_CARRIER: ();
-}
-
 /// Per-connection session material (`encoding.NewClientSession`).
 struct Session {
     req_key: [u8; 16],
@@ -530,6 +526,21 @@ impl VmessHandler {
     }
 }
 
+impl VmessHandler {
+    pub(super) async fn dial_hop(
+        runtime: Arc<crate::runtime::NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        options: TunnelDialOptions,
+        routed: bool,
+    ) -> anyhow::Result<ProxyStream> {
+        let uuid = uuid(&runtime.node)?;
+        let stream = super::transport::wrap_tunnel(&runtime.node, carrier, options).await?;
+        Self::perform_handshake(uuid.as_bytes(), stream, target, target_domain, routed)
+    }
+}
+
 fn uuid(node: &Node) -> anyhow::Result<uuid::Uuid> {
     uuid::Uuid::parse_str(node.vmess().unwrap().uuid.as_deref().unwrap_or(""))
         .map_err(|error| anyhow::anyhow!("invalid VMess UUID: {}", error))
@@ -585,17 +596,7 @@ impl TcpOutbound for VmessHandler {
         target_domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<ProxyStream> {
-        let uuid = uuid(&runtime.node)?;
-        let stream = super::transport::wrap_tunnel(&runtime.node, carrier, options).await?;
-        // Capture the route context before spawning the relay that reads the header.
-        let ambiguous_header_io = ROUTED_CARRIER.try_with(|_| ()).is_ok();
-        Self::perform_handshake(
-            uuid.as_bytes(),
-            stream,
-            target,
-            target_domain,
-            ambiguous_header_io,
-        )
+        Self::dial_hop(runtime, carrier, target, target_domain, options, false).await
     }
 }
 

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, ReadBuf};
 
-/// Construct the dyn future before taking the snapshot; its Box is not a framing allocation.
+/// The measured future may also construct an operation on its first poll.
 pub(crate) async fn measure<T>(f: impl Future<Output = T>) -> (T, (usize, usize)) {
     let region = stats_alloc::Region::new(ALLOCATOR);
     let value = f.await;

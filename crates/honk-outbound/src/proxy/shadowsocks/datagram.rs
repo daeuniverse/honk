@@ -1,5 +1,5 @@
 use super::*;
-use crate::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS as CAP, NativeDatagrams};
+use crate::proxy::{AtomicDatagrams, MAX_NATIVE_DATAGRAMS as CAP};
 use std::cell::RefCell;
 use std::task::{Context, Poll, ready};
 
@@ -52,41 +52,20 @@ impl SsUdpTransport {
     }
 }
 
-impl NativeDatagrams for SsUdpTransport {
-    fn poll_send(
+impl AtomicDatagrams for SsUdpTransport {
+    fn poll_send_batch(
         &self,
         cx: &mut Context<'_>,
         target: SocketAddr,
         domain: Option<&str>,
         payloads: &[&[u8]],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
         assert!(!payloads.is_empty());
         loop {
             ready!(self.socket.poll_send_ready(cx))?;
             match self.try_send(target, domain, payloads) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
-            }
-        }
-    }
-
-    fn receive_backlog(&self) -> bool {
-        wire::backlog(&self.socket)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        slots: &mut [DatagramSlot],
-    ) -> Poll<io::Result<usize>> {
-        assert!(!slots.is_empty());
-        loop {
-            ready!(self.socket.poll_recv_ready(cx))?;
-            match self.socket.try_io(Interest::READABLE, || {
-                wire::receive(&self.socket, slots, |frame| Ok(self.decode(frame)))
-            }) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
+                result => return Poll::Ready(result.map_err(Into::into)),
             }
         }
     }

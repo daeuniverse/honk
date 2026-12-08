@@ -20,6 +20,8 @@
 
 推测式 UDP 拨号先返回 `PreparedUdpTransport<T>`。commit 可能失败；成功时只返回被选中值的 `Arc<T>`，未选中的 preparation 在 drop 时回滚。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 等来源共享协议都使用 `MultiTargetTransport`，它们把 transport 提交给 core 所有的 source attachment，同一 source scope 下的多个五元组因此共用同一个 receiver。
 
+唯一的接收者在等待后继续轮询同一个栈内操作。只有收满一批、传输报告积压且内存预算批准时，接收槽才从 1 个扩到 4 个、再到 16 个。原子发送只提交非空前缀，按完整应用报文计数，不按 QUIC 分片计数。Hysteria2 和 TUIC 会批量提交各自能装进一个 QUIC 帧的报文；队首报文需要分片时，从首个未提交的分片继续。流式写入保留进度直到刷新。消除的是逐包 future 装箱，不是协议缓冲区分配。
+
 `direct` 不使用代理协议，直接连接目标。`block` 终止请求。其他 handler 根据选定节
 点，生成代理服务器能理解的协议字节。
 

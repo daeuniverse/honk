@@ -155,89 +155,109 @@ struct UdpTestTransport {
     sent: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, _data: &[u8]) -> std::io::Result<()> {
-        match &self.mode {
-            UdpTestMode::SendError => Err(std::io::Error::other("first UDP send failed")),
-            UdpTestMode::CountSends(sends) => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let _data = send.data;
+            match &self.mode {
+                UdpTestMode::SendError => Err(std::io::Error::other("first UDP send failed")),
+                UdpTestMode::CountSends(sends) => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                UdpTestMode::CountFirstSendError { sends, .. } => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(std::io::Error::other("ambiguous first UDP send failure"))
+                }
+                UdpTestMode::CountDialAndSend { sends, .. }
+                | UdpTestMode::HoldAndCountDialAndSend { sends, .. }
+                | UdpTestMode::PreparedCommitError { sends, .. }
+                | UdpTestMode::PreparedCommitHold { sends, .. } => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                #[cfg(feature = "legacy-tc")]
+                UdpTestMode::KernelSocket(socket) => {
+                    socket.send_to(_data, self.relay).await?;
+                    Ok(())
+                }
+                UdpTestMode::GatedDnsResponse {
+                    entered,
+                    release,
+                    sends,
+                    hold_reply,
+                } => {
+                    if !hold_reply {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    *self.sent.lock().expect("sent query") = Some(_data.to_vec());
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                UdpTestMode::DnsResponse { .. } | UdpTestMode::DnsResponseCaptureTarget(_) => {
+                    *self.sent.lock().expect("sent query") = Some(_data.to_vec());
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            UdpTestMode::CountFirstSendError { sends, .. } => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(std::io::Error::other("ambiguous first UDP send failure"))
-            }
-            UdpTestMode::CountDialAndSend { sends, .. }
-            | UdpTestMode::HoldAndCountDialAndSend { sends, .. }
-            | UdpTestMode::PreparedCommitError { sends, .. }
-            | UdpTestMode::PreparedCommitHold { sends, .. } => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            #[cfg(feature = "legacy-tc")]
-            UdpTestMode::KernelSocket(socket) => {
-                socket.send_to(_data, self.relay).await?;
-                Ok(())
-            }
-            UdpTestMode::GatedDnsResponse {
-                entered,
-                release,
-                sends,
-                hold_reply,
-            } => {
-                if !hold_reply {
+        })
+    }
+
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                #[cfg(feature = "legacy-tc")]
+                if let UdpTestMode::KernelSocket(socket) = &self.mode {
+                    let (size, _) = socket.recv_from(buf).await?;
+                    return Ok((size, self.relay));
+                }
+                if let UdpTestMode::GatedDnsResponse {
+                    entered,
+                    release,
+                    hold_reply: true,
+                    ..
+                } = &self.mode
+                {
                     entered.notify_one();
                     release.notified().await;
                 }
-                *self.sent.lock().expect("sent query") = Some(_data.to_vec());
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                if matches!(
+                    self.mode,
+                    UdpTestMode::DnsResponse { .. }
+                        | UdpTestMode::DnsResponseCaptureTarget(_)
+                        | UdpTestMode::GatedDnsResponse { .. }
+                ) {
+                    // Echo the query as a NOERROR answer (QR set, question intact).
+                    let sent = self.sent.lock().expect("sent query").take();
+                    if let Some(mut response) = sent {
+                        response[2] |= 0x80;
+                        buf[..response.len()].copy_from_slice(&response);
+                        return Ok((response.len(), self.relay));
+                    }
+                    return std::future::pending().await;
+                }
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
             }
-            UdpTestMode::DnsResponse { .. } | UdpTestMode::DnsResponseCaptureTarget(_) => {
-                *self.sent.lock().expect("sent query") = Some(_data.to_vec());
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        #[cfg(feature = "legacy-tc")]
-        if let UdpTestMode::KernelSocket(socket) = &self.mode {
-            let (size, _) = socket.recv_from(buf).await?;
-            return Ok((size, self.relay));
-        }
-        if let UdpTestMode::GatedDnsResponse {
-            entered,
-            release,
-            hold_reply: true,
-            ..
-        } = &self.mode
-        {
-            entered.notify_one();
-            release.notified().await;
-        }
-        if matches!(
-            self.mode,
-            UdpTestMode::DnsResponse { .. }
-                | UdpTestMode::DnsResponseCaptureTarget(_)
-                | UdpTestMode::GatedDnsResponse { .. }
-        ) {
-            // Echo the query as a NOERROR answer (QR set, question intact).
-            let sent = self.sent.lock().expect("sent query").take();
-            if let Some(mut response) = sent {
-                response[2] |= 0x80;
-                buf[..response.len()].copy_from_slice(&response);
-                return Ok((response.len(), self.relay));
-            }
-            return std::future::pending().await;
-        }
-        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

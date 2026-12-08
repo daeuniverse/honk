@@ -1,4 +1,5 @@
 use super::*;
+use crate::quic::recv_read_exact as read_exact;
 use crate::quic::testutil;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

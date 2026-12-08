@@ -1,17 +1,16 @@
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::FutureExt;
 use h2::client::{ResponseFuture, SendRequest};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::Instant;
 
 use super::decoder::AddrDecoder;
 use crate::proxy::uot::{AddrFraming, release_drained_jumbo};
@@ -19,8 +18,7 @@ use crate::proxy::{
     AsyncReadWrite, DatagramSlot, MultiTargetTransport, MuxSession, PacketTransport,
 };
 use crate::session::{
-    IdleClock, ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig,
-    SessionState,
+    ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig, SessionState,
 };
 use padding::{PaddingStream, mux_preface};
 
@@ -63,12 +61,7 @@ pub(crate) fn physical_target() -> (std::net::SocketAddr, &'static str) {
 
 #[derive(Debug)]
 pub struct VlessMuxSession {
-    state: AtomicU8,
-    created_at: Instant,
-    /// Idle bookkeeping for the pool janitor, stamped at stream open and close.
-    idle: IdleClock,
-    capacity: Arc<tokio::sync::Semaphore>,
-    capacity_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    lease: super::SessionLease,
     sender: Mutex<SendRequest<Bytes>>,
     driver: Mutex<Option<tokio::task::AbortHandle>>,
     failure: CarrierFailure,
@@ -77,11 +70,7 @@ pub struct VlessMuxSession {
 impl VlessMuxSession {
     fn new(sender: SendRequest<Bytes>) -> Arc<Self> {
         Arc::new(Self {
-            state: AtomicU8::new(SessionState::Active as u8),
-            created_at: Instant::now(),
-            idle: IdleClock::new(),
-            capacity: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
-            capacity_notify: std::sync::OnceLock::new(),
+            lease: super::SessionLease::new(MAX_STREAMS_PER_SESSION),
             sender: Mutex::new(sender),
             driver: Mutex::new(None),
             failure: CarrierFailure::default(),
@@ -107,105 +96,23 @@ impl VlessMuxSession {
     }
 
     fn driver_finished(&self) {
-        self.state
-            .store(SessionState::Closed as u8, Ordering::Release);
-        self.capacity.close();
-        if let Some(notify) = self.capacity_notify.get() {
-            notify.notify_waiters();
-        }
+        self.lease.close();
+        self.lease.notify();
     }
 }
 
-impl ManagedSession for VlessMuxSession {
-    fn active_streams(&self) -> usize {
-        MAX_STREAMS_PER_SESSION - self.capacity.available_permits()
+impl super::LeaseOwner for VlessMuxSession {
+    fn lease(&self) -> &super::SessionLease {
+        &self.lease
     }
 
-    fn is_closed(&self) -> bool {
-        self.state() == SessionState::Closed
-    }
-
-    fn close(&self) {
-        if self
-            .state
-            .swap(SessionState::Closed as u8, Ordering::AcqRel)
-            != SessionState::Closed as u8
-        {
-            self.capacity.close();
+    fn close_carrier(&self) {
+        if self.lease.close() {
             if let Some(driver) = self.driver.lock().take() {
                 driver.abort();
             }
-            if let Some(notify) = self.capacity_notify.get() {
-                notify.notify_waiters();
-            }
+            self.lease.notify();
         }
-    }
-
-    fn bind_capacity_notify(&self, notify: Arc<tokio::sync::Notify>) {
-        if let Err(notify) = self.capacity_notify.set(notify) {
-            assert!(
-                Arc::ptr_eq(self.capacity_notify.get().unwrap(), &notify),
-                "session cannot belong to multiple pools"
-            );
-        }
-    }
-
-    fn state(&self) -> SessionState {
-        match self.state.load(Ordering::Acquire) {
-            value if value == SessionState::Active as u8 => SessionState::Active,
-            value if value == SessionState::Draining as u8 => SessionState::Draining,
-            _ => SessionState::Closed,
-        }
-    }
-
-    fn created_at(&self) -> Instant {
-        self.created_at
-    }
-
-    fn begin_drain(&self) {
-        if self
-            .state
-            .compare_exchange(
-                SessionState::Active as u8,
-                SessionState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            if let Some(notify) = self.capacity_notify.get() {
-                notify.notify_waiters();
-            }
-            if self.active_streams() == 0 {
-                self.close();
-            }
-        }
-    }
-
-    fn permit_released(&self) {
-        let active = self.active_streams();
-        self.idle.stream_released(active);
-        if self.state() == SessionState::Draining && active == 0 {
-            self.close();
-        }
-    }
-
-    fn idle_since(&self) -> Option<Instant> {
-        self.idle.idle_since()
-    }
-
-    fn try_reserve(self: &Arc<Self>) -> Option<SessionPermit<Self>> {
-        if self.state() != SessionState::Active {
-            return None;
-        }
-        let permit = Arc::clone(&self.capacity).try_acquire_owned().ok()?;
-        self.idle.stream_opened();
-        let permit = SessionPermit::new(Arc::clone(self), permit);
-        if self.state() != SessionState::Active {
-            drop(permit);
-            return None;
-        }
-        Some(permit)
     }
 }
 
@@ -836,7 +743,6 @@ impl Drop for VlessMuxUdpTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for VlessMuxUdpTransport {
     fn relay_addr(&self) -> std::net::SocketAddr {
         self.target
@@ -846,46 +752,39 @@ impl PacketTransport for VlessMuxUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            false,
-            None,
-        )
-        .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_inner(
+            target,
+            domain,
+            send.data,
+            send.confirmed,
+            send.admitted,
+        ))
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.send_inner(self.target, self.target_domain.as_deref(), data, true, None)
-            .await
-    }
-
-    async fn recv_packet(&self, output: &mut [u8]) -> io::Result<(usize, std::net::SocketAddr)> {
-        let mut reader = self.reader.lock().await;
-        let result = reader
-            .first(output, self.target, self.target_domain.as_deref())
-            .await;
-        reader.publish_backlog(&self.backlog);
-        result
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
-        let (first, rest) = slots.split_first_mut().ok_or(io::ErrorKind::InvalidInput)?;
-        let mut reader = self.reader.lock().await;
-        let domain = self.target_domain.as_deref();
-        let result = reader
-            .first(&mut first.wire, self.target, domain)
-            .await
-            .map(|(len, peer)| {
-                first.packet = Ok(Some((0..len, peer)));
-                let mut filled = 0;
-                reader.deferred = reader.tail(rest, self.target, domain, &mut filled).err();
-                1 + filled
-            });
-        reader.publish_backlog(&self.backlog);
-        result
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let (first, rest) = slots.split()?;
+            let mut reader = self.reader.lock().await;
+            let domain = self.target_domain.as_deref();
+            let result = reader
+                .first(first, self.target, domain)
+                .await
+                .map(|(len, peer)| {
+                    let mut filled = 0;
+                    reader.deferred = reader.tail(rest, self.target, domain, &mut filled).err();
+                    (1 + filled, (len, peer))
+                });
+            reader.publish_backlog(&self.backlog);
+            let (count, packet) = result?;
+            slots.filled(packet);
+            Ok((count, Some(packet)))
+        })
     }
 
     fn receive_backlog(&self) -> bool {
@@ -893,21 +792,7 @@ impl PacketTransport for VlessMuxUdpTransport {
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for VlessMuxUdpTransport {
-    async fn send_to(
-        &self,
-        target: std::net::SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, confirmed, admitted)
-            .await
-    }
-
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }

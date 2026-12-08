@@ -82,7 +82,7 @@ async fn recv_future_layout() {
     let (transport, _peer) = uot_pair(A, None, &A_REQUEST);
     let mut out = [0; 16];
     let f = transport.recv_packet(&mut out);
-    let bytes = size_of_val(f.as_ref().get_ref());
+    let bytes = size_of_val(&f);
     eprintln!("VLESS_UOT_RECV_FUTURE_BYTES={bytes}");
     assert!(
         bytes < 320,
@@ -101,16 +101,17 @@ async fn idle_and_drained_decoder_residency() {
     }
     let (idle, _peer) = uot_pair(A, None, &A_REQUEST);
     let mut empty = [];
-    let mut pending = idle.recv_packet(&mut empty);
-    let region = Region::new(ALLOCATOR);
-    assert!(futures_util::poll!(pending.as_mut()).is_pending());
-    let delta = region.change();
-    assert_eq!(
-        (delta.allocations, delta.reallocations),
-        (0, 0),
-        "idle receive allocated decoder backing"
-    );
-    drop(pending);
+    {
+        let mut pending = std::pin::pin!(idle.recv_packet(&mut empty));
+        let region = Region::new(ALLOCATOR);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        let delta = region.change();
+        assert_eq!(
+            (delta.allocations, delta.reallocations),
+            (0, 0),
+            "idle receive allocated decoder backing"
+        );
+    }
     let payload = vec![0x5a; u16::MAX as usize];
     let mut wire = packet(&B_ADDR, 5302, &payload);
     wire.extend(packet(&C_ADDR, 5303, b"tail"));

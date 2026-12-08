@@ -68,8 +68,7 @@ use crate::quic::{QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
 use super::{
-    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, QuicSendToken, TcpOutbound,
-    WarmableOutbound,
+    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, TcpOutbound, WarmableOutbound,
 };
 
 /// QUIC keep-alive (`hysteria/protocol.go:21`).
@@ -749,36 +748,7 @@ impl Hysteria2Handler {
     }
 }
 
-#[async_trait]
-impl crate::proxy::SharedSourceOutbound for Hysteria2Handler {
-    async fn prepare_shared_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-        _context: crate::proxy::SharedSourceContext,
-    ) -> anyhow::Result<super::PreparedUdpTransport<dyn crate::proxy::MultiTargetTransport>> {
-        if !speculative {
-            let client = self.client_for_runtime(&runtime).await?;
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-                .await?;
-            return Ok(super::PreparedUdpTransport::ready(transport));
-        }
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-                .await? as Arc<dyn crate::proxy::MultiTargetTransport>)
-        })
-        .await
-    }
-}
+super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport);
 
 #[async_trait]
 impl TcpOutbound for Hysteria2Handler {
@@ -815,54 +785,6 @@ impl TcpOutbound for Hysteria2Handler {
         _connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
         anyhow::bail!("Hysteria2 runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
-
-#[async_trait]
-impl PacketOutbound for Hysteria2Handler {
-    async fn dial_udp_transport(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.build_client(node, None).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-            .await?)
-    }
-
-    async fn dial_udp_transport_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.client_for_runtime(&runtime).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-            .await?)
-    }
-
-    async fn dial_udp_transport_speculative_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<super::PreparedUdpTransport> {
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-                .await? as Arc<dyn PacketTransport>)
-        })
-        .await
     }
 }
 

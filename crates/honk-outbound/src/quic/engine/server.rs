@@ -142,33 +142,51 @@ impl std::fmt::Debug for PeerIo {
         f.debug_tuple("PeerIo").field(&self.remote).finish()
     }
 }
-#[async_trait::async_trait]
 impl PacketTransport for PeerIo {
     fn relay_addr(&self) -> SocketAddr {
         self.remote
     }
-    async fn send_packet(&self, packet: &[u8]) -> io::Result<()> {
-        let mut wire = Vec::new();
-        let to = self
-            .filter
-            .lock()
-            .as_mut()
-            .map(|f| f.encode(self.remote, packet, &mut wire))
-            .transpose()?;
-        let (bytes, to) = to.map_or((packet, self.remote), |addr| (wire.as_slice(), addr));
-        self.socket.send_to(bytes, to).await?;
-        Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: crate::proxy::PacketSend<'a>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return crate::proxy::SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        crate::proxy::SendUdpFuture::stateful(async move {
+            let packet = send.data;
+            let mut wire = Vec::new();
+            let to = self
+                .filter
+                .lock()
+                .as_mut()
+                .map(|f| f.encode(self.remote, packet, &mut wire))
+                .transpose()?;
+            let (bytes, to) = to.map_or((packet, self.remote), |addr| (wire.as_slice(), addr));
+            self.socket.send_to(bytes, to).await?;
+            Ok(())
+        })
     }
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let packet = self
-            .receive
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        buf[..packet.len()].copy_from_slice(&packet);
-        Ok((packet.len(), self.remote))
+    fn receive<'a>(
+        &'a self,
+        mut slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let packet = self
+                    .receive
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(io::ErrorKind::BrokenPipe)?;
+                buf[..packet.len()].copy_from_slice(&packet);
+                Ok((packet.len(), self.remote))
+            }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

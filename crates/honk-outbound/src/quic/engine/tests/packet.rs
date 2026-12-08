@@ -133,7 +133,6 @@ impl Carrier {
         .unwrap()
     }
 }
-#[async_trait::async_trait]
 impl PacketTransport for Carrier {
     fn relay_addr(&self) -> SocketAddr {
         self.remote
@@ -163,32 +162,56 @@ impl PacketTransport for Carrier {
     fn record_quic_send_failure(&self, _: QuicSendToken) {
         self.failures.fetch_add(1, SeqCst);
     }
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.ordinary.fetch_add(1, SeqCst);
-        self.write(data).await
+    fn start_send<'a>(
+        &'a self,
+        send: crate::proxy::PacketSend<'a>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return crate::proxy::SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        crate::proxy::SendUdpFuture::stateful(async move {
+            let data = send.data;
+            if send.confirmed {
+                &self.confirmed
+            } else {
+                &self.ordinary
+            }
+            .fetch_add(1, SeqCst);
+            self.write(data).await
+        })
     }
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.confirmed.fetch_add(1, SeqCst);
-        self.write(data).await
-    }
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut g = self.in_flight();
-        tokio::task::yield_now().await;
-        let fault = self.recv_error.lock().take();
-        let result = if let Some(e) = fault {
-            Err(e)
-        } else if self.oversized.load(SeqCst) {
-            Ok((buf.len() + 1, self.remote))
-        } else {
-            self.socket.recv_from(buf).await.map(|(n, mut peer)| {
-                if self.foreign_source {
-                    peer.set_port(0);
-                }
-                (n, peer)
-            })
-        };
-        g.1 = true;
-        result
+    fn receive<'a>(
+        &'a self,
+        mut slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let mut g = self.in_flight();
+                tokio::task::yield_now().await;
+                let fault = self.recv_error.lock().take();
+                let result = if let Some(e) = fault {
+                    Err(e)
+                } else if self.oversized.load(SeqCst) {
+                    Ok((buf.len() + 1, self.remote))
+                } else {
+                    let mut wire = tokio::io::ReadBuf::new(buf);
+                    std::future::poll_fn(|cx| self.socket.poll_recv_from(cx, &mut wire))
+                        .await
+                        .map(|mut peer| {
+                            let n = wire.filled().len();
+                            if self.foreign_source {
+                                peer.set_port(0);
+                            }
+                            (n, peer)
+                        })
+                };
+                g.1 = true;
+                result
+            }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

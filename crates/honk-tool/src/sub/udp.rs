@@ -135,7 +135,7 @@ pub(super) async fn probe_udp_dns(
             .dial_udp_transport(node, dns_server, None, timeout)
             .await
             .map_err(|_| ProbeFailureKind::Exchange)?;
-        honk_core::dns::forwarder::udp_dns_probe(&*transport)
+        honk_core::dns::forwarder::udp_dns_probe(transport.as_ref())
             .await
             .map(|sample| sample.latency)
             .map_err(|_| ProbeFailureKind::Exchange)

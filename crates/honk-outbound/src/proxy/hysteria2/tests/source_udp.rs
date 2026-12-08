@@ -17,6 +17,55 @@ async fn accept_udp_wire_peer(server: &Endpoint) -> crate::quic::QuicConnection 
     conn
 }
 
+#[tokio::test]
+async fn application_batch_prefix_under_quic_pressure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (server, address) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+        let peer = tokio::spawn(async move { accept_udp_wire_peer(&server).await });
+        let mut node = test_node(address.port(), TEST_PASSWORD);
+        node.id = node.derive_id();
+        let mut runtime = crate::runtime::NodeRuntime::try_ephemeral_guarded(&node).unwrap();
+        let source = Hysteria2Handler::new()
+            .prepare_shared_source(
+                runtime.runtime(),
+                "192.0.2.1:53".parse().unwrap(),
+                None,
+                Duration::from_secs(5),
+                false,
+                crate::proxy::SharedSourceContext {
+                    domain_id: 0,
+                    client: "127.0.0.1:4567".parse().unwrap(),
+                    reply_destination: None,
+                    packet_source: None,
+                },
+            )
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        source
+            .quic_path()
+            .unwrap()
+            .1
+            .assert_application_prefix(source.as_ref(), &peer.await.unwrap(), |frame| {
+                let msg = decode_udp_message_cached(frame, None).unwrap();
+                (
+                    msg.session_id,
+                    msg.packet_id,
+                    msg.frag_id,
+                    msg.frag_total,
+                    msg.data,
+                )
+            })
+            .await;
+        drop(source);
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn udp_wire_peer(
     target: SocketAddr,
     domain: Option<&str>,

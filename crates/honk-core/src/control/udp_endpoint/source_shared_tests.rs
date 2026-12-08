@@ -6,7 +6,6 @@ use super::source::{ReplyAdmissionHook, SourceScope};
 use super::source_quic_tests::{TEST_TIMEOUT, no_reply, received};
 use super::tests::{BoundReplies, reserve_lease, source_reporter, start_driver};
 use super::*;
-use async_trait::async_trait;
 use honk_config::node::{Node, OutboundConfig};
 use honk_outbound::alive::HealthSignal::{ForceDown, TrafficFailure};
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
@@ -107,7 +106,6 @@ impl Drop for MemoryTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for MemoryTransport {
     fn relay_addr(&self) -> SocketAddr {
         "127.0.0.1:1".parse().unwrap()
@@ -119,84 +117,80 @@ impl PacketTransport for MemoryTransport {
         true
     }
 
-    async fn send_packet(&self, _data: &[u8]) -> io::Result<()> {
-        self.fixed_target_sends.fetch_add(1, Ordering::SeqCst);
-        Err(io::Error::other("shared source must use send_to"))
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let Some((target, domain)) = send
+                .destination
+                .or_else(|| send.current.map(|_| (self.relay_addr(), None)))
+            else {
+                self.fixed_target_sends.fetch_add(1, Ordering::SeqCst);
+                return Err(io::Error::other("shared source must use send_to"));
+            };
+            let _credit = if let Some(current) = send.current {
+                let credit = self.first_send_credit.acquire().await.unwrap();
+                if !current() {
+                    return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                }
+                Some(credit)
+            } else {
+                None
+            };
+            let (data, confirmed, admitted) = (send.data, send.confirmed, send.admitted);
+            if self.torn.load(Ordering::SeqCst) {
+                return Err(honk_outbound::proxy::FrameInterrupted.into());
+            }
+            if self.stall_mid_frame.load(Ordering::SeqCst) {
+                self.torn.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            if self.fail_send.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "memory transport closed",
+                ));
+            }
+            if self.stall_before_admission.load(Ordering::SeqCst) {
+                let _cancelled = CountOnDrop(&self.cancelled_sends);
+                std::future::pending::<()>().await;
+            }
+            self.sent.lock().push(Sent {
+                target,
+                domain: domain.map(str::to_owned),
+                data: data.to_vec(),
+                confirmed,
+            });
+            if let Some(admitted) = admitted {
+                admitted.store(true, Ordering::Release);
+            }
+
+            Ok(())
+        })
     }
 
-    async fn send_packet_checked(
-        &self,
-        data: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> io::Result<()> {
-        self.send_to_checked(self.relay_addr(), None, data, None, current)
-            .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let reply = self.replies.lock().await.recv().await;
-        let (data, peer) = reply.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))??;
-        self.received_packets.fetch_add(1, Ordering::Relaxed);
-        buf[..data.len()].copy_from_slice(&data);
-        Ok((data.len(), peer))
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let reply = self.replies.lock().await.recv().await;
+                let (data, peer) =
+                    reply.ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))??;
+                self.received_packets.fetch_add(1, Ordering::Relaxed);
+                buf[..data.len()].copy_from_slice(&data);
+                Ok((data.len(), peer))
+            }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for MemoryTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        if self.torn.load(Ordering::SeqCst) {
-            return Err(honk_outbound::proxy::FrameInterrupted.into());
-        }
-        if self.stall_mid_frame.load(Ordering::SeqCst) {
-            self.torn.store(true, Ordering::SeqCst);
-            std::future::pending::<()>().await;
-        }
-        if self.fail_send.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "memory transport closed",
-            ));
-        }
-        if self.stall_before_admission.load(Ordering::SeqCst) {
-            let _cancelled = CountOnDrop(&self.cancelled_sends);
-            std::future::pending::<()>().await;
-        }
-        self.sent.lock().push(Sent {
-            target,
-            domain: domain.map(str::to_owned),
-            data: data.to_vec(),
-            confirmed,
-        });
-        if let Some(admitted) = admitted {
-            admitted.store(true, Ordering::Release);
-        }
-
-        Ok(())
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> io::Result<()> {
-        let _credit = self.first_send_credit.acquire().await.unwrap();
-        if !current() {
-            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
-        }
-        self.send_to(target, domain, data, true, admitted).await
-    }
-
     fn carrier_addr(&self) -> Option<SocketAddr> {
         Some("127.0.0.1:2".parse().unwrap())
     }
@@ -497,6 +491,71 @@ pub(super) async fn with_queued_source_packet(check: impl FnOnce(&UdpEndpoint, Q
     let mut lease = f.reserve(f.client(), f.target(1), b"queued");
     check(&view, lease.take_first().unwrap());
     drop((lease, view));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn fragmented_batch_head_is_sent_once_before_its_tail() {
+    use honk_outbound::proxy::{AtomicDatagrams, BatchSendError};
+    use std::task::{Context, Poll};
+
+    struct Prefix(Mutex<Vec<Vec<u8>>>);
+    impl AtomicDatagrams for Prefix {
+        fn poll_send_batch(
+            &self,
+            _: &mut Context<'_>,
+            _: SocketAddr,
+            _: Option<&str>,
+            data: &[&[u8]],
+        ) -> Poll<Result<usize, BatchSendError>> {
+            let n = data.iter().take_while(|&&p| p != b"fragmented").count();
+            self.0.lock().extend(data[..n].iter().map(|p| p.to_vec()));
+            Poll::Ready(if n == 0 {
+                Err(BatchSendError::Fragmented)
+            } else {
+                Ok(n)
+            })
+        }
+    }
+    let f = Fixture::new(false, 4).await;
+    let endpoint = f.flow(0, b"prime").await;
+    let transport = f.transport();
+    let io = Prefix(Mutex::default());
+    let mut first = f.reserve(f.client(), f.target(1), b"first");
+    let (tx, mut queue) = mpsc::channel(2);
+    for (i, data) in [b"fragmented".as_slice(), b"last"].into_iter().enumerate() {
+        tx.try_send(
+            f.reserve(f.client(), f.target(i + 2), data)
+                .take_first()
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    let tracker = f
+        .stats
+        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+    let mut timer = std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT));
+    source::SourceBurst::new(&endpoint, &io)
+        .unwrap()
+        .send(
+            &endpoint,
+            first.take_first().unwrap(),
+            &mut queue,
+            &f.stats,
+            &tracker,
+            timer.as_mut(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*io.0.lock(), [b"first".to_vec(), b"last".to_vec()]);
+    let sent = transport.sent();
+    assert_eq!(
+        sent.iter().map(|s| s.data.as_slice()).collect::<Vec<_>>(),
+        [b"prime".as_slice(), b"fragmented"]
+    );
+    assert!(!sent[1].confirmed);
+    assert_eq!(endpoint.upload.load(Ordering::Acquire), 5 + 5 + 10 + 4);
+    drop((endpoint, first, transport));
     f.shutdown().await;
 }
 

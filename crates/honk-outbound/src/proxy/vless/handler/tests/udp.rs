@@ -10,7 +10,7 @@ async fn recv_future_layout() {
     );
     let mut out = [0; 16];
     let f = transport.recv_packet(&mut out);
-    let bytes = size_of_val(f.as_ref().get_ref());
+    let bytes = size_of_val(&f);
     eprintln!("VLESS_NATIVE_RECV_FUTURE_BYTES={bytes}");
     assert!(
         bytes < 320,
@@ -344,7 +344,7 @@ async fn packet_policy_precedes_every_vless_dial_path() {
 
 #[tokio::test]
 async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
-    use crate::proxy::chain::{UDP_EXIT_HOP, UdpExit};
+    use crate::proxy::chain::UdpExit;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let node = Node::from_share_link(
@@ -355,21 +355,18 @@ async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     // The valid native command fills the entire pipe before the first datagram.
     let (carrier, mut peer) = tokio::io::duplex(26);
-    let handler = VLessHandler::new();
-    let dial = handler.dial_udp_over(
-        runtime,
-        Box::new(carrier),
-        target,
-        None,
-        crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
-    );
-    let transport = UDP_EXIT_HOP
-        .scope(
+    let handler = crate::proxy::RegisteredProtocol::VLess(Arc::new(VLessHandler::new()));
+    let transport = handler
+        .dial_chain_packet(
+            runtime,
+            Box::new(carrier),
+            target,
+            None,
+            crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
             UdpExit {
                 index: 1,
                 tls_handoff: false,
             },
-            dial,
         )
         .await
         .unwrap();

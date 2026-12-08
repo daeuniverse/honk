@@ -55,6 +55,23 @@ impl QuicUdpPeer {
         bind: SocketAddr,
         hold: Option<Arc<QuicStreamHold>>,
     ) -> anyhow::Result<Self> {
+        Self::listen(mode, bind, hold, None).await
+    }
+
+    pub(in crate::control) async fn capture_datagrams(
+        mode: QuicUdpMode,
+        bind: SocketAddr,
+    ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Ok((Self::listen(mode, bind, None, Some(tx)).await?, rx))
+    }
+
+    async fn listen(
+        mode: QuicUdpMode,
+        bind: SocketAddr,
+        hold: Option<Arc<QuicStreamHold>>,
+        capture: Option<tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
+    ) -> anyhow::Result<Self> {
         let alpn: &[u8] = if mode == QuicUdpMode::Hysteria2 {
             b"h3"
         } else {
@@ -110,10 +127,11 @@ impl QuicUdpPeer {
                         serial += 1;
                         let events = events.clone();
                         let hold = hold.clone();
+                        let capture = capture.clone();
                         let closed_tx = closed_tx.clone();
                         connections.spawn(async move {
                             let connection = incoming.await?;
-                            let result = run_quic_udp_peer(mode, serial, connection.clone(), address.ip(), events, hold).await;
+                            let result = run_quic_udp_peer(mode, serial, connection.clone(), address.ip(), events, hold, capture).await;
                             let joined = connection.shutdown(Duration::from_secs(1)).await;
                             result?;
                             anyhow::ensure!(joined, "QUIC peer driver failed");
@@ -294,6 +312,7 @@ async fn run_quic_udp_peer(
     bind: std::net::IpAddr,
     events: tokio::sync::mpsc::UnboundedSender<QuicUdpPacket>,
     hold: Option<Arc<QuicStreamHold>>,
+    capture: Option<tokio::sync::mpsc::UnboundedSender<bytes::Bytes>>,
 ) -> anyhow::Result<()> {
     let mut sockets =
         std::collections::HashMap::<u32, (Arc<UdpSocket>, Arc<std::sync::atomic::AtomicU16>)>::new(
@@ -365,6 +384,7 @@ async fn run_quic_udp_peer(
             wire = conn.read_datagram(), if mode != QuicUdpMode::TuicStream => {
                 let wire = wire?;
                 if mode != QuicUdpMode::Hysteria2 && wire.first() == Some(&5) && wire.get(1) == Some(&4) { continue; }
+                if let Some(capture) = &capture { capture.send(wire)?; continue; }
                 wire.to_vec()
             }
             wire = wire_rx.recv() => wire.expect("peer stream sender retained"),

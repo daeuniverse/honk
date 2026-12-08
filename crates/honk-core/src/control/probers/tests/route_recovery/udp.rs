@@ -713,33 +713,43 @@ struct QueuedDnsProbe {
     response: tokio::sync::Mutex<oneshot::Receiver<Vec<u8>>>,
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for QueuedDnsProbe {
     fn relay_addr(&self) -> SocketAddr {
         self.peer
     }
 
-    async fn send_packet(&self, _: &[u8]) -> std::io::Result<()> {
-        panic!("composed recovery used an unchecked send");
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let Some(current) = send.current else {
+                panic!("composed recovery used an unchecked send")
+            };
+            let query = send.data;
+            let permit = self.requests.reserve().await.unwrap();
+            if !current() {
+                return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+            }
+            permit.send(query.to_vec());
+            Ok(())
+        })
     }
 
-    async fn send_packet_checked(
-        &self,
-        query: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let permit = self.requests.reserve().await.unwrap();
-        if !current() {
-            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
-        }
-        permit.send(query.to_vec());
-        Ok(())
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let reply = (&mut *self.response.lock().await).await.unwrap();
-        buf[..reply.len()].copy_from_slice(&reply);
-        Ok((reply.len(), self.peer))
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let reply = (&mut *self.response.lock().await).await.unwrap();
+                buf[..reply.len()].copy_from_slice(&reply);
+                Ok((reply.len(), self.peer))
+            }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

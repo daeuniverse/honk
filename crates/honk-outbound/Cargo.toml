@@ -82,22 +82,6 @@ quic-test-support = []
 name = "ss_aead"
 harness = false
 
-[[example]]
-name = "vmess_lab59"
-required-features = ["rprx"]
-
-[[example]]
-name = "vless_bench"
-required-features = ["rprx"]
-
-[[example]]
-name = "proto_bench"
-required-features = ["rprx"]
-
-[[example]]
-name = "vless_transports"
-required-features = ["rprx"]
-
 [[bench]]
 name = "group_selection"
 harness = false

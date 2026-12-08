@@ -1,5 +1,7 @@
 use super::*;
-use crate::proxy::DatagramSlot;
+use crate::proxy::{
+    AtomicDatagrams, BatchSendError, PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture,
+};
 
 /// Framed UDP transport over the shared Hysteria2 QUIC connection: UDP
 /// message datagrams go straight onto the connection and inbound datagrams
@@ -27,23 +29,17 @@ impl std::fmt::Debug for Hy2UdpTransport {
 
 impl Drop for Hy2UdpTransport {
     fn drop(&mut self) {
+        self.state.conn.forget_datagram_writer(self.session_id);
         self.state.sessions.lock().remove(&self.session_id);
         self.state.open.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-#[async_trait::async_trait]
 impl crate::proxy::MultiTargetTransport for Hy2UdpTransport {
-    async fn send_to(
-        &self,
-        target: std::net::SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<()> {
-        self.send_to(target, domain, data, admitted).await
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        Some(self)
     }
+
     fn carrier_addr(&self) -> Option<std::net::SocketAddr> {
         Some(self.server_addr())
     }
@@ -52,7 +48,30 @@ impl crate::proxy::MultiTargetTransport for Hy2UdpTransport {
     }
 }
 
-#[async_trait]
+impl AtomicDatagrams for Hy2UdpTransport {
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, BatchSendError>> {
+        self.with_address(target, domain, |addr| {
+            self.state.udp_path().poll_applications(
+                cx,
+                self.session_id,
+                payloads,
+                wire::udp_header_len(addr),
+                MAX_UDP_SIZE,
+                |data| {
+                    wire::encode_udp_message(self.session_id, self.next_packet(), 0, 1, addr, data)
+                        .into()
+                },
+            )
+        })?
+    }
+}
+
 impl PacketTransport for Hy2UdpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -60,51 +79,34 @@ impl PacketTransport for Hy2UdpTransport {
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
-    fn send_timeout(&self) -> Duration {
-        self.state.path_health.send_timeout()
-    }
-    fn record_quic_send_started(&self) -> QuicSendToken {
-        self.state.path_health.record_send_started(&self.state.conn)
-    }
-    fn record_quic_send_success(&self, token: QuicSendToken) {
-        self.state
-            .path_health
-            .record_send_success(token, &self.state.conn);
-    }
-    fn record_quic_send_timeout(&self, token: QuicSendToken) {
-        if self
-            .state
-            .path_health
-            .record_send_timeout(token, &self.state.conn)
-        {
-            crate::quic::record_quic_send_timeout();
-        }
-    }
-    fn record_quic_send_failure(&self, token: QuicSendToken) {
-        self.state.path_health.record_send_failure(token);
-    }
-
-    fn quic_stall_episode(&self) -> Option<u64> {
-        self.state.path_health.stall_episode()
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        Some(self.state.udp_path())
     }
     fn send_timeout_is_congestion(&self) -> bool {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send_to(self.target, self.target_domain(), data, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain());
+        self.send_to(target, domain, send.data, send.admitted)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.receive(buf, &mut []).await.map(|(packet, _)| packet)
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
-        let (first, rest) = slots.split_first_mut().ok_or(io::ErrorKind::InvalidInput)?;
-        let ((len, peer), count) = self.receive(&mut first.wire, rest).await?;
-        first.packet = Ok(Some((0..len, peer)));
-        Ok(count)
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        crate::quic::defrag::receive(
+            &self.rx,
+            &self.backlog,
+            slots,
+            move |addr, _| addr.reply_peer(self.target_domain(), self.target).map(Some),
+            "hysteria2 packet exceeds buffer",
+            move || {
+                self.state
+                    .udp_path()
+                    .demux_closed("hysteria2 connection closed")
+            },
+        )
     }
 
     fn receive_backlog(&self) -> bool {
@@ -113,57 +115,6 @@ impl PacketTransport for Hy2UdpTransport {
 }
 
 impl Hy2UdpTransport {
-    async fn receive(
-        &self,
-        first: &mut [u8],
-        rest: &mut [DatagramSlot],
-    ) -> io::Result<((usize, SocketAddr), usize)> {
-        crate::quic::defrag::receive(
-            &self.rx,
-            &self.backlog,
-            first,
-            rest,
-            |msg, defrag, buf| {
-                let peer = match msg.addr {
-                    crate::proxy::addr::SocksAddr::V4(peer) => peer.into(),
-                    crate::proxy::addr::SocksAddr::V6(peer) => peer.into(),
-                    crate::proxy::addr::SocksAddr::Domain(domain, port) => {
-                        crate::proxy::addr::dialed_domain_peer(
-                            self.target_domain(),
-                            self.target,
-                            domain,
-                            port,
-                        )?
-                    }
-                };
-                defrag
-                    .feed(
-                        msg.packet_id,
-                        msg.frag_id,
-                        msg.frag_total,
-                        Some(peer),
-                        msg.data,
-                        buf,
-                    )
-                    .map(|packet| {
-                        packet.map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "hysteria2 packet exceeds buffer",
-                            )
-                        })
-                    })
-            },
-            || {
-                self.state.path_health.carrier_fault.classify_demux_closed(
-                    self.state.conn.close_reason(),
-                    "hysteria2 connection closed",
-                )
-            },
-        )
-        .await
-    }
-
     pub fn server_addr(&self) -> SocketAddr {
         self.state.conn.remote_address()
     }
@@ -172,13 +123,41 @@ impl Hy2UdpTransport {
         self.target_domain_len.map(|len| &self.addr[..len])
     }
 
-    pub async fn send_to(
+    fn with_address<T>(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        f: impl FnOnce(&str) -> T,
+    ) -> io::Result<T> {
+        if target == self.target && domain == self.target_domain() {
+            return Ok(f(&self.addr));
+        }
+        let mut address = [0u8; MAX_ADDRESS_LENGTH as usize];
+        let mut cursor = io::Cursor::new(address.as_mut_slice());
+        if let Some(name) = domain {
+            write!(cursor, "{name}:{}", target.port())?;
+        } else {
+            write!(cursor, "{target}")?;
+        }
+        let len = cursor.position() as usize;
+        Ok(f(
+            std::str::from_utf8(&address[..len]).expect("formatted address is UTF-8")
+        ))
+    }
+
+    fn next_packet(&self) -> u16 {
+        self.state.touch();
+        self.packet_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    fn frames(
         &self,
         target: SocketAddr,
         target_domain: Option<&str>,
         data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<crate::quic::DatagramFrames> {
         if data.len() > MAX_UDP_SIZE {
             return Err(crate::proxy::PacketRejection::InvalidSize.into());
         }
@@ -192,40 +171,34 @@ impl Hy2UdpTransport {
                 .carrier_fault
                 .classify_io_error(io::Error::other(cause))
         })?;
-        // Scoped so the 2 KiB address buffer is not kept in the future across
-        // the send awaits: the enclosing driver future is shared by every
-        // ordinary UDP transport and is moved on every packet.
-        let packets = {
-            let mut address;
-            let addr = if target == self.target && target_domain == self.target_domain() {
-                self.addr.as_str()
-            } else {
-                address = [0u8; MAX_ADDRESS_LENGTH as usize];
-                let mut cursor = io::Cursor::new(address.as_mut_slice());
-                if let Some(domain) = target_domain {
-                    write!(cursor, "{domain}:{}", target.port())?;
-                } else {
-                    write!(cursor, "{target}")?;
-                }
-                let len = cursor.position() as usize;
-                std::str::from_utf8(&address[..len]).expect("formatted address is UTF-8")
-            };
-            self.state.touch();
-            let packet_id = self
-                .packet_id
-                .fetch_add(1, Ordering::Relaxed)
-                .wrapping_add(1);
-            fragment_udp_message(self.session_id, packet_id, addr, data, max_datagram)
-                .map_err(io::Error::other)?
-        };
-        packets
-            .send(&self.state.conn, admitted)
-            .await
+        self.with_address(target, target_domain, |addr| {
+            fragment_udp_message(
+                self.session_id,
+                self.next_packet(),
+                addr,
+                data,
+                max_datagram,
+            )
             .map_err(io::Error::other)
-            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
-        if let Some(observer) = &self.request_observer {
-            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
+        })?
+    }
+
+    pub fn send_to<'a>(
+        &'a self,
+        target: SocketAddr,
+        target_domain: Option<&str>,
+        data: &[u8],
+        admitted: Option<&'a AtomicBool>,
+    ) -> SendUdpFuture<'a> {
+        let result = self.frames(target, target_domain, data);
+        match result {
+            Ok(frames) => frames.send(
+                &self.state.conn,
+                &self.state.path_health,
+                admitted,
+                self.request_observer.as_ref(),
+            ),
+            Err(e) => SendUdpFuture::stateful(std::future::ready(Err(e))),
         }
-        Ok(())
     }
 }

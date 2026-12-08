@@ -405,7 +405,6 @@ impl ScriptedPacketTransport {
     }
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
@@ -419,74 +418,95 @@ impl honk_outbound::proxy::PacketTransport for ScriptedPacketTransport {
         self.allows_full_cone_replies
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.sent.lock().push(data.to_vec());
-        self.send_progress.notify_waiters();
-        let action = self
-            .actions
-            .lock()
-            .pop_front()
-            .unwrap_or(DriverSendAction::Ok);
-        match action {
-            DriverSendAction::Ok => Ok(()),
-            DriverSendAction::Error => Err(io::Error::other("scripted UDP send failure")),
-            DriverSendAction::CarrierLost => Err(io::Error::other(
-                honk_outbound::proxy::NodeFailure(anyhow::anyhow!("carrier lost")),
-            )),
-            DriverSendAction::Congestion => Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "scripted UDP send congestion",
-            )),
-            DriverSendAction::Rejected => Err(io::Error::from(
-                honk_outbound::proxy::PacketRejection::InvalidSize,
-            )),
-            DriverSendAction::Panic => panic!("scripted UDP send panic"),
-            DriverSendAction::Pending => std::future::pending::<io::Result<()>>().await,
-            DriverSendAction::WaitThenOk(release) => {
-                release.notified().await;
-                Ok(())
-            }
-            DriverSendAction::WaitThenError(release) => {
-                release.notified().await;
-                Err(io::Error::other("released scripted UDP send failure"))
-            }
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
         }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            if send.confirmed {
+                self.confirmed_sends
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let data = send.data;
+            self.sent.lock().push(data.to_vec());
+            self.send_progress.notify_waiters();
+            let action = self
+                .actions
+                .lock()
+                .pop_front()
+                .unwrap_or(DriverSendAction::Ok);
+            match action {
+                DriverSendAction::Ok => Ok(()),
+                DriverSendAction::Error => Err(io::Error::other("scripted UDP send failure")),
+                DriverSendAction::CarrierLost => Err(io::Error::other(
+                    honk_outbound::proxy::NodeFailure(anyhow::anyhow!("carrier lost")),
+                )),
+                DriverSendAction::Congestion => Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "scripted UDP send congestion",
+                )),
+                DriverSendAction::Rejected => Err(io::Error::from(
+                    honk_outbound::proxy::PacketRejection::InvalidSize,
+                )),
+                DriverSendAction::Panic => panic!("scripted UDP send panic"),
+                DriverSendAction::Pending => std::future::pending::<io::Result<()>>().await,
+                DriverSendAction::WaitThenOk(release) => {
+                    release.notified().await;
+                    Ok(())
+                }
+                DriverSendAction::WaitThenError(release) => {
+                    release.notified().await;
+                    Err(io::Error::other("released scripted UDP send failure"))
+                }
+            }
+        })
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.confirmed_sends
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.send_packet(data).await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let action = self
-            .recv_actions
-            .lock()
-            .pop_front()
-            .unwrap_or(DriverReceiveAction::Pending);
-        match action {
-            DriverReceiveAction::Pending => {
-                std::future::pending::<io::Result<(usize, SocketAddr)>>().await
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let action = self
+                    .recv_actions
+                    .lock()
+                    .pop_front()
+                    .unwrap_or(DriverReceiveAction::Pending);
+                match action {
+                    DriverReceiveAction::Pending => {
+                        std::future::pending::<io::Result<(usize, SocketAddr)>>().await
+                    }
+                    DriverReceiveAction::AfterSignal { source, received } => {
+                        let from = source.await.unwrap();
+                        received.send(()).unwrap();
+                        Ok((0, from))
+                    }
+                    DriverReceiveAction::Error => {
+                        Err(io::Error::other("scripted UDP receive failure"))
+                    }
+                    DriverReceiveAction::CarrierLost => Err(io::Error::other(
+                        honk_outbound::proxy::NodeFailure(anyhow::anyhow!("lost receive carrier")),
+                    )),
+                    DriverReceiveAction::Packet { data, source } => {
+                        buf[..data.len()].copy_from_slice(&data);
+                        Ok((data.len(), source))
+                    }
+                    DriverReceiveAction::WaitThenError(release) => {
+                        release.notified().await;
+                        Err(io::Error::other("released scripted UDP receive failure"))
+                    }
+                }
             }
-            DriverReceiveAction::AfterSignal { source, received } => {
-                let from = source.await.unwrap();
-                received.send(()).unwrap();
-                Ok((0, from))
-            }
-            DriverReceiveAction::Error => Err(io::Error::other("scripted UDP receive failure")),
-            DriverReceiveAction::CarrierLost => Err(io::Error::other(
-                honk_outbound::proxy::NodeFailure(anyhow::anyhow!("lost receive carrier")),
-            )),
-            DriverReceiveAction::Packet { data, source } => {
-                buf[..data.len()].copy_from_slice(&data);
-                Ok((data.len(), source))
-            }
-            DriverReceiveAction::WaitThenError(release) => {
-                release.notified().await;
-                Err(io::Error::other("released scripted UDP receive failure"))
-            }
-        }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

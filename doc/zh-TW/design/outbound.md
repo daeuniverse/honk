@@ -20,6 +20,8 @@
 
 推測式 UDP 撥號先返回 `PreparedUdpTransport<T>`。commit 可能失敗；成功時只返回被選中值的 `Arc<T>`，未選中的 preparation 在 drop 時復原。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 等來源共享協定都使用 `MultiTargetTransport`，它們把 transport 提交給 core 所有的 source attachment，同一 source scope 下的多個五元組因此共用同一個 receiver。
 
+唯一的接收端在等待後繼續輪詢同一個堆疊內操作。只有收滿一批、傳輸回報積壓且記憶體預算核准時，接收槽才從 1 個擴到 4 個、再到 16 個。原子傳送只提交非空前綴，以完整應用層封包計數，不以 QUIC 分片計數。Hysteria2 和 TUIC 會批次提交各自能裝進一個 QUIC 訊框的封包；佇列首筆封包需要分片時，從第一個未提交的分片繼續。串流寫入保留進度直到排清。省去的是逐封包 future 裝箱，而非協定緩衝區配置。
+
 `direct` 不使用代理協定，直接連線目標。`block` 終止請求。其他 handler 根據選定節
 點，生成代理伺服器能理解的協定位元組。
 

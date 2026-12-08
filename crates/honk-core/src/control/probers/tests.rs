@@ -1039,19 +1039,38 @@ async fn score_quic_handshake_excludes_cleanup_latency() {
             std::thread::sleep(before_cleanup + Duration::from_millis(1));
         }
     }
-    #[async_trait::async_trait]
     impl PacketTransport for Carrier {
         fn relay_addr(&self) -> SocketAddr {
             self.peer
         }
-        async fn send_packet(&self, buf: &[u8]) -> std::io::Result<()> {
-            assert_eq!(tokio::task::id(), self.task);
-            self.socket.send_to(buf, self.peer).await?;
-            Ok(())
+        fn start_send<'a>(
+            &'a self,
+            send: honk_outbound::proxy::PacketSend<'a>,
+        ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+            if send.current.is_some() {
+                return honk_outbound::proxy::SendUdpFuture::Rejected(
+                    honk_outbound::proxy::PacketRejection::Policy,
+                );
+            }
+            honk_outbound::proxy::SendUdpFuture::stateful(async move {
+                let buf = send.data;
+                assert_eq!(tokio::task::id(), self.task);
+                self.socket.send_to(buf, self.peer).await?;
+                Ok(())
+            })
         }
-        async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-            assert_eq!(tokio::task::id(), self.task);
-            self.socket.recv_from(buf).await
+        fn receive<'a>(
+            &'a self,
+            mut slots: honk_outbound::proxy::PacketSlots<'a>,
+        ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+            honk_outbound::proxy::RecvUdpFuture::new(async move {
+                assert_eq!(tokio::task::id(), self.task);
+                let mut buf = tokio::io::ReadBuf::new(slots.first()?);
+                let peer =
+                    std::future::poll_fn(|cx| self.socket.poll_recv_from(cx, &mut buf)).await?;
+                let packet = (buf.filled().len(), peer);
+                Ok(slots.filled(packet))
+            })
         }
     }
     struct Handler {

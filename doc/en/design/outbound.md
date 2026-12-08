@@ -22,6 +22,8 @@ An ordinary caller receives one of:
 
 Speculative UDP dialing first returns `PreparedUdpTransport<T>`. A commit is fallible and returns the selected `Arc<T>`; dropping an unselected preparation rolls it back. A source-shared protocol commits its transport into a core-owned source attachment, so several five-tuple endpoints can share one receiver. Every shared association uses `MultiTargetTransport`, including VLESS XUDP/Mux.Cool, Hysteria2 and TUIC.
 
+The sole receiver polls the same inline operation across waits. A full receive batch grows from one to four to sixteen slots only when the transport reports a backlog and the memory budget grants the next tier. An atomic send commits a nonempty prefix of complete application datagrams, not QUIC fragments. Hysteria2 and TUIC batch payloads that each fit one QUIC frame. A fragmented head resumes at its first unsent fragment; reliable writers retain their progress through flush. This avoids heap-allocated packet futures, not protocol buffer allocations.
+
 `direct` reaches the target without a proxy protocol. `block` terminates the
 request. Every other handler turns the selected node into bytes understood by
 its proxy server.

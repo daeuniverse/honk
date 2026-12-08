@@ -41,6 +41,3 @@ pub(super) async fn wrap_node_ws(
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     super::wrap_ws(node, io, false).await
 }
-pub(in crate::proxy) fn routed_vmess<F: Future>(_: bool, dial: F) -> F {
-    dial
-}

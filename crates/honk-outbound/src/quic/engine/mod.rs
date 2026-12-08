@@ -15,6 +15,8 @@ pub(crate) mod tx;
 
 #[cfg(any(test, feature = "quic-test-support"))]
 pub(crate) mod server;
+#[cfg(any(test, feature = "quic-test-support"))]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests;

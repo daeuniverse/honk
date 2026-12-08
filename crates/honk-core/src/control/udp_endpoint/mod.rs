@@ -19,7 +19,7 @@ use dashmap::DashMap;
 use honk_datapath::ScopeId;
 use honk_netstack::SourceContext;
 use honk_outbound::group::ScoreOutcome;
-use honk_outbound::proxy::NativeDatagrams;
+use honk_outbound::proxy::AtomicDatagrams;
 use parking_lot::Mutex;
 pub(in crate::control) use source::UplinkStall;
 use std::collections::HashSet;
@@ -653,18 +653,27 @@ impl UdpEndpoint {
             EndpointTransport::Direct(_) => "queue_direct",
         }
     }
-    fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
         match &self.transport {
-            EndpointTransport::Source(s) => s.native_datagrams(),
+            EndpointTransport::Source(s) => s.atomic_datagrams(),
             _ => None,
         }
     }
 
     #[cfg(test)]
     async fn send_packet(&self, data: &[u8], confirmed: bool) -> io::Result<()> {
-        self.send_packet_with_admission(data, confirmed, None, &mut None, self.native_datagrams())
+        self.send_packet_with_admission(data, confirmed, None, &mut None)
             .await
             .map(|_| ())
+    }
+
+    fn record_send_start(&self, bytes: usize) -> bool {
+        bytes != 0
+            && self.upload.load(Ordering::Relaxed) == 0
+            && self
+                .score_reporter
+                .as_ref()
+                .is_some_and(CoreFlowMeter::has_score)
     }
 
     async fn send_packet_with_admission<'a>(
@@ -673,7 +682,6 @@ impl UdpEndpoint {
         confirmed: bool,
         admitted: Option<&AtomicBool>,
         attempt: &mut Option<honk_outbound::proxy::QuicSendAttempt<'a>>,
-        native: Option<&dyn NativeDatagrams>,
     ) -> io::Result<Option<Instant>> {
         let operation = async {
             match &self.transport {
@@ -699,25 +707,14 @@ impl UdpEndpoint {
                     transport.send_packet(data).await.map(|()| None)
                 }
                 EndpointTransport::Source(source) => {
-                    let record_start = self
-                        .score_reporter
-                        .as_ref()
-                        .is_some_and(CoreFlowMeter::has_score)
-                        && !data.is_empty()
-                        && self.upload.load(Ordering::Relaxed) == 0;
                     source
                         .send(
+                            self,
+                            source.lock_sender().await,
                             data,
                             confirmed,
                             admitted,
-                            record_start,
                             attempt,
-                            native,
-                            if confirmed {
-                                self.evidence.as_deref()
-                            } else {
-                                None
-                            },
                         )
                         .await
                 }

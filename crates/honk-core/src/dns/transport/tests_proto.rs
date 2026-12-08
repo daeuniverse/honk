@@ -142,34 +142,52 @@ impl Drop for TrackedUdpTransport {
     }
 }
 
-#[async_trait::async_trait]
 impl PacketTransport for TrackedUdpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.remote
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.socket.send(data).await?;
-        Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let data = send.data;
+            self.socket.send(data).await?;
+            Ok(())
+        })
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let _teardown = self.fault.as_ref().and_then(|fault| {
-            fault.entered.notify_one();
-            assert!(
-                !fault.panic.swap(false, Ordering::AcqRel),
-                "injected adapter panic"
-            );
-            fault
-                .release
-                .lock()
-                .take()
-                .map(|release| PacketWorkerTeardown {
-                    fault: Arc::clone(fault),
-                    release,
-                })
-        });
-        Ok((self.socket.recv(buf).await?, self.remote))
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let _teardown = self.fault.as_ref().and_then(|fault| {
+                fault.entered.notify_one();
+                assert!(
+                    !fault.panic.swap(false, Ordering::AcqRel),
+                    "injected adapter panic"
+                );
+                fault
+                    .release
+                    .lock()
+                    .take()
+                    .map(|release| PacketWorkerTeardown {
+                        fault: Arc::clone(fault),
+                        release,
+                    })
+            });
+            let mut buf = tokio::io::ReadBuf::new(slots.first()?);
+            std::future::poll_fn(|cx| self.socket.poll_recv(cx, &mut buf)).await?;
+            let packet = (buf.filled().len(), self.remote);
+            Ok(slots.filled(packet))
+        })
     }
 }
 

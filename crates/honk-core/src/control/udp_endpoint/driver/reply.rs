@@ -26,18 +26,22 @@ pub(super) async fn receive_loop(
     outbound_tracker: Arc<OutboundTracker>,
 ) -> io::Result<()> {
     let transport = endpoint.flow_transport().expect("private flow transport");
-    let mut buf = vec![0; super::super::budget::RECEIVE_BYTES];
+    let mut slot = honk_outbound::proxy::DatagramSlot::new(super::super::budget::RECEIVE_BYTES);
     let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
     tokio::pin!(reply_idle_timeout);
     loop {
         let last_wait_start = tokio::time::Instant::now();
         let received = tokio::select! {
             biased;
-            packet = transport.recv_packet(&mut buf) => Some(packet),
+            packet = transport.recv_packets(std::slice::from_mut(&mut slot)) => Some(packet),
             _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_wait_start) => None,
         };
-        let (n, source) = match received {
-            Some(Ok(packet)) => packet,
+        let (payload, source) = match received {
+            Some(Ok(1)) => match slot.take_packet()? {
+                Some(packet) => packet,
+                None => continue,
+            },
+            Some(Ok(_)) => return Err(io::Error::other("invalid single-slot receive count")),
             Some(Err(error)) => return Err(error),
             None => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
@@ -74,7 +78,8 @@ pub(super) async fn receive_loop(
                 }
             }
         };
-        let delivered = reply_socket.send_to(&buf[..n], client_addr).await;
+        let n = payload.len();
+        let delivered = reply_socket.send_to(payload, client_addr).await;
         delivered.map_err(|error| endpoint.delivery_error(error))?;
         endpoint.delivered_batch(
             1,

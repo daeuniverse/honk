@@ -807,7 +807,7 @@ pub(crate) async fn udp_dns_probe_exchange(
             transport.send_packet_checked(&query, current).await?
         }
         UdpProbeSend::NativeRecovery(current) => {
-            let mut pending = transport.send_packet_confirmed(&query);
+            let mut pending = std::pin::pin!(transport.send_packet_confirmed(&query));
             // A private probe may drop its send just as on timeout. A native
             // writer already holding the frame retains custody of that one send.
             std::future::poll_fn(|cx| {

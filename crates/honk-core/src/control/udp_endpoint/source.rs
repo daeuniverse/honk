@@ -655,21 +655,23 @@ impl SourceEndpoint {
         self.flow_tracker.add_bytes(0, len);
     }
 
-    pub(super) fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
-        self.owner.transport.native_datagrams()
+    pub(super) fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        self.owner.transport.atomic_datagrams()
     }
-    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn lock_sender(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.owner.send_gate.lock().await
+    }
+
     pub(super) async fn send<'a>(
         &'a self,
+        endpoint: &UdpEndpoint,
+        _gate: tokio::sync::MutexGuard<'_, ()>,
         data: &[u8],
         confirmed: bool,
         admitted: Option<&AtomicBool>,
-        record_start: bool,
         attempt: &mut Option<QuicSendAttempt<'a>>,
-        native: Option<&dyn NativeDatagrams>,
-        first_send: Option<&UdpTrafficEvidence>,
     ) -> io::Result<Option<Instant>> {
-        let _send = self.owner.send_gate.lock().await;
+        let first_send = endpoint.evidence.as_deref().filter(|_| confirmed);
         let reusable = self.owner.transport.send_usable().await;
         let mut active = {
             let mut state = self.owner.state.lock();
@@ -704,11 +706,9 @@ impl SourceEndpoint {
                 clear_intent: false,
             }
         };
-        // Present for every carrier so the driver reads one admission rule:
-        // QUIC carriers hand out an active token, the others an inactive one,
-        // and the token decides which path classifies the deadline.
-        *attempt = Some(QuicSendAttempt::new(self.packet_transport()));
-        let started_at = record_start.then(Instant::now);
+        // A fragmented head may already own the batch attempt's ACK baseline.
+        attempt.get_or_insert_with(|| QuicSendAttempt::new(self.packet_transport()));
+        let started_at = endpoint.record_send_start(data.len()).then(Instant::now);
         self.owner.begin_receive();
         let current = || {
             !self.retired.load(Ordering::Acquire)
@@ -718,16 +718,7 @@ impl SourceEndpoint {
         let current = first_send
             .filter(|evidence| evidence.is_route())
             .map(|_| &current as &(dyn Fn() -> bool + Send + Sync));
-        let result = if let Some(io) = native {
-            io.send_one(
-                self.target,
-                self.target_domain.as_deref(),
-                data,
-                admitted,
-                current,
-            )
-            .await
-        } else if let Some(current) = current {
+        let result = if let Some(current) = current {
             self.owner
                 .transport
                 .send_to_checked(
@@ -849,22 +840,6 @@ fn packet_source_id(source: Option<&SourceWork>) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-async fn receive_source_batch(
-    transport: &dyn MultiTargetTransport,
-    native: Option<&dyn NativeDatagrams>,
-    slots: &mut [DatagramSlot],
-) -> io::Result<usize> {
-    if let Some(io) = native {
-        return std::future::poll_fn(|cx| io.poll_recv(cx, slots)).await;
-    }
-    if let [slot] = slots {
-        let (len, peer) = transport.recv_packet(&mut slot.wire).await?;
-        slot.packet = Ok(Some((0..len, peer)));
-        return Ok(1);
-    }
-    transport.recv_packets(slots).await
-}
-
 async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>) {
     let lease = SourceReplyLease { pool, owner };
     run_while_bound(
@@ -875,7 +850,6 @@ async fn run_source_receiver(pool: Arc<UdpEndpointPool>, owner: Arc<SourceOwner>
 }
 
 async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
-    let native = owner.transport.native_datagrams();
     let mut slots = receive::ReceiveSlots::new();
 
     let retired = owner.retire_notify.notified();
@@ -910,16 +884,16 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         // A stream decoder may have consumed a frame header before awaiting its body.
         // Receipt progress must not cancel and restart that read.
         let received = {
-            let mut read = std::pin::pin!(receive_source_batch(
-                owner.transport.as_ref(),
-                native,
-                slots.buffers()
-            ));
+            let mut read = std::pin::pin!(
+                owner
+                    .transport
+                    .receive(honk_outbound::proxy::PacketSlots::Batch(slots.buffers()))
+            );
             loop {
                 tokio::select! {
                     biased;
                     _ = retired.as_mut() => return,
-                    result = &mut read => break result,
+                    result = std::future::poll_fn(|cx| read.as_mut().poll_recv_batch(cx)) => break result.map(|(n, _)| n),
                     ready = pipe.wait_ready(), if pipe.has_pending() => { pipe.settle(ready); }
                     _ = super::driver::reply_idle_elapsed(reply_idle_timeout.as_mut(), pipe.last_reply) => {
                         pipe.flush_all().await;
@@ -941,10 +915,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
         match result {
             Ok(n) => slots.grow(
                 n,
-                || {
-                    native.is_some_and(NativeDatagrams::receive_backlog)
-                        || owner.transport.receive_backlog()
-                },
+                || owner.transport.receive_backlog(),
                 pool.memory_budget.as_ref(),
             ),
             Err(error) => {

@@ -3,6 +3,7 @@ mod early;
 pub use super::engine::server::{
     H3Server, ServerConfig, ServerEndpoint, server_config, server_endpoint,
 };
+pub use super::engine::test_support::DatagramQueue;
 pub use early::{EarlyDataServer, EarlyFlight};
 pub use quiche::h3::qpack::Decoder as QpackDecoder;
 
@@ -43,17 +44,21 @@ mod observation_helpers {
         expected: std::net::SocketAddr,
     ) {
         let (mut first, mut second) = ([0; 32], [0; 32]);
-        let mut cancelled = transport.recv_packet(&mut first);
-        let mut survivor = transport.recv_packet(&mut second);
-        assert!(futures_util::poll!(&mut cancelled).is_pending());
-        assert!(futures_util::poll!(&mut survivor).is_pending());
-        drop(cancelled);
-        let before = RX_LOCKS.get();
-        reply.await;
-        let (n, peer) = tokio::time::timeout(std::time::Duration::from_secs(5), survivor)
-            .await
-            .unwrap()
-            .unwrap();
+        let ((n, peer), before) = {
+            let mut survivor = std::pin::pin!(transport.recv_packet(&mut second));
+            {
+                let mut cancelled = std::pin::pin!(transport.recv_packet(&mut first));
+                assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+                assert!(futures_util::poll!(survivor.as_mut()).is_pending());
+            }
+            let before = RX_LOCKS.get();
+            reply.await;
+            let (n, peer) = tokio::time::timeout(std::time::Duration::from_secs(5), survivor)
+                .await
+                .unwrap()
+                .unwrap();
+            ((n, peer), before)
+        };
         assert_eq!((peer, &second[..n]), (expected, &b"reply"[..]));
         assert_eq!(
             RX_LOCKS.get() - before,

@@ -1,11 +1,11 @@
 //! gRPC gun framing over a connection-owned HTTP/2 client.
 
 use super::AsyncReadWrite;
-use super::h2_io::{DataProgress, FlushProgress};
+use super::h2_io::{DataProgress, FlushProgress, SplitWaker};
 type TrackedIo = super::h2_io::TrackedIo<IoProgress>;
 type QueuedData = super::h2_io::QueuedData<Arc<IoProgress>>;
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::task::{ArcWake, AtomicWaker, waker_ref};
+use futures_util::task::{ArcWake, waker_ref};
 use honk_config::node::Node;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -86,7 +86,7 @@ pub(super) async fn wrap_grpc(
     };
     // The protocol request body may be needed before the peer sends response headers.
     poll_fn(|cx| {
-        stream.progress.write.register(cx.waker());
+        stream.progress.wakers.write.register(cx.waker());
         let progress = stream.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -109,15 +109,13 @@ const DISCARDED: u8 = 2;
 struct IoProgress {
     data: AtomicU8,
     flushed: AtomicBool,
-    read: AtomicWaker,
-    write: AtomicWaker,
+    wakers: SplitWaker,
     carrier_error: OnceLock<Option<Arc<io::Error>>>,
 }
 
 impl ArcWake for IoProgress {
     fn wake_by_ref(this: &Arc<Self>) {
-        this.read.wake();
-        this.write.wake();
+        this.wakers.wake();
     }
 }
 
@@ -127,7 +125,7 @@ impl FlushProgress for IoProgress {
     }
     fn flushed(&self) {
         if !self.flushed.swap(true, Ordering::AcqRel) {
-            self.write.wake();
+            self.wakers.write.wake();
         }
     }
 
@@ -143,7 +141,7 @@ impl DataProgress for Arc<IoProgress> {
     fn released(&self, remaining: usize) {
         let state = if remaining != 0 { DISCARDED } else { RELEASED };
         self.data.store(state, Ordering::Release);
-        self.write.wake();
+        self.wakers.write.wake();
     }
 }
 
@@ -462,7 +460,7 @@ impl AsyncRead for GrpcStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        this.progress.read.register(cx.waker());
+        this.progress.wakers.read.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let result = this.poll_read_inner(&mut Context::from_waker(&waker), buf);
@@ -487,7 +485,7 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -529,7 +527,7 @@ impl AsyncWrite for GrpcStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -539,7 +537,7 @@ impl AsyncWrite for GrpcStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);

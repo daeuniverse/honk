@@ -95,6 +95,7 @@ macro_rules! catalog {
 }
 #[cfg(feature = "rprx")]
 macro_rules! with_rprx {
+    (chain $($code:tt)*) => { $($code)* };
     ($emit:ident $args:tt {$($rows:tt)*}) => { $emit!{$args {$($rows)*
         VLess(backend: Arc<super::vless::VLessHandler>) => VLess, backend.as_ref(), [packet shared probeable warmable tunneled_tcp tunneled_packet];
         VMess => VMess, &super::vmess::VmessHandler, [warmable probeable tunneled_tcp];
@@ -102,6 +103,7 @@ macro_rules! with_rprx {
 }
 #[cfg(not(feature = "rprx"))]
 macro_rules! with_rprx {
+    (chain $($code:tt)*) => {};
     ($emit:ident $args:tt $rows:tt) => {
         $emit! {$args $rows}
     };
@@ -167,6 +169,75 @@ macro_rules! visit {
     };
 }
 impl RegisteredProtocol {
+    pub(super) fn dial_chain_stream<'a>(
+        &'a self,
+        runtime: Arc<NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        options: TunnelDialOptions,
+        routed: bool,
+    ) -> BoxFuture<'a, anyhow::Result<ProxyStream>> {
+        with_rprx! { chain if routed && matches!(self, Self::VMess) {
+            return Box::pin(super::vmess::VmessHandler::dial_hop(runtime, carrier, target, domain, options, true));
+        } }
+        let _ = routed;
+        self.dial_over(runtime, carrier, target, domain, options)
+    }
+
+    pub(super) fn dial_chain_packet<'a>(
+        &'a self,
+        runtime: Arc<NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        options: TunnelDialOptions,
+        exit: super::chain::UdpExit,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn PacketTransport>>> {
+        with_rprx! { chain if let Self::VLess(handler) = self {
+            return Box::pin(handler.dial_udp_hop(runtime, carrier, target, domain, options, Some(exit)));
+        } }
+        if matches!(self, Self::Trojan) {
+            return Box::pin(async move {
+                Ok(super::trojan::TrojanHandler::open_udp_over(
+                    &runtime.node,
+                    carrier,
+                    target,
+                    domain,
+                    options,
+                    Some(exit),
+                )
+                .await? as Arc<dyn PacketTransport>)
+            });
+        }
+        self.dial_udp_over(runtime, carrier, target, domain, options)
+    }
+
+    pub(super) fn prepare_chain_source<'a>(
+        &'a self,
+        runtime: Arc<NodeRuntime>,
+        carrier: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        options: TunnelDialOptions,
+        exit: super::chain::UdpExit,
+    ) -> BoxFuture<'a, anyhow::Result<Arc<dyn MultiTargetTransport>>> {
+        if matches!(self, Self::Trojan) {
+            return Box::pin(async move {
+                Ok(super::trojan::TrojanHandler::open_udp_over(
+                    &runtime.node,
+                    carrier,
+                    target,
+                    domain,
+                    options,
+                    Some(exit),
+                )
+                .await? as Arc<dyn MultiTargetTransport>)
+            });
+        }
+        self.prepare_shared_source_over(runtime, carrier, target, domain, options)
+    }
+
     pub fn leaf_shared_source_key(&self, node: &Node, port: u16) -> Option<super::SharedSourceKey> {
         use super::SharedSourceKey;
         if !self.has_shared() {

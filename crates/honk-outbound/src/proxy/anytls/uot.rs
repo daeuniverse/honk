@@ -1,3 +1,4 @@
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -294,7 +295,6 @@ fn admit(admitted: Option<&AtomicBool>) {
     }
 }
 
-#[async_trait]
 impl PacketTransport for AnyTlsUotTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -306,43 +306,34 @@ impl PacketTransport for AnyTlsUotTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            false,
-            None,
-        )
-        .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_inner(
+            target,
+            domain,
+            send.data,
+            send.confirmed,
+            send.admitted,
+        ))
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(self.target, self.target_domain.as_deref(), data, true, None)
-            .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut receive = self.receive.lock().await;
-        let result = receive.first(self, buf).await;
-        receive.publish_backlog(&self.backlog);
-        result
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
-        let (first, rest) = slots
-            .split_first_mut()
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        let mut receive = self.receive.lock().await;
-        let result = receive
-            .first(self, &mut first.wire)
-            .await
-            .map(|(len, peer)| {
-                first.packet = Ok(Some((0..len, peer)));
-                1 + receive.tail(self, rest)
-            });
-        receive.publish_backlog(&self.backlog);
-        result
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let (first, rest) = slots.split()?;
+            let mut receive = self.receive.lock().await;
+            let result = receive
+                .first(self, first)
+                .await
+                .map(|(len, peer)| (1 + receive.tail(self, rest), (len, peer)));
+            receive.publish_backlog(&self.backlog);
+            let (count, packet) = result?;
+            slots.filled(packet);
+            Ok((count, Some(packet)))
+        })
     }
 
     fn receive_backlog(&self) -> bool {
@@ -350,21 +341,7 @@ impl PacketTransport for AnyTlsUotTransport {
     }
 }
 
-#[async_trait]
-impl MultiTargetTransport for AnyTlsUotTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, confirmed, admitted)
-            .await
-    }
-}
+impl MultiTargetTransport for AnyTlsUotTransport {}
 
 #[cfg(test)]
 mod uot_transport_tests;

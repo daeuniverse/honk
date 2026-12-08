@@ -46,11 +46,12 @@ pub use outbound::{
 };
 use packet::prepare_detached_quic_transport;
 pub use packet::{
-    DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport, NativeDatagrams, PacketTransport,
-    PreparedUdpTransport, QuicSendAttempt, QuicSendToken, SourceSendReadiness, UdpSocketTransport,
-    packet_transport_with_owner,
+    AtomicDatagrams, BatchSendError, DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport,
+    PacketOperation, PacketSend, PacketSlots, PacketTransport, PreparedUdpTransport,
+    QuicSendAttempt, QuicSendToken, RecvUdpFuture, SendUdpFuture, SourceSendReadiness,
+    UdpSocketTransport, packet_transport_with_owner,
 };
-pub(crate) use packet::{FramePoison, MuxSession};
+pub(crate) use packet::{FramePoison, MuxSession, submit_prefix};
 pub use registered::{ProtocolEntry, RegisteredProtocol};
 pub use registry::{DialRef, ProxyRegistry};
 

@@ -111,6 +111,18 @@ impl From<WireAddr<'_>> for SocksAddr {
 }
 
 impl SocksAddr {
+    pub(crate) fn reply_peer(
+        &self,
+        dialed: Option<&str>,
+        target: SocketAddr,
+    ) -> Option<SocketAddr> {
+        match self {
+            Self::V4(peer) => Some((*peer).into()),
+            Self::V6(peer) => Some((*peer).into()),
+            Self::Domain(name, port) => dialed_domain_peer(dialed, target, name, *port),
+        }
+    }
+
     /// A domain override takes precedence over the IP form; the port always
     /// comes from `target`.
     pub(crate) fn new(target: SocketAddr, target_domain: Option<&str>) -> io::Result<Self> {
@@ -255,45 +267,7 @@ pub(crate) fn dialed_domain_peer(
 
 #[derive(Debug, thiserror::Error)]
 #[error("unknown address type {0:#x}")]
-pub(super) struct UnknownReplyAddressType(u8);
-
-/// Read a SOCKS5 reply address without validating a domain before its frame
-/// can be drained. Only the captured domain/port projects to `target`; an
-/// unknown ATYP stays terminal.
-pub(crate) async fn read_reply_source<R: AsyncReadExt + Unpin>(
-    rd: &mut R,
-    dialed: Option<&str>,
-    target: SocketAddr,
-) -> io::Result<Option<SocketAddr>> {
-    match rd.read_u8().await? {
-        ATYP_IPV4 => {
-            let mut ip = [0u8; 4];
-            rd.read_exact(&mut ip).await?;
-            let port = rd.read_u16().await?;
-            Ok(Some(SocketAddr::new(Ipv4Addr::from(ip).into(), port)))
-        }
-        ATYP_IPV6 => {
-            let mut ip = [0u8; 16];
-            rd.read_exact(&mut ip).await?;
-            let port = rd.read_u16().await?;
-            Ok(Some(SocketAddr::new(
-                Ipv6Addr::from(ip).to_canonical(),
-                port,
-            )))
-        }
-        ATYP_DOMAIN => {
-            let len = usize::from(rd.read_u8().await?);
-            let mut name = [0u8; u8::MAX as usize];
-            rd.read_exact(&mut name[..len]).await?;
-            let port = rd.read_u16().await?;
-            Ok(dialed_domain_peer(dialed, target, &name[..len], port))
-        }
-        atyp => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            UnknownReplyAddressType(atyp),
-        )),
-    }
-}
+pub(super) struct UnknownReplyAddressType(pub(super) u8);
 
 #[cfg(test)]
 mod tests {

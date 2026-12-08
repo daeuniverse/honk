@@ -53,6 +53,51 @@ impl std::fmt::Debug for QuicConnection {
             .finish()
     }
 }
+impl crate::quic::QuicPathRef<'_> {
+    pub(crate) fn poll_applications(
+        self,
+        cx: &mut Context<'_>,
+        session: u32,
+        payloads: &[&[u8]],
+        header: usize,
+        application_max: usize,
+        mut encode: impl FnMut(&[u8]) -> Bytes,
+    ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
+        use crate::proxy::{BatchSendError, PacketRejection, submit_prefix};
+        let shared = self.1.shared();
+        let mut core = shared.core.lock();
+        let classify =
+            |e| BatchSendError::Io(self.0.carrier_fault.classify_io_error(io::Error::other(e)));
+        let result = (|| {
+            let max = ready!(core.datagram_limit()).map_err(classify)?;
+            submit_prefix(payloads, |data| {
+                if data.len() > application_max {
+                    return Poll::Ready(Err(BatchSendError::Io(
+                        PacketRejection::InvalidSize.into(),
+                    )));
+                }
+                if header + data.len() > max {
+                    return Poll::Ready(Err(BatchSendError::Fragmented));
+                }
+                if core.conn.is_dgram_send_queue_full() {
+                    return Poll::Pending;
+                }
+                Poll::Ready(core.queue_datagram(encode(data)).map_err(classify))
+            })
+        })();
+        if result.is_pending() {
+            core.waiters
+                .datagram_sessions
+                .insert(session, cx.waker().clone());
+        }
+        drop(core);
+        if matches!(result, Poll::Ready(Ok(_))) {
+            shared.tx_wake.notify_one();
+        }
+        result
+    }
+}
+
 impl QuicConnection {
     #[cfg(test)]
     pub(crate) fn shared_local_addr(&self) -> SocketAddr {
@@ -231,13 +276,31 @@ impl QuicConnection {
     }
 
     pub async fn send_datagram(&self, mut frame: Bytes) -> Result<(), SendDatagramError> {
+        self.send_datagram_batch(std::slice::from_mut(&mut frame))
+            .await
+            .map(|_| ())
+    }
+    pub(crate) async fn send_datagram_batch(
+        &self,
+        frames: &mut [Bytes],
+    ) -> Result<usize, SendDatagramError> {
         let shared = self.shared();
-        shared
-            .wait_for(|w| &mut w.dgram_write, |c| c.send_datagram(&mut frame))
+        let n = shared
+            .wait_for(|w| &mut w.dgram_write, |core| core.poll_send_batch(frames))
             .await?;
         shared.tx_wake.notify_one();
-        Ok(())
+        Ok(n)
     }
+
+    pub(crate) fn forget_datagram_writer(&self, session: u32) {
+        self.shared()
+            .core
+            .lock()
+            .waiters
+            .datagram_sessions
+            .remove(&session);
+    }
+
     pub async fn read_datagram(&self) -> Result<Bytes, ConnectionError> {
         self.shared()
             .wait_for(|w| &mut w.dgram_read, |c| c.recv_datagram())

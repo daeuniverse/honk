@@ -4,9 +4,9 @@ use super::{
     ChildCancellationGuard, ChildSink, Context, Datagram, Failure, Future, MAX_TCP_CHUNK,
     ManagedSession, Mutex, OpenError, Ordering, PacketTransport, Pin, Poll, QueuedPayload, ReadBuf,
     SessionPermit, SocketAddr, TCP_QUEUE_CAPACITY, UDP_QUEUE_CAPACITY, UdpDestination,
-    VlessCoolSession, WriterCommand, async_trait, connect, io, mpsc,
+    VlessCoolSession, WriterCommand, connect, io, mpsc,
 };
-use crate::proxy::packet::send_with_admission_check;
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 
 pub(super) type IoFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 pub(super) type ReserveFuture = Pin<
@@ -374,6 +374,24 @@ struct UdpReadState {
     pending: Option<Datagram>,
 }
 
+impl UdpReadState {
+    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
+        let Some(packet) = self.pending.take().or_else(|| self.rx.try_recv().ok()) else {
+            return Ok(None);
+        };
+        let n = packet.payload.len();
+        let Some(out) = buf.get_mut(..n) else {
+            self.pending = Some(packet);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "XUDP datagram exceeds receive buffer",
+            ));
+        };
+        out.copy_from_slice(&packet.payload);
+        Ok(Some((n, packet.peer)))
+    }
+}
+
 /// One concrete XUDP logical child with a single receive owner and serialized sends.
 pub struct VlessXudpTransport {
     pub(super) session: Arc<VlessCoolSession>,
@@ -400,11 +418,6 @@ impl std::fmt::Debug for VlessXudpTransport {
 }
 
 impl VlessXudpTransport {
-    async fn send(&self, payload: &[u8]) -> io::Result<()> {
-        self.send_to(self.target, self.target_domain.as_deref(), payload, None)
-            .await
-    }
-
     /// Whether a serialized source sender may retry after an interrupted send.
     fn usable(&self, state: &UdpWriteState) -> bool {
         !state.poisoned && self.failure.lock().is_none() && !self.ended.load(Ordering::Acquire)
@@ -492,11 +505,13 @@ impl VlessXudpTransport {
     ) -> io::Result<()> {
         let local_admitted = AtomicBool::new(false);
         let admitted = admitted.unwrap_or(&local_admitted);
-        send_with_admission_check(
-            self.send_to(target, target_domain, payload, Some(admitted)),
-            admitted,
-            current,
-        )
+        let mut send = std::pin::pin!(self.send_to(target, target_domain, payload, Some(admitted)));
+        std::future::poll_fn(|cx| {
+            if !admitted.load(Ordering::Acquire) && !current() {
+                return Poll::Ready(Err(crate::proxy::PacketRejection::Cancelled.into()));
+            }
+            send.as_mut().poll(cx)
+        })
         .await
     }
 }
@@ -517,18 +532,7 @@ impl Drop for VlessXudpTransport {
     }
 }
 
-#[async_trait::async_trait]
 impl crate::proxy::MultiTargetTransport for VlessXudpTransport {
-    async fn send_to(
-        &self,
-        target: std::net::SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<()> {
-        self.send_to(target, domain, data, admitted).await
-    }
     fn rejects_empty_first_datagram(&self) -> bool {
         true
     }
@@ -543,23 +547,13 @@ impl crate::proxy::MultiTargetTransport for VlessXudpTransport {
             Ok(state) => {
                 futures_util::future::Either::Left(std::future::ready(self.usable(&state)))
             }
-            Err(_) => futures_util::future::Either::Right(Box::pin(self.source_send_usable())),
+            Err(_) => futures_util::future::Either::Right(crate::proxy::PacketOperation::new(
+                self.source_send_usable(),
+            )),
         }
-    }
-    async fn send_to_checked(
-        &self,
-        target: std::net::SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        self.send_to_checked(target, domain, data, admitted, current)
-            .await
     }
 }
 
-#[async_trait]
 impl PacketTransport for VlessXudpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -568,43 +562,52 @@ impl PacketTransport for VlessXudpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send(data).await
-    }
-
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.send(data).await
-    }
-
-    async fn recv_packet(&self, output: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut reader = self.read.lock().await;
-        loop {
-            if let Some(packet) = reader.pending.as_ref() {
-                if packet.payload.len() > output.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "XUDP datagram exceeds receive buffer",
-                    ));
-                }
-                let packet = reader.pending.take().expect("pending packet exists");
-                output[..packet.payload.len()].copy_from_slice(&packet.payload);
-                return Ok((packet.payload.len(), packet.peer));
-            }
-            match reader.rx.recv().await {
-                Some(packet) => reader.pending = Some(packet),
-                None => {
-                    return Err(self.failure.lock().as_ref().map_or_else(
-                        || {
-                            io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                "XUDP logical connection closed",
-                            )
-                        },
-                        Failure::io,
-                    ));
-                }
-            }
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() && send.destination.is_none() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        match send.current {
+            Some(current) => SendUdpFuture::stateful(self.send_to_checked(
+                target,
+                domain,
+                send.data,
+                send.admitted,
+                current,
+            )),
+            None => SendUdpFuture::stateful(self.send_to(target, domain, send.data, send.admitted)),
+        }
+    }
+
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let mut reader = self.read.lock().await;
+            if reader.pending.is_none() {
+                reader.pending = Some(
+                    std::future::poll_fn(|cx| reader.rx.poll_recv(cx))
+                        .await
+                        .ok_or_else(|| {
+                            self.failure.lock().as_ref().map_or_else(
+                                || {
+                                    io::Error::new(
+                                        io::ErrorKind::ConnectionAborted,
+                                        "XUDP logical connection closed",
+                                    )
+                                },
+                                Failure::io,
+                            )
+                        })?,
+                );
+            }
+            let first = reader.take(slots.first()?)?.expect("pending XUDP packet");
+            Ok(slots.tail(first, |out| reader.take(out)))
+        })
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.read
+            .try_lock()
+            .is_ok_and(|r| r.pending.is_some() || !r.rx.is_empty())
     }
 }
 

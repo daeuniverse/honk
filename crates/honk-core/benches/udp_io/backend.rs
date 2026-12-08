@@ -2,7 +2,7 @@
 //! peer, driven through the ordinary path (registry dial -> `install_flow`,
 //! one association per destination) and through the Shared source path
 //! (`prepare_source` -> one association for the client), single destination
-//! and same-client two destinations. Pairs differ only in the core path.
+//! and same-client two destinations. Both paths exercise the inline packet operations.
 //!
 //! The peers are tiny echo servers written against the wire formats, not the
 //! production codecs: Shadowsocks AEAD (`aes-128-gcm`) over UDP, SOCKS5

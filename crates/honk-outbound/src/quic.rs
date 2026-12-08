@@ -57,18 +57,38 @@ impl DatagramFrames {
         }
     }
 
-    pub(crate) async fn send(
+    pub(crate) fn send<'a>(
         mut self,
-        conn: &QuicConnection,
-        admitted: Option<&AtomicBool>,
-    ) -> Result<(), SendDatagramError> {
-        for frame in self.as_mut_slice() {
-            conn.send_datagram(std::mem::take(frame)).await?;
-            if let Some(admitted) = admitted {
-                admitted.store(true, std::sync::atomic::Ordering::Release);
+        conn: &'a QuicConnection,
+        health: &'a QuicPathHealth,
+        admitted: Option<&'a AtomicBool>,
+        observer: Option<&'a crate::runtime::flow_observation::FlowObserver>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        use crate::proxy::{PacketOperation, SendUdpFuture};
+        let single = matches!(self, Self::One(_));
+        let op = PacketOperation::new(async move {
+            let mut tail = self.as_mut_slice();
+            while !tail.is_empty() {
+                let n = conn
+                    .send_datagram_batch(tail)
+                    .await
+                    .map_err(|e| health.carrier_fault.classify_io_error(io::Error::other(e)))?;
+                if let Some(mark) = admitted {
+                    mark.store(true, std::sync::atomic::Ordering::Release);
+                }
+                tail = &mut tail[n..];
             }
+            if let Some(observer) = observer {
+                observer
+                    .milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
+            }
+            Ok(())
+        });
+        if single {
+            SendUdpFuture::QuicAtomic(op)
+        } else {
+            SendUdpFuture::Stateful(op)
         }
-        Ok(())
     }
 }
 
@@ -110,6 +130,10 @@ pub fn hkdf_expand_label<H: hkdf::HmacImpl>(
         out,
     )
 }
+
+/// ACK tracking and connection statistics for the same physical path.
+#[derive(Clone, Copy)]
+pub struct QuicPathRef<'a>(pub(crate) &'a QuicPathHealth, pub(crate) &'a QuicConnection);
 
 const QUIC_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// Connection-wide QUIC delivery progress. Transport statistics are sampled at
@@ -230,6 +254,23 @@ pub struct TrackedState<C> {
     protocol: C,
     monitor: Arc<QuicClientConnectionMonitor>,
     connections: Weak<Connections<C>>,
+}
+
+impl<C> TrackedState<C> {
+    pub(crate) fn udp_path(&self) -> QuicPathRef<'_>
+    where
+        C: QuicConnState,
+    {
+        QuicPathRef(self.protocol.path_health(), &self.monitor.conn)
+    }
+}
+
+impl QuicPathRef<'_> {
+    pub(crate) fn demux_closed(self, message: &'static str) -> io::Error {
+        self.0
+            .carrier_fault
+            .classify_demux_closed(self.1.close_reason(), message)
+    }
 }
 
 impl<C> std::ops::Deref for TrackedState<C> {

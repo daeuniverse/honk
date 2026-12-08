@@ -1,7 +1,8 @@
 use super::peer::{METHODS_2022, Peer2022};
 use super::*;
 use crate::proxy::{
-    DatagramSlot, NativeDatagrams, PacketRejection, ProxyRegistry, io_packet_rejection,
+    AtomicDatagrams, BatchSendError, DatagramSlot, PacketRejection, ProxyRegistry,
+    io_packet_rejection,
 };
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -76,9 +77,9 @@ impl Wire {
         }
     }
 
-    fn native(&self) -> &dyn NativeDatagrams {
+    fn native(&self) -> &dyn AtomicDatagrams {
         self.transport
-            .native_datagrams()
+            .atomic_datagrams()
             .expect("SS native datagrams")
     }
     fn session(&self) -> &Ss2022UdpSession {
@@ -90,10 +91,14 @@ impl Wire {
     async fn send(&self, data: &[&[u8]]) -> io::Result<usize> {
         tokio::time::timeout(
             STEP,
-            poll_fn(|cx| self.native().poll_send(cx, self.target, None, data)),
+            poll_fn(|cx| self.native().poll_send_batch(cx, self.target, None, data)),
         )
         .await
         .unwrap()
+        .map_err(|e| match e {
+            BatchSendError::Io(e) => e,
+            BatchSendError::Fragmented => panic!("Shadowsocks cannot request QUIC fragmentation"),
+        })
     }
     async fn frame(&self) -> (Vec<u8>, SocketAddr) {
         let mut b = vec![0; 65536];
@@ -110,7 +115,7 @@ impl Wire {
         (peer.open(&p).session_id, addr)
     }
     async fn receive(&self, slots: &mut [DatagramSlot]) -> usize {
-        tokio::time::timeout(STEP, poll_fn(|cx| self.native().poll_recv(cx, slots)))
+        tokio::time::timeout(STEP, self.transport.recv_packets(slots))
             .await
             .unwrap()
             .unwrap()
@@ -155,7 +160,7 @@ async fn warm_codec_allocations() {
                 let r = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
                 let result = w
                     .native()
-                    .poll_send(cx, w.target, Some("Exact.test"), &[data]);
+                    .poll_send_batch(cx, w.target, Some("Exact.test"), &[data]);
                 let delta = r.change();
                 if i > 0 {
                     assert_eq!(
@@ -193,21 +198,24 @@ async fn warm_codec_allocations() {
                 peer.seal(&[wire_domain("EXACT.test", 53).as_slice(), data].concat())
             };
             w.remote.send_to(&reply, from).await.unwrap();
-            let n = poll_fn(|cx| {
-                let r = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
-                let result = w.native().poll_recv(cx, &mut slot);
-                let delta = r.change();
-                if i > 0 {
-                    assert_eq!(
-                        (delta.allocations, delta.reallocations),
-                        (0, 0),
-                        "warm SS RX allocated: {method}"
-                    );
-                }
-                result
-            })
-            .await
-            .unwrap();
+            let n = {
+                let mut receive = std::pin::pin!(w.transport.recv_packets(&mut slot));
+                poll_fn(|cx| {
+                    let r = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+                    let result = receive.as_mut().poll(cx);
+                    let delta = r.change();
+                    if i > 0 {
+                        assert_eq!(
+                            (delta.allocations, delta.reallocations),
+                            (0, 0),
+                            "warm SS RX allocated: {method}"
+                        );
+                    }
+                    result
+                })
+                .await
+                .unwrap()
+            };
             assert_eq!(n, 1);
             assert_eq!(slot[0].take_packet().unwrap(), Some((data, w.target)));
         }

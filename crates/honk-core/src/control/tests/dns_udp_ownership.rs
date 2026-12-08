@@ -53,20 +53,33 @@ impl honk_outbound::proxy::PacketOutbound for CaptureHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for CaptureTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.sent
-            .send((self.owner.clone(), data.to_vec()))
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let data = send.data;
+            self.sent
+                .send((self.owner.clone(), data.to_vec()))
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        })
     }
 
-    async fn recv_packet(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        std::future::pending().await
+    fn receive<'a>(
+        &'a self,
+        _slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move { std::future::pending().await })
     }
 }
 

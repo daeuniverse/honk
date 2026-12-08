@@ -125,7 +125,7 @@ async fn native_ready_prefix_has_no_replay_and_keeps_the_unsubmitted_tail() {
     w.f.enqueue(w.f.client(), w.f.target(1), b"sibling");
     assert_eq!(w.next().await, (w.f.target(1).port(), b"sibling".to_vec()));
     assert_eq!(w.a.upload.load(Ordering::Acquire), 5 + 3 + 4);
-    assert!(w.a.native_datagrams().is_some());
+    assert!(w.a.atomic_datagrams().is_some());
     drop((w.a, w.b, w.owner, w.control));
     w.f.shutdown().await;
 }

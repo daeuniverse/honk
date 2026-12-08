@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use crate::proxy::DatagramSlot;
+use crate::proxy::{PacketSlots, RecvUdpFuture};
 use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
@@ -105,45 +107,75 @@ pub(crate) struct Defragmenter {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ShortBuffer;
 
+#[derive(Debug)]
+pub(crate) struct Inbound<K, A> {
+    pub session_id: K,
+    pub packet_id: u16,
+    pub frag_id: u8,
+    pub frag_total: u8,
+    pub addr: A,
+    pub data: Bytes,
+}
+
+type FragmentQueue<K, A> = ReceiveMutex<(mpsc::Receiver<Inbound<K, A>>, Defragmenter)>;
+
 /// Wait for the first complete datagram, then consume only fragments already queued.
-pub(crate) async fn receive<M>(
-    rx: &ReceiveMutex<(mpsc::Receiver<M>, Defragmenter)>,
-    backlog: &AtomicBool,
-    first: &mut [u8],
-    rest: &mut [DatagramSlot],
-    mut decode: impl FnMut(M, &mut Defragmenter, &mut [u8]) -> Option<io::Result<(usize, SocketAddr)>>,
-    closed: impl FnOnce() -> io::Error,
-) -> io::Result<((usize, SocketAddr), usize)> {
-    let mut rx = rx.lock().await;
-    let (queue, defrag) = &mut *rx;
-    let packet = loop {
-        let Some(msg) = queue.recv().await else {
-            break Err(closed());
+pub(crate) fn receive<'a, K: Send + 'a, A: Send + 'a>(
+    rx: &'a FragmentQueue<K, A>,
+    backlog: &'a AtomicBool,
+    mut slots: PacketSlots<'a>,
+    project: impl Fn(&A, u8) -> Option<Option<SocketAddr>> + Send + 'a,
+    short: &'static str,
+    closed: impl FnOnce() -> io::Error + Send + 'a,
+) -> RecvUdpFuture<'a> {
+    RecvUdpFuture::new(async move {
+        let mut rx = rx.lock().await;
+        let (queue, defrag) = &mut *rx;
+        let mut decode = move |msg: Inbound<K, A>, buf: &mut [u8]| {
+            let peer = project(&msg.addr, msg.frag_id)?;
+            defrag
+                .feed(
+                    msg.packet_id,
+                    msg.frag_id,
+                    msg.frag_total,
+                    peer,
+                    msg.data,
+                    buf,
+                )
+                .map(|r| r.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, short)))
         };
-        if let Some(packet) = decode(msg, defrag, first) {
-            break packet;
-        }
-    };
-    let mut count = 1;
-    if packet.is_ok() {
-        'batch: for slot in rest {
-            loop {
-                let Ok(msg) = queue.try_recv() else {
-                    break 'batch;
-                };
-                if let Some(packet) = decode(msg, defrag, &mut slot.wire) {
-                    slot.packet = packet.map(|(len, peer)| Some((0..len, peer)));
-                    count += 1;
-                    if slot.packet.is_err() {
+        let (first, rest) = slots.split()?;
+        let packet = loop {
+            let Some(msg) = std::future::poll_fn(|cx| queue.poll_recv(cx)).await else {
+                break Err(closed());
+            };
+            if let Some(packet) = decode(msg, first) {
+                break packet;
+            }
+        };
+        let mut count = 1;
+        if packet.is_ok() {
+            'batch: for slot in rest {
+                loop {
+                    let Ok(msg) = queue.try_recv() else {
                         break 'batch;
+                    };
+                    if let Some(packet) = decode(msg, &mut slot.wire) {
+                        slot.packet = packet.map(|(len, peer)| Some((0..len, peer)));
+                        count += 1;
+                        if slot.packet.is_err() {
+                            break 'batch;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
-    }
-    backlog.store(!queue.is_empty(), Ordering::Release);
-    packet.map(|packet| (packet, count))
+        backlog.store(!queue.is_empty(), Ordering::Release);
+        let packet = packet?;
+        slots.filled(packet);
+        Ok((count, Some(packet)))
+    })
 }
 
 fn deliver(
@@ -309,46 +341,79 @@ mod tests {
             (2, 0, 1, b"d"),
             (3, 0, 1, b""),
         ] {
-            tx.try_send((id, frag, total, Bytes::from_static(data)))
-                .unwrap();
+            tx.try_send(Inbound {
+                session_id: (),
+                packet_id: id,
+                frag_id: frag,
+                frag_total: total,
+                addr: PEER,
+                data: Bytes::from_static(data),
+            })
+            .unwrap();
         }
         drop(tx);
         let rx = ReceiveMutex::new((rx, Defragmenter::new(8)));
-        let decode = |(id, frag, total, data), defrag: &mut Defragmenter, buf: &mut [u8]| {
-            defrag
-                .feed(id, frag, total, Some(PEER), data, buf)
-                .map(|result| result.map_err(|_| io::Error::from(io::ErrorKind::InvalidData)))
-        };
+        let project = |peer: &SocketAddr, _| Some(Some(*peer));
         let closed = || io::ErrorKind::ConnectionAborted.into();
         let backlog = AtomicBool::new(false);
-        let mut first = [0];
-        let mut tail = [DatagramSlot::new(1), DatagramSlot::new(1)];
+        let mut slots = [
+            DatagramSlot::new(1),
+            DatagramSlot::new(1),
+            DatagramSlot::new(1),
+        ];
         assert_eq!(
-            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
-                .await
-                .unwrap(),
-            ((1, PEER), 2)
+            receive(
+                &rx,
+                &backlog,
+                PacketSlots::Batch(&mut slots),
+                project,
+                "short packet",
+                closed
+            )
+            .await
+            .unwrap(),
+            (2, Some((1, PEER)))
         );
-        assert_eq!(first, *b"a");
         assert_eq!(
-            tail[0].take_packet().unwrap_err().kind(),
+            slots[0].take_packet().unwrap(),
+            Some((b"a".as_slice(), PEER))
+        );
+        assert_eq!(
+            slots[1].take_packet().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         assert!(backlog.load(Ordering::Acquire));
         assert_eq!(
-            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
-                .await
-                .unwrap(),
-            ((1, PEER), 2)
+            receive(
+                &rx,
+                &backlog,
+                PacketSlots::Batch(&mut slots),
+                project,
+                "short packet",
+                closed
+            )
+            .await
+            .unwrap(),
+            (2, Some((1, PEER)))
         );
-        assert_eq!(first, *b"d");
-        assert_eq!(tail[0].take_packet().unwrap(), Some((&[][..], PEER)));
+        assert_eq!(
+            slots[0].take_packet().unwrap(),
+            Some((b"d".as_slice(), PEER))
+        );
+        assert_eq!(slots[1].take_packet().unwrap(), Some((&[][..], PEER)));
         assert!(!backlog.load(Ordering::Acquire));
         assert_eq!(
-            receive(&rx, &backlog, &mut first, &mut tail, decode, closed)
-                .await
-                .unwrap_err()
-                .kind(),
+            receive(
+                &rx,
+                &backlog,
+                PacketSlots::Batch(&mut slots),
+                project,
+                "short packet",
+                closed
+            )
+            .await
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::ConnectionAborted
         );
     }

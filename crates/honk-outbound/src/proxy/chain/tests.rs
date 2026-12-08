@@ -903,18 +903,29 @@ impl TcpOutbound for FakeHop {
 #[derive(Debug)]
 struct CarrierPacket(#[allow(dead_code)] tokio::sync::Mutex<Box<dyn AsyncReadWrite>>);
 
-#[async_trait]
 impl PacketTransport for CarrierPacket {
     fn relay_addr(&self) -> SocketAddr {
         target()
     }
 
-    async fn send_packet(&self, _data: &[u8]) -> std::io::Result<()> {
-        Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: crate::proxy::PacketSend<'a>,
+    ) -> crate::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return crate::proxy::SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        crate::proxy::SendUdpFuture::stateful(async move {
+            let _data = send.data;
+            Ok(())
+        })
     }
 
-    async fn recv_packet(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        std::future::pending().await
+    fn receive<'a>(
+        &'a self,
+        _slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move { std::future::pending().await })
     }
 }
 

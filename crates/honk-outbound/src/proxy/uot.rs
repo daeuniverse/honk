@@ -22,7 +22,7 @@ impl AddrFraming {
     });
     pub(crate) const SOCKS5: Self = Self(addr::ATYP_SOCKS5);
 
-    fn header(self, data: &[u8]) -> io::Result<Option<(usize, usize)>> {
+    pub(super) fn header(self, data: &[u8]) -> io::Result<Option<(usize, usize)>> {
         let Some(&atyp) = data.first() else {
             return Ok(None);
         };

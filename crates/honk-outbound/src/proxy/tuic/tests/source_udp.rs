@@ -1,6 +1,71 @@
 use super::*;
 use crate::proxy::SharedSourceOutbound as _;
 
+async fn accept_udp_wire_peer(
+    server: &crate::quic::testutil::ServerEndpoint,
+) -> crate::quic::QuicConnection {
+    let conn = server.accept().await.unwrap().await.unwrap();
+    let mut auth = conn.accept_uni().await.unwrap();
+    let mut bytes = [0; 50];
+    read_exact(&mut auth, &mut bytes).await.unwrap();
+    assert_eq!(&bytes[..2], &[5, 0]);
+    let mut token = [0; 32];
+    conn.export_keying_material(&mut token, &bytes[2..18], TEST_PASSWORD.as_bytes())
+        .unwrap();
+    assert_eq!(token, bytes[18..]);
+    conn
+}
+
+#[tokio::test]
+async fn application_batch_prefix_under_quic_pressure() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (server, address) = testutil::server_endpoint(&[b"tuic"], true).unwrap();
+        let peer = tokio::spawn(async move { accept_udp_wire_peer(&server).await });
+        let mut node = test_node(address.port(), TEST_PASSWORD);
+        node.id = node.derive_id();
+        let mut runtime = crate::runtime::NodeRuntime::try_ephemeral_guarded(&node).unwrap();
+        let source = TuicHandler::new()
+            .prepare_shared_source(
+                runtime.runtime(),
+                "192.0.2.1:53".parse().unwrap(),
+                None,
+                Duration::from_secs(5),
+                false,
+                crate::proxy::SharedSourceContext {
+                    domain_id: 0,
+                    client: "127.0.0.1:4567".parse().unwrap(),
+                    reply_destination: None,
+                    packet_source: None,
+                },
+            )
+            .await
+            .unwrap()
+            .commit()
+            .await
+            .unwrap();
+        source
+            .quic_path()
+            .unwrap()
+            .1
+            .assert_application_prefix(source.as_ref(), &peer.await.unwrap(), |frame| {
+                assert_eq!(&frame[..2], &[5, 2]);
+                let m = decode_udp_message(frame.slice(2..)).unwrap();
+                (
+                    u32::from(m.session_id),
+                    m.packet_id,
+                    m.frag_id,
+                    m.frag_total,
+                    m.data,
+                )
+            })
+            .await;
+        drop(source);
+        runtime.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn udp_wire_peer(
     datagrams: bool,
     target: SocketAddr,
@@ -14,15 +79,7 @@ async fn udp_wire_peer(
     let (endpoint, address) = testutil::server_endpoint(&[b"tuic"], datagrams).unwrap();
     let server = endpoint.clone();
     let peer = tokio::spawn(async move {
-        let conn = server.accept().await.unwrap().await.unwrap();
-        let mut auth = conn.accept_uni().await.unwrap();
-        let mut bytes = [0; 50];
-        read_exact(&mut auth, &mut bytes).await.unwrap();
-        assert_eq!(&bytes[..2], &[5, 0]);
-        let mut token = [0; 32];
-        conn.export_keying_material(&mut token, &bytes[2..18], TEST_PASSWORD.as_bytes())
-            .unwrap();
-        assert_eq!(token, bytes[18..]);
+        let conn = accept_udp_wire_peer(&server).await;
         let first = if datagrams {
             conn.read_datagram().await.unwrap().to_vec()
         } else {

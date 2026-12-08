@@ -1,16 +1,16 @@
 //! UDP associations: one stack socket per prepared source, addressing any allowed destination.
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use async_trait::async_trait;
 use honk_netstack::{BindError, FlowId};
 
 use super::tunnel::{Gone, Slot, Tunnel, UdpQueue};
-use crate::proxy::{DatagramSlot, MultiTargetTransport, PacketRejection, PacketTransport};
+use crate::proxy::{MultiTargetTransport, PacketRejection, PacketTransport};
 use crate::runtime::flow_observation::{FlowObserver, Milestone};
 
 pub(crate) struct WgUdpTransport {
@@ -78,7 +78,10 @@ impl Tunnel {
 }
 
 impl WgUdpTransport {
-    async fn receive<T>(&self, mut drain: impl FnMut(&mut UdpQueue) -> Option<T>) -> io::Result<T> {
+    async fn drain_queue<T>(
+        &self,
+        mut drain: impl FnMut(&mut UdpQueue) -> Option<T>,
+    ) -> io::Result<T> {
         std::future::poll_fn(|cx| {
             self.tunnel.0.with(|inner| {
                 if let Some(error) = inner.forced(self.id) {
@@ -105,12 +108,10 @@ impl WgUdpTransport {
         .await
     }
 
-    /// The one send path behind `send_packet` and `send_to`, unboxed.
-    async fn send(
+    async fn send_confirmed(
         &self,
         target: SocketAddr,
         data: &[u8],
-        confirmed: bool,
         admitted: Option<&AtomicBool>,
     ) -> io::Result<()> {
         if !self.tunnel.0.allowed.contains(target.ip()) {
@@ -120,12 +121,9 @@ impl WgUdpTransport {
         let id = self.id;
         let seq = self.tunnel.0.with(|inner| inner.udp_send(id, dst, data))?;
         self.tunnel.0.wake_owner();
-        if confirmed {
-            // Queue acceptance is not wire admission: the first datagram waits for the socket.
-            self.tunnel.flushed(seq).await;
-            if let Some(error) = self.tunnel.0.with(|inner| inner.forced(id)) {
-                return Err(error);
-            }
+        self.tunnel.flushed(seq).await;
+        if let Some(error) = self.tunnel.0.with(|inner| inner.forced(id)) {
+            return Err(error);
         }
         if let Some(admitted) = admitted {
             admitted.store(true, Ordering::Release);
@@ -137,7 +135,33 @@ impl WgUdpTransport {
     }
 }
 
-#[async_trait]
+impl crate::proxy::AtomicDatagrams for WgUdpTransport {
+    fn poll_send_batch(
+        &self,
+        _: &mut std::task::Context<'_>,
+        target: SocketAddr,
+        _: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
+        if !self.tunnel.0.allowed.contains(target.ip()) {
+            return Poll::Ready(Err(io::Error::from(PacketRejection::Policy).into()));
+        }
+        let dst = SocketAddr::new(target.ip().to_canonical(), target.port());
+        let submitted = self.tunnel.0.with(|inner| {
+            crate::proxy::packet::submit_prefix(payloads, |data| {
+                Poll::Ready(inner.udp_send(self.id, dst, data).map(|_| ()))
+            })
+        });
+        if matches!(submitted, Poll::Ready(Ok(_))) {
+            self.tunnel.0.wake_owner();
+            if let Some(observer) = &self.request_observer {
+                observer.milestone_once(Milestone::TargetRequestSent);
+            }
+        }
+        submitted.map_err(Into::into)
+    }
+}
+
 impl PacketTransport for WgUdpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -148,34 +172,26 @@ impl PacketTransport for WgUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send(self.target, data, false, None).await
-    }
-
-    async fn send_packet_confirmed(&self, data: &[u8]) -> io::Result<()> {
-        self.send(self.target, data, true, None).await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        self.receive(|queue| queue.pop(buf)).await
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> io::Result<usize> {
-        if slots.is_empty() {
-            return Err(io::ErrorKind::InvalidInput.into());
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
-        self.receive(|queue| {
-            let mut filled = 0;
-            for slot in slots.iter_mut().take(crate::proxy::MAX_NATIVE_DATAGRAMS) {
-                let Some((len, peer)) = queue.pop(&mut slot.wire) else {
-                    break;
-                };
-                slot.packet = Ok(Some((0..len, peer)));
-                filled += 1;
-            }
-            (filled != 0).then_some(filled)
+        let target = send.destination.map_or(self.target, |(target, _)| target);
+        if !send.confirmed {
+            return SendUdpFuture::Atomic(self, target, None, send);
+        }
+        SendUdpFuture::stateful(self.send_confirmed(target, send.data, send.admitted))
+    }
+
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            slots.first()?;
+            self.drain_queue(|queue| {
+                let first = queue.pop(slots.first().ok()?)?;
+                Some(slots.tail(first, |out| Ok(queue.pop(out))))
+            })
+            .await
         })
-        .await
     }
 
     fn receive_backlog(&self) -> bool {
@@ -183,17 +199,9 @@ impl PacketTransport for WgUdpTransport {
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for WgUdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        _domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        self.send(target, data, confirmed, admitted).await
+    fn atomic_datagrams(&self) -> Option<&dyn crate::proxy::AtomicDatagrams> {
+        Some(self)
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {

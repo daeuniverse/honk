@@ -312,21 +312,34 @@ mod packet_cause_tests {
     #[derive(Debug)]
     struct FailedCarrier(SocketAddr);
 
-    #[async_trait::async_trait]
     impl PacketTransport for FailedCarrier {
         fn relay_addr(&self) -> SocketAddr {
             self.0
         }
 
-        async fn send_packet(&self, _data: &[u8]) -> io::Result<()> {
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                NodeFailure(io::Error::from_raw_os_error(libc::ECONNRESET).into()),
-            ))
+        fn start_send<'a>(
+            &'a self,
+            send: honk_outbound::proxy::PacketSend<'a>,
+        ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+            if send.current.is_some() {
+                return honk_outbound::proxy::SendUdpFuture::Rejected(
+                    honk_outbound::proxy::PacketRejection::Policy,
+                );
+            }
+            honk_outbound::proxy::SendUdpFuture::stateful(async move {
+                let _data = send.data;
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    NodeFailure(io::Error::from_raw_os_error(libc::ECONNRESET).into()),
+                ))
+            })
         }
 
-        async fn recv_packet(&self, _data: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-            std::future::pending().await
+        fn receive<'a>(
+            &'a self,
+            _slots: honk_outbound::proxy::PacketSlots<'a>,
+        ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+            honk_outbound::proxy::RecvUdpFuture::new(async move { std::future::pending().await })
         }
     }
 

@@ -1,10 +1,12 @@
 //! SOCKS5 (RFC 1928) with no-auth and user/pass (RFC 1929) authentication.
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use honk_config::node::Node;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -12,9 +14,9 @@ use tracing::debug;
 
 mod datagram;
 use super::{
-    AsyncReadWrite, DatagramSlot, MultiTargetTransport, NativeDatagrams, PacketOutbound,
-    PacketTransport, PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound,
-    TcpOutbound, TunnelDialOptions,
+    AsyncReadWrite, AtomicDatagrams, MultiTargetTransport, PacketOutbound, PacketTransport,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
+    TunnelDialOptions,
 };
 
 const SOCKS5_VERSION: u8 = 0x05;
@@ -409,7 +411,7 @@ impl Socks5Handler {
         Ok(Socks5UdpTransport {
             socket,
             control,
-            legacy_recv: Default::default(),
+            recv_buf: Default::default(),
             target_addr: target,
             target_domain: target_domain.map(Box::from),
         })
@@ -429,7 +431,7 @@ struct Socks5UdpTransport {
     socket: UdpSocket,
     control: TcpStream,
     // Only legacy concurrent receivers share storage. A source driver owns its wire slots.
-    legacy_recv: tokio::sync::Mutex<Option<DatagramSlot>>,
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Default destination of `send_packet`, and the only name a domain
     /// source may project to.
     target_addr: SocketAddr,
@@ -524,8 +526,10 @@ impl Socks5UdpTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for Socks5UdpTransport {
+    fn receive_backlog(&self) -> bool {
+        super::datagram::backlog(&self.socket)
+    }
     fn relay_addr(&self) -> SocketAddr {
         self.target_addr
     }
@@ -537,66 +541,33 @@ impl PacketTransport for Socks5UdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        (self as &dyn NativeDatagrams)
-            .send_one(
-                self.target_addr,
-                self.target_domain.as_deref(),
-                data,
-                None,
-                None,
-            )
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() && send.destination.is_none() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target_addr, self.target_domain.as_deref());
+        SendUdpFuture::Atomic(self, target, domain, send)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut guard = self.legacy_recv.lock().await;
-        let slot = guard.get_or_insert_with(|| DatagramSlot::new(1 << 16));
-        loop {
-            std::future::poll_fn(|cx| self.poll_recv(cx, std::slice::from_mut(slot))).await?;
-            let Some((payload, peer)) = slot.take_packet()? else {
-                continue;
-            };
-            if payload.len() > buf.len() {
-                return Err(Self::invalid_packet(
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        super::datagram::receive_packets(
+            &self.socket,
+            &self.recv_buf,
+            slots,
+            |cx| self.check_control(cx),
+            |wire| self.decode(wire),
+            || {
+                Err(Self::invalid_packet(
                     "SOCKS5 UDP: payload exceeds receive buffer",
-                ));
-            }
-            buf[..payload.len()].copy_from_slice(payload);
-            return Ok((payload.len(), peer));
-        }
+                ))
+            },
+        )
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for Socks5UdpTransport {
-    fn native_datagrams(&self) -> Option<&dyn NativeDatagrams> {
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
         Some(self)
-    }
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        (self as &dyn NativeDatagrams)
-            .send_one(target, domain, data, admitted, None)
-            .await
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> io::Result<()> {
-        (self as &dyn NativeDatagrams)
-            .send_one(target, domain, data, admitted, Some(current))
-            .await
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {

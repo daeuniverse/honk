@@ -4,7 +4,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::Interest;
 
 impl Socks5UdpTransport {
-    fn check_control(&self, cx: &mut Context<'_>) -> io::Result<()> {
+    pub(super) fn check_control(&self, cx: &mut Context<'_>) -> io::Result<()> {
         // Register even when the data socket is idle; check first so a busy relay cannot hide EOF.
         loop {
             match self.control.poll_read_ready(cx) {
@@ -67,14 +67,14 @@ impl Socks5UdpTransport {
         send(&h[..end + 2])
     }
 }
-impl NativeDatagrams for Socks5UdpTransport {
-    fn poll_send(
+impl AtomicDatagrams for Socks5UdpTransport {
+    fn poll_send_batch(
         &self,
         cx: &mut Context<'_>,
         target: SocketAddr,
         domain: Option<&str>,
         payloads: &[&[u8]],
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<Result<usize, crate::proxy::BatchSendError>> {
         assert!(!payloads.is_empty());
         loop {
             ready!(self.socket.poll_send_ready(cx))?;
@@ -84,27 +84,11 @@ impl NativeDatagrams for Socks5UdpTransport {
                 })
             }) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result.map_err(crate::proxy::send_size_refusal)),
-            }
-        }
-    }
-    fn receive_backlog(&self) -> bool {
-        wire::backlog(&self.socket)
-    }
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        slots: &mut [DatagramSlot],
-    ) -> Poll<io::Result<usize>> {
-        assert!(!slots.is_empty());
-        loop {
-            self.check_control(cx)?;
-            ready!(self.socket.poll_recv_ready(cx))?;
-            match self.socket.try_io(Interest::READABLE, || {
-                wire::receive(&self.socket, slots, |frame| self.decode(frame))
-            }) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => return Poll::Ready(result),
+                result => {
+                    return Poll::Ready(
+                        result.map_err(|e| crate::proxy::send_size_refusal(e).into()),
+                    );
+                }
             }
         }
     }

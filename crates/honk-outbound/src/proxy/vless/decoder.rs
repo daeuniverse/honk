@@ -60,7 +60,7 @@ async fn refill(
 
 #[derive(Default)]
 pub(crate) struct Decoder {
-    buffered: BytesMut,
+    pub(super) buffered: BytesMut,
 }
 
 impl Decoder {

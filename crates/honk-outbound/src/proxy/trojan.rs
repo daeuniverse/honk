@@ -1,21 +1,25 @@
 //! Trojan proxy handler.
 //! https://github.com/trojan-gfw/trojan
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
+#[cfg(test)]
 use futures_util::FutureExt;
 use honk_config::node::Node;
 use sha2::{Digest, Sha224};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use super::addr;
 use super::{
-    AsyncReadWrite, DatagramSlot, MultiTargetTransport, PacketOutbound, PacketTransport,
-    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
-    TunnelDialOptions, WarmRequirement, WarmableOutbound,
+    AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport,
+    ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
+    WarmRequirement, WarmableOutbound,
 };
 
 const CRLF: &[u8] = b"\r\n";
@@ -157,23 +161,25 @@ impl TrojanHandler {
         }
         let (control, preparation) = Self::prepare_transport(node, runtime, None, timeout).await?;
         let tls_handoff = super::chain::native_udp_writer_handoff(node);
-        let transport = Self::finish_udp_stream(node, target, domain, control, tls_handoff).await?;
+        let transport =
+            Self::finish_udp_stream(node, target, domain, control, None, tls_handoff).await?;
         Ok((transport, preparation))
     }
 
     /// The UDP associate over `carrier`, a stream tunneled through earlier hops.
-    async fn open_udp_over(
+    pub(super) async fn open_udp_over(
         node: &Node,
         carrier: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
         domain: Option<&str>,
         options: TunnelDialOptions,
+        exit: Option<super::chain::UdpExit>,
     ) -> anyhow::Result<Arc<TrojanUdpTransport>> {
         if !node.supports_tunneled_udp() {
             return Err(super::TunnelUnsupported("trojan udp").into());
         }
         let control = super::transport::wrap_tunnel(node, carrier, options).await?;
-        Self::finish_udp_stream(node, target, domain, control, None).await
+        Self::finish_udp_stream(node, target, domain, control, exit, None).await
     }
 
     fn commit_udp_stream<T: ?Sized + Send + Sync + 'static>(
@@ -191,6 +197,7 @@ impl TrojanHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
         mut control: Box<dyn AsyncReadWrite>,
+        exit: Option<super::chain::UdpExit>,
         native_tls_handoff: Option<bool>,
     ) -> anyhow::Result<Arc<TrojanUdpTransport>> {
         let password = node.trojan().unwrap().password.as_deref().unwrap_or("");
@@ -203,7 +210,6 @@ impl TrojanHandler {
         header.extend_from_slice(CRLF);
         super::transport::write_request(&mut control, &header).await?;
 
-        let exit = super::chain::UDP_EXIT_HOP.try_with(|exit| *exit).ok();
         Ok(Arc::new(TrojanUdpTransport::new(
             control,
             addr_header,
@@ -303,7 +309,10 @@ impl SharedSourceOutbound for TrojanHandler {
         target_domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        Ok(Self::open_udp_over(&runtime.node, carrier, target, target_domain, options).await?)
+        Ok(
+            Self::open_udp_over(&runtime.node, carrier, target, target_domain, options, None)
+                .await?,
+        )
     }
 }
 
@@ -361,7 +370,10 @@ impl PacketOutbound for TrojanHandler {
         target_domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::open_udp_over(&runtime.node, carrier, target, target_domain, options).await?)
+        Ok(
+            Self::open_udp_over(&runtime.node, carrier, target, target_domain, options, None)
+                .await?,
+        )
     }
 }
 
@@ -607,12 +619,14 @@ struct TrojanUdpWriter {
 /// Framed UDP-associate transport over the Trojan control stream: packets
 /// are framed directly onto the associate stream
 /// (`addr | u16 len | CRLF | payload`), each frame naming its own peer.
-struct TrojanUdpTransport {
+pub(super) struct TrojanUdpTransport {
     writer: tokio::sync::Mutex<TrojanUdpWriter>,
     /// Poisoned by a write cancelled halfway, so no sibling destination can
     /// append a frame to a torn one.
     poison: super::FramePoison,
-    reader: tokio::sync::Mutex<BufReader<ReadHalf<Box<dyn AsyncReadWrite>>>>,
+    reader: tokio::sync::Mutex<
+        crate::proxy::packet::frames::SocksFrames<ReadHalf<Box<dyn AsyncReadWrite>>>,
+    >,
     buffered_backlog: AtomicBool,
     /// Encoded `relay_addr`/`domain`: the destination of `send_packet`.
     addr_header: Vec<u8>,
@@ -645,7 +659,10 @@ impl TrojanUdpTransport {
                 stream: wr,
                 scratch: Vec::new(),
             }),
-            reader: tokio::sync::Mutex::new(BufReader::with_capacity(32 * 1024, rd)),
+            reader: tokio::sync::Mutex::new(crate::proxy::packet::frames::SocksFrames::new(
+                rd,
+                32 << 10,
+            )),
             buffered_backlog: AtomicBool::new(false),
             poison: super::FramePoison::default(),
             addr_header,
@@ -702,22 +719,12 @@ impl TrojanUdpTransport {
         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
         frame.extend_from_slice(CRLF);
         frame.extend_from_slice(data);
-        if let Some(current) = current {
-            let tls_handoff = self.tls_handoff.ok_or(super::PacketRejection::Policy)?;
-            return self
-                .poison
-                .write_checked(stream, frame, admitted, tls_handoff, current)
-                .await;
-        }
-        let write = self.poison.begin(admitted)?;
-        stream.write_all(frame).await?;
-        stream.flush().await?;
-        write.complete();
-        Ok(())
+        self.poison
+            .write_frame(stream, frame, admitted, self.tls_handoff, current)
+            .await
     }
 }
 
-#[async_trait]
 impl PacketTransport for TrojanUdpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay_addr
@@ -727,84 +734,44 @@ impl PacketTransport for TrojanUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_frame(self.relay_addr, self.domain.as_deref(), data, None, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if let Some(reason) = send.refusal(self.tls_handoff.is_some()) {
+            return SendUdpFuture::Rejected(reason);
+        }
+        let (target, domain) = send.target(self.relay_addr, self.domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_frame(
+            target,
+            domain,
+            send.data,
+            send.admitted,
+            send.current,
+        ))
     }
 
-    async fn send_packet_checked(
-        &self,
-        data: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        self.send_frame(
-            self.relay_addr,
-            self.domain.as_deref(),
-            data,
-            None,
-            Some(current),
-        )
-        .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut rd = self.reader.lock().await;
-        let result = self.read_frame(&mut rd, buf).await;
-        self.buffered_backlog
-            .store(!rd.buffer().is_empty(), Ordering::Release);
-        result
-    }
-
-    async fn recv_packets(&self, slots: &mut [DatagramSlot]) -> std::io::Result<usize> {
-        let (first, rest) = slots
-            .split_first_mut()
-            .ok_or(std::io::ErrorKind::InvalidInput)?;
-        let mut rd = self.reader.lock().await;
-        let result = self
-            .read_frame(&mut rd, &mut first.wire)
-            .await
-            .map(|(len, peer)| {
-                first.packet = Ok(Some((0..len, peer)));
-                let mut filled = 1;
-                for slot in rest {
-                    loop {
-                        let buffered = rd.buffer();
-                        let mut tail = buffered;
-                        // A borrowed slice cannot block. Only advance the real reader after a whole valid frame.
-                        let Some(Ok(peer)) = addr::read_reply_source(
-                            &mut tail,
-                            self.domain.as_deref(),
-                            self.relay_addr,
-                        )
-                        .now_or_never() else {
-                            return filled;
-                        };
-                        let Some((head, body)) = tail.split_at_checked(4) else {
-                            return filled;
-                        };
-                        let len = usize::from(u16::from_be_bytes([head[0], head[1]]));
-                        if &head[2..] != CRLF
-                            || len > body.len()
-                            || (peer.is_some() && len > slot.wire.len())
-                        {
-                            return filled;
-                        }
-                        let used = buffered.len() - body.len() + len;
-                        if let Some(peer) = peer {
-                            slot.wire[..len].copy_from_slice(&body[..len]);
-                            slot.packet = Ok(Some((0..len, peer)));
-                            rd.consume(used);
-                            filled += 1;
-                            break;
-                        }
-                        rd.consume(used);
-                    }
-                }
-                filled
-            });
-        self.buffered_backlog
-            .store(!rd.buffer().is_empty(), Ordering::Release);
-        result
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let mut rd = self.reader.lock().await;
+            let result = std::future::poll_fn(|cx| {
+                rd.poll_recv_batch::<true>(
+                    cx,
+                    &mut slots,
+                    self.relay_addr,
+                    self.domain.as_deref(),
+                    |error| match self.exit {
+                        Some(exit) => super::error::HopIoFailure::io(
+                            exit.index,
+                            std::io::Error::new(error.kind(), super::NodeFailure(error.into())),
+                            false,
+                        ),
+                        None => error,
+                    },
+                )
+            })
+            .await;
+            self.buffered_backlog.store(rd.backlog(), Ordering::Release);
+            result
+        })
     }
 
     fn receive_backlog(&self) -> bool {
@@ -812,92 +779,7 @@ impl PacketTransport for TrojanUdpTransport {
     }
 }
 
-impl TrojanUdpTransport {
-    async fn read_frame(
-        &self,
-        rd: &mut BufReader<ReadHalf<Box<dyn AsyncReadWrite>>>,
-        buf: &mut [u8],
-    ) -> std::io::Result<(usize, SocketAddr)> {
-        let framing_error = |error: std::io::Error| match self.exit {
-            Some(exit) => {
-                let error = std::io::Error::new(error.kind(), super::NodeFailure(error.into()));
-                super::error::HopIoFailure::io(exit.index, error, false)
-            }
-            None => error,
-        };
-        loop {
-            // Only the dialed name projects back and no other is resolved; an
-            // unknown ATYP has no derivable length, so it stays terminal.
-            let peer = addr::read_reply_source(&mut *rd, self.domain.as_deref(), self.relay_addr)
-                .await
-                .map_err(|error| {
-                    if error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<addr::UnknownReplyAddressType>())
-                    {
-                        framing_error(error)
-                    } else {
-                        error
-                    }
-                })?;
-            let mut head = [0u8; 4];
-            rd.read_exact(&mut head).await?;
-            if &head[2..] != CRLF {
-                return Err(framing_error(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid trojan udp frame delimiter",
-                )));
-            }
-            let len = u16::from_be_bytes([head[0], head[1]]) as usize;
-            if let Some(peer) = peer {
-                if len > buf.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "trojan udp frame exceeds buffer",
-                    ));
-                }
-                rd.read_exact(&mut buf[..len]).await?;
-                return Ok((len, peer));
-            }
-            // The dropped frame must be consumed so the next one decodes.
-            let mut left = len;
-            let mut discard = [0u8; 512];
-            while left > 0 {
-                let chunk = left.min(discard.len());
-                rd.read_exact(&mut discard[..chunk]).await?;
-                left -= chunk;
-            }
-        }
-    }
-}
-
-#[async_trait]
 impl MultiTargetTransport for TrojanUdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.domain.as_deref(), domain);
-        self.send_frame(target, domain, data, admitted, None).await
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.domain.as_deref(), domain);
-        self.send_frame(target, domain, data, admitted, Some(current))
-            .await
-    }
-
     fn frame_stream_torn(&self) -> bool {
         self.poison.is_set()
     }

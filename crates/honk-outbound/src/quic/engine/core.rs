@@ -50,6 +50,8 @@ pub(crate) struct Waiters {
     pub(super) accept_uni: WaitSignal,
     pub(super) dgram_read: WaitSignal,
     pub(super) dgram_write: WaitSignal,
+    // Core serializes views of one association, not all sessions sharing this connection.
+    pub(super) datagram_sessions: HashMap<u32, Waker>,
     pub(super) handshake: WaitSignal,
     pub(super) close: WaitSignal,
 }
@@ -406,10 +408,23 @@ impl QuicConnCore {
         }
     }
 
-    pub(crate) fn send_datagram(
+    pub(super) fn poll_send_batch(
         &mut self,
-        frame: &mut Bytes,
-    ) -> Poll<Result<(), SendDatagramError>> {
+        frames: &mut [Bytes],
+    ) -> Poll<Result<usize, SendDatagramError>> {
+        assert!(!frames.is_empty());
+        let n = frames.len().min(crate::proxy::MAX_NATIVE_DATAGRAMS);
+        for (i, frame) in frames[..n].iter_mut().enumerate() {
+            match self.send_datagram(frame) {
+                Poll::Ready(Ok(())) => {}
+                result if i == 0 => return result.map_ok(|()| 1),
+                _ => return Poll::Ready(Ok(i)),
+            }
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    pub(super) fn datagram_limit(&self) -> Poll<Result<usize, SendDatagramError>> {
         if let Some(e) = &self.terminal {
             return Poll::Ready(Err(e.clone().into()));
         }
@@ -423,24 +438,32 @@ impl QuicConnCore {
                 Poll::Pending
             };
         };
+        Poll::Ready(Ok(max))
+    }
+
+    pub(crate) fn send_datagram(
+        &mut self,
+        frame: &mut Bytes,
+    ) -> Poll<Result<(), SendDatagramError>> {
+        let max = std::task::ready!(self.datagram_limit())?;
         if frame.len() > max {
             return Poll::Ready(Err(SendDatagramError::TooLarge));
         }
         if self.conn.is_dgram_send_queue_full() {
             return Poll::Pending;
         }
-        // Under exclusive ownership, the negotiated size and queue credit cannot change here.
-        Poll::Ready(
-            self.conn
-                .dgram_send_buf(std::mem::take(frame))
-                .map_err(|e| match e {
-                    quiche::Error::BufferTooShort => SendDatagramError::TooLarge,
-                    quiche::Error::InvalidState => SendDatagramError::UnsupportedByPeer,
-                    _ => unreachable!(
-                        "DATAGRAM preflight admitted a full queue or missing active path: {e}"
-                    ),
-                }),
-        )
+        Poll::Ready(self.queue_datagram(std::mem::take(frame)))
+    }
+
+    pub(super) fn queue_datagram(&mut self, frame: Bytes) -> Result<(), SendDatagramError> {
+        // Size and queue credit were checked under the same core lock.
+        self.conn.dgram_send_buf(frame).map_err(|e| match e {
+            quiche::Error::BufferTooShort => SendDatagramError::TooLarge,
+            quiche::Error::InvalidState => SendDatagramError::UnsupportedByPeer,
+            _ => {
+                unreachable!("DATAGRAM preflight admitted a full queue or missing active path: {e}")
+            }
+        })
     }
 
     pub(crate) fn recv_datagram(&mut self) -> Poll<Result<Bytes, ConnectionError>> {
@@ -567,6 +590,12 @@ impl QuicConnCore {
             }
         }
         let w = &mut self.waiters;
+        let datagram_writable = done || established && !self.conn.is_dgram_send_queue_full();
+        if datagram_writable {
+            events
+                .wakes
+                .extend(w.datagram_sessions.drain().map(|(_, waker)| waker));
+        }
         events.wakes.extend(
             w.read
                 .extract_if(|id, _| done || self.conn.stream_readable(*id))
@@ -616,10 +645,7 @@ impl QuicConnCore {
                 done || self.conn.dgram_recv_front_len().is_some(),
                 &mut w.dgram_read,
             ),
-            (
-                done || established && !self.conn.is_dgram_send_queue_full(),
-                &mut w.dgram_write,
-            ),
+            (datagram_writable, &mut w.dgram_write),
         ] {
             if ready && let Some(signal) = list.take() {
                 events.signals.push(signal);

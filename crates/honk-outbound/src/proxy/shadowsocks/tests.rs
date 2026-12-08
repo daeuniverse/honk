@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) mod native;
 pub(super) mod peer;
 
@@ -82,7 +83,7 @@ fn legacy_transport(socket: tokio::net::UdpSocket, target: SocketAddr) -> SsUdpT
         server_addr: socket.peer_addr().unwrap(),
         socket,
         crypto: SsUdpCrypto::Legacy(LegacyUdpCrypto::new("aes-128-gcm", "test-password").unwrap()),
-        recv_buf: parking_lot::Mutex::new(None),
+        recv_buf: Default::default(),
         socks: addr::encode_address(target, None).unwrap(),
         target,
         target_domain: None,

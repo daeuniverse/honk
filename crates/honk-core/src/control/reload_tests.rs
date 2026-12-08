@@ -2311,7 +2311,6 @@ async fn assert_reload_keeps_ready_endpoint(
     change_routing: bool,
 ) {
     use honk_outbound::proxy::PacketTransport;
-    use std::io;
     use std::sync::Mutex;
     use tokio::sync::Notify;
 
@@ -2324,21 +2323,33 @@ async fn assert_reload_keeps_ready_endpoint(
         progress: Notify,
     }
 
-    #[async_trait::async_trait]
     impl PacketTransport for ReloadTestTransport {
         fn relay_addr(&self) -> std::net::SocketAddr {
             self.relay
         }
 
-        async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-            self.sent.lock().unwrap().push(data.to_vec());
-            self.progress.notify_waiters();
-            Ok(())
+        fn start_send<'a>(
+            &'a self,
+            send: honk_outbound::proxy::PacketSend<'a>,
+        ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+            if send.current.is_some() {
+                return honk_outbound::proxy::SendUdpFuture::Rejected(
+                    honk_outbound::proxy::PacketRejection::Policy,
+                );
+            }
+            honk_outbound::proxy::SendUdpFuture::stateful(async move {
+                let data = send.data;
+                self.sent.lock().unwrap().push(data.to_vec());
+                self.progress.notify_waiters();
+                Ok(())
+            })
         }
 
-        async fn recv_packet(&self, _buf: &mut [u8]) -> io::Result<(usize, std::net::SocketAddr)> {
-            // Leave receive pending for the life of the driver.
-            std::future::pending().await
+        fn receive<'a>(
+            &'a self,
+            _slots: honk_outbound::proxy::PacketSlots<'a>,
+        ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+            honk_outbound::proxy::RecvUdpFuture::new(async move { std::future::pending().await })
         }
     }
 

@@ -130,14 +130,13 @@ impl Fixture {
         lease
     }
 
-    async fn install(
+    fn endpoint(
         &self,
-        mut lease: UdpInitLease,
+        lease: &UdpInitLease,
         attachment: SourceAttachment,
-        client: SocketAddr,
         target: SocketAddr,
         original: SocketAddr,
-    ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
+    ) -> Arc<UdpEndpoint> {
         let reporter = source_reporter(&self.score, self.peer.node.id, self.family, original);
         let reply = Arc::new(
             self.pool
@@ -160,7 +159,18 @@ impl Fixture {
             lease.native_terminal(),
             honk_outbound::runtime::flow_observation::current(),
         );
-        let endpoint = Arc::new(endpoint);
+        Arc::new(endpoint)
+    }
+
+    async fn install(
+        &self,
+        mut lease: UdpInitLease,
+        attachment: SourceAttachment,
+        client: SocketAddr,
+        target: SocketAddr,
+        original: SocketAddr,
+    ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
+        let endpoint = self.endpoint(&lease, attachment, target, original);
         assert_eq!(
             (lease.client_addr(), lease.original_dst()),
             (client, original)
@@ -249,6 +259,30 @@ async fn quic_source_send_outcomes_preserve_siblings() {
         owner.set_send_timeout_for_test(SHORT_WAIT);
         let timeouts = honk_outbound::quic::quic_stats_snapshot().send_timeouts;
         let gate = owner.hold_send_gate_for_test().await;
+        let credits = f.pool.global_payload_bytes.available_permits();
+        for payload in [b"batch head".as_slice(), b"batch tail"] {
+            assert!(matches!(
+                f.pool
+                    .fast_path_enqueue(ScopeId::HOST, f.client(), f.target(0), payload, &f.stats),
+                Some(EndpointReservation::Enqueued)
+            ));
+        }
+        let returned = tokio::time::timeout(
+            TEST_TIMEOUT,
+            f.pool.global_payload_bytes.acquire_many(credits as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(returned);
+        assert_eq!(
+            sibling.upload.load(Ordering::Acquire),
+            b"sibling".len() as u64
+        );
+        assert_eq!(
+            honk_outbound::quic::quic_stats_snapshot().send_timeouts,
+            timeouts
+        );
         let lease = f.reserve(
             honk_datapath::ScopeId::HOST,
             f.client(),
@@ -604,4 +638,5 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
 }
 
 mod association;
+mod dequeue;
 mod scopes;

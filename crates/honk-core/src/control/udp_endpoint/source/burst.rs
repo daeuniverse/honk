@@ -1,27 +1,28 @@
 use super::*;
 use crate::control::udp_endpoint::driver::{
-    PacketSendFailure, QUEUED_PACKET_MAX_AGE, accepted_send, classify_send_error,
-    send_before_deadline, settle_send, unadmitted_timeout,
+    QUEUED_PACKET_MAX_AGE, accepted_send, finish_attempt, send_before_deadline, settle_send,
 };
-use honk_outbound::proxy::{MAX_NATIVE_DATAGRAMS as CAP, PacketRejection};
+use honk_outbound::proxy::{BatchSendError, MAX_NATIVE_DATAGRAMS as CAP, QuicSendAttempt};
 use std::collections::VecDeque;
 use std::task::{Context, Poll};
 
 const TURN_BYTES: usize = 256 << 10;
 enum Submitted {
     Expired,
+    Fragmented,
     Sent(usize, Option<Instant>),
 }
 pub(in crate::control::udp_endpoint) struct SourceBurst<'a> {
     view: &'a SourceEndpoint,
-    io: &'a dyn NativeDatagrams,
+    io: &'a dyn AtomicDatagrams,
+    quic: bool,
     packets: VecDeque<QueuedDatagram>,
     _credit: Option<honk_netstack::MemoryReservation>,
 }
 impl<'a> SourceBurst<'a> {
     pub(in crate::control::udp_endpoint) fn new(
         endpoint: &'a UdpEndpoint,
-        io: &'a dyn NativeDatagrams,
+        io: &'a dyn AtomicDatagrams,
     ) -> Option<Self> {
         let EndpointTransport::Source(view) = &endpoint.transport else {
             return None;
@@ -34,6 +35,7 @@ impl<'a> SourceBurst<'a> {
         Some(Self {
             view,
             io,
+            quic: view.packet_transport().quic_path().is_some(),
             packets: VecDeque::with_capacity(CAP),
             _credit: credit,
         })
@@ -43,20 +45,16 @@ impl<'a> SourceBurst<'a> {
         endpoint: &UdpEndpoint,
         cx: &mut Context<'_>,
         limit: usize,
+        attempt: &mut Option<QuicSendAttempt<'a>>,
     ) -> Poll<io::Result<Submitted>> {
         // Fence view retirement through submission, not reply admission on the shared source.
         let _view = endpoint.send_gate.lock();
-        let state = self.view.owner.state.lock();
-        if endpoint.dead.load(Ordering::Acquire)
-            || self.view.retired.load(Ordering::Acquire)
-            || state.retirement.is_some()
-        {
+        if endpoint.dead.load(Ordering::Acquire) || !self.view.reply_admitted(self.view.owner.id) {
             return Poll::Ready(Err(retired_send(
                 self.view.packet_source(),
                 "UDP source or view retired before batch send",
             )));
         }
-        drop(state);
         let now = queue_now();
         let mut data = [&[][..]; CAP];
         let mut bytes = 0;
@@ -67,7 +65,9 @@ impl<'a> SourceBurst<'a> {
             }
             if bytes + item.data.len() > TURN_BYTES {
                 if len == 0 {
-                    return Poll::Ready(Err(PacketRejection::InvalidSize.into()));
+                    return Poll::Ready(Err(
+                        honk_outbound::proxy::PacketRejection::InvalidSize.into()
+                    ));
                 }
                 break;
             }
@@ -78,19 +78,20 @@ impl<'a> SourceBurst<'a> {
         if len == 0 {
             return Poll::Ready(Ok(Submitted::Expired));
         }
-        let started = (bytes != 0
-            && endpoint
-                .score_reporter
-                .as_ref()
-                .is_some_and(crate::observe::meter::CoreFlowMeter::has_score)
-            && endpoint.upload.load(Ordering::Relaxed) == 0)
-            .then(Instant::now);
-        let n = std::task::ready!(self.io.poll_send(
+        let started = endpoint.record_send_start(bytes).then(Instant::now);
+        if self.quic {
+            attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.packet_transport()));
+        }
+        let n = match std::task::ready!(self.io.poll_send_batch(
             cx,
             self.view.target,
             self.view.target_domain.as_deref(),
             &data[..len]
-        ))?;
+        )) {
+            Ok(n) => n,
+            Err(BatchSendError::Fragmented) => return Poll::Ready(Ok(Submitted::Fragmented)),
+            Err(BatchSendError::Io(e)) => return Poll::Ready(Err(e)),
+        };
         assert!(
             (1..=len).contains(&n),
             "native send returned an invalid prefix"
@@ -98,18 +99,35 @@ impl<'a> SourceBurst<'a> {
         self.view.owner.note_sent();
         Poll::Ready(Ok(Submitted::Sent(n, started)))
     }
-    async fn attempt(&self, endpoint: &UdpEndpoint) -> io::Result<Submitted> {
-        {
-            let _gate = self.view.owner.send_gate.lock().await;
-            if let Poll::Ready(result) =
-                std::future::poll_fn(|cx| Poll::Ready(self.submit(endpoint, cx, CAP))).await
-            {
-                return result;
+    async fn attempt(
+        &self,
+        endpoint: &UdpEndpoint,
+        admitted: &AtomicBool,
+        attempt: &mut Option<QuicSendAttempt<'a>>,
+    ) -> io::Result<Submitted> {
+        let mut gate = self.view.lock_sender().await;
+        let first =
+            std::future::poll_fn(|cx| Poll::Ready(self.submit(endpoint, cx, CAP, attempt))).await;
+        let submitted = match first {
+            Poll::Ready(result) => result?,
+            Poll::Pending => {
+                if !self.quic {
+                    // Native sockets share a write waker; re-enter in FIFO order for a single head.
+                    drop(gate);
+                    gate = self.view.lock_sender().await;
+                }
+                std::future::poll_fn(|cx| self.submit(endpoint, cx, 1, attempt)).await?
             }
+        };
+        if let Submitted::Fragmented = submitted {
+            let data = &self.packets[0].data;
+            let start = self
+                .view
+                .send(endpoint, gate, data, false, Some(admitted), attempt)
+                .await?;
+            return Ok(Submitted::Sent(1, start));
         }
-        // Only a single head may keep the socket's write waker while blocked. Re-enter in FIFO order.
-        let _head = self.view.owner.send_gate.lock().await;
-        std::future::poll_fn(|cx| self.submit(endpoint, cx, 1)).await
+        Ok(submitted)
     }
     pub(in crate::control::udp_endpoint) async fn send(
         &mut self,
@@ -132,43 +150,53 @@ impl<'a> SourceBurst<'a> {
         }
         let mut first_attempt = true;
         while !self.packets.is_empty() {
+            let mut attempt = None;
+            let admitted = AtomicBool::new(false);
             let result = if !first_attempt && tokio::time::Instant::now() >= deadline {
                 Err(io::ErrorKind::TimedOut.into())
             } else {
-                send_before_deadline(self.attempt(endpoint), timer.as_mut(), deadline).await
+                send_before_deadline(
+                    self.attempt(endpoint, &admitted, &mut attempt),
+                    timer.as_mut(),
+                    deadline,
+                )
+                .await
             };
             first_attempt = false;
             let now = monotonic_nanos();
-            let failure = match result {
-                Ok(Ok(Submitted::Sent(n, mut started))) => {
+            if matches!(result, Ok(Ok(Submitted::Expired))) {
+                endpoint
+                    .native
+                    .dropped("queue_expired", Some("queue_expired"));
+                self.packets.pop_front();
+                continue;
+            }
+            if let Ok(Ok(Submitted::Sent(n, _))) = &result {
+                for packet in self.packets.iter().take(*n) {
+                    accepted_send(endpoint, packet.data.len());
+                }
+            }
+            let failure = match finish_attempt(endpoint, attempt, Some(&admitted), result) {
+                Ok(Submitted::Sent(n, mut started)) => {
                     for _ in 0..n {
                         let packet = self.packets.pop_front().unwrap();
                         let len = packet.data.len();
-                        accepted_send(endpoint, len);
                         let start = if len == 0 { None } else { started.take() };
                         settle_send(endpoint, stats, tracker, len, false, None, Ok(start), now)
                             .expect("successful native submission");
                     }
                     continue;
                 }
-                Ok(Ok(Submitted::Expired)) => {
-                    endpoint
-                        .native
-                        .dropped("queue_expired", Some("queue_expired"));
-                    self.packets.pop_front();
-                    continue;
+                Ok(Submitted::Expired | Submitted::Fragmented) => {
+                    unreachable!("not a submitted prefix")
                 }
-                Ok(Err(error)) if is_auxiliary_retirement(&error) => return Err(error),
-                Ok(Err(error)) => classify_send_error(endpoint, error),
-                Err(error) => unadmitted_timeout(endpoint, error),
+                Err(driver::PacketSendFailure::Transport(e)) if is_auxiliary_retirement(&e) => {
+                    return Err(e);
+                }
+                Err(failure) => failure,
             };
-            if let PacketSendFailure::Transport(error) = &failure
-                && !endpoint.retired()
-            {
-                endpoint.fail_source(error);
-            }
             let packet = self.packets.pop_front().unwrap();
-            let result = settle_send(
+            if let Err(failure) = settle_send(
                 endpoint,
                 stats,
                 tracker,
@@ -177,17 +205,8 @@ impl<'a> SourceBurst<'a> {
                 None,
                 Err(failure),
                 now,
-            );
-            match result {
-                Err(PacketSendFailure::Rejected(e))
-                    if e.get_ref()
-                        .and_then(|e| e.downcast_ref::<PacketRejection>())
-                        == Some(&PacketRejection::InvalidSize) => {}
-                Err(PacketSendFailure::Congestion(_)) => {}
-                Err(PacketSendFailure::Rejected(e) | PacketSendFailure::Transport(e)) => {
-                    return Err(e);
-                }
-                Ok(()) => unreachable!("settlement lost native send failure"),
+            ) {
+                failure.follower(!self.quic)?;
             }
         }
         Ok(())
@@ -198,33 +217,22 @@ impl<'a> SourceBurst<'a> {
 mod tests {
     use super::*;
     use crate::control::udp_endpoint::source_shared_tests::with_queued_source_packet;
-    use honk_outbound::proxy::DatagramSlot;
 
     struct ReplyProbe<'a>(&'a SourceOwner);
-    impl NativeDatagrams for ReplyProbe<'_> {
-        fn poll_send(
+    impl AtomicDatagrams for ReplyProbe<'_> {
+        fn poll_send_batch(
             &self,
             _: &mut Context<'_>,
             _: SocketAddr,
             _: Option<&str>,
             payloads: &[&[u8]],
-        ) -> Poll<io::Result<usize>> {
+        ) -> Poll<Result<usize, BatchSendError>> {
             assert!(
                 self.0.state.try_lock().is_some(),
                 "batch send blocked reply admission"
             );
             assert_eq!(payloads, [b"queued".as_slice()]);
             Poll::Ready(Ok(1))
-        }
-        fn receive_backlog(&self) -> bool {
-            unreachable!()
-        }
-        fn poll_recv(
-            &self,
-            _: &mut Context<'_>,
-            _: &mut [DatagramSlot],
-        ) -> Poll<io::Result<usize>> {
-            unreachable!()
         }
     }
 
@@ -239,7 +247,7 @@ mod tests {
             batch.packets.push_back(packet);
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(matches!(
-                batch.submit(endpoint, &mut cx, CAP),
+                batch.submit(endpoint, &mut cx, CAP, &mut None),
                 Poll::Ready(Ok(Submitted::Sent(1, _)))
             ));
         })

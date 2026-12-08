@@ -135,17 +135,6 @@ pub(super) async fn wrap_node_ws(
     }
 }
 
-pub(in crate::proxy) fn routed_vmess<F: Future>(
-    routed: bool,
-    dial: F,
-) -> impl Future<Output = F::Output> {
-    use futures_util::future::Either;
-    if routed {
-        Either::Left(crate::proxy::vmess::ROUTED_CARRIER.scope((), dial))
-    } else {
-        Either::Right(dial)
-    }
-}
 type FlatVmessWire = ws_close_wire::WsCloseWire<Box<dyn AsyncReadWrite>>;
 
 #[derive(Debug, Default, Copy, Clone)]

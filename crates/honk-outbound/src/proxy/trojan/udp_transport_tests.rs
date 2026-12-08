@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::DatagramSlot;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -91,9 +92,12 @@ async fn warm_frame_io() {
     let target = "192.0.2.7:53".parse().unwrap();
     let sibling = "[2001:db8::2]:5353".parse().unwrap();
     let t = transport_over(stream, target, Some("Exact.test"));
-    for warm in [false, true] {
-        let (sent, tx) =
-            measure(t.send_to(sibling, Some("Exact.test"), b"hello", false, None)).await;
+    for round in 0..17 {
+        let (sent, tx) = measure(async {
+            t.send_to(sibling, Some("Exact.test"), b"hello", false, None)
+                .await
+        })
+        .await;
         sent.unwrap();
         let expected = frame(wire_domain("Exact.test", 5353), b"hello");
         let mut wire = vec![0; expected.len()];
@@ -103,10 +107,10 @@ async fn warm_frame_io() {
             .await
             .unwrap();
         let mut out = [0; 2];
-        let (got, rx) = measure(t.recv_packet(&mut out)).await;
+        let (got, rx) = measure(async { t.recv_packet(&mut out).await }).await;
         assert_eq!(got.unwrap(), (2, target));
         assert_eq!(out, *b"ok");
-        if warm {
+        if round != 0 {
             assert_eq!(
                 (tx, rx),
                 ((0, 0), (0, 0)),
@@ -201,6 +205,32 @@ async fn buffered_receive_does_not_wait_for_an_incomplete_tail() {
         Some((b"b".as_slice(), peer))
     );
     assert!(!t.receive_backlog());
+}
+
+#[tokio::test]
+async fn cancelled_partial_batch_resumes_at_the_original_frame() {
+    let target = "192.0.2.7:53".parse().unwrap();
+    let (carrier, mut peer) = tokio::io::duplex(128);
+    let transport = transport_over(carrier, target, None);
+    let bytes = frame(wire_addr(target), b"first");
+    let mut slots = [DatagramSlot::new(8), DatagramSlot::new(8)];
+    for byte in &bytes[..bytes.len() - 1] {
+        peer.write_all(std::slice::from_ref(byte)).await.unwrap();
+        assert!(transport.recv_packets(&mut slots).now_or_never().is_none());
+    }
+    peer.write_all(&bytes[bytes.len() - 1..]).await.unwrap();
+    peer.write_all(&frame(wire_addr(target), b"second"))
+        .await
+        .unwrap();
+    assert_eq!(transport.recv_packets(&mut slots).await.unwrap(), 2);
+    assert_eq!(
+        slots[0].take_packet().unwrap(),
+        Some((b"first".as_slice(), target))
+    );
+    assert_eq!(
+        slots[1].take_packet().unwrap(),
+        Some((b"second".as_slice(), target))
+    );
 }
 
 #[tokio::test]
@@ -554,7 +584,7 @@ async fn concurrent_sender_is_refused_while_a_frame_is_mid_write() {
         "writer must be pending on the full stream"
     );
     let busy_admitted = AtomicBool::new(false);
-    let mut second = transport.send_to(b, None, b"b", false, Some(&busy_admitted));
+    let mut second = std::pin::pin!(transport.send_to(b, None, b"b", false, Some(&busy_admitted)));
     let std::task::Poll::Ready(result) = futures_util::poll!(second.as_mut()) else {
         panic!("busy Trojan writer did not refuse immediately");
     };
@@ -667,7 +697,7 @@ async fn plain_tcp_association_serves_every_destination() {
 
 #[tokio::test]
 async fn tunneled_associate_carries_every_destination_on_the_carrier() {
-    use crate::proxy::chain::{UDP_EXIT_HOP, UdpExit};
+    use crate::proxy::chain::UdpExit;
 
     let first: SocketAddr = "192.0.2.1:53".parse().unwrap();
     let second: SocketAddr = "192.0.2.2:443".parse().unwrap();
@@ -688,21 +718,18 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
     node.id = node.derive_id();
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let (carrier, mut server) = tokio::io::duplex(4096);
-    let handler = TrojanHandler::new();
-    let dial = handler.prepare_shared_source_over(
-        runtime,
-        Box::new(carrier),
-        first,
-        None,
-        TunnelDialOptions::new(std::time::Duration::from_secs(3)),
-    );
-    let transport = UDP_EXIT_HOP
-        .scope(
+    let handler = crate::proxy::RegisteredProtocol::Trojan;
+    let transport = handler
+        .prepare_chain_source(
+            runtime,
+            Box::new(carrier),
+            first,
+            None,
+            TunnelDialOptions::new(std::time::Duration::from_secs(3)),
             UdpExit {
                 index: 1,
                 tls_handoff: false,
             },
-            dial,
         )
         .await
         .unwrap();

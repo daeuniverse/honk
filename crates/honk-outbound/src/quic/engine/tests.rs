@@ -24,6 +24,83 @@ mod peer;
 mod retirement;
 mod tls;
 
+impl crate::quic::QuicConnection {
+    pub(crate) async fn assert_application_prefix(
+        &self,
+        source: &dyn crate::proxy::MultiTargetTransport,
+        peer: &Self,
+        decode: fn(Bytes) -> (u32, u16, u8, u8, Bytes),
+    ) {
+        let path = source.quic_path().unwrap();
+        let one_credit = || {
+            path.datagram_credit(Some(1));
+        };
+        let release = || assert_eq!(path.datagram_credit(None).free_before, 0);
+        let target = source.relay_addr();
+        let batch = source
+            .atomic_datagrams()
+            .expect("prepared datagram association must batch application payloads");
+        let wakes = Arc::new(Count(0.into()));
+        let waker = Waker::from(wakes.clone());
+        let poll = |data: &[&[u8]]| {
+            batch.poll_send_batch(&mut Context::from_waker(&waker), target, None, data)
+        };
+        let fragmented = vec![0x5a; self.max_datagram_size().unwrap() + 32];
+        let mut tail: &[&[u8]] = &[b"first", b"second", &fragmented];
+        one_credit();
+        let Poll::Ready(Ok(n)) = poll(tail) else {
+            panic!("first application was not admitted")
+        };
+        assert_eq!(n, 1);
+        tail = &tail[n..];
+        assert!(poll(tail).is_pending());
+        release();
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(matches!(poll(tail), Poll::Ready(Ok(1))));
+        assert!(matches!(
+            poll(&tail[1..]),
+            Poll::Ready(Err(crate::proxy::BatchSendError::Fragmented))
+        ));
+
+        one_credit();
+        let admitted = std::sync::atomic::AtomicBool::new(false);
+        let mut send =
+            std::pin::pin!(source.send_to(target, None, &fragmented, false, Some(&admitted)));
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        assert!(admitted.load(Ordering::Acquire));
+        assert!(futures_util::poll!(send.as_mut()).is_pending());
+        release();
+        send.await.unwrap();
+        assert!(matches!(poll(&[b"third", b"fourth"]), Poll::Ready(Ok(2))));
+        self.send_datagram(Bytes::from_static(b"end of prefix"))
+            .await
+            .unwrap();
+        let mut wire = Vec::new();
+        loop {
+            let frame = peer.read_datagram().await.unwrap();
+            if frame == b"end of prefix"[..] {
+                break;
+            }
+            if frame != [5, 4][..] {
+                wire.push(decode(frame));
+            }
+        }
+        assert_eq!(wire.len(), 6);
+        assert!(wire.iter().all(|frame| frame.0 == wire[0].0));
+        for (i, bytes) in [
+            (0, &b"first"[..]),
+            (1, b"second"),
+            (4, b"third"),
+            (5, b"fourth"),
+        ] {
+            assert_eq!((wire[i].2, wire[i].3, &wire[i].4[..]), (0, 1, bytes));
+        }
+        assert_eq!((wire[2].1, wire[2].2, wire[2].3), (wire[3].1, 0, 2));
+        assert_eq!((wire[3].2, wire[3].3), (1, 2));
+        assert_eq!([&wire[2].4[..], &wire[3].4[..]].concat(), fragmented);
+    }
+}
+
 struct Count(AtomicUsize);
 impl Wake for Count {
     fn wake(self: Arc<Self>) {

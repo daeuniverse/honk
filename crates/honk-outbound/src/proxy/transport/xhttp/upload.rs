@@ -130,7 +130,7 @@ pub(super) async fn take_batch(
             }
             let bytes = state.bytes.split().freeze();
             drop(state);
-            flow.write.wake();
+            flow.wakers.write.wake();
             return Ok(Some(bytes));
         }
         if shutdown {

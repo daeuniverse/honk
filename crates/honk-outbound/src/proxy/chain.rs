@@ -77,10 +77,6 @@ pub(super) fn native_udp_writer_handoff(node: &Node) -> Option<bool> {
     Some(udp_writer_handoff(node).unwrap_or(false))
 }
 
-tokio::task_local! {
-    pub(super) static UDP_EXIT_HOP: UdpExit;
-}
-
 /// Dials a chain through the hop runtimes of its own generation, using the
 /// same handler instances the registry dispatches to.
 pub struct ChainHandler {
@@ -136,8 +132,7 @@ impl ChainHandler {
                     .map_err(|error| (index + 1, error));
             };
             let (server, server_domain) = server_target(&next.node);
-            let dial = dial_tcp_over(
-                handler,
+            let dial = handler.dial_chain_stream(
                 Arc::clone(hop),
                 carrier,
                 server,
@@ -150,22 +145,6 @@ impl ChainHandler {
         }
         unreachable!("the last hop returns from the loop")
     }
-}
-
-fn dial_tcp_over<'a>(
-    handler: &'a RegisteredProtocol,
-    hop: Arc<NodeRuntime>,
-    carrier: Box<dyn AsyncReadWrite>,
-    target: SocketAddr,
-    target_domain: Option<&'a str>,
-    options: TunnelDialOptions,
-    located: bool,
-) -> impl Future<Output = anyhow::Result<ProxyStream>> + 'a {
-    let routed = located && hop.node.protocol() == NodeProtocol::VMess;
-    super::transport::relay_upload::routed_vmess(
-        routed,
-        handler.dial_over(hop, carrier, target, target_domain, options),
-    )
 }
 
 /// Each hop owns its tasks and transport evidence, leaving the chain's
@@ -377,15 +356,7 @@ impl ChainHandler {
                     DialPurpose::ConfiguredTcp
                 },
                 |handler, hop, carrier, options| {
-                    dial_tcp_over(
-                        handler,
-                        hop,
-                        carrier,
-                        target,
-                        target_domain,
-                        options,
-                        routed,
-                    )
+                    handler.dial_chain_stream(hop, carrier, target, target_domain, options, routed)
                 },
             )
             .await?;
@@ -431,9 +402,13 @@ impl ChainHandler {
             connect_timeout,
             DialPurpose::Udp,
             |_, hop, carrier, options| {
-                UDP_EXIT_HOP.scope(
+                packet.dial_chain_packet(
+                    hop,
+                    carrier,
+                    target,
+                    target_domain,
+                    options,
                     UdpExit::from_hops(hops),
-                    packet.dial_udp_over(hop, carrier, target, target_domain, options),
                 )
             },
         )
@@ -646,9 +621,13 @@ impl SharedSourceOutbound for ChainHandler {
             connect_timeout,
             DialPurpose::Udp,
             |_, hop, carrier, options| {
-                UDP_EXIT_HOP.scope(
+                shared.prepare_chain_source(
+                    hop,
+                    carrier,
+                    target,
+                    target_domain,
+                    options,
                     UdpExit::from_hops(hops),
-                    shared.prepare_shared_source_over(hop, carrier, target, target_domain, options),
                 )
             },
         )

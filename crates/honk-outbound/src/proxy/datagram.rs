@@ -119,6 +119,82 @@ pub(super) fn receive(
     Ok(1)
 }
 
+fn poll_readable<T>(
+    socket: &UdpSocket,
+    cx: &mut std::task::Context<'_>,
+    before: &impl Fn(&mut std::task::Context<'_>) -> io::Result<()>,
+    mut read: impl FnMut() -> io::Result<T>,
+) -> std::task::Poll<io::Result<T>> {
+    loop {
+        before(cx)?;
+        std::task::ready!(socket.poll_recv_ready(cx))?;
+        match socket.try_io(tokio::io::Interest::READABLE, &mut read) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return std::task::Poll::Ready(result),
+        }
+    }
+}
+
+pub(super) fn receive_packets<'a>(
+    socket: &'a UdpSocket,
+    scratch: &'a tokio::sync::Mutex<Option<Box<[u8]>>>,
+    slots: super::PacketSlots<'a>,
+    before: impl Fn(&mut std::task::Context<'_>) -> io::Result<()> + Send + Sync + 'a,
+    mut decode: impl FnMut(&mut [u8]) -> io::Result<Option<(Range<usize>, SocketAddr)>> + Send + 'a,
+    short: impl Fn() -> io::Result<()> + Send + 'a,
+) -> super::RecvUdpFuture<'a> {
+    super::RecvUdpFuture::new(async move {
+        let out = match slots {
+            super::PacketSlots::Batch(slots) => {
+                if slots.is_empty() {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                return std::future::poll_fn(|cx| {
+                    poll_readable(socket, cx, &before, || receive(socket, slots, &mut decode))
+                })
+                .await
+                .map(|n| (n, None));
+            }
+            super::PacketSlots::One(out) => out,
+        };
+        let mut guard;
+        let (wire, mut out) = if out.len() < 1 << 16 {
+            guard = scratch.lock().await;
+            (
+                guard
+                    .get_or_insert_with(|| vec![0; 1 << 16].into_boxed_slice())
+                    .as_mut(),
+                Some(out),
+            )
+        } else {
+            (out, None)
+        };
+        loop {
+            let packet = std::future::poll_fn(|cx| {
+                poll_readable(socket, cx, &before, || match recv_one(socket, wire)? {
+                    Some(n) => decode(&mut wire[..n]),
+                    None => Ok(None),
+                })
+            })
+            .await?;
+            let Some((range, peer)) = packet else {
+                continue;
+            };
+            let n = range.len();
+            if let Some(out) = out.as_deref_mut() {
+                let Some(dst) = out.get_mut(..n) else {
+                    short()?;
+                    continue;
+                };
+                dst.copy_from_slice(&wire[range]);
+            } else {
+                wire.copy_within(range, 0);
+            }
+            return Ok((1, Some((n, peer))));
+        }
+    })
+}
+
 pub(super) fn backlog(socket: &UdpSocket) -> bool {
     #[cfg(target_os = "linux")]
     {

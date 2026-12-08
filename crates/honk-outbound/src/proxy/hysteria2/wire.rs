@@ -113,16 +113,7 @@ pub(super) fn encode_tcp_request(addr: &str) -> Vec<u8> {
     out
 }
 
-/// One inbound UDP message (datagram), see `protocol/proxy.go:162-169`.
-#[derive(Debug)]
-pub(super) struct UdpInbound {
-    pub(super) session_id: u32,
-    pub(super) packet_id: u16,
-    pub(super) frag_id: u8,
-    pub(super) frag_total: u8,
-    pub(super) addr: SocksAddr,
-    pub(super) data: Bytes,
-}
+pub(super) type UdpInbound = crate::quic::defrag::Inbound<u32, SocksAddr>;
 
 #[derive(Default)]
 pub(super) struct AddrCache {
@@ -211,6 +202,10 @@ pub(super) fn decode_udp_message_cached(
     })
 }
 
+pub(super) fn udp_header_len(addr: &str) -> usize {
+    8 + varint_len(addr.len() as u64) + addr.len()
+}
+
 /// Encode one UDP message datagram (`protocol/proxy.go:180-193`).
 pub(super) fn encode_udp_message(
     session_id: u32,
@@ -220,7 +215,7 @@ pub(super) fn encode_udp_message(
     addr: &str,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + varint_len(addr.len() as u64) + addr.len() + data.len());
+    let mut out = Vec::with_capacity(udp_header_len(addr) + data.len());
     out.extend_from_slice(&session_id.to_be_bytes());
     out.extend_from_slice(&packet_id.to_be_bytes());
     out.push(frag_id);
@@ -242,7 +237,7 @@ pub(super) fn fragment_udp_message(
     data: &[u8],
     max_datagram: usize,
 ) -> anyhow::Result<DatagramFrames> {
-    let header = 8 + varint_len(addr.len() as u64) + addr.len();
+    let header = udp_header_len(addr);
     if header + data.len() <= max_datagram {
         let frame = encode_udp_message(session_id, packet_id, 0, 1, addr, data);
         return Ok(DatagramFrames::One(frame.into()));
