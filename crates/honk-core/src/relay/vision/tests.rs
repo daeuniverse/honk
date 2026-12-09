@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use super::*;
+use crate::control::relay_kernel_fixture;
 use crate::relay::splice::test_hook::{self, StateGuard, TEST_LOCK};
 use crate::relay::{copy_phase, relay_proxy};
 
@@ -275,7 +276,7 @@ async fn spawn_relay(
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front_addr = front.local_addr().unwrap();
     let relay = tokio::spawn(async move {
-        let (mut client, client_addr) = front.accept().await.unwrap();
+        let (client, client_addr) = front.accept().await.unwrap();
         let target = "127.0.0.1:443".parse().unwrap();
         let handler = VLessHandler::new();
         let node = vision_node(port);
@@ -289,7 +290,7 @@ async fn spawn_relay(
             None => handler.dial(&node, target, None, timeout).await,
         }
         .unwrap();
-        relay_proxy(&mut client, proxy, client_addr, target, progress).await
+        relay_kernel_fixture(client, proxy, client_addr, target, progress).await
     });
     (front_addr, relay)
 }

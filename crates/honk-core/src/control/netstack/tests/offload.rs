@@ -57,7 +57,7 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     let now = Instant::now();
     let (ordinary, ordinary_owner, budget) = runtime(now);
     let ordinary_bytes = budget.used();
-    assert_eq!(ordinary.0.inner.lock().cpu_tx_caps, TxCaps::NONE);
+    assert_eq!(ordinary.0.protocol().unwrap().cpu_tx_caps, TxCaps::NONE);
     drop(ordinary_owner);
     drop(ordinary);
     assert_eq!(budget.used(), 0);
@@ -87,8 +87,8 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     assert!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .frames
             .iter()
             .all(|frame| { frame.as_ref().is_some_and(|bytes| bytes.len() == capacity) })
@@ -306,8 +306,8 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
 
         let due = scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -336,8 +336,8 @@ fn materialized_tail_probe_keeps_original_ownership_after_the_fin_ack() {
         assert!(
             !scope
                 .0
-                .inner
-                .lock()
+                .protocol()
+                .unwrap()
                 .stack
                 .as_ref()
                 .unwrap()

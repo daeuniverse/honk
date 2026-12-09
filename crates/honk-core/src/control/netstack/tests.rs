@@ -121,7 +121,7 @@ fn initial_frame_storage(
 ) -> (Vec<(usize, usize)>, usize, usize) {
     let frame_size = usize::from(config().mtu);
     let layout = ScopeFrameLayout::new(limits, frame_size, 0, 1, false).unwrap();
-    let inner = scope.0.inner.lock();
+    let inner = scope.0.protocol().unwrap();
     let backing = frame_backing(&inner);
     assert_eq!(backing.len(), limits.control_frames + limits.bulk_frames);
     assert!(backing.iter().all(|&(_, len)| len == frame_size));
@@ -232,17 +232,20 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
     ] {
         for generated in [false, true] {
             let (scope, owner, _) = runtime(now);
-            let id = scope.0.with_silent(|inner| {
-                let stack = inner.stack.as_mut().unwrap();
-                assert_eq!(
-                    stack.receive(now, &segment(client, 77, 0, tcp::SYN, &[])),
-                    Rx::Consumed
-                );
-                let id = stack.poll_accept().unwrap().id;
-                stack.tcp_refuse(id, how);
-                assert_eq!(inner.slot_index(id), None);
-                id
-            });
+            let id = scope
+                .0
+                .with_silent(|inner| {
+                    let stack = inner.stack.as_mut().unwrap();
+                    assert_eq!(
+                        stack.receive(now, &segment(client, 77, 0, tcp::SYN, &[])),
+                        Rx::Consumed
+                    );
+                    let id = stack.poll_accept().unwrap().id;
+                    stack.tcp_refuse(id, how);
+                    assert_eq!(inner.slot_index(id), None);
+                    id
+                })
+                .unwrap();
             if generated {
                 let mut driver = owner.hand_off();
                 let mut frame = [0; 1280];
@@ -257,7 +260,7 @@ fn refused_tcp_outputs_target_the_wire_destination_after_slot_removal() {
                 let output = output(&scope);
                 assert_eq!(output.flow_id(), Some(id));
                 let dst = wire::packet_addresses(output.packet()).unwrap().1;
-                let inner = scope.0.inner.lock();
+                let inner = scope.0.protocol().unwrap();
                 assert_eq!(
                     inner.output_peers[inner.index(output.owner.queued.unwrap().lease)],
                     Some(dst)
@@ -317,16 +320,19 @@ fn host_process_is_bound_only_to_the_new_flow_id() {
     let metadata = |pid| ProcessMeta::test_gateway(pid, "");
     let receive = |client, result: Option<io::Result<ProcessMeta>>| {
         let syn = segment(client, 100, 0, tcp::SYN, &[]);
-        scope.0.with(|inner| {
-            let (rx, report) =
-                inner.receive_checked(&syn, RxMeta::VERIFY, now, now, None, |_| true);
-            inner
-                .bind_host_process(rx, report, |_, source| {
-                    assert_eq!(source.src, client);
-                    result.expect("retransmitted SYN performed another lookup")
-                })
-                .0
-        })
+        scope
+            .0
+            .with(|inner| {
+                let (rx, report) =
+                    inner.receive_checked(&syn, RxMeta::VERIFY, now, now, None, |_| true);
+                inner
+                    .bind_host_process(rx, report, |_, source| {
+                        assert_eq!(source.src, client);
+                        result.expect("retransmitted SYN performed another lookup")
+                    })
+                    .0
+            })
+            .unwrap()
     };
     assert_eq!(
         receive(first, Some(Err(io::ErrorKind::WouldBlock.into()))),
@@ -609,7 +615,7 @@ fn mixed_direct_cpu_batch_retains_original_flows_through_reuse_and_close() {
         assert_eq!(retired.load(Ordering::SeqCst), 1);
         assert_eq!(budget.used(), after_retirement);
         {
-            let inner = scope.0.inner.lock();
+            let inner = scope.0.protocol().unwrap();
             assert!(!inner.slots.iter().flatten().any(|slot| slot.id == old));
             let current = inner
                 .slots
@@ -657,7 +663,7 @@ async fn class_batch_exports_bounded_wrapped_bulk_without_consuming_control() {
         sender.send_to(b"prime", client).await.unwrap();
         output(&scope).release();
     }
-    assert_eq!(scope.0.inner.lock().head, 3);
+    assert_eq!(scope.0.protocol().unwrap().head, 3);
     for (index, payload) in [
         b"first".as_slice(),
         b"second".as_slice(),
@@ -785,7 +791,7 @@ fn flush_is_a_noop_until_scope_abort_discards_queued_output() {
             Poll::Ready(Ok(14))
         ));
         scope.drive(now);
-        assert_eq!(scope.0.inner.lock().queued, 1);
+        assert_eq!(scope.0.protocol().unwrap().queued, 1);
         assert!(matches!(
             std::pin::Pin::new(&mut io).poll_flush(&mut context()),
             Poll::Ready(Ok(()))
@@ -800,7 +806,7 @@ fn flush_is_a_noop_until_scope_abort_discards_queued_output() {
         } else {
             scope.shutdown(true);
         }
-        assert_eq!(scope.0.inner.lock().queued, 0);
+        assert_eq!(scope.0.protocol().unwrap().queued, 0);
         assert!(matches!(
             std::pin::Pin::new(&mut io).poll_flush(&mut context()),
             Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionAborted
@@ -1020,7 +1026,7 @@ fn retirement_wait_only_wakes_after_exact_timewait_and_output_completion() {
     );
     drop(other);
     driver.service(&mut device_cx, now);
-    assert!(scope.0.inner.lock().slot(other_id).is_none());
+    assert!(scope.0.protocol().unwrap().slot(other_id).is_none());
     driver.service(&mut device_cx, now + Duration::from_secs(59));
     assert_eq!(scope.stats().unwrap().timewait_entries, 1);
     driver.service(&mut device_cx, now + Duration::from_secs(61));
@@ -1153,7 +1159,12 @@ fn repeated_writer_polls_cancel_and_reuse_the_same_slot() {
     for seq in [100, 200] {
         scope.receive(&segment(client, seq, 0, tcp::SYN, &[]), now);
         let (_, mut io) = scope.poll_accept().unwrap();
-        let index = scope.0.inner.lock().slot_index(io.flow_id()).unwrap();
+        let index = scope
+            .0
+            .protocol()
+            .unwrap()
+            .slot_index(io.flow_id())
+            .unwrap();
         if let Some((previous, retired)) = &old {
             assert_eq!(index, *previous);
             FlowRetirement::abort(retired);
@@ -1164,14 +1175,14 @@ fn repeated_writer_polls_cancel_and_reuse_the_same_slot() {
                     .poll_shutdown(&mut context())
                     .is_pending()
             );
-            assert_eq!(scope.0.inner.lock().tx_waiters, 1);
+            assert_eq!(scope.0.protocol().unwrap().tx_waiters, 1);
         }
         let retired = io.retirement();
         if seq == 100 {
             retired.abort();
         }
         drop(io);
-        assert_eq!(scope.0.inner.lock().tx_waiters, 0);
+        assert_eq!(scope.0.protocol().unwrap().tx_waiters, 0);
         scope.drive(now);
         while let Poll::Ready(Some(out)) = scope.poll_output(&mut context()) {
             out.release();
@@ -1283,7 +1294,7 @@ fn abort_wakes_both_directions_of_every_flow_after_a_stream_waker_panics() {
         );
         let panic = catch_unwind(AssertUnwindSafe(|| scope.shutdown(true))).unwrap_err();
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"first terminal wake"));
-        assert_eq!(scope.0.inner.lock().tx_waiters, 0);
+        assert_eq!(scope.0.protocol().unwrap().tx_waiters, 0);
         assert!(
             sleepers
                 .iter()
@@ -1333,7 +1344,15 @@ async fn datagram_credit_wait_is_cancel_safe_and_fragment_payload_is_accepted_on
         let mut blocked = pin!(blocked);
         assert!(blocked.as_mut().poll(&mut context()).is_pending());
     }
-    assert!(scope.0.inner.lock().waiters.iter().all(Option::is_none));
+    assert!(
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .waiters
+            .iter()
+            .all(Option::is_none)
+    );
     assert_eq!(held.packet(), original_bytes);
     held.release();
     assert!(!scope.retains_source(client.ip()));
@@ -1415,7 +1434,7 @@ async fn joined_abort_disposes_only_queued_packets_and_waits_for_real_consumers(
     scope.shutdown(true);
     tokio::task::yield_now().await;
     assert_eq!(
-        scope.0.inner.lock().queued,
+        scope.0.protocol().unwrap().queued,
         0,
         "abort disposes unexported CPU outputs"
     );
@@ -1738,7 +1757,7 @@ async fn mobile_budget_funds_the_configured_stack_share() {
             .expect("mobile capture must fit without a desktop-sized reservation");
         let slots = scope.0.configured_slots;
         assert_eq!(
-            (slots, scope.0.inner.lock().waiters.len()),
+            (slots, scope.0.protocol().unwrap().waiters.len()),
             (expected_slots, waiters)
         );
         let mut expected = Config::new([3; 32]);
@@ -1753,8 +1772,8 @@ async fn mobile_budget_funds_the_configured_stack_share() {
         assert_eq!(
             scope
                 .0
-                .inner
-                .lock()
+                .protocol()
+                .unwrap()
                 .stack
                 .as_ref()
                 .unwrap()

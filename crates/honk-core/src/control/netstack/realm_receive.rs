@@ -5,7 +5,7 @@ use crate::xdp::worker::{PeerAuthority, PeerHold, PeerObservation, PeerPathChang
 #[cfg(target_os = "linux")]
 pub(crate) struct RealmRxBatch<'a> {
     owner: &'a PacketScope,
-    inner: Option<parking_lot::MutexGuard<'a, Inner>>,
+    inner: Option<parking_lot::MutexGuard<'a, ScopeState>>,
     path: crate::xdp::ReturnPath,
     service_at: Instant,
     checked: Option<PeerObservation<'a>>,
@@ -127,27 +127,32 @@ impl<'a> RealmRxBatch<'a> {
             checked: None,
             last: None,
         });
-        let inner: &mut Inner = run.inner.as_mut().expect("locked receive batch");
+        let inner = run
+            .inner
+            .as_mut()
+            .expect("locked receive batch")
+            .active_mut()?;
         // No other actor can publish a CPU frame or export a lease while this guard lives.
         // TCP schedules an output poll on every input, including pure ACKs with no wire reply.
         if run.last.is_none()
-            && (inner.closing
-                || inner.aborted
-                || inner.finished
-                || inner.closed_apps != 0
-                || inner.pending_closes != 0
-                || inner.queued != 0
-                || inner.source_work.is_host()
-                || inner.resources.is_none()
-                || inner.slots.iter().all(Option::is_some))
+            && (inner.custody.closing
+                || inner.custody.aborted
+                || inner.custody.finished
+                || inner.protocol.closed_apps != 0
+                || inner.protocol.pending_closes != 0
+                || inner.protocol.queued != 0
+                || inner.custody.source_work.is_host()
+                || inner.custody.resources.is_none()
+                || inner.protocol.slots.iter().all(Option::is_some))
             || inner
+                .custody
                 .capture_admission
                 .as_ref()
                 .is_some_and(|gate| !gate.load(std::sync::atomic::Ordering::Acquire))
         {
             return None;
         }
-        let stack = inner.stack.as_mut()?;
+        let stack = inner.protocol.stack.as_mut()?;
         if stack.has_pending_accept() || stack.poll_timeout().is_some_and(|at| at <= service_at) {
             return None;
         }
@@ -162,29 +167,38 @@ impl<'a> RealmRxBatch<'a> {
                 && stack.tcp_state(slot.id) == Some(honk_netstack::TcpState::Established)
         };
         let (flow_index, peer_index) = match run.last {
-            Some((flow, peer)) if inner.slots[flow].as_ref().is_some_and(admitted) => (flow, peer),
+            Some((flow, peer)) if inner.protocol.slots[flow].as_ref().is_some_and(admitted) => {
+                (flow, peer)
+            }
             _ => {
                 let flow = inner
+                    .protocol
                     .slots
                     .iter()
                     .position(|slot| slot.as_ref().is_some_and(admitted))?;
-                let peer = inner.peers[..inner.peer_end].iter().position(|entry| {
-                    entry.as_ref().is_some_and(|peer| {
-                        peer.address() == ip.src && peer.learned() && peer.original_path() == path
-                    })
-                })?;
+                let peer = inner.protocol.peers[..inner.protocol.peer_end]
+                    .iter()
+                    .position(|entry| {
+                        entry.as_ref().is_some_and(|peer| {
+                            peer.address() == ip.src
+                                && peer.learned()
+                                && peer.original_path() == path
+                        })
+                    })?;
                 (flow, peer)
             }
         };
-        let slot = inner.slots[flow_index].as_ref().expect("pinned flow slot");
+        let slot = inner.protocol.slots[flow_index]
+            .as_ref()
+            .expect("pinned flow slot");
         let id = slot.id;
-        let peer = inner.peers[peer_index]
+        let peer = inner.protocol.peers[peer_index]
             .as_ref()
             .expect("pinned physical peer");
         if !can_batch() {
             return None;
         }
-        let _unwind = AdmissionUnwind(inner.capture_admission.as_deref());
+        let _unwind = AdmissionUnwind(inner.custody.capture_admission.as_deref());
         let report = match receive(stack, peer, &mut run.checked) {
             Ok(report) => report,
             Err(reason) => return Some(Err(reason)),
@@ -193,7 +207,7 @@ impl<'a> RealmRxBatch<'a> {
         run.last = Some((flow_index, peer_index));
         let original =
             (report.outcome == honk_netstack::ReceiveOutcome::TcpAccepted(id)).then_some(slot);
-        Some(Ok(Inner::receive_from_slot(report, original)))
+        Some(Ok(ProtocolCore::receive_from_slot(report, original)))
     }
 }
 
@@ -206,8 +220,11 @@ impl Drop for RealmRxBatch<'_> {
                 gate.store(false, std::sync::atomic::Ordering::Release);
             }
         } else if self.last.is_some() {
-            inner.advance(self.service_at);
-            self.owner.0.finish_with(inner);
+            inner
+                .active_mut()
+                .expect("admitted RX batch")
+                .advance(self.service_at);
+            self.owner.0.finish_with(inner, None);
         }
     }
 }
@@ -220,8 +237,7 @@ impl PacketScope {
     #[cfg(target_os = "linux")]
     pub(crate) fn peer_hold(&self, address: IpAddr) -> Option<crate::xdp::worker::PeerHold> {
         self.0
-            .inner
-            .lock()
+            .protocol()?
             .peers
             .iter()
             .flatten()
@@ -238,23 +254,28 @@ impl PacketScope {
         if self.worker() != 0 {
             return Err(DropReason::NotForUs);
         }
-        self.0.with(|inner| {
-            if inner.aborted
-                || inner
-                    .capture_admission
-                    .as_ref()
-                    .is_some_and(|admission| !admission.load(std::sync::atomic::Ordering::Acquire))
-            {
-                return Err(DropReason::Stale);
-            }
-            inner
-                .stack
-                .as_mut()
-                .ok_or(DropReason::Stale)?
-                .reassemble_for_dispatch(ingress_at, service_at, packet)
-                .map(|report| report.packet)
-                .map_err(|error| error.reason)
-        })
+        self.0
+            .with(|inner| {
+                if inner.custody.aborted
+                    || inner
+                        .custody
+                        .capture_admission
+                        .as_ref()
+                        .is_some_and(|admission| {
+                            !admission.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                {
+                    return Err(DropReason::Stale);
+                }
+                inner
+                    .stack
+                    .as_mut()
+                    .ok_or(DropReason::Stale)?
+                    .reassemble_for_dispatch(ingress_at, service_at, packet)
+                    .map(|report| report.packet)
+                    .map_err(|error| error.reason)
+            })
+            .unwrap_or(Err(DropReason::Stale))
     }
 
     #[cfg(target_os = "linux")]
@@ -264,16 +285,12 @@ impl PacketScope {
         ingress_at: Instant,
         service_at: Instant,
         peer: Option<crate::xdp::worker::PeerHold>,
-    ) -> Result<
-        Option<(
-            honk_netstack::OwnedPacket,
-            Option<crate::xdp::worker::PeerHold>,
-        )>,
-        DropReason,
-    > {
-        self.0.with(|inner| {
-            inner.reassemble_for_dispatch_with_peer(packet, ingress_at, service_at, peer)
-        })
+    ) -> Result<Reassembled, DropReason> {
+        self.0
+            .with(|inner| {
+                inner.reassemble_for_dispatch_with_peer(packet, ingress_at, service_at, peer)
+            })
+            .unwrap_or(Err(DropReason::Stale))
     }
 
     #[cfg(target_os = "linux")]
@@ -288,22 +305,20 @@ impl PacketScope {
             honk_netstack::ValidatedSource,
             bool,
         ) -> Option<crate::xdp::worker::PeerHold>,
-    ) -> io::Result<(
-        Rx,
-        super::super::packet_endpoint::PacketReceive,
-        Option<SourceWork>,
-    )> {
-        self.0.with_silent(|inner| {
-            inner.receive_realm_timed(
-                self,
-                packet,
-                ingress_at,
-                service_at,
-                admission,
-                check_output,
-                on_source,
-            )
-        })
+    ) -> io::Result<Received> {
+        self.0
+            .with_silent(|inner| {
+                inner.receive_realm_timed(
+                    self,
+                    packet,
+                    ingress_at,
+                    service_at,
+                    admission,
+                    check_output,
+                    on_source,
+                )
+            })
+            .unwrap_or_else(|| Err(closed()))
     }
 }
 
@@ -315,18 +330,13 @@ impl Inner {
         ingress_at: Instant,
         service_at: Instant,
         peer: Option<crate::xdp::worker::PeerHold>,
-    ) -> Result<
-        Option<(
-            honk_netstack::OwnedPacket,
-            Option<crate::xdp::worker::PeerHold>,
-        )>,
-        DropReason,
-    > {
-        if self.worker != 0 {
+    ) -> Result<Reassembled, DropReason> {
+        if self.custody.worker != 0 {
             return Err(DropReason::NotForUs);
         }
-        if self.aborted
+        if self.custody.aborted
             || self
+                .custody
                 .capture_admission
                 .as_ref()
                 .is_some_and(|admission| !admission.load(std::sync::atomic::Ordering::Acquire))
@@ -441,13 +451,8 @@ impl Inner {
             honk_netstack::ValidatedSource,
             bool,
         ) -> Option<crate::xdp::worker::PeerHold>,
-    ) -> io::Result<(
-        Rx,
-        super::super::packet_endpoint::PacketReceive,
-        Option<SourceWork>,
-    )> {
+    ) -> io::Result<Received> {
         self.advance(service_at);
-        self.drain_half_open();
         self.reap_peers();
         let pending = check_output && self.pending_source_output(packet);
         let has_peer_slot = honk_netstack::wire::packet_addresses(packet)
@@ -471,7 +476,6 @@ impl Inner {
             self.remember_peer(hold);
         }
         self.advance(service_at);
-        self.drain_half_open();
         // Shutdown can abort the scope as soon as this receive releases its lock.
         let physical = match &rx {
             Rx::Transparent { src, .. }
@@ -487,7 +491,7 @@ impl Inner {
                     };
                     work
                 } else {
-                    SourceWork::plain(scope, self, *src)?
+                    SourceWork::plain(scope, &mut self.custody, *src)?
                 };
                 Some(match peer.filter(|peer| peer.learned()) {
                     Some(peer) => work.with_peer(peer),
@@ -515,7 +519,8 @@ impl Inner {
             match lookup(self, source) {
                 Ok(process) => self.register_tcp_new(&report, &mut None, Some(process)),
                 Err(error) => {
-                    self.stack
+                    self.protocol
+                        .stack
                         .as_mut()
                         .expect("new TCP flow")
                         .tcp_refuse(id, honk_netstack::Refuse::Drop);
@@ -549,16 +554,17 @@ impl Inner {
         routing: Option<&mut Option<super::super::packet_endpoint::EndpointAdmission>>,
         mut on_source: impl FnMut(honk_netstack::ValidatedSource) -> bool,
     ) -> (Rx, honk_netstack::ReceiveReport) {
-        if self.aborted
+        if self.custody.aborted
             || self
+                .custody
                 .capture_admission
                 .as_ref()
                 .is_some_and(|admission| !admission.load(std::sync::atomic::Ordering::Acquire))
         {
             return (Rx::Dropped(DropReason::Stale), Default::default());
         }
-        if self.resources.is_none() {
-            let Some(stack) = &mut self.stack else {
+        if self.custody.resources.is_none() {
+            let Some(stack) = &mut self.protocol.stack else {
                 return (Rx::Dropped(DropReason::Stale), Default::default());
             };
             let (rx, report) = stack.receive_reported(
@@ -569,31 +575,36 @@ impl Inner {
             if let Some(routing) = routing
                 && let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
             {
-                let vacant = self.slots.iter().position(Option::is_none);
+                let vacant = self.protocol.slots.iter().position(Option::is_none);
                 self.bind_new_flow(id, &report, Some(routing), vacant, None);
             }
             return (rx, report);
         }
         self.advance(service_at);
-        let resources = self.resources.as_ref().expect("accounted realm resources");
+        let resources = self
+            .custody
+            .resources
+            .as_ref()
+            .expect("accounted realm resources");
         let track = resources.tracks_tcp();
         let tuple = std::cell::Cell::new(None);
         let mut claim = None;
         let mut grant = None;
         let mut vacant_flow = None;
-        let Some(stack) = &mut self.stack else {
+        let Some(stack) = &mut self.protocol.stack else {
             return (Rx::Dropped(DropReason::Stale), Default::default());
         };
         let (rx, report) = {
-            let _unwind = AdmissionUnwind(self.capture_admission.as_deref());
+            let _unwind = AdmissionUnwind(self.custody.capture_admission.as_deref());
             stack.receive_reported(
                 packet,
                 ReceiveOptions::new(ingress_at, meta).with_realm(service_at, &mut |address| {
-                    let Some(index) = self.half_open.iter().position(Option::is_none) else {
+                    let Some(index) = self.protocol.half_open.iter().position(Option::is_none)
+                    else {
                         return false;
                     };
                     if track || routing.is_some() {
-                        vacant_flow = self.slots.iter().position(Option::is_none);
+                        vacant_flow = self.protocol.slots.iter().position(Option::is_none);
                         if track && vacant_flow.is_none() {
                             return false;
                         }
@@ -603,7 +614,8 @@ impl Inner {
                     };
                     if track {
                         let (src, dst) = tuple.get().expect("checked SYN before passive admission");
-                        let Ok(reserved) = resources.reserve_tcp(self.worker, src, dst) else {
+                        let Ok(reserved) = resources.reserve_tcp(self.custody.worker, src, dst)
+                        else {
                             return false;
                         };
                         claim = reserved;
@@ -625,7 +637,7 @@ impl Inner {
         };
         if let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome {
             let (index, hold) = grant.expect("realm passive open has half-open credit");
-            self.half_open[index] = Some((id, hold));
+            self.protocol.half_open[index] = Some((id, hold));
             if let Some(claim) = claim {
                 claim.publish(id);
             }
@@ -655,23 +667,10 @@ impl Inner {
             return;
         };
         self.slots[index] = Some(FlowSlot {
-            id,
-            client: source.src,
-            destination: source.dst,
-            app_open: true,
-            close_pending: false,
-            retiring: false,
-            outputs: 0,
-            #[cfg(target_os = "linux")]
-            peer_cell: None,
-            rx: None,
-            tx: None,
-            callback: None,
-            accepted: false,
-            rx_admitted: false,
             routing: routing.and_then(Option::take),
             source: report.source_context,
             process,
+            ..FlowSlot::new(id, source.src, source.dst)
         });
         #[cfg(target_os = "linux")]
         if let Some(indexes) = &mut self.local_slots {
@@ -698,8 +697,14 @@ impl Inner {
     }
 
     pub(super) fn drain_half_open(&mut self) {
-        while let Some(id) = self.stack.as_mut().and_then(Stack::poll_half_open_released) {
+        while let Some(id) = self
+            .protocol
+            .stack
+            .as_mut()
+            .and_then(Stack::poll_half_open_released)
+        {
             if let Some(entry) = self
+                .protocol
                 .half_open
                 .iter_mut()
                 .find(|entry| entry.as_ref().is_some_and(|(held, _)| *held == id))
@@ -715,42 +720,35 @@ impl Inner {
         if self.local_peers.is_some() {
             return;
         }
-        for peer in &mut self.peers[..self.peer_end] {
-            let Some(held) = peer else { continue };
-            let address = held.address();
-            if !self
-                .stack
-                .as_ref()
-                .is_some_and(|stack| stack.retains_source(address))
-                && !self
-                    .slots
-                    .iter()
-                    .flatten()
-                    .any(|slot| slot.client.ip() == address)
-                && !self.output_peers.contains(&Some(address))
-                && !self.source_work.retains_address(address)
+        for i in 0..self.protocol.peer_end {
+            if let Some(held) = &self.protocol.peers[i]
+                && !self.protocol.retains_source(held.address())
+                && !self.custody.source_work.retains_address(held.address())
             {
-                peer.take();
+                self.protocol.peers[i] = None;
             }
         }
-        while self.peer_end != 0 && self.peers[self.peer_end - 1].is_none() {
-            self.peer_end -= 1;
+        while self.protocol.peer_end != 0
+            && self.protocol.peers[self.protocol.peer_end - 1].is_none()
+        {
+            self.protocol.peer_end -= 1;
         }
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn reap_fragment_peers(&mut self) {
-        if self.fragment_peer_count == 0 {
+        let core = &mut self.protocol;
+        if core.fragment_peer_count == 0 {
             return;
         }
-        let stack = self.stack.as_ref();
-        for entry in &mut self.fragment_peers {
+        let stack = core.stack.as_ref();
+        for entry in &mut core.fragment_peers {
             if entry
                 .as_ref()
                 .is_some_and(|entry| !stack.is_some_and(|stack| stack.retains_fragment(entry.info)))
             {
                 entry.take();
-                self.fragment_peer_count -= 1;
+                core.fragment_peer_count -= 1;
             }
         }
     }
@@ -867,7 +865,7 @@ mod fragment_tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(scope.0.inner.lock().fragment_peer_count, 1);
+        assert_eq!(scope.0.protocol().unwrap().fragment_peer_count, 1);
         assert!(
             scope
                 .reassemble_for_dispatch_with_peer(
@@ -896,13 +894,13 @@ mod fragment_tests {
         assert!(
             scope
                 .0
-                .inner
-                .lock()
+                .protocol()
+                .unwrap()
                 .fragment_peers
                 .iter()
                 .all(Option::is_none)
         );
-        assert_eq!(scope.0.inner.lock().fragment_peer_count, 0);
+        assert_eq!(scope.0.protocol().unwrap().fragment_peer_count, 0);
         owner.shutdown().await;
 
         let (scope, owner) = physical_scope(&budget);
@@ -936,13 +934,13 @@ mod fragment_tests {
         assert!(
             scope
                 .0
-                .inner
-                .lock()
+                .protocol()
+                .unwrap()
                 .fragment_peers
                 .iter()
                 .all(Option::is_none)
         );
-        assert_eq!(scope.0.inner.lock().fragment_peer_count, 0);
+        assert_eq!(scope.0.protocol().unwrap().fragment_peer_count, 0);
         owner.shutdown().await;
     }
 

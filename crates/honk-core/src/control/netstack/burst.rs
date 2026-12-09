@@ -18,9 +18,9 @@ impl PacketDriver {
             return None;
         }
         let inner = &mut self.local.as_mut()?.inner;
-        if inner.rights != Rights::Driven
-            || inner.aborted
-            || inner.finished
+        if inner.custody.rights != Rights::Driven
+            || inner.custody.aborted
+            || inner.custody.finished
             || inner.queue_offset(Some(TxClass::Bulk)).is_some()
         {
             return None;
@@ -104,14 +104,14 @@ impl Inner {
         if max < 2 {
             return Ok(0);
         }
-        let frame_size = self.frame_size;
+        let frame_size = self.protocol.frame_size;
         if frames[..max].iter().any(|f| f.len() != frame_size) {
             return Err(invalid("invalid burst L3 frame size"));
         }
-        let flow = self.slots[target.slot]
+        let flow = self.protocol.slots[target.slot]
             .as_mut()
             .expect("original local bulk flow");
-        let peer = self.peers[target.peer]
+        let peer = self.protocol.peers[target.peer]
             .as_ref()
             .expect("retained local bulk peer");
         if scope.scope() != target.scope
@@ -123,7 +123,7 @@ impl Inner {
         }
         flow.outputs += max;
         let mut credit = ScopeBurst {
-            ledger: &mut self.ledger,
+            ledger: &mut self.protocol.ledger,
             outputs: &mut flow.outputs,
             leases: [None; MAX_TX_BURST],
             grant: max,
@@ -150,11 +150,11 @@ impl Inner {
             .reserve_pins(credit.funded)
             .ok_or_else(|| io::Error::other("local peer pins exhausted"))?;
         let mut error = None;
-        let stack = self.stack.as_mut().expect("live bulk TCP stack");
+        let stack = self.protocol.stack.as_mut().expect("live bulk TCP stack");
         let count = stack.poll_tcp_flow_burst(
             target.id,
             now,
-            self.cpu_tx_caps,
+            self.protocol.cpu_tx_caps,
             &mut frames[..credit.funded],
             |i, bytes, tx| {
                 assert_eq!(tx.flow, Some(target.id));
@@ -168,9 +168,10 @@ impl Inner {
                     .submit_tx(lease, tx.len, tx.flow)
                     .expect("validated scope frame");
                 if let Some(source) = tx.source {
-                    self.source_work.retain_output(source);
+                    self.custody.source_work.retain_output(source);
                 }
-                self.output_peers[lease.address() as usize / frame_size] = Some(target.address);
+                self.protocol.output_peers[lease.address() as usize / frame_size] =
+                    Some(target.address);
                 credit.installed += 1;
                 let owner = OutputOwner {
                     scope: scope.clone(),

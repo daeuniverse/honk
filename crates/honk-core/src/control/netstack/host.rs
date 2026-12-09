@@ -168,7 +168,7 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
     let target: SocketAddr = "198.51.100.1:443".parse().unwrap();
     let other = SocketAddr::new(target.ip(), 444);
     {
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().expect("Host binding");
         let mut udp = HostUdpInputs::default();
         udp.insert(
             HostUdpInput {
@@ -233,10 +233,10 @@ async fn shared_reply_source_releases_first_target_and_terminal_drain_clears_bin
     assert!(driver.is_returned());
     let mut terminal = std::pin::pin!(driver.wait_auxiliary_work());
     assert!(futures::poll!(&mut terminal).is_pending());
-    assert!(scope.0.inner.lock().host_process.is_some());
+    assert!(scope.0.protocol().unwrap().host_process.is_some());
     drop(last);
     terminal.await.unwrap();
-    assert!(scope.0.inner.lock().host_process.is_none());
+    assert!(scope.0.protocol().unwrap().host_process.is_none());
 }
 
 impl HostProcessBinding {
@@ -323,15 +323,15 @@ impl PacketScope {
         binding_id: u64,
         lookup: crate::xdp::gateway::HostProcessLookup,
     ) -> io::Result<()> {
-        let mut inner = self.0.inner.lock();
+        let mut inner = self.0.protocol().ok_or_else(closed)?;
         if !self.is_auxiliary()
             || stamp == 0
             || stamp & 1 != 0
             || self.binding() != stamp
             || binding_id == 0
-            || inner.aborted
-            || inner.closing
-            || inner.finished
+            || inner.custody.aborted
+            || inner.custody.closing
+            || inner.custody.finished
             || !inner.binding_drained()
             || inner
                 .host_process
@@ -351,6 +351,6 @@ impl PacketScope {
     }
 
     pub(in crate::control) fn is_gateway_host(&self) -> bool {
-        self.is_auxiliary() && self.0.inner.lock().host_process.is_some()
+        self.is_auxiliary() && self.0.protocol().is_some_and(|s| s.host_process.is_some())
     }
 }

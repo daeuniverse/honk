@@ -421,41 +421,46 @@ impl HostSources {
 
 impl Inner {
     fn intern_host_source(&mut self, facts: &HostSourceFacts) -> io::Result<SourceContext> {
+        let core = &mut self.protocol;
         if !facts.is_valid() {
             return Err(invalid("incomplete Host source identity"));
         }
-        if let Some(context) = self.source_work.known(facts) {
+        if let Some(context) = self.custody.source_work.known(facts) {
             return Ok(context);
         }
-        if !self.source_work.has_vacant() {
-            self.source_work.reclaim(self.stack.as_ref(), &self.slots)?;
+        if !self.custody.source_work.has_vacant() {
+            self.custody
+                .source_work
+                .reclaim(core.stack.as_ref(), &core.slots)?;
         }
-        self.source_work.intern(facts)
+        self.custody.source_work.intern(facts)
     }
 }
 
 impl PacketScope {
     /// Bind and fund authenticated Host intake before handing this scope to Endpoint.
     pub fn prepare_host(&self) -> io::Result<()> {
-        self.0.with(|inner| {
-            if self.is_auxiliary()
-                || inner.endpoint_prepared
-                || inner.closing
-                || inner.finished
-                || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
-                || inner.slots.iter().any(Option::is_some)
-                || inner.ledger.outstanding_tx().next().is_some()
-            {
-                return Err(invalid("Host source binding requires an unused scope"));
-            }
-            inner
-                .stack
-                .as_mut()
-                .expect("unused scope stack")
-                .prepare_source_context()
-                .map_err(io::Error::other)?;
-            inner.source_work.prepare_host(&self.0.budget)
-        })
+        self.0
+            .with(|inner| {
+                if self.is_auxiliary()
+                    || inner.endpoint_prepared
+                    || inner.custody.closing
+                    || inner.custody.finished
+                    || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
+                    || inner.slots.iter().any(Option::is_some)
+                    || inner.ledger.outstanding_tx().next().is_some()
+                {
+                    return Err(invalid("Host source binding requires an unused scope"));
+                }
+                inner
+                    .stack
+                    .as_mut()
+                    .expect("unused scope stack")
+                    .prepare_source_context()
+                    .map_err(io::Error::other)?;
+                inner.custody.source_work.prepare_host(&self.0.budget)
+            })
+            .unwrap_or_else(|| Err(invalid("Host source binding requires an unused scope")))
     }
 
     pub fn is_host(&self) -> bool {
@@ -470,7 +475,10 @@ impl PacketScope {
         if inner.closing || inner.finished {
             return Err(closed());
         }
-        let context = inner.intern_host_source(facts)?;
+        let context = inner
+            .active_mut()
+            .ok_or_else(closed)?
+            .intern_host_source(facts)?;
         SourceWork::retained(self, &mut inner.source_work, context)
     }
 
@@ -483,7 +491,7 @@ impl PacketScope {
         let mut inner = self.0.inner.lock();
         // Only physical XDP owns a peer table (moved out of Inner for a local worker).
         // Gateway Host and L3 LAN use auxiliary scopes; standalone TUN HostFacts does not.
-        if !self.is_auxiliary() && !self.is_local() && inner.peers.is_empty() {
+        if !self.is_auxiliary() && inner.active().is_some_and(|s| s.peers.is_empty()) {
             return Ok(None);
         }
         let sources = &mut inner.source_work;
@@ -531,19 +539,20 @@ impl PacketScope {
     }
 
     pub(in crate::control) fn hold_udp_source(&self, client: SocketAddr) -> io::Result<SourceWork> {
-        self.0.with(|inner| {
-            let work = SourceWork::plain(self, inner, client)?;
-            #[cfg(target_os = "linux")]
-            if let Some(peer) = inner
-                .peers
+        let mut state = self.0.inner.lock();
+        let work = SourceWork::plain(self, &mut state, client)?;
+        #[cfg(target_os = "linux")]
+        let work = match state.active().and_then(|s| {
+            s.peers
                 .iter()
                 .flatten()
-                .find(|peer| peer.address() == client.ip())
-            {
-                return Ok(work.with_peer(peer.clone()));
-            }
-            Ok(work)
-        })
+                .find(|p| p.address() == client.ip())
+        }) {
+            Some(peer) => work.with_peer(peer.clone()),
+            None => work,
+        };
+        self.0.finish_with(state, None);
+        Ok(work)
     }
 
     pub(in crate::control) fn datagram_sender_for(
@@ -725,6 +734,8 @@ impl SourceWork {
                 .0
                 .inner
                 .lock()
+                .active_mut()
+                .expect("owned Host binding")
                 .host_process
                 .as_mut()
                 .expect("owned Host binding")
@@ -746,7 +757,7 @@ impl SourceWork {
         }
         let mut inner = self.scope.0.inner.lock();
         let closed_binding = inner.aborted || inner.closing;
-        let Some(binding) = &mut inner.host_process else {
+        let Some(binding) = inner.active_mut().and_then(|s| s.host_process.as_mut()) else {
             return Ok(());
         };
         if closed_binding {
@@ -779,7 +790,7 @@ impl SourceWork {
 
     pub(super) fn plain(
         scope: &PacketScope,
-        inner: &mut Inner,
+        inner: &mut Custody,
         client: SocketAddr,
     ) -> io::Result<Self> {
         if inner.closing || inner.aborted || inner.finished {
@@ -836,7 +847,7 @@ impl SourceWork {
             return false;
         }
         match self.origin {
-            SourceOrigin::Plain => inner.tun_direct.is_some(),
+            SourceOrigin::Plain => inner.active().is_some_and(|s| s.tun_direct.is_some()),
             #[cfg(target_os = "linux")]
             SourceOrigin::Physical(_) => self.scope.0.local.get().is_some(),
             #[cfg(any(test, feature = "packet-ebpf"))]
@@ -948,6 +959,8 @@ impl Clone for SourceWork {
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         if let Some(index) = self.host_udp_slot() {
             inner
+                .active_mut()
+                .expect("owned Host binding")
                 .host_process
                 .as_mut()
                 .expect("owned Host binding")
@@ -979,6 +992,8 @@ impl Drop for SourceWork {
             #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
             if let Some(index) = self.host_udp_slot() {
                 inner
+                    .active_mut()
+                    .expect("owned Host binding")
                     .host_process
                     .as_mut()
                     .expect("owned Host binding")
@@ -1018,11 +1033,7 @@ impl PacketScope {
             &HostSourceFacts,
             bool,
         ) -> bool,
-    ) -> io::Result<(
-        Rx,
-        super::super::packet_endpoint::PacketReceive,
-        Option<SourceWork>,
-    )> {
+    ) -> io::Result<Received> {
         let result = self.receive_host_deferred_with_source(
             input,
             packet_now,
@@ -1049,68 +1060,72 @@ impl PacketScope {
             &HostSourceFacts,
             bool,
         ) -> bool,
-    ) -> io::Result<(
-        Rx,
-        super::super::packet_endpoint::PacketReceive,
-        Option<SourceWork>,
-    )> {
-        self.0.with_silent(|inner| {
-            if !inner.source_work.is_host() {
-                return Err(invalid("scope does not own Host capture"));
-            }
-            if inner.finished || inner.aborted || inner.stack.is_none() {
-                return Err(closed());
-            }
-            if Instant::now() >= ingress.source_horizon {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Host capture receipt expired",
-                ));
-            }
-            let context = inner.intern_host_source(&ingress.facts)?;
-            let expected = admission
-                .as_ref()
-                .and_then(|admission| admission.source_context());
-            let pending = check_output
-                && (inner.stack.as_ref().is_some_and(|stack| {
-                    stack.retains_source_output_with_lineage(context.lineage)
-                }) || inner.queue.iter().flatten().any(|queued| {
-                    queued
-                        .tx
-                        .source
-                        .is_some_and(|source| source.lineage == context.lineage)
-                }));
-            let sources = &inner.source_work;
-            let (rx, report) = inner.stack.as_mut().expect("live scope").receive_reported(
-                packet,
-                ReceiveOptions::new(packet_now, meta).with_context(context),
-                |source, effective| {
-                    let effective = effective.expect("contextual input retains its source");
-                    expected.is_none_or(|expected| expected == effective)
-                        && on_source(
-                            source,
-                            effective,
-                            sources
-                                .facts(effective)
-                                .expect("retained completed Host facts"),
-                            pending,
-                        )
-                },
-            );
-            inner.register_tcp_new(&report, admission, None);
-            let retained = if matches!(&rx, Rx::TransparentOwned { .. }) {
-                Some(SourceWork::retained(
-                    self,
-                    &mut inner.source_work,
-                    report
-                        .source_context
-                        .expect("completed Host datagram context"),
-                )?)
-            } else {
-                None
-            };
-            Ok((rx, inner.receive_result(report), retained))
-        })
+    ) -> io::Result<Received> {
+        self.0
+            .with_silent(|inner| {
+                if !inner.custody.source_work.is_host() {
+                    return Err(invalid("scope does not own Host capture"));
+                }
+                if inner.custody.finished || inner.custody.aborted || inner.protocol.stack.is_none()
+                {
+                    return Err(closed());
+                }
+                if Instant::now() >= ingress.source_horizon {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Host capture receipt expired",
+                    ));
+                }
+                let context = inner.intern_host_source(&ingress.facts)?;
+                let expected = admission
+                    .as_ref()
+                    .and_then(|admission| admission.source_context());
+                let pending = check_output
+                    && (inner.protocol.stack.as_ref().is_some_and(|stack| {
+                        stack.retains_source_output_with_lineage(context.lineage)
+                    }) || inner.protocol.queue.iter().flatten().any(|queued| {
+                        queued
+                            .tx
+                            .source
+                            .is_some_and(|source| source.lineage == context.lineage)
+                    }));
+                let sources = &inner.custody.source_work;
+                let (rx, report) = inner
+                    .protocol
+                    .stack
+                    .as_mut()
+                    .expect("live scope")
+                    .receive_reported(
+                        packet,
+                        ReceiveOptions::new(packet_now, meta).with_context(context),
+                        |source, effective| {
+                            let effective = effective.expect("contextual input retains its source");
+                            expected.is_none_or(|expected| expected == effective)
+                                && on_source(
+                                    source,
+                                    effective,
+                                    sources
+                                        .facts(effective)
+                                        .expect("retained completed Host facts"),
+                                    pending,
+                                )
+                        },
+                    );
+                inner.register_tcp_new(&report, admission, None);
+                let retained = if matches!(&rx, Rx::TransparentOwned { .. }) {
+                    Some(SourceWork::retained(
+                        self,
+                        &mut inner.custody.source_work,
+                        report
+                            .source_context
+                            .expect("completed Host datagram context"),
+                    )?)
+                } else {
+                    None
+                };
+                Ok((rx, inner.receive_result(report), retained))
+            })
+            .unwrap_or_else(|| Err(invalid("scope does not own Host capture")))
     }
 
     pub(in crate::control) fn retains_tcp_with_lineage(
@@ -1122,12 +1137,12 @@ impl PacketScope {
         self.0
             .inner
             .lock()
-            .retains_tcp_with_lineage(source, destination, lineage)
+            .retains_tcp(source, destination, lineage)
     }
 }
 
-impl Inner {
-    pub(super) fn retains_tcp_with_lineage(
+impl ScopeState {
+    pub(super) fn retains_tcp(
         &self,
         source: SocketAddr,
         destination: SocketAddr,
@@ -1140,10 +1155,13 @@ impl Inner {
         {
             return lineage.is_none() && retained;
         }
-        self.stack
+        let Some(core) = self.active() else {
+            return false;
+        };
+        core.stack
             .as_ref()
             .is_some_and(|stack| stack.retains_tcp_with_lineage(source, destination, lineage))
-            || self.slots.iter().flatten().any(|slot| {
+            || core.slots.iter().flatten().any(|slot| {
                 slot.client == source
                     && slot.destination == destination
                     && slot.source.map(|source| source.lineage) == lineage

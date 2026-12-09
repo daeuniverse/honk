@@ -1,5 +1,6 @@
 //! Device-owned protocol state. The shared endpoint carries commands and original output receipts.
 use super::remote::RemoteChunkPool;
+use super::tun_direct::DirectBindings;
 use super::*;
 use crate::connection_tracker::CloseSignal;
 use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor};
@@ -37,7 +38,7 @@ use replies::{Replies, ReplyRoute};
 type Returned = (QueuedOwner, Option<Box<[u8]>>);
 
 pub(super) struct LocalShared {
-    wake: AtomicWaker,
+    pub(super) wake: AtomicWaker,
     admission: AtomicU8,
     shutdown: AtomicU8,
     failed: AtomicBool,
@@ -50,9 +51,9 @@ pub(super) struct LocalShared {
     has_replies: AtomicBool,
     abandoned: Mutex<Option<Box<LocalOwner>>>,
     remote_backpressure: Arc<AtomicU64>,
-    pool: Arc<RemoteChunkPool>,
+    pub(super) pool: Arc<RemoteChunkPool>,
     udp_queue_full: AtomicU64,
-    snapshot: Mutex<(Option<StackStats>, bool)>,
+    pub(super) snapshot: Mutex<(Option<StackStats>, bool)>,
     retained: Arc<Mutex<SourceView>>,
     window_growth: OnceLock<MemoryReservation>,
     _memory: MemoryReservation,
@@ -61,10 +62,6 @@ pub(super) struct LocalShared {
 impl LocalShared {
     pub(super) fn reserve(&self, bytes: usize) -> Option<MemoryReservation> {
         self.pool.reserve(bytes)
-    }
-
-    pub(super) fn drain_pool(&self) {
-        self.pool.drain();
     }
 
     pub(super) fn accepting(&self, open: bool) {
@@ -311,6 +308,7 @@ impl LocalFlow {
     pub(crate) fn reserve(&self, bytes: usize) -> Option<MemoryReservation> {
         self.0.scope.upgrade()?.local.get()?.reserve(bytes)
     }
+    #[cfg(test)]
     pub(crate) fn reserve_direct(&self) -> Option<MemoryReservation> {
         DirectAttach::credit(|bytes| self.reserve(bytes))
     }
@@ -440,20 +438,6 @@ impl LocalFlow {
     }
 }
 
-fn new_local_ledger(
-    config: FrameConfig,
-    budget: &Arc<MemoryBudget>,
-    pool: &RemoteChunkPool,
-) -> Result<FrameLedger<Option<FlowId>>, honk_datapath::buffer::LedgerError> {
-    match FrameLedger::new(config, budget) {
-        Err(honk_datapath::buffer::LedgerError::BudgetExhausted) => {
-            pool.drain();
-            FrameLedger::new(config, budget)
-        }
-        result => result,
-    }
-}
-
 impl PacketScope {
     pub(crate) fn is_local(&self) -> bool {
         self.0.local.get().is_some()
@@ -463,10 +447,9 @@ impl PacketScope {
     }
     pub(super) fn local_source_work(&self, client: SocketAddr) -> io::Result<Option<SourceWork>> {
         let mut parked = self.0.inner.lock();
-        if parked.closing || parked.finished {
-            return Ok(None);
-        }
-        SourceWork::plain(self, &mut parked, client).map(Some)
+        (!parked.closing && !parked.finished)
+            .then(|| SourceWork::plain(self, &mut parked, client))
+            .transpose()
     }
 }
 
@@ -495,14 +478,14 @@ impl PacketDriver {
         let Some(owner) = &mut self.local else {
             return;
         };
-        if owner.inner.finished {
+        if owner.inner.custody.finished {
             return;
         }
         let shared = self.scope.0.local.get().expect("local driver failure");
         if shared.failed.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Some(gate) = &owner.inner.capture_admission {
+        if let Some(gate) = &owner.inner.custody.capture_admission {
             gate.store(false, Ordering::Release);
         }
         {
@@ -567,28 +550,30 @@ impl PacketDriver {
     }
     pub(crate) fn make_local(&mut self, total_pools: usize) -> io::Result<()> {
         let shared = &self.scope.0;
-        let mut guard = shared.inner.lock();
-        if guard.rights != Rights::Driven
-            || guard.closing
-            || guard.aborted
+        let mut state = shared.inner.lock();
+        let guard = state
+            .active_mut()
+            .ok_or_else(|| invalid("local driver already owns protocol"))?;
+        let custody = &guard.custody;
+        if custody.rights != Rights::Driven
+            || custody.closing
+            || custody.aborted
             || shared.auxiliary.is_some()
-            || guard.finished
-            || self.local.is_some()
-            || guard
+            || custody.finished
+            || custody
                 .capture_admission
                 .as_ref()
                 .is_some_and(|gate| gate.load(Ordering::Acquire))
-            || shared.local.get().is_some()
-            || guard
+            || custody
                 .resources
                 .as_ref()
                 .is_none_or(|resources| !resources.tracks_tcp())
-            || guard.source_work.is_host()
+            || custody.source_work.is_host()
             || guard.queued != 0
             || guard.slots.iter().any(Option::is_some)
             || !guard.ledger.drain_state().is_drained()
             || guard.waiters.iter().any(Option::is_some)
-            || !guard.source_work.is_empty()
+            || !custody.source_work.is_empty()
             || !guard.stack.as_ref().is_some_and(|s| {
                 s.is_quiescent() && s.stats().rx_packets == 0 && s.stats().tx_packets == 0
             })
@@ -614,71 +599,6 @@ impl PacketDriver {
             .ok_or_else(capacity)?;
         let memory = pool.reserve(bytes).ok_or_else(capacity)?;
         let direct = DirectReactor::new(max_slots, |bytes| pool.reserve(bytes))?;
-        // The parked scope still owns plain SourceWork counters and its original join right.
-        // A closed ledger refuses all shared output grants while the physical device owns its pool.
-        let ledger_config = FrameConfig {
-            base_address: 0,
-            frame_size: 1,
-            rx_frames: 0,
-            control_frames: 1,
-            bulk_frames: 1,
-            fill_capacity: 0,
-            rx_capacity: 0,
-            control_descriptors: 1,
-            bulk_descriptors: 1,
-            tx_capacity: 2,
-            completion_capacity: 2,
-        };
-        let mut ledger =
-            new_local_ledger(ledger_config, budget, &pool).map_err(io::Error::other)?;
-        ledger.close();
-        let parked = Inner {
-            tun_direct: None,
-            local_slots: None,
-            local_pending: Vec::new(),
-            worker: guard.worker,
-            rights: Rights::Driven,
-            stack: None,
-            ledger,
-            frames: Box::default(),
-            output_peers: Box::default(),
-            gateway_outputs: Box::default(),
-            output_peer_holds: Box::default(),
-            source_work: Sources::new(0),
-            #[cfg(feature = "packet-ebpf")]
-            host_process: None,
-            queue: Box::default(),
-            head: 0,
-            queued: 0,
-            exported_cpu: [0; 2],
-            frame_size: guard.frame_size,
-            cpu_tx_caps: TxCaps::NONE,
-            next_tx: TxClass::Control,
-            slots: Box::default(),
-            half_open: Box::default(),
-            resources: guard.resources.clone(),
-            capture_admission: guard.capture_admission.clone(),
-            peers: Box::default(),
-            peer_end: 0,
-            local_peers: None,
-            fragment_peers: Box::default(),
-            fragment_peer_count: 0,
-            pending_closes: 0,
-            closed_apps: 0,
-            reap_pending: false,
-            pending_routing: 0,
-            waiters: Box::default(),
-            credit_waiters: 0,
-            tx_waiters: 0,
-            output_waker: None,
-            turn_needs_scan: None,
-            abort_wake_end: 0,
-            closing: false,
-            aborted: false,
-            finished: false,
-            endpoint_prepared: guard.endpoint_prepared,
-            _storage: pool.reserve(0).ok_or_else(capacity)?,
-        };
         let snapshot = (guard.stack.as_ref().map(Stack::stats), true);
         let local = LocalShared {
             wake: AtomicWaker::new(),
@@ -705,9 +625,22 @@ impl PacketDriver {
             window_growth: OnceLock::new(),
             _memory: memory,
         };
-        let mut inner = std::mem::replace(&mut *guard, parked);
+        let custody = Custody {
+            source_work: std::mem::replace(&mut guard.custody.source_work, Sources::new(0)),
+            resources: guard.custody.resources.clone(),
+            capture_admission: guard.custody.capture_admission.clone(),
+            worker: shared.worker,
+            rights: Rights::Driven,
+            closing: false,
+            aborted: false,
+            finished: false,
+        };
+        let ScopeState::Shared(mut inner) =
+            std::mem::replace(&mut *state, ScopeState::Local(custody))
+        else {
+            unreachable!()
+        };
         shared.stack_present.store(false, Ordering::Release);
-        std::mem::swap(&mut inner.source_work, &mut guard.source_work);
         inner.local_slots = Some(SlotIndex::new(max_slots, frames));
         inner.local_pending = Vec::with_capacity(inner.half_open.len());
         inner.local_peers = Some(LocalPeers::new(
@@ -747,13 +680,13 @@ impl PacketDriver {
         ingress_at: Instant,
         service_at: Instant,
         peer: Option<PeerHold>,
-    ) -> Result<Option<(honk_netstack::OwnedPacket, Option<PeerHold>)>, DropReason> {
+    ) -> Result<Reassembled, DropReason> {
         let owner = self.local.as_mut().ok_or(DropReason::Stale)?;
         if self.scope.local_failed() {
             return Err(DropReason::Stale);
         }
         owner.prepare_rx(&self.scope, service_at);
-        if owner.inner.worker != 0 {
+        if owner.inner.custody.worker != 0 {
             return Err(DropReason::NotForUs);
         }
         let source = packet_source(packet);
@@ -773,11 +706,7 @@ impl PacketDriver {
         admission: &mut Option<super::super::packet_endpoint::EndpointAdmission>,
         check_output: bool,
         mut on_source: impl FnMut(honk_netstack::ValidatedSource, bool) -> Option<PeerHold>,
-    ) -> io::Result<(
-        Rx,
-        super::super::packet_endpoint::PacketReceive,
-        Option<SourceWork>,
-    )> {
+    ) -> io::Result<Received> {
         let owner = self.local.as_mut().ok_or_else(closed)?;
         if self.scope.local_failed() {
             return Err(worker_failed());
@@ -809,7 +738,7 @@ impl PacketDriver {
                         .is_some_and(|flags| flags & (SYN | ACK | RST | FIN) == SYN)
                     && budget.limit().saturating_sub(budget.used()) < floor
                 {
-                    shared.drain_pool();
+                    shared.pool.drain();
                 }
                 peer
             },
@@ -821,29 +750,29 @@ impl PacketDriver {
         let owner = self.local.as_mut().ok_or_else(closed)?;
         let inner = &mut owner.inner;
         let local = self.scope.0.local.get().expect("local driver");
-        if inner.closing || local.shutdown.load(Ordering::Acquire) != 0 {
+        if inner.custody.closing || local.shutdown.load(Ordering::Acquire) != 0 {
             return Ok(None);
         }
-        let Some(stack) = inner.stack.as_mut() else {
+        let Some(stack) = inner.protocol.stack.as_mut() else {
             return Ok(None);
         };
         let Some(syn) = stack.poll_accept() else {
             return Ok(None);
         };
         let Some(memory) = local.reserve(FLOW_SIGNAL_BYTES) else {
-            inner.reap_pending = true;
+            inner.protocol.reap_pending = true;
             stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
             return Ok(None);
         };
         if local.shutdown.load(Ordering::Acquire) != 0 {
-            inner.reap_pending = true;
+            inner.protocol.reap_pending = true;
             stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
             return Ok(None);
         }
-        if stack.tcp_accept(syn.id, AcceptOpts::default()).is_err() {
+        if !ProtocolCore::accept(stack, syn.id) {
             stack.tcp_abort(syn.id);
             stack.tcp_close(syn.id);
-            inner.reap_pending = true;
+            inner.protocol.reap_pending = true;
             return Ok(None);
         }
         let handle = LocalFlow(Arc::new(FlowSignal {
@@ -859,13 +788,20 @@ impl PacketDriver {
             _memory: memory,
         }));
         let index = inner.slot_index(syn.id).expect("admitted original SYN");
-        let slot = inner.slots[index].as_mut().expect("funded local flow");
+        let slot = inner.protocol.slots[index]
+            .as_mut()
+            .expect("funded local flow");
         slot.accepted = true;
         let routing = slot.routing.take();
         let process = slot.process.take();
-        inner.pending_routing -= 1;
-        if let Some(i) = inner.local_pending.iter().position(|&id| id == syn.id) {
-            inner.local_pending.swap_remove(i);
+        inner.protocol.pending_routing -= 1;
+        if let Some(i) = inner
+            .protocol
+            .local_pending
+            .iter()
+            .position(|&id| id == syn.id)
+        {
+            inner.protocol.local_pending.swap_remove(i);
         }
         let mut flow = FlowIo::new_local(self.scope.clone(), syn, handle.clone(), process);
         flow.set_routing(routing);
@@ -1004,17 +940,8 @@ impl PacketDriver {
 }
 
 impl LocalShared {
-    pub(super) fn wake_device(&self) {
-        self.wake.wake();
-    }
     pub(super) fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
-    }
-    pub(super) fn stats(&self) -> Option<StackStats> {
-        self.snapshot.lock().0
-    }
-    pub(super) fn quiescent(&self) -> bool {
-        self.snapshot.lock().1
     }
     fn source_update(&self, address: Option<IpAddr>) -> SourceUpdate<'_> {
         if let Some(address) = address {
@@ -1070,7 +997,7 @@ impl LocalShared {
             }
             self.deliver_callbacks();
             owner.finish_turn(scope, cx, now);
-            if owner.inner.finished {
+            if owner.inner.custody.finished {
                 self.deliver_callbacks();
                 Poll::Ready(())
             } else {
@@ -1094,7 +1021,7 @@ impl PacketScope {
 impl PacketDriver {
     pub(crate) fn has_pending_accept_local(&self) -> bool {
         self.local.as_ref().is_some_and(|owner| {
-            !owner.inner.closing
+            !owner.inner.custody.closing
                 && owner
                     .inner
                     .stack
@@ -1138,12 +1065,12 @@ impl LocalOwner {
         let shared = scope.0.local.get().expect("local owner");
         if self.turn == LocalTurn::Idle {
             self.begin(shared, service_at);
-        } else if !self.inner.finished {
+        } else if !self.inner.custody.finished {
             self.advance(shared, service_at, false);
         }
     }
     fn begin(&mut self, shared: &LocalShared, now: Instant) {
-        if self.inner.finished || shared.failed() {
+        if self.inner.custody.finished || shared.failed() {
             return;
         }
         // The actual CQ or an explicit pre-NIC disposal put the unique original receipt here.
@@ -1155,35 +1082,36 @@ impl LocalOwner {
             shared.has_returns.store(false, Ordering::Release);
         }
         self.advance(shared, now, true);
-        if !self.inner.closing && !self.generated_udp {
+        if !self.inner.custody.closing && !self.generated_udp {
             self.reply_turn(shared);
         }
     }
     fn observe_shutdown(&mut self, shared: &LocalShared, now: Instant) {
-        if !self.inner.aborted && shared.shutdown.load(Ordering::Acquire) != 0 {
+        if !self.inner.custody.aborted && shared.shutdown.load(Ordering::Acquire) != 0 {
             self.advance(shared, now, false);
         }
     }
     fn advance(&mut self, shared: &LocalShared, now: Instant, starting: bool) {
         if shared.admission.load(Ordering::Relaxed) != 0
             && let state @ (1 | 2) = shared.admission.swap(0, Ordering::AcqRel)
-            && let Some(stack) = &mut self.inner.stack
+            && let Some(stack) = &mut self.inner.protocol.stack
         {
-            stack.set_accepting(state == 1 && !self.inner.closing);
+            stack.set_accepting(state == 1 && !self.inner.custody.closing);
         }
         let shutdown = shared.shutdown.load(Ordering::Acquire);
-        if shutdown != 0 && !self.inner.closing {
-            self.inner.closing = true;
-            if let Some(stack) = &mut self.inner.stack {
+        if shutdown != 0 && !self.inner.custody.closing {
+            self.inner.custody.closing = true;
+            if let Some(stack) = &mut self.inner.protocol.stack {
                 stack.set_accepting(false);
             }
         }
-        let aborting = shutdown == 2 && !self.inner.aborted;
+        let aborting = shutdown == 2 && !self.inner.custody.aborted;
         if aborting {
             self.abort(shared);
         }
         let timed = self
             .inner
+            .protocol
             .stack
             .as_ref()
             .and_then(Stack::poll_timeout)
@@ -1281,7 +1209,7 @@ impl LocalOwner {
             .and_then(|error| error.downcast_ref::<UdpError>())
             == Some(&UdpError::Busy)
         {
-            shared.drain_pool();
+            shared.pool.drain();
             let retry = self
                 .inner
                 .ledger
@@ -1404,7 +1332,12 @@ impl LocalOwner {
             .flags
             .fetch_and(CLOSE | DIRECT_CLAIMED, Ordering::AcqRel);
         binding.closing |= flags & CLOSE != 0;
-        let state = self.inner.stack.as_ref().and_then(|s| s.tcp_state(id));
+        let state = self
+            .inner
+            .protocol
+            .stack
+            .as_ref()
+            .and_then(|s| s.tcp_state(id));
         if (ready.contains(Ready::CONNECTED)
             || matches!(state, Some(TcpState::Established | TcpState::CloseWait)))
             && handle.0.status.fetch_or(ESTABLISHED, Ordering::Release) & ESTABLISHED == 0
@@ -1416,7 +1349,7 @@ impl LocalOwner {
             if let Some(direct) = binding.direct.take() {
                 self.direct.abort(direct);
             }
-            if let Some(s) = &mut self.inner.stack {
+            if let Some(s) = &mut self.inner.protocol.stack {
                 s.tcp_abort(id);
             }
             if let Some(remote) = &binding.remote {
@@ -1433,7 +1366,7 @@ impl LocalOwner {
             && handle.can_bind()
             && !terminal
             && !binding.closing
-            && let Some(slot) = self.inner.slots[index].as_mut()
+            && let Some(slot) = self.inner.protocol.slots[index].as_mut()
         {
             slot.rx_admitted = true;
         }
@@ -1444,12 +1377,13 @@ impl LocalOwner {
             let readable = terminal
                 && self
                     .inner
+                    .protocol
                     .stack
                     .as_ref()
                     .is_some_and(|s| s.tcp_peek_rx(id, 1).is_ok_and(|(_, n, _)| n != 0));
             let available = handle.can_bind()
                 && !binding.closing
-                && !self.inner.closing
+                && !self.inner.custody.closing
                 && (!terminal || readable)
                 && binding.direct.is_none()
                 && binding.remote.is_none()
@@ -1465,15 +1399,30 @@ impl LocalOwner {
                             let _ = done.send(Err(closed()));
                         }
                     } else {
-                        match self.direct.attach(id, attach, now) {
-                            Ok(direct) => {
-                                binding.direct = Some(direct);
-                                if let Some(slot) = self.inner.slots[index].as_mut() {
+                        let registered = match DirectBindings::vacant(
+                            id,
+                            Some(handle.0.id),
+                            &mut binding.direct,
+                        ) {
+                            Some(slot) => self.direct.attach_deferred(id, attach, now).map(
+                                |(handle, wake)| {
+                                    *slot = Some(handle);
+                                    wake
+                                },
+                            ),
+                            None => Err(attach),
+                        };
+                        match registered {
+                            Ok(wake) => {
+                                if let Some(wake) = wake {
+                                    wake.wake();
+                                }
+                                if let Some(slot) = self.inner.protocol.slots[index].as_mut() {
                                     slot.rx_admitted = true;
                                 }
                                 if done.is_some_and(|done| done.send(Ok(())).is_err()) {
-                                    binding.direct = None;
-                                    self.direct.abort(direct);
+                                    self.direct
+                                        .abort(binding.direct.take().expect("new Direct binding"));
                                     handle.abort();
                                 }
                             }
@@ -1539,7 +1488,7 @@ impl LocalOwner {
                     || ready.contains(Ready::READ_CLOSED)
                     || state == Some(TcpState::CloseWait)
                     || timed;
-                let result = self.inner.stack.as_ref().and_then(|s| {
+                let result = self.inner.protocol.stack.as_ref().and_then(|s| {
                     match s.tcp_peek_rx(id, MAX_CLIENT_HELLO_SIZE) {
                         Ok((slices, n, eof)) => sniff_slices(&slices[..n], ended || eof),
                         Err(StreamError::WouldBlock) if !ended => None,
@@ -1558,7 +1507,7 @@ impl LocalOwner {
             }
         }
         let mut can_close = true;
-        if let (Some(remote), Some(stack)) = (&mut binding.remote, &mut self.inner.stack) {
+        if let (Some(remote), Some(stack)) = (&mut binding.remote, &mut self.inner.protocol.stack) {
             if timed {
                 remote.retry_budget();
                 due = None;
@@ -1579,14 +1528,14 @@ impl LocalOwner {
                 }
             }
         }
-        let slot = self.inner.slots[index]
+        let slot = self.inner.protocol.slots[index]
             .as_mut()
             .expect("closing exact flow");
         if binding.closing && can_close && slot.app_open {
             if let Some(direct) = binding.direct.take() {
                 self.direct.abort(direct);
             }
-            if let Some(stack) = &mut self.inner.stack {
+            if let Some(stack) = &mut self.inner.protocol.stack {
                 if binding
                     .remote
                     .as_ref()
@@ -1598,7 +1547,7 @@ impl LocalOwner {
             }
             slot.app_open = false;
             self.retiring.push(id);
-            self.inner.reap_pending = true;
+            self.inner.protocol.reap_pending = true;
             binding.remote = None;
             due = None;
         }
@@ -1648,14 +1597,20 @@ impl LocalOwner {
 
     fn reap_retiring(&mut self, scope: &PacketScope, i: usize) -> bool {
         let id = self.retiring[i];
-        let slots = self.inner.local_slots.as_mut().expect("physical aliases");
+        let slots = self
+            .inner
+            .protocol
+            .local_slots
+            .as_mut()
+            .expect("physical aliases");
         let index = slots.get(&id).copied().expect("original retiring index");
-        let slot = self.inner.slots[index]
+        let slot = self.inner.protocol.slots[index]
             .as_ref()
             .expect("original retiring flow");
         debug_assert!(!slot.app_open);
         if self
             .inner
+            .protocol
             .stack
             .as_ref()
             .is_some_and(|s| s.tcp_retained(id))
@@ -1668,13 +1623,15 @@ impl LocalOwner {
         }
         self.retiring.swap_remove(i);
         slots.remove(&id);
-        let slot = self.inner.slots[index].take().expect("original retirement");
+        let slot = self.inner.protocol.slots[index]
+            .take()
+            .expect("original retirement");
         if self.tuples.get(&(slot.client, slot.destination)) == Some(&id) {
             self.tuples.remove(&(slot.client, slot.destination));
         }
         self.inner.unpin_local_tcp(slot.client.ip());
-        if let Some(resources) = &self.inner.resources {
-            resources.retire_tcp(self.inner.worker, id, slot.client, slot.destination);
+        if let Some(resources) = &self.inner.custody.resources {
+            resources.retire_tcp(self.inner.custody.worker, id, slot.client, slot.destination);
         }
         if let Some(mut binding) = self.bindings[index].take() {
             let shared = scope.0.local.get().expect("local owner");
@@ -1726,7 +1683,7 @@ impl LocalOwner {
         if local.failed() {
             return None;
         }
-        if self.inner.finished {
+        if self.inner.custody.finished {
             return None;
         }
         if turn == LocalTurn::Idle {
@@ -1767,7 +1724,7 @@ impl LocalOwner {
             .is_none_or(SlotIndex::is_empty)
             && self.inner.stack.as_ref().is_none_or(Stack::is_quiescent);
         self.publish_snapshot(local, empty);
-        if self.inner.closing
+        if self.inner.custody.closing
             && empty
             && scope.0.inner.lock().source_work.is_empty()
             && self.inner.finish()
@@ -1804,17 +1761,17 @@ impl LocalOwner {
     pub(super) fn return_right(mut self: Box<Self>, scope: &PacketScope) {
         let local = scope.0.local.get().expect("local owner");
         self.turn = LocalTurn::Idle;
-        if !self.inner.finished {
+        if !self.inner.custody.finished {
             if local.failed() {
                 *local.abandoned.lock() = Some(self);
                 return;
             }
-            if let Some(gate) = &self.inner.capture_admission {
+            if let Some(gate) = &self.inner.custody.capture_admission {
                 gate.store(false, Ordering::Release);
             }
-            self.inner.closing = true;
+            self.inner.custody.closing = true;
             local.shutdown(true);
-            if !self.inner.aborted {
+            if !self.inner.custody.aborted {
                 self.abort(local);
                 self.inner.refresh_local_pending();
             }
@@ -1918,12 +1875,13 @@ impl PacketDriver {
             return Ok(None);
         }
         let state = &mut owner.inner;
-        if state.closing
+        if state.custody.closing
             || state
+                .custody
                 .capture_admission
                 .as_ref()
                 .is_some_and(|a| !a.load(Ordering::Acquire))
-            || state.pending_routing != 0
+            || state.protocol.pending_routing != 0
         {
             return Ok(None);
         }
@@ -1947,13 +1905,14 @@ impl PacketDriver {
             return Ok(None);
         };
         let Some(index) = state
+            .protocol
             .local_slots
             .as_ref()
             .and_then(|slots| slots.active(&id))
         else {
             return Ok(None);
         };
-        let slot = state.slots[*index]
+        let slot = state.protocol.slots[*index]
             .as_ref()
             .expect("original local TCP slot");
         if !slot.rx_admitted || !slot.app_open {
@@ -1967,13 +1926,13 @@ impl PacketDriver {
         else {
             return Ok(None);
         };
-        let Some(held) = state.peers[peer]
+        let Some(held) = state.protocol.peers[peer]
             .as_ref()
             .filter(|peer| peer.original_path() == path)
         else {
             return Ok(None);
         };
-        let Some(stack) = &mut state.stack else {
+        let Some(stack) = &mut state.protocol.stack else {
             return Ok(None);
         };
         if stack.tcp_state(id) != Some(TcpState::Established)
@@ -1986,7 +1945,7 @@ impl PacketDriver {
         })?;
         let slot =
             (report.outcome == honk_netstack::ReceiveOutcome::TcpAccepted(id)).then_some(slot);
-        Ok(Some(Inner::receive_from_slot(report, slot)))
+        Ok(Some(ProtocolCore::receive_from_slot(report, slot)))
     }
 }
 
@@ -2115,752 +2074,7 @@ impl Wake for TurnWake {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use honk_netstack::wire::tcp;
-
-    pub(super) fn physical() -> (PacketScope, PacketOwner, PacketDriver) {
-        physical_with_bulk(1)
-    }
-
-    fn physical_with_bulk(bulk_frames: usize) -> (PacketScope, PacketOwner, PacketDriver) {
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, bulk_frames, 1, 1, &budget).unwrap();
-        let scope = realm.owner(0).unwrap().clone();
-        let owner = owners.pop().unwrap();
-        let mut driver = owner.hand_off();
-        assert!(scope.0.inner.lock().stack.is_some());
-        driver.make_local(1).unwrap();
-        assert!(scope.0.inner.lock().stack.is_none());
-        assert!(driver.make_local(1).is_err());
-        (scope, owner, driver)
-    }
-
-    fn take(driver: &mut PacketDriver, class: TxClass) -> OutputLease {
-        let mut output = [None];
-        assert!(matches!(
-            driver.poll_outputs_class(&mut Context::from_waker(Waker::noop()), class, &mut output),
-            Poll::Ready(Some(1))
-        ));
-        output[0].take().unwrap()
-    }
-
-    #[tokio::test]
-    async fn lost_publication_abandons_right_and_joins_real_output_return() {
-        let (scope, owner, mut driver) = physical();
-        let now = Instant::now();
-        let sender = scope.datagram_sender("203.0.113.2:53".parse().unwrap());
-        let client = "192.0.2.1:53001".parse().unwrap();
-        let mut reply = Box::pin(sender.send_to(b"dns reply", client));
-        assert!(futures::poll!(&mut reply).is_pending());
-        driver.service(&mut Context::from_waker(Waker::noop()), now);
-        assert_eq!(reply.await.unwrap(), 9);
-        let output = take(&mut driver, TxClass::Bulk);
-        assert!(output.packet().ends_with(b"dns reply"));
-        let (tx, rx) = oneshot::channel();
-        drop(rx);
-        drop(tx.send(driver).expect_err("original unpublished driver"));
-        assert!(!owner.reclaim().await);
-        let mut joined = Box::pin(owner.run());
-        assert!(futures::poll!(&mut joined).is_pending());
-        assert!(!scope.0.inner.lock().finished);
-        output.release();
-        joined.await;
-        assert!(scope.0.inner.lock().finished);
-        assert_eq!(
-            sender.send_to(b"closed", client).await.unwrap_err().kind(),
-            io::ErrorKind::ConnectionAborted
-        );
-    }
-
-    fn accept(driver: &mut PacketDriver, now: Instant, port: u16) -> (SynInfo, FlowIo) {
-        let peer = crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7);
-        accept_with_peer(driver, now, port, |_, _| Some(peer.clone()))
-    }
-
-    fn accept_with_peer(
-        driver: &mut PacketDriver,
-        now: Instant,
-        port: u16,
-        on_source: impl FnMut(honk_netstack::ValidatedSource, bool) -> Option<PeerHold>,
-    ) -> (SynInfo, FlowIo) {
-        let client = SocketAddr::from(([192, 0, 2, 1], port));
-        let dst: SocketAddr = "203.0.113.2:443".parse().unwrap();
-        let mut syn = [0; 128];
-        let n = tcp::emit_packet(
-            &mut syn,
-            client.ip(),
-            dst.ip(),
-            &tcp::Header {
-                src_port: client.port(),
-                dst_port: dst.port(),
-                seq: 100,
-                ack: 0,
-                flags: tcp::SYN,
-                window: 4096,
-                urgent: 0,
-                options: Default::default(),
-            },
-            [&[], &[]],
-        )
-        .unwrap();
-        driver
-            .receive_realm_timed(&syn[..n], now, now, &mut None, false, on_source)
-            .unwrap();
-        driver.poll_accept_local().unwrap().unwrap()
-    }
-
-    #[tokio::test]
-    async fn cancellation_targets_only_its_shard_and_generation() {
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, owners) = capture_realm(1280, 64, 2, 2, 1, &budget).unwrap();
-        let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
-        for driver in &mut drivers {
-            driver.make_local(2).unwrap();
-        }
-        let now = Instant::now();
-        let joins: Vec<_> = owners
-            .into_iter()
-            .map(|owner| {
-                tokio::spawn(async move {
-                    assert!(owner.reclaim().await);
-                    owner.run().await;
-                })
-            })
-            .collect();
-        let (one, first) = accept(&mut drivers[0], now, 41700);
-        let (two, second) = accept(&mut drivers[1], now, 41701);
-        let stale = first.local().unwrap().clone();
-        let mut cx = Context::from_waker(Waker::noop());
-        stale.abort();
-        drop(first);
-        drivers[1].service(&mut cx, now);
-        assert_eq!(
-            drivers[1]
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .stack
-                .as_ref()
-                .unwrap()
-                .tcp_state(two.id),
-            Some(TcpState::SynReceived)
-        );
-        drivers[0].service(&mut cx, now);
-        let cancelled = drivers[0]
-            .local
-            .as_ref()
-            .unwrap()
-            .inner
-            .stack
-            .as_ref()
-            .unwrap()
-            .tcp_state(one.id);
-        assert!(cancelled.is_none() || cancelled == Some(TcpState::Closed));
-        loop {
-            drivers[0].service(&mut cx, now);
-            let mut released = false;
-            for class in [TxClass::Control, TxClass::Bulk] {
-                let mut slot = [None];
-                while let Poll::Ready(Some(1)) =
-                    drivers[0].poll_outputs_class(&mut cx, class, &mut slot)
-                {
-                    let mut output = slot[0].take().unwrap().into_owner();
-                    assert!(drivers[0].complete_local(&mut output));
-                    released = true;
-                }
-            }
-            if !released {
-                break;
-            }
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(1), stale.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        let (replacement, next) = accept(&mut drivers[0], now, 41700);
-        assert_ne!(replacement.id, one.id);
-        stale.abort();
-        drivers[0].service(&mut cx, now);
-        assert_eq!(
-            drivers[0]
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .stack
-                .as_ref()
-                .unwrap()
-                .tcp_state(replacement.id),
-            Some(TcpState::SynReceived)
-        );
-        drivers[1].service(&mut cx, now);
-        assert_eq!(
-            drivers[1]
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .stack
-                .as_ref()
-                .unwrap()
-                .tcp_state(two.id),
-            Some(TcpState::SynReceived)
-        );
-        drop((second, next));
-        for scope in realm.owners() {
-            scope.shutdown(true);
-        }
-        for driver in &mut drivers {
-            driver.service_closing(&mut cx, now);
-        }
-        for join in joins {
-            join.await.unwrap();
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn remote_drain_expiry_aborts_full_tx_after_zero_window_fin() {
-        use crate::relay::{self, DrainExpired, RelayProgress};
-        use crate::xdp::{ReturnPath, worker::PeerAuthority};
-        use honk_netstack::wire::parse_ip;
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        // The retained FIN acknowledgement may occupy a bulk frame; payload must still have credit.
-        let (scope, owner, mut driver) = physical_with_bulk(2);
-        let now = Instant::now();
-        let mut cx = Context::from_waker(Waker::noop());
-        let budget = scope.budget();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let path = ReturnPath {
-            realm: 1,
-            device: 0,
-            mac: [2; 6],
-            vlan_tci: [7, 0],
-            vlan_proto: [0x8100, 0],
-            vlan_count: 1,
-        };
-        let retain = |source, pending| authority.retain(scope.scope(), source, path, now, pending);
-        let (syn, mut flow) = accept_with_peer(&mut driver, now, 41322, retain);
-        let id = syn.id;
-        driver.service(&mut cx, now);
-        let syn_ack = take(&mut driver, TxClass::Control);
-        let tcp_of = |output: &OutputLease| {
-            assert_eq!(output.flow_id(), Some(id));
-            assert_eq!(
-                output
-                    .peer_hold()
-                    .filter(PeerHold::learned)
-                    .map(|peer| (peer.address(), peer.original_path())),
-                Some((syn.client.ip(), path))
-            );
-            let packet = output.packet();
-            let ip = parse_ip(packet).unwrap();
-            assert_eq!((ip.src, ip.dst), (syn.original_dst.ip(), syn.client.ip()));
-            let segment = &packet[ip.payload];
-            assert!(tcp::verify_checksum(ip.src, ip.dst, segment));
-            let (header, len) = tcp::parse(segment).unwrap();
-            assert_eq!(len, segment.len());
-            assert_eq!(header.src_port, syn.original_dst.port());
-            assert_eq!(header.dst_port, syn.client.port());
-            header
-        };
-        let header = tcp_of(&syn_ack);
-        assert_eq!(header.flags, tcp::SYN | tcp::ACK);
-        assert_eq!(header.ack, 101);
-        let server_seq = header.seq.wrapping_add(1);
-        syn_ack.release();
-        let send = |driver: &mut PacketDriver, flags| {
-            let mut packet = [0; 80];
-            let length = tcp::emit_packet(
-                &mut packet,
-                syn.client.ip(),
-                syn.original_dst.ip(),
-                &tcp::Header {
-                    src_port: syn.client.port(),
-                    dst_port: syn.original_dst.port(),
-                    seq: 101,
-                    ack: server_seq,
-                    flags,
-                    window: 0,
-                    urgent: 0,
-                    options: Default::default(),
-                },
-                [&[], &[]],
-            )
-            .unwrap();
-            let (rx, report, _) = driver
-                .receive_realm_timed(&packet[..length], now, now, &mut None, false, retain)
-                .unwrap();
-            assert_eq!(rx, Rx::Consumed);
-            assert!(report.taken_over);
-        };
-        {
-            let mut established = std::pin::pin!(flow.local().unwrap().wait_established());
-            assert!(futures::poll!(&mut established).is_pending());
-            send(&mut driver, tcp::ACK);
-            driver.finish_turn(&mut cx, now);
-            assert!(matches!(
-                futures::poll!(&mut established),
-                Poll::Ready(Ok(()))
-            ));
-        }
-        let progress = RelayProgress {
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
-            outbound: None,
-            first_response: None,
-            on_transfer: None,
-        };
-        {
-            let counters = remote::RemoteCounters {
-                download: Arc::clone(&progress.download),
-                outbound: None,
-                observe_live: false,
-            };
-            let mut attach = std::pin::pin!(flow.attach_remote_with(Some(counters)));
-            assert!(futures::poll!(&mut attach).is_pending());
-            driver.service(&mut cx, now);
-            attach.await.unwrap();
-        }
-        let poll_packet = |driver: &mut PacketDriver, cx: &mut Context<'_>| {
-            for class in [TxClass::Control, TxClass::Bulk] {
-                let mut out = [None];
-                match driver.poll_outputs_class(cx, class, &mut out) {
-                    Poll::Ready(Some(1)) => return Poll::Ready(out[0].take().unwrap()),
-                    Poll::Pending => (),
-                    other => panic!("unexpected {class:?} output state: {other:?}"),
-                }
-            }
-            Poll::Pending
-        };
-        async fn on_owner_wake<T>(
-            mut service: impl FnMut(&mut Context<'_>) -> Poll<T>,
-        ) -> Result<T, tokio::time::error::Elapsed> {
-            struct OutputWake(Notify);
-            impl Wake for OutputWake {
-                fn wake(self: Arc<Self>) {
-                    self.wake_by_ref();
-                }
-                fn wake_by_ref(self: &Arc<Self>) {
-                    self.0.notify_one();
-                }
-            }
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-            for _ in 0..BATCH {
-                let signal = Arc::new(OutputWake(Notify::new()));
-                let waker = Waker::from(Arc::clone(&signal));
-                if let Poll::Ready(output) = service(&mut Context::from_waker(&waker)) {
-                    return Ok(output);
-                }
-                // The deadline may poll the notification, never another device turn.
-                tokio::time::timeout_at(deadline, signal.0.notified()).await?;
-            }
-            panic!("owner woke without producing output");
-        }
-        let next_packet = async |driver: &mut PacketDriver| {
-            on_owner_wake(|cx| {
-                driver.service(cx, now);
-                poll_packet(driver, cx)
-            })
-            .await
-        };
-        send(&mut driver, tcp::FIN | tcp::ACK);
-        let held = next_packet(&mut driver).await.expect("FIN acknowledgement");
-        let ack = tcp_of(&held);
-        assert_eq!((ack.flags, ack.ack), (tcp::ACK, 102));
-        assert!(poll_packet(&mut driver, &mut cx).is_pending());
-        assert_eq!(
-            driver
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .stack
-                .as_ref()
-                .unwrap()
-                .tcp_state(id),
-            Some(TcpState::CloseWait)
-        );
-
-        let accepted = flow.remote_progress().unwrap();
-        let mut retirement = flow.retirement();
-        let before = budget.used();
-        let (proxy, mut upstream) = tokio::io::duplex(256 << 10);
-        upstream.write_all(&vec![7; 256 << 10]).await.unwrap();
-        let committed = {
-            let enqueued = Arc::new(AtomicU64::new(0));
-            let enqueued_writes = Arc::clone(&enqueued);
-            let (client_rd, client_wr) = flow.split_remote_mut().unwrap();
-            let client_wr = relay::RelayIo::wrap(
-                client_wr.funded_download(budget.reserve(remote::LOOKAHEAD_MEMORY).unwrap()),
-                Arc::default(),
-                None,
-                None,
-                Some(Arc::new(move |_, bytes| {
-                    enqueued_writes.fetch_add(bytes, Ordering::Relaxed);
-                })),
-                false,
-            );
-            let mut relay = std::pin::pin!(relay::relay_remote_tcp(
-                (client_rd, client_wr),
-                proxy,
-                (syn.client, syn.original_dst),
-                &progress,
-                || accepted.snapshot().0,
-            ));
-            assert!(futures::poll!(&mut relay).is_pending());
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(1), upstream.read_u8())
-                    .await
-                    .unwrap()
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::UnexpectedEof,
-            );
-            // Fill both buffering frontiers without advancing the packet clock or opening the window.
-            for _ in 0..4 {
-                driver.service(&mut cx, now);
-                assert!(futures::poll!(&mut relay).is_pending());
-            }
-            driver.service(&mut cx, now);
-            let committed = accepted.snapshot().0;
-            assert!(committed > 0);
-            let local = driver.local.as_ref().unwrap();
-            let index = local.active_slot(id).unwrap();
-            assert!(
-                local.bindings[index]
-                    .as_ref()
-                    .unwrap()
-                    .remote
-                    .as_ref()
-                    .unwrap()
-                    .tx_pending()
-            );
-            assert!(enqueued.load(Ordering::Relaxed) > committed);
-            assert_eq!(progress.download.load(Ordering::Relaxed), committed);
-            let ledger = &mut driver.local.as_mut().unwrap().inner.ledger;
-            let spare = ledger
-                .reserve_tx(TxClass::Bulk)
-                .expect("independent bulk credit");
-            ledger.cancel_tx(spare).unwrap();
-            assert!(poll_packet(&mut driver, &mut cx).is_pending());
-            assert!(budget.used() > before);
-            let error = tokio::time::timeout(Duration::from_secs(2), relay)
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert!(error.is::<DrainExpired>());
-            committed
-        };
-
-        flow.abort();
-        let reset = next_packet(&mut driver).await.expect("abort reset");
-        assert_ne!(tcp_of(&reset).flags & tcp::RST, 0);
-        let owned_outputs = |driver: &PacketDriver| {
-            driver
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .ledger
-                .outstanding_tx()
-                .filter(|output| output.owner == Some(id))
-                .count()
-        };
-        assert_eq!(owned_outputs(&driver), 2);
-        assert!(futures::poll!(std::pin::pin!(retirement.wait())).is_pending());
-        reset.release();
-        driver.service(&mut cx, now);
-        assert_eq!(owned_outputs(&driver), 1);
-        assert!(accepted.finished());
-        assert_eq!(accepted.snapshot().0, committed);
-        scope.0.local.get().unwrap().drain_pool();
-        assert!(budget.used() <= before);
-        assert!(futures::poll!(std::pin::pin!(retirement.wait())).is_pending());
-        held.release();
-        driver.service(&mut cx, now);
-        scope.0.local.get().unwrap().deliver_callbacks();
-        tokio::time::timeout(Duration::from_secs(1), retirement.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(owned_outputs(&driver), 0);
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), owner.reclaim())
-                .await
-                .unwrap()
-        );
-        owner.run().await;
-
-        let mut silent_turns = 0;
-        let silent = on_owner_wake(|_| {
-            silent_turns += 1;
-            if silent_turns == 1 {
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-        .await;
-        assert!(silent.is_err(), "deadline supplied a device turn");
-        assert_eq!(silent_turns, 1);
-    }
-
-    #[tokio::test]
-    async fn dropped_tcp_handoff_wakes_only_after_original_output_returns() {
-        let (scope, owner, mut driver) = physical();
-        let now = Instant::now();
-        let (syn, mut flow) = accept(&mut driver, now, 41323);
-        let mut guard = flow.retirement();
-        let (ack, done) = oneshot::channel();
-        flow.set_retirement_callback(move || {
-            let _ = ack.send(());
-        })
-        .unwrap();
-        let mut cx = Context::from_waker(Waker::noop());
-        driver.service(&mut cx, now);
-        let held = take(&mut driver, TxClass::Control);
-        assert_eq!(held.flow_id(), Some(syn.id));
-        let (publish, rx) = oneshot::channel();
-        drop(rx);
-        drop(publish.send(flow).unwrap_err());
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(futures::poll!(Box::pin(guard.wait())).is_pending());
-        assert!(scope.0.inner.lock().rights == Rights::Driven);
-        held.release();
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        done.await.unwrap();
-        guard.wait().await.unwrap();
-        drop(driver);
-        assert!(scope.0.inner.lock().rights == Rights::Task);
-        assert!(catch_unwind(AssertUnwindSafe(|| owner.hand_off())).is_err());
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn realm_reply_and_cq_belong_to_the_original_worker() {
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, owners) = capture_realm(1280, 64, 2, 2, 1, &budget).unwrap();
-        let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
-        for driver in &mut drivers {
-            driver.make_local(2).unwrap();
-        }
-        let client = (1..=254)
-            .map(|n| SocketAddr::from(([192, 0, 2, n], 53001)))
-            .find(|a| realm.worker_for_udp(*a) == 1)
-            .unwrap();
-        let sender = realm.datagram_sender("203.0.113.2:53".parse().unwrap());
-        let mut send = Box::pin(sender.send_to(b"owner one", client));
-        assert!(futures::poll!(&mut send).is_pending());
-        let mut cx = Context::from_waker(Waker::noop());
-        let now = Instant::now();
-        drivers[0].service(&mut cx, now);
-        assert!(futures::poll!(&mut send).is_pending());
-        drivers[1].service(&mut cx, now);
-        assert_eq!(send.await.unwrap(), 9);
-        let lease = take(&mut drivers[1], TxClass::Bulk);
-        let len = lease.transmit().len;
-        let mut actual = lease.into_owner();
-        assert!(!drivers[0].complete_local(&mut actual));
-        assert!(actual.cpu_bytes(len).unwrap().ends_with(b"owner one"));
-        for scope in realm.owners() {
-            scope.shutdown(true);
-        }
-        for driver in &mut drivers {
-            driver.service_closing(&mut cx, now);
-        }
-        assert!(realm.owners()[0].0.inner.lock().finished);
-        assert!(!realm.owners()[1].0.inner.lock().finished);
-        assert!(drivers[1].complete_local(&mut actual));
-        drivers[1].service_closing(&mut cx, now);
-        for owner in owners {
-            assert!(owner.reclaim().await);
-            owner.run().await;
-        }
-    }
-
-    #[tokio::test]
-    async fn local_turn_wakes_for_late_tx_but_not_drained_tx() {
-        let (scope, owner, mut driver) = physical();
-        let now = Instant::now();
-        let wake = Arc::new(TurnWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut cx = Context::from_waker(&waker);
-        let mut packet = [0; 1280];
-
-        driver.begin_local_turn(&cx, now);
-        driver.begin_turn(now);
-        let (syn, first) = accept(&mut driver, now, 41000);
-        let MaterializedOutput::Packet(mut output) = driver
-            .materialize_into(now, TxClass::Control, &mut packet)
-            .unwrap()
-        else {
-            panic!("the original SYN-ACK must be emitted");
-        };
-        assert_eq!(output.owner.flow_id(), Some(syn.id));
-        assert_eq!(output.destination, syn.client.ip());
-        for class in [TxClass::Control, TxClass::Bulk] {
-            assert!(matches!(
-                driver.materialize_into(now, class, &mut packet).unwrap(),
-                MaterializedOutput::Idle
-            ));
-        }
-        wake.0.store(false, Ordering::Relaxed);
-        driver.finish_turn(&mut cx, now);
-        assert!(!wake.0.load(Ordering::Relaxed), "drained TX hint");
-        assert!(driver.deadline().is_some_and(|due| due > now));
-        assert_eq!(scope.stats().unwrap().tx_packets, 1);
-
-        driver.begin_local_turn(&cx, now);
-        driver.begin_turn(now);
-        for class in [TxClass::Control, TxClass::Bulk] {
-            assert!(matches!(
-                driver.materialize_into(now, class, &mut packet).unwrap(),
-                MaterializedOutput::Idle
-            ));
-        }
-        let (_, late) = accept(&mut driver, now, 41001);
-        assert_eq!(scope.stats().unwrap().flows, 1);
-        wake.0.store(false, Ordering::Relaxed);
-        driver.finish_turn(&mut cx, now);
-        assert!(wake.0.load(Ordering::Relaxed), "late SYN-ACK");
-        assert_eq!(scope.stats().unwrap().flows, 2);
-
-        assert!(driver.complete_local(&mut output.owner));
-        drop((first, late));
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn local_turn_defers_late_replies_until_the_next_standalone_poll() {
-        let (scope, owner, mut driver) = physical();
-        let shared = scope.0.local.get().unwrap();
-        let now = Instant::now();
-        let wake = Arc::new(TurnWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut cx = Context::from_waker(&waker);
-        let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
-        let client = "192.0.2.1:40000".parse().unwrap();
-
-        driver.begin_local_turn(&cx, now);
-        driver.begin_turn(now);
-        let mut reply = Box::pin(sender.send_to(b"first", client));
-        assert!(futures::poll!(&mut reply).is_pending());
-        assert!(wake.0.swap(false, Ordering::Relaxed));
-        let (_, first_flow) = accept(&mut driver, now, 41001);
-        let fragments = crate::xdp::routing_input::test_fragments();
-        assert!(
-            driver
-                .reassemble_for_dispatch_with_peer(&fragments[0], now, now, None)
-                .unwrap()
-                .is_none()
-        );
-        driver.poll_local_io(&mut cx, now).unwrap();
-        driver.finish_turn(&mut cx, now);
-        assert!(shared.has_replies.load(Ordering::Acquire));
-        assert!(futures::poll!(&mut reply).is_pending());
-        assert_eq!(scope.stats().unwrap().flows, 1);
-
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert!(matches!(futures::poll!(&mut reply), Poll::Ready(Ok(5))));
-        assert!(!shared.has_replies.load(Ordering::Acquire));
-        let held = take(&mut driver, TxClass::Bulk);
-        let mut next = Box::pin(sender.send_to(b"second", client));
-        assert!(futures::poll!(&mut next).is_pending());
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert!(shared.has_replies.load(Ordering::Acquire));
-        held.release();
-        assert!(shared.has_returns.load(Ordering::Acquire));
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert!(matches!(futures::poll!(&mut next), Poll::Ready(Ok(6))));
-        assert!(!shared.has_replies.load(Ordering::Acquire));
-        assert!(!shared.has_returns.load(Ordering::Acquire));
-        driver.begin_turn(now);
-        take(&mut driver, TxClass::Bulk).release();
-        wake.0.store(false, Ordering::Relaxed);
-        driver.finish_turn(&mut cx, now);
-        assert!(wake.0.load(Ordering::Relaxed));
-        assert!(shared.has_returns.load(Ordering::Acquire));
-
-        driver.begin_local_turn(&cx, now);
-        assert!(!shared.has_returns.load(Ordering::Acquire));
-        let mut interrupted = Box::pin(sender.send_to(b"third", client));
-        assert!(futures::poll!(&mut interrupted).is_pending());
-        driver.interrupt_turn(&cx);
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert!(matches!(
-            futures::poll!(&mut interrupted),
-            Poll::Ready(Ok(5))
-        ));
-        take(&mut driver, TxClass::Bulk).release();
-        let (_, flow) = accept(&mut driver, now, 41000);
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert_eq!(scope.stats().unwrap().flows, 2);
-        assert!(!scope.is_protocol_quiescent());
-        drop((first_flow, flow));
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(scope.is_protocol_quiescent());
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn cancelled_replies_refund_bytes_and_frames_without_granting_output() {
-        let (scope, owner, mut driver) = physical();
-        let shared = scope.0.local.get().unwrap();
-        let client: SocketAddr = "192.0.2.1:40000".parse().unwrap();
-        let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
-        let payload = vec![0; UDP_BYTES / 4];
-        let mut pending = Vec::new();
-        for _ in 0..4 {
-            let mut send = Box::pin(sender.send_to(&payload, client));
-            assert!(futures::poll!(&mut send).is_pending());
-            pending.push(send);
-        }
-        assert_eq!(
-            sender.send_to(b"full", client).await.unwrap_err().kind(),
-            io::ErrorKind::OutOfMemory
-        );
-        drop(pending);
-        assert!(!shared.has_replies.load(Ordering::Acquire));
-        driver.service(&mut Context::from_waker(Waker::noop()), Instant::now());
-        assert_eq!(driver.local.as_ref().unwrap().inner.queued, 0);
-        assert!(!shared.has_replies.load(Ordering::Acquire));
-        let mut frames = Vec::new();
-        for _ in 0..UDP_FRAMES {
-            let mut send = Box::pin(sender.send_to(&[], client));
-            assert!(futures::poll!(&mut send).is_pending());
-            frames.push(send);
-        }
-        assert_eq!(
-            sender.send_to(&[], client).await.unwrap_err().kind(),
-            io::ErrorKind::OutOfMemory
-        );
-        scope.shutdown(true);
-        assert!(!shared.has_replies.load(Ordering::Acquire));
-        for reply in frames {
-            assert_eq!(
-                reply.await.unwrap_err().kind(),
-                io::ErrorKind::ConnectionAborted
-            );
-        }
-        driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-}
+mod tests;
 
 struct SourceView {
     publishing: Option<IpAddr>,
@@ -2938,12 +2152,13 @@ impl Inner {
         let (Some(local), Some(index)) = (&self.local_peers, target.slot) else {
             return self.peer_hold_at(target.address);
         };
-        let cell = &mut self.slots[index]
+        let cell = &mut self.protocol.slots[index]
             .as_mut()
             .expect("original output slot")
             .peer_cell;
         let matching = |index: usize| {
-            self.peers
+            self.protocol
+                .peers
                 .get(index)?
                 .as_ref()
                 .filter(|p| p.learned() && p.address() == target.address)
@@ -3030,13 +2245,14 @@ impl Inner {
         let Some(local) = &mut self.local_peers else {
             return;
         };
-        release_peer(local, &mut self.peers, address);
+        release_peer(local, &mut self.protocol.peers, address);
     }
     pub(super) fn refresh_local_pending(&mut self) {
+        let core = &mut self.protocol;
         let Some(local) = &mut self.local_peers else {
             return;
         };
-        if !local.pending_published && !self.stack.as_ref().is_some_and(Stack::has_pending_sources)
+        if !local.pending_published && !core.stack.as_ref().is_some_and(Stack::has_pending_sources)
         {
             return;
         }
@@ -3044,7 +2260,7 @@ impl Inner {
         {
             let mut retained = local.view.lock();
             retained.pending_flows.clear();
-            if let Some(stack) = &self.stack {
+            if let Some(stack) = &core.stack {
                 for q in stack.pending_packet_obligations() {
                     local.pending_scratch.insert(q.source.to_canonical());
                     retained.pending_flows.push(q);
@@ -3061,7 +2277,7 @@ impl Inner {
         // Move the allocation out while releasing old holds, then reuse it next refresh.
         let old = std::mem::take(&mut local.pending_scratch);
         for &address in &old {
-            release_peer(local, &mut self.peers, address);
+            release_peer(local, &mut core.peers, address);
         }
         local.pending_scratch = old;
     }
@@ -3091,961 +2307,7 @@ fn worker_failed() -> io::Error {
 }
 
 #[cfg(test)]
-mod source_work_tests {
-    use super::*;
-    use crate::xdp::{ReturnPath, worker::PeerAuthority};
-    use honk_netstack::wire::{self, tcp};
-    use std::time::Duration;
-
-    mod bulk_retirement;
-    mod pressure;
-    mod ready_dispatch;
-    mod retirement_aliases;
-
-    fn input(
-        client: SocketAddr,
-        destination: SocketAddr,
-        sequence: u32,
-        ack: u32,
-        flags: u8,
-        data: &[u8],
-    ) -> Vec<u8> {
-        let mut packet = vec![0; 60 + data.len()];
-        let len = tcp::emit_packet(
-            &mut packet,
-            client.ip(),
-            destination.ip(),
-            &tcp::Header {
-                src_port: client.port(),
-                dst_port: destination.port(),
-                seq: sequence,
-                ack,
-                flags,
-                window: 65535,
-                urgent: 0,
-                options: Default::default(),
-            },
-            [data, &[]],
-        )
-        .unwrap();
-        packet.truncate(len);
-        packet
-    }
-    fn path() -> ReturnPath {
-        ReturnPath {
-            realm: 1,
-            device: 0,
-            mac: [2; 6],
-            vlan_tci: [0; 2],
-            vlan_proto: [0; 2],
-            vlan_count: 0,
-        }
-    }
-    fn receive(
-        driver: &mut PacketDriver,
-        authority: &Arc<PeerAuthority>,
-        packet: &[u8],
-        now: Instant,
-    ) -> crate::control::packet_endpoint::PacketReceive {
-        let scope = driver.scope();
-        driver
-            .receive_realm_timed(packet, now, now, &mut None, false, |source, pending| {
-                authority.retain(scope, source, path(), now, pending)
-            })
-            .unwrap()
-            .1
-    }
-    fn accept(
-        driver: &mut PacketDriver,
-        authority: &Arc<PeerAuthority>,
-        client: SocketAddr,
-        destination: SocketAddr,
-        now: Instant,
-    ) -> (FlowIo, u32) {
-        receive(
-            driver,
-            authority,
-            &input(client, destination, 100, 0, tcp::SYN, b""),
-            now,
-        );
-        let (syn, flow) = driver.poll_accept_local().unwrap().unwrap();
-        let mut bytes = [0; 1280];
-        let MaterializedOutput::Packet(mut output) = driver
-            .materialize_into(now, TxClass::Control, &mut bytes)
-            .unwrap()
-        else {
-            panic!("SYN-ACK");
-        };
-        assert_eq!(output.owner.flow_id(), Some(syn.id));
-        let ip = wire::parse_ip(&bytes[..output.l3_len]).unwrap();
-        assert_eq!(output.destination, ip.dst);
-        assert_eq!(ip.dst, client.ip());
-        let (synack, _) = tcp::parse(&bytes[ip.payload]).unwrap();
-        assert_eq!(synack.flags, tcp::SYN | tcp::ACK);
-        assert_eq!(synack.ack, 101);
-        let ack = synack.seq.wrapping_add(1);
-        assert!(driver.complete_local(&mut output.owner));
-        (flow, ack)
-    }
-
-    #[tokio::test]
-    async fn funded_bulk_prefix_keeps_each_original_output_through_independent_returns() {
-        let now = Instant::now();
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, 16, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let client = "192.0.2.3:44000".parse().unwrap();
-        let dst = "198.51.100.7:443".parse().unwrap();
-        let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, dst, 101, ack, tcp::ACK, b""),
-            now,
-        );
-        let id = flow.flow_id();
-        assert_eq!(
-            driver
-                .local
-                .as_mut()
-                .unwrap()
-                .inner
-                .stack
-                .as_mut()
-                .unwrap()
-                .tcp_write(id, &[0x42; 5000]),
-            Ok(5000)
-        );
-        let target = driver.bulk_target(now).expect("learned bulk flow");
-        assert_eq!(target.path, path());
-        let mut buffers = [[0u8; 1280]; 8];
-        let mut frames = buffers.each_mut().map(|data| &mut data[..]);
-        let mut retained = Vec::new();
-        let result = driver.materialize_burst_into(now, target, &mut frames, |i, tx, output| {
-            assert_eq!(output.flow_id(), Some(id));
-            assert!(tx.len > 40);
-            if i == 2 {
-                return Err(io::Error::other("writer stopped"));
-            }
-            retained.push(output);
-            Ok(())
-        });
-        assert_eq!(result.unwrap_err().to_string(), "writer stopped");
-        assert_eq!(retained.len(), 2);
-        let mut cx = Context::from_waker(Waker::noop());
-        driver.begin_local_turn(&cx, now);
-        let count = |d: &PacketDriver| {
-            let inner = &d.local.as_ref().unwrap().inner;
-            inner
-                .ledger
-                .outstanding_tx()
-                .filter(|p| p.owner == Some(id))
-                .count()
-        };
-        assert_eq!(count(&driver), 2);
-        for remaining in [1, 0] {
-            let mut receipt = retained.pop().unwrap();
-            assert!(driver.complete_local(&mut receipt));
-            assert_eq!(count(&driver), remaining);
-        }
-        drop(flow);
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn competing_generated_bursts_size_and_rotate_original_flow_owners() {
-        let now = Instant::now();
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, 32, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
-        let mut flows = Vec::new();
-        for (client, dst) in [
-            ("192.0.2.3:44000", "198.51.100.7:443"),
-            ("192.0.2.4:44001", "198.51.100.8:443"),
-        ] {
-            let (client, dst) = (client.parse().unwrap(), dst.parse().unwrap());
-            let (flow, ack) = accept(&mut driver, &peers, client, dst, now);
-            receive(
-                &mut driver,
-                &peers,
-                &input(client, dst, 101, ack, tcp::ACK, b""),
-                now,
-            );
-            flows.push((flow, client));
-        }
-        for ((flow, _), size) in flows.iter().zip([16000, 3500]) {
-            assert_eq!(
-                driver
-                    .local
-                    .as_mut()
-                    .unwrap()
-                    .inner
-                    .stack
-                    .as_mut()
-                    .unwrap()
-                    .tcp_write(flow.flow_id(), &vec![0x42; size]),
-                Ok(size)
-            );
-        }
-        let mut receipts = Vec::new();
-        for (idx, (flow, client)) in flows.iter().enumerate() {
-            let t = driver.bulk_target(now).expect("eligible competing sender");
-            let demand = t.demand;
-            assert!((2..=8).contains(&demand));
-            if idx == 1 {
-                assert!(demand < 8, "short flow over-reserved: {demand}");
-            }
-            assert_eq!(t.address, client.ip());
-            let mut buffers = [[0; 1280]; 16];
-            let mut frames = buffers.each_mut().map(|b| &mut b[..]);
-            let n = driver
-                .materialize_burst_into(now, t, &mut frames, |_, tx, o| {
-                    assert_eq!(tx.flow, Some(flow.flow_id()));
-                    assert_eq!(o.flow_id(), tx.flow);
-                    receipts.push(o);
-                    Ok(())
-                })
-                .unwrap();
-            assert_eq!(n, demand);
-            for frame in &buffers[..n] {
-                assert_eq!(wire::packet_addresses(frame).unwrap().1, client.ip());
-            }
-        }
-        for mut o in receipts.into_iter().rev() {
-            assert!(driver.complete_local(&mut o));
-        }
-        drop(flows);
-        scope.shutdown(true);
-        driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn cached_output_cell_never_selects_another_clients_path() {
-        let now = Instant::now();
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, 16, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let mut flows = Vec::new();
-        for (client, destination) in [
-            ("192.0.2.3:44000", "198.51.100.7:443"),
-            ("[2001:db8::1]:44000", "[2001:db8::9]:443"),
-        ] {
-            let (flow, _) = accept(
-                &mut driver,
-                &authority,
-                client.parse().unwrap(),
-                destination.parse().unwrap(),
-                now,
-            );
-            let inner = &mut driver.local.as_mut().unwrap().inner;
-            let slot = inner.slot_index(flow.flow_id()).unwrap();
-            let cell = inner.slots[slot].as_ref().unwrap().peer_cell.unwrap();
-            flows.push((flow, slot, cell));
-        }
-        let (flow, slot, cell) = &flows[0];
-        let target = OutputTarget {
-            slot: Some(*slot),
-            address: flow.peer_addr().ip(),
-        };
-        let inner = &mut driver.local.as_mut().unwrap().inner;
-        for stale in [flows[1].2, usize::MAX] {
-            inner.slots[*slot].as_mut().unwrap().peer_cell = Some(stale);
-            let peer = inner.output_peer(target).unwrap();
-            assert_eq!(peer.address(), target.address);
-            assert_eq!(inner.slots[*slot].as_ref().unwrap().peer_cell, Some(*cell));
-        }
-        let local = inner.local_peers.as_ref().unwrap();
-        let lookups = local.lookup_steps.load(Ordering::Relaxed);
-        assert_eq!(inner.output_peer(target).unwrap().address(), target.address);
-        assert_eq!(
-            inner
-                .local_peers
-                .as_ref()
-                .unwrap()
-                .lookup_steps
-                .load(Ordering::Relaxed),
-            lookups
-        );
-        drop(flows);
-        scope.shutdown(true);
-        driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn eight_active_sources_do_not_probe_a_thousand_idle_peers() {
-        let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, mut owners) = capture_realm(1280, 1, 16, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let now = Instant::now();
-        let destination = "203.0.113.2:443".parse().unwrap();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let mut flow_peers = Vec::new();
-        let mut cx = Context::from_waker(Waker::noop());
-        for n in 0..1008 {
-            let client = SocketAddr::from(([10, 7, (n / 256) as u8, (n % 256) as u8], 45000));
-            let (flow, ack) = accept(&mut driver, &authority, client, destination, now);
-            receive(
-                &mut driver,
-                &authority,
-                &input(client, destination, 101, ack, tcp::ACK, b""),
-                now,
-            );
-            flow.mark_rx_admitted();
-            driver.finish_turn(&mut cx, now);
-            flow_peers.push((flow, ack));
-        }
-        let before = driver
-            .local
-            .as_ref()
-            .unwrap()
-            .inner
-            .local_peers
-            .as_ref()
-            .unwrap();
-        assert_eq!(before.index.len(), 1008);
-        assert_eq!(before.tcp.len(), 1008);
-        before.lookup_steps.store(0, Ordering::Relaxed);
-        let mut checked = None;
-        for (flow, ack) in &flow_peers[1000..] {
-            let packet = input(flow.peer_addr(), destination, 101, *ack, tcp::ACK, b"a");
-            let received = driver
-                .try_local_established(&packet, (now, now), path(), &authority, &mut checked)
-                .unwrap()
-                .unwrap();
-            assert!(received.taken_over && received.qualified_rx);
-        }
-        let state = driver
-            .local
-            .as_ref()
-            .unwrap()
-            .inner
-            .local_peers
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            state.lookup_steps.load(Ordering::Relaxed),
-            8,
-            "each accepted packet consults its one indexed peer"
-        );
-
-        // An actual reassembly timer has one ancillary source. No idle TCP source is visited.
-        let fragment = crate::xdp::routing_input::test_fragments();
-        driver
-            .reassemble_for_dispatch_with_peer(&fragment[0], now, now, None)
-            .unwrap();
-        let initial = driver
-            .local
-            .as_ref()
-            .unwrap()
-            .inner
-            .local_peers
-            .as_ref()
-            .unwrap()
-            .pending_visits;
-        assert!(scope.retains_source("192.0.2.1".parse().unwrap()));
-        driver.begin_turn(now + honk_netstack::FragmentLimits::default().timeout);
-        let state = driver
-            .local
-            .as_ref()
-            .unwrap()
-            .inner
-            .local_peers
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            state.pending_visits - initial,
-            1,
-            "one pending expiry quote, independent of the idle TCP fanout"
-        );
-        assert_eq!(state.index.len(), 1008);
-        assert_eq!(state.lookup_steps.load(Ordering::Relaxed), 8);
-        assert!(scope.retains_source(flow_peers[0].0.peer_addr().ip()));
-
-        drop(flow_peers);
-        scope.shutdown(true);
-        for _ in 0..(1008_usize.div_ceil(BATCH) + 1) {
-            driver.service_closing(
-                &mut cx,
-                now + honk_netstack::FragmentLimits::default().timeout,
-            );
-        }
-        assert!(scope.0.inner.lock().finished);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn udp_validated_during_close_reports_source_without_taking_over() {
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, 1, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let now = Instant::now();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let client = "192.0.2.1:45000".parse().unwrap();
-        let destination = "203.0.113.2:53".parse().unwrap();
-        let mut packet = [0; 128];
-        let len = wire::udp::emit_packet(&mut packet, client, destination, b"in flight").unwrap();
-        let (rx, report, work) = driver
-            .receive_realm_timed(
-                &packet[..len],
-                now,
-                now,
-                &mut None,
-                false,
-                |source, pending| {
-                    let hold = authority
-                        .retain(scope.scope(), source, path(), now, pending)
-                        .unwrap();
-                    scope.shutdown(true);
-                    Some(hold)
-                },
-            )
-            .unwrap();
-        assert!(matches!(rx, Rx::Dropped(DropReason::Stale)));
-        assert_eq!(report.source.unwrap().src, client);
-        assert!(!report.taken_over && !report.qualified_rx && work.is_none());
-        driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    fn direct_pair(
-        budget: &Arc<MemoryBudget>,
-    ) -> (
-        DirectAttach,
-        crate::control::direct_io::tcp::DirectObserver,
-        crate::relay::RelayProgress,
-        tokio::net::TcpStream,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        socket.set_nonblocking(true).unwrap();
-        server.set_nonblocking(true).unwrap();
-        let progress = crate::relay::RelayProgress {
-            upload: Arc::new(AtomicU64::new(0)),
-            download: Arc::new(AtomicU64::new(0)),
-            outbound: None,
-            first_response: None,
-            on_transfer: None,
-        };
-        let (binding, observer) = DirectAttach::new(
-            socket,
-            &progress,
-            DirectAttach::credit(|bytes| budget.reserve(bytes)).unwrap(),
-            true,
-        );
-        (
-            binding,
-            observer,
-            progress,
-            tokio::net::TcpStream::from_std(server).unwrap(),
-        )
-    }
-
-    #[tokio::test]
-    async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
-        use crate::control::direct_io::tcp::DirectOutcome;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (scope, owner, mut driver) = super::tests::physical();
-        let authority = PeerAuthority::new(Arc::new(true.into()), &scope.0.budget).unwrap();
-        let now = Instant::now();
-        let client = "192.0.2.1:45000".parse().unwrap();
-        let dst = "203.0.113.2:443".parse().unwrap();
-        let (mut flow, ack) = accept(&mut driver, &authority, client, dst, now);
-        let local = flow.local().unwrap().clone();
-        let (done, mut retired) = oneshot::channel();
-        flow.set_retirement_callback(move || done.send(()).unwrap())
-            .unwrap();
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, dst, 101, ack, tcp::ACK | tcp::FIN, b"a"),
-            now,
-        );
-        let wake = Arc::new(TurnWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        let mut cx = Context::from_waker(&waker);
-        driver.finish_turn(&mut cx, now);
-        let (attach, mut observer, progress, mut server) = direct_pair(&scope.0.budget);
-        server.shutdown().await.unwrap();
-        local.submit_direct(attach).unwrap();
-        assert!(observer.poll_update(&mut cx).is_pending());
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            poll_fn(|cx| {
-                if driver.poll_local_io(cx, now).unwrap() {
-                    cx.waker().wake_by_ref();
-                }
-                while let Poll::Ready((snapshot, outcome)) = observer.poll_update(cx) {
-                    if let Some(outcome) = outcome {
-                        assert!(snapshot.attached);
-                        assert!(matches!(outcome, DirectOutcome::Finished(Ok(_))));
-                        return Poll::Ready(());
-                    }
-                }
-                Poll::Pending
-            }),
-        )
-        .await
-        .unwrap();
-        let mut delivered = Vec::new();
-        server.read_to_end(&mut delivered).await.unwrap();
-        assert_eq!(delivered, b"a");
-        assert_eq!(progress.upload.load(Ordering::Relaxed), 1);
-        assert_ne!(local.0.flags.load(Ordering::Acquire) & CLOSE, 0);
-        assert!(
-            !driver
-                .local
-                .as_mut()
-                .unwrap()
-                .inner
-                .slot(flow.flow_id())
-                .unwrap()
-                .app_open
-        );
-        let shared = scope.0.local.get().unwrap();
-        shared.wake.register(&waker);
-        wake.0.store(false, Ordering::Relaxed);
-        local.cancel_direct();
-        assert_eq!(local.0.flags.load(Ordering::Acquire) & ABORT, 0);
-        let mut retiring = std::pin::pin!(flow.retire());
-        assert!(retiring.as_mut().poll(&mut cx).is_pending());
-        assert!(!wake.0.load(Ordering::Relaxed));
-        let mut bytes = [0; 1280];
-        let mut fin = loop {
-            let MaterializedOutput::Packet(output) = driver
-                .materialize_into(now, TxClass::Control, &mut bytes)
-                .unwrap()
-            else {
-                panic!("expected TCP FIN");
-            };
-            let ip = wire::parse_ip(&bytes[..output.l3_len]).unwrap();
-            let (header, _) = tcp::parse(&bytes[ip.payload]).unwrap();
-            if header.flags & tcp::FIN != 0 {
-                assert_eq!(header.seq, ack);
-                break output.owner;
-            }
-            let mut owner = output.owner;
-            driver.complete_local(&mut owner);
-        };
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, dst, 103, ack.wrapping_add(1), tcp::ACK, b""),
-            now,
-        );
-        driver.finish_turn(&mut cx, now);
-        shared.deliver_callbacks();
-        assert!(retired.try_recv().is_err());
-        assert!(driver.complete_local(&mut fin));
-        driver.finish_turn(&mut cx, now);
-        shared.deliver_callbacks();
-        retired.try_recv().unwrap();
-        retiring.await.unwrap();
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
-        use crate::control::direct_io::tcp::DirectOutcome;
-        use std::sync::Barrier;
-        use tokio::io::AsyncReadExt;
-
-        let (scope, owner, mut driver) = super::tests::physical();
-        let budget = &scope.0.budget;
-        let authority = PeerAuthority::new(Arc::new(true.into()), budget).unwrap();
-        let now = Instant::now();
-        let client = "192.0.2.1:45000".parse().unwrap();
-        let dst = "203.0.113.2:443".parse().unwrap();
-        let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
-        let payload = b"already buffered before cancellation";
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, dst, 101, ack, tcp::ACK, payload),
-            now,
-        );
-        let mut cx = Context::from_waker(Waker::noop());
-        driver.finish_turn(&mut cx, now);
-        let id = flow.flow_id();
-        let local = flow.local().unwrap();
-        let (attach, mut observer, progress, mut peer) = direct_pair(budget);
-        local.submit_direct(attach).unwrap();
-
-        let owner_state = driver.local.as_deref_mut().unwrap();
-        let gate = Barrier::new(2);
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                // Hold the real request until service_flow has consumed the ADMITTED flag.
-                // From that instruction to the claim it cannot process a second ABORT.
-                let request = local.0.request.lock();
-                local.mark_rx_admitted();
-                gate.wait();
-                let until = Instant::now() + Duration::from_secs(5);
-                while local.0.flags.load(Ordering::Acquire) & ADMITTED != 0 {
-                    assert!(Instant::now() < until, "worker did not consume its flags");
-                    std::thread::yield_now();
-                }
-                local.cancel_direct();
-                drop(request);
-            });
-            gate.wait();
-            owner_state.service_flow(&scope, id, FlowWork::App, now);
-        });
-
-        // A request serviced at the last dispatch slot is followed by this pump turn,
-        // before any queued cancellation is dispatched. Exercise the actual writev path.
-        let stack = owner_state.inner.stack.as_mut().unwrap();
-        owner_state.direct.service(stack, now).unwrap();
-        assert_eq!(progress.upload.load(Ordering::Relaxed), 0);
-        let (parts, count, _) = stack.tcp_peek_rx(id, payload.len()).unwrap();
-        assert!(
-            parts[..count]
-                .iter()
-                .flat_map(|part| part.iter())
-                .eq(payload)
-        );
-        let mut byte = [0];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), peer.read(&mut byte))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-        assert!(matches!(
-            observer.poll_update(&mut cx),
-            Poll::Ready((snapshot, Some(DirectOutcome::Cancelled))) if !snapshot.attached
-        ));
-        assert!(!driver.local_direct_attached(client, dst));
-        drop(flow);
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
-        use crate::control::direct_io::tcp::DirectOutcome;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let (scope, owner, mut driver) = super::tests::physical();
-        let budget = &scope.0.budget;
-        let authority = PeerAuthority::new(Arc::new(true.into()), budget).unwrap();
-        let now = Instant::now();
-        let client = "192.0.2.1:45000".parse().unwrap();
-        let dst = "203.0.113.2:443".parse().unwrap();
-        let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, dst, 101, ack, tcp::ACK, b""),
-            now,
-        );
-        let mut cx = Context::from_waker(Waker::noop());
-        driver.finish_turn(&mut cx, now);
-        let local = flow.local().unwrap();
-        let (attach, first, _, one) = direct_pair(budget);
-        let mut waiting = Box::pin(local.attach_direct(attach));
-        assert!(waiting.as_mut().poll(&mut cx).is_pending());
-        let (attach, second, _, two) = direct_pair(budget);
-        assert_eq!(
-            local.submit_direct(attach).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        drop(waiting);
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert!(!driver.local_direct_attached(client, dst));
-        for (mut observer, mut peer, byte) in [(first, one, 1), (second, two, 2)] {
-            let Poll::Ready((snapshot, Some(DirectOutcome::Fallback(socket)))) =
-                observer.poll_update(&mut cx)
-            else {
-                panic!("lost preattach socket");
-            };
-            assert!(!snapshot.attached);
-            let mut socket = tokio::net::TcpStream::from_std(socket).unwrap();
-            socket.write_all(&[byte]).await.unwrap();
-            assert_eq!(peer.read_u8().await.unwrap(), byte);
-            assert!(observer.poll_update(&mut cx).is_pending());
-        }
-        drop(flow);
-        scope.shutdown(true);
-        driver.service_closing(&mut cx, now);
-        assert!(owner.reclaim().await);
-        owner.run().await;
-    }
-
-    #[tokio::test]
-    async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
-        for abort in [false, true] {
-            for post_rx in [false, true] {
-                let (scope, owner, mut driver) = super::tests::physical();
-                let budget = &scope.0.budget;
-                let authority =
-                    PeerAuthority::new(Arc::new(AtomicBool::new(true)), budget).unwrap();
-                let now = Instant::now();
-                let dst = "203.0.113.2:443".parse().unwrap();
-                let clients = ["192.0.2.1:45000", "192.0.2.2:45000"].map(|s| s.parse().unwrap());
-                let [(direct, direct_ack), (mut remote, remote_ack)] =
-                    clients.map(|client| accept(&mut driver, &authority, client, dst, now));
-                let ids = [direct.flow_id(), remote.flow_id()];
-                for (client, ack) in clients.into_iter().zip([direct_ack, remote_ack]) {
-                    receive(
-                        &mut driver,
-                        &authority,
-                        &input(client, dst, 101, ack, tcp::ACK, b""),
-                        now,
-                    );
-                }
-                let mut cx = Context::from_waker(Waker::noop());
-                driver.finish_turn(&mut cx, now);
-                driver.begin_local_turn(&cx, now);
-                let (binding, mut observer, _progress, _server) = direct_pair(budget);
-                let mut direct_start = Box::pin(direct.local().unwrap().attach_direct(binding));
-                let mut remote_start = Box::pin(remote.attach_remote());
-                assert!(futures::poll!(&mut direct_start).is_pending());
-                assert!(futures::poll!(&mut remote_start).is_pending());
-                scope.shutdown(abort);
-
-                if post_rx {
-                    driver.poll_local_io(&mut cx, now).unwrap();
-                } else {
-                    driver.finish_turn(&mut cx, now);
-                }
-                for result in [
-                    futures::poll!(&mut direct_start),
-                    futures::poll!(&mut remote_start),
-                ] {
-                    assert!(
-                        matches!(result, Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionAborted)
-                    );
-                }
-                let Poll::Ready((
-                    snapshot,
-                    Some(crate::control::direct_io::tcp::DirectOutcome::Cancelled),
-                )) = observer.poll_update(&mut cx)
-                else {
-                    panic!("rejected Direct socket")
-                };
-                assert!(!snapshot.attached);
-                let inner = &mut driver.local.as_mut().unwrap().inner;
-                assert!(inner.closing);
-                assert_eq!(inner.aborted, abort);
-                if !abort {
-                    for id in ids {
-                        assert!(!inner.slot(id).unwrap().rx_admitted);
-                    }
-                }
-                drop((direct_start, remote_start));
-                drop((direct, remote));
-                scope.shutdown(true);
-                driver.service_closing(&mut cx, now);
-                assert!(owner.reclaim().await);
-                owner.run().await;
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
-        let budget = MemoryBudget::new(32 << 20);
-        let (realm, mut owners) = capture_realm(1280, 64, 1, 1, 1, &budget).unwrap();
-        let owner = owners.pop().unwrap();
-        let scope = realm.owners()[0].clone();
-        let mut driver = owner.hand_off();
-        driver.make_local(1).unwrap();
-        let now = Instant::now();
-        let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
-        let client = "192.0.2.1:45000".parse().unwrap();
-        let destination = "203.0.113.2:443".parse().unwrap();
-        let (mut flow, ack) = accept(&mut driver, &authority, client, destination, now);
-        let (pending_flow, _) = accept(
-            &mut driver,
-            &authority,
-            "192.0.2.2:45000".parse().unwrap(),
-            destination,
-            now,
-        );
-        let mut pending = Box::pin(pending_flow.local().unwrap().wait_established());
-        assert!(futures::poll!(&mut pending).is_pending());
-        let local = flow.local().unwrap().clone();
-        let (tx, mut retirement) = oneshot::channel();
-        flow.set_retirement_callback(move || {
-            let _ = tx.send(());
-        })
-        .unwrap();
-        let mut establishing = Box::pin(local.wait_established());
-        assert!(futures::poll!(&mut establishing).is_pending());
-        // Pull these SYN-ACKs before the first flow's payload queues a data ACK.
-        let direct_client = "192.0.2.3:45000".parse().unwrap();
-        let remote_client = "192.0.2.4:45000".parse().unwrap();
-        let (direct, direct_ack) = accept(&mut driver, &authority, direct_client, destination, now);
-        let (mut remote, remote_ack) =
-            accept(&mut driver, &authority, remote_client, destination, now);
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, destination, 101, ack, tcp::ACK, b"abc"),
-            now,
-        );
-        let mut cx = Context::from_waker(Waker::noop());
-        driver.finish_turn(&mut cx, now);
-        establishing.await.unwrap();
-        receive(
-            &mut driver,
-            &authority,
-            &input(direct_client, destination, 101, direct_ack, tcp::ACK, b""),
-            now,
-        );
-        receive(
-            &mut driver,
-            &authority,
-            &input(remote_client, destination, 101, remote_ack, tcp::ACK, b""),
-            now,
-        );
-        driver.finish_turn(&mut cx, now);
-
-        let (binding, mut observer, progress, mut server) = direct_pair(&budget);
-        let mut direct_start = Box::pin(direct.local().unwrap().attach_direct(binding));
-        let mut remote_start = Box::pin(remote.attach_remote());
-        assert!(futures::poll!(&mut direct_start).is_pending());
-        assert!(futures::poll!(&mut remote_start).is_pending());
-        let shared = scope.0.local.get().unwrap();
-        assert!(shared.has_ready.load(Ordering::Acquire));
-        // The requests woke the previous waker. Finishing below BATCH must wake the new
-        // device waker for the Direct pump queued by dispatch.
-        let wake = Arc::new(TurnWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
-        driver.finish_turn(&mut Context::from_waker(&waker), now);
-        assert!(wake.0.load(Ordering::Relaxed));
-        assert!(!shared.has_ready.load(Ordering::Acquire));
-        direct_start.await.unwrap();
-        remote_start.await.unwrap();
-        assert!(driver.local_direct_attached(direct_client, destination));
-        wake.0.store(false, Ordering::Relaxed);
-        driver.finish_turn(&mut Context::from_waker(&waker), now);
-        assert!(wake.0.load(Ordering::Relaxed), "pending Direct work alone");
-        remote.mark_rx_admitted();
-        driver.begin_local_turn(&cx, now);
-        driver.begin_turn(now);
-        receive(
-            &mut driver,
-            &authority,
-            &input(direct_client, destination, 101, direct_ack, tcp::ACK, b"rx"),
-            now,
-        );
-        driver.poll_local_io(&mut cx, now).unwrap();
-        assert_eq!(progress.upload.load(Ordering::Relaxed), 2);
-        driver.finish_turn(&mut cx, now);
-        let remote_packet = input(remote_client, destination, 101, remote_ack, tcp::ACK, b"r");
-        let report = receive(&mut driver, &authority, &remote_packet, now);
-        assert!(report.taken_over && report.qualified_rx);
-        driver.poll_local_io(&mut cx, now).unwrap();
-        let mut remote_byte = [0];
-        tokio::io::AsyncReadExt::read_exact(&mut remote, &mut remote_byte)
-            .await
-            .unwrap();
-        assert_eq!(&remote_byte, b"r");
-        let mut delivered = [0; 2];
-        tokio::io::AsyncReadExt::read_exact(&mut server, &mut delivered)
-            .await
-            .unwrap();
-        assert_eq!(&delivered, b"rx");
-        let mut remote_buf = [0; 1];
-        let mut remote_read = Box::pin(tokio::io::AsyncReadExt::read(&mut remote, &mut remote_buf));
-        assert!(futures::poll!(&mut remote_read).is_pending());
-
-        let mut attach = Box::pin(flow.attach_remote());
-        assert!(futures::poll!(&mut attach).is_pending());
-        let sender = scope.datagram_sender("203.0.113.2:53".parse().unwrap());
-        let mut reply = Box::pin(sender.send_to(b"funded TX", client));
-        assert!(futures::poll!(&mut reply).is_pending());
-        driver.begin_turn(now);
-        assert_eq!(reply.await.unwrap(), 9);
-        let mut exported = [None];
-        assert!(matches!(
-            driver.poll_outputs_class(&mut cx, TxClass::Bulk, &mut exported),
-            Poll::Ready(Some(1))
-        ));
-        let held = exported[0].take().unwrap();
-        driver.fail_local_applications();
-        let (_, direct_outcome) = poll_fn(|cx| observer.poll_update(cx)).await;
-        assert!(matches!(
-            direct_outcome,
-            Some(crate::control::direct_io::tcp::DirectOutcome::Cancelled)
-        ));
-        let mut byte = [0];
-        assert_eq!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                tokio::io::AsyncReadExt::read(&mut server, &mut byte)
-            )
-            .await
-            .unwrap()
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            remote_read.await.unwrap_err().kind(),
-            io::ErrorKind::ConnectionReset
-        );
-        assert_eq!(attach.await.unwrap_err().kind(), io::ErrorKind::Other);
-        assert_eq!(pending.await.unwrap_err().kind(), io::ErrorKind::Other);
-        assert_eq!(local.wait().await.unwrap_err().kind(), io::ErrorKind::Other);
-        assert!(matches!(
-            retirement.try_recv(),
-            Err(oneshot::error::TryRecvError::Empty)
-        ));
-        assert!(!owner.reclaim().await);
-        assert!(!scope.0.inner.lock().finished);
-        assert_eq!(
-            driver
-                .local
-                .as_ref()
-                .unwrap()
-                .inner
-                .ledger
-                .outstanding_tx()
-                .count(),
-            1
-        );
-        assert!(scope.retains_tcp(client, destination));
-        assert!(held.packet().ends_with(b"funded TX"));
-        drop((held, pending_flow, flow, direct, remote, driver));
-        owner.run().await;
-    }
-}
+mod source_work_tests;
 
 fn packet_source(packet: &[u8]) -> Option<IpAddr> {
     honk_netstack::wire::packet_addresses(packet)

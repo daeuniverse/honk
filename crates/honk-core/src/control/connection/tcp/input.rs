@@ -5,28 +5,22 @@ use crate::observe::meter::CoreFlowMeter;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::ProxyStream;
 use honk_outbound::runtime::flow_observation::{self, FlowObserver};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 // Boxing the packet stream would allocate for each packet-backed TCP flow.
 #[allow(clippy::large_enum_variant)]
-pub(super) enum TcpInput {
-    Kernel(TcpStream),
-    Packet(FlowIo),
+pub(super) enum IngressStream<K = TcpStream, P = FlowIo> {
+    Kernel(K),
+    Packet(P),
 }
 
 // Bound what each shared connection future carries, including non-Host connections.
 #[cfg(all(packet_datapath, target_pointer_width = "64"))]
 const _: () = assert!(size_of::<TcpFlow>() <= 448);
 
-pub(super) enum TcpFlow {
-    Kernel(super::super::handoff::TcpFlowGuard),
-    Packet(PacketFlow),
-}
+pub(super) type TcpFlow = IngressStream<super::super::handoff::TcpFlowGuard, PacketFlow>;
 
 pub(super) struct PacketFlow {
-    stream: FlowIo,
+    pub(super) stream: FlowIo,
     tracker: Arc<ConnectionTracker>,
     tracker_id: Option<uuid::Uuid>,
     completion_installed: bool,
@@ -176,7 +170,6 @@ impl TcpFlow {
         })
     }
 
-    #[cfg(packet_datapath)]
     pub(super) fn packet_stream(&self) -> Option<&FlowIo> {
         match self {
             Self::Packet(p) => Some(&p.stream),
@@ -194,25 +187,16 @@ impl TcpFlow {
     }
 
     pub(super) fn packet_source(&self) -> Option<&crate::control::netstack::SourceWork> {
-        match self {
-            Self::Kernel(_) => None,
-            Self::Packet(flow) => flow.stream.packet_source(),
-        }
+        self.packet_stream().and_then(FlowIo::packet_source)
     }
 
     pub(super) fn packet_memory_budget(&self) -> Option<&Arc<MemoryBudget>> {
-        match self {
-            Self::Kernel(_) => None,
-            Self::Packet(flow) => Some(flow.stream.memory_budget()),
-        }
+        self.packet_stream().map(FlowIo::memory_budget)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn local(&self) -> Option<&crate::control::netstack::local::LocalFlow> {
-        match self {
-            Self::Kernel(_) => None,
-            Self::Packet(flow) => flow.stream.local(),
-        }
+        self.packet_stream().and_then(FlowIo::local)
     }
 
     pub(super) async fn sniff(&mut self) -> std::io::Result<sniffing::SniffResult> {
@@ -220,16 +204,19 @@ impl TcpFlow {
         if let Some(local) = self.local() {
             return local.sniff().await;
         }
-        Ok(sniffing::sniff_tcp(self).await)
+        Ok(match self {
+            Self::Kernel(flow) => sniffing::sniff_tcp(flow.stream_mut()).await,
+            Self::Packet(flow) => sniffing::sniff_tcp(&mut flow.stream).await,
+        })
     }
 
     pub(super) fn mark_packet_rx_admitted(&self) {
-        if let Self::Packet(flow) = self {
+        if let Some(stream) = self.packet_stream() {
             #[cfg(target_os = "linux")]
-            if flow.stream.local().is_some() {
+            if stream.is_local() {
                 return;
             }
-            flow.stream.mark_rx_admitted();
+            stream.mark_rx_admitted();
         }
     }
 
@@ -304,7 +291,7 @@ impl TcpFlow {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn relay_owned(
+    pub(super) async fn relay(
         mut self,
         direct: Option<&mut DirectRelay<'_>>,
         mut proxy: ProxyStream,
@@ -330,8 +317,7 @@ impl TcpFlow {
                 close,
                 worker,
             );
-            let operation = observe_relay(observer, operation);
-            let result = operation.await;
+            let result = observe_relay(observer, operation).await;
             return Some((self, result));
         }
 
@@ -367,8 +353,7 @@ impl TcpFlow {
                     )
                     .await
                 };
-                let operation = observe_relay(observer.as_ref(), operation);
-                let result = operation.await;
+                let result = observe_relay(observer.as_ref(), operation).await;
                 (Self::Packet(flow), result)
             }
         };
@@ -402,10 +387,9 @@ impl TcpFlow {
                 );
                 return relay_until_close(close, relay).await;
             }
-            relay_until_close(close, self.relay(proxy, client, destination, progress)).await
+            relay_until_close(close, self.relay_io(proxy, client, destination, progress)).await
         };
-        let operation = observe_relay(observer, operation);
-        let result = operation.await;
+        let result = observe_relay(observer, operation).await;
         Some((self, result))
     }
 
@@ -501,7 +485,7 @@ impl TcpFlow {
         result
     }
 
-    pub(super) async fn relay(
+    pub(super) async fn relay_io(
         &mut self,
         proxy: ProxyStream,
         client: SocketAddr,
@@ -563,45 +547,5 @@ pub(super) async fn observe_relay<T>(
     match observer {
         Some(observer) => observer.scope(operation).await,
         None => operation.await,
-    }
-}
-
-impl AsyncRead for TcpFlow {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Kernel(flow) => Pin::new(flow.stream_mut()).poll_read(cx, buffer),
-            Self::Packet(flow) => Pin::new(&mut flow.stream).poll_read(cx, buffer),
-        }
-    }
-}
-
-impl AsyncWrite for TcpFlow {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match &mut *self {
-            Self::Kernel(flow) => Pin::new(flow.stream_mut()).poll_write(cx, buffer),
-            Self::Packet(flow) => Pin::new(&mut flow.stream).poll_write(cx, buffer),
-        }
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Kernel(flow) => Pin::new(flow.stream_mut()).poll_flush(cx),
-            Self::Packet(flow) => Pin::new(&mut flow.stream).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match &mut *self {
-            Self::Kernel(flow) => Pin::new(flow.stream_mut()).poll_shutdown(cx),
-            Self::Packet(flow) => Pin::new(&mut flow.stream).poll_shutdown(cx),
-        }
     }
 }

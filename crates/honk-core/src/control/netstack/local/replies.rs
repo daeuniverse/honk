@@ -355,8 +355,8 @@ impl PacketDriver {
     pub(crate) fn pending_udp_scope(&self) -> Option<PacketScope> {
         let owner = self.local.as_ref()?;
         if !owner.generated_udp
-            || owner.inner.closing
-            || owner.inner.finished
+            || owner.inner.custody.closing
+            || owner.inner.custody.finished
             || !self
                 .scope
                 .0
@@ -639,6 +639,7 @@ impl LocalOwner {
         let state = &mut *grant.inner;
         let index = state.index(lease);
         let tx = state
+            .protocol
             .stack
             .as_mut()
             .expect("live UDP stack")
@@ -646,7 +647,7 @@ impl LocalOwner {
                 route.source,
                 route.client,
                 payload,
-                state.cpu_tx_caps,
+                state.protocol.cpu_tx_caps,
                 frame,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

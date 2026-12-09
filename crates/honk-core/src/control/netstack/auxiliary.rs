@@ -209,7 +209,9 @@ impl PacketDriver {
                 if !inner.finished || inner.rights == Rights::Driven {
                     return Err(invalid("packet driver has not returned"));
                 }
-                if inner.binding_drained() && aux.work.load(Ordering::SeqCst) == WORK_CLOSED {
+                if inner.active().is_some_and(Inner::binding_drained)
+                    && aux.work.load(Ordering::SeqCst) == WORK_CLOSED
+                {
                     break;
                 }
             }
@@ -230,8 +232,9 @@ impl PacketDriver {
             return Err(closed());
         }
         aux.close();
-        inner.turn_needs_scan = None;
-        inner.abort();
+        let active = inner.active_mut().expect("auxiliary protocol");
+        active.turn_needs_scan = None;
+        active.abort();
         shared.stack_present.store(false, Ordering::Release);
         let mut wakes = Shared::events(&mut inner, None);
         Shared::wake_terminal_waiters(&mut inner, WaitFor::Credit, &mut wakes);
@@ -258,7 +261,7 @@ impl PacketDriver {
                     let inner = self.scope.0.inner.lock();
                     if inner.closing || inner.rights != Rights::Driven { return Poll::Ready(Err(closed())); }
                     if !inner.aborted { return Poll::Ready(Err(invalid("active auxiliary scope"))); }
-                    if inner.binding_drained() && aux.work.load(Ordering::SeqCst) == WORK_CLOSED {
+                    if inner.active().is_some_and(Inner::binding_drained) && aux.work.load(Ordering::SeqCst) == WORK_CLOSED {
                         Poll::Ready(Ok(()))
                     } else {
                         Poll::Pending
@@ -274,8 +277,8 @@ impl PacketDriver {
     fn release_host_lookup(&self) {
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         {
-            let mut inner = self.scope.0.inner.lock();
-            if inner.finished {
+            let mut inner = self.scope.0.protocol().expect("auxiliary protocol");
+            if inner.custody.finished {
                 inner.host_process.take();
             } else if let Some(binding) = &mut inner.host_process {
                 binding.release_lookup();
@@ -293,11 +296,11 @@ impl PacketDriver {
             .auxiliary
             .as_ref()
             .ok_or_else(|| invalid("ordinary packet scope"))?;
-        let mut inner = shared.inner.lock();
-        if inner.closing || inner.rights != Rights::Driven {
+        let mut inner = shared.protocol().expect("auxiliary protocol");
+        if inner.custody.closing || inner.custody.rights != Rights::Driven {
             return Err(closed());
         }
-        if !inner.aborted
+        if !inner.custody.aborted
             || !inner.binding_drained()
             || aux.work.load(Ordering::SeqCst) != WORK_CLOSED
         {
@@ -333,7 +336,7 @@ impl PacketDriver {
         inner.pending_closes = 0;
         inner.reap_pending = false;
         inner.next_tx = TxClass::Control;
-        inner.aborted = false;
+        inner.custody.aborted = false;
         aux.stamp.store(stamp, Ordering::SeqCst);
         aux.work.store(0, Ordering::SeqCst);
         self.fallback = None;
@@ -345,11 +348,11 @@ impl PacketDriver {
 #[cfg(packet_datapath)]
 impl Inner {
     pub(super) fn binding_drained(&self) -> bool {
-        self.slots.iter().all(Option::is_none)
-            && self.source_work.is_empty()
-            && self.waiters.iter().all(Option::is_none)
-            && self.queued == 0
-            && self.ledger.outstanding_tx().next().is_none()
-            && self.stack.as_ref().is_none_or(Stack::is_quiescent)
+        self.protocol.slots.iter().all(Option::is_none)
+            && self.custody.source_work.is_empty()
+            && self.protocol.waiters.iter().all(Option::is_none)
+            && self.protocol.queued == 0
+            && self.protocol.ledger.outstanding_tx().next().is_none()
+            && self.protocol.stack.as_ref().is_none_or(Stack::is_quiescent)
     }
 }

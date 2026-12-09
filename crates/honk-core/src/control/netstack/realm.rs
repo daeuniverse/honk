@@ -51,15 +51,15 @@ impl PacketRealm {
         admission: Arc<std::sync::atomic::AtomicBool>,
     ) -> io::Result<()> {
         for scope in self.owners() {
-            let mut inner = scope.0.inner.lock();
-            if inner.capture_admission.is_some()
+            let mut inner = scope.0.protocol().expect("startup protocol");
+            if inner.custody.capture_admission.is_some()
                 || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
             {
                 return Err(invalid(
                     "capture admission fence requires an unstarted realm",
                 ));
             }
-            inner.capture_admission = Some(Arc::clone(&admission));
+            inner.custody.capture_admission = Some(Arc::clone(&admission));
         }
         Ok(())
     }
@@ -103,8 +103,8 @@ impl PacketRealm {
     #[cfg(target_os = "linux")]
     pub(crate) fn enable_tun_uso_before_start(&mut self) {
         for scope in self.owners() {
-            let mut inner = scope.0.inner.lock();
-            debug_assert!(inner.rights == Rights::Task);
+            let mut inner = scope.0.protocol().expect("startup protocol");
+            debug_assert!(inner.custody.rights == Rights::Task);
             inner.cpu_tx_caps.uso4 = true;
             inner.cpu_tx_caps.uso6 = true;
         }
@@ -530,17 +530,16 @@ impl PacketRealm {
         let [first, second] = self.owners() else {
             return false;
         };
-        let Some(first_window) = OutputWindowGrowth::reserve(first, &first.0.inner.lock()) else {
+        let reserve =
+            |scope: &PacketScope| OutputWindowGrowth::reserve(scope, &*scope.0.protocol()?);
+        let Some((a, b)) = reserve(first).and_then(|a| Some((a, reserve(second)?))) else {
             return false;
         };
-        let Some(second_window) = OutputWindowGrowth::reserve(second, &second.0.inner.lock())
-        else {
-            return false;
-        };
-        let first_frames = first_window.layout.allocate(first_window.retained_frames);
-        let second_frames = second_window.layout.allocate(second_window.retained_frames);
-        first_window.install(&mut first.0.inner.lock(), first_frames);
-        second_window.install(&mut second.0.inner.lock(), second_frames);
+        for (scope, window) in [(first, a), (second, b)] {
+            let frames = window.layout.allocate(window.retained_frames);
+            let mut inner = scope.0.protocol().expect("startup protocol");
+            window.install(&mut inner, frames);
+        }
         true
     }
 }
@@ -560,7 +559,11 @@ impl PacketDriver {
             return false;
         }
         let first = &drivers[0];
-        let Some(resources) = first.local.as_ref().and_then(|o| o.inner.resources.clone()) else {
+        let Some(resources) = first
+            .local
+            .as_ref()
+            .and_then(|o| o.inner.custody.resources.clone())
+        else {
             return false;
         };
         let Some(dir) = &resources.directory else {
@@ -573,7 +576,7 @@ impl PacketDriver {
                 && d.local
                     .as_ref()
                     .filter(|o| o.udp_ready_for_growth())
-                    .and_then(|o| o.inner.resources.as_ref())
+                    .and_then(|o| o.inner.custody.resources.as_ref())
                     .is_some_and(|r| Arc::ptr_eq(r, &resources))
         }) {
             return false;
@@ -613,9 +616,15 @@ impl PacketDriver {
                 .zip(growth.into_iter().flatten())
             {
                 let frames = window.layout.allocate(window.retained_frames);
-                std::mem::swap(&mut owner.inner.source_work, &mut parked.source_work);
+                std::mem::swap(
+                    &mut owner.inner.custody.source_work,
+                    &mut parked.source_work,
+                );
                 window.install(&mut owner.inner, frames);
-                std::mem::swap(&mut owner.inner.source_work, &mut parked.source_work);
+                std::mem::swap(
+                    &mut owner.inner.custody.source_work,
+                    &mut parked.source_work,
+                );
                 metadata.install(owner, scope);
             }
         };
@@ -664,15 +673,16 @@ impl OutputWindowGrowth {
             (CAPTURE_CONTROL_FRAMES / 2, CAPTURE_WIDE_BULK_FRAMES / 2)
         };
         if inner
+            .custody
             .capture_admission
             .as_ref()
             .is_none_or(|gate| gate.load(Ordering::Acquire))
-            || inner.closing
+            || inner.custody.closing
             || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
             || inner.queued != 0
             || inner.slots.iter().any(Option::is_some)
             || inner.peer_end != 0
-            || !inner.source_work.is_empty()
+            || !inner.custody.source_work.is_empty()
             || ledger.control_free != control
             || ledger.bulk_free != bulk
             || !ledger.is_drained()
@@ -703,7 +713,7 @@ impl OutputWindowGrowth {
                 if error == honk_datapath::buffer::LedgerError::BudgetExhausted
                     && let Some(local) = scope.0.local.get()
                 {
-                    local.drain_pool();
+                    local.pool.drain();
                     return FrameLedger::new(layout.config, budget);
                 }
                 Err(error)
@@ -721,7 +731,7 @@ impl OutputWindowGrowth {
     fn install(self, inner: &mut Inner, frames: ScopeFrames) {
         let mut ledger = self.ledger;
         // Shutdown may finish the shared scope before the coordinator opens capture.
-        if inner.finished {
+        if inner.custody.finished {
             ledger.close();
         }
         let old_frames = frames.exchange(inner);

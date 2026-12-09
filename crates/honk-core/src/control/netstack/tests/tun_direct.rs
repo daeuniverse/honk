@@ -137,8 +137,8 @@ async fn closed_half_open_cancels_direct_without_attaching_the_socket() {
     let state = || {
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -218,7 +218,7 @@ async fn optional_second_queue_budget_refusal_refunds_the_first() {
     assert_eq!(budget.used(), pressured);
     for d in &drivers {
         assert!(d.tun_pump.is_none());
-        assert!(d.scope.0.inner.lock().tun_direct.is_none());
+        assert!(d.scope.0.protocol().unwrap().tun_direct.is_none());
     }
     drop(held);
     let dst = "192.0.2.1:53".parse().unwrap();

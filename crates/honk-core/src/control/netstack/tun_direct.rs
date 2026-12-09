@@ -2,6 +2,18 @@ use super::*;
 use crate::control::direct_io::tcp::{DirectAttach, DirectHandle, DirectReactor, DirectStep};
 use std::collections::VecDeque;
 
+pub(super) struct DirectBindings;
+
+impl DirectBindings {
+    pub(super) fn vacant(
+        id: FlowId,
+        current: Option<FlowId>,
+        slot: &mut Option<DirectHandle>,
+    ) -> Option<&mut Option<DirectHandle>> {
+        (current == Some(id) && slot.is_none()).then_some(slot)
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     id: Option<FlowId>,
@@ -13,16 +25,12 @@ struct Entry {
 
 pub(super) struct Bindings {
     entries: Box<[Entry]>,
-    ready: VecDeque<FlowId>,
+    pub(super) ready: VecDeque<FlowId>,
     fence: Arc<DirectRelayFence>,
     _memory: MemoryReservation,
 }
 
 impl Bindings {
-    pub(super) fn pending(&self) -> bool {
-        !self.ready.is_empty()
-    }
-
     fn clear(&mut self, id: FlowId) {
         let entry = &mut self.entries[id.index()];
         if entry.id == Some(id) {
@@ -77,7 +85,12 @@ impl PacketDriver {
                     _memory: memory,
                 };
                 driver.tun_pump = Some(Box::new(reactor));
-                driver.scope.0.inner.lock().tun_direct = Some(Box::new(bindings));
+                driver
+                    .scope
+                    .0
+                    .protocol()
+                    .expect("original TUN driver")
+                    .tun_direct = Some(Box::new(bindings));
             }
             Ok(fence)
         };
@@ -109,10 +122,9 @@ impl PacketDriver {
     pub(in crate::control) fn tun_direct_attached(&self) -> bool {
         self.scope
             .0
-            .inner
-            .lock()
-            .tun_direct
-            .as_ref()
+            .protocol()
+            .as_deref()
+            .and_then(|s| s.tun_direct.as_deref())
             .is_some_and(|b| b.entries.iter().any(|e| e.active.is_some()))
     }
 
@@ -135,7 +147,11 @@ impl PacketDriver {
         let Some(mut reactor) = self.tun_pump.take() else {
             return;
         };
-        let bindings = self.scope.0.inner.lock().tun_direct.take();
+        let bindings = self
+            .scope
+            .0
+            .protocol()
+            .and_then(|mut s| s.tun_direct.take());
         if let Some(mut b) = bindings {
             b.fence.close();
             for e in &mut b.entries {
@@ -158,8 +174,8 @@ impl PacketDriver {
         reactor.poll_ready(cx)?;
         let shared = &self.scope.0;
         for _ in 0..BATCH {
-            let mut inner = shared.inner.lock();
-            if inner.closing || inner.stack.is_none() {
+            let mut inner = shared.protocol().expect("prepared TUN driver");
+            if inner.custody.closing || inner.stack.is_none() {
                 drop(inner);
                 self.close_tun_direct();
                 return Ok(false);
@@ -180,7 +196,10 @@ impl PacketDriver {
             entry.queued = false;
             let cancel = entry.cancel || b.fence.state.load(Ordering::Acquire) & RELAY_CLOSED != 0;
             if let Some(attach) = entry.request.take() {
-                if cancel || attach.cancelled() {
+                if cancel
+                    || attach.cancelled()
+                    || matches!(state, None | Some(honk_netstack::TcpState::Closed))
+                {
                     b.clear(id);
                     drop(inner);
                     attach.cancel();
@@ -190,25 +209,23 @@ impl PacketDriver {
                     entry.request = Some(attach);
                     continue;
                 }
-                if matches!(state, None | Some(honk_netstack::TcpState::Closed)) {
+                let registered = match DirectBindings::vacant(id, entry.id, &mut entry.active) {
+                    Some(slot) => reactor
+                        .attach_deferred(id, attach, now)
+                        .map(|(handle, wake)| {
+                            *slot = Some(handle);
+                            wake
+                        }),
+                    None => Err(attach),
+                };
+                if registered.is_err() {
                     b.clear(id);
-                    drop(inner);
-                    attach.cancel();
-                    continue;
                 }
-                match reactor.attach_deferred(id, attach, now) {
-                    Ok((handle, wake)) => {
-                        entry.active = Some(handle);
-                        drop(inner);
-                        if let Some(wake) = wake {
-                            wake.wake();
-                        }
-                    }
-                    Err(attach) => {
-                        b.clear(id);
-                        drop(inner);
-                        attach.reject();
-                    }
+                drop(inner);
+                match registered {
+                    Ok(Some(wake)) => wake.wake(),
+                    Ok(None) => (),
+                    Err(attach) => attach.reject(),
                 }
             } else if let Some(handle) = entry.active {
                 if cancel {
@@ -227,7 +244,7 @@ impl PacketDriver {
         while reactor.has_tcp_work(&turn, now) {
             // The guard ends before any external wake, terminal send, or next pump quota.
             let action = {
-                let mut inner = shared.inner.lock();
+                let mut inner = shared.protocol().expect("prepared TUN driver");
                 let Some(stack) = inner.stack.as_mut() else {
                     drop(inner);
                     self.close_tun_direct();
@@ -239,14 +256,8 @@ impl PacketDriver {
                 }
                 step
             };
-            match action {
-                DirectStep::Idle => break,
-                DirectStep::More(wake) => {
-                    if let Some(w) = wake {
-                        w.wake();
-                    }
-                }
-                DirectStep::Finished(_, terminal) => terminal.publish(),
+            if !action.publish() {
+                break;
             }
         }
         if !shared.stack_present.load(Ordering::Acquire) {
@@ -262,17 +273,19 @@ impl FlowIo {
     pub(in crate::control) fn tun_direct_fence(&self) -> Option<Arc<DirectRelayFence>> {
         self.scope
             .0
-            .inner
-            .lock()
-            .tun_direct
-            .as_ref()
+            .protocol()
+            .as_deref()
+            .and_then(|s| s.tun_direct.as_deref())
             .map(|b| b.fence.clone())
     }
     pub(in crate::control) fn submit_tun_direct(&self, attach: DirectAttach) {
         let id = self.flow_id();
         let mut request = Some(attach);
         let cancelled = self.scope.0.with(|inner| {
-            if inner.closing || inner.aborted || self.binding != self.scope.binding() {
+            if inner.custody.closing
+                || inner.custody.aborted
+                || self.binding != self.scope.binding()
+            {
                 return true;
             }
             if !inner
@@ -297,7 +310,7 @@ impl FlowIo {
             false
         });
         if let Some(attach) = request {
-            if cancelled {
+            if cancelled.unwrap_or(true) {
                 attach.cancel()
             } else {
                 attach.reject()

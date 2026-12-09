@@ -95,7 +95,7 @@ impl ControlPlaneHandle {
                 biased;
                 _ = stop => None,
                 result = self.serve_tcp_input(
-                    TcpInput::Packet(stream), client, destination, None, None, Some(&mut worker),
+                    IngressStream::Packet(stream), (client, destination), TcpOwner::Worker(&mut worker),
                 ) => Some(result),
             }
         })
@@ -125,66 +125,82 @@ impl ControlPlaneHandle {
     }
 }
 
-pub(super) enum DirectStart {
-    Submitted(DirectObserver, MemoryReservation, Option<DirectRelayLease>),
-    Remote(ProxyStream),
-    Closed,
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the unsubmitted original flow and socket must be returned without allocating"
+)]
+pub(super) enum ReactorHandoff {
+    HandedOff(
+        TcpFlow,
+        DirectObserver,
+        MemoryReservation,
+        Option<DirectRelayLease>,
+    ),
+    Relay(TcpFlow, ProxyStream),
+    Closed(TcpFlow),
 }
 
-pub(super) fn start_direct(
-    flow: &FlowIo,
-    socket: ProxyStream,
-    progress: &relay::RelayProgress,
-    observe_live: bool,
-    close: Option<&Arc<CloseSignal>>,
-) -> io::Result<DirectStart> {
-    if close.is_some_and(|signal| signal.cancelled().now_or_never().is_some()) {
-        flow.retirement().abort();
-        return Ok(DirectStart::Closed);
-    }
-    let Some(job_credit) = reserve_job(flow, WorkerDirect::finish) else {
-        return Ok(DirectStart::Remote(socket));
-    };
-    #[cfg(target_os = "linux")]
-    let socket_credit = flow.local().map(|local| local.reserve_direct());
-    #[cfg(not(target_os = "linux"))]
-    let socket_credit = None;
-    let socket_credit = socket_credit
-        .unwrap_or_else(|| DirectAttach::credit(|bytes| flow.try_reserve_memory(bytes)));
-    let Some(socket_credit) = socket_credit else {
-        return Ok(DirectStart::Remote(socket));
-    };
-    let lease = if !flow.is_local() {
-        let Some(fence) = flow.tun_direct_fence() else {
-            return Ok(DirectStart::Remote(socket));
+impl TcpFlow {
+    pub(super) fn try_handoff_reactor(
+        self,
+        socket: ProxyStream,
+        selected: bool,
+        progress: &relay::RelayProgress,
+        observe_live: bool,
+        close: Option<&Arc<CloseSignal>>,
+        refused: impl FnOnce(bool),
+    ) -> io::Result<ReactorHandoff> {
+        if !selected || !socket.is_unowned_tcp() {
+            return Ok(ReactorHandoff::Relay(self, socket));
+        }
+        let flow = self.packet_stream().expect("reactor-owned packet ingress");
+        let fallback = |flow: TcpFlow, socket| {
+            refused(flow.is_local());
+            Ok(ReactorHandoff::Relay(flow, socket))
         };
-        let Some(lease) = fence.try_join_lease() else {
-            return Ok(DirectStart::Closed);
+        if close.is_some_and(|signal| signal.cancelled().now_or_never().is_some()) {
+            flow.retirement().abort();
+            return Ok(ReactorHandoff::Closed(self));
+        }
+        let Some(job_credit) = reserve_job(flow, WorkerDirect::finish) else {
+            return fallback(self, socket);
         };
-        Some(lease)
-    } else {
-        None
-    };
-    let socket = match socket.into_tcp_stream() {
-        Ok(socket) => socket.into_std()?,
-        Err(socket) => return Ok(DirectStart::Remote(socket)),
-    };
-    #[cfg(target_os = "linux")]
-    if let Some(local) = flow.local() {
-        let (attach, observer) = DirectAttach::new(socket, progress, socket_credit, observe_live);
-        return match local.submit_direct(attach) {
-            Ok(()) => Ok(DirectStart::Submitted(observer, job_credit, None)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                Ok(DirectStart::Submitted(observer, job_credit, None))
+        let Some(socket_credit) = DirectAttach::credit(|n| flow.try_reserve_memory(n)) else {
+            return fallback(self, socket);
+        };
+        let lease = if !flow.is_local() {
+            let Some(fence) = flow.tun_direct_fence() else {
+                return fallback(self, socket);
+            };
+            let Some(lease) = fence.try_join_lease() else {
+                return Ok(ReactorHandoff::Closed(self));
+            };
+            Some(lease)
+        } else {
+            None
+        };
+        let socket = match socket.into_tcp_stream() {
+            Ok(socket) => socket.into_std()?,
+            Err(socket) => return fallback(self, socket),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(local) = flow.local() {
+            let (attach, observer) =
+                DirectAttach::new(socket, progress, socket_credit, observe_live);
+            if let Err(error) = local.submit_direct(attach) {
+                match error.kind() {
+                    io::ErrorKind::WouldBlock => (),
+                    io::ErrorKind::ConnectionAborted => return Ok(ReactorHandoff::Closed(self)),
+                    _ => return Err(error),
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => Ok(DirectStart::Closed),
-            Err(e) => Err(e),
-        };
+            return Ok(ReactorHandoff::HandedOff(self, observer, job_credit, None));
+        }
+        let (attach, observer) =
+            DirectAttach::new_with_ack(socket, progress, socket_credit, observe_live, true);
+        flow.submit_tun_direct(attach);
+        Ok(ReactorHandoff::HandedOff(self, observer, job_credit, lease))
     }
-    let (attach, observer) =
-        DirectAttach::new_with_ack(socket, progress, socket_credit, observe_live, true);
-    flow.submit_tun_direct(attach);
-    Ok(DirectStart::Submitted(observer, job_credit, lease))
 }
 
 fn reserve_job<F: Future<Output = ()>>(
@@ -382,7 +398,7 @@ impl WorkerDirect {
         let progress = self.copy_progress();
         let (client, destination) = self.endpoints;
         let proxy = ProxyStream::new(Box::new(socket), destination, None);
-        let relay = self.flow.relay(proxy, client, destination, progress);
+        let relay = self.flow.relay_io(proxy, client, destination, progress);
         let relay = input::observe_relay(self.relay_observer.as_ref(), relay);
         RelayCompletion::Relayed(relay.await)
     }

@@ -46,6 +46,8 @@ pub(in crate::control) mod observation;
 pub(super) use context::{ConnectionGuard, ControlPlaneHandle};
 
 mod tcp;
+#[cfg(all(test, feature = "rprx"))]
+pub(crate) use tcp::relay_kernel_fixture;
 
 mod udp;
 

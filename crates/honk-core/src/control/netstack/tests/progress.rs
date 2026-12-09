@@ -63,7 +63,7 @@ fn graceful_drain_retains_fragment_timeout_and_its_icmp_output() {
         scope.shutdown(false);
         scope.drive(now);
         assert!(
-            !scope.0.inner.lock().finish(),
+            !scope.0.protocol().unwrap().finish(),
             "incomplete IP reassembly still owns a timeout"
         );
         scope.drive(now + Duration::from_secs(11));
@@ -80,11 +80,11 @@ fn graceful_drain_retains_fragment_timeout_and_its_icmp_output() {
             &first[..if source.is_ipv6() { 56 } else { 28 }]
         );
         assert!(
-            !scope.0.inner.lock().finish(),
+            !scope.0.protocol().unwrap().finish(),
             "exported ICMP storage is still owned"
         );
         response.release();
-        assert!(scope.0.inner.lock().finish());
+        assert!(scope.0.protocol().unwrap().finish());
     }
 }
 
@@ -117,7 +117,7 @@ async fn graceful_fragmented_udp_drain_preserves_every_accepted_byte() {
             }
             output.release();
         }
-        if scope.0.inner.lock().finish() {
+        if scope.0.protocol().unwrap().finish() {
             break;
         }
     }
@@ -192,8 +192,8 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
     for _ in 0..8 {
         let cwnd = scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -234,8 +234,8 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
     assert!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -270,8 +270,8 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
     let deadline = driver.deadline();
     let blocked = scope
         .0
-        .inner
-        .lock()
+        .protocol()
+        .unwrap()
         .stack
         .as_ref()
         .unwrap()
@@ -290,9 +290,16 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
         assert_eq!(driver.deadline(), deadline);
         assert_eq!(
             driver.deadline(),
-            scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout()
+            scope
+                .0
+                .protocol()
+                .unwrap()
+                .stack
+                .as_ref()
+                .unwrap()
+                .poll_timeout()
         );
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().unwrap();
         let after = inner.stack.as_ref().unwrap().tcp_stats(id).unwrap();
         assert_eq!(
             (
@@ -328,8 +335,8 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -338,5 +345,5 @@ fn direct_rack_deferral_preserves_deadline_credit_and_original_retransmissions()
             .outstanding_bytes,
         0
     );
-    assert_eq!(scope.0.inner.lock().queued, 0);
+    assert_eq!(scope.0.protocol().unwrap().queued, 0);
 }

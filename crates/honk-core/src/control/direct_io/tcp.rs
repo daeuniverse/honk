@@ -149,6 +149,18 @@ pub(crate) enum DirectStep {
     Finished(FlowId, Completion),
 }
 
+impl DirectStep {
+    pub(crate) fn publish(self) -> bool {
+        match self {
+            Self::Idle => return false,
+            Self::More(Some(wake)) => wake.wake(),
+            Self::More(None) => (),
+            Self::Finished(_, terminal) => terminal.publish(),
+        }
+        true
+    }
+}
+
 pub(crate) struct Completion(observation::Progress, anyhow::Result<RelayStats>);
 
 impl Completion {
@@ -287,7 +299,7 @@ impl DirectReactor {
         self.epoll_waiters + usize::from(self.udp.as_ref().is_some_and(DirectUdpReactor::occupied))
     }
 
-    /// The owner admits only one binding for each original flow.
+    #[cfg(test)]
     pub(crate) fn attach(
         &mut self,
         id: FlowId,
@@ -644,16 +656,14 @@ impl DirectReactor {
         turn: &mut ServiceTurn,
     ) -> Option<(FlowId, impl FnOnce() + use<>)> {
         loop {
-            match self.step(stack, now, turn) {
-                DirectStep::Idle => return None,
-                DirectStep::More(wake) => {
-                    if let Some(wake) = wake {
-                        wake.wake();
-                    }
-                }
-                DirectStep::Finished(id, completion) => {
-                    return Some((id, move || completion.publish()));
-                }
+            let step = self.step(stack, now, turn);
+            if let DirectStep::Finished(id, _) = &step {
+                return Some((*id, move || {
+                    step.publish();
+                }));
+            }
+            if !step.publish() {
+                return None;
             }
         }
     }

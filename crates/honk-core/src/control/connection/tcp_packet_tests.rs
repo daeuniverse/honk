@@ -954,7 +954,7 @@ async fn packet_tcp_refuses_reserved_mark_before_legacy_socket_dial() -> anyhow:
         let replacement = Arc::new(Router::from_config(&routing)?);
         handle.published.update_for_test(|g| g.router = replacement);
     }
-    let serving = tokio::spawn(async move { handle.serve_packet_connection(flow).await });
+    let serving = tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
     wire.settle(&serving).await?;
     assert!(serving.await?.is_err());
     assert!(
@@ -977,7 +977,8 @@ async fn packet_tcp_routes_real_loopback_and_keeps_close_until_output_release() 
             let handle = plane.spawn_handle();
             handle.connection_tracker.enable();
             let worker = handle.clone();
-            let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+            let serving =
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
             let (mut server, _) =
                 tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
             wire.send(b"packet request");
@@ -1077,7 +1078,7 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
             .update_for_test(|g| g.config = Arc::new(next));
         *mode.write() = crate::mode::ModeState::new("Global", "block");
         let worker = handle.clone();
-        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
         let (mut server, _) =
             tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
         wire.send(b"admitted");
@@ -1145,7 +1146,8 @@ async fn packet_tcp_sniffing_preserves_domain_plus_and_initial_must() -> anyhow:
             let plane = plane(config)?;
             let handle = plane.spawn_handle();
             let worker = handle.clone();
-            let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+            let serving =
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
             let request = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
             wire.send(request);
             if blocked {
@@ -1212,7 +1214,7 @@ async fn packet_tcp_sniff_keeps_the_admitted_process() -> anyhow::Result<()> {
     let handle = plane.spawn_handle();
     handle.connection_tracker.enable();
     let worker = handle.clone();
-    let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+    let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
     let request = b"GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n";
     wire.send(request);
     let (mut server, _) = tokio::time::timeout(Duration::from_secs(5), upstream.accept()).await??;
@@ -1296,7 +1298,8 @@ async fn packet_tcp_dns_policy_precedes_framed_controller_and_must_uses_real_pro
                 .register_packet_scopes(std::slice::from_ref(&wire.scope))?;
             let handle = plane.spawn_handle();
             let worker = handle.clone();
-            let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+            let serving =
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
             wire.send(&framed);
             match disposition {
                 "block" => {
@@ -1402,7 +1405,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             .register_packet_scopes(std::slice::from_ref(&wire.scope))?;
         let handle = plane.spawn_handle();
         let worker = handle.clone();
-        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+        let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
         let query = dns_query_payload();
         let mut framed = (query.len() as u16).to_be_bytes().to_vec();
         framed.extend_from_slice(&query);
@@ -1452,7 +1455,8 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             let (_, flow) = wire.scope.poll_accept().expect("numeric TCP SYN admitted");
             wire.pump();
             let worker = handle.clone();
-            let serving = tokio::spawn(async move { worker.serve_packet_connection(flow).await });
+            let serving =
+                tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
             if blocked {
                 wire.until(|_| serving.is_finished() || accepting.is_finished())
                     .await?;

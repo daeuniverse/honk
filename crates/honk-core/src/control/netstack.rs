@@ -89,6 +89,17 @@ pub use stream::{FlowIo, FlowRetirement};
 #[cfg(test)]
 mod tests;
 
+type Received = (
+    Rx,
+    super::packet_endpoint::PacketReceive,
+    Option<SourceWork>,
+);
+#[cfg(target_os = "linux")]
+type Reassembled = Option<(
+    honk_netstack::OwnedPacket,
+    Option<crate::xdp::worker::PeerHold>,
+)>;
+
 const BATCH: usize = 64;
 // Budget refunds in another scope have no protocol event in this Stack.
 const READINESS_FALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
@@ -268,7 +279,7 @@ struct Shared {
     configured_slots: usize,
     budget: Arc<MemoryBudget>,
     auxiliary: Option<Arc<Auxiliary>>,
-    inner: Mutex<Inner>,
+    inner: Mutex<ScopeState>,
     // Mirrors only the stack in this mutex, not a physical worker's private Stack.
     stack_present: AtomicBool,
     #[cfg(target_os = "linux")]
@@ -333,6 +344,30 @@ struct FlowSlot {
     routing: Option<super::packet_endpoint::EndpointAdmission>,
     process: Option<ProcessMeta>,
     source: Option<SourceContext>,
+}
+
+impl FlowSlot {
+    fn new(id: FlowId, client: SocketAddr, destination: SocketAddr) -> Self {
+        Self {
+            id,
+            client,
+            destination,
+            app_open: true,
+            close_pending: false,
+            retiring: false,
+            outputs: 0,
+            #[cfg(target_os = "linux")]
+            peer_cell: None,
+            rx: None,
+            tx: None,
+            callback: None,
+            accepted: false,
+            rx_admitted: false,
+            routing: None,
+            process: None,
+            source: None,
+        }
+    }
 }
 
 struct RetirementCallback {
@@ -432,15 +467,107 @@ enum Rights {
     Abandoned,
 }
 
+struct Custody {
+    worker: usize,
+    rights: Rights,
+    source_work: Sources,
+    resources: Option<Arc<RealmResources>>,
+    capture_admission: Option<Arc<std::sync::atomic::AtomicBool>>,
+    closing: bool,
+    aborted: bool,
+    finished: bool,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the scope funds its shared protocol inline until the device takes it"
+)]
+enum ScopeState {
+    Shared(Inner),
+    #[cfg(target_os = "linux")]
+    Local(Custody),
+}
+
+impl ScopeState {
+    fn active(&self) -> Option<&Inner> {
+        match self {
+            Self::Shared(inner) => Some(inner),
+            #[cfg(target_os = "linux")]
+            Self::Local(_) => None,
+        }
+    }
+    fn active_mut(&mut self) -> Option<&mut Inner> {
+        match self {
+            Self::Shared(inner) => Some(inner),
+            #[cfg(target_os = "linux")]
+            Self::Local(_) => None,
+        }
+    }
+    fn set_accepting(&mut self, _scope: &PacketScope, open: bool) -> io::Result<()> {
+        match self {
+            Self::Shared(inner) => inner.stack.as_mut().ok_or_else(closed)?.set_accepting(open),
+            #[cfg(target_os = "linux")]
+            Self::Local(_) => _scope.0.local.get().expect("local owner").accepting(open),
+        }
+        Ok(())
+    }
+
+    fn device_wake(&mut self) -> Option<Option<Waker>> {
+        (self.rights == Rights::Driven).then(|| self.active_mut().and_then(Inner::take_output_wake))
+    }
+}
+
+impl std::ops::Deref for ScopeState {
+    type Target = Custody;
+    fn deref(&self) -> &Custody {
+        match self {
+            Self::Shared(s) => &s.custody,
+            #[cfg(target_os = "linux")]
+            Self::Local(c) => c,
+        }
+    }
+}
+impl std::ops::DerefMut for ScopeState {
+    fn deref_mut(&mut self) -> &mut Custody {
+        match self {
+            Self::Shared(s) => &mut s.custody,
+            #[cfg(target_os = "linux")]
+            Self::Local(c) => c,
+        }
+    }
+}
+
 struct Inner {
+    protocol: ProtocolCore,
+    custody: Custody,
     #[cfg(packet_datapath)]
     tun_direct: Option<Box<tun_direct::Bindings>>,
+    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    host_process: Option<host::HostProcessBinding>,
+    #[cfg(target_os = "linux")]
+    local_peers: Option<local::LocalPeers>,
+    output_waker: Option<Waker>,
+    endpoint_prepared: bool,
+}
+
+impl std::ops::Deref for Inner {
+    type Target = ProtocolCore;
+    fn deref(&self) -> &ProtocolCore {
+        &self.protocol
+    }
+}
+
+impl std::ops::DerefMut for Inner {
+    fn deref_mut(&mut self) -> &mut ProtocolCore {
+        &mut self.protocol
+    }
+}
+
+struct ProtocolCore {
     #[cfg(target_os = "linux")]
     local_slots: Option<local::SlotIndex>,
     #[cfg(target_os = "linux")]
     local_pending: Vec<FlowId>,
-    worker: usize,
-    rights: Rights,
     stack: Option<Stack>,
     ledger: FrameLedger<Option<FlowId>>,
     frames: Box<[Option<Box<[u8]>>]>,
@@ -449,9 +576,6 @@ struct Inner {
     gateway_outputs: Box<[Option<Quote>]>,
     #[cfg(target_os = "linux")]
     output_peer_holds: Box<[Option<crate::xdp::worker::PeerHold>]>,
-    source_work: Sources,
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-    host_process: Option<host::HostProcessBinding>,
     queue: Box<[Option<Queued>]>,
     head: usize,
     queued: usize,
@@ -461,12 +585,8 @@ struct Inner {
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
     half_open: Box<[Option<(FlowId, HalfOpenHold)>]>,
-    resources: Option<Arc<RealmResources>>,
-    capture_admission: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(target_os = "linux")]
     peers: Box<[Option<crate::xdp::worker::PeerHold>]>,
-    #[cfg(target_os = "linux")]
-    local_peers: Option<local::LocalPeers>,
     // All slots at or beyond this bound are vacant; holes inside it retain their indices.
     #[cfg(target_os = "linux")]
     peer_end: usize,
@@ -481,15 +601,10 @@ struct Inner {
     waiters: Box<[Option<Registration>]>,
     credit_waiters: usize,
     tx_waiters: usize,
-    output_waker: Option<Waker>,
     // While a generated turn owns service, mutations record a rescan instead of waking it.
     turn_needs_scan: Option<[bool; 2]>,
     // After protocol disposal, each slot below this cursor still needs its terminal wake.
     abort_wake_end: usize,
-    closing: bool,
-    aborted: bool,
-    finished: bool,
-    endpoint_prepared: bool,
     // Backs CPU frame bytes and their dependent arrays through the final output return.
     _storage: MemoryReservation,
 }
@@ -636,7 +751,7 @@ impl ScopeFrames {
             std::mem::swap(&mut self.gateway_outputs, &mut inner.gateway_outputs);
         }
         std::mem::swap(&mut self.output_peer_holds, &mut inner.output_peer_holds);
-        std::mem::swap(&mut self.source_work, &mut inner.source_work);
+        std::mem::swap(&mut self.source_work, &mut inner.custody.source_work);
         std::mem::swap(&mut self.queue, &mut inner.queue);
         std::mem::swap(&mut self.slots, &mut inner.slots);
         std::mem::swap(&mut self.peers, &mut inner.peers);
@@ -760,6 +875,9 @@ impl PacketScope {
             stack.set_accepting(false);
         }
         let frames = layout.allocate(0);
+        let half_open = (0..resources.as_ref().map_or(0, |_| limits.max_slots))
+            .map(|_| None)
+            .collect();
         let shared = Arc::new(Shared {
             scope,
             worker,
@@ -769,67 +887,69 @@ impl PacketScope {
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
-            inner: Mutex::new(Inner {
+            inner: Mutex::new(ScopeState::Shared(Inner {
+                custody: Custody {
+                    worker,
+                    rights: Rights::Task,
+                    source_work: frames.source_work,
+                    resources,
+                    capture_admission: None,
+                    closing: false,
+                    aborted: paused,
+                    finished: false,
+                },
+                protocol: ProtocolCore {
+                    #[cfg(target_os = "linux")]
+                    local_slots: None,
+                    #[cfg(target_os = "linux")]
+                    local_pending: Vec::new(),
+                    stack: Some(stack),
+                    ledger,
+                    frames: frames.frames,
+                    output_peers: frames.output_peers,
+                    #[cfg(target_os = "linux")]
+                    gateway_outputs: frames.gateway_outputs,
+                    #[cfg(target_os = "linux")]
+                    output_peer_holds: frames.output_peer_holds,
+                    queue: frames.queue,
+                    head: 0,
+                    queued: 0,
+                    exported_cpu: [0; 2],
+                    frame_size,
+                    cpu_tx_caps: caps,
+                    next_tx: TxClass::Control,
+                    slots: frames.slots,
+                    half_open,
+                    #[cfg(target_os = "linux")]
+                    peers: frames.peers,
+                    #[cfg(target_os = "linux")]
+                    peer_end: 0,
+                    #[cfg(target_os = "linux")]
+                    fragment_peers: (0..if capture && worker == 0 { 80 } else { 0 })
+                        .map(|_| None)
+                        .collect(),
+                    #[cfg(target_os = "linux")]
+                    fragment_peer_count: 0,
+                    pending_closes: 0,
+                    closed_apps: 0,
+                    reap_pending: false,
+                    pending_routing: 0,
+                    waiters: (0..limits.max_waiters).map(|_| None).collect(),
+                    credit_waiters: 0,
+                    tx_waiters: 0,
+                    turn_needs_scan: None,
+                    abort_wake_end: 0,
+                    _storage: storage,
+                },
                 #[cfg(packet_datapath)]
                 tun_direct: None,
-                #[cfg(target_os = "linux")]
-                local_slots: None,
-                #[cfg(target_os = "linux")]
-                local_pending: Vec::new(),
-                worker,
-                rights: Rights::Task,
-                stack: Some(stack),
-                ledger,
-                frames: frames.frames,
-                output_peers: frames.output_peers,
-                #[cfg(target_os = "linux")]
-                gateway_outputs: frames.gateway_outputs,
-                #[cfg(target_os = "linux")]
-                output_peer_holds: frames.output_peer_holds,
-                source_work: frames.source_work,
                 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
                 host_process: None,
-                queue: frames.queue,
-                head: 0,
-                queued: 0,
-                exported_cpu: [0; 2],
-                frame_size,
-                cpu_tx_caps: caps,
-                next_tx: TxClass::Control,
-                slots: frames.slots,
-                half_open: (0..resources.as_ref().map_or(0, |_| limits.max_slots))
-                    .map(|_| None)
-                    .collect(),
-                #[cfg(target_os = "linux")]
-                peers: frames.peers,
                 #[cfg(target_os = "linux")]
                 local_peers: None,
-                #[cfg(target_os = "linux")]
-                peer_end: 0,
-                #[cfg(target_os = "linux")]
-                fragment_peers: (0..if capture && worker == 0 { 80 } else { 0 })
-                    .map(|_| None)
-                    .collect(),
-                #[cfg(target_os = "linux")]
-                fragment_peer_count: 0,
-                resources,
-                capture_admission: None,
-                pending_closes: 0,
-                closed_apps: 0,
-                reap_pending: false,
-                pending_routing: 0,
-                waiters: (0..limits.max_waiters).map(|_| None).collect(),
-                credit_waiters: 0,
-                tx_waiters: 0,
                 output_waker: None,
-                turn_needs_scan: None,
-                abort_wake_end: 0,
-                closing: false,
-                aborted: paused,
-                finished: false,
                 endpoint_prepared: false,
-                _storage: storage,
-            }),
+            })),
             owner_wake: Notify::new(),
             #[cfg(target_os = "linux")]
             local: OnceLock::new(),
@@ -846,39 +966,36 @@ impl PacketScope {
     }
 
     pub(in crate::control) fn prepare_endpoint(&self) -> io::Result<usize> {
-        self.0.with(|inner| {
-            let stack = inner.stack.as_mut().ok_or_else(closed)?;
-            if inner.closing
-                || !stack.is_quiescent()
-                || inner.slots.iter().any(Option::is_some)
-                || inner.ledger.outstanding_tx().next().is_some()
-            {
-                return Err(invalid("packet scope is already in use"));
-            }
-            stack.set_accepting(false);
-            inner.endpoint_prepared = true;
-            Ok(inner.slots.len())
-        })
+        self.0
+            .with(|inner| {
+                let stack = inner.protocol.stack.as_mut().ok_or_else(closed)?;
+                if inner.custody.closing
+                    || !stack.is_quiescent()
+                    || inner.protocol.slots.iter().any(Option::is_some)
+                    || inner.protocol.ledger.outstanding_tx().next().is_some()
+                {
+                    return Err(invalid("packet scope is already in use"));
+                }
+                stack.set_accepting(false);
+                inner.endpoint_prepared = true;
+                Ok(inner.protocol.slots.len())
+            })
+            .unwrap_or_else(|| Err(closed()))
     }
 
     pub(in crate::control) fn open_admission_if(
         &self,
         allowed: impl FnOnce() -> bool,
     ) -> io::Result<()> {
-        self.0.with(|inner| {
-            if inner.closing || !allowed() {
-                return Err(closed());
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(local) = self.0.local.get() {
-                local.accepting(true);
-                return Ok(());
-            }
-            if self.auxiliary_active() {
-                inner.stack.as_mut().ok_or_else(closed)?.set_accepting(true);
-            }
-            Ok(())
-        })
+        let mut state = self.0.inner.lock();
+        if state.closing || !allowed() {
+            return Err(closed());
+        }
+        if self.auxiliary_active() {
+            state.set_accepting(self, true)?;
+        }
+        self.0.finish_with(state, None);
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1000,29 +1117,31 @@ impl PacketScope {
     /// Borrowed `Rx` ranges index `packet`: consume/copy them before recycling input storage.
     /// Closing admission does not stop delivery to existing TCP/TIME_WAIT incarnations.
     pub fn receive(&self, packet: &[u8], now: Instant) -> Rx {
-        self.0.with(|inner| {
-            if inner.aborted {
-                return Rx::Dropped(DropReason::Stale);
-            }
-            if inner.source_work.is_host() {
-                return Rx::Dropped(DropReason::NotForUs);
-            }
-            #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-            if inner.host_process.is_some() {
-                return self
-                    .receive_process(inner, packet, RxMeta::VERIFY, now, |_| true)
-                    .0;
-            }
-            if inner.resources.is_some() {
-                return inner
-                    .receive_checked(packet, RxMeta::VERIFY, now, now, None, |_| true)
-                    .0;
-            }
-            match &mut inner.stack {
-                Some(stack) => stack.receive(now, packet),
-                None => Rx::Dropped(DropReason::Stale),
-            }
-        })
+        self.0
+            .with(|inner| {
+                if inner.custody.aborted {
+                    return Rx::Dropped(DropReason::Stale);
+                }
+                if inner.custody.source_work.is_host() {
+                    return Rx::Dropped(DropReason::NotForUs);
+                }
+                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                if inner.host_process.is_some() {
+                    return self
+                        .receive_process(inner, packet, RxMeta::VERIFY, now, |_| true)
+                        .0;
+                }
+                if inner.custody.resources.is_some() {
+                    return inner
+                        .receive_checked(packet, RxMeta::VERIFY, now, now, None, |_| true)
+                        .0;
+                }
+                match &mut inner.stack {
+                    Some(stack) => stack.receive(now, packet),
+                    None => Rx::Dropped(DropReason::Stale),
+                }
+            })
+            .unwrap_or(Rx::Dropped(DropReason::Stale))
     }
 
     /// The callback runs under the scope's existing output mutex, before protocol
@@ -1048,22 +1167,24 @@ impl PacketScope {
         check_output: bool,
         mut on_source: impl FnMut(honk_netstack::ValidatedSource, bool) -> bool,
     ) -> (Rx, super::packet_endpoint::PacketReceive) {
-        self.0.with(|inner| {
-            if inner.source_work.is_host() {
-                return (Rx::Dropped(DropReason::NotForUs), Default::default());
-            }
-            let pending = check_output && inner.pending_source_output(packet);
-            #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-            if inner.host_process.is_some() {
-                return self.receive_process(inner, packet, meta, now, |source| {
+        self.0
+            .with(|inner| {
+                if inner.custody.source_work.is_host() {
+                    return (Rx::Dropped(DropReason::NotForUs), Default::default());
+                }
+                let pending = check_output && inner.pending_source_output(packet);
+                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                if inner.host_process.is_some() {
+                    return self.receive_process(inner, packet, meta, now, |source| {
+                        on_source(source, pending)
+                    });
+                }
+                let (rx, report) = inner.receive_checked(packet, meta, now, now, None, |source| {
                     on_source(source, pending)
                 });
-            }
-            let (rx, report) = inner.receive_checked(packet, meta, now, now, None, |source| {
-                on_source(source, pending)
-            });
-            (rx, inner.receive_result(report))
-        })
+                (rx, inner.receive_result(report))
+            })
+            .unwrap_or((Rx::Dropped(DropReason::Stale), Default::default()))
     }
 
     pub(crate) fn retains_tcp(&self, source: SocketAddr, destination: SocketAddr) -> bool {
@@ -1078,11 +1199,18 @@ impl PacketScope {
         protocol: u8,
     ) -> bool {
         use honk_netstack::wire::PROTO_TCP;
+        let local_work = |local: &local::LocalShared| {
+            (protocol == PROTO_TCP && self.retains_tcp(client, destination))
+                || local.retains_gateway_work(client, destination, protocol)
+        };
         if let Some(local) = self.0.local.get() {
-            return (protocol == PROTO_TCP && self.retains_tcp(client, destination))
-                || local.retains_gateway_work(client, destination, protocol);
+            return local_work(local);
         }
-        let inner = self.0.inner.lock();
+        let state = self.0.inner.lock();
+        let Some(inner) = state.active() else {
+            drop(state);
+            return local_work(self.0.local.get().expect("local protocol owner"));
+        };
         #[cfg(feature = "packet-ebpf")]
         if protocol == honk_netstack::wire::PROTO_UDP
             && inner
@@ -1092,7 +1220,7 @@ impl PacketScope {
         {
             return true;
         }
-        (protocol == PROTO_TCP && inner.retains_tcp_with_lineage(client, destination, None))
+        (protocol == PROTO_TCP && state.retains_tcp(client, destination, None))
             || inner
                 .stack
                 .as_ref()
@@ -1111,26 +1239,20 @@ impl PacketScope {
         {
             return true;
         }
-        #[cfg(target_os = "linux")]
-        if self.is_local() {
-            let inner = self.0.inner.lock();
-            return inner.source_work.retains_address(address)
-                || inner.resources.as_ref().is_some_and(|resources| {
-                    resources.retains_tcp_source_on(self.worker(), address)
-                });
+        let state = self.0.inner.lock();
+        if state.source_work.retains_address(address) {
+            return true;
         }
-        let inner = self.0.inner.lock();
-        inner
-            .stack
-            .as_ref()
-            .is_some_and(|stack| stack.retains_source(address))
-            || inner
-                .slots
-                .iter()
-                .flatten()
-                .any(|slot| slot.client.ip() == address)
-            || inner.output_peers.contains(&Some(address))
-            || inner.source_work.retains_address(address)
+        let Some(inner) = state.active() else {
+            #[cfg(target_os = "linux")]
+            return state
+                .resources
+                .as_ref()
+                .is_some_and(|r| r.retains_tcp_source_on(self.worker(), address));
+            #[cfg(not(target_os = "linux"))]
+            return false;
+        };
+        inner.protocol.retains_source(address)
     }
 
     #[cfg(test)]
@@ -1163,24 +1285,26 @@ impl PacketScope {
         check_output: bool,
         mut on_source: impl FnMut(honk_netstack::ValidatedSource, bool) -> bool,
     ) -> (Rx, super::packet_endpoint::PacketReceive) {
-        self.0.with_silent(|inner| {
-            if inner.source_work.is_host() {
-                return (Rx::Dropped(DropReason::NotForUs), Default::default());
-            }
-            let pending = check_output && inner.pending_source_output(packet);
-            let (rx, report) = inner.receive_checked(
-                packet,
-                meta,
-                ingress_at,
-                service_at,
-                Some(admission),
-                |source| on_source(source, pending),
-            );
-            if inner.resources.is_some() {
-                inner.advance(service_at);
-            }
-            (rx, inner.receive_result(report))
-        })
+        self.0
+            .with_silent(|inner| {
+                if inner.custody.source_work.is_host() {
+                    return (Rx::Dropped(DropReason::NotForUs), Default::default());
+                }
+                let pending = check_output && inner.pending_source_output(packet);
+                let (rx, report) = inner.receive_checked(
+                    packet,
+                    meta,
+                    ingress_at,
+                    service_at,
+                    Some(admission),
+                    |source| on_source(source, pending),
+                );
+                if inner.custody.resources.is_some() {
+                    inner.advance(service_at);
+                }
+                (rx, inner.receive_result(report))
+            })
+            .unwrap_or((Rx::Dropped(DropReason::Stale), Default::default()))
     }
 
     #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
@@ -1204,80 +1328,72 @@ impl PacketScope {
 
     pub(in crate::control) fn has_pending_accept(&self) -> bool {
         let inner = self.0.inner.lock();
-        !inner.closing && inner.stack.as_ref().is_some_and(Stack::has_pending_accept)
+        !inner.closing
+            && inner
+                .active()
+                .and_then(|s| s.stack.as_ref())
+                .is_some_and(Stack::has_pending_accept)
     }
 
     /// Accepts with an immediate SYN-ACK. This is not kernel accepted-child evidence.
     pub fn poll_accept(&self) -> Option<(SynInfo, FlowIo)> {
-        self.0.with(|inner| {
-            if inner.closing {
-                return None;
-            }
-            let vacant = inner.slots.iter().position(Option::is_none);
-            if vacant.is_none() && inner.pending_routing == 0 {
-                return None;
-            }
-            let stack = inner.stack.as_mut()?;
-            let syn = stack.poll_accept()?;
-            let pending = inner
-                .slots
-                .iter_mut()
-                .flatten()
-                .find(|slot| slot.id == syn.id);
-            if vacant.is_none() && pending.is_none() {
-                stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
-                return None;
-            }
-            let process = pending.as_ref().and_then(|slot| slot.process);
-            #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-            if inner.host_process.is_some() && process.is_none() {
-                stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
-                return None;
-            }
-            if stack.tcp_accept(syn.id, AcceptOpts::default()).is_err() {
-                stack.tcp_abort(syn.id);
-                return None;
-            }
-            let source = pending.as_ref().and_then(|slot| slot.source);
-            let routing = if let Some(slot) = pending {
-                slot.accepted = true;
-                inner.pending_routing -= 1;
-                slot.routing.take()
-            } else {
-                let Some(vacant) = vacant else {
+        self.0
+            .with(|inner| {
+                if inner.custody.closing {
+                    return None;
+                }
+                let vacant = inner.protocol.slots.iter().position(Option::is_none);
+                if vacant.is_none() && inner.protocol.pending_routing == 0 {
+                    return None;
+                }
+                let stack = inner.protocol.stack.as_mut()?;
+                let syn = stack.poll_accept()?;
+                let pending = inner
+                    .protocol
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|slot| slot.id == syn.id);
+                if vacant.is_none() && pending.is_none() {
+                    stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
+                    return None;
+                }
+                let process = pending.as_ref().and_then(|slot| slot.process);
+                #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+                if inner.host_process.is_some() && process.is_none() {
+                    stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
+                    return None;
+                }
+                if !ProtocolCore::accept(stack, syn.id) {
                     stack.tcp_abort(syn.id);
                     return None;
+                }
+                let source = pending.as_ref().and_then(|slot| slot.source);
+                let routing = if let Some(slot) = pending {
+                    slot.accepted = true;
+                    inner.protocol.pending_routing -= 1;
+                    slot.routing.take()
+                } else {
+                    let Some(vacant) = vacant else {
+                        stack.tcp_abort(syn.id);
+                        return None;
+                    };
+                    inner.protocol.slots[vacant] = Some(FlowSlot {
+                        accepted: true,
+                        ..FlowSlot::new(syn.id, syn.client, syn.original_dst)
+                    });
+                    None
                 };
-                inner.slots[vacant] = Some(FlowSlot {
-                    id: syn.id,
-                    client: syn.client,
-                    destination: syn.original_dst,
-                    app_open: true,
-                    close_pending: false,
-                    retiring: false,
-                    outputs: 0,
-                    #[cfg(target_os = "linux")]
-                    peer_cell: None,
-                    rx: None,
-                    tx: None,
-                    callback: None,
-                    accepted: true,
-                    rx_admitted: false,
-                    routing: None,
-                    process: None,
-                    source: None,
-                });
-                None
-            };
-            let mut flow = FlowIo::new(self.clone(), syn, process);
-            flow.set_routing(routing);
-            if let Some(context) = source {
-                let work = SourceWork::retained(self, &mut inner.source_work, context)
-                    .expect("admitted TCP source owner");
-                flow.set_packet_source(work);
-            }
-            Some((syn, flow))
-        })
+                let mut flow = FlowIo::new(self.clone(), syn, process);
+                flow.set_routing(routing);
+                if let Some(context) = source {
+                    let work = SourceWork::retained(self, &mut inner.custody.source_work, context)
+                        .expect("admitted TCP source owner");
+                    flow.set_packet_source(work);
+                }
+                Some((syn, flow))
+            })
+            .flatten()
     }
 
     pub fn datagram_sender(&self, source: SocketAddr) -> DatagramSender {
@@ -1291,32 +1407,24 @@ impl PacketScope {
     }
 
     pub fn close_admission(&self) {
-        self.0.with(|inner| {
-            #[cfg(target_os = "linux")]
-            if let Some(local) = self.0.local.get() {
-                local.accepting(false);
-            }
-            if let Some(stack) = &mut inner.stack {
-                stack.set_accepting(false);
-            }
-        });
+        let mut state = self.0.inner.lock();
+        let _ = state.set_accepting(self, false);
+        self.0.finish_with(state, None);
     }
 
     /// Graceful shutdown preserves protocol timers and existing ingress. Abort explicitly
     /// disposes queued CPU packets/protocol state, but cannot reclaim exported output leases.
     pub fn shutdown(&self, abort: bool) {
-        let mut inner = self.0.inner.lock();
-        #[cfg(target_os = "linux")]
-        if let Some(local) = self.0.local.get()
-            && inner.rights == Rights::Driven
-        {
-            inner.closing = true;
-            drop(inner);
-            local.shutdown(abort);
+        let mut state = self.0.inner.lock();
+        let Some(inner) = state.active_mut() else {
+            state.closing = true;
+            drop(state);
+            #[cfg(target_os = "linux")]
+            self.0.local.get().expect("local owner").shutdown(abort);
             return;
-        }
-        let wake_credit = !inner.closing && inner.credit_waiters != 0;
-        inner.closing = true;
+        };
+        let wake_credit = !inner.custody.closing && inner.credit_waiters != 0;
+        inner.custody.closing = true;
         if let Some(aux) = &self.0.auxiliary {
             aux.close();
         }
@@ -1332,13 +1440,13 @@ impl PacketScope {
         } else {
             None
         };
-        let mut wakes = Shared::events(&mut inner, None);
+        let mut wakes = Shared::events(&mut state, None);
         if wake_credit {
-            Shared::wake_terminal_waiters(&mut inner, WaitFor::Credit, &mut wakes);
+            Shared::wake_terminal_waiters(&mut state, WaitFor::Credit, &mut wakes);
         }
-        let device = inner.device_wake();
-        let reap = inner.closed_apps != 0;
-        drop(inner);
+        let device = state.device_wake();
+        let reap = state.active().is_some_and(|s| s.closed_apps != 0);
+        drop(state);
         deliver_wakes(output.into_iter(), &mut wakes);
         wakes = wakes.and(catch_unwind(AssertUnwindSafe(|| self.0.wake_owner(device))));
         if reap {
@@ -1400,7 +1508,9 @@ impl PacketScope {
         if self.is_local() {
             return Poll::Ready(None);
         }
-        self.0.with(|inner| inner.export(self, cx, class, outputs))
+        self.0
+            .with(|inner| inner.export(self, cx, class, outputs))
+            .unwrap_or(Poll::Ready(None))
     }
 
     pub async fn next_output(&self) -> Option<OutputLease> {
@@ -1411,19 +1521,18 @@ impl PacketScope {
     pub fn is_protocol_quiescent(&self) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(local) = self.0.local.get() {
-            return local.quiescent();
+            return local.snapshot.lock().1;
         }
-        let inner = self.0.inner.lock();
-        inner.stack.as_ref().is_none_or(Stack::is_quiescent)
-            && inner.slots.iter().all(Option::is_none)
+        self.0.protocol().is_some_and(|s| s.quiescent())
     }
 
     pub fn stats(&self) -> Option<StackStats> {
         #[cfg(target_os = "linux")]
         if let Some(local) = self.0.local.get() {
-            return local.stats();
+            return local.snapshot.lock().0;
         }
-        self.0.inner.lock().stack.as_ref().map(Stack::stats)
+        let core = self.0.protocol()?;
+        core.stack.as_ref().map(Stack::stats)
     }
 }
 
@@ -1451,28 +1560,28 @@ fn resume_wake_panic(delivered: std::thread::Result<()>) {
 }
 
 impl Shared {
-    fn with_silent<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
-        f(&mut self.inner.lock())
+    fn protocol(&self) -> Option<parking_lot::MappedMutexGuard<'_, Inner>> {
+        MutexGuard::try_map(self.inner.lock(), ScopeState::active_mut).ok()
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+    fn with_silent<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
+        self.inner.lock().active_mut().map(f)
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> Option<R> {
         let mut inner = self.inner.lock();
-        let result = f(&mut inner);
-        self.finish_with(inner);
-        result
+        let result = f(inner.active_mut()?);
+        self.finish_with(inner, None);
+        Some(result)
     }
 
-    fn finish_with(&self, inner: MutexGuard<'_, Inner>) {
-        self.finish_with_wakers(inner, None);
-    }
-
-    fn finish_with_wakers(
+    fn finish_with(
         &self,
-        mut inner: MutexGuard<'_, Inner>,
+        mut inner: MutexGuard<'_, ScopeState>,
         first: Option<[Option<Waker>; 2]>,
     ) {
         let mut wakes = Self::events(&mut inner, first);
-        let closed_apps = inner.closed_apps != 0;
+        let closed_apps = inner.active().is_some_and(|core| core.closed_apps != 0);
         let device = inner.device_wake();
         drop(inner);
         wakes = wakes.and(catch_unwind(AssertUnwindSafe(|| self.wake_owner(device))));
@@ -1483,18 +1592,24 @@ impl Shared {
     }
 
     fn events(
-        inner: &mut MutexGuard<'_, Inner>,
+        inner: &mut MutexGuard<'_, ScopeState>,
         mut first: Option<[Option<Waker>; 2]>,
     ) -> std::thread::Result<()> {
-        inner.drain_stream_state();
+        let Some(active) = inner.active_mut() else {
+            return Ok(());
+        };
+        active.drain_stream_state();
         let mut delivered = Ok(());
-        while let Some(first) = first.take().or_else(|| inner.next_stream_wakers()) {
+        while let Some(first) = first
+            .take()
+            .or_else(|| inner.active_mut()?.next_stream_wakers())
+        {
             // Reserve both directions before consuming another coalesced Stack event.
             let mut batch = [const { [None, None] }; BATCH / 2];
             batch[0] = first;
             let mut count = 1;
             for cell in &mut batch[1..] {
-                let Some(pair) = inner.next_stream_wakers() else {
+                let Some(pair) = inner.active_mut().and_then(Inner::next_stream_wakers) else {
                     break;
                 };
                 *cell = pair;
@@ -1510,21 +1625,24 @@ impl Shared {
                 break;
             }
         }
-        if let Some(stack) = &mut inner.stack {
+        if let Some(stack) = inner.active_mut().and_then(|s| s.stack.as_mut()) {
             stack.take_tx_wakeup();
         }
         delivered
     }
 
     fn wake_terminal_waiters(
-        inner: &mut MutexGuard<'_, Inner>,
+        inner: &mut MutexGuard<'_, ScopeState>,
         reason: WaitFor,
         wakes: &mut std::thread::Result<()>,
     ) {
         // Each future keeps its cell until it observes completion or cancels, even
         // while an unlocked waker re-enters the scope and registers another wait.
-        for start in (0..inner.waiters.len()).step_by(BATCH) {
-            let mut matches = inner.waiters[start..]
+        for start in (0..inner.active().map_or(0, |s| s.waiters.len())).step_by(BATCH) {
+            let Some(s) = inner.active() else {
+                break;
+            };
+            let mut matches = s.waiters[start..]
                 .iter()
                 .take(BATCH)
                 .flatten()
@@ -1543,7 +1661,10 @@ impl Shared {
         let mut wakes = Ok(());
         loop {
             let (index, id, callback) = {
-                let mut inner = self.inner.lock();
+                let mut state = self.inner.lock();
+                let Some(inner) = state.active_mut() else {
+                    break;
+                };
                 if !inner.needs_reap() {
                     break;
                 }
@@ -1571,19 +1692,20 @@ impl Shared {
             if let Some(callback) = callback {
                 wakes = wakes.and(catch_unwind(AssertUnwindSafe(callback.callback)));
             }
-            let mut inner = self.inner.lock();
+            let mut state = self.inner.lock();
+            let inner = state.active_mut().expect("retiring original flow");
             let slot = inner.slots[index]
                 .take()
                 .expect("retirement callback owns exact slot");
             assert_eq!(slot.id, id);
             inner.tx_waiters -= usize::from(slot.tx.is_some());
-            if let Some(resources) = &inner.resources {
+            if let Some(resources) = &inner.custody.resources {
                 resources.retire_tcp(self.worker, id, slot.client, slot.destination);
             }
             inner.closed_apps -= 1;
-            let device = inner.device_wake();
-            Self::wake_terminal_waiters(&mut inner, WaitFor::Retirement(id), &mut wakes);
-            drop(inner);
+            let device = state.device_wake();
+            Self::wake_terminal_waiters(&mut state, WaitFor::Retirement(id), &mut wakes);
+            drop(state);
             wakes = wakes.and(catch_unwind(AssertUnwindSafe(|| self.wake_owner(device))));
         }
         resume_wake_panic(wakes);
@@ -1594,7 +1716,7 @@ impl Shared {
     fn wake_owner(&self, device: Option<Option<Waker>>) {
         #[cfg(target_os = "linux")]
         if let Some(local) = self.local.get() {
-            local.wake_device();
+            local.wake.wake();
         }
         match device {
             Some(Some(waker)) => waker.wake(),
@@ -1605,7 +1727,52 @@ impl Shared {
     }
 }
 
-impl Inner {
+impl ProtocolCore {
+    fn retains_source(&self, address: IpAddr) -> bool {
+        self.stack
+            .as_ref()
+            .is_some_and(|stack| stack.retains_source(address))
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .any(|slot| slot.client.ip() == address)
+            || self.output_peers.contains(&Some(address))
+    }
+
+    fn accept(stack: &mut Stack, id: FlowId) -> bool {
+        stack.tcp_accept(id, AcceptOpts::default()).is_ok()
+    }
+
+    fn reserve_output(&mut self, class: TxClass) -> io::Result<Option<FrameLease>> {
+        use honk_datapath::buffer::LedgerError;
+        match self.ledger.reserve_tx(class) {
+            Ok(lease) => Ok(Some(lease)),
+            Err(LedgerError::NoFrame | LedgerError::NoDescriptor) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
+        }
+    }
+
+    fn quiescent(&self) -> bool {
+        self.stack.as_ref().is_none_or(Stack::is_quiescent)
+            && self.slots.iter().all(Option::is_none)
+    }
+
+    fn advance(&mut self, now: Instant) {
+        if let Some(stack) = &mut self.stack {
+            stack.handle_timeout(now);
+            if self.pending_closes != 0 {
+                // Drop may follow a timer-free idle; close needs this owner's fresh clock.
+                for slot in self.slots.iter_mut().flatten() {
+                    if std::mem::take(&mut slot.close_pending) {
+                        stack.tcp_close(slot.id);
+                    }
+                }
+                self.pending_closes = 0;
+            }
+        }
+    }
+
     fn needs_reap(&mut self) -> bool {
         if self.closed_apps == 0 {
             return false;
@@ -1615,88 +1782,6 @@ impl Inner {
             .as_mut()
             .is_some_and(Stack::take_tcp_retention_change);
         self.reap_pending
-    }
-
-    fn send_reserved_udp(
-        &mut self,
-        lease: FrameLease,
-        source: SocketAddr,
-        client: SocketAddr,
-        payload: &[u8],
-        context: Option<SourceContext>,
-    ) -> io::Result<usize> {
-        let index = self.index(lease);
-        let stack = self.stack.as_mut().expect("open scope stack");
-        let out = self.frames[index].as_mut().expect("reserved frame storage");
-        let result = if let Some(context) = context {
-            stack.udp_send_from_with_context(source, client, payload, context, out)
-        } else {
-            stack.udp_send_from_with(source, client, payload, self.cpu_tx_caps, out)
-        };
-        self.finish_reserved_udp(lease, result)?;
-        Ok(payload.len())
-    }
-
-    #[cfg(packet_datapath)]
-    fn send_reserved_udp_gso(
-        &mut self,
-        lease: FrameLease,
-        source: SocketAddr,
-        client: SocketAddr,
-        segments: &[&[u8]],
-    ) -> io::Result<()> {
-        let index = self.index(lease);
-        let stack = self.stack.as_mut().expect("open scope stack");
-        let out = self.frames[index].as_mut().expect("reserved frame storage");
-        let result =
-            stack.udp_send_gso_slices_from((source, client), segments, self.cpu_tx_caps, out);
-        self.finish_reserved_udp(lease, result)
-    }
-
-    fn finish_reserved_udp(
-        &mut self,
-        lease: FrameLease,
-        result: Result<Transmit, UdpError>,
-    ) -> io::Result<()> {
-        match result {
-            Ok(tx) => {
-                self.publish(lease, tx, TxClass::Bulk, None);
-                Ok(())
-            }
-            Err(error) => {
-                self.ledger
-                    .cancel_tx(lease)
-                    .expect("failed datagram consumed no output");
-                let kind = if error == UdpError::Busy {
-                    io::ErrorKind::OutOfMemory
-                } else {
-                    io::ErrorKind::InvalidInput
-                };
-                Err(io::Error::new(kind, error))
-            }
-        }
-    }
-
-    fn receive_result(
-        &self,
-        report: honk_netstack::ReceiveReport,
-    ) -> super::packet_endpoint::PacketReceive {
-        use honk_netstack::ReceiveOutcome::{TcpAccepted, TcpNew};
-
-        let owner = match report.outcome {
-            TcpAccepted(id) | TcpNew(id) if !self.closing && !self.finished => {
-                #[cfg(target_os = "linux")]
-                if let Some(indexes) = &self.local_slots {
-                    return Self::receive_from_slot(
-                        report,
-                        indexes.get(&id).and_then(|&i| self.slots[i].as_ref()),
-                    );
-                }
-                self.slots.iter().flatten().find(|slot| slot.id == id)
-            }
-            _ => None,
-        };
-        Self::receive_from_slot(report, owner)
     }
 
     fn receive_from_slot(
@@ -1712,86 +1797,6 @@ impl Inner {
             ) && owner.is_some_and(|slot| slot.rx_admitted),
             taken_over: owner.is_some(),
         }
-    }
-
-    /// Under this mutex: the driving device's wake, or `None` to notify the original owner.
-    /// Returned/Abandoned progress goes to the original owner, never a stale device task.
-    fn device_wake(&mut self) -> Option<Option<Waker>> {
-        (self.rights == Rights::Driven).then(|| self.take_output_wake())
-    }
-
-    fn take_output_wake(&mut self) -> Option<Waker> {
-        if let Some(rescan) = &mut self.turn_needs_scan {
-            *rescan = [true; 2];
-            None
-        } else {
-            self.output_waker.take()
-        }
-    }
-
-    /// The one CPU-output consumer body, shared by `Shared::with` and the device driver.
-    fn export(
-        &mut self,
-        scope: &PacketScope,
-        cx: &Context<'_>,
-        class: Option<TxClass>,
-        outputs: &mut [Option<OutputLease>],
-    ) -> Poll<Option<usize>> {
-        assert!(!outputs.is_empty() && outputs.len() <= BATCH);
-        assert!(
-            outputs.iter().all(Option::is_none),
-            "empty output destination"
-        );
-        let mut count = 0;
-        for output in outputs {
-            let Some(queued) = self.pop(class) else { break };
-            let index = self.index(queued.lease);
-            let bytes = self.frames[index]
-                .take()
-                .expect("queued frame owns storage");
-            self.exported_cpu[usize::from(queued.class == TxClass::Bulk)] += 1;
-            *output = Some(OutputLease {
-                #[cfg(target_os = "linux")]
-                local_peer: scope
-                    .0
-                    .local
-                    .get()
-                    .and_then(|_| self.output_peer_holds.get_mut(index)?.take()),
-                tx: queued.tx,
-                owner: OutputOwner {
-                    #[cfg(target_os = "linux")]
-                    local_peer: None,
-                    scope: scope.clone(),
-                    queued: Some(queued.into()),
-                    bytes: Some(bytes),
-                },
-            });
-            count += 1;
-        }
-        if count != 0 {
-            return Poll::Ready(Some(count));
-        }
-        if self.finished || self.aborted {
-            return Poll::Ready(None);
-        }
-        if self.turn_needs_scan.is_none() {
-            register(&mut self.output_waker, cx.waker());
-        }
-        Poll::Pending
-    }
-
-    fn pending_source_output(&self, packet: &[u8]) -> bool {
-        let Ok((address, _)) = honk_netstack::wire::packet_addresses(packet) else {
-            return false;
-        };
-        self.stack
-            .as_ref()
-            .is_some_and(|stack| stack.retains_source_output(address))
-            || self
-                .queue
-                .iter()
-                .flatten()
-                .any(|queued| self.output_peers[self.index(queued.lease)] == Some(address))
     }
 
     // ponytail: bounded linear owner lookup; use a fixed index if measured flow counts need it.
@@ -1827,19 +1832,6 @@ impl Inner {
 
     fn index(&self, lease: FrameLease) -> usize {
         lease.address() as usize / self.frame_size
-    }
-
-    fn push(&mut self, queued: Queued) {
-        assert!(
-            self.queued < self.queue.len(),
-            "reserved frame funds its output queue cell"
-        );
-        let tail = (self.head + self.queued) % self.queue.len();
-        self.queue[tail] = Some(queued);
-        self.queued += 1;
-        if let Some(waker) = self.take_output_wake() {
-            waker.wake();
-        }
     }
 
     fn queue_offset(&self, class: Option<TxClass>) -> Option<usize> {
@@ -1889,6 +1881,189 @@ impl Inner {
         };
         Ok(OutputTarget { slot, address })
     }
+}
+
+impl Inner {
+    fn send_reserved_udp(
+        &mut self,
+        lease: FrameLease,
+        source: SocketAddr,
+        client: SocketAddr,
+        payload: &[u8],
+        context: Option<SourceContext>,
+    ) -> io::Result<usize> {
+        let index = self.index(lease);
+        let stack = self.protocol.stack.as_mut().expect("open scope stack");
+        let out = self.protocol.frames[index]
+            .as_mut()
+            .expect("reserved frame storage");
+        let result = if let Some(context) = context {
+            stack.udp_send_from_with_context(source, client, payload, context, out)
+        } else {
+            stack.udp_send_from_with(source, client, payload, self.protocol.cpu_tx_caps, out)
+        };
+        self.finish_reserved_udp(lease, result)?;
+        Ok(payload.len())
+    }
+
+    #[cfg(packet_datapath)]
+    fn send_reserved_udp_gso(
+        &mut self,
+        lease: FrameLease,
+        source: SocketAddr,
+        client: SocketAddr,
+        segments: &[&[u8]],
+    ) -> io::Result<()> {
+        let index = self.index(lease);
+        let stack = self.protocol.stack.as_mut().expect("open scope stack");
+        let out = self.protocol.frames[index]
+            .as_mut()
+            .expect("reserved frame storage");
+        let result = stack.udp_send_gso_slices_from(
+            (source, client),
+            segments,
+            self.protocol.cpu_tx_caps,
+            out,
+        );
+        self.finish_reserved_udp(lease, result)
+    }
+
+    fn finish_reserved_udp(
+        &mut self,
+        lease: FrameLease,
+        result: Result<Transmit, UdpError>,
+    ) -> io::Result<()> {
+        match result {
+            Ok(tx) => {
+                self.publish(lease, tx, TxClass::Bulk, None);
+                Ok(())
+            }
+            Err(error) => {
+                self.protocol
+                    .ledger
+                    .cancel_tx(lease)
+                    .expect("failed datagram consumed no output");
+                let kind = if error == UdpError::Busy {
+                    io::ErrorKind::OutOfMemory
+                } else {
+                    io::ErrorKind::InvalidInput
+                };
+                Err(io::Error::new(kind, error))
+            }
+        }
+    }
+
+    fn receive_result(
+        &self,
+        report: honk_netstack::ReceiveReport,
+    ) -> super::packet_endpoint::PacketReceive {
+        let core = &self.protocol;
+        use honk_netstack::ReceiveOutcome::{TcpAccepted, TcpNew};
+
+        let owner = match report.outcome {
+            TcpAccepted(id) | TcpNew(id) if !self.custody.closing && !self.custody.finished => {
+                #[cfg(target_os = "linux")]
+                if let Some(indexes) = &core.local_slots {
+                    return ProtocolCore::receive_from_slot(
+                        report,
+                        indexes.get(&id).and_then(|&i| core.slots[i].as_ref()),
+                    );
+                }
+                core.slots.iter().flatten().find(|slot| slot.id == id)
+            }
+            _ => None,
+        };
+        ProtocolCore::receive_from_slot(report, owner)
+    }
+
+    fn take_output_wake(&mut self) -> Option<Waker> {
+        if let Some(rescan) = &mut self.protocol.turn_needs_scan {
+            *rescan = [true; 2];
+            None
+        } else {
+            self.output_waker.take()
+        }
+    }
+
+    /// The one CPU-output consumer body, shared by `Shared::with` and the device driver.
+    fn export(
+        &mut self,
+        scope: &PacketScope,
+        cx: &Context<'_>,
+        class: Option<TxClass>,
+        outputs: &mut [Option<OutputLease>],
+    ) -> Poll<Option<usize>> {
+        assert!(!outputs.is_empty() && outputs.len() <= BATCH);
+        assert!(
+            outputs.iter().all(Option::is_none),
+            "empty output destination"
+        );
+        let mut count = 0;
+        for output in outputs {
+            let Some(queued) = self.pop(class) else { break };
+            let index = self.index(queued.lease);
+            let bytes = self.frames[index]
+                .take()
+                .expect("queued frame owns storage");
+            self.exported_cpu[usize::from(queued.class == TxClass::Bulk)] += 1;
+            *output = Some(OutputLease {
+                #[cfg(target_os = "linux")]
+                local_peer: scope
+                    .0
+                    .local
+                    .get()
+                    .and_then(|_| self.output_peer_holds.get_mut(index)?.take()),
+                tx: queued.tx,
+                owner: OutputOwner {
+                    #[cfg(target_os = "linux")]
+                    local_peer: None,
+                    scope: scope.clone(),
+                    queued: Some(queued.into()),
+                    bytes: Some(bytes),
+                },
+            });
+            count += 1;
+        }
+        if count != 0 {
+            return Poll::Ready(Some(count));
+        }
+        if self.custody.finished || self.custody.aborted {
+            return Poll::Ready(None);
+        }
+        if self.turn_needs_scan.is_none() {
+            register(&mut self.output_waker, cx.waker());
+        }
+        Poll::Pending
+    }
+
+    fn pending_source_output(&self, packet: &[u8]) -> bool {
+        let Ok((address, _)) = honk_netstack::wire::packet_addresses(packet) else {
+            return false;
+        };
+        self.protocol
+            .stack
+            .as_ref()
+            .is_some_and(|stack| stack.retains_source_output(address))
+            || self
+                .protocol
+                .queue
+                .iter()
+                .flatten()
+                .any(|queued| self.protocol.output_peers[self.index(queued.lease)] == Some(address))
+    }
+
+    fn push(&mut self, queued: Queued) {
+        assert!(
+            self.queued < self.queue.len(),
+            "reserved frame funds its output queue cell"
+        );
+        let tail = (self.head + self.queued) % self.queue.len();
+        self.queue[tail] = Some(queued);
+        self.queued += 1;
+        if let Some(waker) = self.take_output_wake() {
+            waker.wake();
+        }
+    }
 
     fn submit_output(
         &mut self,
@@ -1897,20 +2072,21 @@ impl Inner {
         class: TxClass,
         slot: Option<usize>,
     ) -> io::Result<Queued> {
+        let core = &mut self.protocol;
         if let Some(context) = tx.source {
             assert!(
-                self.source_work.facts(context).is_some(),
+                self.custody.source_work.facts(context).is_some(),
                 "emitted original Host source"
             );
         }
-        self.ledger
+        core.ledger
             .submit_tx(lease, tx.len, tx.flow)
             .map_err(io::Error::other)?;
         if let Some(context) = tx.source {
-            self.source_work.retain_output(context);
+            self.custody.source_work.retain_output(context);
         }
         if let Some(index) = slot {
-            self.slots[index]
+            core.slots[index]
                 .as_mut()
                 .expect("original output slot")
                 .outputs += 1;
@@ -1943,9 +2119,10 @@ impl Inner {
             None
         };
         #[cfg(target_os = "linux")]
-        if let Some(output) = self.output_peer_holds.get_mut(index) {
+        if let Some(output) = self.protocol.output_peer_holds.get_mut(index) {
             *output = match fragment {
-                Some(info) if self.fragment_peer_count != 0 => self
+                Some(info) if self.protocol.fragment_peer_count != 0 => self
+                    .protocol
                     .fragment_peers
                     .iter()
                     .flatten()
@@ -2004,7 +2181,7 @@ impl Inner {
         // The CPU prefix and this protocol class were both checked by the same owner.
         // Only advance() can service a newly pending close.
         if self.pending_closes == 0
-            && !self.closing
+            && !self.custody.closing
             && let Some(rescan) = &mut self.turn_needs_scan
         {
             rescan[usize::from(class == TxClass::Bulk)] = false;
@@ -2028,7 +2205,7 @@ impl Inner {
             .expect("unique local output lease release");
         assert_eq!(owner, queued.flow);
         if let Some(context) = queued.source {
-            self.source_work.release_output(context);
+            self.custody.source_work.release_output(context);
         }
         if let Some(id) = owner
             && let Some(slot) = self.slot(id)
@@ -2056,9 +2233,10 @@ impl Inner {
 
     #[cfg(packet_datapath)]
     fn tun_idle(&mut self, class_index: usize) -> TunOutput {
-        if self.pending_closes == 0
-            && !self.closing
-            && let Some(rescan) = &mut self.turn_needs_scan
+        let core = &mut self.protocol;
+        if core.pending_closes == 0
+            && !self.custody.closing
+            && let Some(rescan) = &mut core.turn_needs_scan
         {
             // Credit returns, external lease releases and new work all wake the driver.
             rescan[class_index] = false;
@@ -2067,23 +2245,30 @@ impl Inner {
     }
 
     fn pull(&mut self, now: Instant, class: TxClass) -> bool {
-        let Some(stack) = &mut self.stack else {
+        let Some(stack) = &mut self.protocol.stack else {
             return false;
         };
-        let Ok(lease) = self.ledger.reserve_tx(class) else {
+        let Ok(lease) = self.protocol.ledger.reserve_tx(class) else {
             return false;
         };
-        let index = lease.address() as usize / self.frame_size;
-        let out = self.frames[index]
+        let index = lease.address() as usize / self.protocol.frame_size;
+        let out = self.protocol.frames[index]
             .as_mut()
             .expect("free frame owns storage");
-        let tx =
-            Self::transmit_accounted(stack, &self.resources, now, class, out, self.cpu_tx_caps);
+        let tx = Self::transmit_accounted(
+            stack,
+            &self.custody.resources,
+            now,
+            class,
+            out,
+            self.protocol.cpu_tx_caps,
+        );
         if let Ok(Some((tx, fragment))) = tx {
             self.publish(lease, tx, class, fragment);
             true
         } else {
-            self.ledger
+            self.protocol
+                .ledger
                 .cancel_tx(lease)
                 .expect("unused output reservation");
             #[cfg(target_os = "linux")]
@@ -2093,18 +2278,7 @@ impl Inner {
     }
 
     fn advance(&mut self, now: Instant) {
-        if let Some(stack) = &mut self.stack {
-            stack.handle_timeout(now);
-            if self.pending_closes != 0 {
-                // Drop may follow a timer-free idle; close needs this owner's fresh clock.
-                for slot in self.slots.iter_mut().flatten() {
-                    if std::mem::take(&mut slot.close_pending) {
-                        stack.tcp_close(slot.id);
-                    }
-                }
-                self.pending_closes = 0;
-            }
-        }
+        self.protocol.advance(now);
         self.drain_half_open();
     }
 
@@ -2138,20 +2312,21 @@ impl Inner {
 
     fn drain_stream_state(&mut self) {
         self.drain_half_open();
-        if self.pending_routing != 0 {
-            for slot in self.slots.iter_mut().flatten() {
+        let core = &mut self.protocol;
+        if core.pending_routing != 0 {
+            for slot in core.slots.iter_mut().flatten() {
                 if !slot.accepted
                     && slot.app_open
-                    && !self
+                    && !core
                         .stack
                         .as_ref()
                         .is_some_and(|stack| stack.tcp_retained(slot.id))
                 {
                     slot.app_open = false;
                     slot.routing.take();
-                    self.closed_apps += 1;
-                    self.reap_pending = true;
-                    self.pending_routing -= 1;
+                    core.closed_apps += 1;
+                    core.reap_pending = true;
+                    core.pending_routing -= 1;
                 }
             }
         }
@@ -2162,10 +2337,13 @@ impl Inner {
     fn next_stream_wakers(&mut self) -> Option<[Option<Waker>; 2]> {
         while self.abort_wake_end != 0 {
             self.abort_wake_end -= 1;
-            if let Some(slot) = &mut self.slots[self.abort_wake_end]
+            if let Some(slot) = &mut self.protocol.slots[self.protocol.abort_wake_end]
                 && (slot.rx.is_some() || slot.tx.is_some())
             {
-                return Some(self.take_stream_wakers(self.abort_wake_end, true, true));
+                return Some(
+                    self.protocol
+                        .take_stream_wakers(self.abort_wake_end, true, true),
+                );
             }
         }
         while let Some((id, ready)) = self.stack.as_mut().and_then(Stack::poll_event) {
@@ -2195,8 +2373,9 @@ impl Inner {
     }
 
     fn wake_credit_waiters(&self) {
-        if self.credit_waiters != 0 && !self.closing {
-            for registration in self.waiters.iter().flatten() {
+        let core = &self.protocol;
+        if core.credit_waiters != 0 && !self.custody.closing {
+            for registration in core.waiters.iter().flatten() {
                 if registration.reason == WaitFor::Credit {
                     registration.waker.wake_by_ref();
                 }
@@ -2205,10 +2384,10 @@ impl Inner {
     }
 
     fn abort(&mut self) {
-        if !self.aborted {
+        if !self.custody.aborted {
             self.abort_wake_end = self.slots.len();
         }
-        self.aborted = true;
+        self.custody.aborted = true;
         // Dropping the stack is explicit protocol disposal, never a fabricated device return.
         self.stack = None;
         self.reap_pending = true;
@@ -2221,29 +2400,27 @@ impl Inner {
     }
 
     fn finish(&mut self) -> bool {
-        let protocol_empty = self.stack.as_ref().is_none_or(Stack::is_quiescent);
-        if self.closing && protocol_empty && self.slots.iter().all(Option::is_none) {
-            self.source_work
-                .reclaim(self.stack.as_ref(), &self.slots)
-                .expect("retained source identities remain valid through close");
+        if !self.custody.closing || !self.protocol.quiescent() {
+            return self.custody.finished;
         }
-        if self.closing
-            && protocol_empty
-            && self.slots.iter().all(Option::is_none)
-            && self.queued == 0
-            && self.source_work.is_empty()
+        self.custody
+            .source_work
+            .reclaim(self.protocol.stack.as_ref(), &self.protocol.slots)
+            .expect("retained source identities remain valid through close");
+        if self.queued == 0
+            && self.custody.source_work.is_empty()
             && self.ledger.outstanding_tx().next().is_none()
         {
-            self.finished = true;
-            self.stack = None;
-            for grant in &mut self.half_open {
+            self.custody.finished = true;
+            self.protocol.stack = None;
+            for grant in &mut self.protocol.half_open {
                 grant.take();
             }
             #[cfg(target_os = "linux")]
             self.reap_peers();
-            self.ledger.close();
+            self.protocol.ledger.close();
         }
-        self.finished
+        self.custody.finished
     }
 }
 
@@ -2328,10 +2505,12 @@ impl PacketOwner {
             tokio::pin!(notified);
             // The owner does not use Shared::with: its own work must not self-notify forever.
             let (more, deadline) = {
-                let mut inner = self.scope.0.inner.lock();
+                let mut state = self.scope.0.inner.lock();
+                let inner = state.active_mut().expect("shared protocol owner");
                 let now = Instant::now();
                 let more = inner.drive(now);
-                resume_wake_panic(Shared::events(&mut inner, None));
+                resume_wake_panic(Shared::events(&mut state, None));
+                let inner = state.active().expect("shared protocol owner");
                 let mut deadline = inner.stack.as_ref().and_then(Stack::poll_timeout);
                 if inner.credit_waiters != 0 || inner.tx_waiters != 0 {
                     let readiness = now + READINESS_FALLBACK;
@@ -2341,11 +2520,12 @@ impl PacketOwner {
             };
             self.scope.0.reap();
             {
-                let mut inner = self.scope.0.inner.lock();
+                let mut state = self.scope.0.inner.lock();
+                let inner = state.active_mut().expect("shared protocol owner");
                 if inner.finish() {
                     self.scope.0.stack_present.store(false, Ordering::Release);
                     let output = inner.output_waker.take();
-                    drop(inner);
+                    drop(state);
                     if let Some(waker) = output {
                         waker.wake();
                     }
@@ -2360,7 +2540,7 @@ impl PacketOwner {
                 tokio::select! {
                     _ = &mut notified => {},
                     _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                        self.scope.0.inner.lock().wake_credit_waiters();
+                        self.scope.0.inner.lock().active().expect("shared protocol owner").wake_credit_waiters();
                     },
                 }
             } else {
@@ -2424,33 +2604,6 @@ pub struct PacketDriver {
     deadline: Option<Instant>,
 }
 
-enum DrivingInner<'a> {
-    Shared(MutexGuard<'a, Inner>),
-    #[cfg(target_os = "linux")]
-    Local(&'a mut Inner),
-}
-
-impl std::ops::Deref for DrivingInner<'_> {
-    type Target = Inner;
-    fn deref(&self) -> &Inner {
-        match self {
-            Self::Shared(inner) => inner,
-            #[cfg(target_os = "linux")]
-            Self::Local(inner) => inner,
-        }
-    }
-}
-
-impl std::ops::DerefMut for DrivingInner<'_> {
-    fn deref_mut(&mut self) -> &mut Inner {
-        match self {
-            Self::Shared(inner) => inner,
-            #[cfg(target_os = "linux")]
-            Self::Local(inner) => inner,
-        }
-    }
-}
-
 impl PacketDriver {
     #[cfg(packet_datapath)]
     pub(crate) fn owner_scope(&self) -> &PacketScope {
@@ -2460,20 +2613,18 @@ impl PacketDriver {
     #[cfg(packet_datapath)]
     pub(crate) fn bare_tun_budget(&self, budget: &Arc<MemoryBudget>) -> bool {
         Arc::ptr_eq(&self.scope.0.budget, budget)
-            && self.scope.0.inner.lock().cpu_tx_caps == TxCaps::NONE
+            && self
+                .scope
+                .0
+                .inner
+                .lock()
+                .active()
+                .is_some_and(|s| s.cpu_tx_caps == TxCaps::NONE)
     }
 
     #[cfg(packet_datapath)]
     pub(crate) fn tun_direct_udp_ready(&self) -> bool {
         self.tun_pump.is_some() && self.scope.direct_udp_queue().is_some()
-    }
-
-    fn driving_inner(&mut self) -> DrivingInner<'_> {
-        #[cfg(target_os = "linux")]
-        if let Some(owner) = &mut self.local {
-            return DrivingInner::Local(&mut owner.inner);
-        }
-        DrivingInner::Shared(self.scope.0.inner.lock())
     }
 
     pub(crate) fn scope(&self) -> ScopeId {
@@ -2533,13 +2684,14 @@ impl PacketDriver {
             self.deadline = None;
             return false;
         }
+        let inner = inner.active_mut().expect("shared driver");
         let armed = inner.output_waker.take();
         if self.fallback.is_some_and(|due| due <= now) {
             self.fallback = None;
             inner.wake_credit_waiters();
         }
         inner.advance(now);
-        let more = output(&mut inner);
+        let more = output(inner);
         inner.output_waker = armed;
         more
     }
@@ -2552,24 +2704,26 @@ impl PacketDriver {
             return;
         }
         let shared = &self.scope.0;
-        let mut inner = shared.inner.lock();
-        if inner.rights != Rights::Driven {
+        let mut state = shared.inner.lock();
+        let inner = state.active_mut().expect("shared driver");
+        if inner.custody.rights != Rights::Driven {
             self.deadline = None;
             return;
         }
         if inner.turn_needs_scan.is_none() {
             register(&mut inner.output_waker, cx.waker());
         }
-        let wakes = Shared::events(&mut inner, None);
-        if inner.needs_reap() {
-            MutexGuard::unlocked(&mut inner, || shared.reap());
+        let wakes = Shared::events(&mut state, None);
+        if state.active_mut().is_some_and(|s| s.needs_reap()) {
+            MutexGuard::unlocked(&mut state, || shared.reap());
         }
+        let inner = state.active_mut().expect("shared driver");
         let armed = inner.output_waker.take();
         if inner.finish() {
             shared.stack_present.store(false, Ordering::Release);
             inner.turn_needs_scan = None;
-            inner.rights = Rights::Returned;
-            drop(inner);
+            inner.custody.rights = Rights::Returned;
+            drop(state);
             drop(armed);
             self.fallback = None;
             self.deadline = None;
@@ -2599,10 +2753,10 @@ impl PacketDriver {
             || inner
                 .tun_direct
                 .as_ref()
-                .is_some_and(|bindings| bindings.pending());
+                .is_some_and(|bindings| !bindings.ready.is_empty());
         if rescan {
             let wake = inner.output_waker.take().expect("armed driving device");
-            drop(inner);
+            drop(state);
             wake.wake();
         }
         resume_wake_panic(wakes);
@@ -2618,8 +2772,10 @@ impl PacketDriver {
             return;
         }
         let mut inner = self.scope.0.inner.lock();
-        if inner.turn_needs_scan.take().is_some() {
-            register(&mut inner.output_waker, cx.waker());
+        if let Some(active) = inner.active_mut()
+            && active.turn_needs_scan.take().is_some()
+        {
+            register(&mut active.output_waker, cx.waker());
             drop(inner);
             // Even a clean output scan may have advanced a protocol deadline since the last arm.
             cx.waker().wake_by_ref();
@@ -2651,10 +2807,17 @@ impl PacketDriver {
         if self.scope.local_failed() {
             return Ok(MaterializedOutput::Closed);
         }
-        let mut inner = self.driving_inner();
-        if inner.rights != Rights::Driven
-            || inner.aborted
-            || inner.finished
+        let mut shared: Option<parking_lot::MappedMutexGuard<'_, Inner>> = None;
+        #[cfg(target_os = "linux")]
+        let local = self.local.as_deref_mut().map(|o| &mut o.inner);
+        #[cfg(not(target_os = "linux"))]
+        let local = None;
+        let inner = local.unwrap_or_else(|| {
+            &mut **shared.insert(self.scope.0.protocol().expect("shared driver"))
+        });
+        if inner.custody.rights != Rights::Driven
+            || inner.custody.aborted
+            || inner.custody.finished
             || inner.stack.is_none()
         {
             return Ok(MaterializedOutput::Closed);
@@ -2673,32 +2836,27 @@ impl PacketDriver {
             if let Some(rescan) = &mut inner.turn_needs_scan {
                 rescan[usize::from(class == TxClass::Bulk)] = true;
             } else if let Some(wake) = inner.output_waker.take() {
-                drop(inner);
+                drop(shared);
                 wake.wake();
             }
             return Ok(MaterializedOutput::CpuQueuePending);
         }
-        let lease = match inner.ledger.reserve_tx(class) {
-            Ok(lease) => lease,
-            Err(
-                honk_datapath::buffer::LedgerError::NoFrame
-                | honk_datapath::buffer::LedgerError::NoDescriptor,
-            ) => return Ok(MaterializedOutput::Idle),
-            Err(error) => return Err(io::Error::other(error)),
+        let Some(lease) = inner.reserve_output(class)? else {
+            return Ok(MaterializedOutput::Idle);
         };
         let mut reservation = OutputReservation {
-            inner: &mut inner,
+            inner,
             lease: Some(lease),
         };
         let packet = &mut l3[..frame_size];
         let state = &mut *reservation.inner;
         let tx = Inner::transmit_accounted(
-            state.stack.as_mut().expect("live driven stack"),
-            &state.resources,
+            state.protocol.stack.as_mut().expect("live driven stack"),
+            &state.custody.resources,
             now,
             class,
             packet,
-            state.cpu_tx_caps,
+            state.protocol.cpu_tx_caps,
         );
         state.drain_half_open();
         let Some((tx, fragment)) = tx? else {
@@ -2753,7 +2911,7 @@ impl PacketDriver {
             None
         };
         drop(reservation);
-        drop(inner);
+        drop(shared);
         Ok(MaterializedOutput::Packet(DirectOutput {
             owner: OutputOwner {
                 #[cfg(target_os = "linux")]
@@ -2782,10 +2940,13 @@ impl PacketDriver {
         class: TxClass,
         mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
     ) -> io::Result<TunOutput> {
-        let mut inner = self.scope.0.inner.lock();
-        if inner.rights != Rights::Driven
-            || inner.aborted
-            || inner.finished
+        let mut state = self.scope.0.inner.lock();
+        let Some(inner) = state.active_mut() else {
+            return Ok(TunOutput::Closed);
+        };
+        if inner.custody.rights != Rights::Driven
+            || inner.custody.aborted
+            || inner.custody.finished
             || inner.stack.is_none()
         {
             return Ok(TunOutput::Closed);
@@ -2808,21 +2969,16 @@ impl PacketDriver {
             return Ok(TunOutput::Packet(queued.tx.len));
         }
 
-        let lease = match inner.ledger.reserve_tx(class) {
-            Ok(lease) => lease,
-            Err(
-                honk_datapath::buffer::LedgerError::NoFrame
-                | honk_datapath::buffer::LedgerError::NoDescriptor,
-            ) => return Ok(inner.tun_idle(class_index)),
-            Err(error) => return Err(io::Error::other(error)),
+        let Some(lease) = inner.reserve_output(class)? else {
+            return Ok(inner.tun_idle(class_index));
         };
         let mut reservation = OutputReservation {
-            inner: &mut inner,
+            inner,
             lease: Some(lease),
         };
         let state = &mut *reservation.inner;
-        let max_len = state.frame_size;
-        let caps = state.cpu_tx_caps;
+        let max_len = state.protocol.frame_size;
+        let caps = state.protocol.cpu_tx_caps;
         let control = class == TxClass::Control;
         let mut emit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
             if tx.len == 0 || tx.len > max_len {
@@ -2830,7 +2986,7 @@ impl PacketDriver {
             }
             emit(header, parts, tx)
         };
-        let stack = state.stack.as_mut().expect("live driven stack");
+        let stack = state.protocol.stack.as_mut().expect("live driven stack");
         let mut tx = IovTransmit::Idle;
         let mut service_at = now;
         for _ in 0..3 {
@@ -2838,7 +2994,11 @@ impl PacketDriver {
             if !matches!(tx, IovTransmit::NeedsIcmp) {
                 break;
             }
-            let resources = state.resources.as_ref().expect("shared ICMP limiter");
+            let resources = state
+                .custody
+                .resources
+                .as_ref()
+                .expect("shared ICMP limiter");
             // Retain scope-first lock ordering through the shared limiter transaction.
             let mut icmp = resources.icmp.lock();
             service_at = Instant::now().max(icmp.1);
@@ -2893,7 +3053,10 @@ impl PacketDriver {
         if inner.rights != Rights::Driven {
             return Poll::Ready(None);
         }
-        inner.export(&self.scope, cx, Some(class), outputs)
+        inner
+            .active_mut()
+            .expect("shared driver")
+            .export(&self.scope, cx, Some(class), outputs)
     }
 }
 
@@ -2913,6 +3076,7 @@ impl Drop for PacketDriver {
                 return;
             }
             inner.rights = Rights::Abandoned;
+            let inner = inner.active_mut().expect("shared driver");
             inner.turn_needs_scan = None;
             inner.output_waker.take()
         };
@@ -2957,7 +3121,8 @@ impl OutputLease {
             return self.local_peer.clone();
         }
         let queued = self.owner.queued?;
-        let inner = self.owner.scope.0.inner.lock();
+        let state = self.owner.scope.0.inner.lock();
+        let inner = state.active()?;
         inner
             .output_peer_holds
             .get(inner.index(queued.lease))
@@ -3227,83 +3392,78 @@ impl DatagramSender {
         sent: &mut BatchSend,
     ) -> Poll<io::Result<()>> {
         let scope = waiter.scope;
-        scope.0.with(|inner| {
-            let current = scope.binding();
-            if self.binding != current || current & 1 != 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    AuxiliaryBindingRetired,
-                )));
-            }
-            if inner.closing || inner.aborted {
-                return Poll::Ready(Err(closed()));
-            }
-            if self.packet_source.is_none() && inner.source_work.is_host() {
-                return Poll::Ready(Err(invalid("Host output requires original source")));
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
-                inner.remember_peer(peer);
-            }
-            let context = self.source_context();
-            #[cfg(packet_datapath)]
-            let (segment_cap, payload_cap) = if payloads.len() > 1
-                && context.is_none()
-                && inner.cpu_tx_caps.uso(client.is_ipv6())
-            {
-                (
-                    inner
-                        .stack
-                        .as_ref()
-                        .expect("open scope stack")
-                        .udp_segment_capacity(client.is_ipv6()),
-                    inner
-                        .frame_size
-                        .min(usize::from(u16::MAX))
-                        .saturating_sub(honk_netstack::wire::ip_header_len(client.is_ipv6()) + 8),
-                )
-            } else {
-                (0, 0)
-            };
-            while let Some(&first) = payloads.get(sent.accepted) {
-                let lease = match inner.ledger.reserve_tx(TxClass::Bulk) {
-                    Ok(lease) => lease,
-                    Err(
-                        honk_datapath::buffer::LedgerError::NoFrame
-                        | honk_datapath::buffer::LedgerError::NoDescriptor,
-                    ) => {
-                        return waiter.pending(inner, cx, WaitFor::Credit);
-                    }
-                    Err(error) => return Poll::Ready(Err(io::Error::other(error))),
-                };
-                let (n, bytes) = {
-                    #[cfg(packet_datapath)]
-                    if !first.is_empty() && first.len() <= segment_cap {
-                        honk_netstack::udp_gso_prefix(&payloads[sent.accepted..], payload_cap)
-                    } else {
-                        (1, first.len())
-                    }
-                    #[cfg(not(packet_datapath))]
-                    {
-                        (1, first.len())
-                    }
-                };
-                if n == 1 {
-                    inner.send_reserved_udp(lease, self.source, client, first, context)?;
-                } else {
-                    #[cfg(packet_datapath)]
-                    inner.send_reserved_udp_gso(
-                        lease,
-                        self.source,
-                        client,
-                        &payloads[sent.accepted..sent.accepted + n],
-                    )?;
+        scope
+            .0
+            .with(|inner| {
+                let current = scope.binding();
+                if self.binding != current || current & 1 != 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        AuxiliaryBindingRetired,
+                    )));
                 }
-                sent.accepted += n;
-                sent.bytes += bytes;
-            }
-            Poll::Ready(Ok(()))
-        })
+                if inner.custody.closing || inner.custody.aborted {
+                    return Poll::Ready(Err(closed()));
+                }
+                if self.packet_source.is_none() && inner.custody.source_work.is_host() {
+                    return Poll::Ready(Err(invalid("Host output requires original source")));
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(peer) = self.packet_source.as_ref().and_then(SourceWork::peer) {
+                    inner.remember_peer(peer);
+                }
+                let context = self.source_context();
+                #[cfg(packet_datapath)]
+                let (segment_cap, payload_cap) = if payloads.len() > 1
+                    && context.is_none()
+                    && inner.cpu_tx_caps.uso(client.is_ipv6())
+                {
+                    (
+                        inner
+                            .stack
+                            .as_ref()
+                            .expect("open scope stack")
+                            .udp_segment_capacity(client.is_ipv6()),
+                        inner.frame_size.min(usize::from(u16::MAX)).saturating_sub(
+                            honk_netstack::wire::ip_header_len(client.is_ipv6()) + 8,
+                        ),
+                    )
+                } else {
+                    (0, 0)
+                };
+                while let Some(&first) = payloads.get(sent.accepted) {
+                    let Some(lease) = inner.reserve_output(TxClass::Bulk)? else {
+                        return waiter.pending(inner, cx, WaitFor::Credit);
+                    };
+                    let (n, bytes) = {
+                        #[cfg(packet_datapath)]
+                        if !first.is_empty() && first.len() <= segment_cap {
+                            honk_netstack::udp_gso_prefix(&payloads[sent.accepted..], payload_cap)
+                        } else {
+                            (1, first.len())
+                        }
+                        #[cfg(not(packet_datapath))]
+                        {
+                            (1, first.len())
+                        }
+                    };
+                    if n == 1 {
+                        inner.send_reserved_udp(lease, self.source, client, first, context)?;
+                    } else {
+                        #[cfg(packet_datapath)]
+                        inner.send_reserved_udp_gso(
+                            lease,
+                            self.source,
+                            client,
+                            &payloads[sent.accepted..sent.accepted + n],
+                        )?;
+                    }
+                    sent.accepted += n;
+                    sent.bytes += bytes;
+                }
+                Poll::Ready(Ok(()))
+            })
+            .unwrap_or_else(|| Poll::Ready(Err(closed())))
     }
 }
 
@@ -3356,8 +3516,9 @@ impl Drop for Waiter<'_> {
     fn drop(&mut self) {
         if let Some(index) = self.index {
             let mut inner = self.scope.0.inner.lock();
-            let registration = inner.waiters[index].take().expect("registered waiter");
-            inner.credit_waiters -= usize::from(registration.reason == WaitFor::Credit);
+            let active = inner.active_mut().expect("registered waiter");
+            let registration = active.waiters[index].take().expect("registered waiter");
+            active.credit_waiters -= usize::from(registration.reason == WaitFor::Credit);
             let device = (inner.aborted && !inner.closing).then(|| inner.device_wake());
             let terminal = inner.closing;
             drop(inner);

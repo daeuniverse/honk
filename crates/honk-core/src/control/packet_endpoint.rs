@@ -1124,13 +1124,8 @@ impl PacketEndpoints {
                 })
                 .or_else(|| physical.cloned().map(PacketSource::Completed))
         };
-        let result = match rx {
-            Rx::Transparent {
-                src,
-                dst,
-                dscp,
-                payload,
-            } => self.queue_datagram(
+        let mut borrowed = |src, dst, dscp, bytes: &[u8]| {
+            self.queue_datagram(
                 scope,
                 src,
                 dst,
@@ -1138,8 +1133,16 @@ impl PacketEndpoints {
                 admission.take(),
                 captured(),
                 auxiliary,
-                |budget| FundedDatagram::copy_from(&packet[payload], budget),
-            ),
+                |budget| FundedDatagram::copy_from(bytes, budget),
+            )
+        };
+        let result = match rx {
+            Rx::Transparent {
+                src,
+                dst,
+                dscp,
+                payload,
+            } => borrowed(src, dst, dscp, &packet[payload]),
             Rx::TransparentOwned {
                 src,
                 dst,
@@ -1178,16 +1181,7 @@ impl PacketEndpoints {
                 let mut qualified = true;
                 let mut taken_over = false;
                 for payload in packet[payload].chunks(usize::from(size)) {
-                    match self.queue_datagram(
-                        scope,
-                        src,
-                        dst,
-                        dscp,
-                        admission.take(),
-                        captured(),
-                        auxiliary,
-                        |budget| FundedDatagram::copy_from(payload, budget),
-                    ) {
+                    match borrowed(src, dst, dscp, payload) {
                         Ok((enqueued, owned)) => {
                             qualified &= enqueued;
                             taken_over |= owned;
@@ -1240,8 +1234,12 @@ impl PacketEndpoints {
                 io::Error::new(io::ErrorKind::WouldBlock, "packet ingress memory capacity")
             })
         };
+        let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
+        let hold_source = || match packet_source {
+            Some(work) => work.hold(scope),
+            None => scope.hold_udp_source(source),
+        };
         if destination.port() != 53 {
-            let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
             let pool = &self.shared.udp_pool;
             let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
             let _cold_work = if bound.ready_for_data() {
@@ -1294,10 +1292,7 @@ impl PacketEndpoints {
                 }
                 Err(payload) => payload,
             };
-            let packet_source = match packet_source {
-                Some(source) => Some(source.hold(scope)?),
-                None => Some(scope.hold_udp_source(source)?),
-            };
+            let packet_source = Some(hold_source()?);
             let reservation = pool.reserve_payload_or_enqueue_at(
                 scope.scope(),
                 source,
@@ -1327,10 +1322,7 @@ impl PacketEndpoints {
         }
         let permit = reserve_work()?;
         let bytes = fund()?;
-        let source_work = match packet_source {
-            Some(source) => source.hold(scope)?,
-            None => scope.hold_udp_source(source)?,
-        };
+        let source_work = hold_source()?;
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         let source_work = {
             let mut work = source_work;
@@ -1943,7 +1935,7 @@ impl EndpointRuntime {
                                             async move {
                                                 let (_permit, _guard) = (permit, guard);
                                                 if let Err(error) = handle
-                                                    .serve_auxiliary_packet_connection(flow, &auxiliary, registration)
+                                                    .serve_packet_connection(flow, Some((&auxiliary, registration)))
                                                     .await
                                                 {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
@@ -1960,7 +1952,7 @@ impl EndpointRuntime {
                                             let (handle, permit, guard, flow) = connection.take().unwrap();
                                             async move {
                                                 let (_permit, _guard) = (permit, guard);
-                                                if let Err(error) = handle.serve_packet_connection(flow).await {
+                                                if let Err(error) = handle.serve_packet_connection(flow, None).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
                                                 }
                                             }
@@ -2168,28 +2160,22 @@ impl EndpointRuntime {
         } = datagram;
         let pool = &self.plane.udp_pool;
         let packet_source = Some(&source_work);
+        let input = super::udp_ingress::IngressDatagram {
+            source,
+            destination,
+            payload: &bytes,
+            packet_source,
+        };
         let epoch = pool.initialization_epoch();
-        let mut raw_route = None;
-        let mut packet_routing = routing.map(EndpointAdmission::into_snapshot);
+        let mut captured = routing.map(EndpointAdmission::into_snapshot);
         let mut prepared = None;
-        let mut packet_observation = None;
-        if destination.port() == 53 {
-            {
-                let mut observation =
-                    super::connection::observation::ConnectionObservation::begin_in(
-                        handle.native.as_deref(),
-                        crate::observe::vocab::Network::Udp,
-                        source,
-                        destination,
-                        Some(&self.shared.budget),
-                    );
-                if let Some((process, mark)) = source_work.packet_input() {
-                    observation.packet_facts(process, dscp, mark);
-                }
-                observation.routing_started();
-                packet_observation = Some(observation);
+        let (raw_route, mut evidence) = if destination.port() == 53 {
+            let mut observation = input.observe(handle, Some(&self.shared.budget));
+            if let Some((process, mark)) = input.packet_source.and_then(SourceWork::packet_input) {
+                observation.packet_facts(process, dscp, mark);
             }
-            let snapshot = match packet_routing.as_deref_mut() {
+            observation.routing_started();
+            let snapshot = match captured.as_deref_mut() {
                 Some(snapshot) => snapshot,
                 None => {
                     let prepare = handle.prepare_packet_routing_snapshot(
@@ -2200,10 +2186,7 @@ impl EndpointRuntime {
                         dscp,
                         packet_source,
                         None,
-                        (
-                            packet_observation.as_ref().unwrap().is_recording(),
-                            Some(&self.shared.budget),
-                        ),
+                        (observation.is_recording(), Some(&self.shared.budget)),
                     );
                     match run_until_auxiliary_pause(auxiliary.as_ref(), prepare).await {
                         Some(Ok(snapshot)) => prepared.insert(snapshot),
@@ -2212,7 +2195,7 @@ impl EndpointRuntime {
                             return;
                         }
                         None => {
-                            finish_packet_dns(packet_observation.as_ref().unwrap().flow(), None);
+                            finish_packet_dns(observation.flow(), None);
                             return;
                         }
                     }
@@ -2222,11 +2205,11 @@ impl EndpointRuntime {
                 .as_ref()
                 .is_some_and(|binding| !binding.is_active())
             {
-                finish_packet_dns(packet_observation.as_ref().unwrap().flow(), None);
+                finish_packet_dns(observation.flow(), None);
                 return;
             }
             if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block) {
-                if let Some(mut observation) = packet_observation.take() {
+                {
                     observation.routed(&mut snapshot.decision);
                     observation.finish(
                         crate::observe::vocab::ConnectionState::Blocked,
@@ -2236,14 +2219,11 @@ impl EndpointRuntime {
                 return;
             }
             if !snapshot.decision.must
-                && let Some(validated) = crate::dns::query::validate_exact_dns_query(&bytes)
+                && let Some(validated) = input.validate_dns()
             {
-                let flow = packet_observation
-                    .take()
-                    .unwrap()
-                    .into_routed_flow(&mut snapshot.decision);
+                let flow = observation.into_routed_flow(&mut snapshot.decision);
                 // The route is consumed. Its capture credit must not displace the reply or its task.
-                drop((packet_routing, prepared));
+                drop((captured, prepared));
                 let sender = match source_work
                     .owner()
                     .datagram_sender_for(destination, source_work.clone())
@@ -2275,118 +2255,11 @@ impl EndpointRuntime {
                     f.observer(handle.published.load().generation, None, "client_dns")
                 });
                 let audit = dns.dns_audit().begin(&bytes, validated.ingress(), source);
-                match admission {
-                    Ok(admission) => {
-                        self.plane.stats.record_udp_slow_permit_accepted();
-                        let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
-                        pool.spawn_slow_path(async move {
-                            let operation = async move {
-                                let _guard = guard;
-                                let _response_memory = response_memory;
-                                let _source_work = source_work;
-                                #[cfg(target_os = "linux")]
-                                let _query = query;
-                                let operation = dns.handle_udp_dns_admitted(
-                                    &admission,
-                                    &bytes,
-                                    (source, destination),
-                                    validated,
-                                    async |wire, client, _| sender.send_to(wire, client).await,
-                                    audit,
-                                );
-                                match observer {
-                                    Some(observer) => observer.scope(operation).await,
-                                    None => operation.await,
-                                }
-                            };
-                            let completed =
-                                run_until_auxiliary_pause(auxiliary.as_ref(), operation)
-                                    .await
-                                    .is_some();
-                            finish_packet_dns(
-                                flow.as_ref(),
-                                completed.then_some("dns_query_completed"),
-                            );
-                        });
-                    }
-                    Err(error) => {
-                        if let Some((runtime, permit)) = error.udp_reply {
-                            self.plane.stats.record_udp_slow_permit_accepted();
-                            let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
-                            pool.spawn_slow_path(async move {
-                                let binding = auxiliary.as_ref();
-                                let operation = async move {
-                                    let _guard = guard;
-                                    let (_response_memory, _permit) = (response_memory, permit);
-                                    let _source_work = source_work;
-                                    #[cfg(target_os = "linux")]
-                                    let _query = query;
-                                    let started = Instant::now();
-                                    let response = crate::dns::response::build_dns_refused(&bytes);
-                                    if let Some(audit) = audit {
-                                        audit.finish(&response, None);
-                                    }
-                                    let reply = async {
-                                        crate::observe::flows::dns::decision(
-                                            "rejected",
-                                            Some("admission_refused"),
-                                        );
-                                        let delivery = runtime
-                                            .run_reply(sender.send_to(&response, source))
-                                            .await;
-                                        if binding.is_some_and(|binding| !binding.is_active()) {
-                                            crate::observe::flows::dns::delivery(
-                                                "cancelled",
-                                                Some("intentional_retirement"),
-                                            );
-                                        } else {
-                                            crate::observe::flows::dns::reply_delivery(
-                                                &delivery,
-                                                response.len(),
-                                                "client_send_failed",
-                                            );
-                                        }
-                                    };
-                                    {
-                                        let telemetry = crate::observe::DnsTelemetry::new(
-                                            &bytes,
-                                            validated.ingress(),
-                                            observer.is_some()
-                                                || dns.dns_service().observer.recording(),
-                                        );
-                                        let reply = std::pin::pin!(reply);
-                                        let reply = crate::observe::flows::dns::client_scope(
-                                            &telemetry,
-                                            crate::dns::query::DnsRequestMeta::new(
-                                                Some(source.ip()),
-                                                Some(destination),
-                                            ),
-                                            reply,
-                                        );
-                                        match observer {
-                                            Some(observer) => observer.scope(reply).await,
-                                            None => reply.await,
-                                        }
-                                        if binding.is_none_or(AuxiliaryWork::is_active) {
-                                            dns.dns_service().observer.observe_client(
-                                                &telemetry,
-                                                Some(source),
-                                                None,
-                                                &response,
-                                                started.elapsed(),
-                                            );
-                                        }
-                                    }
-                                };
-                                let completed = run_until_auxiliary_pause(binding, operation)
-                                    .await
-                                    .is_some();
-                                finish_packet_dns(
-                                    flow.as_ref(),
-                                    completed.then_some("dns_query_refused"),
-                                );
-                            });
-                        } else {
+                let admission = match admission {
+                    Ok(query) => Ok(query),
+                    Err(error) => match error.udp_reply {
+                        Some(reply) => Err(reply),
+                        None => {
                             if let Some(audit) = audit {
                                 audit.discard();
                             }
@@ -2397,27 +2270,121 @@ impl EndpointRuntime {
                                     "dns_admission_refused",
                                 );
                             }
+                            return;
                         }
-                    }
-                }
+                    },
+                };
+                self.plane.stats.record_udp_slow_permit_accepted();
+                let guard = ConnectionGuard::new(Arc::clone(&self.plane.drain_tracker));
+                pool.spawn_slow_path(async move {
+                    let binding = auxiliary.as_ref();
+                    let operation = async move {
+                        let (_guard, _response, _source) = (guard, response_memory, source_work);
+                        #[cfg(target_os = "linux")]
+                        let _query = query;
+                        match admission {
+                            Ok(admission) => {
+                                let reply = dns.handle_udp_dns_admitted(
+                                    &admission,
+                                    &bytes,
+                                    (source, destination),
+                                    validated,
+                                    async |wire, client, _| sender.send_to(wire, client).await,
+                                    audit,
+                                );
+                                match observer {
+                                    Some(o) => o.scope(reply).await,
+                                    None => reply.await,
+                                };
+                                "dns_query_completed"
+                            }
+                            Err((runtime, _permit)) => {
+                                let started = Instant::now();
+                                let response = crate::dns::response::build_dns_refused(&bytes);
+                                if let Some(audit) = audit {
+                                    audit.finish(&response, None);
+                                }
+                                let reply = async {
+                                    crate::observe::flows::dns::decision(
+                                        "rejected",
+                                        Some("admission_refused"),
+                                    );
+                                    let delivery =
+                                        runtime.run_reply(sender.send_to(&response, source)).await;
+                                    if binding.is_some_and(|binding| !binding.is_active()) {
+                                        crate::observe::flows::dns::delivery(
+                                            "cancelled",
+                                            Some("intentional_retirement"),
+                                        );
+                                    } else {
+                                        crate::observe::flows::dns::reply_delivery(
+                                            &delivery,
+                                            response.len(),
+                                            "client_send_failed",
+                                        );
+                                    }
+                                };
+                                {
+                                    let telemetry = crate::observe::DnsTelemetry::new(
+                                        &bytes,
+                                        validated.ingress(),
+                                        observer.is_some()
+                                            || dns.dns_service().observer.recording(),
+                                    );
+                                    let reply = std::pin::pin!(reply);
+                                    let reply = crate::observe::flows::dns::client_scope(
+                                        &telemetry,
+                                        crate::dns::query::DnsRequestMeta::new(
+                                            Some(source.ip()),
+                                            Some(destination),
+                                        ),
+                                        reply,
+                                    );
+                                    match observer {
+                                        Some(observer) => observer.scope(reply).await,
+                                        None => reply.await,
+                                    }
+                                    if binding.is_none_or(AuxiliaryWork::is_active) {
+                                        dns.dns_service().observer.observe_client(
+                                            &telemetry,
+                                            Some(source),
+                                            None,
+                                            &response,
+                                            started.elapsed(),
+                                        );
+                                    }
+                                }
+
+                                "dns_query_refused"
+                            }
+                        }
+                    };
+                    finish_packet_dns(
+                        flow.as_ref(),
+                        run_until_auxiliary_pause(binding, operation).await,
+                    );
+                });
                 return;
             }
-            raw_route = Some(
-                if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Direct)
-                {
-                    let mark = snapshot.decision.mark.unwrap_or(0);
-                    if snapshot.decision.must {
-                        RawDnsRoute::Direct(mark)
-                    } else {
-                        RawDnsRoute::FallbackDirect(mark)
-                    }
-                } else if snapshot.decision.must {
-                    RawDnsRoute::Group(snapshot.mode.name.clone())
+            let raw_route = if snapshot.mode.builtin_outbound()
+                == Some(honk_ebpf_common::OutboundIndex::Direct)
+            {
+                let mark = snapshot.decision.mark.unwrap_or(0);
+                if snapshot.decision.must {
+                    RawDnsRoute::Direct(mark)
                 } else {
-                    RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
-                },
-            );
-        }
+                    RawDnsRoute::FallbackDirect(mark)
+                }
+            } else if snapshot.decision.must {
+                RawDnsRoute::Group(snapshot.mode.name.clone())
+            } else {
+                RawDnsRoute::FallbackGroup(snapshot.mode.name.clone())
+            };
+            (Some(raw_route), Some((observation, snapshot)))
+        } else {
+            (None, None)
+        };
+        let raw_route = raw_route.as_ref().map(RawDnsRoute::as_ref);
         let lineage = packet_source
             .and_then(SourceWork::optional_context)
             .map(|source| source.lineage);
@@ -2425,21 +2392,15 @@ impl EndpointRuntime {
             .bound_packet(scope, source, destination, lineage)
             .enqueue(
                 DatagramPayload::Funded(bytes),
-                raw_route.as_ref().map(RawDnsRoute::as_ref),
+                raw_route,
                 super::udp_endpoint::queue_now(),
                 &self.plane.stats,
                 None,
                 auxiliary.as_ref(),
             ) {
             Ok(_) => {
-                if let Some(mut observation) = packet_observation.take() {
-                    observation.routed(
-                        &mut packet_routing
-                            .as_deref_mut()
-                            .or(prepared.as_mut())
-                            .unwrap()
-                            .decision,
-                    );
+                if let Some((mut observation, snapshot)) = evidence {
+                    observation.routed(&mut snapshot.decision);
                     if let Some(flow) = observation.flow() {
                         flow.mark_gap(
                             honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
@@ -2466,7 +2427,7 @@ impl EndpointRuntime {
             source,
             destination,
             payload,
-            raw_route.as_ref().map(RawDnsRoute::as_ref),
+            raw_route,
             crate::ebpf::UdpFlowOwner::packet(),
             epoch,
             permit,
@@ -2474,6 +2435,7 @@ impl EndpointRuntime {
             &self.plane.stats,
             Some(source_work),
         ) {
+            let observation = evidence.take().map(|(o, _)| o);
             lease.packet_routing = match prepared {
                 Some(snapshot) => match EndpointAdmission::new(snapshot, &self.shared.budget) {
                     Ok(admission) => Some(admission.into_snapshot()),
@@ -2482,21 +2444,15 @@ impl EndpointRuntime {
                         return;
                     }
                 },
-                None => packet_routing,
+                None => captured,
             };
             lease.packet_dscp = Some(dscp);
-            {
-                lease.packet_observation = packet_observation.take();
-            }
+            lease.packet_observation = observation;
             self.dispatch_lease(handle, QueuedInitializer { lease, auxiliary });
-        } else {
-            if auxiliary
-                .as_ref()
-                .is_some_and(|binding| !binding.is_active())
-                && let Some(observation) = packet_observation
-            {
-                finish_packet_dns(observation.flow(), None);
-            }
+        } else if auxiliary.as_ref().is_some_and(|b| !b.is_active())
+            && let Some((observation, _)) = evidence
+        {
+            finish_packet_dns(observation.flow(), None);
         }
     }
 

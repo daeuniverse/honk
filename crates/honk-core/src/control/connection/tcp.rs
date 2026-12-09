@@ -28,7 +28,7 @@ mod terminal;
 mod worker;
 
 use direct_relay::{DirectRelay, RelayPublication};
-use input::{TcpFlow, TcpInput};
+use input::{IngressStream, TcpFlow};
 
 use score::{
     retain_tcp_candidates, tcp_relay_score_outcome, tcp_score_context,
@@ -36,6 +36,14 @@ use score::{
 };
 use terminal::TcpTerminal;
 use terminal::{wait_for_close, write_sniff_prefix};
+
+enum TcpOwner<'a, 'b> {
+    Task,
+    Auxiliary(&'a AuxiliaryWork, AbortRegistration),
+    Direct(&'a mut DirectRelay<'b>, honk_netstack::MemoryReservation),
+    #[cfg(packet_datapath)]
+    Worker(&'a mut worker::WorkerTcp<'b>),
+}
 
 struct SniffPrefix {
     bytes: Vec<u8>,
@@ -216,13 +224,9 @@ impl ControlPlaneHandle {
         };
         debug!("Original destination: {}", original_dst);
         self.serve_tcp_input(
-            TcpInput::Kernel(stream),
-            client_addr,
-            original_dst,
-            None,
-            None,
-            #[cfg(packet_datapath)]
-            None,
+            IngressStream::Kernel(stream),
+            (client_addr, original_dst),
+            TcpOwner::Task,
         )
         .await
     }
@@ -230,42 +234,16 @@ impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_packet_connection(
         &self,
         stream: FlowIo,
+        auxiliary: Option<(&AuxiliaryWork, AbortRegistration)>,
     ) -> anyhow::Result<()> {
-        let client = stream.peer_addr();
-        let destination = stream.local_addr();
-        self.serve_tcp_input(
-            TcpInput::Packet(stream),
-            client,
-            destination,
-            None,
-            None,
-            #[cfg(packet_datapath)]
-            None,
-        )
-        .await
-    }
-
-    pub(in crate::control) async fn serve_auxiliary_packet_connection(
-        &self,
-        stream: FlowIo,
-        binding: &AuxiliaryWork,
-        cancel: AbortRegistration,
-    ) -> anyhow::Result<()> {
-        if !binding.is_active() {
-            return Ok(());
-        }
-        let client = stream.peer_addr();
-        let destination = stream.local_addr();
-        self.serve_tcp_input(
-            TcpInput::Packet(stream),
-            client,
-            destination,
-            None,
-            Some((binding, cancel)),
-            #[cfg(packet_datapath)]
-            None,
-        )
-        .await
+        let owner = match auxiliary {
+            Some((binding, cancel)) if binding.is_active() => TcpOwner::Auxiliary(binding, cancel),
+            Some(_) => return Ok(()),
+            None => TcpOwner::Task,
+        };
+        let endpoints = (stream.peer_addr(), stream.local_addr());
+        self.serve_tcp_input(IngressStream::Packet(stream), endpoints, owner)
+            .await
     }
 
     pub(in crate::control) async fn serve_owned_packet_connection(
@@ -283,13 +261,9 @@ impl ControlPlaneHandle {
         let mut relay = DirectRelay::new(owner.runtime, &publication, &owner.fence);
         let result = std::panic::AssertUnwindSafe(async {
             let mut operation = std::pin::pin!(self.serve_tcp_input(
-                TcpInput::Packet(stream),
-                client,
-                destination,
-                Some((&mut relay, credit)),
-                None,
-                #[cfg(packet_datapath)]
-                None,
+                IngressStream::Packet(stream),
+                (client, destination),
+                TcpOwner::Direct(&mut relay, credit),
             ));
             let mut stop = std::pin::pin!(Abortable::new(std::future::pending::<()>(), cancel));
             let mut stopping = false;
@@ -323,38 +297,32 @@ impl ControlPlaneHandle {
 
     async fn serve_tcp_input(
         &self,
-        mut input: TcpInput,
-        client_addr: SocketAddr,
-        original_dst: SocketAddr,
-        direct: Option<(&mut DirectRelay<'_>, honk_netstack::MemoryReservation)>,
-        auxiliary: Option<(&AuxiliaryWork, AbortRegistration)>,
-        #[cfg(packet_datapath)] mut worker: Option<&mut worker::WorkerTcp<'_>>,
+        input: IngressStream,
+        (client_addr, original_dst): (SocketAddr, SocketAddr),
+        owner: TcpOwner<'_, '_>,
     ) -> anyhow::Result<()> {
-        let (direct, credit) = direct.unzip();
         #[cfg(packet_datapath)]
-        let credit = credit.or_else(|| {
-            worker
-                .as_deref_mut()
-                .and_then(|worker| worker.completion_credit.take())
-        });
-        let (auxiliary, task_cancel) = auxiliary.unzip();
-        let (admitted_route, packet_scope, packet_dscp, gateway_process) = match &mut input {
-            TcpInput::Packet(stream) => (
-                stream.take_routing(),
-                Some(stream.scope()),
-                Some(stream.dscp()),
-                stream.process(),
-            ),
-            TcpInput::Kernel(_) => (None, None, None, None),
+        let mut worker = None;
+        let (direct, credit, auxiliary) = match owner {
+            TcpOwner::Task => (None, None, None),
+            TcpOwner::Direct(relay, credit) => (Some(relay), Some(credit), None),
+            TcpOwner::Auxiliary(binding, cancel) => (None, None, Some((binding, cancel))),
+            #[cfg(packet_datapath)]
+            TcpOwner::Worker(w) => {
+                let credit = w.completion_credit.take();
+                worker = Some(w);
+                (None, credit, None)
+            }
         };
+        let (auxiliary, task_cancel) = auxiliary.unzip();
         let mut observation = ConnectionObservation::begin_in(
             self.native.as_deref(),
             crate::observe::vocab::Network::Tcp,
             client_addr,
             original_dst,
             match &input {
-                TcpInput::Packet(stream) => Some(stream.memory_budget()),
-                TcpInput::Kernel(_) => None,
+                IngressStream::Packet(s) => Some(s.memory_budget()),
+                IngressStream::Kernel(_) => None,
             },
         );
         let native_observer = observation
@@ -369,7 +337,7 @@ impl ControlPlaneHandle {
         let result = {
             let operation = async {
                 let (mut flow, mut handoff) = match input {
-                    TcpInput::Kernel(stream) => {
+                    IngressStream::Kernel(stream) => {
                         let tuples = build_tuples_key(
                             original_dst.ip(),
                             original_dst.port(),
@@ -381,7 +349,7 @@ impl ControlPlaneHandle {
                             self.adopt_tcp_flow(stream, tuples, &observation).await?;
                         (TcpFlow::Kernel(flow), handoff)
                     }
-                    TcpInput::Packet(stream) => (
+                    IngressStream::Packet(stream) => (
                         TcpFlow::packet(stream, Arc::clone(&self.connection_tracker)),
                         None,
                     ),
@@ -390,6 +358,10 @@ impl ControlPlaneHandle {
                 if let Some(local) = flow.local() {
                     local.wait_established().await?;
                 }
+                let stream = flow.packet_stream();
+                let gateway_process = stream.and_then(FlowIo::process);
+                let packet_scope = stream.map(FlowIo::scope);
+                let packet_dscp = stream.map(FlowIo::dscp);
                 let packet_input = gateway_process.map(|process| (process, None)).or_else(|| {
                     flow.packet_source()
                         .and_then(|source| source.packet_input())
@@ -406,23 +378,30 @@ impl ControlPlaneHandle {
                 }
                 observation.routing_started();
 
-                let pinned_route = if !flow.is_kernel() {
-                    Some(match admitted_route {
+                let pinned_route = if let TcpFlow::Packet(packet) = &mut flow {
+                    let stream = &mut packet.stream;
+                    let snapshot = match stream.take_routing() {
                         Some(snapshot) => snapshot,
                         None => {
                             self.prepare_packet_routing_snapshot(
-                                packet_scope.expect("packet stream carries its scope"),
+                                stream.scope(),
                                 client_addr,
                                 original_dst,
                                 "tcp",
-                                packet_dscp.expect("packet stream carries admitted DSCP"),
-                                flow.packet_source(),
+                                stream.dscp(),
+                                stream.packet_source(),
                                 gateway_process,
-                                (observation.is_recording(), flow.packet_memory_budget()),
+                                (observation.is_recording(), Some(stream.memory_budget())),
                             )
                             .await?
                         }
-                    })
+                    };
+                    anyhow::ensure!(
+                        snapshot.source
+                            == stream.packet_source().and_then(|s| s.optional_context()),
+                        "packet TCP routing source changed"
+                    );
+                    Some(snapshot)
                 } else if original_dst.port() == 53 {
                     let handoff = handoff.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("transparent TCP DNS has no routing handoff")
@@ -438,17 +417,6 @@ impl ControlPlaneHandle {
                 } else {
                     None
                 };
-                if !flow.is_kernel()
-                    && let Some(snapshot) = &pinned_route
-                {
-                    anyhow::ensure!(
-                        snapshot.source
-                            == flow
-                                .packet_source()
-                                .and_then(|source| source.optional_context()),
-                        "packet TCP routing source changed"
-                    );
-                }
                 if original_dst.port() == 53
                     && !pinned_route.as_ref().is_some_and(|route| {
                         route.decision.must
@@ -464,9 +432,7 @@ impl ControlPlaneHandle {
                     }
                     flow.serve_dns(&self.dns_controller, client_addr, original_dst)
                         .await?;
-                    {
-                        terminal = Some(TcpTerminal::DnsInterceptCompleted);
-                    }
+                    terminal = Some(TcpTerminal::DnsInterceptCompleted);
                     anyhow::ensure!(
                         flow.retire(
                             RetireAck {
@@ -707,9 +673,7 @@ impl ControlPlaneHandle {
                     self.probe_unavailable_group(&outbound_name);
                     self.stats.record_error(&outbound_name, outbound_kind);
                     drop(outbound_guard);
-                    {
-                        terminal = Some(TcpTerminal::NoAvailableNodes);
-                    }
+                    terminal = Some(TcpTerminal::NoAvailableNodes);
                     return Ok(());
                 }
                 // Domain targets are meaningful only for non-reserved proxy
@@ -876,8 +840,6 @@ impl ControlPlaneHandle {
                     }
                 };
                 let proxy_stream = winner.stream;
-                #[cfg(packet_datapath)]
-                let mut proxy_stream = proxy_stream;
                 let ResolvedCandidate {
                     target,
                     selection_chain,
@@ -1001,23 +963,31 @@ impl ControlPlaneHandle {
                 #[cfg(target_os = "linux")]
                 let mut direct_fallback = None;
                 #[cfg(packet_datapath)]
-                if let Some(worker) = worker.as_deref_mut().filter(|_| {
-                    (handoff_direct || proxy_relay_node.is_some())
+                let (flow, proxy_stream) = if let Some(worker) = worker.as_deref_mut() {
+                    let selected = (handoff_direct || proxy_relay_node.is_some())
                         && (flow.is_local()
-                            || (sniff_result.buffered.is_empty() && route_traffic.is_none()))
-                        && proxy_stream.is_unowned_tcp()
-                }) {
-                    let stream = flow
-                        .packet_stream()
-                        .expect("packet Direct requires a packet flow");
-                    match worker::start_direct(
-                        stream,
+                            || (sniff_result.buffered.is_empty() && route_traffic.is_none()));
+                    match flow.try_handoff_reactor(
                         proxy_stream,
+                        selected,
                         &conn_progress,
                         flow_meter.is_some(),
                         close_signal.as_ref(),
+                        |_local| {
+                            #[cfg(target_os = "linux")]
+                            if _local {
+                                direct_fallback = Some(input::DirectFallback::new(&self.stats));
+                            } else {
+                                self.stats.record_direct_attach_fallback(true);
+                            }
+                        },
                     ) {
-                        Ok(worker::DirectStart::Submitted(observer, credit, tun_lease)) => {
+                        Ok(worker::ReactorHandoff::HandedOff(
+                            flow,
+                            observer,
+                            credit,
+                            tun_lease,
+                        )) => {
                             let job = worker::WorkerDirect {
                                 refill: proxy_relay_node
                                     .filter(|_| replenishes_pool(&outbound_name, &target))
@@ -1041,33 +1011,16 @@ impl ControlPlaneHandle {
                             };
                             return worker.complete_on_worker(job, credit);
                         }
-                        Ok(worker::DirectStart::Remote(proxy)) => {
-                            proxy_stream = proxy;
-                            #[cfg(target_os = "linux")]
-                            if flow.is_local() {
-                                direct_fallback = Some(input::DirectFallback::new(&self.stats));
-                            } else {
-                                self.stats.record_direct_attach_fallback(true);
-                            }
-                        }
-                        Ok(worker::DirectStart::Closed) => {
+                        Ok(worker::ReactorHandoff::Relay(flow, socket)) => (flow, socket),
+                        Ok(worker::ReactorHandoff::Closed(flow)) => {
                             if let Some(score) = &score_reporter {
                                 score.finish(crate::group::ScoreOutcome::Cancelled);
                             }
                             anyhow::ensure!(
-                                flow.retire(
-                                    RetireAck {
-                                        close: None,
-                                        outbound: None
-                                    },
-                                    None
-                                )
-                                .await,
+                                flow.retire(RetireAck::default(), None).await,
                                 "TCP retirement failed"
                             );
-                            {
-                                terminal = Some(TcpTerminal::IntentionalRetirement);
-                            }
+                            terminal = Some(TcpTerminal::IntentionalRetirement);
                             return Ok(());
                         }
                         Err(error) => {
@@ -1079,7 +1032,9 @@ impl ControlPlaneHandle {
                             );
                         }
                     }
-                }
+                } else {
+                    (flow, proxy_stream)
+                };
 
                 let has_prefix = !sniff_result.buffered.is_empty();
                 let prefix = SniffPrefix {
@@ -1120,7 +1075,7 @@ impl ControlPlaneHandle {
                     && !flow.is_local()
                     && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope);
                 let Some((flow, relay_result)) = flow
-                    .relay_owned(
+                    .relay(
                         direct,
                         proxy_stream,
                         client_addr,
@@ -1142,9 +1097,7 @@ impl ControlPlaneHandle {
                 if auxiliary.is_some_and(|binding| !binding.is_active()) {
                     return Ok(());
                 }
-                {
-                    terminal = Some(relay_result.terminal());
-                }
+                terminal = Some(relay_result.terminal());
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
                 if let Some((owner, download)) = bare_health
                     && download.load(std::sync::atomic::Ordering::Relaxed) > 0
@@ -1274,9 +1227,7 @@ impl ControlPlaneHandle {
             Some(Ok(())) => Ok(()),
             Some(Err(error)) if !error.is::<PacketDnsScopeRetired>() => Err(error),
             Some(Err(_)) | None => {
-                {
-                    terminal = Some(TcpTerminal::IntentionalRetirement);
-                }
+                terminal = Some(TcpTerminal::IntentionalRetirement);
                 Ok(())
             }
         };
@@ -1292,6 +1243,56 @@ impl ControlPlaneHandle {
             observation.finish(state, reason);
         }
         result
+    }
+}
+
+#[cfg(all(test, feature = "rprx"))]
+pub(crate) async fn relay_kernel_fixture(
+    stream: TcpStream,
+    proxy: honk_outbound::ProxyStream,
+    client: SocketAddr,
+    destination: SocketAddr,
+    progress: relay::RelayProgress,
+) -> anyhow::Result<relay::RelayStats> {
+    let guard = super::handoff::TcpFlowGuard::new(
+        stream,
+        build_tuples_key(
+            destination.ip(),
+            destination.port(),
+            client.ip(),
+            client.port(),
+            6,
+        ),
+        1,
+        Default::default(),
+        Arc::new(ConnectionTracker::new()),
+        Default::default(),
+        crate::ebpf::TcpPin::Model,
+    );
+    let (_, outcome) = TcpFlow::Kernel(guard)
+        .relay(
+            None,
+            proxy,
+            client,
+            destination,
+            progress,
+            SniffPrefix {
+                bytes: Vec::new(),
+                reporter: None,
+                flow: None,
+            },
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+            #[cfg(target_os = "linux")]
+            false,
+            None,
+        )
+        .await
+        .expect("kernel relay stays on its original task");
+    match outcome {
+        RelayCompletion::Relayed(result) => result,
+        _ => anyhow::bail!("kernel relay ended before copying"),
     }
 }
 

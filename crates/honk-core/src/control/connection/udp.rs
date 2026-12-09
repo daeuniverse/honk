@@ -38,10 +38,8 @@ use dial::{PreparedEndpoint, PreparedEndpointTransport};
 impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_udp_connection(
         &self,
-        lease: UdpInitLease,
+        mut lease: UdpInitLease,
     ) -> anyhow::Result<()> {
-        let mut lease = lease;
-        let captured = lease.packet_observation.take();
         #[cfg(feature = "legacy-tc")]
         let pending_cleanup = if lease.decision_token() == 0 {
             None
@@ -59,19 +57,22 @@ impl ControlPlaneHandle {
         if lease.decision_token() != 0 {
             anyhow::bail!("staged UDP lease requires the ebpf feature");
         }
-        let begin = || {
-            ConnectionObservation::begin_in(
-                self.native.as_deref(),
-                crate::observe::vocab::Network::Udp,
-                lease.client_addr(),
-                lease.original_dst(),
+        let data = lease.first_payload();
+        let mut observation = lease.packet_observation.take().unwrap_or_else(|| {
+            super::super::udp_ingress::IngressDatagram {
+                source: lease.client_addr(),
+                destination: lease.original_dst(),
+                payload: &data,
+                packet_source: lease.packet_source(),
+            }
+            .observe(
+                self,
                 lease
                     .packet_source()
-                    .map(|source| source.memory_budget())
+                    .map(|s| s.memory_budget())
                     .or(self.udp_pool.packet_memory_budget()),
             )
-        };
-        let mut observation = captured.unwrap_or_else(begin);
+        });
         let native_terminal = lease.set_native_flow(observation.flow().cloned());
         if native_terminal.is_none() {
             observation = ConnectionObservation::default();
@@ -95,8 +96,9 @@ impl ControlPlaneHandle {
                     Ok(())
                 }
                 result = self.initialize_udp_connection(
-                    lease,
+                    lease, data,
                     &mut observation,
+                    #[cfg(feature="legacy-tc")] pending_cleanup,
                 ) => {
                     let Err(error) = result else {
                         return Ok(());
@@ -134,10 +136,20 @@ impl ControlPlaneHandle {
     async fn initialize_udp_connection(
         &self,
         mut lease: UdpInitLease,
+        data: bytes::Bytes,
         observation: &mut ConnectionObservation,
+        #[cfg(feature = "legacy-tc")] pending: Option<(
+            &Arc<super::super::nfqueue::PendingUdpVerdicts>,
+            super::super::nfqueue::PendingUdpIdentity,
+        )>,
     ) -> anyhow::Result<()> {
         // Inert observation is a zero-sized value, so no borrow joins this future's state.
         let native_terminal = lease.native_terminal();
+        let outcome = |reason| {
+            if let Some(terminal) = &native_terminal {
+                terminal.outcome(reason);
+            }
+        };
         observation.packet_route(lease.take_packet_route());
         let client_addr = lease.client_addr();
         let original_dst = lease.original_dst();
@@ -153,7 +165,6 @@ impl ControlPlaneHandle {
                 mark,
             );
         }
-        let data = lease.first_payload();
         let raw_dns_route = lease.raw_dns_route();
         let packet_route_budget = (observation.is_recording()
             && !lease.owner().has_kernel_capture())
@@ -195,23 +206,6 @@ impl ControlPlaneHandle {
                 "packet UDP routing source changed"
             );
         }
-        #[cfg(feature = "legacy-tc")]
-        let pending = if lease.decision_token() == 0 {
-            None
-        } else {
-            let verdicts = self
-                .pending_udp_verdicts
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("staged UDP lease has no verdict owner"))?;
-            Some((
-                verdicts,
-                crate::control::nfqueue::PendingUdpVerdicts::identity_for_lease(&lease),
-            ))
-        };
-        #[cfg(not(feature = "legacy-tc"))]
-        if lease.decision_token() != 0 {
-            anyhow::bail!("staged UDP lease requires the ebpf feature");
-        }
         debug!(
             "UDP datagram from {} -> {} ({} bytes, decision token {})",
             client_addr,
@@ -248,34 +242,21 @@ impl ControlPlaneHandle {
                 .map_err(|_| anyhow::anyhow!("invalid global.dial_mode"))?
         };
 
-        // A staged early exit must retire its held originals immediately.
-        if is_honk_internal_addr(&original_dst.ip()) || is_honk_internal_addr(&client_addr.ip()) {
-            trace!(
-                "Skipping honk-internal UDP {} -> {}",
-                client_addr, original_dst
-            );
+        let reject = async |reason| -> anyhow::Result<()> {
             #[cfg(feature = "legacy-tc")]
             if let Some((verdicts, identity)) = &pending {
                 verdicts.cancel(*identity).await?;
             }
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::InternalAddressSkipped);
-            }
-            return Ok(());
+            outcome(reason);
+            Ok(())
+        };
+        if is_honk_internal_addr(&original_dst.ip()) || is_honk_internal_addr(&client_addr.ip()) {
+            trace!("Skipping honk-internal UDP {client_addr} -> {original_dst}");
+            return reject(UdpTerminal::InternalAddressSkipped).await;
         }
         if is_broadcast_or_multicast(&original_dst.ip()) {
-            trace!(
-                "Skipping broadcast/multicast UDP {} -> {}",
-                client_addr, original_dst
-            );
-            #[cfg(feature = "legacy-tc")]
-            if let Some((verdicts, identity)) = &pending {
-                verdicts.cancel(*identity).await?;
-            }
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::SpecialAddressSkipped);
-            }
-            return Ok(());
+            trace!("Skipping broadcast/multicast UDP {client_addr} -> {original_dst}");
+            return reject(UdpTerminal::SpecialAddressSkipped).await;
         }
 
         let (mut handoff, original_group) = if raw_dns_route.is_some()
@@ -337,14 +318,7 @@ impl ControlPlaneHandle {
                     "QUIC ClientHello unresolved within budget; dropping for retransmit {} -> {}",
                     client_addr, original_dst
                 );
-                #[cfg(feature = "legacy-tc")]
-                if let Some((verdicts, identity)) = &pending {
-                    verdicts.cancel(*identity).await?;
-                }
-                if let Some(terminal) = &native_terminal {
-                    terminal.outcome(UdpTerminal::QuicSniffIncomplete);
-                }
-                return Ok(());
+                return reject(UdpTerminal::QuicSniffIncomplete).await;
             }
             outcome.into_domain()
         };
@@ -499,9 +473,7 @@ impl ControlPlaneHandle {
                         client_addr,
                         original_dst,
                     );
-                    if let Some(terminal) = &native_terminal {
-                        terminal.outcome(UdpTerminal::KernelHandoff);
-                    }
+                    outcome(UdpTerminal::KernelHandoff);
                     return Ok(());
                 }
                 Some(honk_ebpf_common::OutboundIndex::Block) => {
@@ -509,9 +481,7 @@ impl ControlPlaneHandle {
                         kernel_enforcement(observation, "drop", Some("block_failed"));
                     })?;
                     kernel_enforcement(observation, "drop", None);
-                    if let Some(terminal) = &native_terminal {
-                        terminal.outcome(UdpTerminal::PolicyBlock);
-                    }
+                    outcome(UdpTerminal::PolicyBlock);
                     return Ok(());
                 }
                 Some(other) => {
@@ -637,9 +607,7 @@ impl ControlPlaneHandle {
             );
             self.probe_unavailable_group(&outbound_name);
             outbound_tracker.increment_errors();
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::NoAvailableCandidate);
-            }
+            outcome(UdpTerminal::NoAvailableCandidate);
             return Ok(());
         }
         #[cfg(feature = "legacy-tc")]
@@ -735,15 +703,16 @@ impl ControlPlaneHandle {
         // been aborted/drained. Bind retirement to the actual framing exit
         // of a composed route, or to the standalone node for a native dial.
         let health_id = target.key().success_owner();
-        if !lease.bind_selected(health_id, evidence.clone()) {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::WinnerBindCancelled);
-            }
+        let cancel_score = || {
             if let Some(reporter) = &score_reporter {
                 UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| {
                     r.finish(crate::group::ScoreOutcome::Cancelled)
                 });
             }
+        };
+        if !lease.bind_selected(health_id, evidence.clone()) {
+            outcome(UdpTerminal::WinnerBindCancelled);
+            cancel_score();
             return Err(anyhow::anyhow!(
                 "UDP initializer generation was cancelled before winner bind"
             ));
@@ -762,15 +731,9 @@ impl ControlPlaneHandle {
                 }
         };
         if !lease.still_initializing() || !winner_eligible() {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::WinnerIneligible);
-            }
+            outcome(UdpTerminal::WinnerIneligible);
             lease.clear_selected_node();
-            if let Some(reporter) = &score_reporter {
-                UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| {
-                    r.finish(crate::group::ScoreOutcome::Cancelled)
-                });
-            }
+            cancel_score();
             return Err(anyhow::anyhow!(
                 "UDP winner '{}' became ineligible before endpoint setup",
                 target.node.name
@@ -786,7 +749,7 @@ impl ControlPlaneHandle {
             _ = tokio::time::sleep_until(transport_deadline) => {
                 if let Some(attempt) = &mut attempt {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_timeout")));
-                    if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::UdpCommitTimeout); }
+                    outcome(UdpTerminal::UdpCommitTimeout);
                 }
                 if let Some(reporter) = &score_reporter {
                     use crate::group::ScoreOutcome;
@@ -831,7 +794,7 @@ impl ControlPlaneHandle {
                 Err(error) => {
                     if let Some(attempt) = &mut attempt {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_failed")));
-                    if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::UdpCommitFailed); }
+                    outcome(UdpTerminal::UdpCommitFailed);
                 }
                     if let Some(reporter) = &score_reporter {
                         let outcome = score_runtime_outcome(&runtime_generation, &error);
@@ -874,17 +837,11 @@ impl ControlPlaneHandle {
         ) {
             Ok(socket) => Arc::new(socket),
             Err(error) => {
-                if let Some(terminal) = &native_terminal {
-                    terminal.outcome(UdpTerminal::ReplySocketFailed);
-                }
+                outcome(UdpTerminal::ReplySocketFailed);
                 self.stats
                     .record_udp_reply_ready_latency(reply_ready_started.elapsed());
                 outbound_tracker.increment_errors();
-                if let Some(reporter) = &score_reporter {
-                    UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| {
-                        r.finish(crate::group::ScoreOutcome::Cancelled)
-                    });
-                }
+                cancel_score();
                 return Err(error.into());
             }
         };
@@ -935,9 +892,7 @@ impl ControlPlaneHandle {
             // Already taken while collecting a fragmented ClientHello.
             Some(rx) => rx,
             None => lease.take_queue_receiver().ok_or_else(|| {
-                if let Some(terminal) = &native_terminal {
-                    terminal.outcome(UdpTerminal::InitializerQueueMissing);
-                }
+                outcome(UdpTerminal::InitializerQueueMissing);
                 anyhow::anyhow!("UDP initializer lost its bounded queue before driver start")
             })?,
         };
@@ -964,26 +919,20 @@ impl ControlPlaneHandle {
             );
         }
         if !lease.still_initializing() {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::InitializerCancelled);
-            }
+            outcome(UdpTerminal::InitializerCancelled);
             return Err(anyhow::anyhow!(
                 "UDP initializer generation was retired before ready commit"
             ));
         }
         if !winner_eligible() {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::WinnerIneligible);
-            }
+            outcome(UdpTerminal::WinnerIneligible);
             return Err(anyhow::anyhow!(
                 "UDP winner '{}' became ineligible before ready commit",
                 node.name
             ));
         }
         if !lease.commit_ready(Arc::clone(&endpoint)) {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::InitializerCancelled);
-            }
+            outcome(UdpTerminal::InitializerCancelled);
             return Err(anyhow::anyhow!(
                 "UDP initializer generation was cancelled before ready commit"
             ));
@@ -1033,9 +982,7 @@ impl ControlPlaneHandle {
             .map_err(|()| anyhow::anyhow!("UDP endpoint retired before tracker publication"))?;
         registration.registered(tracker_id, self.uid.as_ref(), 17);
         let first = lease.take_first().ok_or_else(|| {
-            if let Some(terminal) = &native_terminal {
-                terminal.outcome(UdpTerminal::InitializerFirstPacketMissing);
-            }
+            outcome(UdpTerminal::InitializerFirstPacketMissing);
             anyhow::anyhow!("UDP initializer lost its first packet before driver start")
         })?;
         driver.start_with_followers(first, sniffed_followers)?;

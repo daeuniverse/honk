@@ -6,6 +6,8 @@ pub use published::{PublishedGeneration, PublishedGenerationHandle, WeakPublishe
 mod cache;
 pub(crate) mod client;
 mod connection;
+#[cfg(all(test, feature = "rprx"))]
+pub(crate) use connection::relay_kernel_fixture;
 #[cfg(packet_datapath)]
 pub(crate) mod direct_io;
 pub mod dns_control;

@@ -41,7 +41,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             assert_eq!(scope.scope(), realm.scope());
             assert_eq!(scope.worker(), worker);
             let share = |n| n / queues + usize::from(worker < n % queues);
-            let inner = scope.0.inner.lock();
+            let inner = scope.0.protocol().unwrap();
             let ledger = inner.ledger.drain_state();
             assert_eq!(ledger.control_free, share(CAPTURE_CONTROL_FRAMES));
             assert_eq!(ledger.bulk_free, bulk_per_queue);
@@ -59,7 +59,7 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             assert!(inner.peers.is_empty());
             assert!(inner.fragment_peers.is_empty());
             if let Some(shared) = &first {
-                let resources = inner.resources.as_ref().unwrap();
+                let resources = inner.custody.resources.as_ref().unwrap();
                 assert!(Arc::ptr_eq(shared, resources));
                 assert!(!resources.tracks_tcp());
             }
@@ -313,13 +313,13 @@ async fn tun_sharded_write_retries_shared_icmp_and_eagain_keeps_the_record() {
         let driver = &mut drivers[scope.worker()];
         assert_eq!(scope.receive(&packet, now), Rx::Consumed);
         let id = {
-            let mut inner = scope.0.inner.lock();
+            let mut inner = scope.0.protocol().unwrap();
             let stack = inner.stack.as_mut().unwrap();
             let id = stack.poll_accept().unwrap().id;
             stack.tcp_refuse(id, honk_netstack::Refuse::IcmpAdminProhibited);
             id
         };
-        let credits = scope.0.inner.lock().ledger.drain_state();
+        let credits = scope.0.protocol().unwrap().ledger.drain_state();
         let emitted = scope.stats().unwrap().tx_packets;
         let mut blocked = None;
         let mut received = None;
@@ -342,7 +342,7 @@ async fn tun_sharded_write_retries_shared_icmp_and_eagain_keeps_the_record() {
                 received = Some(bytes);
                 Ok(())
             });
-            assert_eq!(scope.0.inner.lock().ledger.drain_state(), credits);
+            assert_eq!(scope.0.protocol().unwrap().ledger.drain_state(), credits);
             match result {
                 Ok(TunOutput::Progress) => continue,
                 Err(error) if index == 0 => {
@@ -501,8 +501,8 @@ async fn physical_tcp_batch_checks_each_ack_and_flushes_before_reset() {
     synack.release();
     let due = scope
         .0
-        .inner
-        .lock()
+        .protocol()
+        .unwrap()
         .stack
         .as_ref()
         .unwrap()
@@ -534,7 +534,14 @@ async fn physical_tcp_batch_checks_each_ack_and_flushes_before_reset() {
     drop(batch.take());
     assert!(slow(&ack, now, early));
     assert_eq!(
-        scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout(),
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .stack
+            .as_ref()
+            .unwrap()
+            .poll_timeout(),
         Some(due)
     );
     assert_eq!(
@@ -642,7 +649,7 @@ async fn physical_tcp_batch_preserves_exported_output() {
         }
 
         {
-            let inner = scope.0.inner.lock();
+            let inner = scope.0.protocol().unwrap();
             assert_eq!(inner.queued, 0);
             assert!(inner.output_peers.contains(&Some(client.ip())));
             assert!(
@@ -1238,7 +1245,7 @@ async fn releasing_old_time_wait_output_after_reopen_keeps_the_live_generation()
 }
 
 fn assert_output_window(scope: &PacketScope, control: usize, bulk: usize) {
-    let mut inner = scope.0.inner.lock();
+    let mut inner = scope.0.protocol().unwrap();
     assert_eq!(inner.frames.len(), control + bulk);
     let mut leases = Vec::with_capacity(control + bulk);
     for (class, count) in [(TxClass::Control, control), (TxClass::Bulk, bulk)] {
@@ -1271,7 +1278,7 @@ async fn short_shard_frame_returns_its_lease_and_preserves_the_control_packet() 
     let mut driver = owner.hand_off();
     let client = "192.0.2.1:41000".parse().unwrap();
     let full_size = {
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().unwrap();
         inner
             .stack
             .as_mut()
@@ -1287,7 +1294,7 @@ async fn short_shard_frame_returns_its_lease_and_preserves_the_control_packet() 
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     {
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().unwrap();
         inner.frame_size = full_size;
         assert_eq!(inner.ledger.outstanding_tx().count(), 0);
         assert_eq!(inner.queued, 0);
@@ -1313,7 +1320,7 @@ async fn sharded_output_window_funds_both_owners_and_refunds_the_overlap() {
     let mut peak = 0;
     let mut steady_growth = 0;
     for scope in realm.owners() {
-        let inner = scope.0.inner.lock();
+        let inner = scope.0.protocol().unwrap();
         let wide = ScopeFrameLayout::new(
             RuntimeLimits {
                 max_slots: inner.half_open.len(),
@@ -1333,8 +1340,12 @@ async fn sharded_output_window_funds_both_owners_and_refunds_the_overlap() {
             - inner._storage.bytes()
             - inner.ledger.charged_bytes();
     }
-    let first_frame =
-        |scope: &PacketScope| scope.0.inner.lock().frames[0].as_ref().unwrap().as_ptr();
+    let first_frame = |scope: &PacketScope| {
+        scope.0.protocol().unwrap().frames[0]
+            .as_ref()
+            .unwrap()
+            .as_ptr()
+    };
     let originals = [
         first_frame(&realm.owners()[0]),
         first_frame(&realm.owners()[1]),
@@ -1468,6 +1479,34 @@ fn local_group(
         })
         .collect();
     (realm, owners, drivers)
+}
+
+#[tokio::test]
+async fn local_owner_waits_for_the_last_source_work() {
+    let (_realm, mut owners, mut drivers) = local_group(1, &MemoryBudget::new(CAPTURE_MEMORY));
+    let owner = owners.pop().unwrap();
+    let driver = &mut drivers[0];
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let source = driver.scope.local_source_work(client).unwrap().unwrap();
+    let now = Instant::now();
+    driver.scope.shutdown(true);
+    driver.service_closing(&mut context(), now);
+    assert!(driver.scope.is_protocol_quiescent());
+    {
+        let mut reclaim = pin!(owner.reclaim());
+        let before_release = futures::poll!(reclaim.as_mut());
+        // A premature reclaim may invalidate the receipt too; report the join result first.
+        let released = std::panic::catch_unwind(AssertUnwindSafe(|| drop(source)));
+        assert_eq!(
+            before_release,
+            Poll::Pending,
+            "reclaimed before the last SourceWork was released"
+        );
+        released.unwrap();
+        driver.service_closing(&mut context(), now);
+        assert_eq!(futures::poll!(reclaim), Poll::Ready(true));
+    }
+    assert!(futures::poll!(pin!(owner.run())).is_ready());
 }
 
 fn widen(drivers: &mut [PacketDriver]) -> bool {

@@ -233,7 +233,7 @@ async fn tun_turn_preserves_expiry_after_the_last_output_pass() {
             )
             .unwrap();
             assert!(!more, "the empty output pass supplied no continuation");
-            assert_eq!(scope.0.inner.lock().queued, 0, "finalization must not strand an unexported ICMP packet");
+            assert_eq!(scope.0.protocol().unwrap().queued, 0, "finalization must not strand an unexported ICMP packet");
             assert_eq!(driver.deadline(), Some(due), "overdue work must remain a next-turn trigger");
             let mut packet = [0; 1280];
             assert!(matches!(reader.recv(&mut packet), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
@@ -406,8 +406,8 @@ async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
         // App Drop is processed during the pre-RX phase. Credit refusal may not pull its RST.
         let credit = scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .ledger
             .reserve_tx(TxClass::Control)
             .unwrap();
@@ -427,7 +427,13 @@ async fn tun_scatter_close_keeps_original_flow_until_the_reset_write() {
             },
         )
         .unwrap();
-        scope.0.inner.lock().ledger.cancel_tx(credit).unwrap();
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .ledger
+            .cancel_tx(credit)
+            .unwrap();
         assert!(scope.retains_tcp(client, destination));
 
         let committed = scope.stats().unwrap().tx_packets;
@@ -490,26 +496,32 @@ async fn tun_scatter_progress_yields_without_an_fd_write() {
     cfg.icmp_limits.burst = 0;
     let (scope, owner) = PacketScope::new(cfg, Arc::clone(&budget), limits(), now).unwrap();
     let refusals = (crate::tun::pump::BATCH * 2 + 5) as u16;
-    let ids: Vec<_> = scope.0.with_silent(|inner| {
-        let stack = inner.stack.as_mut().unwrap();
-        (0..refusals)
-            .map(|port| {
-                let client = SocketAddr::from(([192, 0, 2, 5], 40000 + port));
-                assert_eq!(
-                    stack.receive(now, &segment(client, 101, 0, tcp::SYN, &[])),
-                    Rx::Consumed
-                );
-                let id = stack.poll_accept().unwrap().id;
-                stack.tcp_refuse(id, honk_netstack::Refuse::IcmpAdminProhibited);
-                id
-            })
-            .collect()
-    });
-    let remaining = || {
-        scope.0.with_silent(|inner| {
-            let stack = inner.stack.as_ref().unwrap();
-            ids.iter().filter(|&&id| stack.tcp_retained(id)).count()
+    let ids: Vec<_> = scope
+        .0
+        .with_silent(|inner| {
+            let stack = inner.stack.as_mut().unwrap();
+            (0..refusals)
+                .map(|port| {
+                    let client = SocketAddr::from(([192, 0, 2, 5], 40000 + port));
+                    assert_eq!(
+                        stack.receive(now, &segment(client, 101, 0, tcp::SYN, &[])),
+                        Rx::Consumed
+                    );
+                    let id = stack.poll_accept().unwrap().id;
+                    stack.tcp_refuse(id, honk_netstack::Refuse::IcmpAdminProhibited);
+                    id
+                })
+                .collect()
         })
+        .unwrap();
+    let remaining = || {
+        scope
+            .0
+            .with_silent(|inner| {
+                let stack = inner.stack.as_ref().unwrap();
+                ids.iter().filter(|&&id| stack.tcp_retained(id)).count()
+            })
+            .unwrap()
     };
     assert_eq!(remaining(), usize::from(refusals));
     let mut driver = owner.hand_off();
@@ -843,7 +855,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
                 MaterializedOutput::Idle
             ));
             assert_eq!(packet, [0xa5; 1280]);
-            let mut inner = scope.0.inner.lock();
+            let mut inner = scope.0.protocol().unwrap();
             let lease = inner.ledger.reserve_tx(class).unwrap();
             inner.ledger.cancel_tx(lease).unwrap();
             assert!(inner.output_peers.iter().all(Option::is_none));
@@ -866,8 +878,8 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     assert_eq!(packet, [0xa5; 1280]);
     let unavailable = scope
         .0
-        .inner
-        .lock()
+        .protocol()
+        .unwrap()
         .ledger
         .reserve_tx(TxClass::Bulk)
         .unwrap();
@@ -886,7 +898,13 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     let control = materialized(&mut driver, now, TxClass::Control, &mut packet);
     assert_eq!(decode_packet(&packet[..control.l3_len]).0.flags, tcp::RST);
     drop(control);
-    scope.0.inner.lock().ledger.cancel_tx(unavailable).unwrap();
+    scope
+        .0
+        .protocol()
+        .unwrap()
+        .ledger
+        .cancel_tx(unavailable)
+        .unwrap();
     let held = materialized(&mut driver, now, TxClass::Bulk, &mut packet);
     let (header, payload) = decode_packet(&packet[..held.l3_len]);
     assert_eq!(
@@ -911,7 +929,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     assert_eq!(packet, original);
     assert_eq!(budget.used(), held_budget);
     {
-        let inner = scope.0.inner.lock();
+        let inner = scope.0.protocol().unwrap();
         assert_eq!(inner._storage.bytes(), storage_bytes);
         assert_eq!(frame_backing(&inner), backing);
         assert_plain_frame_charge(&inner, &budget, 2 * 1280);
@@ -928,7 +946,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
         std::pin::Pin::new(&mut io).poll_write(&mut context(), pending),
         Poll::Ready(Ok(n)) if n == pending.len()
     ));
-    scope.0.inner.lock().ledger.close();
+    scope.0.protocol().unwrap().ledger.close();
     let before = scope.stats().unwrap().tx_packets;
     let closed_budget = budget.used();
     let original = packet;
@@ -942,8 +960,8 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     assert_eq!(packet, original);
     let tx = scope
         .0
-        .inner
-        .lock()
+        .protocol()
+        .unwrap()
         .stack
         .as_mut()
         .unwrap()
@@ -999,10 +1017,10 @@ async fn direct_udp_observes_atomic_cpu_fragment_prefix_for_both_families() {
             MaterializedOutput::CpuQueuePending
         ));
         assert_eq!(scope.stats().unwrap().tx_packets, before);
-        assert_eq!(scope.0.inner.lock().queued, 1);
+        assert_eq!(scope.0.protocol().unwrap().queued, 1);
         assert_eq!(packet, [0xa5; 1280]);
         {
-            let mut inner = scope.0.inner.lock();
+            let mut inner = scope.0.protocol().unwrap();
             let spare = inner.ledger.reserve_tx(TxClass::Bulk).unwrap();
             inner.ledger.cancel_tx(spare).unwrap();
         }
@@ -1085,7 +1103,7 @@ async fn direct_udp_observes_atomic_cpu_fragment_prefix_for_both_families() {
             cpu.release();
         }
         driver.finish_turn(&mut context(), now);
-        assert_eq!(scope.0.inner.lock().queued, 0);
+        assert_eq!(scope.0.protocol().unwrap().queued, 0);
     }
 }
 
@@ -1114,7 +1132,7 @@ fn direct_scope_unwind_cancels_only_unpublished_credit_without_relocking() {
     let before = scope.stats().unwrap().tx_packets;
     let before_unpublished = budget.used();
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().unwrap();
         let lease = inner.ledger.reserve_tx(TxClass::Bulk).unwrap();
         let _reservation = OutputReservation {
             inner: &mut inner,
@@ -1141,7 +1159,7 @@ fn direct_scope_unwind_cancels_only_unpublished_credit_without_relocking() {
     assert!(unwind.is_err());
     assert_eq!(retired.load(Ordering::SeqCst), 1);
     {
-        let mut inner = scope.0.inner.lock();
+        let mut inner = scope.0.protocol().unwrap();
         assert!(inner.frames.iter().all(Option::is_some));
         assert_plain_frame_charge(&inner, &budget, 2 * 1280);
         assert_eq!(frame_backing(&inner), backing);
@@ -1222,14 +1240,21 @@ fn mixed_direct_cpu_return_finishes_panicking_callback_before_other_scope() {
         runtimes[0]
             .0
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .slots
             .iter()
             .all(Option::is_none)
     );
     assert_eq!(
-        runtimes[1].0.0.inner.lock().ledger.outstanding_tx().count(),
+        runtimes[1]
+            .0
+            .0
+            .protocol()
+            .unwrap()
+            .ledger
+            .outstanding_tx()
+            .count(),
         2
     );
     OutputOwner::release_batch(&mut batch);
@@ -1237,7 +1262,7 @@ fn mixed_direct_cpu_return_finishes_panicking_callback_before_other_scope() {
     drop(outputs);
     for (scope, _owner, mut driver, retired) in runtimes {
         assert_eq!(retired.load(Ordering::SeqCst), 1);
-        let inner = scope.0.inner.lock();
+        let inner = scope.0.protocol().unwrap();
         assert!(inner.frames.iter().all(Option::is_some));
         assert!(inner.slots.iter().all(Option::is_none));
         assert!(inner.output_peers.iter().all(Option::is_none));
@@ -1281,8 +1306,8 @@ fn direct_ack_before_output_return_keeps_original_credit_and_retirement() {
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -1298,7 +1323,10 @@ fn direct_ack_before_output_return_keeps_original_credit_and_retirement() {
             .unwrap(),
         MaterializedOutput::Idle
     ));
-    assert_eq!(scope.0.inner.lock().ledger.outstanding_tx().count(), 1);
+    assert_eq!(
+        scope.0.protocol().unwrap().ledger.outstanding_tx().count(),
+        1
+    );
     io.abort();
     drop(io);
     driver.begin_turn(now);
@@ -1337,12 +1365,15 @@ fn direct_output_return_before_ack_preserves_original_retransmit_bytes() {
     assert_eq!(decode_packet(&frame[..sent.l3_len]).1, payload);
     drop(sent);
     frame.fill(0xcc);
-    assert_eq!(scope.0.inner.lock().ledger.outstanding_tx().count(), 0);
+    assert_eq!(
+        scope.0.protocol().unwrap().ledger.outstanding_tx().count(),
+        0
+    );
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -1384,8 +1415,8 @@ fn direct_output_return_before_ack_preserves_original_retransmit_bytes() {
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -1410,8 +1441,8 @@ fn direct_output_return_before_ack_preserves_original_retransmit_bytes() {
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()
@@ -1436,7 +1467,7 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     );
     let (_, mut io) = scope.poll_accept().unwrap();
     driver.begin_turn(now);
-    assert_eq!(scope.0.inner.lock().queued, 0);
+    assert_eq!(scope.0.protocol().unwrap().queued, 0);
     let synack = materialized(&mut driver, now, TxClass::Control, &mut packet);
     let syn = decode_packet(&packet[..synack.l3_len]).0;
     assert_eq!(syn.flags, tcp::SYN | tcp::ACK);
@@ -1466,7 +1497,14 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     driver.finish_turn(&mut cx, due);
     assert_eq!(
         driver.deadline(),
-        scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout()
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .stack
+            .as_ref()
+            .unwrap()
+            .poll_timeout()
     );
     assert!(driver.deadline().unwrap() > due);
     drop(retransmit);
@@ -1483,13 +1521,20 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
         Poll::Ready(Ok(3))
     ));
     driver.begin_turn(time);
-    assert_eq!(scope.0.inner.lock().queued, 0);
+    assert_eq!(scope.0.protocol().unwrap().queued, 0);
     let app = materialized(&mut driver, time, TxClass::Bulk, &mut packet);
     assert_eq!(decode_packet(&packet[..app.l3_len]).1, b"app");
     driver.finish_turn(&mut cx, time);
     assert_eq!(
         driver.deadline(),
-        scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout()
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .stack
+            .as_ref()
+            .unwrap()
+            .poll_timeout()
     );
     assert!(driver.deadline().is_some());
     drop(app);
@@ -1513,11 +1558,11 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     ));
     assert_eq!(read.filled(), b"peer");
     drop(io);
-    assert_eq!(scope.0.inner.lock().pending_closes, 1);
+    assert_eq!(scope.0.protocol().unwrap().pending_closes, 1);
     scope.shutdown(false);
     driver.begin_turn(ack_time);
-    assert_eq!(scope.0.inner.lock().pending_closes, 0);
-    assert_eq!(scope.0.inner.lock().queued, 0);
+    assert_eq!(scope.0.protocol().unwrap().pending_closes, 0);
+    assert_eq!(scope.0.protocol().unwrap().queued, 0);
     let fin = materialized(&mut driver, ack_time, TxClass::Control, &mut packet);
     let (header, payload) = decode_packet(&packet[..fin.l3_len]);
     assert_eq!(
@@ -1528,7 +1573,14 @@ fn direct_turn_refreshes_synack_app_ack_and_pending_close_before_last_disposal()
     driver.finish_turn(&mut cx, ack_time);
     assert_eq!(
         driver.deadline(),
-        scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout()
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .stack
+            .as_ref()
+            .unwrap()
+            .poll_timeout()
     );
     scope.shutdown(true);
     driver.finish_turn(&mut cx, ack_time);
@@ -1560,8 +1612,8 @@ fn direct_blocked_turn_keeps_the_shared_budget_deadline_until_serviced() {
     );
     let unavailable = scope
         .0
-        .inner
-        .lock()
+        .protocol()
+        .unwrap()
         .ledger
         .reserve_tx(TxClass::Bulk)
         .unwrap();
@@ -1606,7 +1658,13 @@ fn direct_blocked_turn_keeps_the_shared_budget_deadline_until_serviced() {
     ));
     driver.finish_turn(&mut cx, due);
     assert_eq!(driver.deadline(), None);
-    scope.0.inner.lock().ledger.cancel_tx(unavailable).unwrap();
+    scope
+        .0
+        .protocol()
+        .unwrap()
+        .ledger
+        .cancel_tx(unavailable)
+        .unwrap();
 }
 
 #[test]
@@ -1676,7 +1734,14 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
     assert!(due > now);
     assert_eq!(
         Some(due),
-        scope.0.inner.lock().stack.as_ref().unwrap().poll_timeout()
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .stack
+            .as_ref()
+            .unwrap()
+            .poll_timeout()
     );
     driver.begin_turn(now);
     assert!(matches!(
@@ -1692,7 +1757,7 @@ fn direct_paced_none_refreshes_deadline_without_consuming_the_next_payload() {
     let (header, bytes) = decode_packet(&packet[..next.l3_len]);
     assert_eq!(header.seq, server_seq.wrapping_add(emitted as u32));
     assert_eq!(bytes, payload[emitted..emitted + bytes.len()]);
-    assert_eq!(scope.0.inner.lock().queued, 0);
+    assert_eq!(scope.0.protocol().unwrap().queued, 0);
     drop(next);
     driver.finish_turn(&mut cx, due);
 }
@@ -1723,8 +1788,8 @@ async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
     assert_eq!(
         scope
             .0
-            .inner
-            .lock()
+            .protocol()
+            .unwrap()
             .stack
             .as_ref()
             .unwrap()

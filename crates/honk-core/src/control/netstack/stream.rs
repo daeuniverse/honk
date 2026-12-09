@@ -191,7 +191,10 @@ impl FlowIo {
             return;
         }
         self.scope.0.with(|inner| {
-            if inner.closing || inner.finished || self.binding != self.scope.binding() {
+            if inner.custody.closing
+                || inner.custody.finished
+                || self.binding != self.scope.binding()
+            {
                 return;
             }
             if let Some(slot) = inner.slot(self.id)
@@ -415,17 +418,20 @@ fn abort_retirement(scope: &PacketScope, id: FlowId, binding: u64) {
     if binding >> 1 != scope.binding() >> 1 {
         return;
     }
-    if let Some(stack) = &mut inner.stack {
+    let Some(active) = inner.active_mut() else {
+        return;
+    };
+    if let Some(stack) = &mut active.stack {
         stack.tcp_abort(id);
     }
     #[cfg(packet_datapath)]
-    if let Some(b) = &mut inner.tun_direct {
+    if let Some(b) = &mut active.tun_direct {
         b.cancel(id);
     }
-    let wakers = inner
+    let wakers = active
         .slot_index(id)
-        .map(|index| inner.take_stream_wakers(index, true, true));
-    scope.0.finish_with_wakers(inner, wakers);
+        .map(|index| active.take_stream_wakers(index, true, true));
+    scope.0.finish_with(inner, wakers);
 }
 
 fn funded_callback<F: FnOnce() + Send + 'static>(
@@ -453,32 +459,38 @@ fn set_callback(
     callback: RetirementCallback,
 ) -> io::Result<()> {
     let mut callback = Some(callback);
-    scope.0.with(|inner| {
-        if scope.binding() >> 1 != binding >> 1 {
-            return Err(closed());
-        }
-        let slot = inner.slot(id).ok_or_else(closed)?;
-        if slot.callback.is_some() || slot.retiring {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "retirement callback already set",
-            ));
-        }
-        slot.callback = callback.take();
-        Ok(())
-    })
+    scope
+        .0
+        .with(|inner| {
+            if scope.binding() >> 1 != binding >> 1 {
+                return Err(closed());
+            }
+            let slot = inner.slot(id).ok_or_else(closed)?;
+            if slot.callback.is_some() || slot.retiring {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "retirement callback already set",
+                ));
+            }
+            slot.callback = callback.take();
+            Ok(())
+        })
+        .unwrap_or_else(|| Err(closed()))
 }
 
 async fn wait(scope: &PacketScope, id: FlowId, binding: u64) -> io::Result<()> {
     let mut waiter = Waiter::new(scope);
     poll_fn(|cx| {
-        scope.0.with_silent(|inner| {
-            if scope.binding() >> 1 != binding >> 1 || inner.slot(id).is_none() {
-                Poll::Ready(Ok(()))
-            } else {
-                waiter.pending(inner, cx, WaitFor::Retirement(id))
-            }
-        })
+        scope
+            .0
+            .with_silent(|inner| {
+                if scope.binding() >> 1 != binding >> 1 || inner.slot(id).is_none() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    waiter.pending(inner, cx, WaitFor::Retirement(id))
+                }
+            })
+            .unwrap_or(Poll::Ready(Ok(())))
     })
     .await
 }
@@ -493,6 +505,33 @@ pub(crate) fn stream_error(error: StreamError) -> io::Error {
         StreamError::Stale => io::ErrorKind::NotConnected,
     };
     io::Error::new(kind, error)
+}
+
+impl FlowIo {
+    fn poll_protocol<T>(
+        &self,
+        op: impl FnOnce(&mut honk_netstack::Stack) -> Result<T, StreamError>,
+        wait: impl FnOnce(&mut super::ProtocolCore),
+    ) -> Poll<io::Result<T>> {
+        self.scope
+            .0
+            .with(|inner| {
+                if self.binding != self.scope.binding() {
+                    return Poll::Ready(Err(closed()));
+                }
+                let Some(stack) = &mut inner.stack else {
+                    return Poll::Ready(Err(closed()));
+                };
+                match op(stack) {
+                    Err(StreamError::WouldBlock) => {
+                        wait(inner);
+                        Poll::Pending
+                    }
+                    result => Poll::Ready(result.map_err(stream_error)),
+                }
+            })
+            .unwrap_or_else(|| Poll::Ready(Err(closed())))
+    }
 }
 
 impl AsyncRead for FlowIo {
@@ -511,27 +550,15 @@ impl AsyncRead for FlowIo {
                 None => Poll::Ready(Err(stream_error(StreamError::Stale))),
             };
         }
-        self.scope.0.with(|inner| {
-            if self.binding != self.scope.binding() {
-                return Poll::Ready(Err(closed()));
-            }
-            let Some(stack) = &mut inner.stack else {
-                return Poll::Ready(Err(closed()));
-            };
-            match stack.tcp_read(self.id, buf.initialize_unfilled()) {
-                Ok(n) => {
-                    buf.advance(n);
-                    Poll::Ready(Ok(()))
+        self.poll_protocol(
+            |stack| stack.tcp_read(self.id, buf.initialize_unfilled()),
+            |core| {
+                if let Some(slot) = core.slot(self.id) {
+                    register(&mut slot.rx, cx.waker());
                 }
-                Err(StreamError::WouldBlock) => {
-                    if let Some(slot) = inner.slot(self.id) {
-                        register(&mut slot.rx, cx.waker());
-                    }
-                    Poll::Pending
-                }
-                Err(error) => Poll::Ready(Err(stream_error(error))),
-            }
-        })
+            },
+        )
+        .map_ok(|n| buf.advance(n))
     }
 }
 
@@ -548,22 +575,10 @@ impl AsyncWrite for FlowIo {
                 Err(error) => Poll::Ready(Err(error)),
             };
         }
-        self.scope.0.with(|inner| {
-            if self.binding != self.scope.binding() {
-                return Poll::Ready(Err(closed()));
-            }
-            let Some(stack) = &mut inner.stack else {
-                return Poll::Ready(Err(closed()));
-            };
-            match stack.tcp_write(self.id, data) {
-                Ok(n) => Poll::Ready(Ok(n)),
-                Err(StreamError::WouldBlock) => {
-                    inner.register_tx(self.id, cx.waker());
-                    Poll::Pending
-                }
-                Err(error) => Poll::Ready(Err(stream_error(error))),
-            }
-        })
+        self.poll_protocol(
+            |stack| stack.tcp_write(self.id, data),
+            |core| core.register_tx(self.id, cx.waker()),
+        )
     }
 
     /// Accepted bytes belong to the stack's retransmission queue until acknowledged.
@@ -586,7 +601,7 @@ impl AsyncWrite for FlowIo {
         let shared = &self.scope.0;
         let present = if shared.auxiliary.is_some() {
             // Rebind takes, validates and replaces the Stack in one locked transaction.
-            shared.inner.lock().stack.is_some()
+            shared.protocol().is_some_and(|s| s.stack.is_some())
         } else {
             shared
                 .stack_present
@@ -606,22 +621,10 @@ impl AsyncWrite for FlowIo {
                 None => Poll::Ready(Err(stream_error(StreamError::Stale))),
             };
         }
-        self.scope.0.with(|inner| {
-            if self.binding != self.scope.binding() {
-                return Poll::Ready(Err(closed()));
-            }
-            let Some(stack) = &mut inner.stack else {
-                return Poll::Ready(Err(closed()));
-            };
-            match stack.tcp_shutdown(self.id) {
-                Ok(()) => Poll::Ready(Ok(())),
-                Err(StreamError::WouldBlock) => {
-                    inner.register_tx(self.id, cx.waker());
-                    Poll::Pending
-                }
-                Err(error) => Poll::Ready(Err(stream_error(error))),
-            }
-        })
+        self.poll_protocol(
+            |stack| stack.tcp_shutdown(self.id),
+            |core| core.register_tx(self.id, cx.waker()),
+        )
     }
 }
 
