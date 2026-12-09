@@ -767,6 +767,59 @@ fn load_operator_config(
     admit_operator_config(config, source, diagnostics)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DatapathProfile {
+    Daemon,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    EmbeddedBareTun,
+}
+
+pub(crate) enum DatapathProfileError {
+    #[cfg(target_os = "linux")]
+    Xdp(anyhow::Error),
+    #[cfg(target_os = "linux")]
+    Tun(anyhow::Error),
+    #[cfg(not(target_os = "linux"))]
+    TunRequiresLinux,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Embedded(DetailedConfigError),
+}
+
+impl DatapathProfile {
+    pub(crate) fn for_capture(_reversible: bool) -> Self {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if _reversible {
+            return Self::EmbeddedBareTun;
+        }
+        Self::Daemon
+    }
+
+    pub(crate) fn validate(
+        self,
+        config: &Config,
+        _source: impl FnOnce() -> honk_config::diagnostic::SourceRef,
+    ) -> Result<(), DatapathProfileError> {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if self == Self::EmbeddedBareTun {
+            return crate::tun::admission::validate_embedded_tun_config(config, &_source())
+                .map_err(DatapathProfileError::Embedded);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            crate::xdp::validate_config(config).map_err(DatapathProfileError::Xdp)?;
+            crate::tun::validate_config(config).map_err(DatapathProfileError::Tun)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if config
+            .datapath
+            .as_ref()
+            .is_some_and(|dp| dp.backend == honk_config::datapath::Backend::Tun)
+        {
+            return Err(DatapathProfileError::TunRequiresLinux);
+        }
+        Ok(())
+    }
+}
 const PACKET_ONLY: bool = cfg!(all(feature = "packet-ebpf", not(feature = "legacy-tc")));
 const TC_BUILD_ERROR: &str = "TC backend is unavailable in this packet-only build; select xdp or tun, or rebuild with --features ebpf";
 const XDP_NFQUEUE_ERROR: &str =

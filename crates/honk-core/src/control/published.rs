@@ -62,8 +62,8 @@ impl PublishedGenerationHandle {
         WeakPublishedGeneration(Arc::downgrade(&self.0))
     }
 
-    pub(super) fn publish(&self, next: PublishedGeneration) {
-        let next = Arc::new(next);
+    pub(super) fn publish(&self, next: impl Into<Arc<PublishedGeneration>>) {
+        let next = next.into();
         let old = std::mem::replace(&mut *self.0.write(), next);
         drop(old);
     }

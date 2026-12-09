@@ -178,7 +178,8 @@ pub struct RoutingFactMaps {
     pub mac: Vec<(LpmKey, DomainRouting)>,
 }
 
-const USER_SLOTS: usize = OutboundIndex::MustRules as usize - OutboundIndex::UserBase as usize;
+pub(super) const USER_SLOTS: usize =
+    OutboundIndex::MustRules as usize - OutboundIndex::UserBase as usize;
 
 #[derive(Clone, Copy, Default)]
 struct ColdUdpSlot {

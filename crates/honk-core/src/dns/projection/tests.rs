@@ -968,7 +968,6 @@ fn unspawned_projection(
     snapshot: Arc<RoutingProjectionSnapshot>,
 ) -> (RoutingProjection, tokio::sync::mpsc::Receiver<()>) {
     let (wake, receiver) = tokio::sync::mpsc::channel(1);
-    let counters = Arc::new(super::ProjectionCounters::default());
     let state = DesiredState::new(snapshot, 10_000);
     let structure = Arc::clone(&state.structure);
     (
@@ -977,7 +976,7 @@ fn unspawned_projection(
             publication_fence: parking_lot::RwLock::new(()),
             wake: parking_lot::Mutex::new(Some(wake)),
             wake_pending: std::sync::atomic::AtomicBool::new(false),
-            counters,
+            counters: Default::default(),
             worker: parking_lot::Mutex::new(None),
             lifecycle: {
                 let lifecycle = super::ProjectionLifecycle::running();

@@ -816,7 +816,7 @@ impl DesiredState {
         now: Instant,
     ) -> u64 {
         let scope = scope.as_u64();
-        self.expire_inner(now);
+        self.expire(now);
         match observation {
             ProjectionObservation::Positive {
                 domain,
@@ -1295,26 +1295,8 @@ impl DesiredState {
         }
         entries
     }
+
     pub(super) fn expire(&mut self, now: Instant) {
-        let _ = self.try_expire(now);
-    }
-
-    pub(super) fn try_expire(&mut self, now: Instant) -> anyhow::Result<()> {
-        self.prune_stale_expiry_heads();
-        if self
-            .expiry_deadlines
-            .peek()
-            .is_some_and(|entry| entry.0.at <= now)
-        {
-            self.expire_inner(now);
-            Ok(())
-        } else {
-            self.compact_owner_heaps_if_needed();
-            Ok(())
-        }
-    }
-
-    fn expire_inner(&mut self, now: Instant) {
         self.prune_stale_expiry_heads();
         while let Some(Reverse(deadline)) = self.expiry_deadlines.peek() {
             if deadline.at > now {
@@ -1376,18 +1358,9 @@ impl DesiredState {
             || self.reverse.get(ip).and_then(IpOwners::aggregate).is_none()
     }
 
-    pub(super) fn try_bitmap(
-        &mut self,
-        scope: ScopeId,
-        ip: IpAddr,
-    ) -> anyhow::Result<Option<DomainRouting>> {
-        self.try_expire(Instant::now())?;
-        Ok(self.desired.get(&ProjectionIp::new(scope, ip)).copied())
-    }
-
-    #[cfg(test)]
     pub(super) fn bitmap(&mut self, scope: ScopeId, ip: IpAddr) -> Option<DomainRouting> {
-        self.try_bitmap(scope, ip).unwrap()
+        self.expire(Instant::now());
+        self.desired.get(&ProjectionIp::new(scope, ip)).copied()
     }
 
     #[cfg(test)]

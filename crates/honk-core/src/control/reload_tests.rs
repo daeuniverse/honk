@@ -4964,6 +4964,7 @@ async fn pname_routing_is_reported_only_while_an_applied_rule_uses_pname() {
         for (config, uses_pname) in [(&positive, true), (&negative, true), (&without, false)] {
             let outcome = cp
                 .apply_resolved_runtime_config_locked(
+                    &cp.reload_lock.lock().await,
                     config.clone(),
                     &DrainTracker::new(),
                     crate::config_diagnostics::DiagnosticUpdate::Preserve,
@@ -5025,6 +5026,7 @@ async fn quic_probe_is_reported_only_while_an_applied_score_group_needs_it() {
     ] {
         let outcome = cp
             .apply_resolved_runtime_config_locked(
+                &cp.reload_lock.lock().await,
                 config,
                 &DrainTracker::new(),
                 crate::config_diagnostics::DiagnosticUpdate::Preserve,
@@ -5058,6 +5060,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     // 1. Add first Score group via reload -> hot-activates without restart_required.
     let outcome = cp
         .apply_resolved_runtime_config_locked(
+            &cp.reload_lock.lock().await,
             score_reload_config(1),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
@@ -5075,6 +5078,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     rejected_cfg.global.tcp_check_url = vec!["https://changed.example/".into()];
     let rejected = cp
         .apply_resolved_runtime_config_locked(
+            &cp.reload_lock.lock().await,
             rejected_cfg,
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
@@ -5090,6 +5094,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     // 3. Remove Score group via reload -> deactivates cleanly.
     let outcome = cp
         .apply_resolved_runtime_config_locked(
+            &cp.reload_lock.lock().await,
             changed_routing_config(),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,

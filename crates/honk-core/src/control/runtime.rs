@@ -459,6 +459,7 @@ impl ControlPlane {
                         info!("refreshing DNS ECS after network change");
                         match self
                             .apply_resolved_runtime_config_locked(
+                                &_reload,
                                 new_config,
                                 drain,
                                 crate::config_diagnostics::DiagnosticUpdate::Preserve,

@@ -149,26 +149,14 @@ pub(crate) enum ProjectionObservation<'a> {
     Retain,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct ProjectionCounters {
+struct ProjectionCounters {
     write_failures: AtomicU64,
     map_full: AtomicU64,
     wake_coalesced: AtomicU64,
     evictions: AtomicU64,
     generation_rebuilds: AtomicU64,
-}
-
-impl ProjectionCounters {
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> ProjectionCounterSnapshot {
-        ProjectionCounterSnapshot {
-            write_failures: self.write_failures.load(Ordering::Relaxed),
-            map_full: self.map_full.load(Ordering::Relaxed),
-            wake_coalesced: self.wake_coalesced.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            generation_rebuilds: self.generation_rebuilds.load(Ordering::Relaxed),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -186,7 +174,8 @@ pub(crate) struct RoutingProjection {
     publication_fence: parking_lot::RwLock<()>,
     wake: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
     wake_pending: AtomicBool,
-    counters: Arc<ProjectionCounters>,
+    #[cfg(test)]
+    counters: ProjectionCounters,
     worker: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     lifecycle: Arc<ProjectionLifecycle>,
     /// Per-family cache-hit hints, dropped wholesale whenever the owner
@@ -332,7 +321,6 @@ impl RoutingProjection {
         snapshot: Arc<RoutingProjectionSnapshot>,
     ) -> Arc<Self> {
         let (wake, receiver) = tokio::sync::mpsc::channel(1);
-        let counters = Arc::new(ProjectionCounters::default());
         let lifecycle = ProjectionLifecycle::running();
         let state = DesiredState::new(snapshot, DEFAULT_DOMAIN_CAPACITY);
         let structure = Arc::clone(&state.structure);
@@ -341,7 +329,8 @@ impl RoutingProjection {
             publication_fence: parking_lot::RwLock::new(()),
             wake: parking_lot::Mutex::new(Some(wake)),
             wake_pending: AtomicBool::new(false),
-            counters: Arc::clone(&counters),
+            #[cfg(test)]
+            counters: ProjectionCounters::default(),
             worker: parking_lot::Mutex::new(None),
             lifecycle: Arc::clone(&lifecycle),
             hints: Default::default(),
@@ -353,7 +342,7 @@ impl RoutingProjection {
         let projection_worker = Arc::downgrade(&projection);
         let handle = tokio::spawn(async move {
             let _guard = guard;
-            worker::run(projection_worker, receiver, ebpf, counters).await;
+            worker::run(projection_worker, receiver, ebpf).await;
         });
         projection.worker.lock().replace(handle);
         projection
@@ -524,11 +513,7 @@ impl RoutingProjection {
         let scope = query
             .map(|query| query.fact_scope)
             .or_else(|| state.packet_fact_destination(scope));
-        let bitmap = if let Some(scope) = scope {
-            state.try_bitmap(scope, ip)?
-        } else {
-            None
-        };
+        let bitmap = scope.and_then(|scope| state.bitmap(scope, ip));
         Ok(PacketDomainBitmap {
             bitmap,
             #[cfg(target_os = "linux")]
@@ -546,7 +531,7 @@ impl RoutingProjection {
     ) -> anyhow::Result<Option<DomainRouting>> {
         let mut state = self.state.lock();
         check_packet_authority(&state, router, generation)?;
-        state.try_bitmap(scope, ip)
+        Ok(state.bitmap(scope, ip))
     }
 
     /// Defers HOST writes behind publication; packet observations also defer
@@ -701,7 +686,13 @@ impl RoutingProjection {
 
     #[cfg(test)]
     pub(crate) fn counters(&self) -> ProjectionCounterSnapshot {
-        self.counters.snapshot()
+        ProjectionCounterSnapshot {
+            write_failures: self.counters.write_failures.load(Ordering::Relaxed),
+            map_full: self.counters.map_full.load(Ordering::Relaxed),
+            wake_coalesced: self.counters.wake_coalesced.load(Ordering::Relaxed),
+            evictions: self.counters.evictions.load(Ordering::Relaxed),
+            generation_rebuilds: self.counters.generation_rebuilds.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) async fn shutdown(&self, timeout: Duration) {
@@ -738,11 +729,12 @@ impl RoutingProjection {
             if generation > state.snapshot.generation() {
                 return false;
             }
-            let counter_delta = operation(&mut state);
+            let _evicted = operation(&mut state);
             drop(state);
+            #[cfg(test)]
             self.counters
                 .evictions
-                .fetch_add(counter_delta, Ordering::Relaxed);
+                .fetch_add(_evicted, Ordering::Relaxed);
             self.notify_worker();
             return true;
         }
@@ -750,7 +742,7 @@ impl RoutingProjection {
             return false;
         };
         let mut state = self.state.lock();
-        let counter_delta = if generation > state.snapshot.generation() {
+        let _evicted = if generation > state.snapshot.generation() {
             drop(state);
             drop(shared);
             // Rebuilding under a newer snapshot must not interleave with a
@@ -777,15 +769,17 @@ impl RoutingProjection {
             drop(shared);
             delta
         };
+        #[cfg(test)]
         self.counters
             .evictions
-            .fetch_add(counter_delta, Ordering::Relaxed);
+            .fetch_add(_evicted, Ordering::Relaxed);
         self.notify_worker();
         true
     }
 
     fn notify_worker(&self) {
         if self.wake_pending.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
             self.counters.wake_coalesced.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -796,6 +790,7 @@ impl RoutingProjection {
         match wake.try_send(()) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                #[cfg(test)]
                 self.counters.wake_coalesced.fetch_add(1, Ordering::Relaxed);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {

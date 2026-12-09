@@ -300,7 +300,7 @@ pub(in crate::control) fn extend_route_health_dependencies(
     }
 }
 
-type GroupConnectivity = (u8, u32, u32, bool);
+pub(super) type GroupConnectivity = (u8, u32, u32, bool);
 
 /// A sole TCP leaf with no configured fallback remains a userspace last resort:
 /// suppressing it in TC would prevent real traffic from proving recovery.

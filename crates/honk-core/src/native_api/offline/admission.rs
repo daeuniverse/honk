@@ -16,43 +16,23 @@ impl AdmissionProfile {
         config: &Config,
         source: &SourceRef,
     ) -> Result<(), DetailedConfigError> {
-        #[cfg(all(feature = "embedded", packet_datapath))]
-        if self == Self::EmbeddedBareTun {
-            return crate::tun::admission::validate_embedded_tun_config(config, source);
+        use crate::DatapathProfileError::*;
+        if self == Self::Daemon {
+            crate::validate_packet_build(config, source)?;
         }
-        crate::validate_packet_build(config, source)?;
-        #[cfg(target_os = "linux")]
-        crate::xdp::validate_config(config).map_err(|_| {
-            error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "datapath policy is unsupported by its execution profile",
-            )
-        })?;
-        #[cfg(target_os = "linux")]
-        crate::tun::validate_config(config).map_err(|_| {
-            error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "datapath policy is unsupported by its execution profile",
-            )
-        })?;
-        #[cfg(not(target_os = "linux"))]
-        if config
-            .datapath
-            .as_ref()
-            .is_some_and(|datapath| datapath.backend == honk_config::datapath::Backend::Tun)
-        {
-            return Err(error(
-                source,
-                "datapath",
-                "invalid-datapath-config",
-                "TUN requires Linux",
-            ));
-        }
-        Ok(())
+        crate::DatapathProfile::for_capture(self.in_process())
+            .validate(config, || source.clone())
+            .map_err(|cause| {
+                let message = match cause {
+                    #[cfg(target_os = "linux")]
+                    Xdp(_) | Tun(_) => "datapath policy is unsupported by its execution profile",
+                    #[cfg(not(target_os = "linux"))]
+                    TunRequiresLinux => "TUN requires Linux",
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    Embedded(error) => return error,
+                };
+                error(source, "datapath", "invalid-datapath-config", message)
+            })
     }
 
     pub(crate) fn admit_operator(

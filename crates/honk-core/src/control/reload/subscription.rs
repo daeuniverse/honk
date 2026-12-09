@@ -74,6 +74,7 @@ fn subscription_provenance_error(index: usize) -> honk_config::error::DetailedCo
 impl ControlPlane {
     async fn merge_subscription_nodes_locked(
         &self,
+        serial: &tokio::sync::MutexGuard<'_, ()>,
         subscription_id: uuid::Uuid,
         mut nodes: Vec<Node>,
         mut diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
@@ -139,8 +140,15 @@ impl ControlPlane {
             });
         }
         crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
-        self.apply_resolved_runtime_config_locked(new_config, drain, diagnostic_update, None, None)
-            .await
+        self.apply_resolved_runtime_config_locked(
+            serial,
+            new_config,
+            drain,
+            diagnostic_update,
+            None,
+            None,
+        )
+        .await
     }
 
     pub(in crate::control) async fn merge_authorized_subscription_nodes_with_drain(
@@ -161,7 +169,7 @@ impl ControlPlane {
             );
             return Ok(ReloadOutcome::Rejected);
         }
-        self.merge_subscription_nodes_locked(subscription_id, nodes, diagnostics, drain)
+        self.merge_subscription_nodes_locked(&_reload, subscription_id, nodes, diagnostics, drain)
             .await
     }
 
@@ -176,7 +184,7 @@ impl ControlPlane {
         let drain = Arc::clone(&self.drain_tracker);
         let _reload = self.reload_lock.lock().await;
         if let Err(error) = self
-            .merge_subscription_nodes_locked(subscription_id, nodes, diagnostics, &drain)
+            .merge_subscription_nodes_locked(&_reload, subscription_id, nodes, diagnostics, &drain)
             .await
         {
             crate::report_runtime_admission_error(&error);
