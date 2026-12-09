@@ -1,7 +1,7 @@
 use std::alloc::Layout;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -14,6 +14,7 @@ pub(super) type Descriptor = libc::xdp_desc;
 
 // No supported DMA-release fence exists, so fresh budgets cannot bypass this ceiling.
 pub(super) const RETAINED_UMEM_LIMIT: usize = 512 * 1024 * 1024;
+pub(super) const RX_ONLY_CQ_RING_SIZE: u32 = 64;
 static RETAINED_UMEM_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 fn invalid(message: &'static str) -> io::Error {
@@ -201,6 +202,7 @@ struct RingLayout {
     flags: usize,
     descriptors: usize,
     bytes: usize,
+    entries: u32,
 }
 
 impl RingLayout {
@@ -249,6 +251,7 @@ impl RingLayout {
             flags,
             descriptors,
             bytes,
+            entries,
         })
     }
 }
@@ -289,7 +292,7 @@ pub(super) struct Ring<T> {
 unsafe impl<T: Send> Send for Ring<T> {}
 
 impl<T: Copy> Ring<T> {
-    fn from_mapping(mapping: RingMapping, layout: RingLayout, entries: u32) -> Self {
+    fn from_mapping(mapping: RingMapping, layout: RingLayout) -> Self {
         let pointer = mapping.pointer.as_ptr();
         // SAFETY: RingLayout checked every field's alignment, disjointness, and complete
         // extent before allocation/mmap. The mapping base is aligned for these UAPI types.
@@ -299,7 +302,7 @@ impl<T: Copy> Ring<T> {
                 consumer: NonNull::new_unchecked(pointer.add(layout.consumer).cast()),
                 flags: NonNull::new_unchecked(pointer.add(layout.flags).cast()),
                 descriptors: NonNull::new_unchecked(pointer.add(layout.descriptors).cast()),
-                mask: entries - 1,
+                mask: layout.entries - 1,
                 _mapping: mapping,
             }
         }
@@ -309,7 +312,6 @@ impl<T: Copy> Ring<T> {
         fd: BorrowedFd<'_>,
         layout: RingLayout,
         page_offset: u64,
-        entries: u32,
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Self> {
         let page = page_size()?;
@@ -351,7 +353,7 @@ impl<T: Copy> Ring<T> {
         if !(pointer.as_ptr() as usize).is_multiple_of(page) {
             return Err(invalid("ring mapping is not page aligned"));
         }
-        Ok(Self::from_mapping(mapping, layout, entries))
+        Ok(Self::from_mapping(mapping, layout))
     }
 
     pub(super) fn producer(&self) -> u32 {
@@ -419,7 +421,7 @@ impl<T: Copy> Ring<T> {
             heap: Some(heap),
             reservation: Some(reservation),
         };
-        let mut ring = Self::from_mapping(mapping, layout, entries);
+        let mut ring = Self::from_mapping(mapping, layout);
         ring.publish_producer(initial);
         ring.publish_consumer(initial);
         ring
@@ -442,7 +444,7 @@ pub(super) fn distance(producer: u32, consumer: u32, capacity: u32) -> io::Resul
 
 pub(super) struct Rings {
     pub(super) rx: Ring<Descriptor>,
-    pub(super) tx: Ring<Descriptor>,
+    pub(super) tx: Option<Ring<Descriptor>>,
     pub(super) fill: Ring<u64>,
     pub(super) cq: Ring<u64>,
 }
@@ -452,8 +454,8 @@ impl Rings {
         RingSnapshot {
             rx_producer: self.rx.producer(),
             rx_consumer: self.rx.consumer(),
-            tx_producer: self.tx.producer(),
-            tx_consumer: self.tx.consumer(),
+            tx_producer: self.tx.as_ref().map_or(0, Ring::producer),
+            tx_consumer: self.tx.as_ref().map_or(0, Ring::consumer),
             fill_producer: self.fill.producer(),
             fill_consumer: self.fill.consumer(),
             cq_producer: self.cq.producer(),
@@ -462,13 +464,109 @@ impl Rings {
     }
 
     #[cfg(test)]
-    pub(super) fn fake(entries: u32, budget: &Arc<MemoryBudget>) -> Self {
+    pub(super) fn fake(config: PortConfig, budget: &Arc<MemoryBudget>) -> Self {
+        let entries = config.ring_size;
         Self {
             rx: Ring::fake(entries, 0, budget),
-            tx: Ring::fake(entries, 0, budget),
+            tx: config.tx_enabled().then(|| Ring::fake(entries, 0, budget)),
             fill: Ring::fake(entries, 0, budget),
-            cq: Ring::fake(entries, 0, budget),
+            cq: Ring::fake(config.cq_size(), 0, budget),
         }
+    }
+}
+
+struct Layouts {
+    rx: RingLayout,
+    tx: Option<RingLayout>,
+    fill: RingLayout,
+    cq: RingLayout,
+}
+
+impl Layouts {
+    fn new(config: PortConfig, offsets: &libc::xdp_mmap_offsets) -> io::Result<Self> {
+        let n = config.ring_size;
+        Ok(Self {
+            rx: RingLayout::new::<Descriptor>(&offsets.rx, n)?,
+            tx: config
+                .tx_enabled()
+                .then(|| RingLayout::new::<Descriptor>(&offsets.tx, n))
+                .transpose()?,
+            fill: RingLayout::new::<u64>(&offsets.fr, n)?,
+            cq: RingLayout::new::<u64>(&offsets.cr, config.cq_size())?,
+        })
+    }
+}
+
+fn xsk_socket() -> io::Result<OwnedFd> {
+    crate::device::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_NONBLOCK, 0)
+}
+
+fn offsets(fd: BorrowedFd<'_>) -> io::Result<libc::xdp_mmap_offsets> {
+    // SAFETY: the UAPI result contains only integer offsets.
+    let mut offsets = unsafe { std::mem::zeroed() };
+    get_option(fd, libc::XDP_MMAP_OFFSETS, &mut offsets)?;
+    Ok(offsets)
+}
+
+/// Kernel ring geometry and a snapshot of process-lifetime UMEM headroom, not a reservation.
+pub struct PortBudget {
+    offsets: libc::xdp_mmap_offsets,
+    page: usize,
+    umem_left: usize,
+}
+
+impl PortBudget {
+    pub fn read() -> io::Result<Self> {
+        Self::from_offsets(offsets(xsk_socket()?.as_fd())?)
+    }
+
+    /// Price a fleet using an already obtained `XDP_MMAP_OFFSETS` response.
+    pub fn from_offsets(offsets: libc::xdp_mmap_offsets) -> io::Result<Self> {
+        Ok(Self {
+            offsets,
+            page: page_size()?,
+            umem_left: RETAINED_UMEM_LIMIT - RETAINED_UMEM_BYTES.load(Ordering::Acquire),
+        })
+    }
+
+    pub fn fits<L>(
+        &self,
+        configs: impl IntoIterator<Item = PortConfig>,
+        remaining: usize,
+    ) -> io::Result<bool> {
+        let mut total = 0usize;
+        let mut umem = 0usize;
+        let overflow = || invalid("fleet memory extent overflow");
+        for config in configs {
+            config.validate()?;
+            let extent = page_extent(config.umem_bytes()?, self.page)?;
+            umem = umem.checked_add(extent).ok_or_else(overflow)?;
+            let layouts = Layouts::new(config, &self.offsets)?;
+            for layout in [
+                Some(layouts.rx),
+                layouts.tx,
+                Some(layouts.fill),
+                Some(layouts.cq),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                total = total
+                    .checked_add(page_extent(layout.bytes, self.page)?)
+                    .ok_or_else(overflow)?;
+            }
+            for bytes in [
+                extent,
+                size_of::<super::Port<L>>() - size_of::<super::FrameLedger<u32>>(),
+                super::RetainedRxSlots::layout(config)?.1,
+                super::FrameLedger::<u32>::metadata_bytes(config.frame_config())
+                    .map_err(io::Error::other)?,
+                super::Sidecar::<L>::bytes(config)?,
+            ] {
+                total = total.checked_add(bytes).ok_or_else(overflow)?;
+            }
+        }
+        Ok(total <= remaining && umem <= self.umem_left)
     }
 }
 
@@ -564,24 +662,12 @@ pub(super) fn open(
     umem: &Umem,
     budget: &Arc<MemoryBudget>,
 ) -> io::Result<(OwnedFd, Rings, bool, super::TxRegistration)> {
-    use std::os::fd::AsFd;
-
+    let fd = xsk_socket()?;
     super::rx_frame_capacity(metadata_len)?;
-    // SAFETY: socket has no pointer arguments. There is no implicit bind-mode fallback.
-    let raw_fd = unsafe {
-        libc::socket(
-            libc::AF_XDP,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: socket returned a new nonnegative fd and this is its only owning wrapper.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    for option in [libc::XDP_RX_RING, libc::XDP_TX_RING] {
-        set_option(fd.as_fd(), option, &config.ring_size)?;
+    let layouts = Layouts::new(config, &offsets(fd.as_fd())?)?;
+    set_option(fd.as_fd(), libc::XDP_RX_RING, &layouts.rx.entries)?;
+    if let Some(tx) = layouts.tx {
+        set_option(fd.as_fd(), libc::XDP_TX_RING, &tx.entries)?;
     }
     let registration = libc::xdp_umem_reg {
         addr: u64::try_from(umem.pointer.as_ptr() as usize)
@@ -592,34 +678,34 @@ pub(super) fn open(
         flags: 0,
         tx_metadata_len: 0,
     };
-    let tx_registration = register_umem(fd.as_fd(), registration, try_tx, |fd, reg| {
-        set_option(fd, libc::XDP_UMEM_REG, reg)
-    })?;
-    for option in [libc::XDP_UMEM_FILL_RING, libc::XDP_UMEM_COMPLETION_RING] {
-        set_option(fd.as_fd(), option, &config.ring_size)?;
-    }
-    // SAFETY: every bit pattern of this integer-only UAPI struct is valid.
-    let mut offsets: libc::xdp_mmap_offsets = unsafe { std::mem::zeroed() };
-    get_option(fd.as_fd(), libc::XDP_MMAP_OFFSETS, &mut offsets)?;
-    let rx_layout = RingLayout::new::<Descriptor>(&offsets.rx, config.ring_size)?;
-    let tx_layout = RingLayout::new::<Descriptor>(&offsets.tx, config.ring_size)?;
-    let fill_layout = RingLayout::new::<u64>(&offsets.fr, config.ring_size)?;
-    let cq_layout = RingLayout::new::<u64>(&offsets.cr, config.ring_size)?;
+    let tx_registration = register_umem(
+        fd.as_fd(),
+        registration,
+        layouts.tx.is_some() && try_tx,
+        |fd, reg| set_option(fd, libc::XDP_UMEM_REG, reg),
+    )?;
+    set_option(fd.as_fd(), libc::XDP_UMEM_FILL_RING, &layouts.fill.entries)?;
+    set_option(
+        fd.as_fd(),
+        libc::XDP_UMEM_COMPLETION_RING,
+        &layouts.cq.entries,
+    )?;
     let rings = Rings {
-        rx: Ring::map(fd.as_fd(), rx_layout, 0, config.ring_size, budget)?,
-        tx: Ring::map(fd.as_fd(), tx_layout, 0x8000_0000, config.ring_size, budget)?,
+        rx: Ring::map(fd.as_fd(), layouts.rx, 0, budget)?,
+        tx: layouts
+            .tx
+            .map(|tx| Ring::map(fd.as_fd(), tx, 0x8000_0000, budget))
+            .transpose()?,
         fill: Ring::map(
             fd.as_fd(),
-            fill_layout,
+            layouts.fill,
             libc::XDP_UMEM_PGOFF_FILL_RING,
-            config.ring_size,
             budget,
         )?,
         cq: Ring::map(
             fd.as_fd(),
-            cq_layout,
+            layouts.cq,
             libc::XDP_UMEM_PGOFF_COMPLETION_RING,
-            config.ring_size,
             budget,
         )?,
     };
@@ -707,6 +793,59 @@ pub(super) fn kick_tx(fd: BorrowedFd<'_>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rx_only_ring_plan_prices_only_mapped_pages() {
+        let offset = || libc::xdp_ring_offset {
+            producer: 0,
+            consumer: 4,
+            flags: 8,
+            desc: 128,
+        };
+        let mut budget = PortBudget {
+            page: 4096,
+            umem_left: 512 << 20,
+            offsets: libc::xdp_mmap_offsets {
+                rx: offset(),
+                tx: offset(),
+                fr: offset(),
+                cr: offset(),
+            },
+        };
+        let rx = PortConfig::rx_only(512, 512);
+        let tx = PortConfig {
+            control_frames: 32,
+            bulk_frames: 224,
+            ..rx
+        };
+        let plan = Layouts::new(rx, &budget.offsets).unwrap();
+        assert_eq!(
+            (plan.rx.entries, plan.fill.entries, plan.cq.entries),
+            (512, 512, 64)
+        );
+        assert!(plan.tx.is_none());
+        let fake = Rings::fake(rx, &MemoryBudget::new(1 << 20));
+        assert!(fake.tx.is_none());
+        assert_eq!(fake.cq.mask + 1, 64);
+        let arrays = |c: PortConfig| {
+            super::super::FrameLedger::<u32>::metadata_bytes(c.frame_config()).unwrap()
+                - size_of::<super::super::FrameLedger<u32>>()
+        };
+        let exact = (5 << 20)
+            + (1 << 20)
+            + (64 << 10)
+            + 2 * size_of::<super::super::Port<u64>>()
+            + arrays(rx)
+            + arrays(tx)
+            + 256 * size_of::<super::super::tx::TxOwnerSlot<u64>>();
+        assert!(budget.fits::<u64>([tx, rx], exact).unwrap());
+        assert!(!budget.fits::<u64>([tx, rx], exact - 1).unwrap());
+        budget.umem_left = (5 << 20) - 1;
+        assert!(!budget.fits::<u64>([tx, rx], usize::MAX).unwrap());
+        budget.offsets.tx.desc = 1;
+        assert!(Layouts::new(rx, &budget.offsets).is_ok());
+        assert!(Layouts::new(tx, &budget.offsets).is_err());
+    }
 
     #[test]
     fn metadata_registration_retries_only_the_original_mapping() {
@@ -799,6 +938,33 @@ mod tests {
             return;
         }
         let page = page_size().unwrap();
+        let d = crate::device::DeviceInfo {
+            name: "absent".into(),
+            ifindex: 1,
+            upper_ifindices: vec![],
+            queues: vec![0, 1],
+            physical_member: true,
+            mtu: 9000,
+            mac: [2; 6],
+            xdp_features: 3 | 32,
+            zerocopy_max_segments: 0,
+            vlan_metadata: false,
+            tx_checksum: false,
+            direct_relay_physical: false,
+        };
+        let before = RETAINED_UMEM_BYTES.load(Ordering::Acquire);
+        let e = d
+            .open_ports_with::<(), _>(
+                BindMode::Copy,
+                |id| PortConfig::rx_only(if id == 0 { 512 } else { 2 }, 512),
+                32,
+                false,
+                &MemoryBudget::new(16 << 20),
+            )
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("whole-packet frame commitments"));
+        assert_eq!(RETAINED_UMEM_BYTES.load(Ordering::Acquire), before);
         RETAINED_UMEM_BYTES.store(RETAINED_UMEM_LIMIT - 2 * page, Ordering::Release);
         let first_budget = MemoryBudget::new(2 * page);
         {

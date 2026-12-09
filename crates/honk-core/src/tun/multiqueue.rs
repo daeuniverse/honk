@@ -247,7 +247,11 @@ pub(super) async fn run(
         Err(error) => return (Some(plane), Err(error)),
     };
     if setup.uso() {
-        realm.enable_tun_uso_before_start();
+        realm.set_tx_caps_before_start(honk_netstack::TxCaps {
+            uso4: true,
+            uso6: true,
+            ..STANDALONE_TX_CAPS
+        });
         for queue in &mut queues {
             queue.uso = true;
         }

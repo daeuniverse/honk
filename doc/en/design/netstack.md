@@ -210,17 +210,20 @@ The Packet UDP pool admits up to 1,024 endpoints, subject to the configured reso
 
 XDP sizes each physical Port at startup. A device qualifies for single-frame TX when `physical_mtu + 22` does not overflow and fits in 4096 bytes (Ethernet plus up to two VLAN tags). This does not prove single-frame RX; scatter/gather and bind checks still apply.
 
-| Physical Port | RX / control / bulk frames | Entries per AF_XDP ring | UMEM per queue | Base bulk frames per realm |
+| Transmitting queue | RX / control / bulk frames | Ring entries | UMEM | Base bulk frames per realm |
 |---|---:|---:|---:|---:|
 | Single-frame, larger RX tier | 512 / 32 / 480 | 1024 | 4 MiB | 256 |
 | Other single-frame | 256 / 32 / 480 | 512 | 3 MiB | 256 |
-| Above the MTU bound, even with a smaller logical realm | 256 / 32 / 224 | 256 | 2 MiB | 128 |
+| Jumbo, wider tier | 512 / 32 / 224 | 512 | 3 MiB | 128 |
+| Jumbo, narrower tier | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
 At the single-frame tier, a single physical member with one queue per local worker starts with 16 control and 128 bulk frames per owner for two workers, or 8 and 64 for three or four. Before admission opens, each worker requesting generated UDP output must hold its Direct UDP reactor (`io_uring` or epoll) for the group to widen. A missing reactor keeps the whole group narrow without rejecting startup. All owners can grow to 32 control and 256 bulk frames each only if the shared budget also covers the replacement peak, including the larger TCP ownership directory when needed. This does not raise the Stack memory or flow limit.
 
 On the shared (nonlocal) path only a single-member pair may widen. Three or four shared owners keep at most 8 control and 64 bulk frames each; smaller bulk budgets remain split. The window sizes do not guarantee hardware throughput.
 
-The larger RX tier requires an XDP Endpoint gateway with one physical member, one logical realm, 1–8 queues and ZeroCopy selected explicitly or by Auto. Auto on a Copy-only device keeps the smaller tier. Host reservations are deducted first. After setting aside half the 384 MiB capture budget for the stack, at least 8 MiB per queue must remain. Each Port reserves its actual UMEM, metadata and rings. Sizing is re-evaluated before opening the device, not while it is running. UMEM is retained until process exit. NIC hardware rings do not change. A single-frame scope's 256 bulk owners leave 224 Port bulk frames for other realms; no throughput or fairness guarantee follows.
+Only the first queue of each worker on each physical member transmits. The other queues keep the same RX/FILL capacity, a 64-entry completion ring and no TX frames or TX ring. They do not vote on TX checksum offload. MTU 9000 always uses software checksums.
+
+The larger single-frame tier requires one gateway member, one logical realm, 1–8 queues, explicit or Auto-selected ZeroCopy and at least 8 MiB per queue beyond the Stack half. After funding Host, auxiliary and physical scopes, honk prices the whole fleet before mapping its first UMEM. All jumbo members use the wider tier if the fleet fits beyond the Stack half, otherwise all use the narrower tier; if that cannot fit, startup fails. The check includes page-rounded UMEM, actual ring mappings and per-queue ownership storage. Neither the NIC rings nor the selected tier change at runtime.
 
 The larger optimized Port and scope reservations reduce startup headroom for many selected queues/realms under the 384 MiB budget. Successfully mapped UMEM remains charged until process exit, including after a later startup failure, and also counts against the unchanged 512 MiB process-wide retained-UMEM ceiling. Restarting capture in the same process does not reclaim it.
 

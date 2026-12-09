@@ -115,34 +115,49 @@ impl QueueIo {
 
 pub(super) const READ_EDGE: u32 = (libc::EPOLLIN | libc::EPOLLET) as u32;
 
-pub(super) fn diagnostics(
-    devices: &[Device],
+impl Device {
+    pub(super) fn queue_configs(
+        &self,
+    ) -> impl Iterator<Item = (&CaptureAuthority, u32, bool, PortConfig)> {
+        self.queues.iter().map(|queue| {
+            let port = queue.io.get_ref();
+            (
+                &self.capture.authority,
+                queue.id,
+                port.zerocopy(),
+                port.config(),
+            )
+        })
+    }
+}
+
+pub(super) fn diagnostics<'a>(
+    count: usize,
     workers: u8,
     budget: &Arc<MemoryBudget>,
+    queues: impl Iterator<Item = (&'a CaptureAuthority, u32, bool, PortConfig)>,
 ) -> io::Result<Arc<Diagnostics>> {
     Diagnostics::new(
         budget,
         workers,
-        devices.iter().map(|device| device.queues.len()).sum(),
-        devices.iter().flat_map(|device| {
-            device.queues.iter().map(|queue| QueueObservation {
-                namespace: device.capture.authority.namespace_cookie,
-                attachment: device.capture.authority.attachment_generation,
-                ifindex: device.info.ifindex,
-                queue: queue.id,
-                zero_copy: queue.io.get_ref().zerocopy(),
-                ring_capacity: device.port_config.ring_size,
-                rx_frames: device.port_config.rx_frames,
-                control_frames: device.port_config.control_frames,
-                bulk_frames: device.port_config.bulk_frames,
-                sequence: 0,
-                attempted_at: None,
-                succeeded_at: None,
-                socket: None,
-                errno: None,
-                read_errors: 0,
-                rings: None,
-            })
+        count,
+        queues.map(|(authority, queue, zero_copy, config)| QueueObservation {
+            namespace: authority.namespace_cookie,
+            attachment: authority.attachment_generation,
+            ifindex: authority.ifindex,
+            queue,
+            zero_copy,
+            ring_capacity: config.ring_size,
+            rx_frames: config.rx_frames,
+            control_frames: config.control_frames,
+            bulk_frames: config.bulk_frames,
+            sequence: 0,
+            attempted_at: None,
+            succeeded_at: None,
+            socket: None,
+            errno: None,
+            read_errors: 0,
+            rings: None,
         }),
     )
 }

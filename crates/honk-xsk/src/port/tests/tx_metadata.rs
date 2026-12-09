@@ -40,7 +40,7 @@ fn registered_frame_prefix_covers_vlan_padding_reuse_and_exact_cq() {
                             })
                             .unwrap(),
                     }
-                    let desc = port.rings.tx.read(index);
+                    let desc = port.rings.tx.as_ref().unwrap().read(index);
                     assert_eq!((desc.addr, desc.len), (base + 32, len.max(60) as u32));
                     let mut expected = [0u8; 32];
                     if csum != TxCsum::Full {
@@ -55,7 +55,7 @@ fn registered_frame_prefix_covers_vlan_padding_reuse_and_exact_cq() {
                         bytes[..len].iter().all(|&b| b == 0xc5)
                             && bytes[len..].iter().all(|&b| b == 0)
                     );
-                    port.rings.tx.publish_consumer(index + 1);
+                    port.rings.tx.as_mut().unwrap().publish_consumer(index + 1);
                     port.rings.cq.write(index, desc.addr);
                     port.rings.cq.publish_producer(index + 1);
                     assert_eq!(
@@ -114,8 +114,8 @@ fn partial_refused_before_submission_and_bad_cq_retains_owner() {
         port.tx_registration = TxRegistration::Registered;
         port.transmit(TxClass::Bulk, &[1; 14], &[2; 35], ())
             .unwrap();
-        let desc = port.rings.tx.read(0);
-        port.rings.tx.publish_consumer(1);
+        let desc = port.rings.tx.as_ref().unwrap().read(0);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
         port.rings.cq.write(
             0,
             if error == 0 {
@@ -270,7 +270,7 @@ fn kernel_veth_copy_tx_metadata_wire() {
                 })
                 .unwrap(),
         }
-        let desc = port.rings.tx.read(index);
+        let desc = port.rings.tx.as_ref().unwrap().read(index);
         assert_eq!(desc.addr % FRAME_SIZE as u64, 32);
         assert_eq!(desc.options, if start == 0 { 0 } else { 2 });
         let end = Instant::now() + Duration::from_secs(3);

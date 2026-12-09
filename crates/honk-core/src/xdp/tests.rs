@@ -218,7 +218,27 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
         .collect::<anyhow::Result<Vec<_>>>()?;
     // Representative resident GatewayMaps, HostIdentity and startup metadata, not a kernel measurement.
     let _fixed = budget.reserve(40 << 20).unwrap();
-    let (port, _) = queue_sizing(1500, 8, budget.limit() - budget.used());
+    let info = member(1500, (0..8).collect());
+    let (_realm, _owners) = capture_realm_for_workers(
+        1500,
+        1,
+        256,
+        4,
+        1,
+        false,
+        InterfaceRole::Lan,
+        honk_netstack::TxCaps::NONE,
+        &budget,
+    )?;
+    let plan = config::fleet_ports(
+        std::iter::once(&info),
+        4,
+        None,
+        true,
+        budget.limit() - budget.used(),
+        &port_geometry(),
+    )?;
+    let port = plan[0].queue(0);
     assert_eq!(
         (port.rx_frames, port.ring_size),
         (512, 1024),
@@ -226,6 +246,192 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
         budget.used()
     );
     Ok(())
+}
+
+pub(super) fn port_geometry() -> honk_xsk::PortBudget {
+    let offset = || libc::xdp_ring_offset {
+        producer: 0,
+        consumer: 4,
+        flags: 8,
+        desc: 128,
+    };
+    honk_xsk::PortBudget::from_offsets(libc::xdp_mmap_offsets {
+        rx: offset(),
+        tx: offset(),
+        fr: offset(),
+        cr: offset(),
+    })
+    .unwrap()
+}
+
+fn member(mtu: u32, queues: Vec<u32>) -> DeviceInfo {
+    DeviceInfo {
+        name: "member".into(),
+        ifindex: 2,
+        upper_ifindices: vec![],
+        queues,
+        mtu,
+        mac: [2; 6],
+        xdp_features: 3 | 8 | 32,
+        zerocopy_max_segments: 18,
+        vlan_metadata: true,
+        tx_checksum: true,
+        physical_member: true,
+        direct_relay_physical: false,
+    }
+}
+
+#[test]
+fn fleet_jumbo_tier_and_tx_ids_match_worker_split() {
+    let geometry = port_geometry();
+    let select = |infos: &[DeviceInfo], available| {
+        config::fleet_ports(
+            infos.iter(),
+            4,
+            None,
+            infos.len() == 1,
+            available,
+            &geometry,
+        )
+    };
+    let cutoff = |n| {
+        let tx = PortConfig {
+            rx_frames: n,
+            control_frames: 32,
+            bulk_frames: 224,
+            ring_size: n as u32,
+        };
+        let configs = || {
+            std::iter::repeat_n(tx, 8)
+                .chain(std::iter::repeat_n(PortConfig::rx_only(n, n as u32), 24))
+        };
+        let (mut lo, mut hi) = (0, CAPTURE_MEMORY / 2);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if geometry.fits::<Retained>(configs(), mid).unwrap() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let (wide, narrow) = (cutoff(512), cutoff(256));
+    assert!(wide > 88 << 20 && narrow > 48 << 20);
+    let half = CAPTURE_MEMORY / 2;
+    let fleet = [
+        member(9000, (0..16).collect()),
+        member(9000, (0..16).collect()),
+    ];
+    for (available, tier) in [
+        (CAPTURE_MEMORY, 512),
+        (half + wide, 512),
+        (half + wide - 1, 256),
+        (half + narrow, 256),
+    ] {
+        let plans = select(&fleet, available).unwrap();
+        for (info, plan) in fleet.iter().zip(plans) {
+            for &id in &info.queues {
+                let c = plan.queue(id);
+                assert_eq!((c.rx_frames, c.ring_size as usize), (tier, tier));
+                assert_eq!(
+                    (c.control_frames, c.bulk_frames),
+                    if id < 4 { (32, 224) } else { (0, 0) }
+                );
+            }
+        }
+    }
+    assert_eq!(
+        select(&fleet, half + narrow - 1).err().unwrap().kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    for short in [1, 2, 4] {
+        let fleet = [
+            member(1500, (0..4).collect()),
+            member(9000, (0..short).collect()),
+        ];
+        let plans = select(&fleet, CAPTURE_MEMORY).unwrap();
+        for (info, plan) in fleet.iter().zip(&plans) {
+            for &id in &info.queues {
+                assert!(
+                    plan.queue(id).tx_enabled(),
+                    "omitted TX for {id} of {short}"
+                );
+            }
+        }
+        assert_eq!(
+            (plans[0].queue(0).rx_frames, plans[0].queue(0).ring_size),
+            (256, 512)
+        );
+        assert_eq!(plans[1].queue(0).ring_size, 512);
+    }
+    for ids in [(0..8).collect(), vec![5, 1, 7, 0, 3, 6, 2, 4]] {
+        let fleet = [member(1500, ids)];
+        let plans = select(&fleet, CAPTURE_MEMORY).unwrap();
+        for worker in 0..4 {
+            let mut group = fleet[0]
+                .queues
+                .iter()
+                .copied()
+                .filter(|&id| worker::queue_owner(id, 4) == worker);
+            let first = plans[0].queue(group.next().unwrap());
+            assert_eq!(
+                (
+                    first.rx_frames,
+                    first.control_frames,
+                    first.bulk_frames,
+                    first.ring_size
+                ),
+                (512, 32, 480, 1024)
+            );
+            assert!(group.all(|id| !plans[0].queue(id).tx_enabled()));
+        }
+    }
+}
+
+#[test]
+fn diagnostics_and_context_describe_each_queue_in_order() {
+    let base = device_sizing(1500).0;
+    let authority = CaptureAuthority {
+        namespace_cookie: 17,
+        attachment_generation: 3,
+        scope: 5,
+        config_generation: 1,
+        ifindex: 7,
+        reserved: 0,
+    };
+    let configs = [base, PortConfig::rx_only(512, 1024)];
+    let diag = diagnostics(
+        configs.len(),
+        1,
+        &MemoryBudget::new(1 << 20),
+        configs
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (&authority, id as u32, true, c)),
+    )
+    .unwrap();
+    let wire = serde_json::json!(crate::stats::read::XdpWire(diag, true));
+    let mut observed = ContextDigest::default();
+    let mut expected = ContextDigest::default();
+    for (id, (c, values)) in configs
+        .into_iter()
+        .zip([[256u64, 32, 480, 512], [512, 0, 0, 1024]])
+        .enumerate()
+    {
+        let row = &wire["queues"][id];
+        assert_eq!(row["queue_id"], id);
+        assert_eq!(
+            row["frames"],
+            serde_json::json!({"rx":values[0], "control":values[1], "bulk":values[2]})
+        );
+        assert_eq!(row["ring_capacity"], values[3]);
+        observed.queue(id as u32, true, c);
+        for field in [id as u64, 1].into_iter().chain(values) {
+            expected.number(field);
+        }
+    }
+    assert_eq!(observed.finish(), expected.finish());
 }
 
 #[tokio::test]
@@ -311,6 +517,7 @@ fn readonly_admission_reports_foreign_xdp_and_mode_failure_together() {
     let issues: Vec<_> = member_admission_issues(
         &info,
         device_sizing(info.mtu).0,
+        false,
         Some(BindMode::ZeroCopy),
         METADATA_LEN,
         Ok(false),

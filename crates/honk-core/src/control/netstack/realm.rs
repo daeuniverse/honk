@@ -101,14 +101,14 @@ impl PacketRealm {
     pub(crate) fn scope(&self) -> ScopeId {
         self.0.owners[0].scope()
     }
-    /// All shards are funded before TUN setup; no owner has started when the device negotiates USO.
+
+    /// Use only before any shard starts, after its output devices finish negotiation.
     #[cfg(target_os = "linux")]
-    pub(crate) fn enable_tun_uso_before_start(&mut self) {
+    pub(crate) fn set_tx_caps_before_start(&mut self, caps: TxCaps) {
         for scope in self.owners() {
             let mut inner = scope.0.protocol().expect("startup protocol");
             debug_assert!(inner.custody.rights == Rights::Task);
-            inner.cpu_tx_caps.uso4 = true;
-            inner.cpu_tx_caps.uso6 = true;
+            inner.cpu_tx_caps = caps;
         }
     }
 

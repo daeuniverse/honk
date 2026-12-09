@@ -544,6 +544,16 @@ pub(crate) mod xdp {
     }
 
     impl Diagnostics {
+        pub(crate) fn memory_bytes(workers: u8, count: usize) -> io::Result<usize> {
+            count
+                .checked_mul(size_of::<QueueObservation>())
+                .and_then(|bytes| {
+                    bytes.checked_add(usize::from(workers) * size_of::<[HandoffCounts; 2]>())
+                })
+                .and_then(|bytes| bytes.checked_add(size_of::<Self>() + 2 * size_of::<usize>()))
+                .ok_or_else(|| io::Error::other("XDP diagnostics extent overflow"))
+        }
+
         pub(crate) fn new(
             budget: &Arc<MemoryBudget>,
             workers: u8,
@@ -553,15 +563,8 @@ pub(crate) mod xdp {
             if workers == 0 {
                 return Err(io::Error::other("missing XDP diagnostic owner"));
             }
-            let bytes = count
-                .checked_mul(size_of::<QueueObservation>())
-                .and_then(|bytes| {
-                    bytes.checked_add(usize::from(workers) * size_of::<[HandoffCounts; 2]>())
-                })
-                .and_then(|bytes| bytes.checked_add(size_of::<Self>() + 2 * size_of::<usize>()))
-                .ok_or_else(|| io::Error::other("XDP diagnostics extent overflow"))?;
             let memory = budget
-                .reserve(bytes)
+                .reserve(Self::memory_bytes(workers, count)?)
                 .ok_or_else(|| io::Error::other("XDP diagnostics memory capacity"))?;
             let mut storage = Vec::with_capacity(count);
             for queue in queues {

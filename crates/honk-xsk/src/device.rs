@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::port::{BindMode, MAX_SEGMENTS, Port, PortConfig, rx_frame_capacity};
+use crate::port::{BindMode, Port, PortBudget, PortConfig, rx_frame_capacity};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 mod features;
 pub use features::{FeatureQuery, VlanOffload, prepare_vlan_offload, select_xsk_mode};
@@ -113,13 +113,11 @@ impl DeviceInfo {
     ) -> io::Result<usize> {
         let capacity = rx_frame_capacity(metadata_len)?;
         config.validate()?;
+        if !(68..=65535).contains(&self.mtu) {
+            return Err(unsupported("unsupported device MTU"));
+        }
         let required = (self.mtu as usize + 22).div_ceil(capacity);
-        if required > MAX_SEGMENTS
-            || config.rx_frames < required
-            || config.control_frames < required
-            || config.bulk_frames < required
-            || (config.ring_size as usize) < required
-        {
+        if !config.covers(required) {
             return Err(unsupported(
                 "whole-packet frame commitments cannot cover device MTU",
             ));
@@ -177,18 +175,41 @@ impl DeviceInfo {
         tx_headroom: bool,
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Vec<Port<L>>> {
-        self.validate_current()?;
-        let required = self.validate_port_config(mode, config, metadata_len)?;
-        self.queues
-            .iter()
-            .map(|&queue| {
+        self.open_ports_with(mode, |_| config, metadata_len, tx_headroom, budget)
+    }
+
+    pub fn open_ports_with<L, F: FnMut(u32) -> PortConfig>(
+        &self,
+        mode: BindMode,
+        config: F,
+        metadata_len: usize,
+        tx_headroom: bool,
+        budget: &Arc<MemoryBudget>,
+    ) -> io::Result<Vec<Port<L>>> {
+        self.open_queue_set(
+            mode,
+            metadata_len,
+            config,
+            |queues| {
+                if !PortBudget::read()?.fits::<L>(
+                    queues.iter().map(|&(_, c)| c),
+                    budget.limit() - budget.used(),
+                )? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "AF_XDP queue set exceeds memory budget",
+                    ));
+                }
+                self.validate_current()
+            },
+            |queue, config, scatter| {
                 Port::open_device(
                     self.ifindex,
                     queue,
                     mode,
                     config,
                     self.mtu,
-                    required > 1,
+                    scatter,
                     metadata_len,
                     if self.tx_checksum && tx_headroom {
                         crate::TxChecksumRequest::Advertised
@@ -197,7 +218,27 @@ impl DeviceInfo {
                     },
                     budget,
                 )
-            })
+            },
+        )
+    }
+
+    fn open_queue_set<T>(
+        &self,
+        mode: BindMode,
+        metadata_len: usize,
+        mut config: impl FnMut(u32) -> PortConfig,
+        preflight: impl FnOnce(&[(u32, PortConfig)]) -> io::Result<()>,
+        mut open: impl FnMut(u32, PortConfig, bool) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        let queues: Vec<_> = self.queues.iter().map(|&id| (id, config(id))).collect();
+        for &(_, config) in &queues {
+            self.validate_port_config(mode, config, metadata_len)?;
+        }
+        preflight(&queues)?;
+        let scatter = self.mtu as usize + 22 > rx_frame_capacity(metadata_len)?;
+        queues
+            .into_iter()
+            .map(|(id, config)| open(id, config, scatter))
             .collect()
     }
 }
@@ -325,7 +366,7 @@ fn upper_ifindices(path: &Path, root: u32) -> io::Result<Vec<u32>> {
     Ok(uppers)
 }
 
-fn socket(domain: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
+pub(crate) fn socket(domain: i32, kind: i32, protocol: i32) -> io::Result<OwnedFd> {
     // SAFETY: no pointer arguments; returned descriptor is wrapped exactly once.
     let fd = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, protocol) };
     if fd < 0 {
@@ -524,7 +565,55 @@ fn parse_dev_features(attrs: &[u8], ifindex: u32) -> io::Result<(u64, u32, u64, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::port::METADATA_SIZE;
+    use crate::port::{MAX_SEGMENTS, METADATA_SIZE};
+
+    #[test]
+    fn invalid_later_queue_never_opens_the_first() {
+        let d = device();
+        let mut selected = Vec::new();
+        let mut opened = Vec::new();
+        let config = |id| PortConfig::rx_only(if id == 1 { 0 } else { 4 }, 4);
+        let error = d
+            .open_queue_set(
+                BindMode::Copy,
+                32,
+                |id| {
+                    selected.push(id);
+                    config(id)
+                },
+                |_| Ok(()),
+                |id, _, _| {
+                    opened.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(selected, [0, 1]);
+        assert!(
+            opened.is_empty(),
+            "opened before fleet validation: {opened:?}"
+        );
+        let budget = MemoryBudget::new(1 << 20);
+        assert_eq!(
+            d.open_ports_with::<(), _>(BindMode::Copy, config, 32, false, &budget)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(budget.used(), 0);
+        let valid = d
+            .open_queue_set(
+                BindMode::Copy,
+                32,
+                |_| PortConfig::rx_only(4, 4),
+                |_| Ok(()),
+                |id, _, sg| Ok((id, sg)),
+            )
+            .unwrap();
+        assert_eq!(valid, [(0, false), (1, false)]);
+    }
 
     #[test]
     fn netdev_xsk_checksum_is_an_optional_exact_native_u64() {

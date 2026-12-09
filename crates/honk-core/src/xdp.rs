@@ -115,7 +115,6 @@ struct Device {
     active: bool,
     metadata_checked: Instant,
     features: Option<FeatureQuery>,
-    port_config: PortConfig,
     role: InterfaceRole,
 }
 

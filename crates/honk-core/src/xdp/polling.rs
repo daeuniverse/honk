@@ -179,7 +179,7 @@ pub(crate) fn parameter_digest(config: &BusyPollConfig) -> String {
     crate::configuration::encode_digest(&hash.finalize())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct ContextDigest(Sha256);
 
 impl ContextDigest {
@@ -197,7 +197,7 @@ impl ContextDigest {
             return Err("context_unavailable");
         }
         let cpu = std::str::from_utf8(&bytes).map_err(|_| "context_unavailable")?;
-        let mut result = Self(Sha256::new());
+        let mut result = Self::default();
         result.bytes(b"honk.xdp.poll-context.v1\0");
         result.bytes(std::env::consts::ARCH.as_bytes());
         let mut found_model = false;
@@ -259,6 +259,15 @@ impl ContextDigest {
 
     pub(crate) fn number(&mut self, value: u64) {
         self.0.update(value.to_le_bytes());
+    }
+
+    pub(super) fn queue(&mut self, id: u32, zero_copy: bool, config: honk_xsk::PortConfig) {
+        self.number(u64::from(id));
+        self.number(u64::from(zero_copy));
+        self.number(config.rx_frames as u64);
+        self.number(config.control_frames as u64);
+        self.number(config.bulk_frames as u64);
+        self.number(u64::from(config.ring_size));
     }
 
     pub(crate) fn finish(self) -> String {

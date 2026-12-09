@@ -40,7 +40,10 @@ impl FrameConfig {
         if self.frame_size == 0 {
             return Err(LedgerError::InvalidConfig("zero frame size"));
         }
-        if self.control_frames == 0 || self.bulk_frames == 0 {
+        let rx_only = self.control_frames == 0 && self.bulk_frames == 0;
+        if (self.control_frames == 0) != (self.bulk_frames == 0)
+            || (rx_only && (self.rx_frames == 0 || self.tx_capacity != 0))
+        {
             return Err(LedgerError::InvalidConfig("empty frame partition"));
         }
         if (self.fill_capacity == 0) != (self.rx_frames == 0) || self.fill_capacity > self.rx_frames
@@ -54,10 +57,12 @@ impl FrameConfig {
                 "RX capacity exceeds RX partition",
             ));
         }
-        if self.control_descriptors == 0 || self.control_descriptors > self.control_frames {
+        if (self.control_descriptors == 0) != rx_only
+            || self.control_descriptors > self.control_frames
+        {
             return Err(LedgerError::InvalidConfig("control descriptor capacity"));
         }
-        if self.bulk_descriptors == 0 || self.bulk_descriptors > self.bulk_frames {
+        if (self.bulk_descriptors == 0) != rx_only || self.bulk_descriptors > self.bulk_frames {
             return Err(LedgerError::InvalidConfig("bulk descriptor capacity"));
         }
         let descriptors = self
@@ -705,6 +710,48 @@ mod tests {
 
     fn ledger() -> FrameLedger<u64> {
         FrameLedger::new(config(), &MemoryBudget::new(1 << 20)).unwrap()
+    }
+
+    #[test]
+    fn rx_only_ledger_has_no_transmit_credit() {
+        let rx = FrameConfig {
+            control_frames: 0,
+            bulk_frames: 0,
+            control_descriptors: 0,
+            bulk_descriptors: 0,
+            tx_capacity: 0,
+            completion_capacity: 64,
+            ..config()
+        };
+        let budget = MemoryBudget::new(1 << 20);
+        let mut ledger = FrameLedger::<u32>::new(rx, &budget).unwrap();
+        for class in [TxClass::Control, TxClass::Bulk] {
+            assert!(ledger.reserve_tx(class).is_err());
+        }
+        let lease = ledger.reserve_fill().unwrap();
+        assert_eq!(ledger.submit_fill(lease).unwrap(), lease.address());
+        for cfg in [
+            FrameConfig {
+                tx_capacity: 1,
+                ..rx
+            },
+            FrameConfig {
+                control_descriptors: 1,
+                ..rx
+            },
+            FrameConfig {
+                bulk_descriptors: 1,
+                ..rx
+            },
+            FrameConfig {
+                rx_frames: 0,
+                rx_capacity: 0,
+                fill_capacity: 0,
+                ..rx
+            },
+        ] {
+            assert!(FrameLedger::<u32>::metadata_bytes(cfg).is_err());
+        }
     }
 
     #[test]

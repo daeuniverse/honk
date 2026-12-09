@@ -23,6 +23,7 @@ mod rx;
 mod tests;
 mod tx;
 
+pub use ring::PortBudget;
 use ring::{Descriptor, Rings, Umem};
 use rx::RetainedRxSlots;
 #[cfg(test)]
@@ -123,6 +124,34 @@ pub struct PortConfig {
 }
 
 impl PortConfig {
+    pub fn tx_enabled(self) -> bool {
+        self.control_frames != 0 || self.bulk_frames != 0
+    }
+
+    pub fn rx_only(rx_frames: usize, ring_size: u32) -> Self {
+        Self {
+            rx_frames,
+            control_frames: 0,
+            bulk_frames: 0,
+            ring_size,
+        }
+    }
+
+    pub(crate) fn covers(self, segments: usize) -> bool {
+        segments <= MAX_SEGMENTS
+            && segments <= self.rx_frames
+            && segments <= self.ring_size as usize
+            && (!self.tx_enabled() || segments <= self.control_frames.min(self.bulk_frames))
+    }
+
+    fn cq_size(self) -> u32 {
+        if self.tx_enabled() {
+            self.ring_size
+        } else {
+            ring::RX_ONLY_CQ_RING_SIZE
+        }
+    }
+
     pub fn umem_bytes(self) -> io::Result<usize> {
         self.rx_frames
             .checked_add(self.control_frames)
@@ -133,9 +162,9 @@ impl PortConfig {
     }
 
     pub fn validate(self) -> io::Result<()> {
-        if self.rx_frames == 0 || self.control_frames == 0 || self.bulk_frames == 0 {
+        if self.rx_frames == 0 || (self.control_frames == 0) != (self.bulk_frames == 0) {
             return Err(invalid_config(
-                "RX, control, and bulk partitions must be nonempty",
+                "AF_XDP needs RX and either both TX classes or neither",
             ));
         }
         if !self.ring_size.is_power_of_two() || self.ring_size > i32::MAX as u32 {
@@ -170,8 +199,12 @@ impl PortConfig {
             rx_capacity,
             control_descriptors: self.control_frames,
             bulk_descriptors: self.bulk_frames,
-            tx_capacity: self.ring_size as usize,
-            completion_capacity: self.ring_size as usize,
+            tx_capacity: if self.tx_enabled() {
+                self.ring_size as usize
+            } else {
+                0
+            },
+            completion_capacity: self.cq_size() as usize,
         }
     }
 }
@@ -275,6 +308,11 @@ fn invalid_config(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[cold]
+fn rx_only_tx() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "AF_XDP port is RX-only")
+}
+
 fn reserve(budget: &Arc<MemoryBudget>, bytes: usize) -> io::Result<MemoryReservation> {
     budget
         .reserve(bytes)
@@ -359,17 +397,15 @@ impl<L> Port<L> {
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Self> {
         let capacity = rx_frame_capacity(metadata_len)?;
+        if !(68..=65535).contains(&mtu) {
+            return Err(invalid_config("unsupported device MTU"));
+        }
         let required = (mtu as usize + 22).div_ceil(capacity);
-        if !(68..=65535).contains(&mtu) || (required > 1 && !scatter_gather) {
+        if required > 1 && !scatter_gather {
             return Err(invalid_config("MTU requires negotiated scatter/gather"));
         }
         config.validate()?;
-        if required > MAX_SEGMENTS
-            || config.rx_frames < required
-            || config.control_frames < required
-            || config.bulk_frames < required
-            || (config.ring_size as usize) < required
-        {
+        if !config.covers(required) {
             return Err(invalid_config(
                 "whole-packet commitments cannot cover device MTU",
             ));
@@ -508,7 +544,13 @@ impl<L> Port<L> {
     }
 
     fn kick_tx(&mut self) -> io::Result<()> {
-        if !self.rings.tx.needs_wakeup() {
+        if !self
+            .rings
+            .tx
+            .as_ref()
+            .ok_or_else(rx_only_tx)?
+            .needs_wakeup()
+        {
             return Ok(());
         }
         self.counters.tx_kicks += 1;
@@ -523,6 +565,9 @@ impl<L> Port<L> {
     /// Reinspect both NEED_WAKEUP flags even when no new descriptors were published.
     pub fn kick(&mut self) -> io::Result<()> {
         self.publish_tx_prefix();
+        if !self.config.tx_enabled() {
+            return self.kick_rx();
+        }
         let rx = self.kick_rx();
         let tx = self.kick_tx();
         rx.and(tx)
@@ -577,7 +622,11 @@ impl<L> Port<L> {
     pub fn needs_service_retry(&self) -> bool {
         self.publish_tx_prefix();
         self.counters.submitted != self.counters.completed
-            || self.tx_producer != self.rings.tx.consumer()
+            || self
+                .rings
+                .tx
+                .as_ref()
+                .is_some_and(|tx| self.tx_producer != tx.consumer())
             || self.has_pending_rx()
     }
 

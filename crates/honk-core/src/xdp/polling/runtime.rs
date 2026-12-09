@@ -139,15 +139,11 @@ impl Runtime {
                     InterfaceRole::Lan => 1,
                     InterfaceRole::Wan => 2,
                 });
-                context.number(device.port_config.rx_frames as u64);
-                context.number(device.port_config.control_frames as u64);
-                context.number(device.port_config.bulk_frames as u64);
-                context.number(u64::from(device.port_config.ring_size));
                 context.bytes(features.context());
                 context.number(device.queues.len() as u64);
                 for queue in &device.queues {
-                    context.number(u64::from(queue.id));
-                    context.number(u64::from(queue.io.get_ref().zerocopy()));
+                    let port = queue.io.get_ref();
+                    context.queue(queue.id, port.zerocopy(), port.config());
                 }
             }
             for realm in &self.realms {

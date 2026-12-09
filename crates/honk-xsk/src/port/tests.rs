@@ -26,7 +26,7 @@ fn fake<L>(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<L> {
         metadata_len: METADATA_SIZE,
         tx_registration: TxRegistration::Disabled,
         umem: Umem::fake(config.umem_bytes().unwrap(), budget),
-        rings: Rings::fake(config.ring_size, budget),
+        rings: Rings::fake(config, budget),
         ledger: ManuallyDrop::new(FrameLedger::new(config.frame_config(), budget).unwrap()),
         retained_rx,
         sidecar: Sidecar::new(config, budget).unwrap(),
@@ -89,6 +89,97 @@ fn retain_rx(port: &mut Port<()>, metadata_len: usize) -> RetainedRxHandle {
         1
     );
     handle.unwrap()
+}
+
+#[test]
+fn rx_only_services_packets_and_preserves_rx_wakeup() {
+    let mut port = fake::<()>(PortConfig::rx_only(8, 512), &MemoryBudget::new(1 << 20));
+    port.scatter_gather = true;
+    port.mtu = 9000;
+    assert!(port.rings.tx.is_none());
+    assert!(port.sidecar.slots.is_empty() && port.sidecar.reservation.is_none());
+    assert_eq!(port.complete(|_| panic!("no TX owner")).unwrap(), 0);
+    assert_eq!(port.refill().unwrap(), 8);
+    queue_rx(&mut port, &[60], 32);
+    queue_rx(&mut port, &[61], 32);
+    queue_rx(&mut port, &[3000; 3], 32);
+    assert!(port.needs_service_retry());
+    let mut lengths = Vec::new();
+    let (received, kick, debt) = port.transmit_batch_with(TxBatchWake::DeferUnchanged, |p| {
+        p.receive_segments_with(3, 32, |parts, meta, sink| {
+            assert_eq!(meta, &[0xa5; 32]);
+            for (i, part) in parts.iter().enumerate() {
+                assert!(part.iter().all(|&byte| byte == i as u8 + 1));
+            }
+            assert!(!sink.tx_credit(TxClass::Bulk));
+            lengths.push(parts.iter().map(|p| p.len()).collect::<Vec<_>>());
+        })
+    });
+    kick.unwrap();
+    assert_eq!(received.unwrap(), 3);
+    assert!(!debt && !port.needs_service_retry());
+    assert_eq!(lengths, [vec![60], vec![61], vec![3000; 3]]);
+    assert_eq!(
+        (port.rings().rx_consumer, port.rings().fill_producer),
+        (5, 13)
+    );
+    queue_rx(&mut port, &[64], 0);
+    let handle = retain_rx(&mut port, 0);
+    let completion = port.release_retained_rx(handle).unwrap();
+    assert_eq!(port.complete(|_| panic!("RX is not TX")).unwrap(), 0);
+    assert_eq!(port.drain_state().rx_completions, 1);
+    port.complete_retained_rx(completion).unwrap();
+    assert_eq!(port.drain_state().rx_completions, 0);
+    port.rings.fill.set_wakeup();
+    let (value, kick, debt) = port.transmit_batch_with(TxBatchWake::Settle, |_| 17);
+    assert_eq!(value, 17);
+    assert_eq!(kick.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    assert!(!debt && port.drain_state().closed);
+    assert_eq!((port.counters().rx_kicks, port.counters().tx_kicks), (1, 0));
+    assert_eq!((port.rings().tx_producer, port.rings().tx_consumer), (0, 0));
+}
+
+#[test]
+fn rx_only_rejects_tx_before_generating_or_waking() {
+    let mut p = fake::<Vec<u8>>(PortConfig::rx_only(8, 128), &MemoryBudget::new(1 << 20));
+    let c = TxClass::Bulk;
+    let unsupported = |err: io::Error| {
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(err.to_string(), "AF_XDP port is RX-only");
+    };
+    assert!(!p.tx_credit(c) && !p.tx_packet_credit(c, 0));
+    assert_eq!(p.tx_packet_capacity(c).unwrap(), 0);
+    p.kick_outstanding_tx().unwrap();
+    p.settle_deferred_tx().unwrap();
+    p.kick().unwrap();
+    p.rings.fill.set_wakeup();
+    unsupported(p.kick_tx().unwrap_err());
+    unsupported(p.reserve_single_tx(c).err().unwrap());
+    unsupported(p.transmit(c, &[0; 14], &[0; 1501], vec![]).unwrap_err());
+    unsupported(p.transmit_retained(c, &[0; 14], vec![0; 1501]).unwrap_err());
+    unsupported(p.transmit_segments(c, &[], vec![]).unwrap_err());
+    unsupported(
+        p.transmit_with(c, TxFrame::full(0), vec![], |_, _| panic!())
+            .unwrap_err(),
+    );
+    unsupported(p.transmit_generated(c, 0, |_| panic!()).unwrap_err());
+    unsupported(
+        p.transmit_generated_burst::<()>(c, 0, 0, |_, _| panic!())
+            .unwrap_err(),
+    );
+    unsupported(
+        p.transmit_published_burst::<()>(c, 0, 0, |_, _| panic!())
+            .unwrap_err(),
+    );
+    assert_eq!(p.counters(), PortCounters::default());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || p.transmit_batch(|_| panic!("unwind"))
+        ))
+        .is_err()
+    );
+    assert!(p.drain_state().closed);
+    assert_eq!(p.counters(), PortCounters::default());
 }
 
 #[test]
@@ -629,8 +720,10 @@ fn packet_count_overflow_never_rolls_back_publication() {
         assert_eq!(port.counters().submitted, 1);
         assert_eq!(port.counters().published_packets, u64::MAX);
         assert!(port.counters().publication_count_unavailable);
-        port.rings.tx.publish_consumer(1);
-        port.rings.cq.write(0, port.rings.tx.read(0).addr);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
+        port.rings
+            .cq
+            .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
         port.rings.cq.publish_producer(1);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
         assert!(port.counters().publication_count_unavailable);
@@ -986,9 +1079,9 @@ fn receive_defers_rx_until_fill_consumer_publication_and_counts_only_deliveries(
     assert_eq!(port.counters().invalid, 0);
     port.transmit(TxClass::Control, &[0; 14], &[7; 28], ())
         .unwrap();
-    let tx_address = port.rings.tx.read(0).addr;
+    let tx_address = port.rings.tx.as_ref().unwrap().read(0).addr;
     assert!(tx_address >= (config().rx_frames * FRAME_SIZE) as u64);
-    port.rings.tx.publish_consumer(1);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
     port.rings.cq.write(0, tx_address);
     port.rings.cq.publish_producer(1);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
@@ -1037,7 +1130,7 @@ fn udp_prefix_visible_before_confirmation_and_failed_kick() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let ((), kick) = port.transmit_batch(|port| {
         port.transmit_published_burst(TxClass::Bulk, 64, 1, |frames, sink| {
             frames[0][..42].fill(7);
@@ -1046,11 +1139,11 @@ fn udp_prefix_visible_before_confirmation_and_failed_kick() {
         .unwrap();
         // Use the mapped producer itself; Port::rings() would publish as a side effect.
         assert_eq!(
-            port.rings.tx.producer(),
+            port.rings.tx.as_ref().unwrap().producer(),
             1,
             "waiter confirmation requires an irrevocable producer"
         );
-        let d = port.rings.tx.read(0);
+        let d = port.rings.tx.as_ref().unwrap().read(0);
         assert_eq!(port.umem.frame(d.addr, 42).unwrap(), &[7; 42]);
         let blocked = port
             .transmit_published_burst(TxClass::Bulk, 64, 1, |_, _| -> io::Result<()> {
@@ -1065,12 +1158,14 @@ fn udp_prefix_visible_before_confirmation_and_failed_kick() {
         (port.counters().submitted, port.counters().completed),
         (1, 0)
     );
-    port.rings.tx.publish_consumer(1);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
     assert_eq!(
         port.complete(|owners| assert!(owners.is_empty())).unwrap(),
         0
     );
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.iter().flatten().count(), 1))
@@ -1089,7 +1184,7 @@ fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let error = port
         .transmit_generated(TxClass::Bulk, 80, |frame| {
             frame.fill(0xa5);
@@ -1098,7 +1193,7 @@ fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
         })
         .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EBADF));
-    let descriptor = port.rings.tx.read(0);
+    let descriptor = port.rings.tx.as_ref().unwrap().read(0);
     assert_eq!(descriptor.len, 60);
     assert_eq!(descriptor.options, 0);
     let frame = port.umem.frame(descriptor.addr, 80).unwrap();
@@ -1112,7 +1207,7 @@ fn generated_standalone_fatal_kick_retains_actual_bytes_and_owner_credit() {
     assert_eq!(port.counters().tx_kicks, 1);
     assert_eq!(port.tx_free, [1, 0]);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    port.rings.tx.publish_consumer(1);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
     assert_eq!(
         port.complete(|owners| assert!(owners.is_empty())).unwrap(),
         0
@@ -1146,7 +1241,7 @@ fn generated_published_prefix_survives_every_unpublished_suffix_failure() {
         let budget = MemoryBudget::new(1 << 20);
         let drops = Arc::new(AtomicUsize::new(0));
         let mut port = fake(config(), &budget);
-        port.rings.tx.set_wakeup();
+        port.rings.tx.as_mut().unwrap().set_wakeup();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             port.transmit_batch(|port| {
                 assert!(port.transmit_generated(TxClass::Bulk, 60, |frame| {
@@ -1209,9 +1304,9 @@ fn generated_published_prefix_survives_every_unpublished_suffix_failure() {
         assert_eq!(port.rings().tx_producer, 1);
         assert_eq!(port.counters().submitted, 1);
         assert_eq!(port.sidecar.occupied().count(), 1);
-        let prefix = port.rings.tx.read(0);
+        let prefix = port.rings.tx.as_ref().unwrap().read(0);
         assert_eq!(port.umem.frame(prefix.addr, 60).unwrap(), &[9; 60]);
-        port.rings.tx.publish_consumer(1);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
         assert_eq!(
             port.complete(|owners| assert!(owners.is_empty())).unwrap(),
             0
@@ -1282,13 +1377,13 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
             })
             .unwrap()
         );
-        let pending = port.rings.tx.read(4);
-        let direct = port.rings.tx.read(0);
-        let first = port.rings.tx.read(2);
-        let last = port.rings.tx.read(3);
+        let pending = port.rings.tx.as_ref().unwrap().read(4);
+        let direct = port.rings.tx.as_ref().unwrap().read(0);
+        let first = port.rings.tx.as_ref().unwrap().read(2);
+        let last = port.rings.tx.as_ref().unwrap().read(3);
         assert_eq!((first.options, last.options), (1, 0));
         assert_eq!(first.len + last.len, 6000);
-        port.rings.tx.publish_consumer(5);
+        port.rings.tx.as_mut().unwrap().publish_consumer(5);
         port.kick().unwrap();
         assert_eq!(
             port.complete(|owners| assert!(owners.is_empty())).unwrap(),
@@ -1303,9 +1398,10 @@ fn generated_mixed_cq_valid_prefix_keeps_partial_sg_and_invalid_suffix_retained(
             &[3; FRAME_SIZE]
         );
         for (index, descriptor) in [3, 1, 0].into_iter().enumerate() {
-            port.rings
-                .cq
-                .write(index as u32, port.rings.tx.read(descriptor).addr);
+            port.rings.cq.write(
+                index as u32,
+                port.rings.tx.as_ref().unwrap().read(descriptor).addr,
+            );
         }
         port.rings.cq.write(
             3,
@@ -1427,9 +1523,9 @@ fn generated_publication_survives_future_cancellation_and_close_without_cq() {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(future.as_mut().poll(&mut cx).is_pending());
     drop(future);
-    let descriptor = port.rings.tx.read(0);
+    let descriptor = port.rings.tx.as_ref().unwrap().read(0);
     assert_eq!(port.umem.frame(descriptor.addr, 60).unwrap(), &[6; 60]);
-    port.rings.tx.publish_consumer(1);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
     port.kick().unwrap();
     assert_eq!(
         port.complete(|owners| assert!(owners.is_empty())).unwrap(),
@@ -1492,7 +1588,9 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
                     .unwrap();
                 }
                 for index in 0..2 {
-                    port.rings.cq.write(index, port.rings.tx.read(index).addr);
+                    port.rings
+                        .cq
+                        .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
                 }
                 port.rings.cq.publish_producer(2);
                 assert_eq!(
@@ -1535,20 +1633,24 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
                 if let Some(lease) = held {
                     port.ledger.cancel_tx(lease).unwrap();
                 } else {
-                    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+                    port.rings
+                        .cq
+                        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
                     port.rings.cq.publish_producer(1);
                     assert_eq!(
                         port.complete(|owners| assert_eq!(owners.len(), 1)).unwrap(),
                         1
                     );
                     assert_eq!(
-                        port.umem.frame(port.rings.tx.read(1).addr, 60).unwrap(),
+                        port.umem
+                            .frame(port.rings.tx.as_ref().unwrap().read(1).addr, 60)
+                            .unwrap(),
                         &[2; 60]
                     );
                 }
             }
             "sidecar" => port.sidecar.release(0),
-            "ring" => port.rings.tx.publish_consumer(1),
+            "ring" => port.rings.tx.as_mut().unwrap().publish_consumer(1),
             _ => unreachable!(),
         }
         let index = port.tx_producer;
@@ -1560,7 +1662,7 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
             .unwrap()
         );
         assert!(unsent.is_none());
-        let descriptor = port.rings.tx.read(index);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(index);
         assert_eq!(descriptor.len, 60);
         assert_eq!(descriptor.options, 0);
         assert_eq!(port.umem.frame(descriptor.addr, 60).unwrap(), &[0x5a; 60]);
@@ -1572,7 +1674,11 @@ fn generated_reserve_shortages_preserve_the_original_unsent_packet() {
         if shortage == "sidecar" {
             port.sidecar.release(1);
         }
-        port.rings.tx.publish_consumer(port.tx_producer);
+        port.rings
+            .tx
+            .as_mut()
+            .unwrap()
+            .publish_consumer(port.tx_producer);
         let cq = port.cq_consumer;
         let addresses: Vec<_> = port.outstanding().map(|tx| tx.address).collect();
         for (index, address) in addresses.iter().enumerate() {
@@ -1595,7 +1701,7 @@ fn generated_closed_corrupt_and_unmapped_reserves_never_call_the_emitter() {
             "closed" => {
                 port.close();
             }
-            "ring" => port.rings.tx.publish_consumer(1),
+            "ring" => port.rings.tx.as_mut().unwrap().publish_consumer(1),
             "ledger" => {
                 port.ledger.close();
             }
@@ -1690,13 +1796,13 @@ fn generated_unpublished_none_errors_lengths_and_panics_restore_credit() {
             })
             .unwrap()
         );
-        let descriptor = port.rings.tx.read(0);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(0);
         assert_eq!(descriptor.len, 60);
         let frame = port.umem.frame(descriptor.addr, 80).unwrap();
         assert_eq!(&frame[..42], &[7; 42]);
         assert_eq!(&frame[42..60], &[0; 18]);
         assert_eq!(&frame[60..], &[0xa5; 20]);
-        port.rings.tx.publish_consumer(1);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
         port.rings.cq.write(0, descriptor.addr);
         port.rings.cq.publish_producer(1);
         assert_eq!(
@@ -1742,14 +1848,14 @@ fn generated_all_none_turns_leave_both_classes_reusable_without_publication() {
     }
     assert_eq!(port.outstanding().count(), 2);
     for index in 0..2 {
-        let descriptor = port.rings.tx.read(index);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(index);
         assert_eq!(descriptor.len, 60);
         let frame = port.umem.frame(descriptor.addr, 60).unwrap();
         assert_eq!(&frame[..14], &[3; 14]);
         assert_eq!(&frame[14..], &[0; 46]);
         port.rings.cq.write(index, descriptor.addr);
     }
-    port.rings.tx.publish_consumer(2);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
     port.rings.cq.publish_producer(2);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 2)).unwrap(),
@@ -1773,7 +1879,7 @@ fn generated_extent_uses_actual_padding_and_the_unshifted_single_frame_base() {
             })
             .unwrap()
         );
-        let descriptor = port.rings.tx.read(0);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(0);
         assert_eq!(
             descriptor.addr,
             ((config().rx_frames + config().control_frames) * FRAME_SIZE) as u64
@@ -1786,7 +1892,7 @@ fn generated_extent_uses_actual_padding_and_the_unshifted_single_frame_base() {
         assert!(frame[..actual].iter().all(|&byte| byte == 7));
         assert!(frame[actual..actual.max(60)].iter().all(|&byte| byte == 0));
         assert!(frame[actual.max(60)..].iter().all(|&byte| byte == 0xa5));
-        port.rings.tx.publish_consumer(1);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
         port.rings.cq.write(0, descriptor.addr);
         port.rings.cq.publish_producer(1);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
@@ -1828,7 +1934,7 @@ fn retains_class_credit_and_padded_packet_until_real_fake_cq() {
         .unwrap();
     assert!(!port.tx_credit(TxClass::Bulk));
     assert!(port.tx_credit(TxClass::Control));
-    let bulk = port.rings.tx.read(0);
+    let bulk = port.rings.tx.as_ref().unwrap().read(0);
     assert_eq!(bulk.options, 0);
     assert_eq!(bulk.len, 60);
     let frame = port.umem.frame(bulk.addr, bulk.len as usize).unwrap();
@@ -1837,10 +1943,10 @@ fn retains_class_credit_and_padded_packet_until_real_fake_cq() {
     assert_eq!(&frame[42..], &[0; 18]);
     port.transmit(TxClass::Control, &header, &[8; 28], Retained::new(&drops))
         .unwrap();
-    let control = port.rings.tx.read(1);
+    let control = port.rings.tx.as_ref().unwrap().read(1);
     assert_eq!(port.outstanding().count(), 2);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    port.rings.tx.publish_consumer(2);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
     assert_eq!(port.complete(|_| {}).unwrap(), 0);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     port.rings.cq.write(0, bulk.addr);
@@ -1883,11 +1989,12 @@ fn wrapped_cq_lends_each_complete_owner_in_sidecar_order() {
             port.transmit_retained(TxClass::Bulk, &[0; 14], retained)
                 .unwrap();
         }
-        port.rings.tx.publish_consumer(3);
+        port.rings.tx.as_mut().unwrap().publish_consumer(3);
         for (i, sent) in order.into_iter().enumerate() {
-            port.rings
-                .cq
-                .write(start.wrapping_add(i as u32), port.rings.tx.read(sent).addr);
+            port.rings.cq.write(
+                start.wrapping_add(i as u32),
+                port.rings.tx.as_ref().unwrap().read(sent).addr,
+            );
         }
         port.rings.cq.publish_producer(start.wrapping_add(3));
         assert_eq!(
@@ -1945,19 +2052,23 @@ fn generated_burst_publishes_only_completed_prefix_on_stop_error_or_unwind() {
             if let Ok(work) = result {
                 assert_eq!(work.is_err(), stop < n && outcome == 1);
             }
-            assert_eq!(port.rings.tx.producer(), stop as u32);
+            assert_eq!(port.rings.tx.as_ref().unwrap().producer(), stop as u32);
             assert_eq!(port.closed.get(), stop < n && outcome == 2);
             assert_eq!(port.outstanding().count(), stop);
             assert_eq!(drops.load(Ordering::Relaxed), 0);
             for i in 0..stop {
-                let desc = port.rings.tx.read(i as u32);
+                let desc = port.rings.tx.as_ref().unwrap().read(i as u32);
                 assert_eq!(desc.len, 60);
                 let wire = port.umem.frame(desc.addr, 60).unwrap();
                 assert_eq!(wire[0], i as u8);
                 assert_eq!(wire[42..], [0; 18]);
                 port.rings.cq.write(i as u32, desc.addr);
             }
-            port.rings.tx.publish_consumer(stop as u32);
+            port.rings
+                .tx
+                .as_mut()
+                .unwrap()
+                .publish_consumer(stop as u32);
             port.rings.cq.publish_producer(stop as u32);
             assert_eq!(
                 port.complete(|owners| {
@@ -2000,11 +2111,12 @@ fn repeated_cq_batches_reuse_slots_and_drop_owners_in_allocation_order() {
             )
             .unwrap();
         }
-        port.rings.tx.publish_consumer(base + 3);
+        port.rings.tx.as_mut().unwrap().publish_consumer(base + 3);
         for (n, pos) in [2, 0, 1].into_iter().enumerate() {
-            port.rings
-                .cq
-                .write(base + n as u32, port.rings.tx.read(base + pos).addr);
+            port.rings.cq.write(
+                base + n as u32,
+                port.rings.tx.as_ref().unwrap().read(base + pos).addr,
+            );
         }
         port.rings.cq.publish_producer(base + 3);
         assert_eq!(
@@ -2034,9 +2146,11 @@ fn completes_at_most_sixty_four_cq_entries_per_turn() {
     for index in 0..65 {
         port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
             .unwrap();
-        port.rings.cq.write(index, port.rings.tx.read(index).addr);
+        port.rings
+            .cq
+            .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
     }
-    port.rings.tx.publish_consumer(65);
+    port.rings.tx.as_mut().unwrap().publish_consumer(65);
     port.rings.cq.publish_producer(65);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 64))
@@ -2058,7 +2172,7 @@ fn publication_and_drop_keep_sidecar_across_fatal_kick_error() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let error = port
         .transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
         .unwrap_err();
@@ -2098,12 +2212,12 @@ fn retryable_wakeup_errors_never_complete_or_dispose_tx() {
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     let ((), kick) = port.transmit_batch(|_| ());
     kick.unwrap();
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let ((), kick) = port.transmit_batch(|_| ());
     assert_eq!(kick.unwrap_err().raw_os_error(), Some(libc::EBADF));
     assert_eq!(port.counters().submitted, 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    let address = port.rings.tx.read(0).addr;
+    let address = port.rings.tx.as_ref().unwrap().read(0).addr;
     port.rings.cq.write(0, address);
     port.rings.cq.publish_producer(1);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
@@ -2120,8 +2234,10 @@ fn outstanding_tx_kick_follows_cq_debt_and_skips_rx_wakeup() {
             .unwrap();
     }
     port.close();
-    port.rings.tx.publish_consumer(2);
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 1)).unwrap(),
@@ -2130,7 +2246,7 @@ fn outstanding_tx_kick_follows_cq_debt_and_skips_rx_wakeup() {
 
     port.rings.fill.set_wakeup();
     port.kick_outstanding_tx().unwrap();
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     assert_eq!(
         port.kick_outstanding_tx().unwrap_err().raw_os_error(),
         Some(libc::EBADF)
@@ -2142,7 +2258,9 @@ fn outstanding_tx_kick_follows_cq_debt_and_skips_rx_wakeup() {
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 
-    port.rings.cq.write(1, port.rings.tx.read(1).addr);
+    port.rings
+        .cq
+        .write(1, port.rings.tx.as_ref().unwrap().read(1).addr);
     port.rings.cq.publish_producer(2);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 1)).unwrap(),
@@ -2161,7 +2279,7 @@ fn unknown_and_duplicate_cq_entries_are_fatal_not_disposals() {
     let mut port = fake(config(), &budget);
     port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
         .unwrap();
-    let address = port.rings.tx.read(0).addr;
+    let address = port.rings.tx.as_ref().unwrap().read(0).addr;
     port.rings.cq.write(0, 0);
     port.rings.cq.publish_producer(1);
     assert!(port.complete(|_| {}).is_err());
@@ -2210,14 +2328,19 @@ fn fatal_cq_after_progress_retains_only_unreturned_outputs_and_charge() {
         })
         .unwrap();
     }
-    port.rings.tx.publish_consumer(5);
+    port.rings.tx.as_mut().unwrap().publish_consumer(5);
     for (index, descriptor) in [0, 2, 3, 1].into_iter().enumerate() {
-        port.rings
-            .cq
-            .write(index as u32, port.rings.tx.read(descriptor).addr);
+        port.rings.cq.write(
+            index as u32,
+            port.rings.tx.as_ref().unwrap().read(descriptor).addr,
+        );
     }
-    port.rings.cq.write(4, port.rings.tx.read(4).addr + 1);
-    port.rings.cq.write(5, port.rings.tx.read(4).addr);
+    port.rings
+        .cq
+        .write(4, port.rings.tx.as_ref().unwrap().read(4).addr + 1);
+    port.rings
+        .cq
+        .write(5, port.rings.tx.as_ref().unwrap().read(4).addr);
     port.rings.cq.publish_producer(6);
     let mut released = Vec::new();
     assert!(
@@ -2256,8 +2379,10 @@ fn completion_callback_unwind_disposes_only_proven_owners() {
         port.transmit_retained(class, &[0; 14], Retained::new(&drops))
             .unwrap();
     }
-    port.rings.tx.publish_consumer(2);
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         port.complete(|owners| {
@@ -2346,7 +2471,7 @@ fn rejects_oversize_tx_before_reserving_or_copying() {
     assert!(port.tx_credit(TxClass::Bulk));
     port.transmit(TxClass::Bulk, &[0; 14], &[0; 1500], ())
         .unwrap();
-    assert_eq!(port.rings.tx.read(0).len, 1514);
+    assert_eq!(port.rings.tx.as_ref().unwrap().read(0).len, 1514);
 }
 
 #[test]
@@ -2364,8 +2489,8 @@ fn port_indices_wrap_without_repeating_fill_rx_or_cq_ownership() {
     port.rings.fill.publish_consumer(initial);
     port.rings.rx.publish_producer(initial);
     port.rings.rx.publish_consumer(initial);
-    port.rings.tx.publish_producer(initial);
-    port.rings.tx.publish_consumer(initial);
+    port.rings.tx.as_ref().unwrap().publish_producer(initial);
+    port.rings.tx.as_mut().unwrap().publish_consumer(initial);
     port.rings.cq.publish_producer(initial);
     port.rings.cq.publish_consumer(initial);
     assert_eq!(port.refill().unwrap(), 2);
@@ -2387,9 +2512,9 @@ fn port_indices_wrap_without_repeating_fill_rx_or_cq_ownership() {
     assert_eq!(port.observe_fill().unwrap(), 0);
     port.transmit_retained(TxClass::Control, &[0; 14], Retained::new(&drops))
         .unwrap();
-    let tx_address = port.rings.tx.read(initial).addr;
+    let tx_address = port.rings.tx.as_ref().unwrap().read(initial).addr;
     assert_eq!(port.rings().tx_producer, 0);
-    port.rings.tx.publish_consumer(0);
+    port.rings.tx.as_mut().unwrap().publish_consumer(0);
     port.rings.cq.write(initial, tx_address);
     port.rings.cq.publish_producer(0);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
@@ -2501,11 +2626,11 @@ fn sg_receive_defers_the_whole_chain_until_fill_consumer_publication() {
     assert_eq!(port.rings().fill_producer, 6);
     assert_eq!(port.rings().tx_producer, 2);
     for index in 0..2 {
-        let address = port.rings.tx.read(index).addr;
+        let address = port.rings.tx.as_ref().unwrap().read(index).addr;
         assert!(address >= (port.config().rx_frames * FRAME_SIZE) as u64);
         port.rings.cq.write(index, address);
     }
-    port.rings.tx.publish_consumer(2);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
     port.rings.cq.publish_producer(2);
     assert_eq!(port.complete(|_| {}).unwrap(), 2);
 }
@@ -2754,8 +2879,8 @@ fn sg_receive_waits_for_terminal_descriptor_and_can_transmit_same_port() {
     );
     assert_eq!(port.rings().rx_consumer, 2);
     assert_eq!(port.rings().tx_producer, 2);
-    let first = port.rings.tx.read(0);
-    let last = port.rings.tx.read(1);
+    let first = port.rings.tx.as_ref().unwrap().read(0);
+    let last = port.rings.tx.as_ref().unwrap().read(1);
     assert_eq!(first.options, 1);
     assert_eq!(last.options, 0);
     assert_eq!(first.len + last.len, 6000);
@@ -2810,11 +2935,12 @@ fn sg_tx_cancels_writer_failure_and_retains_until_every_completion() {
     assert_eq!(port.counters().published_packets, 1);
     assert!(port.tx_credit(TxClass::Bulk));
     assert!(!port.tx_packet_credit(TxClass::Bulk, 9000));
-    port.rings.tx.publish_consumer(3);
+    port.rings.tx.as_mut().unwrap().publish_consumer(3);
     for (completion, descriptor) in [1, 0, 2].into_iter().enumerate() {
-        port.rings
-            .cq
-            .write(completion as u32, port.rings.tx.read(descriptor).addr);
+        port.rings.cq.write(
+            completion as u32,
+            port.rings.tx.as_ref().unwrap().read(descriptor).addr,
+        );
         port.rings.cq.publish_producer(completion as u32 + 1);
         assert_eq!(
             port.complete(|owners| {
@@ -2849,8 +2975,9 @@ fn sg_owner_survives_first_frame_reuse_after_out_of_order_cq() {
     port.scatter_gather = true;
     port.transmit_segments(TxClass::Bulk, &[&[1; 9000]], 1u8)
         .unwrap();
-    let [first, middle, last] = std::array::from_fn(|index| port.rings.tx.read(index as u32).addr);
-    port.rings.tx.publish_consumer(3);
+    let [first, middle, last] =
+        std::array::from_fn(|index| port.rings.tx.as_ref().unwrap().read(index as u32).addr);
+    port.rings.tx.as_mut().unwrap().publish_consumer(3);
     port.rings.cq.write(0, first);
     port.rings.cq.publish_producer(1);
     assert_eq!(
@@ -2865,8 +2992,8 @@ fn sg_owner_survives_first_frame_reuse_after_out_of_order_cq() {
         })
         .unwrap()
     );
-    assert_eq!(port.rings.tx.read(3).addr, first);
-    port.rings.tx.publish_consumer(4);
+    assert_eq!(port.rings.tx.as_ref().unwrap().read(3).addr, first);
+    port.rings.tx.as_mut().unwrap().publish_consumer(4);
     port.rings.cq.write(1, last);
     port.rings.cq.write(2, first);
     port.rings.cq.publish_producer(3);
@@ -2892,9 +3019,11 @@ fn sg_owner_survives_first_frame_reuse_after_out_of_order_cq() {
         port.transmit_segments(class, &[&[3; 60]], 3).unwrap();
     }
     for index in 4..8 {
-        port.rings.cq.write(index, port.rings.tx.read(index).addr);
+        port.rings
+            .cq
+            .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
     }
-    port.rings.tx.publish_consumer(8);
+    port.rings.tx.as_mut().unwrap().publish_consumer(8);
     port.rings.cq.publish_producer(8);
     assert_eq!(
         port.complete(|owners| assert_eq!(owners.len(), 4)).unwrap(),
@@ -2936,16 +3065,18 @@ fn packet_capacity_uses_actual_mtu_class_frames_and_tx_ring_space() {
         io::ErrorKind::WouldBlock
     );
     for index in 0..7 {
-        port.rings.cq.write(index, port.rings.tx.read(index).addr);
+        port.rings
+            .cq
+            .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
     }
     port.rings.cq.publish_producer(7);
     assert_eq!(port.complete(|_| {}).unwrap(), 7);
     assert_eq!(port.tx_packet_capacity(TxClass::Bulk).unwrap(), 0);
-    port.rings.tx.publish_consumer(7);
+    port.rings.tx.as_mut().unwrap().publish_consumer(7);
     assert_eq!(port.tx_packet_capacity(TxClass::Bulk).unwrap(), 2);
     port.close();
     assert_eq!(port.tx_packet_capacity(TxClass::Bulk).unwrap(), 0);
-    port.rings.tx.publish_consumer(8);
+    port.rings.tx.as_mut().unwrap().publish_consumer(8);
     assert!(port.tx_packet_capacity(TxClass::Bulk).is_err());
     assert_eq!(port.counters().invalid, 1);
 }
@@ -2964,14 +3095,16 @@ fn returned_cq_still_retries_until_tx_ring_credit_is_visible() {
         port.transmit_segments(class, &[&[1; 60]], ()).unwrap();
     }
     for index in 0..2 {
-        port.rings.cq.write(index, port.rings.tx.read(index).addr);
+        port.rings
+            .cq
+            .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
     }
     port.rings.cq.publish_producer(2);
     assert_eq!(port.complete(|_| {}).unwrap(), 2);
     assert!(port.outstanding().next().is_none());
     assert!(!port.tx_credit(TxClass::Bulk));
     assert!(port.needs_service_retry());
-    port.rings.tx.publish_consumer(2);
+    port.rings.tx.as_mut().unwrap().publish_consumer(2);
     assert!(port.tx_credit(TxClass::Bulk));
     assert!(!port.needs_service_retry());
 }
@@ -3017,31 +3150,36 @@ fn batch_sg_chain_wraps_and_completion_observes_only_whole_packets() {
     port.mtu = 9000;
     let initial = u32::MAX - 1;
     port.tx_producer = initial;
-    port.rings.tx.publish_producer(initial);
-    port.rings.tx.publish_consumer(initial);
+    port.rings.tx.as_ref().unwrap().publish_producer(initial);
+    port.rings.tx.as_mut().unwrap().publish_consumer(initial);
     let ((), kick) = port.transmit_batch(|port| {
         port.transmit_segments(TxClass::Bulk, &[&[1; 9000]], 11)
             .unwrap();
         assert_eq!(port.tx_descriptor_counts(), (3, 0));
-        assert_eq!(port.rings.tx.producer(), initial);
+        assert_eq!(port.rings.tx.as_ref().unwrap().producer(), initial);
         assert!(
             port.transmit_with(TxClass::Control, TxFrame::full(60), 12, |_, _| Err(
                 io::Error::other("materialization refused")
             ))
             .is_err()
         );
-        assert_eq!(port.rings.tx.producer(), initial);
+        assert_eq!(port.rings.tx.as_ref().unwrap().producer(), initial);
         assert_eq!(
             port.complete(|owners| assert!(owners.is_empty())).unwrap(),
             0
         );
-        assert_eq!(port.rings.tx.producer(), 1);
+        assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 1);
         for part in 0..3 {
-            let desc = port.rings.tx.read(initial.wrapping_add(part));
+            let desc = port
+                .rings
+                .tx
+                .as_ref()
+                .unwrap()
+                .read(initial.wrapping_add(part));
             assert_eq!(desc.options, u32::from(part != 2));
             port.rings.cq.write(part, desc.addr);
         }
-        port.rings.tx.publish_consumer(1);
+        port.rings.tx.as_mut().unwrap().publish_consumer(1);
         port.rings.cq.publish_producer(3);
         assert_eq!(
             port.complete(|owners| assert_eq!(**owners[0].as_ref().unwrap(), 11))
@@ -3067,20 +3205,20 @@ fn batch_refreshes_consumer_when_a_whole_chain_will_not_fit() {
     port.mtu = 9000;
     // Six published descriptors precede this turn. The kernel consumes them during it.
     port.tx_producer = 6;
-    port.rings.tx.publish_producer(6);
+    port.rings.tx.as_ref().unwrap().publish_producer(6);
     let (work, kick) = port.transmit_batch(|port| {
         assert!(!port.tx_packet_credit(TxClass::Bulk, 9000));
-        port.rings.tx.publish_consumer(6);
+        port.rings.tx.as_mut().unwrap().publish_consumer(6);
         assert!(port.tx_packet_credit(TxClass::Bulk, 60));
         assert_eq!(port.tx_cached_consumer.get(), 0);
         port.transmit_segments(TxClass::Bulk, &[&[1; 9000]], ())?;
         assert_eq!(port.tx_cached_consumer.get(), 6);
-        assert_eq!(port.rings.tx.producer(), 6);
+        assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 6);
         Ok::<_, io::Error>(())
     });
     work.unwrap();
     kick.unwrap();
-    assert_eq!(port.rings.tx.producer(), 9);
+    assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 9);
 }
 
 #[test]
@@ -3095,11 +3233,11 @@ fn batch_tx_entries_publish_the_whole_prefix_before_terminal_wakeup() {
         },
         &budget,
     );
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let (work, kick) = port.transmit_batch(|port| {
         for entry in 0..5 {
             transmit_entry(port, entry, &drops)?;
-            assert_eq!(port.rings.tx.producer(), 0);
+            assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 0);
         }
         assert_eq!(port.counters().published_packets, 5);
         assert!(!port.drain_state().closed);
@@ -3112,7 +3250,7 @@ fn batch_tx_entries_publish_the_whole_prefix_before_terminal_wakeup() {
     assert!(!port.tx_batch_active);
     assert_eq!(port.outstanding().count(), 5);
     for index in 0..5 {
-        let descriptor = port.rings.tx.read(index);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(index);
         assert_eq!(descriptor.len, 60);
         assert_eq!(descriptor.options, 0);
         let frame = port.umem.frame(descriptor.addr, 60).unwrap();
@@ -3120,7 +3258,7 @@ fn batch_tx_entries_publish_the_whole_prefix_before_terminal_wakeup() {
         assert_eq!(&frame[14..42], &[7; 28]);
         assert_eq!(&frame[42..], &[0; 18]);
     }
-    port.rings.tx.publish_consumer(5);
+    port.rings.tx.as_mut().unwrap().publish_consumer(5);
     assert_eq!(port.complete(|_| {}).unwrap(), 0);
     assert_eq!(port.counters().published_packets, 5);
     assert!(!port.counters().publication_count_unavailable);
@@ -3137,7 +3275,7 @@ fn batch_writer_errors_and_credit_pressure_keep_the_final_kick_separate() {
         let budget = MemoryBudget::new(1 << 20);
         let drops = Arc::new(AtomicUsize::new(0));
         let mut port = fake(config(), &budget);
-        port.rings.tx.set_wakeup();
+        port.rings.tx.as_mut().unwrap().set_wakeup();
         let (work, kick) = port.transmit_batch(|port| {
             transmit_entry(port, 1, &drops)?;
             if suffix == 2 {
@@ -3175,7 +3313,9 @@ fn batch_writer_errors_and_credit_pressure_keep_the_final_kick_separate() {
         assert_eq!(port.counters().published_packets, 1);
         assert_eq!(port.outstanding().count(), 1);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-        port.rings.cq.write(0, port.rings.tx.read(0).addr);
+        port.rings
+            .cq
+            .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
         port.rings.cq.publish_producer(1);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
         assert_eq!(port.counters().published_packets, 1);
@@ -3193,7 +3333,7 @@ fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
             port.transmit_segments(TxClass::Bulk, &[&[0; 60]], ())
                 .unwrap();
             port.rings.fill.set_wakeup();
-            port.rings.tx.set_wakeup();
+            port.rings.tx.as_mut().unwrap().set_wakeup();
             let rx = if coalesce {
                 TxBatchWake::DeferUnchanged
             } else {
@@ -3220,8 +3360,10 @@ fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
             let before = port.counters();
             port.settle_deferred_tx().unwrap();
             assert_eq!(port.counters(), before);
-            port.rings.tx.publish_consumer(1);
-            port.rings.cq.write(0, port.rings.tx.read(0).addr);
+            port.rings.tx.as_mut().unwrap().publish_consumer(1);
+            port.rings
+                .cq
+                .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
             port.rings.cq.publish_producer(1);
             assert_eq!(port.complete(|_| {}).unwrap(), 1);
         }
@@ -3235,11 +3377,13 @@ fn empty_tx_batch_only_wakes_fill_after_the_last_completion() {
     let mut port = fake(config(), &budget);
     port.transmit_retained(TxClass::Bulk, &[0; 14], Retained::new(&drops))
         .unwrap();
-    port.rings.tx.publish_consumer(1);
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     port.transmit_batch(|_| ()).1.unwrap();
     port.rings.fill.set_wakeup();
     assert_eq!(
@@ -3259,7 +3403,7 @@ fn batch_early_and_pending_returns_reinspect_wakeup_without_new_publication() {
     assert!(pending.is_pending());
     kick.unwrap();
     assert!(!port.tx_batch_active);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let (work, kick) = port.transmit_batch(|port| {
         transmit_entry(port, 0, &drops)?;
         if !port.tx_credit(TxClass::Bulk) {
@@ -3304,7 +3448,7 @@ fn borrowed_tx_sink_prefix_is_finalized_after_a_later_rx_error() {
         },
     );
     port.rings.rx.publish_producer(2);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let (work, kick) = port.transmit_batch(|port| {
         port.receive_segments_with(2, 0, |parts, _, tx| {
             tx.transmit_segments(TxClass::Bulk, parts, Retained::new(&drops))
@@ -3336,7 +3480,7 @@ fn borrowed_tx_sink_prefix_is_finalized_after_a_later_rx_error() {
     assert_eq!(port.outstanding().count(), 2);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
     for index in 0..2 {
-        let descriptor = port.rings.tx.read(index);
+        let descriptor = port.rings.tx.as_ref().unwrap().read(index);
         assert_eq!(port.umem.frame(descriptor.addr, 60).unwrap(), &[7; 60]);
         assert!(descriptor.addr >= (config().rx_frames * FRAME_SIZE) as u64);
     }
@@ -3392,8 +3536,10 @@ fn borrowed_rx_rejects_a_second_packet_in_the_released_prefix_frame() {
     assert_eq!(state.fill_posted, 31);
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    port.rings.tx.publish_consumer(1);
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings.tx.as_mut().unwrap().publish_consumer(1);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -3556,7 +3702,7 @@ fn retained_rx_stops_on_a_fatal_same_port_tx_kick() {
         port.refill().unwrap();
         queue_rx(&mut port, &[60], 0);
         queue_rx(&mut port, &[61], 0);
-        port.rings.tx.set_wakeup();
+        port.rings.tx.as_mut().unwrap().set_wakeup();
         let mut admitted = None;
         let received = port
             .receive_segments_owned(2, 0, |handle, parts, _, tx| {
@@ -3601,7 +3747,7 @@ fn borrowed_rx_callback_panic_keeps_whole_chain_and_tx_prefix() {
     queue_rx(&mut port, &[60, 61], METADATA_SIZE);
     queue_rx(&mut port, &[62], METADATA_SIZE);
     port.rings.fill.set_wakeup();
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (work, kick) = port.transmit_batch(|port| {
             port.receive_segments_with(4, METADATA_SIZE, |parts, metadata, tx| {
@@ -3636,7 +3782,7 @@ fn borrowed_rx_callback_panic_keeps_whole_chain_and_tx_prefix() {
     assert_eq!(port.counters().wakeup_errors, 0);
     assert_eq!(port.counters().published_packets, 1);
     assert_eq!(state.bulk_outstanding, 1);
-    let descriptor = port.rings.tx.read(0);
+    let descriptor = port.rings.tx.as_ref().unwrap().read(0);
     let bytes = port
         .umem
         .frame(descriptor.addr, descriptor.len as usize)
@@ -3684,7 +3830,7 @@ fn batch_panic_closes_admission_and_retains_published_and_reserved_ownership() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = port.transmit_batch(|port| {
             transmit_entry(port, 1, &drops).unwrap();
@@ -3698,7 +3844,7 @@ fn batch_panic_closes_admission_and_retains_published_and_reserved_ownership() {
         });
     }));
     assert!(panic.is_err());
-    assert_eq!(port.rings.tx.producer(), 1);
+    assert_eq!(port.rings.tx.as_ref().unwrap().producer(), 1);
     let state = port.drain_state();
     assert!(state.closed);
     assert_eq!(state.control_reserved, 1);
@@ -3719,7 +3865,7 @@ fn batch_is_finalized_before_the_owning_future_can_suspend_and_be_cancelled() {
     let budget = MemoryBudget::new(1 << 20);
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let mut future = Box::pin(async {
         let (work, kick) = port.transmit_batch(|port| transmit_entry(port, 3, &drops));
         work.unwrap();
@@ -3734,7 +3880,9 @@ fn batch_is_finalized_before_the_owning_future_can_suspend_and_be_cancelled() {
     assert_eq!(port.outstanding().count(), 1);
     assert_eq!(port.counters().completed, 0);
     assert_eq!(drops.load(Ordering::Relaxed), 0);
-    port.rings.cq.write(0, port.rings.tx.read(0).addr);
+    port.rings
+        .cq
+        .write(0, port.rings.tx.as_ref().unwrap().read(0).addr);
     port.rings.cq.publish_producer(1);
     assert_eq!(port.complete(|_| {}).unwrap(), 1);
     assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -3752,8 +3900,8 @@ fn distinct_device_scopes_finalize_both_orderings_after_inner_credit_failure() {
         } else {
             (&mut first[0], &mut second[0])
         };
-        current.rings.tx.set_wakeup();
-        egress.rings.tx.set_wakeup();
+        current.rings.tx.as_mut().unwrap().set_wakeup();
+        egress.rings.tx.as_mut().unwrap().set_wakeup();
         let ((work, egress_kick), current_kick) = current.transmit_batch(|current| {
             transmit_entry(current, 1, &drops).unwrap();
             egress.transmit_batch(|egress| {
@@ -3782,7 +3930,7 @@ fn batch_rx_wakeup_failure_does_not_skip_the_published_tx_obligation() {
     let drops = Arc::new(AtomicUsize::new(0));
     let mut port = fake(config(), &budget);
     port.rings.fill.set_wakeup();
-    port.rings.tx.set_wakeup();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
     let (work, kick) = port.transmit_batch(|port| transmit_entry(port, 1, &drops));
     work.unwrap();
     assert_eq!(kick.unwrap_err().raw_os_error(), Some(libc::EBADF));
@@ -3817,7 +3965,9 @@ fn batch_close_and_socket_close_do_not_retire_a_partial_sg_completion() {
     kick.unwrap();
     assert_eq!(port.counters().completed, 0);
     for index in 0..3 {
-        port.rings.cq.write(index, port.rings.tx.read(index).addr);
+        port.rings
+            .cq
+            .write(index, port.rings.tx.as_ref().unwrap().read(index).addr);
         port.rings.cq.publish_producer(index + 1);
         assert_eq!(port.complete(|_| {}).unwrap(), 1);
         assert_eq!(drops.load(Ordering::Relaxed), usize::from(index == 2));

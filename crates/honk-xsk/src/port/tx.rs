@@ -66,10 +66,14 @@ pub(super) struct Sidecar<L> {
 impl<L> Sidecar<L> {
     pub(super) fn new(config: PortConfig, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
         let count = config.control_frames + config.bulk_frames;
-        let bytes = Layout::array::<TxOwnerSlot<L>>(count)
-            .map_err(|_| invalid_config("TX sidecar extent overflow"))?
-            .size();
-        let reservation = reserve(budget, bytes)?;
+        if count == 0 {
+            return Ok(Self {
+                slots: Box::new([]),
+                free: NO_TX_OWNER,
+                reservation: None,
+            });
+        }
+        let reservation = reserve(budget, Self::bytes(config)?)?;
         let slots = (1..count as u32)
             .chain([NO_TX_OWNER])
             .map(TxOwnerSlot::Free)
@@ -79,6 +83,12 @@ impl<L> Sidecar<L> {
             free: 0,
             reservation: Some(reservation),
         })
+    }
+
+    pub(super) fn bytes(config: PortConfig) -> io::Result<usize> {
+        Layout::array::<TxOwnerSlot<L>>(config.control_frames + config.bulk_frames)
+            .map(|layout| layout.size())
+            .map_err(|_| invalid_config("TX sidecar extent overflow"))
     }
 
     pub(super) fn occupy(&mut self, retained: L, remaining: u8) -> u32 {
@@ -234,7 +244,9 @@ impl<L> Port<L> {
     ) -> (R, io::Result<()>, bool) {
         assert!(!self.tx_batch_active, "nested Port transmit scope");
         let before = self.counters.submitted;
-        self.tx_cached_consumer.set(self.rings.tx.consumer());
+        if let Some(tx) = &self.rings.tx {
+            self.tx_cached_consumer.set(tx.consumer());
+        }
         self.tx_batch_active = true;
         let guard = TxBatchGuard { port: self };
         let result = work(guard.port);
@@ -272,6 +284,7 @@ impl<L> Port<L> {
         segments: &[&[u8]],
         retained: L,
     ) -> io::Result<()> {
+        self.require_tx()?;
         let length = segments
             .iter()
             .try_fold(0usize, |sum, part| sum.checked_add(part.len()))
@@ -306,6 +319,7 @@ impl<L> Port<L> {
         retained: L,
         writer: impl FnOnce(&L, &mut [&mut [u8]]) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.require_tx()?;
         let length = frame.len;
         let (wire_length, count) = self.tx_packet_layout(length)?;
         let checksum = frame.checksum(self.tx_registration, count)?;
@@ -365,7 +379,7 @@ impl<L> Port<L> {
             let address = self
                 .submit_tx_lease(lease.take().expect("reserved chain"), bytes, owner)
                 .map_err(|error| self.invalid(error))?;
-            self.rings.tx.write(
+            self.rings.tx.as_mut().expect("reserved TX chain").write(
                 self.tx_producer.wrapping_add(index as u32),
                 Descriptor {
                     addr: address + prefix as u64,
@@ -389,6 +403,7 @@ impl<L> Port<L> {
         max_length: usize,
         generate: impl FnOnce(&mut [u8]) -> io::Result<Option<(TxFrame, L)>>,
     ) -> io::Result<bool> {
+        self.require_tx()?;
         let (padded_max, count) = self.tx_packet_layout(max_length)?;
         if count != 1 {
             return Err(invalid_config("generated TX must fit one UMEM frame"));
@@ -434,6 +449,9 @@ impl<L> Port<L> {
 
     /// Check the entire packet before taking its output owner; one task owns every mutation.
     pub fn tx_packet_credit(&self, class: TxClass, length: usize) -> bool {
+        if !self.config.tx_enabled() {
+            return false;
+        }
         let Ok((_, count)) = self.tx_packet_layout(length) else {
             return false;
         };
@@ -444,6 +462,9 @@ impl<L> Port<L> {
     /// Conservative packet count for this port's largest admitted Ethernet frame.
     /// A zero count can still leave credit for one shorter packet.
     pub fn tx_packet_capacity(&mut self, class: TxClass) -> io::Result<usize> {
+        if !self.config.tx_enabled() {
+            return Ok(0);
+        }
         let (_, count) = self.tx_packet_layout(self.mtu as usize + 22)?;
         let used = self.tx_used(count).map_err(|error| self.invalid(error))?;
         Ok(if self.closed.get() {
@@ -462,7 +483,7 @@ impl<L> Port<L> {
                 return Ok(used);
             }
         }
-        let consumer = self.rings.tx.consumer();
+        let consumer = self.rings.tx.as_ref().expect("TX credit").consumer();
         if self.tx_batch_active {
             self.tx_cached_consumer.set(consumer);
         }
@@ -478,6 +499,7 @@ impl<L> Port<L> {
         limit: usize,
         generate: impl FnOnce(&mut [&mut [u8]], &mut GeneratedTx<'_, L>) -> io::Result<R>,
     ) -> io::Result<R> {
+        self.require_tx()?;
         assert!(self.tx_batch_active, "publication before batch kick");
         let work = self.transmit_generated_burst(class, max_length, limit, generate);
         self.publish_tx_prefix();
@@ -486,7 +508,11 @@ impl<L> Port<L> {
 
     pub(super) fn publish_tx_prefix(&self) {
         if self.tx_unpublished.get() {
-            self.rings.tx.publish_producer(self.tx_producer);
+            self.rings
+                .tx
+                .as_ref()
+                .expect("unpublished TX")
+                .publish_producer(self.tx_producer);
             self.tx_unpublished.set(false);
         }
     }
@@ -500,8 +526,20 @@ impl<L> Port<L> {
             self.tx_unpublished.set(true);
             Ok(())
         } else {
-            self.rings.tx.publish_producer(self.tx_producer);
+            self.rings
+                .tx
+                .as_ref()
+                .expect("committed TX")
+                .publish_producer(self.tx_producer);
             self.kick_tx()
+        }
+    }
+
+    fn require_tx(&self) -> io::Result<()> {
+        if self.config.tx_enabled() {
+            Ok(())
+        } else {
+            Err(rx_only_tx())
         }
     }
 
@@ -524,6 +562,7 @@ impl<L> Port<L> {
     }
 
     pub(super) fn reserve_single_tx(&mut self, class: TxClass) -> io::Result<PreparedTx> {
+        self.require_tx()?;
         let used = self.tx_used(1).map_err(|error| self.invalid(error))?;
         let blocked = || io::Error::new(io::ErrorKind::WouldBlock, "single TX frame unavailable");
         if !self.tx_chain_credit(class, 1, used) || self.sidecar.free == NO_TX_OWNER {
@@ -580,7 +619,7 @@ impl<L> Port<L> {
         let address = self
             .submit_tx_lease(prepared.lease, prepared.length as usize, owner)
             .map_err(|error| self.invalid(error))?;
-        self.rings.tx.write(
+        self.rings.tx.as_mut().expect("reserved TX frame").write(
             self.tx_producer,
             Descriptor {
                 addr: address + self.tx_registration.metadata_len() as u64,
@@ -598,6 +637,7 @@ impl<L> Port<L> {
         l3: &[u8],
         retained: L,
     ) -> io::Result<()> {
+        self.require_tx()?;
         let prepared = self.prepare_tx(class, header, l3)?;
         self.publish_tx(prepared, retained)
     }
@@ -612,6 +652,7 @@ impl<L> Port<L> {
     where
         L: AsRef<[u8]>,
     {
+        self.require_tx()?;
         let prepared = self.prepare_tx(class, header, retained.as_ref())?;
         self.publish_tx(prepared, retained)
     }
@@ -619,10 +660,13 @@ impl<L> Port<L> {
     /// Lend only owners whose final descriptor returned; sidecars are dropped afterward.
     /// A later invalid CQ still commits and releases the validated prefix.
     pub fn complete(&mut self, release: impl FnOnce(&mut [Option<&mut L>])) -> io::Result<usize> {
+        if !self.config.tx_enabled() {
+            return Ok(0);
+        }
         self.publish_tx_prefix();
         ring::distance(
             self.tx_producer,
-            self.rings.tx.consumer(),
+            self.rings.tx.as_ref().expect("TX completion").consumer(),
             self.config.ring_size,
         )
         .map_err(|error| self.invalid(error))?;

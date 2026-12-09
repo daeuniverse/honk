@@ -40,14 +40,19 @@ impl<L> GeneratedTx<'_, L> {
             remaining: 1,
             retained,
         };
-        self.port.rings.tx.write(
-            self.port.tx_producer,
-            Descriptor {
-                addr: addr + prefix as u64,
-                len: wire as u32,
-                options: u32::from(checksum.is_some()) << 1,
-            },
-        );
+        self.port
+            .rings
+            .tx
+            .as_mut()
+            .expect("reserved TX burst")
+            .write(
+                self.port.tx_producer,
+                Descriptor {
+                    addr: addr + prefix as u64,
+                    len: wire as u32,
+                    options: u32::from(checksum.is_some()) << 1,
+                },
+            );
         if length < 60 {
             r.pad_from = length as u8;
         }
@@ -103,6 +108,7 @@ impl<L> Port<L> {
         max_packets: usize,
         generate: impl FnOnce(&mut [&mut [u8]], &mut GeneratedTx<'_, L>) -> io::Result<R>,
     ) -> io::Result<R> {
+        self.require_tx()?;
         if self.tx_batch_active {
             return self.generate_reserved(class, max_length, max_packets, generate);
         }

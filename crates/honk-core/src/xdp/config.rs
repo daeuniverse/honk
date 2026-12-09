@@ -35,6 +35,10 @@ pub(super) fn device_sizing(mtu: u32) -> (PortConfig, usize) {
     queue_sizing(mtu, 0, 0)
 }
 
+fn single_frame(mtu: u32) -> bool {
+    mtu.checked_add(22).is_some_and(|n| n <= FRAME_SIZE as u32)
+}
+
 #[cold]
 pub(super) fn queue_sizing(
     mtu: u32,
@@ -43,13 +47,9 @@ pub(super) fn queue_sizing(
 ) -> (PortConfig, usize) {
     const RX_TIER: usize = 512;
     // Two VLAN tags bound TX extent; RX keeps its independent SG admission.
-    let single_frame = usize::try_from(mtu)
-        .ok()
-        .and_then(|mtu| mtu.checked_add(22))
-        .is_some_and(|length| length <= FRAME_SIZE);
     // Leave the stack half untouched and screen for UMEM plus per-queue bookkeeping.
     // The real reservations in Port::open_device remain authoritative.
-    let (rx_frames, bulk_frames, ring_size, scope_bulk_frames) = if !single_frame {
+    let (rx_frames, bulk_frames, ring_size, scope_bulk_frames) = if !single_frame(mtu) {
         (256, 224, 256, 128)
     } else if (1..=8).contains(&eligible_queues)
         && remaining.saturating_sub(CAPTURE_MEMORY / 2)
@@ -70,26 +70,112 @@ pub(super) fn queue_sizing(
     )
 }
 
-#[cold]
-fn physical_port_config(
-    info: &DeviceInfo,
-    requested: Option<BindMode>,
-    metadata_len: usize,
-    single_gateway: bool,
-    remaining: usize,
-) -> PortConfig {
-    if single_gateway && requested != Some(BindMode::Copy) {
-        let candidate = queue_sizing(info.mtu, info.queues.len(), remaining).0;
-        if requested == Some(BindMode::ZeroCopy)
-            || matches!(
-                select_xsk_mode(info, None, candidate, metadata_len),
-                Ok(BindMode::ZeroCopy)
-            )
-        {
-            return candidate;
+pub(super) struct MemberPorts {
+    mode: BindMode,
+    base: PortConfig,
+    tx_queue_ids: [Option<u32>; MAX_XDP_WORKERS as usize],
+}
+
+impl MemberPorts {
+    pub(super) fn queue(&self, id: u32) -> PortConfig {
+        if self.tx_queue_ids.contains(&Some(id)) {
+            self.base
+        } else {
+            PortConfig::rx_only(self.base.rx_frames, self.base.ring_size)
         }
     }
-    device_sizing(info.mtu).0
+}
+
+fn member_mode(
+    info: &DeviceInfo,
+    base: PortConfig,
+    requested: Option<BindMode>,
+    metadata_len: usize,
+    rx_only: bool,
+) -> io::Result<BindMode> {
+    let mode = select_xsk_mode(info, requested, base, metadata_len)?;
+    if rx_only {
+        info.validate_port_config(
+            mode,
+            PortConfig::rx_only(base.rx_frames, base.ring_size),
+            metadata_len,
+        )?;
+    }
+    Ok(mode)
+}
+
+pub(super) fn fleet_ports<'a>(
+    infos: impl Iterator<Item = &'a DeviceInfo> + Clone,
+    workers: u8,
+    requested: Option<BindMode>,
+    single_gateway: bool,
+    remaining: usize,
+    geometry: &honk_xsk::PortBudget,
+) -> io::Result<Vec<MemberPorts>> {
+    let mut jumbo = false;
+    let mut plans = infos
+        .clone()
+        .map(|info| {
+            let mut tx_queue_ids = [None; MAX_XDP_WORKERS as usize];
+            for &id in &info.queues {
+                tx_queue_ids[worker::queue_owner(id, usize::from(workers))].get_or_insert(id);
+            }
+            let rx_only = info.queues.len() > tx_queue_ids.iter().flatten().count();
+            let narrow = device_sizing(info.mtu).0;
+            let mode = member_mode(info, narrow, requested, METADATA_LEN, rx_only)?;
+            let base = if !single_frame(info.mtu) {
+                jumbo = true;
+                PortConfig {
+                    rx_frames: 512,
+                    ring_size: 512,
+                    ..narrow
+                }
+            } else if single_gateway && mode == BindMode::ZeroCopy {
+                queue_sizing(info.mtu, info.queues.len(), remaining).0
+            } else {
+                narrow
+            };
+            member_mode(info, base, Some(mode), METADATA_LEN, rx_only)?;
+            Ok(MemberPorts {
+                mode,
+                base,
+                tx_queue_ids,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let available = if jumbo {
+        remaining.saturating_sub(CAPTURE_MEMORY / 2)
+    } else {
+        remaining
+    };
+    let affordable = |plans: &[MemberPorts]| {
+        geometry.fits::<Retained>(
+            infos
+                .clone()
+                .zip(plans)
+                .flat_map(|(info, plan)| info.queues.iter().map(move |&id| plan.queue(id))),
+            available,
+        )
+    };
+    if affordable(&plans)? {
+        return Ok(plans);
+    }
+    if jumbo {
+        for (info, plan) in infos
+            .clone()
+            .zip(&mut plans)
+            .filter(|(info, _)| !single_frame(info.mtu))
+        {
+            plan.base = device_sizing(info.mtu).0;
+        }
+        if affordable(&plans)? {
+            return Ok(plans);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        "AF_XDP fleet exceeds capture or retained UMEM budget",
+    ))
 }
 
 pub(super) const XDP_CHECKSUM_CAPS: honk_netstack::TxCaps = honk_netstack::TxCaps {
@@ -101,12 +187,15 @@ pub(super) const XDP_CHECKSUM_CAPS: honk_netstack::TxCaps = honk_netstack::TxCap
 };
 
 fn port_checksum_reason(
+    config: PortConfig,
     advertised: bool,
     zero_copy: bool,
     fits: bool,
     reg: TxRegistration,
 ) -> &'static str {
-    if !advertised {
+    if !config.tx_enabled() {
+        "rx_only"
+    } else if !advertised {
         "netdev_feature_absent"
     } else if !fits {
         "mtu_headroom"
@@ -119,7 +208,8 @@ fn port_checksum_reason(
     }
 }
 
-fn realm_checksum_caps<'a>(mut reasons: impl Iterator<Item = &'a str>) -> honk_netstack::TxCaps {
+fn realm_checksum_caps<'a>(reasons: impl Iterator<Item = &'a str>) -> honk_netstack::TxCaps {
+    let mut reasons = reasons.filter(|&reason| reason != "rx_only");
     if reasons.next() == Some("enabled") && reasons.all(|r| r == "enabled") {
         XDP_CHECKSUM_CAPS
     } else {
@@ -130,11 +220,12 @@ fn realm_checksum_caps<'a>(mut reasons: impl Iterator<Item = &'a str>) -> honk_n
 pub(super) fn member_admission_issues(
     info: &DeviceInfo,
     port_config: PortConfig,
+    rx_only: bool,
     requested_mode: Option<BindMode>,
     metadata_len: usize,
     absent: io::Result<bool>,
 ) -> [Option<(&'static str, String)>; 2] {
-    let mode = select_xsk_mode(info, requested_mode, port_config, metadata_len)
+    let mode = member_mode(info, port_config, requested_mode, metadata_len, rx_only)
         .err()
         .map(|error| ("xsk_mode", error.to_string()));
     let attachment = match absent {
@@ -318,15 +409,6 @@ pub(super) async fn prepare(
         .unwrap_or_default();
     let single_gateway =
         gateway_enabled && infos.len() == 1 && plan.as_ref().is_some_and(|p| p.realms().len() == 1);
-    let physical_config = |info: &DeviceInfo| {
-        physical_port_config(
-            info,
-            requested_mode,
-            metadata_len,
-            single_gateway,
-            budget.limit().saturating_sub(budget.used()),
-        )
-    };
     let topology = if let Some(plan) = &plan {
         if gateway_enabled
             && !plan.members().is_empty()
@@ -344,7 +426,8 @@ pub(super) async fn prepare(
         for info in &infos {
             for (reason, details) in member_admission_issues(
                 info,
-                physical_config(info),
+                device_sizing(info.mtu).0,
+                info.queues.len() > usize::from(datapath.effective_workers()),
                 requested_mode,
                 metadata_len,
                 honk_xsk::xdp_absent(info.ifindex),
@@ -648,8 +731,6 @@ pub(super) async fn prepare(
     let source_support = crate::ebpf::PnameSupport::Unavailable;
     let mut devices = StartupDevices(Vec::with_capacity(infos.len()));
     for (device_index, info) in infos.into_iter().enumerate() {
-        let port_config = physical_config(&info);
-        let binding_mode = select_xsk_mode(&info, requested_mode, port_config, metadata_len)?;
         let vlan_offload = prepare_vlan_offload(&info, &budget)?;
         // A device without a complete feature identity (virtio reports no firmware version)
         // only stays ineligible for busy polling; each polling context rebuild queries it again.
@@ -700,38 +781,6 @@ pub(super) async fn prepare(
         )?);
         let program_memory = gateway::reserve_objects(&budget, objects[2..].iter().copied())?;
         let attachment = OwnedXdpLink::create(info.ifindex, programs.discover_fd())?;
-        let ports = info.open_ports::<Retained>(
-            binding_mode,
-            port_config,
-            metadata_len,
-            plan.admits_tx_metadata(&info),
-            &budget,
-        )?;
-        ensure!(
-            ports
-                .iter()
-                .all(|port| honk_xsk::rtnl::netns_cookie(port.as_fd())
-                    .is_ok_and(|observed| observed == namespace)),
-            "queue capture namespace changed"
-        );
-        let mut queues = Vec::with_capacity(ports.len());
-        for (id, mut port) in info.queues.iter().copied().zip(ports) {
-            port.refill()?;
-            programs.insert_xsk(id, port.as_fd())?;
-            let observed = port.counters();
-            let observed_rings = port.rings();
-            let io = if worker::queue_owner(id, usize::from(datapath.effective_workers())) == 0 {
-                mode.wrap(port)?
-            } else {
-                QueueIo::Epoll(port)
-            };
-            queues.push(Queue {
-                id,
-                observed,
-                observed_rings,
-                io,
-            });
-        }
         devices.push(Device {
             info: Arc::new(info),
             capture,
@@ -739,11 +788,10 @@ pub(super) async fn prepare(
             programs: Some((programs, program_memory)),
             attachment: Some(attachment),
             vlan_offload,
-            queues,
+            queues: Vec::new(),
             active: false,
             metadata_checked: Instant::now(),
             features,
-            port_config,
             role: plan
                 .realms()
                 .iter()
@@ -792,23 +840,6 @@ pub(super) async fn prepare(
             members.len(),
             device.info.physical_member,
         );
-        let ports = || {
-            members.iter().flat_map(|&index| {
-                let device = &devices[index];
-                device.queues.iter().map(move |queue| (device, queue))
-            })
-        };
-        let logical_fits = logical.tx_metadata_fits();
-        let reason = |device: &Device, queue: &Queue| {
-            let port = queue.io.get_ref();
-            port_checksum_reason(
-                device.info.tx_checksum,
-                port.zerocopy(),
-                logical_fits && honk_xsk::tx_metadata_fits(device.info.mtu, 22),
-                port.tx_registration(),
-            )
-        };
-        let caps = realm_checksum_caps(ports().map(|(d, q)| reason(d, q)));
         let (realm, owners) = capture_realm_for_workers(
             link.mtu,
             realm_count,
@@ -817,14 +848,115 @@ pub(super) async fn prepare(
             members.len(),
             local,
             logical.role,
-            caps,
+            honk_netstack::TxCaps::NONE,
             &budget,
         )?;
+        realm.install_admission_fence(Arc::clone(&admission))?;
+        realm_scopes.insert(logical.realm_id, realm.scope());
+        realms.push((device_index, link, realm.scope()));
+        for member in members {
+            let mut member_link = link;
+            member_link.path.physical_ifindex = devices[member].info.ifindex;
+            placements.entries.push(worker::Placement {
+                realm_id: logical.realm_id,
+                realm: realm.clone(),
+                device: member,
+                link: member_link,
+            });
+        }
+        scope_pairs.push((realm, owners));
+    }
+    // Reserve auxiliary memory first, but keep physical owners first in the ingress lookup.
+    scope_pairs.rotate_left(auxiliary.len());
+    let queue_count = devices.iter().map(|d| d.info.queues.len()).sum();
+    if !devices.is_empty() {
+        let geometry = honk_xsk::PortBudget::read()?;
+        let diagnostics_bytes = Diagnostics::memory_bytes(workers.workers, queue_count)?;
+        let remaining = (budget.limit() - budget.used())
+            .checked_sub(diagnostics_bytes)
+            .context("XDP diagnostic memory capacity")?;
+        let infos = || plan.members().iter().map(|member| &member.info);
+        for info in infos() {
+            info.validate_current()?;
+        }
+        let plans = fleet_ports(
+            infos(),
+            datapath.effective_workers(),
+            requested_mode,
+            single_gateway,
+            remaining,
+            &geometry,
+        )?;
+        for (device, member) in devices.iter_mut().zip(plans) {
+            let info = &device.info;
+            let ports = info.open_ports_with::<Retained, _>(
+                member.mode,
+                |id| member.queue(id),
+                metadata_len,
+                plan.admits_tx_metadata(info),
+                &budget,
+            )?;
+            ensure!(
+                ports
+                    .iter()
+                    .all(|port| honk_xsk::rtnl::netns_cookie(port.as_fd())
+                        .is_ok_and(|observed| observed == namespace)),
+                "queue capture namespace changed"
+            );
+            device.queues.reserve_exact(ports.len());
+            for (id, mut port) in info.queues.iter().copied().zip(ports) {
+                port.refill()?;
+                device
+                    .programs
+                    .as_ref()
+                    .expect("startup programs")
+                    .0
+                    .insert_xsk(id, port.as_fd())?;
+                let observed = port.counters();
+                let observed_rings = port.rings();
+                let io = if worker::queue_owner(id, usize::from(datapath.effective_workers())) == 0
+                {
+                    mode.wrap(port)?
+                } else {
+                    QueueIo::Epoll(port)
+                };
+                device.queues.push(Queue {
+                    id,
+                    io,
+                    observed,
+                    observed_rings,
+                });
+            }
+        }
+    }
+    for (logical, (realm, _)) in plan.realms().iter().zip(&mut scope_pairs) {
+        let ports = || {
+            placements
+                .entries
+                .iter()
+                .filter(|entry| entry.realm_id == logical.realm_id)
+                .flat_map(|entry| {
+                    let device = &devices[entry.device];
+                    device.queues.iter().map(move |queue| (device, queue))
+                })
+        };
+        let reason = |device: &Device, queue: &Queue| {
+            let port = queue.io.get_ref();
+            port_checksum_reason(
+                port.config(),
+                device.info.tx_checksum,
+                port.zerocopy(),
+                logical.tx_metadata_fits() && honk_xsk::tx_metadata_fits(device.info.mtu, 22),
+                port.tx_registration(),
+            )
+        };
+        let caps = realm_checksum_caps(ports().map(|(d, q)| reason(d, q)));
+        realm.set_tx_caps_before_start(caps);
         for (device, queue) in ports() {
             let port = queue.io.get_ref();
             let reg = port.tx_registration();
             let own = reason(device, queue);
-            let effective = caps.csum4;
+            let effective = port.config().tx_enabled() && caps.csum4;
             let reason = if !effective && own == "enabled" {
                 "mixed_egress"
             } else {
@@ -848,29 +980,18 @@ pub(super) async fn prepare(
                 effective, reason, errno, "XDP queue bound"
             );
         }
-        realm.install_admission_fence(Arc::clone(&admission))?;
-        realm_scopes.insert(logical.realm_id, realm.scope());
-        realms.push((device_index, link, realm.scope()));
-        for member in members {
-            let mut member_link = link;
-            member_link.path.physical_ifindex = devices[member].info.ifindex;
-            placements.entries.push(worker::Placement {
-                realm_id: logical.realm_id,
-                realm: realm.clone(),
-                device: member,
-                link: member_link,
-            });
-        }
-        scope_pairs.push((realm, owners));
     }
-    // Reserve auxiliary memory first, but keep physical owners first in the ingress lookup.
-    scope_pairs.rotate_left(auxiliary.len());
     for aux in &auxiliary {
         realm_scopes.insert(aux.realm(), aux.scope());
     }
     // Every queue owner takes this immutable reference before registering its watches.
     assert!(workers.placements.set(Arc::new(placements)).is_ok());
-    let diagnostics = diagnostics(&devices, workers.workers, &budget)?;
+    let diagnostics = diagnostics(
+        queue_count,
+        workers.workers,
+        &budget,
+        devices.iter().flat_map(Device::queue_configs),
+    )?;
     zones.report_notrack(&diagnostics);
     workers
         .diagnostics
@@ -961,7 +1082,16 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
         direct_relay_physical: false,
     };
     let tier = |dev: &DeviceInfo, mode, single, budget| {
-        let c = physical_port_config(dev, mode, METADATA_LEN, single, budget);
+        let c = fleet_ports(
+            std::iter::once(dev),
+            1,
+            mode,
+            single,
+            budget,
+            &crate::xdp::tests::port_geometry(),
+        )
+        .unwrap()[0]
+            .base;
         (c.rx_frames, c.ring_size)
     };
     for mode in [None, Some(BindMode::ZeroCopy)] {
@@ -985,11 +1115,12 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
 }
 
 #[cfg(test)]
-mod checksum_tests {
+mod tests {
     use super::*;
     #[test]
     fn mixed_egress_never_grants_partial_checksums() {
-        let ok = port_checksum_reason(true, true, true, TxRegistration::Registered);
+        let tx = device_sizing(1500).0;
+        let ok = port_checksum_reason(tx, true, true, true, TxRegistration::Registered);
         assert_eq!(ok, "enabled");
         for reasons in [
             [ok, "netdev_feature_absent"],
@@ -1004,16 +1135,43 @@ mod checksum_tests {
         }
         assert_eq!(realm_checksum_caps([ok, ok].into_iter()), XDP_CHECKSUM_CAPS);
         assert_eq!(
-            port_checksum_reason(false, false, true, TxRegistration::Disabled),
+            port_checksum_reason(tx, false, false, true, TxRegistration::Disabled),
             "netdev_feature_absent"
         );
         assert_eq!(
-            port_checksum_reason(true, true, false, TxRegistration::Disabled),
+            port_checksum_reason(tx, true, true, false, TxRegistration::Disabled),
             "mtu_headroom"
         );
         assert_eq!(
-            port_checksum_reason(true, true, true, TxRegistration::Fallback(libc::EINVAL)),
+            port_checksum_reason(tx, true, true, true, TxRegistration::Fallback(libc::EINVAL)),
             "umem_reg_errno"
+        );
+    }
+
+    #[test]
+    fn only_real_egress_votes_at_its_physical_mtu() {
+        for (mtu, caps) in [
+            (1500, XDP_CHECKSUM_CAPS),
+            (9000, honk_netstack::TxCaps::NONE),
+        ] {
+            let tx = device_sizing(mtu).0;
+            let fits = honk_xsk::tx_metadata_fits(mtu, 22);
+            let reason = |c, reg| port_checksum_reason(c, true, true, fits, reg);
+            let enabled = reason(tx, TxRegistration::Registered);
+            let rx = reason(
+                PortConfig::rx_only(tx.rx_frames, tx.ring_size),
+                TxRegistration::Disabled,
+            );
+            assert_eq!(rx, "rx_only");
+            assert_eq!(realm_checksum_caps([rx, enabled, rx].into_iter()), caps);
+            assert_eq!(
+                realm_checksum_caps([rx].into_iter()),
+                honk_netstack::TxCaps::NONE
+            );
+        }
+        assert_eq!(
+            realm_checksum_caps(std::iter::empty()),
+            honk_netstack::TxCaps::NONE
         );
     }
 }

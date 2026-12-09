@@ -79,13 +79,8 @@ impl WorkerRuntime {
                 context.number(u64::from(device.info.zerocopy_max_segments));
                 context.bytes(features.context());
                 for queue in &device.queues {
-                    context.number(u64::from(queue.id));
-                    context.number(u64::from(queue.io.get_ref().zerocopy()));
-                    let config = queue.io.get_ref().config();
-                    context.number(config.rx_frames as u64);
-                    context.number(config.control_frames as u64);
-                    context.number(config.bulk_frames as u64);
-                    context.number(u64::from(config.ring_size));
+                    let port = queue.io.get_ref();
+                    context.queue(queue.id, port.zerocopy(), port.config());
                 }
             }
             for realm in &self.realms {
