@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::HostFifo;
 
 const TC_H_INGRESS: u32 = 0xffff_fff1;
 const TC_H_CLSACT_INGRESS: u32 = 0xffff_fff2;
@@ -532,7 +533,7 @@ impl AuxLinkWatch {
 
     /// Initial readback before the first IFF_UP, while only the owned root pfifo is allowed.
     pub fn verify_host_fifo(&self, name: &str, index: u32, slots: u32) -> io::Result<()> {
-        if self.host_capture.is_none() || !(1..=8).contains(&slots) {
+        if self.host_capture.is_none() || !(1..=HostFifo::MAX_SLOTS).contains(&slots) {
             return Err(malformed("invalid Host FIFO admission"));
         }
         let name = interface_name(name.as_bytes())?;

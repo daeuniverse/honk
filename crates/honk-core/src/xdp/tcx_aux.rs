@@ -14,7 +14,7 @@ use futures::FutureExt as _;
 use honk_datapath::ScopeId;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
-    AuxDevicePair, AuxReturnLink, AuxTunGuard,
+    AuxDevicePair, AuxReturnLink, AuxTunGuard, HostFifo,
     topology::{AuxLinkInfo, AuxLinkWatch, HostLinkChange},
 };
 use std::{
@@ -36,11 +36,38 @@ const CUSTODY_CHECK: Duration = Duration::from_secs(1);
 const PUBLISH_RETRY: Duration = Duration::from_millis(100);
 const RESYNC_DELAY: Duration = Duration::from_secs(1);
 
-fn reserve_host_fifo_budget(auxiliary: &Arc<MemoryBudget>) -> anyhow::Result<Arc<MemoryBudget>> {
-    // Two slots and their rings need 1 MiB on 64 KiB pages. The child also charges metadata.
-    auxiliary
-        .child((1 << 20) + (4 << 10))
-        .context("reserve private Host FIFO budget")
+const HOST_FIFO_POOL_DIVISOR: usize = 16;
+const HOST_FIFO_MIN_SLOTS: u32 = 2;
+const CHILD_META_OVERHEAD: usize = 4 << 10;
+
+pub(super) fn reserve_host_fifo_budget(
+    root: &Arc<MemoryBudget>,
+    host_count: usize,
+    interface: &str,
+) -> anyhow::Result<Arc<MemoryBudget>> {
+    let share = root.limit() / HOST_FIFO_POOL_DIVISOR / host_count.max(1);
+    let mut target = None;
+    for slots in (HOST_FIFO_MIN_SLOTS..=HostFifo::MAX_SLOTS).rev() {
+        let bytes = HostFifo::required_bytes(slots)?
+            .checked_add(CHILD_META_OVERHEAD)
+            .context("Host FIFO child budget overflow")?;
+        if bytes > share && slots > HOST_FIFO_MIN_SLOTS {
+            continue;
+        }
+        let target_slots = *target.get_or_insert(slots);
+        if let Some(child) = root.child(bytes) {
+            if slots < target_slots {
+                tracing::warn!(
+                    interface,
+                    target_slots,
+                    granted_slots = slots,
+                    "Host private TUN FIFO stepped down under capture budget pressure"
+                );
+            }
+            return Ok(child);
+        }
+    }
+    anyhow::bail!("reserve private Host FIFO budget")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,7 +99,7 @@ struct PrivateTun {
     mtu: u32,
     _guard_memory: MemoryReservation,
     #[cfg(feature = "packet-ebpf")]
-    _host_fifo: Option<honk_xsk::HostFifo>,
+    host_fifo: Option<HostFifo>,
 }
 
 impl AsRawFd for PrivateTun {
@@ -82,6 +109,17 @@ impl AsRawFd for PrivateTun {
 }
 
 impl PrivateTun {
+    fn fifo_slots(&self) -> Option<u32> {
+        #[cfg(feature = "packet-ebpf")]
+        {
+            self.host_fifo.as_ref().map(HostFifo::slots)
+        }
+        #[cfg(not(feature = "packet-ebpf"))]
+        {
+            None
+        }
+    }
+
     fn new(
         name: &str,
         mtu: u32,
@@ -90,7 +128,7 @@ impl PrivateTun {
         watch: &AuxLinkWatch,
     ) -> anyhow::Result<Self> {
         #[cfg(feature = "packet-ebpf")]
-        let host_fifo = host_budget.map(honk_xsk::HostFifo::reserve).transpose()?;
+        let host_fifo = host_budget.map(HostFifo::reserve).transpose()?;
         #[cfg(not(feature = "packet-ebpf"))]
         let _ = (host_budget, watch);
         let device = TunDevice::new_auxiliary(name).context("create exclusive private TUN")?;
@@ -110,7 +148,7 @@ impl PrivateTun {
             mtu,
             _guard_memory: memory,
             #[cfg(feature = "packet-ebpf")]
-            _host_fifo: host_fifo,
+            host_fifo,
         })
     }
 
@@ -253,7 +291,7 @@ impl PreparedAux {
             name,
             realm,
             Self::device_name(index),
-            false,
+            None,
             optional,
             AuxLinkWatch::new(root)?,
             root,
@@ -272,11 +310,12 @@ impl PreparedAux {
             cfg!(feature = "packet-ebpf"),
             "Host egress requires the ebpf feature"
         );
+        let host_count = 1 + sibling_hosts.clone().count();
         Self::prepare(
             name,
             realm,
             Self::host_device_name(index),
-            true,
+            Some(host_count),
             true,
             AuxLinkWatch::new_host(root, capture_interfaces, sibling_hosts)?,
             root,
@@ -287,12 +326,12 @@ impl PreparedAux {
         name: &str,
         realm: u32,
         inner_name: String,
-        host: bool,
+        host_count: Option<usize>,
         optional: bool,
         watch: AuxLinkWatch,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
-        let link = Self::read_link(&watch, name, host)
+        let link = Self::read_link(&watch, name, host_count.is_some())
             .and_then(|link| startup_link(link, true, optional))
             .with_context(|| format!("admit auxiliary interface {name}"))?;
         let mtu = link.map_or(1280, |link| link.mtu);
@@ -301,8 +340,8 @@ impl PreparedAux {
             .auxiliary_budget()
             .context("missing auxiliary slice")?;
         let records = Records::new(auxiliary_budget, inner_name.capacity() + name.len())?;
-        let host_budget = host
-            .then(|| reserve_host_fifo_budget(auxiliary_budget))
+        let host_budget = host_count
+            .map(|count| reserve_host_fifo_budget(root, count, name))
             .transpose()?;
         let virgin = PrivateTun::new(&inner_name, mtu, root, host_budget.as_ref(), &watch)?;
         virgin.verify(&inner_name, &watch)?;
@@ -803,7 +842,7 @@ impl PreparedAux {
         match result {
             Ok(()) => {
                 self.waiting = false;
-                tracing::info!(interface = %self.name, realm = self.realm, binding_id = b.host_binding, ifindex = outer.ifindex, mtu = outer.mtu, private_mtu, "{kind} active");
+                tracing::info!(interface = %self.name, realm = self.realm, binding_id = b.host_binding, ifindex = outer.ifindex, mtu = outer.mtu, private_mtu, fifo_slots = b.tun().fifo_slots(), "{kind} active");
                 Ok(State::Active)
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(State::Publishing),
@@ -1016,20 +1055,72 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn host_fifo_budget_matrix_and_stepdown() -> anyhow::Result<()> {
+        use crate::control::netstack::CAPTURE_MEMORY;
+
+        let root = MemoryBudget::new(CAPTURE_MEMORY);
+        // Two 64 KiB ring pages displace the eighteenth slot from an 8 MiB share.
+        let three_hosts = if HostFifo::required_bytes(1)? == (448 << 10) + 2 * 65536 {
+            17
+        } else {
+            18
+        };
+        let header = size_of::<MemoryBudget>() + 2 * size_of::<usize>();
+        for (count, expected) in [(1, 32), (2, 27), (3, three_hosts), (4, 13)] {
+            let mut children = Vec::new();
+            for _ in 0..count {
+                let before = root.used();
+                let child = reserve_host_fifo_budget(&root, count, "up")?;
+                let fifo = HostFifo::reserve(&child)?;
+                assert_eq!(fifo.slots(), expected, "{count} Hosts");
+                let charge = root.used() - before;
+                assert_eq!(charge, HostFifo::required_bytes(expected)? + (4 << 10));
+                assert_eq!(child.limit() + header, charge);
+                children.push((child, fifo));
+            }
+            drop(children);
+            assert_eq!(root.used(), 0);
+        }
+        for (mib, slots) in [(32, 4), (8, 2)] {
+            let root = MemoryBudget::new(mib << 20);
+            let _aux = root.child(4 << 20).unwrap();
+            let child = reserve_host_fifo_budget(&root, 1, "up")?;
+            assert_eq!(HostFifo::reserve(&child)?.slots(), slots);
+            assert_eq!(root.used(), (4 << 20) + child.limit() + header);
+        }
+        let floor = HostFifo::required_bytes(2)? + (4 << 10);
+        let pressure = root.reserve(root.limit() - floor).unwrap();
+        let child = reserve_host_fifo_budget(&root, 1, "up")?;
+        assert_eq!(HostFifo::reserve(&child)?.slots(), 2);
+        assert_eq!(root.used(), root.limit());
+        drop(child);
+        let last_byte = root.reserve(1).unwrap();
+        let error = reserve_host_fifo_budget(&root, 1, "up").unwrap_err();
+        assert_eq!(error.to_string(), "reserve private Host FIFO budget");
+        drop((last_byte, pressure));
+        assert_eq!(root.used(), 0);
+        Ok(())
+    }
+
     #[cfg(feature = "packet-ebpf")]
     #[tokio::test]
     async fn host_fifo_leaves_room_for_stack_rebind() -> anyhow::Result<()> {
         use honk_datapath::buffer::TxClass;
-        use honk_xsk::HostFifo;
 
         let root = MemoryBudget::new(32 << 20);
         let (scope, owner) = auxiliary_scope(1500, &root)?;
         let auxiliary = scope.auxiliary_budget().unwrap();
         let _records = Records::new(auxiliary, "honk-host-0".len() + "up".len())?;
-        let fifo_budget = reserve_host_fifo_budget(auxiliary)?;
+        let fifo_budget = reserve_host_fifo_budget(&root, 1, "up")?;
         let mut fifo = HostFifo::reserve(&fifo_budget)?;
-        assert!(fifo.slots() >= 2);
-        assert_eq!(root.used(), 4 << 20);
+        assert_eq!(fifo.slots(), 4);
+        let fifo_charge = root.used() - (4 << 20);
+        assert_eq!(fifo_charge, HostFifo::required_bytes(4)? + (4 << 10));
+        assert_eq!(
+            fifo_charge,
+            fifo_budget.limit() + size_of::<MemoryBudget>() + 2 * size_of::<usize>()
+        );
 
         let plane = crate::control::tests::support::control_plane(honk_config::Config::default());
         let scopes = vec![(scope.clone(), owner)];
@@ -1052,9 +1143,9 @@ mod tests {
                 .resume_auxiliary(driver, mtu)
                 .with_context(|| format!("rebind Host Stack at MTU {mtu}"))?;
             assert!(scope.binding() > previous);
-            assert!(fifo.slots() >= 2);
+            assert_eq!(fifo.slots(), 4);
             let headroom = auxiliary.limit() - auxiliary.used();
-            assert!(headroom >= 1 << 20, "MTU {mtu}: {headroom} bytes available");
+            assert!(headroom >= 2 << 20, "MTU {mtu}: {headroom} bytes available");
             println!(
                 "MTU {mtu}: {} FIFO slots, {headroom} bytes available",
                 fifo.slots()

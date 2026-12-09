@@ -248,6 +248,40 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "packet-ebpf")]
+    #[test]
+    fn host_preopen_drain_yields_before_the_next_batch() -> anyhow::Result<()> {
+        use nix::sys::socket::{MsgFlags, recv};
+        use std::os::unix::net::UnixDatagram;
+
+        let (reader, writer) = UnixDatagram::pair()?;
+        reader.set_nonblocking(true)?;
+        writer.set_nonblocking(true)?;
+        for seq in 0..40u8 {
+            assert_eq!(writer.send(&[seq])?, 1);
+        }
+        let fd = reader.as_raw_fd();
+        let mut records = Records::new(&MemoryBudget::new(1 << 20), 0)?;
+        assert!(!records.discard_before_host_open(fd)?);
+        assert_eq!(records.host_reads, None);
+        let mut next = [0];
+        assert_eq!(recv(fd, &mut next, MsgFlags::MSG_PEEK)?, 1);
+        assert!((1..=32).contains(&next[0]));
+        // The wall-clock turn limit can yield before the packet-count limit.
+        for _ in 0..40 {
+            if records.discard_before_host_open(fd)? {
+                break;
+            }
+            assert_eq!(records.host_reads, None);
+        }
+        assert_eq!(records.host_reads, Some(0));
+        assert_eq!(
+            reader.recv(&mut next).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "packet-ebpf")]
     #[tokio::test]
     async fn host_input_drain_requires_completed_reads_or_fd_eagain() {
         use std::os::unix::net::UnixDatagram;

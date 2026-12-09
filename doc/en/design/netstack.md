@@ -242,7 +242,7 @@ Each scope/class processes up to 32 sends or maintenance steps per turn. A compl
 
 Each [Host egress](./datapath.md#host-source-custody) uses the same 4 MiB private TUN/Stack partition as an auxiliary LAN, not a Copy Port. Metadata, device objects, programs and overlapping reload generations are charged to the same 384 MiB root. The kernel allocates the two socket-storage elements against live sockets; these dynamic charges and future externally created cgroups are not a process-wide memory bound. A flow's PID and normalized name come from its exact Endpoint ownership record, not from the most recent sender or a TUN HostFacts receipt.
 
-Within each Host interface's 4 MiB partition, 1 MiB + 4 KiB is reserved for the private TUN queue and read ring across rebinds. This funds two FIFO slots on 4 KiB and 64 KiB pages. The remaining capacity funds packet buffers, the rebuilt Stack and live traffic.
+Each Host interface keeps a separate FIFO budget across rebinds. One sixteenth of the capture pool (24 MiB at 384 MiB) is divided among the configured Host interfaces to size their private TUN queues and read rings. Only the selected capacity and its metadata allowance are reserved, not the full share. Each queue targets up to 32 packets. If the root cannot fund the target, honk warns and steps down; if even two slots cannot be funded, setup fails. The `Host egress active` log reports `fifo_slots`. The interface's 4 MiB partition remains available for packet buffers, Stack rebuilds and live traffic.
 
 `PacketScope::receive_with_source` invokes the source callback under the existing
 output mutex; it must not re-enter the scope or block on I/O. A device can install

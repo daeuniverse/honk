@@ -1355,3 +1355,51 @@ fn host_private_tc_allows_delay_and_refuses_tag_writers() {
         assert_eq!(changes.invalidated, invalid);
     }
 }
+
+#[test]
+fn verify_host_fifo_checks_32_slot_admission_before_link_lookup() -> io::Result<()> {
+    let watch = AuxLinkWatch::new_host(
+        &MemoryBudget::new(4 << 20),
+        std::iter::empty(),
+        std::iter::empty(),
+    )?;
+    for (name, slots, reason) in [
+        ("honk-host-0", 0, "invalid Host FIFO admission"),
+        ("honk-host-0", 33, "invalid Host FIFO admission"),
+        ("", 1, "invalid topology interface name"),
+        ("", 32, "invalid topology interface name"),
+    ] {
+        let error = watch.verify_host_fifo(name, 9, slots).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), reason, "slots={slots}");
+    }
+    for limit in [0u32, 1, 31, 32, 33] {
+        for netem in [false, true] {
+            let mut body = TcTarget {
+                ifindex: 9,
+                parent: u32::MAX,
+            }
+            .body()
+            .to_vec();
+            body[8..12].copy_from_slice(&0x10000u32.to_ne_bytes());
+            if netem {
+                attribute(&mut body, TCA_KIND, b"netem\0");
+                let mut options = [0; 24];
+                options[4..8].copy_from_slice(&limit.to_ne_bytes());
+                attribute(&mut body, 2, &options);
+            } else {
+                attribute(&mut body, TCA_KIND, b"pfifo\0");
+                attribute(&mut body, 2, &limit.to_ne_bytes());
+            }
+            assert_eq!(
+                private_host_qdisc(&body, 32, true).is_ok(),
+                !netem && limit == 32
+            );
+            assert_eq!(
+                private_host_qdisc(&body, 32, false).is_ok(),
+                (1..=32).contains(&limit)
+            );
+        }
+    }
+    Ok(())
+}

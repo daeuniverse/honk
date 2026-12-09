@@ -205,6 +205,30 @@ fn rx_capacity_preserves_small_budget_and_many_queue_admission() {
 }
 
 #[test]
+fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow::Result<()> {
+    use crate::control::netstack::auxiliary_scope;
+
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let _scopes = (0..12)
+        .map(|_| auxiliary_scope(1500, &budget))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let _fifos = ["up0", "up1", "up2", "up3"]
+        .into_iter()
+        .map(|name| tcx_aux::reserve_host_fifo_budget(&budget, 4, name))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    // Representative resident GatewayMaps, HostIdentity and startup metadata, not a kernel measurement.
+    let _fixed = budget.reserve(40 << 20).unwrap();
+    let (port, _) = queue_sizing(1500, 8, budget.limit() - budget.used());
+    assert_eq!(
+        (port.rx_frames, port.ring_size),
+        (512, 1024),
+        "four Host FIFOs, twelve 4 MiB scopes and 40 MiB fixed overhead: {} bytes charged",
+        budget.used()
+    );
+    Ok(())
+}
+
+#[test]
 fn readonly_admission_reports_nonzero_gateway_time_offset() {
     assert!(gateway_time_namespace_issue(Ok(None)).is_none());
     assert!(gateway_time_namespace_issue(Ok(Some(0))).is_none());

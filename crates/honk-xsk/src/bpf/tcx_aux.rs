@@ -424,23 +424,41 @@ pub struct HostFifo {
 }
 
 impl HostFifo {
-    pub fn reserve(budget: &Arc<MemoryBudget>) -> io::Result<Self> {
-        let page = kernel_page_size()?;
+    pub const MAX_SLOTS: u32 = 32;
+
+    pub fn required_bytes(slots: u32) -> io::Result<usize> {
+        Self::required_bytes_for_page(slots, kernel_page_size()?)
+    }
+
+    fn required_bytes_for_page(slots: u32, page: usize) -> io::Result<usize> {
+        if !(1..=Self::MAX_SLOTS).contains(&slots) || !page.is_power_of_two() {
+            return Err(invalid_data("invalid Host FIFO slots or page size"));
+        }
         // The outer classifier bounds truesize before the private qdisc. The final
         // filter rechecks it before tun_net_xmit. A zerocopy skb may additionally
         // unclone its head and copy <=64 KiB of paged data after the final filter.
         // The bounded head (including aligned shared_info) fits the same slab size.
         let unit = HOST_SKB_CHARGE_MAX as usize;
-        let per_slot = (3 * unit)
-            .checked_add(page.max(65536))
-            .ok_or_else(|| invalid_data("Host FIFO charge overflow"))?;
+        let per_slot = 3usize
+            .checked_mul(unit)
+            .and_then(|bytes| bytes.checked_add(page.max(65536)));
         // The freshly allocated default 500-pointer queue and its replacement may coexist.
-        let rings = (500 * size_of::<usize>()).next_multiple_of(page) + page;
-        for slots in (1..=8u32).rev() {
-            let bytes = per_slot
-                .checked_mul(slots as usize)
-                .and_then(|bytes| bytes.checked_add(rings))
-                .ok_or_else(|| invalid_data("Host FIFO capacity overflow"))?;
+        let ring = |slots: usize| {
+            slots
+                .checked_mul(size_of::<usize>())?
+                .checked_next_multiple_of(page)
+        };
+        let slots = slots as usize;
+        let rings = ring(500).and_then(|default| default.checked_add(ring(slots)?));
+        per_slot
+            .and_then(|bytes| bytes.checked_mul(slots)?.checked_add(rings?))
+            .ok_or_else(|| invalid_data("Host FIFO capacity overflow"))
+    }
+
+    pub fn reserve(budget: &Arc<MemoryBudget>) -> io::Result<Self> {
+        let page = kernel_page_size()?;
+        for slots in (1..=Self::MAX_SLOTS).rev() {
+            let bytes = Self::required_bytes_for_page(slots, page)?;
             if let Some(memory) = budget.reserve(bytes) {
                 return Ok(Self {
                     slots,
@@ -1259,6 +1277,36 @@ mod tests {
         assert!(HostFifo::reserve(&budget).is_err());
         drop(fifo);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn host_fifo_accounts_each_page_size_and_reserves_32_slots() -> io::Result<()> {
+        let budget = MemoryBudget::new(16 << 20);
+        let fifo = HostFifo::reserve(&budget)?;
+        assert_eq!(fifo.slots(), 32);
+        assert_eq!(budget.used(), HostFifo::required_bytes(32)?);
+        drop(fifo);
+        assert_eq!(budget.used(), 0);
+        for (page, rings) in [(4096, 8192), (65536, 131072)] {
+            for slots in [0, 33, u32::MAX] {
+                assert_eq!(
+                    HostFifo::required_bytes_for_page(slots, page)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+            for slots in [1, 2, 13, 17, 18, 27, 32] {
+                assert_eq!(
+                    HostFifo::required_bytes_for_page(slots, page)?,
+                    458_752 * slots as usize + rings
+                );
+            }
+        }
+        for page in [0, 3, 1usize << (usize::BITS - 1)] {
+            assert!(HostFifo::required_bytes_for_page(1, page).is_err());
+        }
+        Ok(())
     }
 
     #[test]
