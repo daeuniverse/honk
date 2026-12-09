@@ -276,6 +276,7 @@ struct FlowSlot {
     peer_cell: Option<usize>,
     rx: Option<Waker>,
     tx: Option<Waker>,
+    retire: Option<(u64, Waker)>,
     callback: Option<RetirementCallback>,
     accepted: bool,
     rx_admitted: bool,
@@ -298,6 +299,7 @@ impl FlowSlot {
             peer_cell: None,
             rx: None,
             tx: None,
+            retire: None,
             callback: None,
             accepted: false,
             rx_admitted: false,
@@ -476,6 +478,8 @@ struct ProtocolCore {
     pending_routing: usize,
     waiters: Box<[Option<Registration>]>,
     credit_waiters: usize,
+    retire_waiters: usize,
+    next_retire_token: u64,
     tx_waiters: usize,
     // While a generated turn owns service, mutations record a rescan instead of waking it.
     turn_needs_scan: Option<[bool; 2]>,
@@ -773,6 +777,8 @@ impl PacketScope {
                     pending_routing: 0,
                     waiters: (0..limits.max_waiters).map(|_| None).collect(),
                     credit_waiters: 0,
+                    retire_waiters: 0,
+                    next_retire_token: 0,
                     tx_waiters: 0,
                     turn_needs_scan: None,
                     abort_wake_end: 0,
@@ -1430,9 +1436,21 @@ impl Shared {
                 resources.retire_tcp(self.worker, id, slot.client, slot.destination);
             }
             inner.closed_apps -= 1;
+            let mut primary = slot.retire.map(|(_, waker)| waker);
+            let has_extra = inner.retire_waiters != 0;
             let device = state.device_wake();
-            Self::wake_terminal_waiters(&mut state, WaitFor::Retirement(id), &mut wakes);
+            if has_extra {
+                if let Some(waker) = primary.take() {
+                    MutexGuard::unlocked(&mut state, || {
+                        deliver_wakes(std::iter::once(waker), &mut wakes)
+                    });
+                }
+                Self::wake_terminal_waiters(&mut state, WaitFor::Retirement(id), &mut wakes);
+            }
             drop(state);
+            if let Some(waker) = primary {
+                deliver_wakes(std::iter::once(waker), &mut wakes);
+            }
             wakes = wakes.and(catch_unwind(AssertUnwindSafe(|| self.wake_owner(device))));
         }
         resume_wake_panic(wakes);
@@ -2892,7 +2910,8 @@ impl DatagramSender {
         sent: &mut BatchSend,
     ) -> Poll<io::Result<()>> {
         let scope = waiter.scope;
-        scope
+        let mut displaced = None;
+        let result = scope
             .0
             .with(|inner| {
                 let current = scope.binding();
@@ -2933,7 +2952,9 @@ impl DatagramSender {
                 };
                 while let Some(&first) = payloads.get(sent.accepted) {
                     let Some(lease) = inner.reserve_output(TxClass::Bulk)? else {
-                        return waiter.pending(inner, cx, WaitFor::Credit);
+                        let (poll, old) = waiter.pending(inner, cx, WaitFor::Credit);
+                        displaced = old;
+                        return poll;
                     };
                     let (n, bytes) = {
                         #[cfg(packet_datapath)]
@@ -2963,7 +2984,9 @@ impl DatagramSender {
                 }
                 Poll::Ready(Ok(()))
             })
-            .unwrap_or_else(|| Poll::Ready(Err(closed())))
+            .unwrap_or_else(|| Poll::Ready(Err(closed())));
+        drop(displaced);
+        result
     }
 }
 
@@ -2988,27 +3011,30 @@ impl<'a> Waiter<'a> {
         Self { scope, index: None }
     }
 
-    fn pending<T>(
+    fn pending(
         &mut self,
         inner: &mut Inner,
         cx: &Context<'_>,
         reason: WaitFor,
-    ) -> Poll<io::Result<T>> {
+    ) -> (Poll<io::Result<()>>, Option<Waker>) {
         if let Some(index) = self.index {
             let registration = inner.waiters[index].as_mut().expect("registered waiter");
-            registration.waker.clone_from(cx.waker());
-        } else {
-            let Some(index) = inner.waiters.iter().position(Option::is_none) else {
-                return Poll::Ready(Err(capacity()));
-            };
-            inner.waiters[index] = Some(Registration {
-                reason,
-                waker: cx.waker().clone(),
-            });
-            inner.credit_waiters += usize::from(reason == WaitFor::Credit);
-            self.index = Some(index);
+            return (
+                Poll::Pending,
+                displace_waker(&mut registration.waker, cx.waker()),
+            );
         }
-        Poll::Pending
+        let Some(index) = inner.waiters.iter().position(Option::is_none) else {
+            return (Poll::Ready(Err(capacity())), None);
+        };
+        inner.waiters[index] = Some(Registration {
+            reason,
+            waker: cx.waker().clone(),
+        });
+        inner.credit_waiters += usize::from(reason == WaitFor::Credit);
+        inner.retire_waiters += usize::from(matches!(reason, WaitFor::Retirement(_)));
+        self.index = Some(index);
+        (Poll::Pending, None)
     }
 }
 
@@ -3019,6 +3045,8 @@ impl Drop for Waiter<'_> {
             let active = inner.active_mut().expect("registered waiter");
             let registration = active.waiters[index].take().expect("registered waiter");
             active.credit_waiters -= usize::from(registration.reason == WaitFor::Credit);
+            active.retire_waiters -=
+                usize::from(matches!(registration.reason, WaitFor::Retirement(_)));
             let device = (inner.aborted && !inner.closing).then(|| inner.device_wake());
             let terminal = inner.closing;
             drop(inner);
@@ -3031,6 +3059,10 @@ impl Drop for Waiter<'_> {
             }
         }
     }
+}
+
+fn displace_waker(previous: &mut Waker, current: &Waker) -> Option<Waker> {
+    (!previous.will_wake(current)).then(|| std::mem::replace(previous, current.clone()))
 }
 
 fn register(slot: &mut Option<Waker>, waker: &Waker) {

@@ -8,7 +8,9 @@ use honk_datapath::ScopeId;
 use honk_netstack::{FlowId, MemoryReservation, StreamError, SynInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::{PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, register};
+use super::{
+    PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, displace_waker, register,
+};
 #[cfg(target_os = "linux")]
 use super::{
     local::LocalFlow,
@@ -465,21 +467,93 @@ fn set_callback(
         .unwrap_or_else(|| Err(closed()))
 }
 
-async fn wait(scope: &PacketScope, id: FlowId, binding: u64) -> io::Result<()> {
-    let mut waiter = Waiter::new(scope);
-    poll_fn(|cx| {
-        scope
+enum RetireRegistration<'a> {
+    None,
+    Slot(u64),
+    Overflow(Waiter<'a>),
+}
+
+struct RetireWaiter<'a> {
+    scope: &'a PacketScope,
+    id: FlowId,
+    binding: u64,
+    registration: RetireRegistration<'a>,
+}
+
+impl RetireWaiter<'_> {
+    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let (result, displaced) = self
+            .scope
             .0
             .with_silent(|inner| {
-                if scope.binding() >> 1 != binding >> 1 || inner.slot(id).is_none() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    waiter.pending(inner, cx, WaitFor::Retirement(id))
+                let index = (self.scope.binding() >> 1 == self.binding >> 1)
+                    .then(|| inner.slot_index(self.id))
+                    .flatten();
+                let Some(index) = index else {
+                    // Overflow owns a shared cell: its Drop takes this mutex to release it.
+                    if matches!(self.registration, RetireRegistration::Slot(_)) {
+                        self.registration = RetireRegistration::None;
+                    }
+                    return (Poll::Ready(Ok(())), None);
+                };
+                let core = &mut inner.protocol;
+                let entry = &mut core.slots[index].as_mut().unwrap().retire;
+                match &mut self.registration {
+                    RetireRegistration::Overflow(waiter) => {
+                        waiter.pending(inner, cx, WaitFor::Retirement(self.id))
+                    }
+                    RetireRegistration::Slot(token) => {
+                        let (owner, previous) = entry.as_mut().expect("registered primary waiter");
+                        debug_assert_eq!(owner, token);
+                        (Poll::Pending, displace_waker(previous, cx.waker()))
+                    }
+                    RetireRegistration::None if entry.is_none() => {
+                        let token = core.next_retire_token;
+                        core.next_retire_token = token.wrapping_add(1);
+                        *entry = Some((token, cx.waker().clone()));
+                        self.registration = RetireRegistration::Slot(token);
+                        (Poll::Pending, None)
+                    }
+                    RetireRegistration::None => {
+                        let mut waiter = Waiter::new(self.scope);
+                        let result = waiter.pending(inner, cx, WaitFor::Retirement(self.id));
+                        if result.0.is_pending() {
+                            self.registration = RetireRegistration::Overflow(waiter);
+                        }
+                        result
+                    }
                 }
             })
-            .unwrap_or(Poll::Ready(Ok(())))
-    })
-    .await
+            .unwrap_or((Poll::Ready(Ok(())), None));
+        drop(displaced);
+        result
+    }
+}
+
+impl Drop for RetireWaiter<'_> {
+    fn drop(&mut self) {
+        if let RetireRegistration::Slot(token) = self.registration {
+            let mut state = self.scope.0.inner.lock();
+            if self.scope.binding() >> 1 == self.binding >> 1 {
+                let removed = state
+                    .active_mut()
+                    .and_then(|inner| inner.slot(self.id))
+                    .and_then(|slot| slot.retire.take_if(|(owner, _)| *owner == token));
+                drop(state);
+                drop(removed);
+            }
+        }
+    }
+}
+
+async fn wait(scope: &PacketScope, id: FlowId, binding: u64) -> io::Result<()> {
+    let mut waiter = RetireWaiter {
+        scope,
+        id,
+        binding,
+        registration: RetireRegistration::None,
+    };
+    poll_fn(|cx| waiter.poll_wait(cx)).await
 }
 
 pub(crate) fn stream_error(error: StreamError) -> io::Error {

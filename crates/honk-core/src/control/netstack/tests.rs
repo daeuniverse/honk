@@ -1048,8 +1048,82 @@ fn retirement_wait_only_wakes_after_exact_timewait_and_output_completion() {
     ));
 }
 
+fn counted_waker(scope: &PacketScope) -> (Arc<Wakes>, Waker) {
+    let count = Arc::new(Wakes {
+        scope: scope.clone(),
+        count: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(Arc::clone(&count));
+    (count, waker)
+}
+
+fn poll_with<F: Future>(future: std::pin::Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(waker))
+}
+
 #[tokio::test]
-async fn completed_retirement_keeps_shared_credit_cell_until_observed() {
+async fn primary_retirement_wait_never_starves_credit_waiters_or_hits_capacity() {
+    let now = Instant::now();
+    let budget = MemoryBudget::new(32 << 20);
+    let n = limits().max_slots;
+    {
+        let (scope, _owner) = PacketScope::new(
+            config(),
+            Arc::clone(&budget),
+            RuntimeLimits {
+                control_frames: n + 1,
+                max_waiters: 1,
+                ..limits()
+            },
+            now,
+        )
+        .unwrap();
+        let client = SocketAddr::from(([10, 0, 0, 2], 40000));
+        let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
+        sender.send_to(b"held", client).await.unwrap();
+        let held = output(&scope);
+        let mut credit = pin!(sender.send_to(b"next", client));
+        assert!(credit.as_mut().poll(&mut context()).is_pending());
+
+        let (mut flows, acks): (Vec<_>, Vec<_>) = (0..n)
+            .map(|i| {
+                let client = SocketAddr::from((client.ip(), client.port() + i as u16));
+                let (mut flow, _) = handshake(&scope, now, client, 100);
+                let ack = export_final_ack(&scope, &mut flow, now);
+                (flow, ack)
+            })
+            .unzip();
+        let wakes: Vec<_> = (0..n).map(|_| counted_waker(&scope)).collect();
+        let mut waits: Vec<_> = flows.iter_mut().map(|f| Box::pin(f.retire())).collect();
+        for (wait, (_, wake)) in waits.iter_mut().zip(&wakes) {
+            let result = poll_with(wait.as_mut(), wake);
+            assert!(
+                result.is_pending(),
+                "primary retirement with full UDP waiter table: {result:?}"
+            );
+        }
+        scope.drive(now);
+        assert_eq!(scope.stats().unwrap().timewait_entries, n);
+        scope.drive(now + Duration::from_secs(61));
+        for (i, ack) in acks.into_iter().enumerate() {
+            ack.release();
+            for (j, (count, _)) in wakes.iter().enumerate() {
+                assert_eq!(count.count.load(Ordering::SeqCst), usize::from(j <= i));
+            }
+            assert!(matches!(
+                waits[i].as_mut().poll(&mut context()),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        held.release();
+        assert_eq!(credit.await.unwrap(), 4);
+        assert!(output(&scope).packet().ends_with(b"next"));
+    }
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn overflow_sibling_retirement_wait_retains_credit_cell_until_observed() {
     for abort in [false, true] {
         let now = Instant::now();
         let (scope, _owner) = PacketScope::new(
@@ -1065,6 +1139,9 @@ async fn completed_retirement_keeps_shared_credit_cell_until_observed() {
         let client = "10.0.0.2:40000".parse().unwrap();
         let (io, server) = handshake(&scope, now, client, 100);
         let id = io.flow_id();
+        let mut primary = io.retirement();
+        let mut primary = pin!(primary.wait());
+        assert!(primary.as_mut().poll(&mut context()).is_pending());
         let mut retirement = io.retirement();
         let mut retiring = pin!(retirement.wait());
         assert!(retiring.as_mut().poll(&mut context()).is_pending());
@@ -1074,6 +1151,10 @@ async fn completed_retirement_keeps_shared_credit_cell_until_observed() {
         );
         drop(io);
         scope.drive(now);
+        assert!(matches!(
+            primary.as_mut().poll(&mut context()),
+            Poll::Ready(Ok(()))
+        ));
         let (successor, _) = handshake_with_class(&scope, now, client, 200, TxClass::Bulk);
         assert_ne!(id, successor.flow_id());
 
@@ -1110,6 +1191,213 @@ async fn completed_retirement_keeps_shared_credit_cell_until_observed() {
         );
         held.release();
     }
+}
+
+#[test]
+fn primary_retirement_cancel_is_silent_and_preserves_overflow_sibling() {
+    let now = Instant::now();
+    let (scope, owner, _) = runtime(now);
+    let (flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+    let (mut a, mut b) = (flow.retirement(), flow.retirement());
+    let (mut primary, mut sibling) = (Box::pin(a.wait()), pin!(b.wait()));
+    let (original, wake_a) = counted_waker(&scope);
+    let (other, wake_b) = counted_waker(&scope);
+    let (device, wake_device) = counted_waker(&scope);
+    let mut driver = owner.hand_off();
+    driver.service(&mut Context::from_waker(&wake_device), now);
+    assert!(poll_with(primary.as_mut(), &wake_a).is_pending());
+    assert!(poll_with(sibling.as_mut(), &wake_b).is_pending());
+    drop(primary);
+    assert_eq!(device.count.load(Ordering::SeqCst), 0);
+    assert!(
+        scope
+            .0
+            .protocol()
+            .unwrap()
+            .slot(flow.flow_id())
+            .unwrap()
+            .retire
+            .is_none()
+    );
+    scope.shutdown(true);
+    drop(flow);
+    assert_eq!(original.count.load(Ordering::SeqCst), 0);
+    assert_eq!(other.count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        sibling.as_mut().poll(&mut context()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+#[test]
+fn overflow_retirement_repoll_after_primary_cancel_does_not_leak_waiter_cell() {
+    let now = Instant::now();
+    let (scope, _owner, _) = runtime(now);
+    let (flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+    let (mut a, mut b) = (flow.retirement(), flow.retirement());
+    let (mut primary, mut sibling) = (Box::pin(a.wait()), pin!(b.wait()));
+    let (old, old_wake) = counted_waker(&scope);
+    let (current, current_wake) = counted_waker(&scope);
+    assert!(primary.as_mut().poll(&mut context()).is_pending());
+    assert!(poll_with(sibling.as_mut(), &old_wake).is_pending());
+    drop(primary);
+    assert!(poll_with(sibling.as_mut(), &current_wake).is_pending());
+    let mut replacement = flow.retirement();
+    let mut replacement = pin!(replacement.wait());
+    assert!(replacement.as_mut().poll(&mut context()).is_pending());
+    assert_eq!(scope.0.protocol().unwrap().retire_waiters, 1);
+    scope.shutdown(true);
+    drop(flow);
+    assert_eq!(old.count.load(Ordering::SeqCst), 0);
+    assert_eq!(current.count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        sibling.as_mut().poll(&mut context()),
+        Poll::Ready(Ok(()))
+    ));
+    let inner = scope.0.protocol().unwrap();
+    assert!(inner.waiters.iter().all(Option::is_none));
+    assert_eq!(inner.retire_waiters, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn overflow_retirement_drop_and_completion_wake_auxiliary_pause_drain() {
+    use std::sync::mpsc;
+    let (done, result) = mpsc::channel();
+    // A synchronous reentrant mutex deadlock cannot be interrupted by a Tokio timer.
+    let worker = std::thread::spawn(move || {
+        for cancel in [false, true] {
+            let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+            let mut driver = owner.hand_off();
+            driver.resume_auxiliary(1420, || true).unwrap();
+            let (flow, _) = handshake(
+                &scope,
+                Instant::now(),
+                "192.0.2.4:40000".parse().unwrap(),
+                100,
+            );
+            let (mut a, mut b) = (flow.retirement(), flow.retirement());
+            let (mut primary, mut overflow) = (pin!(a.wait()), Box::pin(b.wait()));
+            assert!(primary.as_mut().poll(&mut context()).is_pending());
+            assert!(overflow.as_mut().poll(&mut context()).is_pending());
+            driver.begin_auxiliary_pause().unwrap();
+            drop(flow);
+            assert!(matches!(
+                primary.as_mut().poll(&mut context()),
+                Poll::Ready(Ok(()))
+            ));
+            let (resumed, waker) = counted_waker(&scope);
+            let mut drain = pin!(driver.drain_auxiliary());
+            assert!(poll_with(drain.as_mut(), &waker).is_pending());
+            let before = resumed.count.load(Ordering::SeqCst);
+            if !cancel {
+                assert!(matches!(
+                    overflow.as_mut().poll(&mut context()),
+                    Poll::Ready(Ok(()))
+                ));
+            }
+            drop(overflow);
+            assert!(
+                resumed.count.load(Ordering::SeqCst) > before,
+                "overflow release did not wake auxiliary pause drain (cancel={cancel})"
+            );
+            assert!(matches!(
+                poll_with(drain.as_mut(), &waker),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        done.send(()).unwrap();
+    });
+    assert_ne!(
+        result.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "retirement deadlocked during auxiliary pause"
+    );
+    worker.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stale_primary_retirement_token_survives_slot_reuse_and_rebind() {
+    let (scope, owner) = auxiliary_scope(1420, &MemoryBudget::new(4 << 20)).unwrap();
+    let mut driver = owner.hand_off();
+    let client = "192.0.2.4:40000".parse().unwrap();
+    driver.resume_auxiliary(1420, || true).unwrap();
+    let (old, _) = handshake(&scope, Instant::now(), client, 1);
+    let id = old.flow_id();
+    let slot_token = || {
+        let inner = scope.0.protocol().unwrap();
+        let i = inner.slot_index(id).unwrap();
+        (
+            i,
+            inner.slots[i].as_ref().unwrap().retire.as_ref().unwrap().0,
+        )
+    };
+    let mut a = old.retirement();
+    let mut stale = Box::pin(a.wait());
+    assert!(stale.as_mut().poll(&mut context()).is_pending());
+    let (index, token) = slot_token();
+    driver.begin_auxiliary_pause().unwrap();
+    drop(old);
+    driver.drain_auxiliary().await.unwrap();
+    driver.resume_auxiliary(1500, || true).unwrap();
+    let (new, _) = handshake(&scope, Instant::now(), client, 2);
+    assert_eq!(id, new.flow_id());
+    let mut b = new.retirement();
+    let mut successor = pin!(b.wait());
+    let (current, waker) = counted_waker(&scope);
+    assert!(poll_with(successor.as_mut(), &waker).is_pending());
+    let (new_index, new_token) = slot_token();
+    assert_eq!(index, new_index);
+    assert_ne!(token, new_token);
+    drop(stale);
+    driver.begin_auxiliary_pause().unwrap();
+    drop(new);
+    assert_eq!(current.count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        successor.as_mut().poll(&mut context()),
+        Poll::Ready(Ok(()))
+    ));
+}
+
+#[test]
+fn reentrant_waker_drop_on_retirement_repoll_and_cancel_does_not_deadlock() {
+    struct Probe {
+        scope: PacketScope,
+        drops: Arc<AtomicUsize>,
+    }
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            panic!("registration or cancellation woke a retirement observer");
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            assert!(
+                self.scope.0.inner.try_lock().is_some(),
+                "retirement waker dropped under scope lock"
+            );
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let now = Instant::now();
+    let (scope, _owner, _) = runtime(now);
+    let (flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
+    let (mut a, mut b) = (flow.retirement(), flow.retirement());
+    let mut waits = [Box::pin(a.wait()), Box::pin(b.wait())];
+    let drops = Arc::new(AtomicUsize::new(0));
+    for expected in [0, 2] {
+        for wait in &mut waits {
+            let waker = Waker::from(Arc::new(Probe {
+                scope: scope.clone(),
+                drops: Arc::clone(&drops),
+            }));
+            assert!(poll_with(wait.as_mut(), &waker).is_pending());
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), expected);
+    }
+    drop(waits);
+    assert_eq!(drops.load(Ordering::SeqCst), 4);
 }
 
 #[test]
